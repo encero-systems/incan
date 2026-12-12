@@ -50,10 +50,11 @@ from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio, exit
 from rust::std::rc import Rc
 from rust::std::string import String as RustString
-from rust::std::thread import available_parallelism, sleep
+from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.environ import get_or
 from std.fs import Path
+from oven_test_host import host_cores, host_memory as physical_host_memory
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.children import spawn_unmasked
@@ -72,6 +73,7 @@ from release_support import (
     ReleaseSpan,
     ReleaseTermination,
     ReleaseTrace,
+    live_invocation_children,
     merge_release_terminations,
     observe_release_processes,
     stop_child_process_tree,
@@ -94,9 +96,6 @@ const NEEDS_SETTLED_INSTALLATION: FrozenList[str] = ["test_engine_protocol.incn"
 pub const CUSTODY_INTERVAL_MS: int = 1000
 const OPENING_INVOCATIONS: int = 4
 # Where the label, the value and its unit sit in a `/proc/meminfo` line such as `MemTotal: VALUE kB`.
-const MEMINFO_LABEL_WORD: int = 0
-const MEMINFO_VALUE_WORD: int = 1
-const MEMINFO_UNIT_WORD: int = 2
 const USAGE: str = "usage: oven_tests.incn OVEN EVIDENCE [--jobs N] [--memory GIB] [--timeout SECONDS] [--keep-going]"
 const DEFAULT_TIMEOUT_SECONDS: int = 3600
 const TIMEOUT_LOG_PREFIX: str = "Oven invocation timed out: "
@@ -137,6 +136,7 @@ pub model Invocation:
     pub owned_execution: str = ""
     # This command can use read-only dependencies in its assigned verifier project.
     pub private_dependency_views: bool = false
+    pub remove_environment: list[str] = []
     # Each invocation's deadline starts at spawn, independent of other invocations or the inventory.
     pub timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
     pub name: str = ""
@@ -153,6 +153,8 @@ pub model Invocation:
     pub loaf: str = ""
     # The next invocation compiles again in the workers this one leaves, so a pool that gives residents back keeps them.
     pub serves_next: bool = false
+    # A private per-file scratch tree, retired at settlement. Live children outside resident scopes fail the file.
+    pub scratch: str = ""
 
 
 pub model Summary:
@@ -198,8 +200,15 @@ model Running:
     trace_span: Option[ReleaseSpan] = None
     # The stores and homes whose residents its end leaves running, as its invocation names them.
     shared: list[str] = []
-    # Its own runnable test files, given back when it passes; empty when it has none of its own.
+    scratch: str = ""
     execution: str = ""
+
+
+model InvocationSettlement:
+    """Whether an exited test left live children and any failure that prevents further admission."""
+
+    leaked: bool
+    errors: list[str]
 
 
 model ActiveSettlement:
@@ -702,7 +711,7 @@ pub def log_name(position: int, source: Borrowed[Path]) -> str:
     return f"{number}-{source.stem()}.log"
 
 
-def listed_tests(directory: Path) -> Result[list[Path], str]:
+pub def listed_tests(directory: Path) -> Result[list[Path], str]:
     """The `test_*.incn` entries of `directory` in byte order, as a shell glob lists them."""
     if not directory.is_dir():
         return Ok([])
@@ -787,7 +796,7 @@ def run_pool(
     guarded_memory = guarded_release_memory(host_memory())
     mut keep_residents = false
     while len(waiting) > 0 or len(active) > 0:
-        settled = settle_active(active, ignored_prefix, trace)
+        settled = settle_active(oven, active, ignored_prefix, trace)
         for position in settled.failed:
             failed.append(position)
         if len(settled.errors) > 0:
@@ -823,12 +832,14 @@ def run_pool(
     return Ok(PoolOutcome(started=[index for index in range(len(planned)) if index not in waiting], failed=sorted(failed)))
 
 
-def settle_active(active: list[Running], ignored_prefix: int, trace: Option[ReleaseTrace]) -> ActiveSettlement:
+def settle_active(
+    oven: str, active: list[Running], ignored_prefix: int, trace: Option[ReleaseTrace],
+) -> ActiveSettlement:
     """Poll to a stable pass before admission, draining every owned tree after a failure or custody error."""
     mut running = active.clone()
     mut failed: list[int] = []
     while len(running) > 0:
-        polled = poll_active_once(running, ignored_prefix, trace)
+        polled = poll_active_once(oven, running, ignored_prefix, trace)
         for position in polled.failed:
             failed.append(position)
         if polled.stopped or len(polled.errors) > 0:
@@ -845,7 +856,9 @@ def settle_active(active: list[Running], ignored_prefix: int, trace: Option[Rele
     return ActiveSettlement(running=running, failed=failed, stopped=false, errors=[], completed=false)
 
 
-def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[ReleaseTrace]) -> ActiveSettlement:
+def poll_active_once(
+    oven: str, active: list[Running], ignored_prefix: int, trace: Option[ReleaseTrace],
+) -> ActiveSettlement:
     """Take one prompt status pass, retaining live custody and recording rather than short-circuiting cleanup errors."""
     mut running: list[Running] = []
     mut failed: list[int] = []
@@ -854,7 +867,7 @@ def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[R
     mut completed = false
     for item in active:
         if stopped:
-            errors += settle_invocation(item, trace, true, "cancelled", None)
+            errors += settle_invocation(oven, item, trace, true, "cancelled", None).errors
             completed = true
             continue
         match item.child.borrow_mut().try_wait():
@@ -862,7 +875,7 @@ def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[R
                 message = f"cannot poll {invocation_name(item)}: {error}"
                 report_invocation_failure(item, message)
                 errors.append(message)
-                errors += settle_invocation(item, trace, true, "poll-error", None)
+                errors += settle_invocation(oven, item, trace, true, "poll-error", None).errors
                 stopped = true
                 completed = true
             Ok(Some(status)) =>
@@ -870,14 +883,13 @@ def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[R
                 succeeded = status.success()
                 if not succeeded:
                     report_invocation_failure(item, f"{invocation_name(item)} failed: {status}")
-                termination_errors = match status.code():
-                    Some(code) => settle_invocation(item, trace, false, "exited", Some(int(code)))
-                    None => settle_invocation(item, trace, false, "signaled", None)
-                errors += termination_errors
-                if succeeded and len(termination_errors) == 0:
-                    # Its process tree has gone, so nothing it started still writes its test files.
+                ended = match status.code():
+                    Some(code) => settle_invocation(oven, item, trace, false, "exited", Some(int(code)))
+                    None => settle_invocation(oven, item, trace, false, "signaled", None)
+                errors += ended.errors
+                if succeeded and not ended.leaked and len(ended.errors) == 0:
                     errors += give_back_execution(item.execution)
-                if not succeeded:
+                if not succeeded or ended.leaked:
                     failed.append(item.position)
                     if item.position >= ignored_prefix:
                         stopped = true
@@ -887,7 +899,7 @@ def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[R
                 if item.timeout_seconds > 0 and item.started.elapsed().as_secs() >= item.timeout_seconds:
                     message = f"{TIMEOUT_LOG_PREFIX}{invocation_name(item)} after {item.timeout_seconds}s"
                     report_invocation_failure(item, message)
-                    errors += settle_invocation(item, trace, true, "timeout", None)
+                    errors += settle_invocation(oven, item, trace, true, "timeout", None).errors
                     if let Err(error) = record_timeout(item, message):
                         errors.append(error)
                     failed.append(item.position)
@@ -915,11 +927,12 @@ def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[R
                             probed_ms=probed_ms,
                             trace_span=item.trace_span,
                             shared=item.shared,
+                            scratch=item.scratch,
                             execution=item.execution,
                         ),
                     )
     if stopped or len(errors) > 0:
-        errors += stop_owned_children(running, trace)
+        errors += stop_owned_children(oven, running, trace)
         running = []
         stopped = true
     return ActiveSettlement(running=running, failed=failed, stopped=stopped, errors=errors, completed=completed)
@@ -979,6 +992,7 @@ def start_waiting(
                         worker=worker,
                         trace_span=span,
                         shared=planned[index].shared,
+                        scratch=planned[index].scratch,
                         execution=planned[index].owned_execution,
                     ),
                 )
@@ -986,7 +1000,7 @@ def start_waiting(
                     break
     if len(errors) > 0:
         write_stderr("\n".join(errors) + "\n")
-        errors += stop_owned_children(running, trace)
+        errors += stop_owned_children(oven, running, trace)
         running = []
     remaining = [index for index in waiting if index not in started]
     return Admission(active=running, waiting=remaining, errors=errors)
@@ -1026,8 +1040,9 @@ def begin_invocation_trace(
 
 
 def settle_invocation(
-    item: Borrowed[Running], trace: Option[ReleaseTrace], probe: bool, disposition: str, exit_code: Option[int],
-) -> list[str]:
+    oven: str, item: Running, trace: Option[ReleaseTrace], probe: bool, disposition: str,
+    exit_code: Option[int],
+) -> InvocationSettlement:
     """Record the root outcome and attempt custody cleanup even when writing the trace fails."""
     mut errors: list[str] = []
     if let (Some(selected), Some(span)) = (trace, item.trace_span):
@@ -1037,19 +1052,38 @@ def settle_invocation(
         match selected.finish(span, {"disposition": JsonValue.string(disposition), "exit_code": code}):
             Ok(_) => None
             Err(message) => errors.append(message)
-    custody = running_custody(item, probe)
+    mut custody = running_custody(item, probe)
+    # The owned process group can still hold children reparented before the first or last periodic probe.
+    if item.scratch != "":
+        custody = merge_release_terminations(custody, observe_release_processes(custody.root, true))
     # Residents stay under their owning step or home, with their records available for ordinary retirement.
     spared = spared_members(custody, item.shared)
-    if let Some(message) = stop_owned_child(item.child.clone(), custody, item.position, spared):
-        name = invocation_name(item)
-        outcome = match exit_code:
-            Some(code) => f"exit status {code}"
-            None => disposition
-        cleanup = f"{name} process cleanup failed after {outcome}; log: {item.log.0}"
-        if disposition != "cancelled":
-            write_stderr(cleanup + "\n")
-        errors.append(cleanup + "\n" + message)
-    return errors
+    mut leaked = false
+    if item.scratch != "" and not probe:
+        match spared.and_then((pids) => live_invocation_children(custody, pids)):
+            Ok(children) =>
+                leaked = len(children) > 0
+                if leaked:
+                    message = f"{item.name} left child processes alive: {"; ".join(children)}; log: {item.log.0}"
+                    if let Err(failure) = append_invocation_issue(item.log, message):
+                        errors.append(failure)
+            Err(message) => errors.append(message)
+    root_reaped = item.scratch != "" and not probe
+    match stop_owned_child(item.child.clone(), custody, item.position, spared, root_reaped):
+        Some(message) =>
+            name = invocation_name(item)
+            outcome = match exit_code:
+                Some(code) => f"exit status {code}"
+                None => disposition
+            cleanup = f"{name} process cleanup failed after {outcome}; log: {item.log.0}"
+            if disposition != "cancelled":
+                write_stderr(cleanup + "\n")
+            errors.append(cleanup + "\n" + message)
+        None =>
+            if item.scratch != "":
+                if let Err(message) = remove_resident_scratch(Path(oven), Path(item.scratch)):
+                    errors.append(message)
+    return InvocationSettlement(leaked=leaked, errors=errors)
 
 
 def invocation_name(item: Borrowed[Running]) -> str:
@@ -1070,19 +1104,25 @@ def report_invocation_failure(item: Borrowed[Running], reason: str) -> None:
 
 
 def record_timeout(item: Borrowed[Running], reason: str) -> Result[None, str]:
-    """Append the deadline to the invocation log once the command can no longer write to it."""
-    message = f"{reason}; log: {item.log.0}"
+    """Append the deadline to the invocation log after the child has stopped writing."""
+    return append_invocation_issue(item.log, f"{reason}; log: {item.log.0}", report=false)
+
+
+def append_invocation_issue(path: Path, message: str, report: bool = true) -> Result[None, str]:
+    """Retain a supervisor's diagnostic beside the command's own output."""
+    if report:
+        write_stderr(message + "\n")
     mut options = OpenOptions.new()
     options.append(true)
-    mut log = options.open(item.log.0).map_err((error) => f"cannot open timeout log {item.log.0}: {error}")?
-    return log.write_all(("\n" + message + "\n").encode()).map_err((error) => f"cannot write timeout log: {error}")
+    mut log = options.open(path.0).map_err((error) => f"cannot open invocation log {path.0}: {error}")?
+    return log.write_all(("\n" + message + "\n").encode()).map_err((error) => f"cannot write invocation log: {error}")
 
 
-def stop_owned_children(active: list[Running], trace: Option[ReleaseTrace]) -> list[str]:
+def stop_owned_children(oven: str, active: list[Running], trace: Option[ReleaseTrace]) -> list[str]:
     """Attempt to stop every owned invocation, retaining all cleanup failures instead of abandoning later children."""
     mut errors: list[str] = []
     for item in active:
-        errors += settle_invocation(item, trace, true, "cancelled", None)
+        errors += settle_invocation(oven, item, trace, true, "cancelled", None).errors
     return errors
 
 
@@ -1091,9 +1131,10 @@ def stop_owned_child(
     custody: ReleaseTermination,
     position: int,
     spared: Result[list[int], str],
+    root_reaped: bool,
 ) -> Option[str]:
     """Stop one owned process tree but `spared`, and convert its cleanup result into an accumulable diagnostic."""
-    match stop_child_process_tree(child, custody, f"Oven test invocation {position}", spared):
+    match stop_child_process_tree(child, custody, f"Oven test invocation {position}", spared, root_reaped):
         Ok(_) => return None
         Err(message) => return Some(message)
 
@@ -1145,6 +1186,8 @@ def start(oven: str, planned: Invocation, worker: str, observe_timing: bool) -> 
             "" => planned.directory
             _ => worker
         command.env(str(TEST_DEPENDENCY_VIEW_PROJECT), project)
+    for name in planned.remove_environment:
+        command.env_remove(name)
     if observe_timing:
         directory = planned.log.parent().joinpath(f"{planned.log.stem()}-trace")
         io_result(directory.mkdir(true, false))?
@@ -1233,40 +1276,6 @@ def unified_diff(expected: Path, passed: Path, output: Path) -> Result[bool, str
     return Ok(status.success())
 
 
-def host_cores() -> int:
-    """The processors this process may use, or one when unknown."""
-    match available_parallelism():
-        Ok(count) => return int(count.get())
-        Err(_) => return 1
-
-
 pub def host_memory() -> int:
-    """Physical memory in bytes from `sysctl` or `/proc/meminfo`; zero when neither says."""
-    match Command.new("/usr/sbin/sysctl").arg("-n").arg("hw.memsize").stderr(Stdio.null()).output():
-        Ok(found) =>
-            if found.status.success():
-                text = str(RustString.from_utf8(found.stdout).unwrap_or(RustString.new())).strip()
-                if positive_bytes(text):
-                    return int(text)
-        Err(_) => pass
-    meminfo = Path("/proc/meminfo")
-    if not meminfo.is_file():
-        return 0
-    for line in read(meminfo).unwrap_or("").split("\n"):
-        fields = [field for field in line.split(" ") if field != ""]
-        if (
-            len(fields) == 3 and fields[MEMINFO_LABEL_WORD] == "MemTotal:" and fields[MEMINFO_UNIT_WORD] == "kB"
-            and positive_bytes(fields[MEMINFO_VALUE_WORD])
-        ):
-            return int(fields[MEMINFO_VALUE_WORD]) * 1024
-    return 0
-
-
-def positive_bytes(text: str) -> bool:
-    """Whether `text` is a decimal byte count."""
-    if text == "" or len(text) > 18:
-        return false
-    for character in text:
-        if character not in "0123456789":
-            return false
-    return true
+    """Expose the scheduler's physical memory limit to release consumers."""
+    return physical_host_memory()

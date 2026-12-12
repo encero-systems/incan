@@ -7,7 +7,7 @@ from std.fs import Path
 from std.regex import Regex
 from std.tempfile import TemporaryDirectory
 from check_reference_contract import page_findings, changed_pages
-from check_support import filesystem_error, git, read, repository_root
+from check_support import filesystem_error, git, read, repository_from_working_directory
 from check_test_support import Outcome, write
 
 const FULL_REFERENCE_SCAN: str = "incan run scripts/check_reference_contract.incn -- --all"
@@ -34,7 +34,7 @@ def require_specific_exception_phrases() -> Result[None, str]:
     """Exercise the normal checker with absent, valid and malformed exceptions."""
     temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
     root = temporary.path().resolve().map_err(filesystem_error)?
-    repository = repository_root()?
+    repository = repository_from_working_directory()?
     write(root, "AGENTS.md", "")?
     for file in ["check_reference_contract.incn", "check_support.incn"]:
         write(root, f"scripts/{file}", read(repository.joinpath(f"scripts/{file}"))?)?
@@ -123,7 +123,7 @@ def test_changed_pages_include_untracked_reference_pages() -> Result[None, str]:
 
 def test_make_checks_every_reference_page() -> Result[None, str]:
     """Both verification targets run the full reference scan, even if a comment mentions it."""
-    root = repository_root()?
+    root = repository_from_working_directory()?
     for target in ["docs", "pre-commit"]:
         mut command = Command.new("make")
         command.current_dir(root.0).arg("-n").arg(target).arg("INCAN=incan")
