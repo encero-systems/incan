@@ -31,6 +31,15 @@ pub struct GraphBodyRecord {
     pub body_ir: Option<incan_semantics_core::executable_representation::EncodedOwnerRepresentation>,
 }
 
+/// A checked owner completed before a settled-call retry, with its fresh method membership publication rows.
+#[derive(Debug, Clone)]
+pub struct CompletedGraphBody {
+    /// The local and final checker products and the completed Body IR frame.
+    pub record: GraphBodyRecord,
+    /// The method lookups this activation actually evaluated, in sidecar order within each row.
+    pub method_reads: Vec<Vec<String>>,
+}
+
 /// The module identity is needed to select a namespace. Its checked declaration tables are only needed
 /// when a source module imports it. The compiler adapter owns the authenticated encoding in between.
 pub trait GraphNamespaceInterface: std::fmt::Debug + Send + Sync {
@@ -189,7 +198,7 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct GraphBodyRecords {
     eager: Arc<BTreeMap<String, GraphBodyRecord>>,
-    current: Arc<BTreeMap<String, GraphBodyRecord>>,
+    current: Arc<BTreeMap<String, CompletedGraphBody>>,
     source: Option<Arc<dyn GraphBodyRecordSource>>,
     ranked_owner: Option<Arc<RankedOwner>>,
     call_reads: Arc<Mutex<BTreeMap<String, Arc<[SettledCallRead]>>>>,
@@ -472,7 +481,8 @@ impl GraphBodyRecords {
         if !self.allows_ranked_summary(identity) {
             return Ok(None);
         }
-        let mut record = match self.current.get(identity).or_else(|| self.eager.get(identity)) {
+        let current = self.current.get(identity).map(|body| &body.record);
+        let mut record = match current.or_else(|| self.eager.get(identity)) {
             Some(record) => Some(record.clone()),
             None => match &self.source {
                 Some(source) => source.read(identity)?,
@@ -647,17 +657,17 @@ impl GraphBodyRecords {
             .collect())
     }
 
-    /// Reuse completed source work when a changed call contract requires another attempt in this same activation.
-    pub fn retain_current(&mut self, values: Vec<GraphBodyRecord>) {
+    /// Reuse completed source work and its publication evidence across a call-contract retry in this activation.
+    pub fn retain_current(&mut self, values: Vec<CompletedGraphBody>) {
         let current = Arc::make_mut(&mut self.current);
         for value in values {
-            current.insert(value.identity.clone(), value);
+            current.insert(value.record.identity.clone(), value);
         }
     }
 
-    /// The current compile checked this owner itself, even if a subsequent attempt recovered its result.
-    pub fn checked_here(&self, identity: &str) -> bool {
-        self.current.contains_key(identity)
+    /// Read the method memberships produced earlier in this activation for a completed owner.
+    pub fn current_method_reads(&self, identity: &str) -> Option<&[Vec<String>]> {
+        Some(&self.current.get(identity)?.method_reads)
     }
 
     /// Reopen exactly these readers' executable bodies. Their checked local and final products remain admissible.

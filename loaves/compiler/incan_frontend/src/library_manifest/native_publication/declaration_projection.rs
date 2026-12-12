@@ -442,5 +442,6 @@ pub(super) fn restore_native(
             fields,
         }),
         defining_kind,
+        public_type: None,
     })
 }

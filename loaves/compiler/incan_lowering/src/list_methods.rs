@@ -98,6 +98,22 @@ pub fn shared_receiver_place(
     argument_place(builder, arguments, index, span)
 }
 
+/// Select the original element storage for a checked exclusive receiver. Whole receivers and temporary owners use
+/// the same place selection as other collection arguments.
+pub fn exclusive_receiver_place(
+    builder: &mut Builder,
+    arguments: &[ArgumentElement],
+    span: &SourceSpan,
+) -> Result<Place, String> {
+    if let Some(SourceOperand::Place(read)) = arguments.first().and_then(ArgumentElement::as_one)
+        && read.fact == OwnershipFact::MutBorrow
+        && is_element_place(builder, &read.place)?
+    {
+        return crate::element_borrows::mutable_element_place(builder, &read.place, span);
+    }
+    argument_place(builder, arguments, 0, span)
+}
+
 /// Read a collection element once into temporary storage, retaining scalar copies and owned receiver values.
 pub fn materialized_receiver(builder: &mut Builder, source: &SourcePlace, span: &SourceSpan) -> Result<Place, String> {
     if let Some(item) = element_read(builder, source, span)?

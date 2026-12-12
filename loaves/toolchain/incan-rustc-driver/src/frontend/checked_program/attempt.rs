@@ -15,7 +15,7 @@ pub(super) enum CheckedAttempt {
     Complete(CheckedProgram),
     Reopen(
         BTreeMap<String, BTreeSet<String>>,
-        Vec<incan_frontend::checker_records::GraphBodyRecord>,
+        Vec<incan_frontend::checker_records::CompletedGraphBody>,
         usize,
     ),
 }

@@ -3,15 +3,17 @@ Withdraw the output slots of free functions and methods whose source was removed
 and of every evaluation that read a record a request changed or removed and that the request neither wrote nor kept.
 """
 
+from rust::std::mem import take
 from pub::incan_platform.store import Snapshot, Transaction, get, stage_delete
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, Write
+from pub::incan_mir_plan import PLAN_MODULE_FAMILY
 from pub::internal_models import CompiledBodyOutputs
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import ReadWitness, RecordKey, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE, source_value
 from compiler_body_keys import IDENTITY_PROFILE, body_identity_profile
 from compiler_graph_records import (
-    InputReaders, OutputSlots, decode_record_key, family_outputs, output_index_key, readers_of, retire_output,
+    InputReaders, OutputSlots, decode_record_key, family_outputs, output_index_key, readers_of,
     reusable_evaluation, select_edit_readers,
 )
 from compiler_plan_values import LOWERING_PROFILE
@@ -145,17 +147,61 @@ def encloses(path: str, facet: str, identity: str) -> bool:
     return path == module or path.endswith("/" + module)
 
 
+model OutputRetirements:
+    """The slots this publication supersedes or withdraws, and the Plan functions whose slots leave."""
+
+    written: set[str]
+    retired: set[str] = set()
+    plans: list[RecordKey] = []
+
+    @staticmethod
+    def open(transaction: Borrowed[Transaction]) -> OutputRetirements:
+        """Protect the slots the publication has already renewed."""
+        return OutputRetirements(
+            written=set([write.as_ref().key for write in transaction.writes if write.as_ref().kind != KIND_TOMBSTONE]),
+        )
+
+    def withdraw(
+        mut self, mut transaction: Transaction, profile: str, output: Borrowed[RecordKey],
+    ) -> Result[bool, str]:
+        """Retire an exact unrenewed slot once and retain the Plan output for its page's reverse lookup."""
+        slot = output_index_key(profile, encode_record_key(output)?)?
+        if slot in self.written or slot in self.retired:
+            return Ok(false)
+        stage_delete(transaction, slot)
+        self.retired.add(slot)
+        if profile == LOWERING_PROFILE and output.family == "plan-function":
+            self.plans.append(output.clone())
+        return Ok(true)
+
+    def retire_plan_pages(mut self, selected: Snapshot, mut transaction: Transaction) -> Result[int, str]:
+        """Withdraw only current pages that fold an exact Plan function retired by this publication."""
+        if len(self.plans) == 0:
+            return Ok(0)
+        mut pages = 0
+        for output in readers_of(selected, take(self.plans), LOWERING_PROFILE)?:
+            if output.family == PLAN_MODULE_FAMILY and self.withdraw(transaction, LOWERING_PROFILE, output)?:
+                pages += 1
+        return Ok(pages)
+
+
 def retire_owners(
-    selected: Snapshot, mut transaction: Transaction, origin: str, retired: set[str], lowering_only: bool = false,
+    selected: Snapshot, mut transaction: Transaction, origin: str, retired: set[str],
 ) -> Result[None, str]:
-    """
-    Take every body and lowering output of the `retired` owners out of their output indexes, or with `lowering_only`
-    their lowering outputs alone. A slot this transaction writes again holds a fresh output and stays.
-    """
-    if len(retired) == 0:
-        return Ok(None)
+    """Withdraw removed owners and the pages that fold any Plan functions they supplied."""
+    if len(retired) != 0:
+        mut outputs = OutputRetirements.open(transaction)
+        retire_owner_outputs(selected, transaction, outputs, origin, retired)?
+        _ = outputs.retire_plan_pages(selected, transaction)?
+    return Ok(None)
+
+
+def retire_owner_outputs(
+    selected: Snapshot, mut transaction: Transaction, mut outputs: BorrowedMut[OutputRetirements],
+    origin: str, retired: set[str], lowering_only: bool = false,
+) -> Result[None, str]:
+    """Withdraw unrenewed body and lowering slots of these owners, or just their lowering slots if requested."""
     owners = Some(sorted([owner for owner in retired]))
-    written = set([write.as_ref().key for write in transaction.writes if write.as_ref().kind != KIND_TOMBSTONE])
     for family in OWNER_FAMILIES:
         lowering = family in ["lowering-demand", "plan-function"]
         if lowering_only and not lowering:
@@ -165,8 +211,7 @@ def retire_owners(
             profile = LOWERING_PROFILE
         slots = OutputSlots(origin=origin, identity_profile=body_identity_profile(family), included=owners)
         for output in family_outputs(selected, family, profile, Some(slots))?:
-            if output_index_key(profile, output)? not in written:
-                retire_output(transaction, profile, decode_record_key(output)?)?
+            _ = outputs.withdraw(transaction, profile, decode_record_key(output)?)?
     return Ok(None)
 
 
@@ -183,40 +228,43 @@ pub def retire_stale_readers(
     already_current: Borrowed[set[str]],
 ) -> Result[int, str]:
     """
-    Retire every evaluation that read a record this request changed or removed and that the request neither wrote again
-    nor kept, whichever unit it belongs to, so no later request's cutoff trusts it: an evaluation is trusted without
-    validation only while nothing it read has changed or gone since it was last validated. A stale body evaluation
-    retires every output of its owner, as a removed function's are retired, so no record that follows from the owner's
-    check is used before the owner is checked again; a stale lowering evaluation retires the owner's lowering outputs.
-    Returns how many evaluations were retired. Source deletions already reflected in the view need no retirement.
+    Retire and count the direct readers and dependent Plan pages a request leaves stale, including readers outside
+    its build reach.
+
+    1. Find the readers of changed inputs, including source deletions this publication still needs to apply.
+    2. Retire direct readers the request neither renewed nor kept. Withdraw each stale owner's later outputs so a
+       different request cannot use them before rechecking the owner. A stale lowering reader retires lowering only.
+    3. Withdraw the pages that fold retired Plan functions. Renewed pages keep their new members.
     """
+    # 1. Find the direct readers this publication must account for.
     mut inputs = [input for input in direct]
     removed = removed_source_records(transaction, already_current)?
     if len(removed) > 0:
         inputs.extend(select_edit_readers(selected, removed, [CHECKER_PROFILE, LOWERING_PROFILE], false)?.direct)
-    written = set([write.as_ref().key for write in transaction.writes if write.as_ref().kind != KIND_TOMBSTONE])
-    mut retired: set[str] = set()
+
+    # 2. Retire stale readers and their owners' later outputs.
+    mut outputs = OutputRetirements.open(transaction)
     # The owners of stale readers, under their profile and origin.
     mut owners: Dict[str, list[str]] = {}
     for input in inputs:
         for reader in input.readers:
             if reader.profile == CHECKER_PROFILE and reader.output.identity in kept:
                 continue
-            slot = output_index_key(reader.profile, encode_record_key(reader.output)?)?
-            if slot in written or slot in retired:
+            if not outputs.withdraw(transaction, reader.profile, reader.output)?:
                 continue
-            stage_delete(transaction, slot)
-            retired.add(slot)
             if reader.output.family in OWNER_FAMILIES:
                 scope = f"{reader.profile}\t{reader.output.origin}"
                 if scope not in owners:
                     owners[scope] = []
                 owners[scope].append(reader.output.identity)
+    direct_retirements = len(outputs.retired)
     for scope in sorted([name for name in owners.keys()]):
         fields = scope.split("\t")
         lowering_only = fields[0] == LOWERING_PROFILE
-        retire_owners(selected, transaction, fields[1], set(owners[scope]), lowering_only=lowering_only)?
-    return Ok(len(retired))
+        retire_owner_outputs(selected, transaction, outputs, fields[1], set(owners[scope]), lowering_only)?
+
+    # 3. Leave no current page folding a function whose slot left.
+    return Ok(direct_retirements + outputs.retire_plan_pages(selected, transaction)?)
 
 
 def removed_source_records(

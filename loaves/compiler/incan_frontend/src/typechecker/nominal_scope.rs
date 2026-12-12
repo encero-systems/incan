@@ -58,9 +58,8 @@ impl TypeChecker {
         (owner.visibility == incan_lang::interop::RustVisibility::Public).then_some(definition)
     }
 
-    /// Map imported Rust spellings to the producer-selected public carrier per native definition and bound extern.
-    /// The producer's DefId-backed path is independent of the importing module. Only inaccessible or cross-extern
-    /// definitions use the smallest admitted public projection; private paths never become executable identities.
+    /// Map imports to the carrier witnessed for the exact native definition, including cross-crate re-exports.
+    /// Facts without a witnessed public name still use the public projections admitted within their own extern.
     pub(super) fn checked_rust_item_public_paths(&self) -> HashMap<String, String> {
         // ---- Public representatives of native definitions ----
         let mut type_paths: HashMap<(String, String), (String, bool)> = HashMap::new();
@@ -107,12 +106,19 @@ impl TypeChecker {
                 .clone()
                 .or_else(|| self.rust_item_metadata_for_path(info.path.as_str()));
             let domain = public.split("::").next().unwrap_or("").to_owned();
-            let canonical = metadata
-                .as_ref()
-                .filter(|metadata| matches!(metadata.kind, RustItemKind::Type(_)))
-                .map(|metadata| metadata.definition_path.as_ref().unwrap_or(&metadata.canonical_path))
-                .and_then(|definition| type_paths.get(&(domain, definition.clone())))
-                .map(|(public, _)| public.clone())
+            let canonical = self
+                .loaves
+                .projected_rust_type_name(&public)
+                .or_else(|| {
+                    let metadata = metadata.as_ref()?;
+                    if !matches!(metadata.kind, RustItemKind::Type(_)) {
+                        return None;
+                    }
+                    let definition = metadata.definition_path.as_ref().unwrap_or(&metadata.canonical_path);
+                    type_paths
+                        .get(&(domain, definition.clone()))
+                        .map(|(public, _)| public.clone())
+                })
                 .unwrap_or_else(|| public.clone());
             if let Some(definition) = metadata.and_then(|metadata| metadata.definition_path.clone()) {
                 paths.entry(definition).or_insert_with(|| canonical.clone());
@@ -159,6 +165,56 @@ impl TypeChecker {
             .values()
             .find(|(bound, symbol)| *bound == surface && self.symbols.is_active_lookup_binding(*symbol))
             .and_then(|(_, symbol)| self.symbols.identity_of(*symbol).cloned())
+    }
+
+    /// Retain the published SDK carrier selected by a fresh generated field metadata call.
+    pub(in crate::typechecker) fn retain_field_metadata_carrier(&mut self) -> Option<String> {
+        let (carrier, identity) = self.checked_field_metadata_carrier()?;
+        self.type_info
+            .declarations
+            .body_ir_native_type_identities
+            .insert(carrier.clone(), identity);
+        Some(carrier)
+    }
+
+    /// Rebind checked field metadata result types from a reused callable to the current SDK declaration.
+    /// The record supplies the type demand, and the published Loaf authenticates the exact nominal.
+    pub(in crate::typechecker) fn restore_field_metadata_carrier<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
+        let name = surface_types::as_str(SurfaceTypeId::FieldInfo);
+        let mut names = names.filter(|candidate| {
+            super::split_canonical_public_library_type_name(candidate)
+                .is_some_and(|(_, path)| path.rsplit("::").next() == Some(name))
+        });
+        if let Some(first) = names.next()
+            && let Some((carrier, identity)) = self.checked_field_metadata_carrier()
+            && (first == carrier || names.any(|name| name == carrier))
+        {
+            self.type_info
+                .declarations
+                .body_ir_native_type_identities
+                .insert(carrier, identity);
+        }
+    }
+
+    /// Return the exact standard Loaf binding used by both fresh and reused field metadata results.
+    fn checked_field_metadata_carrier(&self) -> Option<(String, CanonicalSymbolId)> {
+        let surface = SurfaceTypeId::FieldInfo;
+        let name = surface_types::as_str(surface);
+        let module = surface_types::stdlib_module_path(surface)?
+            .split('.')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let identity = self.loaf_member_identity(&module, name)?;
+        let SymbolOrigin::Package { library, module_path } = &identity.origin else {
+            return None;
+        };
+        let path = module_path
+            .iter()
+            .map(String::as_str)
+            .chain([identity.declaration_name.as_str()])
+            .collect::<Vec<_>>();
+        let carrier = super::canonical_public_library_type_name(library, &path.join("::"));
+        Some((carrier, identity))
     }
 
     /// Retain active native builtin owners once for opaque nominal storage and checked runtime operations, without

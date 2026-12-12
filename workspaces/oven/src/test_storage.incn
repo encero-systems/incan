@@ -400,10 +400,10 @@ pub def test_status_attributes_the_store_to_its_roots_and_changes_nothing() -> R
     assert number(document, ["live", "projects"]) == 2
     assert number(document, ["live", "units"]) == 3
     assert number(document, ["live", "payload_bytes"]) == len("shared!") + len("first app") + len("second app")
-    assert number(document, ["unregistered", "units"]) == 1
-    assert number(document, ["unregistered", "payload_bytes"]) == len("toolchain unit")
-    assert number(document, ["collectable", "units"]) == 1
-    assert number(document, ["collectable", "payload_bytes"]) == len("tool")
+    assert number(document, ["unregistered", "units"]) == 0
+    assert number(document, ["unregistered", "payload_bytes"]) == 0
+    assert number(document, ["collectable", "units"]) == 2
+    assert number(document, ["collectable", "payload_bytes"]) == len("tool") + len("toolchain unit")
     assert number(document, ["collectable", "staging_directories"]) == 1
     mut reached: dict[str, int] = {}
     for root in status.roots:

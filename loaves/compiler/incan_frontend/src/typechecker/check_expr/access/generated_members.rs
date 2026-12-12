@@ -2,11 +2,12 @@
 
 use super::{
     BuiltinMethodId, CallArg, CanonicalSymbolId, CollectionTypeId, Expr, FieldInfo, ImplementationTypeParamInfo,
-    ResolvedType, SemanticSourceTargetKind, Span, Spanned, SurfaceTypeId, SymbolKind, SymbolOrigin, TraitId, Type,
-    TypeChecker, TypeInfo, ValueEnumGeneratedCall, collection_type_id, core_traits, errors, iterator_methods, list_ty,
+    ResolvedType, SemanticSourceTargetKind, Span, Spanned, SurfaceTypeId, SymbolKind, TraitId, Type, TypeChecker,
+    TypeInfo, ValueEnumGeneratedCall, collection_type_id, core_traits, errors, iterator_methods, list_ty,
     magic_methods, option_ty, stdlib, substitute_resolved_type, surface_types, trait_bounds, type_param_subst_map,
     union_ty,
 };
+use incan_semantics_core::SymbolOrigin;
 
 impl TypeChecker {
     /// Preserve the selected trait owner and receiver contract for downstream lowering.
@@ -440,15 +441,12 @@ impl TypeChecker {
         }
     }
 
-    /// Retain the published metadata carrier selected by a generated reflection call, without requiring a source
-    /// import. The SDK declaration supplies its identity and field layout; no consumer recreates the record by its
-    /// spelling.
+    /// Type a generated reflection result with the SDK's retained carrier when the standard package is present.
     pub(super) fn reflection_metadata_type(&mut self) -> ResolvedType {
-        let name = surface_types::as_str(SurfaceTypeId::FieldInfo);
-        ResolvedType::FrozenList(Box::new(
-            self.reflection_carrier_type(name)
-                .unwrap_or_else(|| ResolvedType::Named(name.to_owned())),
-        ))
+        let carrier = self
+            .retain_field_metadata_carrier()
+            .unwrap_or_else(|| surface_types::as_str(SurfaceTypeId::FieldInfo).to_owned());
+        ResolvedType::FrozenList(Box::new(ResolvedType::Named(carrier)))
     }
 
     /// Resolve a primitive reflection carrier without making its bare name a binding in the caller's source.

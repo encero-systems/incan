@@ -1,4 +1,4 @@
-# behavior: Frozen membership compares borrowed text, bytes, and tuple keys in place
+# behavior: Frozen membership compares borrowed keys in place and admits float keys without Eq or Hash (#4325)
 # expect-stdout:
 #   true
 #   true
@@ -10,12 +10,16 @@
 const LIST: FrozenList[tuple[str, int]] = [("a", 1), ("b", 2)]
 const SET: FrozenSet[bytes] = {b"abc", b"xyz"}
 const DICT: FrozenDict[tuple[str, int], int] = {("b", 2): 5}
+const SCORES: FrozenSet[float] = {2.5, 0.0}
+const MEASUREMENTS: FrozenDict[float, int] = {2.5: 7, -0.0: 6}
+const NESTED = [{4.5}]
 
 def test_list(values: FrozenList[tuple[str, int]], key: tuple[str, int]) -> bool:
     """Test a borrowed tuple against the stored elements."""
     return key in values
 
 def main() -> None:
+    """Read each frozen carrier using the equality of its stored keys."""
     key: tuple[str, int] = ("b", 2)
     miss: tuple[str, int] = ("z", 2)
     data: bytes = b"abc"
@@ -25,3 +29,10 @@ def main() -> None:
     println(SET.contains(data))
     println(key in DICT)
     println(not DICT.contains_key(miss))
+    assert len(SCORES) == 2
+    assert 2.5 in SCORES
+    assert SCORES.contains(-0.0)
+    assert MEASUREMENTS[2.5] == 7
+    assert MEASUREMENTS.contains_key(0.0)
+    assert not MEASUREMENTS.contains_key(1.0)
+    assert NESTED[0].contains(4.5)

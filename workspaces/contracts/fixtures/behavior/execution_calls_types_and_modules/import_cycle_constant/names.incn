@@ -1,0 +1,8 @@
+from entry import formatted
+
+pub const RECEIPT: str = "macro-compiler.json"
+
+
+pub def additional_entry() -> str:
+    """Read the receipt filename through the sibling module."""
+    return formatted()
