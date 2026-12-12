@@ -93,6 +93,9 @@ fn accepts_element_loan(expected: &PlanType, element: &PlanType) -> bool {
     {
         return items.as_slice() == [list_element(&leaf, depth)];
     }
+    if matches!(expected, PlanType::ListRef(..)) {
+        return crate::explicit_arguments::reference_contract(expected).is_ok_and(|(referent, _)| referent == *element);
+    }
     matches!(
         expected,
         PlanType::ModelRef(..) | PlanType::EnumRef(..) | PlanType::TupleRef(_)
