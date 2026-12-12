@@ -43,11 +43,15 @@ from engine_capture import (
 )
 from engine_legacy_epoch import decoded_epoch
 from observation import FileMetadata
+from record_pages import PAGE_ROWS, PageLane, encode_pages, read_page_envelope, write_paged_record, lane_name, read_page_lanes
 
 const EPOCH: bytes = b"bldepo\x00"
+const EPOCH_PAGE: bytes = b"bldepg\x00"
 const HEAD: bytes = b"bldhd3\x00"
 const LEGACY_HEAD: bytes = b"bldhea\x00"
 const META: str = "tuple<i64,i64,i64,i64,i64,i64>"
+const META_VOLUME: str = "tuple<i64,i64,i64,i64,i64,i64,string>"
+const DECLARATIONS: str = "list<tuple<string,list<tuple<string,string>>,string,string,list<string>,list<string>>>"
 # Where each field of an epoch row sits once decoded: Crumb orders a record's fields by identity.
 const EPOCH_ABSENT_FIELD: int = 0
 const EPOCH_ADMITTED_FIELD: int = 1
@@ -72,11 +76,11 @@ def epoch_description(version: int) -> Description:
     mut profile = "incan.engine.build-epoch/3"
     mut stamp = META
     if version >= 7:
-        stamp = "tuple<i64,i64,i64,i64,i64,i64,string>"
+        stamp = META_VOLUME
     mut declarations = "list<tuple<string,list<tuple<string,string>>,string,string,list<string>>>"
     if version >= 4:
         profile = f"incan.engine.build-epoch/{version}"
-        declarations = "list<tuple<string,list<tuple<string,string>>,string,string,list<string>,list<string>>>"
+        declarations = DECLARATIONS
     mut fields = [
         ModelField(identity=b"absent", name="absent", storage="list<tuple<string,string>>"),
         ModelField(identity=b"admitt", name="admitted", storage="list<string>"),
@@ -97,6 +101,26 @@ def epoch_description(version: int) -> Description:
             ModelField(identity=b"witset", name="compiler_environment_observed", storage="boolean"),
         )
     return model_description(EPOCH, profile, fields)
+
+
+def epoch_page_description() -> Description:
+    """Describe the independently numbered inventories of a retained capture."""
+    return model_description(EPOCH_PAGE, "incan.engine.build-epoch.page/1", [
+        ModelField(identity=b"absent", name="absent", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"admitt", name="admitted", storage="list<string>"),
+        ModelField(identity=b"declar", name="declarations", storage=DECLARATIONS),
+        ModelField(identity=b"featur", name="selected_features", storage="list<string>"),
+        ModelField(
+            identity=b"inputs", name="inputs", storage=f"list<tuple<string,string,{META_VOLUME},string,boolean>>",
+        ),
+        ModelField(
+            identity=b"listin", name="listings",
+            storage=f"list<tuple<string,{META_VOLUME},boolean,list<string>,list<string>>>",
+        ),
+        ModelField(identity=b"number", name="page_number", storage="i64"),
+        ModelField(identity=b"roots_", name="roots", storage="list<string>"),
+        ModelField(identity=b"witenv", name="compiler_environment", storage="list<tuple<string,string>>"),
+    ])
 
 
 def head_description(key: bytes = HEAD, profile: str = "incan.engine.capture-head/3") -> Description:
@@ -188,7 +212,7 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
         [
             Value.Text(epoch.selection.command),
             Value.Text(epoch.selection.profile),
-            texts(sorted(epoch.selection.features)),
+            Value.List([]),
         ],
     )
     mut inputs: list[Value] = []
@@ -206,49 +230,55 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
         )
     mut listings: list[Value] = []
     for listing in epoch.listings:
-        listings.append(
-            Value.Tuple(
-                [
-                    Value.Text(listing.path),
-                    metadata(listing.metadata),
-                    Value.Boolean(listing.settled),
-                    texts(listing.files),
-                    texts(listing.directories),
-                ],
-            ),
-        )
+        count = max([len(listing.files), len(listing.directories), 1])
+        for offset in range(0, count, PAGE_ROWS):
+            end = offset + PAGE_ROWS
+            listings.append(Value.Tuple([
+                Value.Text(listing.path), metadata(listing.metadata), Value.Boolean(listing.settled),
+                texts(listing.files[offset:end]), texts(listing.directories[offset:end]),
+            ]))
     mut declarations: list[Value] = []
     for decl in epoch.declarations:
-        mut fields = [
-            Value.Text(decl.manifest),
-            paths(decl.files),
-            Value.Text(decl.source_root),
-            Value.Text(decl.rust_source_root),
-            texts(decl.dependencies),
-        ]
-        fields.append(texts(decl.scripts))
-        declarations.append(Value.Tuple(fields))
+        count = max([len(decl.files), len(decl.dependencies), len(decl.scripts), 1])
+        for offset in range(0, count, PAGE_ROWS):
+            end = offset + PAGE_ROWS
+            declarations.append(Value.Tuple([
+                Value.Text(decl.manifest), paths(decl.files[offset:end]), Value.Text(decl.source_root),
+                Value.Text(decl.rust_source_root), texts(decl.dependencies[offset:end]),
+                texts(decl.scripts[offset:end]),
+            ]))
     mut fields = [
-        required_value(b"absent", paths(epoch.absent)),
-        required_value(b"admitt", texts(epoch.admitted)),
-        required_value(b"declar", Value.List(declarations)),
-        required_value(b"inputs", Value.List(inputs)),
-        required_value(b"listin", Value.List(listings)),
-        required_value(b"roots_", texts(epoch.roots)),
+        required_value(b"absent", Value.List([])),
+        required_value(b"admitt", Value.List([])),
+        required_value(b"declar", Value.List([])),
+        required_value(b"inputs", Value.List([])),
+        required_value(b"listin", Value.List([])),
+        required_value(b"roots_", Value.List([])),
         required_value(b"select", selection),
     ]
     environment = epoch.compiler_environment.unwrap_or([])
     witnesses = [Value.Tuple([Value.Text(name), Value.Text(digest)]) for name, digest in environment]
-    fields.append(required_value(b"witenv", Value.List(witnesses)))
+    fields.append(required_value(b"witenv", Value.List([])))
     fields.append(required_value(b"witset", Value.Boolean(epoch.compiler_environment is not None)))
-    return encode_graph_row(EPOCH, epoch_description(7), fields)
+    header = encode_graph_row(EPOCH, epoch_description(7), fields)?
+    lanes = [
+        PageLane(identity=b"absent", rows=items(paths(epoch.absent))?),
+        PageLane(identity=b"admitt", rows=[Value.Text(item) for item in epoch.admitted]),
+        PageLane(identity=b"declar", rows=declarations),
+        PageLane(identity=b"featur", rows=[Value.Text(item) for item in sorted(epoch.selection.features)]),
+        PageLane(identity=b"inputs", rows=inputs),
+        PageLane(identity=b"listin", rows=listings),
+        PageLane(identity=b"roots_", rows=[Value.Text(item) for item in epoch.roots]),
+        PageLane(identity=b"witenv", rows=witnesses),
+    ]
+    return write_paged_record(header, encode_pages("build epoch", EPOCH_PAGE, epoch_page_description(), lanes)?)
 
 
 pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
     """Reopen the exact captured revision through its versioned record encoding."""
     if data[:4] != b"CRMB":
         return decoded_epoch(str(from_utf8(data).map_err((error) => str(error))?))
-    f, version = epoch_fields(data)?
+    f, version, paged = paged_epoch_fields(data)?
     declaration_fields = match version:
         3 => 5
         _ => 6
@@ -258,16 +288,15 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
         mut scripts: list[str] = []
         if declaration_fields == 6:
             scripts = read_texts(p[DECLARED_SCRIPTS_PART])?
-        declarations.append(
-            Declarations(
-                manifest=text(p[DECLARED_MANIFEST_PART])?,
-                files=read_paths(p[DECLARED_FILES_PART])?,
-                source_root=text(p[DECLARED_SOURCE_ROOT_PART])?,
-                rust_source_root=text(p[DECLARED_RUST_SOURCE_ROOT_PART])?,
-                dependencies=read_texts(p[DECLARED_DEPENDENCIES_PART])?,
-                scripts=scripts,
-            ),
+        declaration = Declarations(
+            manifest=text(p[DECLARED_MANIFEST_PART])?,
+            files=read_paths(p[DECLARED_FILES_PART])?,
+            source_root=text(p[DECLARED_SOURCE_ROOT_PART])?,
+            rust_source_root=text(p[DECLARED_RUST_SOURCE_ROOT_PART])?,
+            dependencies=read_texts(p[DECLARED_DEPENDENCIES_PART])?,
+            scripts=scripts,
         )
+        append_declaration(declarations, declaration, paged)?
     mut inputs: list[CapturedInput] = []
     for item in items(f[EPOCH_INPUTS_FIELD].value)?:
         p = tuple_items(item, 5)?
@@ -283,15 +312,14 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
     mut listings: list[CapturedListing] = []
     for item in items(f[EPOCH_LISTINGS_FIELD].value)?:
         p = tuple_items(item, 5)?
-        listings.append(
-            CapturedListing(
-                path=text(p[LISTING_PATH_PART])?,
-                metadata=read_metadata(p[LISTING_METADATA_PART], version)?,
-                settled=flag(p[LISTING_SETTLED_PART])? and version >= 6,
-                files=read_texts(p[LISTING_FILES_PART])?,
-                directories=read_texts(p[LISTING_DIRECTORIES_PART])?,
-            ),
+        listing = CapturedListing(
+            path=text(p[LISTING_PATH_PART])?,
+            metadata=read_metadata(p[LISTING_METADATA_PART], version)?,
+            settled=flag(p[LISTING_SETTLED_PART])? and version >= 6,
+            files=read_texts(p[LISTING_FILES_PART])?,
+            directories=read_texts(p[LISTING_DIRECTORIES_PART])?,
         )
+        append_listing(listings, listing, paged)?
     selected = tuple_items(f[EPOCH_SELECTION_FIELD].value, 3)?
     selection = InputSelection(
         command=text(selected[SELECTION_COMMAND_PART])?,
@@ -315,6 +343,64 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
             compiler_environment=environment,
         ),
     )
+
+
+def append_declaration(
+    mut declarations: BorrowedMut[list[Declarations]], fragment: Declarations, paged: bool,
+) -> Result[None, str]:
+    """Reassemble consecutive fragments of an exact manifest without changing its declared item order."""
+    if paged and len(declarations) > 0 and declarations[-1].manifest == fragment.manifest:
+        mut previous = declarations.pop()
+        if previous.source_root != fragment.source_root or previous.rust_source_root != fragment.rust_source_root:
+            return Err("epoch declaration fragments disagree on their source roots")
+        previous.files.extend(fragment.files)
+        previous.dependencies.extend(fragment.dependencies)
+        previous.scripts.extend(fragment.scripts)
+        declarations.append(previous)
+    else:
+        declarations.append(fragment)
+    return Ok(None)
+
+
+def append_listing(
+    mut listings: BorrowedMut[list[CapturedListing]], fragment: CapturedListing, paged: bool,
+) -> Result[None, str]:
+    """Reassemble a directory's child fragments only when their physical observation agrees."""
+    if paged and len(listings) > 0 and listings[-1].path == fragment.path:
+        mut previous = listings.pop()
+        if previous.metadata != fragment.metadata or previous.settled != fragment.settled:
+            return Err("epoch listing fragments disagree on their observation")
+        previous.files.extend(fragment.files)
+        previous.directories.extend(fragment.directories)
+        listings.append(previous)
+    else:
+        listings.append(fragment)
+    return Ok(None)
+
+
+def paged_epoch_fields(data: bytes) -> Result[tuple[list[ValueField], int, bool], str]:
+    """Restore a bounded epoch or join the inventory lanes of a paged capture in their original field order."""
+    envelope = read_page_envelope(data)?
+    mut fields, version = epoch_fields(data[envelope.start:envelope.end])?
+    if envelope.count is None:
+        return Ok((fields, version, false))
+    if version != 7:
+        return Err("unsupported paged epoch header")
+    identities = [b"absent", b"admitt", b"declar", b"featur", b"inputs", b"listin", b"roots_", b"witenv"]
+    lanes = read_page_lanes(data, envelope, EPOCH_PAGE, epoch_page_description(), identities)?
+    for index in range(len(fields)):
+        identity = fields[index].identity
+        if identity in identities:
+            if len(items(fields[index].value)?) != 0:
+                return Err("paged epoch header already holds inventory rows")
+            fields[index] = required_value(identity, Value.List(lanes[lane_name(identity)?]))
+    selected = tuple_items(fields[EPOCH_SELECTION_FIELD].value, 3)?
+    if len(items(selected[SELECTION_FEATURES_PART])?) != 0:
+        return Err("paged epoch header already holds selected features")
+    fields[EPOCH_SELECTION_FIELD] = required_value(b"select", Value.Tuple([
+        selected[SELECTION_COMMAND_PART], selected[SELECTION_PROFILE_PART], Value.List(lanes["featur"]),
+    ]))
+    return Ok((fields, version, true))
 
 
 def epoch_fields(data: bytes) -> Result[tuple[list[ValueField], int], str]:
