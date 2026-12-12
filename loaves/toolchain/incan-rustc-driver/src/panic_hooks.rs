@@ -52,7 +52,7 @@ fn declaration(plan: &Plan, signature: Vec<PlanType>, span: Span) -> Result<Box<
         retained_result_source: -1,
         attributes: Vec::new(),
     };
-    let mut item = crate::declarations::function(plan, &function, span)?;
+    let mut item = crate::declarations::function(plan, &function, None, span)?;
     item.vis = inherited(span);
     let ast::ItemKind::Fn(declaration) = &mut item.kind else {
         return Err(PlanError::Invalid {

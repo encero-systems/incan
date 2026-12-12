@@ -336,6 +336,7 @@ pub(crate) fn resolve_api_alias_target(owning_module: &[String], target_path: &[
 /// Build callable metadata from a checked API function export.
 pub(super) fn callable_from_function(function: &ApiFunction) -> ApiCallableMetadata {
     ApiCallableMetadata {
+        result_dependency: function.result_dependency,
         ownership: function.ownership.clone(),
         name: function.name.clone(),
         anchor: function.anchor.clone(),

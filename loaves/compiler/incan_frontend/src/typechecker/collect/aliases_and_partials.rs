@@ -279,6 +279,7 @@ impl TypeChecker {
             Symbol {
                 name: partial.name.clone(),
                 kind: SymbolKind::Function(FunctionInfo {
+                    result_dependency: Default::default(),
                     params: params.clone(),
                     return_type: return_type.clone(),
                     is_async,

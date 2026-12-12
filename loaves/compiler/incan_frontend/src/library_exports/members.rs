@@ -294,6 +294,7 @@ pub(super) fn is_registry_description_method(info: &MethodInfo) -> bool {
 /// Convert one semantic method entry into the checked export shape.
 pub(super) fn checked_method_from_info(name: &str, info: &MethodInfo) -> CheckedMethod {
     CheckedMethod {
+        read_decorators: info.read_decorators.clone(),
         ownership: None,
         name: name.to_string(),
         canonical: info.identity.clone(),
@@ -340,6 +341,13 @@ pub(super) fn attach_method_defaults(
     let mut used = vec![false; ast_methods.len()];
     let default_context = DefaultPathContext::for_callable_parameters(checker);
     for entry in entries {
+        if let Some(chain) = entry
+            .canonical
+            .as_ref()
+            .and_then(|identity| checker.type_info().declarations.method_read_decorators.get(identity))
+        {
+            entry.read_decorators = chain.clone();
+        }
         let Some(idx) = matching_ast_method_index(entry, ast_methods, &used, checker) else {
             continue;
         };

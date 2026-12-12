@@ -207,6 +207,7 @@ fn ordinary_refusals(
                 intrinsics,
                 &[],
                 DecoratorFrame::Normal,
+                &[],
             );
             match lowered {
                 Ok((function, runtime, pending, synthesized)) => {

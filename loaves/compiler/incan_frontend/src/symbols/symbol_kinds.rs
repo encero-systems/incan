@@ -114,6 +114,9 @@ pub struct StaticInfo {
 /// Function information
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct FunctionInfo {
+    /// Checked input dependency of a returned callable.
+    #[serde(skip_serializing_if = "incan_semantics_core::body_ir::CallableResultDependency::is_unknown")]
+    pub result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
     pub params: Vec<CallableParam>,
     pub return_type: ResolvedType,
     pub is_async: bool,
@@ -183,6 +186,40 @@ impl PartialEq for CallableParam {
 }
 
 impl Eq for CallableParam {}
+
+/// Render checked parameter labels and their caller-facing list, including separator tokens between labels.
+pub(crate) fn render_callable_parameters(
+    parameters: &[CallableParam],
+    mut display_type: impl FnMut(&ResolvedType) -> String,
+) -> (String, Vec<String>) {
+    let labels: Vec<_> = parameters
+        .iter()
+        .map(|parameter| {
+            let prefix = parameter.kind.rest_prefix();
+            let mutable = if parameter.is_mut { "mut " } else { "" };
+            let name = parameter.name().map_or_else(String::new, |name| format!("{name}: "));
+            let ty = display_type(&parameter.ty);
+            let default = if parameter.has_default { " = ..." } else { "" };
+            format!("{mutable}{prefix}{name}{ty}{default}")
+        })
+        .collect();
+    let positional_end = parameters
+        .iter()
+        .rposition(|slot| slot.kind == ParamKind::PositionalOnly);
+    let mut previous = None;
+    let mut entries = Vec::with_capacity(labels.len());
+    for (index, (parameter, label)) in parameters.iter().zip(&labels).enumerate() {
+        if parameter.kind.starts_bare_keyword_group(previous) {
+            entries.push("*");
+        }
+        entries.push(label);
+        if positional_end == Some(index) {
+            entries.push("/");
+        }
+        previous = Some(parameter.kind);
+    }
+    (entries.join(", "), labels)
+}
 
 impl std::hash::Hash for CallableParam {
     /// Hash only callable semantics so an alias spelling cannot create a distinct function type or overload key.

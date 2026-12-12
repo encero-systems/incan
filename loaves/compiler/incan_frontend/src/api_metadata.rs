@@ -207,6 +207,12 @@ impl ApiDeclaration {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiFunction {
+    /// Checked input dependency of a returned callable.
+    #[serde(
+        default,
+        skip_serializing_if = "incan_semantics_core::body_ir::CallableResultDependency::is_unknown"
+    )]
+    pub result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
     /// Explicit checked ownership and result-source metadata, retained through API projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<crate::library_manifest::ownership::OwnershipExport>,
@@ -412,6 +418,9 @@ pub struct ApiPartial {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiMethod {
+    /// Checked read-time applications, using identities from the provider's source scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_decorators: Vec<crate::library_manifest::MethodReadDecoratorExport>,
     /// Explicit checked ownership and result-source metadata, retained through API projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<crate::library_manifest::ownership::OwnershipExport>,
@@ -464,6 +473,12 @@ pub struct ApiProjectedFunction {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiCallableMetadata {
+    /// Checked input dependency of a returned callable.
+    #[serde(
+        default,
+        skip_serializing_if = "incan_semantics_core::body_ir::CallableResultDependency::is_unknown"
+    )]
+    pub result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
     /// Explicit checked ownership and result-source metadata, retained through API projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<crate::library_manifest::ownership::OwnershipExport>,

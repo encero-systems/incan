@@ -93,6 +93,7 @@ impl RecordSpellings {
             TypeRef::Function { params, return_type } => {
                 params.iter().all(|param| self.take(param)) && self.take(return_type)
             }
+            TypeRef::SignatureParam { inner, .. } => self.take(inner),
             TypeRef::TypeParam { .. } => true,
             _ => false,
         }

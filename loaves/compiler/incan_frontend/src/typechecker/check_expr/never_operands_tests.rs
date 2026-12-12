@@ -55,7 +55,7 @@ fn checked_type(source: &str, at: &str) -> Result<ResolvedType, Box<dyn std::err
 /// A function `run` with the body `lines` (each indented once), beside the import of `stop`.
 fn in_function(lines: &str) -> String {
     format!(
-        "from rust::demo import stop\n\n\ndef run(flag: bool, items: list[int], held: (int) -> int) -> None:\n{lines}\n"
+        "from rust::demo import stop\n\n\ndef run(flag: bool, items: list[int], held: Callable[(int) -> int]) -> None:\n{lines}\n"
     )
 }
 

@@ -110,7 +110,8 @@ pub def ensure_directory(path: Path) -> Result[None, StoreError]:
 pub def sync_file(path: Path) -> Result[None, StoreError]:
     """Order one staged object's contents through its placement."""
     clock = begin_work()
-    result = path.store_sync_ordered().map_err((error) => failure(StoreFailure.Io, path.value, error.message()))
+    location = path.value
+    result = path.store_sync_ordered().map_err((error) => failure(StoreFailure.Io, location, error.message()))
     record_work(Operation.StoreFileSync, path.value, clock)
     return result
 
@@ -213,7 +214,8 @@ pub def publication_boundary(name: str) -> None:
 pub def sync_directory(path: Path) -> Result[None, StoreError]:
     """Order directory entries through the placement, separately from record encoding and locks."""
     clock = begin_work()
-    result = path.store_sync_ordered().map_err((error) => failure(StoreFailure.Io, path.value, error.message()))
+    location = path.value
+    result = path.store_sync_ordered().map_err((error) => failure(StoreFailure.Io, location, error.message()))
     record_work(Operation.StoreDirectorySync, path.value, clock)
     return result
 

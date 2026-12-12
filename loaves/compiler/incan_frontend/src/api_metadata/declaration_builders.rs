@@ -99,6 +99,7 @@ pub(super) fn api_function(
 ) -> ApiFunction {
     let docstring = function_docstring(&function.body);
     let mut callable = ApiCallableMetadata {
+        result_dependency: export.result_dependency,
         ownership: checked_api_ownership(export.ownership.as_ref(), checker),
         name: export.name.clone(),
         anchor: anchor(module_path, &export.name, span),
@@ -114,6 +115,7 @@ pub(super) fn api_function(
         &mut callable.return_type,
     );
     ApiFunction {
+        result_dependency: callable.result_dependency,
         ownership: callable.ownership.clone(),
         name: callable.name.clone(),
         anchor: callable.anchor.clone(),

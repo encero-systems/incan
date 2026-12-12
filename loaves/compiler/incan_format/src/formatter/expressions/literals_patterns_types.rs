@@ -393,15 +393,43 @@ impl Formatter {
                 self.writer.write("]");
             }
             Type::Function(params, return_type) => {
+                let positional_end = params.iter().rposition(|entry| {
+                    entry.node.signature_parameter_kind() == incan_syntax::ast::ParamKind::PositionalOnly
+                });
+                let mut previous = None;
                 self.writer.write("(");
                 for (i, p) in params.iter().enumerate() {
                     if i > 0 {
                         self.writer.write(", ");
                     }
+                    let kind = p.node.signature_parameter_kind();
+                    if kind.starts_bare_keyword_group(previous) {
+                        self.writer.write("*, ");
+                    }
                     self.format_type(&p.node);
+                    if positional_end == Some(i) {
+                        self.writer.write(", /");
+                    }
+                    previous = Some(kind);
                 }
                 self.writer.write(") -> ");
                 self.format_type(&return_type.node);
+            }
+            Type::AsyncFunction(signature) => {
+                self.writer.write("async ");
+                self.format_type(&signature.node);
+            }
+            Type::SignatureParameter(parameter) => {
+                if parameter.is_mut {
+                    self.writer.write("mut ");
+                }
+                self.writer.write(parameter.kind.rest_prefix());
+                self.writer.write(&parameter.name);
+                self.writer.write(": ");
+                self.format_type(&parameter.ty.node);
+                if parameter.omittable {
+                    self.writer.write(" = ...");
+                }
             }
             Type::Ref(inner) => {
                 self.writer.write("&");

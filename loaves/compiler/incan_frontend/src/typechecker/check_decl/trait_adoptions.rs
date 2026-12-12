@@ -7,6 +7,7 @@ use super::{
     TypeInfo, decorators, errors, magic_methods, register_binding, substitute_method_info, substitute_property_info,
     substitute_resolved_type, type_param_subst_map,
 };
+use incan_lang::lang::callables;
 
 impl TypeChecker {
     /// Replace every nested `Self` occurrence in an annotation with the concrete owner type used for this method body.
@@ -247,9 +248,8 @@ impl TypeChecker {
             parts.push(recv.to_string());
         }
         for param in &m.params {
-            if let Some(name) = param.name() {
-                parts.push(format!("{name}: {}", self.diagnostic_type(&param.ty)));
-            }
+            let name = param.name().unwrap_or("_");
+            parts.push(format!("{name}: {}", self.diagnostic_type(&param.ty)));
         }
         let async_kw = if m.is_async { "async " } else { "" };
         format!(
@@ -262,6 +262,21 @@ impl TypeChecker {
 
     /// Return whether two method signatures are compatible.
     pub(in crate::typechecker) fn method_sigs_compatible(&self, expected: &MethodInfo, found: &MethodInfo) -> bool {
+        if expected
+            .identity
+            .as_ref()
+            .is_some_and(|identity| self.derived_callable_slot(identity))
+        {
+            return found.receiver.is_some()
+                && !found.is_async
+                && found.type_params.is_empty()
+                && self.callable_signature_covers(
+                    &found.params,
+                    &found.return_type,
+                    &expected.params,
+                    &expected.return_type,
+                );
+        }
         if expected.receiver != found.receiver {
             return false;
         }
@@ -300,15 +315,23 @@ impl TypeChecker {
             return false;
         }
 
+        if left
+            .params
+            .iter()
+            .chain(&right.params)
+            .any(|parameter| parameter.kind == ParamKind::KeywordOnly && !parameter.has_default)
+        {
+            return false;
+        }
         let left_normal = left
             .params
             .iter()
-            .filter(|param| param.kind == ParamKind::Normal)
+            .filter(|param| param.kind.accepts_position())
             .collect::<Vec<_>>();
         let right_normal = right
             .params
             .iter()
-            .filter(|param| param.kind == ParamKind::Normal)
+            .filter(|param| param.kind.accepts_position())
             .collect::<Vec<_>>();
         let left_required = left_normal.iter().filter(|param| !param.has_default).count();
         let right_required = right_normal.iter().filter(|param| !param.has_default).count();
@@ -472,6 +495,13 @@ impl TypeChecker {
     ) -> Option<(TraitInfo, Vec<ResolvedType>)> {
         let trait_name = bound.name.as_str();
         let trait_info = self.lookup_trait_info(trait_name)?.clone();
+        if self.is_written_callable_bound(trait_name, bound) {
+            let args = self.resolve_trait_application_arguments(trait_name, bound, adoption_span);
+            let [ResolvedType::Function(..)] = args.as_slice() else {
+                return None;
+            };
+            return Some((trait_info, args));
+        }
         if bound.type_args.is_empty() {
             return Some((trait_info, Vec::new()));
         }
@@ -579,11 +609,12 @@ impl TypeChecker {
             let Some(trait_identity) = self.body_ir_trait_adoption_identity(adoption) else {
                 continue;
             };
+            let methods = self.body_ir_adoption_method_identities(adoption);
             let fact = super::type_info::BodyIrCheckedTraitAdoption {
                 fields: self.body_ir_required_fields(owner, adoption, &trait_identity),
                 trait_identity,
                 arguments: adoption.args.clone(),
-                methods: self.body_ir_adoption_method_identities(adoption),
+                methods,
                 span: adoption.span,
             };
             if !retained.contains(&fact) {
@@ -644,6 +675,10 @@ impl TypeChecker {
         &self,
         adoption: &ResolvedTraitAdoption,
     ) -> Option<Vec<CanonicalSymbolId>> {
+        if let Some(method) = self.derive_callable_slot(&adoption.name, &adoption.args, adoption.module_path.as_deref())
+        {
+            return Some(vec![method.info.identity?]);
+        }
         let mut identities = adoption
             .info
             .methods
@@ -758,6 +793,9 @@ impl TypeChecker {
             return;
         }
 
+        if let Some(method) = self.derive_callable_slot(trait_name, trait_args, origin_module_path) {
+            out.push(method);
+        }
         for (method_name, method_info) in &trait_info.methods {
             out.push(TraitMethodEntry {
                 method_name: method_name.clone(),
@@ -783,6 +821,83 @@ impl TypeChecker {
                 out,
             );
         }
+    }
+
+    /// Project the authenticated standard trait application to its one checker-defined member.
+    pub(in crate::typechecker) fn derive_callable_slot(
+        &self,
+        trait_name: &str,
+        args: &[ResolvedType],
+        module_path: Option<&[String]>,
+    ) -> Option<TraitMethodEntry> {
+        let [ResolvedType::Function(params, result)] = args else {
+            return None;
+        };
+        let owner = self
+            .symbols
+            .module_type_identity(trait_name)
+            .cloned()
+            .or_else(|| {
+                let (path, name) = self.resolve_bound_trait_path(trait_name)?;
+                self.package_trait_declaration(module_path.unwrap_or(&path), &name)
+            })
+            .or_else(|| {
+                let module_path = module_path.filter(|path| callables::module_path_matches(path))?;
+                self.package_trait_declaration(module_path, callables::NAME)
+            })?;
+        if owner.kind != SemanticSourceTargetKind::Trait
+            || owner.declaration_name != callables::NAME
+            || !self
+                .standard_declaring_module(&owner)
+                .is_some_and(|path| callables::module_path_matches(&path))
+        {
+            return None;
+        }
+        let method_name = callables::METHOD_NAME;
+        let identity = Self::synthetic_member_identity(&owner, method_name, SemanticSourceTargetKind::Method);
+        Some(TraitMethodEntry {
+            method_name: method_name.to_owned(),
+            origin_trait: trait_name.to_owned(),
+            origin_type_args: args.to_vec(),
+            origin_module_path: self.standard_declaring_module(&owner),
+            implementation_type_params: Vec::new(),
+            info: MethodInfo {
+                read_decorators: Vec::new(),
+                identity: Some(identity),
+                scope: crate::symbols::MethodScope::Public,
+                owner: None,
+                type_params: Vec::new(),
+                type_param_bounds: HashMap::new(),
+                type_param_bound_details: HashMap::new(),
+                trait_target: None,
+                receiver: Some(Receiver::Immutable),
+                params: params.clone(),
+                return_type: result.as_ref().clone(),
+                is_async: false,
+                has_body: false,
+                alias_of: None,
+                made_private: None,
+            },
+        })
+    }
+
+    /// Identify the generated method through its canonical standard owner scope.
+    pub(super) fn derived_callable_slot(&self, identity: &CanonicalSymbolId) -> bool {
+        let Some(path) = self.standard_declaring_module(identity) else {
+            return false;
+        };
+        if !callables::module_path_matches(&path) {
+            return false;
+        }
+        let derived = |owner: &CanonicalSymbolId| {
+            Self::synthetic_member_identity(owner, callables::METHOD_NAME, SemanticSourceTargetKind::Method)
+                == *identity
+        };
+        self.symbols.module_type_identity(callables::NAME).is_some_and(derived)
+            || self
+                .package_trait_declaration(&path, callables::NAME)
+                .as_ref()
+                .is_some_and(derived)
     }
 
     /// Return the declaration a supertrait name gives method lookup: its visible or semantic declaration, or, when

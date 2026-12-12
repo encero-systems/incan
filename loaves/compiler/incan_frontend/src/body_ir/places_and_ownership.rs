@@ -362,6 +362,37 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
     }
 
+    /// Release initialized source storage at the checked end of its dependent uses. Scope drops still cover
+    /// paths that leave before this boundary. A non-owning alias has no independent storage to release.
+    pub(super) fn insert_dependent_storage_drops(
+        &self,
+        stmts: &mut Vec<bir::Statement>,
+        scope: bir::ScopeId,
+        span: HirSourceSpan,
+        before: bool,
+    ) {
+        let Ok(Some(proof)) = &self.input_body else {
+            return;
+        };
+        let mut ending = proof
+            .storage_ends(span, before)
+            .into_iter()
+            .filter_map(|identity| self.identity_bindings.get(identity).copied())
+            .filter(|local| {
+                let declared = self.locals[local.index()].scope;
+                std::iter::successors(Some(scope), |scope| {
+                    self.scopes.iter().find(|info| info.id == *scope)?.parent
+                })
+                .any(|scope| scope == declared)
+            })
+            .collect::<Vec<_>>();
+        ending.sort_unstable_by(|left, right| right.cmp(left));
+        stmts.extend(ending.into_iter().map(|local| bir::Statement {
+            kind: bir::StatementKind::Drop { local },
+            span,
+        }));
+    }
+
     /// Push a [`bir::StatementKind::Unsupported`] statement carrying a short diagnostic `description`, so an
     /// unmodeled source construct still leaves a total, structurally valid statement rather than being dropped.
     pub(super) fn push_unsupported_stmt(

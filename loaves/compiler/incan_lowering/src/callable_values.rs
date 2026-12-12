@@ -1,14 +1,15 @@
 //! Calls through a held function item, pointer or closure, directly or through a standard callable bound.
 
 use incan_mir_plan_native::{
-    CalleeKind, Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign,
+    CalleeKind, Constant, Function, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind,
+    assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, LocalCallableTarget, MethodTarget, Operand as SourceOperand, OwnershipFact,
-    Place as SourcePlace, PlaceOperand,
+    ArgumentBinding, ArgumentElement, BodyIrModule, LocalCallableTarget, MethodTarget, Operand as SourceOperand,
+    OwnershipFact, Place as SourcePlace, PlaceOperand,
 };
 
-use crate::call_arguments::{SlotPolicy, ordered_slot_operands};
+use crate::call_arguments::{SlotPolicy, has_defaulted_slots, ordered_slot_operands};
 use crate::callable_calls::lower_callable_result;
 use crate::checked_values::{partial_flags, place_read, scalar_place};
 use crate::closure_lifting::synthesize;
@@ -21,10 +22,12 @@ use crate::frame::{
     Builder, drop_owned, external_call, forget_owned, literal, place_type, read_place, retain_invocation_loan,
     temporary, terminate_call, track_rvalue_moves, value_type,
 };
+use crate::function_items::item_default_arguments;
 use crate::list_methods::call_destination;
 use crate::list_values::value_operand;
-use crate::method_calls::is_std_primitives_method;
+use crate::method_calls::{is_std_primitives_method, nominal_owner};
 use crate::partial_callables::partial_call_operands;
+use crate::plan_indices::table_position;
 use crate::text_plan::owned_literal;
 use sha2::{Digest, Sha256};
 
@@ -34,13 +37,21 @@ const WRITE_REGISTRATION: &str = "incan_native_runtime::write_static_bool_in_uni
 
 /// Call an admitted function item or pointer; closure environments retain a distinct named refusal.
 pub fn lower_callable_value(
+    module: &BodyIrModule,
     builder: &mut Builder,
     target: &LocalCallableTarget,
     arguments: &[ArgumentElement],
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    if target.operand.place.projection.is_empty()
+        && let Some(local) = target.operand.place.local_id()
+        && let PlanType::Model(owner, _) = builder.locals[table_position(builder.plan_local(local))].ty
+    {
+        return call_retained_adopter(module, builder, target, owner, arguments, destination, span);
+    }
     call_callable_place(
+        module,
         builder,
         &target.operand,
         &target.binding,
@@ -51,12 +62,68 @@ pub fn lower_callable_value(
     )
 }
 
+/// Invoke a statically retained adopter through the exact method selected by its checked adoption.
+fn call_retained_adopter(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    target: &LocalCallableTarget,
+    owner: i64,
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let (method, signature, mutable) = crate::callable_methods::callable_methods(
+        builder.constructors(),
+        module,
+        table_position(owner),
+        &builder.intrinsics,
+        &builder.unions,
+    )?;
+    let (result, inputs) = signature
+        .split_last()
+        .ok_or("missing retained callable adopter signature")?;
+    let receiver = scalar_place(builder, &target.operand.place, span)?;
+    let ty = place_type(&builder.locals, &receiver);
+    let (receiver_type, borrow) = if mutable {
+        (
+            crate::layout_types::mutable_receiver_type(ty)?,
+            RvalueKind::MutBorrow(receiver),
+        )
+    } else {
+        (
+            crate::layout_types::shared_receiver_type(ty)?,
+            RvalueKind::Borrow(receiver),
+        )
+    };
+    let reference = temporary(builder, receiver_type, span);
+    builder.emit(plan_assign(reference.clone(), borrow, span));
+    let mut operands = vec![read_place(reference, mutable, span)];
+    operands.extend(ordered_slot_operands(
+        builder,
+        &target.binding,
+        arguments,
+        inputs,
+        span,
+        &SlotPolicy::default(),
+    )?);
+    let output = call_destination(builder, destination, result.clone(), span)?;
+    lower_callable_result(
+        builder,
+        CalleeKind::Planned(method),
+        operands,
+        output,
+        result.clone(),
+        span,
+    )
+}
+
 /// Call a function or closure received through a standard callable bound, as legacy calls its `Fn` value.
 ///
 /// The checker selects the callable trait's `__call__` for `func(value)` on a type parameter bounded by it; a closed
 /// instance holding a function item, pointer or closure calls that value with the remaining arguments. Any other
 /// receiver, a nominal callable object included, keeps its ordinary method dispatch.
 pub fn lower_callable_bound_call(
+    module: &BodyIrModule,
     builder: &mut Builder,
     target: &MethodTarget,
     arguments: &[ArgumentElement],
@@ -73,14 +140,41 @@ pub fn lower_callable_bound_call(
     if callable_signature(&place_type(&builder.locals, &held)).is_err() {
         return Ok(false);
     }
-    call_callable_place(builder, read, &target.binding, arguments, 1, destination, span)?;
+    call_callable_place(module, builder, read, &target.binding, arguments, 1, destination, span)?;
     Ok(true)
+}
+
+/// Keep an owned nominal alive until its checked hook finishes, then let its caller discharge the ownership.
+/// Function values and closure environments use their own checked move path.
+pub fn consumed_nominal_callable(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    target: &MethodTarget,
+    arguments: &[ArgumentElement],
+    span: &SourceSpan,
+) -> Result<Option<i64>, String> {
+    let Some(SourceOperand::Place(read)) = arguments.first().and_then(ArgumentElement::as_one) else {
+        return Ok(None);
+    };
+    if read.fact != OwnershipFact::Move || !read.last_use || target.callable_trait_owner().is_none() {
+        return Ok(None);
+    }
+    let receiver = scalar_place(builder, &read.place, span)?;
+    if nominal_owner(module, &place_type(&builder.locals, &receiver)).is_none() {
+        return Ok(None);
+    }
+    if receiver.projection != incan_mir_plan_native::Projection::Whole || !builder.owned.contains(&receiver.local) {
+        return Err("unsupported Body IR consuming nominal callable without whole owned storage".into());
+    }
+    Ok(Some(receiver.local))
 }
 
 /// Call the function item, pointer or closure a local holds, binding the arguments from position `first` on.
 ///
 /// A direct call passes every argument; a call through a callable bound's method passes the receiver first.
-pub fn call_callable_place(
+#[allow(clippy::too_many_arguments)]
+fn call_callable_place(
+    module: &BodyIrModule,
     builder: &mut Builder,
     held: &PlaceOperand,
     binding: &ArgumentBinding,
@@ -89,7 +183,13 @@ pub fn call_callable_place(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let callable = scalar_place(builder, &held.place, span)?;
+    let indexed = crate::element_places::is_element_place(builder, &held.place)?;
+    let callable = if indexed && held.fact == OwnershipFact::MutBorrow {
+        let borrowed = crate::element_borrows::mutable_element_place(builder, &held.place, span)?;
+        crate::scalar_reads::scalar_storage_place(&builder.locals, &builder.reference_values, borrowed)?
+    } else {
+        scalar_place(builder, &held.place, span)?
+    };
     let signature = callable_signature(&place_type(&builder.locals, &callable))?;
     let Some(result) = signature.last().cloned() else {
         return Err("invalid Body IR callable signature without return type".into());
@@ -104,11 +204,17 @@ pub fn call_callable_place(
         }
         None => {
             let parameters = &signature[..signature.len() - 1];
-            let policy = SlotPolicy {
-                offset: first,
-                ..SlotPolicy::default()
-            };
-            ordered_slot_operands(builder, binding, arguments, parameters, span, &policy)?
+            if has_defaulted_slots(binding)
+                && let PlanType::FunctionItem(item, _) = place_type(&builder.locals, &callable)
+            {
+                item_default_arguments(module, builder, &item, binding, &arguments[first..], parameters, span)?
+            } else {
+                let policy = SlotPolicy {
+                    offset: first,
+                    ..SlotPolicy::default()
+                };
+                ordered_slot_operands(builder, binding, arguments, parameters, span, &policy)?
+            }
         }
     };
     let output = match destination {
@@ -125,7 +231,7 @@ pub fn call_callable_place(
         PlanType::Closure(_) | PlanType::ClosureRef(_) | PlanType::BorrowingClosureRef(_) => {
             return call_closure(builder, callable, &signature, operands, output, span);
         }
-        PlanType::BorrowingClosure(_) | PlanType::ExclusiveClosure(_) => {
+        PlanType::BorrowingClosure(_) | PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_) => {
             let local = callable.local;
             call_closure(builder, callable, &signature, operands, output, span)?;
             if held.last_use && local > builder.parameter_count && builder.closure_releases_only_storage(local) {
@@ -135,7 +241,13 @@ pub fn call_callable_place(
         }
         _ => {}
     }
-    let value = place_read(builder, &held.place, held.fact, span)?;
+    // An exclusive invocation permission also permits invoking a read-only function pointer or item.
+    let fact = if held.fact == OwnershipFact::MutBorrow && callable_copy_type(&place_type(&builder.locals, &callable)) {
+        OwnershipFact::Borrow
+    } else {
+        held.fact
+    };
+    let value = place_read(builder, &held.place, fact, span)?;
     lower_callable_result(builder, CalleeKind::Value(value), operands, output, result, span)
 }
 
@@ -174,7 +286,12 @@ pub fn call_closure(
         PlanType::BorrowingClosure(_) | PlanType::BorrowingClosureRef(_) => {
             CalleeKind::CallBorrowingClosure(signature.to_vec())
         }
-        PlanType::ExclusiveClosure(_) => CalleeKind::CallExclusiveClosure(signature.to_vec()),
+        PlanType::ExclusiveClosure(_) | PlanType::ExclusiveClosureRef(_) => {
+            CalleeKind::CallExclusiveClosure(signature.to_vec())
+        }
+        PlanType::LendingClosure(_) | PlanType::LendingClosureRef(_) => {
+            CalleeKind::CallLendingClosure(signature.to_vec())
+        }
         _ => CalleeKind::CallClosure(signature.to_vec()),
     };
     let receiver = callable_object(builder, callable, signature, span)?;
@@ -212,12 +329,19 @@ pub fn callable_object(
 ) -> Result<Operand, String> {
     let view_type = match place_type(&builder.locals, &callable) {
         PlanType::ClosureRef(_) | PlanType::BorrowingClosureRef(_) => return Ok(read_place(callable, false, span)),
+        PlanType::ExclusiveClosureRef(_) | PlanType::LendingClosureRef(_) => {
+            return Ok(read_place(callable, true, span));
+        }
         PlanType::Closure(_) => PlanType::ClosureRef(signature.to_vec()),
         PlanType::BorrowingClosure(_) => PlanType::BorrowingClosureRef(signature.to_vec()),
         PlanType::ExclusiveClosure(_) => PlanType::ExclusiveClosureRef(signature.to_vec()),
+        PlanType::LendingClosure(_) => PlanType::LendingClosureRef(signature.to_vec()),
         _ => return Err("unsupported Body IR callable without an object representation".into()),
     };
-    let exclusive = matches!(&view_type, PlanType::ExclusiveClosureRef(_));
+    let exclusive = matches!(
+        &view_type,
+        PlanType::ExclusiveClosureRef(_) | PlanType::LendingClosureRef(_)
+    );
     let view = temporary(builder, view_type, span);
     builder.emit(plan_assign(view.clone(), RvalueKind::ClosureObject(callable), span));
     Ok(read_place(view, exclusive, span))
@@ -360,13 +484,21 @@ fn callable_address(builder: &mut Builder, value: Operand, span: &SourceSpan) ->
     Ok(read_place(address, false, span))
 }
 
-/// Adapt a callable to the parameter's shared view or call-owned lending envelope.
-pub fn callable_argument(
+/// The receiving parameter's invocation ABI. Only stored views require the SDK auto-trait contract.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallableArgumentMode {
+    Shared,
+    Exclusive,
+    Lending,
+}
+
+/// Adapt a callable to the parameter's shared view or its exact call-owned envelope.
+pub(crate) fn callable_argument(
     builder: &mut Builder,
     value: &SourceOperand,
     signature: &[PlanType],
     span: &SourceSpan,
-    borrowing: bool,
+    mode: CallableArgumentMode,
 ) -> Result<Operand, String> {
     let SourceOperand::Place(read) = value else {
         return Err("unsupported Body IR constant passed to a closure-holding parameter".into());
@@ -376,29 +508,52 @@ pub fn callable_argument(
         return Err("unsupported Body IR partial passed to a closure-holding parameter".into());
     }
     let source = place_type(&builder.locals, &place);
-    if callable_signature(&source)? != signature {
+    if matches!(source, PlanType::Model(..)) {
+        let value = value_operand(builder, value, span)?;
+        let boxed = owned_callable_value(builder, value, signature, span)?;
+        let incan_mir_plan_native::OperandKind::Move(owner) = boxed.kind else {
+            return Err("invalid Body IR borrowed callable argument without an owned adapter".into());
+        };
+        return if mode != CallableArgumentMode::Shared {
+            borrowed_callable_argument(builder, owner, signature, mode, span)
+        } else {
+            callable_object(builder, owner, signature, span)
+        };
+    }
+    let adapter = if let PlanType::FunctionItem(name, inputs_and_result) = &source {
+        crate::callable_optionals::adapt_named_item(builder, name, inputs_and_result, signature, false, span)?
+    } else {
+        None
+    };
+    if adapter.is_none() && callable_signature(&source)? != signature {
         return Err("invalid Body IR callable argument signature".into());
     }
     let drop_after_call = read.last_use
         && read.place.projection.is_empty()
         && place.local > builder.parameter_count
         && builder.closure_releases_only_storage(place.local);
-    let owner = match source {
-        PlanType::FunctionItem(..) => {
+    let owner = match (adapter, source) {
+        (Some(adapted), _) => {
+            let incan_mir_plan_native::OperandKind::Move(owner) = adapted.kind else {
+                return Err("invalid Body IR callable adapter without an owned environment".into());
+            };
+            owner
+        }
+        (None, PlanType::FunctionItem(..)) => {
             let pointer = temporary(builder, PlanType::FunctionPointer(signature.to_vec()), span);
             builder.emit(plan_assign(
                 pointer.clone(),
                 RvalueKind::ReifyFunction(read_place(place, false, span)),
                 span,
             ));
-            pointer_callable_owner(builder, pointer, signature, span)?
+            pointer_callable_owner(builder, pointer, signature, false, span)?
         }
-        PlanType::FunctionPointer(_) => pointer_callable_owner(builder, place, signature, span)?,
+        (None, PlanType::FunctionPointer(_)) => pointer_callable_owner(builder, place, signature, false, span)?,
         _ => place,
     };
-    if borrowing {
+    if mode != CallableArgumentMode::Shared {
         let local = owner.local;
-        let envelope = borrowed_callable_argument(builder, owner, signature, span)?;
+        let envelope = borrowed_callable_argument(builder, owner, signature, mode, span)?;
         if drop_after_call {
             retain_invocation_loan(builder, local, &envelope);
         }
@@ -412,6 +567,7 @@ fn pointer_callable_owner(
     builder: &mut Builder,
     pointer: Place,
     signature: &[PlanType],
+    exclusive: bool,
     span: &SourceSpan,
 ) -> Result<Place, String> {
     closure_arguments(signature)?;
@@ -430,10 +586,10 @@ fn pointer_callable_owner(
             span,
             false,
             false,
-            false,
+            exclusive,
         ),
     );
-    let boxed = temporary(builder, PlanType::Closure(signature.to_vec()), span);
+    let boxed = temporary(builder, callable_storage(signature, exclusive), span);
     terminate_call(
         builder,
         CalleeKind::Planned(constructor),
@@ -450,6 +606,7 @@ fn borrowed_callable_argument(
     builder: &mut Builder,
     callable: Place,
     signature: &[PlanType],
+    mode: CallableArgumentMode,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
     let source = callable_object(builder, callable, signature, span)?;
@@ -464,7 +621,7 @@ fn borrowed_callable_argument(
         borrowed_callable_forwarder(&name, signature, capture.clone(), span)?,
     );
     let constructor = format!("{name}_new");
-    let environment = closure_constructor(
+    let mut environment = closure_constructor(
         &constructor,
         &name,
         &[capture],
@@ -475,6 +632,9 @@ fn borrowed_callable_argument(
         false,
         true,
     );
+    if mode == CallableArgumentMode::Lending {
+        use_lending_storage(&mut environment, signature);
+    }
     let boxed = temporary(builder, environment.return_type.clone(), span);
     synthesize(builder, environment);
     terminate_call(
@@ -488,6 +648,13 @@ fn borrowed_callable_argument(
     Ok(read_place(boxed, true, span))
 }
 
+/// Keep the same capture frame while selecting the call-only native object instead of a stored SDK view.
+pub(crate) fn use_lending_storage(constructor: &mut Function, signature: &[PlanType]) {
+    let view = PlanType::LendingClosure(signature.to_vec());
+    constructor.locals[0].ty = view.clone();
+    constructor.return_type = view;
+}
+
 /// Retain a function item's forwarding environment at any environment-owning value boundary.
 pub fn owned_callable_value(
     builder: &mut Builder,
@@ -495,12 +662,70 @@ pub fn owned_callable_value(
     signature: &[PlanType],
     span: &SourceSpan,
 ) -> Result<Operand, String> {
+    callable_view_value(builder, value, signature, false, span)
+}
+
+/// Transfer a checked callable into an erased value with the destination's receiver and exact signature.
+pub fn callable_view_value(
+    builder: &mut Builder,
+    value: Operand,
+    signature: &[PlanType],
+    exclusive: bool,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
     let source = value_type(builder, &value)?;
-    if source == PlanType::Closure(signature.to_vec()) {
+    let target = callable_storage(signature, exclusive);
+    if source == target {
         return Ok(value);
     }
+    if matches!(source, PlanType::Model(..)) {
+        return boxed_callable_adopter(builder, value, source, target, span);
+    }
+    if exclusive && matches!(&source, PlanType::Closure(held) if held == signature) {
+        return unsize_callable(builder, value, source, target, span);
+    }
+    let (value, source) = if matches!(&source, PlanType::FunctionItem(_, inputs) if inputs != signature) {
+        let value = crate::slice_inputs::vector_input_item(
+            builder,
+            value,
+            &PlanType::FunctionPointer(signature.to_vec()),
+            span,
+        )?;
+        let source = value_type(builder, &value)?;
+        (value, source)
+    } else {
+        (value, source)
+    };
+    if let PlanType::FunctionItem(name, inputs_and_result) = &source
+        && let Some(adapted) =
+            crate::callable_optionals::adapt_named_item(builder, name, inputs_and_result, signature, exclusive, span)?
+    {
+        return Ok(adapted);
+    }
+    if let PlanType::FunctionItem(name, inputs_and_result) = &source
+        && inputs_and_result == signature
+        && !builder.externals.iter().any(|declaration| declaration.path == *name)
+    {
+        let constructor = format!("__incan_item_closure_{}_{}", builder.name, builder.synthesized.len());
+        synthesize(
+            builder,
+            closure_constructor(&constructor, name, &[], signature, false, span, false, false, exclusive),
+        );
+        let boxed = temporary(builder, target, span);
+        terminate_call(
+            builder,
+            CalleeKind::Planned(constructor),
+            Vec::new(),
+            boxed.clone(),
+            span,
+        );
+        builder.owned.push(boxed.local);
+        return Ok(read_place(boxed, true, span));
+    }
     if !callable_copy_type(&source) || callable_signature(&source)? != signature {
-        return Err("unsupported Body IR callable ownership conversion".into());
+        return Err(format!(
+            "unsupported Body IR callable ownership conversion from {source:?} to {target:?}"
+        ));
     }
     let pointer = temporary(builder, PlanType::FunctionPointer(signature.to_vec()), span);
     let operation = match source {
@@ -508,8 +733,57 @@ pub fn owned_callable_value(
         _ => RvalueKind::Use(value),
     };
     builder.emit(plan_assign(pointer.clone(), operation, span));
-    let boxed = pointer_callable_owner(builder, pointer, signature, span)?;
+    let boxed = pointer_callable_owner(builder, pointer, signature, exclusive, span)?;
     Ok(read_place(boxed, true, span))
+}
+
+/// Keep the same environment layout family when the checked destination changes its invocation access.
+pub(crate) fn callable_storage(signature: &[PlanType], exclusive: bool) -> PlanType {
+    if exclusive {
+        PlanType::ExclusiveClosure(signature.to_vec())
+    } else {
+        PlanType::Closure(signature.to_vec())
+    }
+}
+
+/// Transfer the adopter into the callable view without copying its state or allocating a forwarding environment.
+/// The driver checks that the nominal's native callable implementation satisfies this exact object ABI.
+fn boxed_callable_adopter(
+    builder: &mut Builder,
+    value: Operand,
+    carrier: PlanType,
+    view: PlanType,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let boxed = PlanType::Boxed(vec![carrier.clone()]);
+    let owner = temporary(builder, boxed.clone(), span);
+    crate::calls::instantiated_external_call(
+        builder,
+        "std::boxed::Box::new",
+        vec![carrier.clone()],
+        vec![carrier],
+        boxed.clone(),
+        vec![value],
+        owner.clone(),
+        span,
+    )?;
+    unsize_callable(builder, read_place(owner, true, span), boxed, view, span)
+}
+
+/// Move the box into a view, retaining its one environment allocation.
+fn unsize_callable(
+    builder: &mut Builder,
+    operand: Operand,
+    source: PlanType,
+    target: PlanType,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let destination = temporary(builder, target.clone(), span);
+    crate::frame::forget_moved_arguments(builder, std::slice::from_ref(&operand));
+    let conversion = RvalueKind::UnsizeTraitObject(operand, source, target);
+    builder.emit(plan_assign(destination.clone(), conversion, span));
+    builder.owned.push(destination.local);
+    Ok(read_place(destination, true, span))
 }
 
 /// Read a shared closure view, or clone the environment it borrows into a new owned closure.

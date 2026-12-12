@@ -246,7 +246,7 @@ impl TypeChecker {
     /// Inside its declaration a type parameter is one type the declaration does not choose, so a value of it is not a
     /// value of a concrete type: `return x` from `def f[T](x: T) -> int` is refused, as rustc refuses it.
     /// A bound makes it a value of a trait the bound implies (`T with Shape` where a `Shape` is expected). A
-    /// `CallableN` bound does not make it a function value, since an adopting model meets the bound too; a bound on
+    /// `Callable` bound does not make it a function value, since an adopting model meets the bound too; a bound on
     /// a trait the checker cannot see (a Rust `Fn` marker) may, and is left to the Rust compiler. A union takes the
     /// value when one member does, an `Option` when its payload does, and a borrow when the borrowed type does. A
     /// destination still to be inferred (a callee's type parameter, a placeholder of no enclosing declaration),
@@ -711,6 +711,9 @@ impl TypeChecker {
 
     /// Compare tuples, generic instances and callable signatures, then apply the existing permissive Rust boundary.
     pub(super) fn types_compatible_structural_values(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
+        if let Some(compatible) = self.callable_value_type_compatible(actual, expected) {
+            return compatible;
+        }
         match (actual, expected) {
             // Treat `Tuple` as both:
             // - a concrete tuple type: `Tuple[T1, T2, ...]`

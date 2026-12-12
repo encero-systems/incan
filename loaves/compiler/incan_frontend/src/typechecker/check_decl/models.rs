@@ -75,7 +75,7 @@ impl TypeChecker {
         self.enter_owner_bound_scope(&model.type_params);
         self.refuse_unsupported_callable_markers(
             &model.type_params,
-            CallableMarkerOwner::Nominal {
+            CallableMarkerOwner {
                 kind: "model",
                 name: &model.name,
             },
@@ -288,8 +288,20 @@ impl TypeChecker {
             if let Some(default) = &field.node.default {
                 let field_ty = self.resolve_stored_type_checked(&field.node.ty);
                 self.check_work.field_defaults += 1;
-                let default_ty = self.check_expr_with_expected(default, Some(&field_ty));
-                if !self.types_compatible(&default_ty, &field_ty)
+                let identity = self.symbols.member_declaration_identity(
+                    &field.node.name,
+                    incan_semantics_core::SemanticSourceTargetKind::Field,
+                    field.span,
+                );
+                let (default_ty, collection) =
+                    self.check_stored_collection_value(default, Some(&field_ty), |checker| {
+                        checker.check_expr_with_expected(default, Some(&field_ty))
+                    });
+                self.attach_stored_collection(collection, Some(&identity), &model.name);
+                let accepted_callable =
+                    self.check_stored_callable_field(default, &default_ty, &field_ty, &identity, &model.name);
+                if !accepted_callable
+                    && !self.types_compatible(&default_ty, &field_ty)
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default.span)
                 {
                     self.errors.push(errors::type_mismatch(

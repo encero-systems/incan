@@ -193,9 +193,9 @@ impl<'a> PublicationAudit<'a> {
 
     /// Admit concrete types and declared binders, retaining the canonical declaration behind each named type.
     ///
-    /// Native unsized `str` and slice referents, and checked awaitable outputs, retain structural identity rather than
-    /// a source nominal declaration. References may cross the body boundary; lowering still rejects unsized values in
-    /// owned frame storage.
+    /// Native unsized `str` and slice referents, checked awaitable outputs, and owned callable views retain
+    /// structural identity. References may cross the body boundary; lowering still rejects unsized values in owned
+    /// frame storage.
     pub(super) fn ty(&mut self, ty: &IncanType) -> Result<(), CoverageReason> {
         match ty {
             IncanType::NativePointer { .. } | IncanType::NativeCChar => Err(CoverageReason::UnsupportedConstruct),
@@ -213,6 +213,17 @@ impl<'a> PublicationAudit<'a> {
                 Ok(())
             }
             IncanType::RustInteropPath(path) if path == "str" => Ok(()),
+            IncanType::Generic { base, args }
+                if matches!(
+                    base.as_str(),
+                    crate::OWNED_CALLABLE_STORAGE | crate::MUTABLE_CALLABLE_STORAGE
+                ) =>
+            {
+                match args.as_slice() {
+                    [signature @ IncanType::Function { .. }] => self.ty(signature),
+                    _ => Err(CoverageReason::UnresolvedReference),
+                }
+            }
             IncanType::Generic { base, args }
                 if matches!(base.as_str(), "[]" | "Awaitable" | "$FrozenList" | "$FrozenSet") =>
             {
@@ -772,7 +783,12 @@ impl<'a> PublicationAudit<'a> {
                 for ty in &target.type_args {
                     self.ty(ty)?;
                 }
-                if let Some(identity) = &mut target.canonical {
+                if let Some(mut owner) = target.callable_trait_owner() {
+                    self.identity(&mut owner, true)?;
+                    if let Some(identity) = &mut target.canonical {
+                        identity.origin = owner.origin;
+                    }
+                } else if let Some(identity) = &mut target.canonical {
                     self.identity(identity, true)?;
                 }
             }

@@ -13,7 +13,7 @@ use super::{
     ImplementationTraitBoundOriginInfo, ImplementationTypeParamExport, ImplementationTypeParamInfo,
     MemberVisibilityExport, MethodExport, ModelExport, NewtypeConstraintExport, NewtypeExport,
     ParamDefaultCallArgExport, ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport,
-    ParamExport, ParamKindExport, PartialExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport,
+    ParamExport, PartialExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport,
     PresetModelFieldExport, PresetValueExport, PropertyExport, ReceiverExport, StaticExport, TraitExport,
     TypeAliasExport, TypeBoundExport, TypeParamExport, TypeRef, ValueEnumBacking, ValueEnumValue,
     type_ref_from_resolved,
@@ -60,6 +60,7 @@ pub(super) fn rewrite_type_ref_names(
         TypeRef::Ownership { inner, .. }
         | TypeRef::TypeToken { inner }
         | TypeRef::Ref { inner }
+        | TypeRef::SignatureParam { inner, .. }
         | TypeRef::MutParam { inner } => {
             rewrite_type_ref_names(inner, owner_module_path, public_names, source_paths_by_leaf);
         }
@@ -402,7 +403,7 @@ impl ParameterDefaults {
                     name: param.name.clone()?,
                     ty: type_ref_from_resolved(&param.ty),
                     surface_type_name: param.surface_type_name.clone(),
-                    kind: param_kind_from_ast(param.kind),
+                    kind: param.kind.into(),
                     has_default,
                     is_mut: param.is_mut,
                     default,
@@ -417,15 +418,6 @@ pub fn params_from_checked(params: &[CallableParam], defaults: &[Option<CheckedP
     ParameterDefaults::Public.project(params, defaults)
 }
 
-/// Convert an AST parameter kind into a library-manifest parameter kind.
-pub(super) fn param_kind_from_ast(kind: crate::ast::ParamKind) -> ParamKindExport {
-    match kind {
-        crate::ast::ParamKind::Normal => ParamKindExport::Normal,
-        crate::ast::ParamKind::RestPositional => ParamKindExport::RestPositional,
-        crate::ast::ParamKind::RestKeyword => ParamKindExport::RestKeyword,
-    }
-}
-
 /// Map a checked method receiver onto its manifest export form.
 pub(super) fn receiver_from_checked(receiver: Option<crate::ast::Receiver>) -> Option<ReceiverExport> {
     receiver.map(|value| match value {
@@ -437,6 +429,11 @@ pub(super) fn receiver_from_checked(receiver: Option<crate::ast::Receiver>) -> O
 /// Convert checked method metadata into manifest method metadata.
 pub(super) fn method_from_checked(package_name: &str, method: &crate::library_exports::CheckedMethod) -> MethodExport {
     let mut projected = MethodExport {
+        read_decorators: method
+            .read_decorators
+            .iter()
+            .map(|application| super::MethodReadDecoratorExport::from_checked(application, Some(package_name)))
+            .collect(),
         ownership: method
             .ownership
             .as_ref()
@@ -511,6 +508,7 @@ pub(crate) fn function_export_from_checked(
     defaults: ParameterDefaults,
 ) -> FunctionExport {
     let mut projected = FunctionExport {
+        result_dependency: export.result_dependency,
         ownership: export
             .ownership
             .as_ref()

@@ -106,7 +106,7 @@ impl TypeChecker {
         self.enter_owner_bound_scope(&tr.type_params);
         self.refuse_unsupported_callable_markers(
             &tr.type_params,
-            CallableMarkerOwner::Nominal {
+            CallableMarkerOwner {
                 kind: "trait",
                 name: &tr.name,
             },

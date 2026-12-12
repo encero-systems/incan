@@ -1,8 +1,16 @@
 //! Native foundations required by the Incan-authored primitive standard package.
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(
+    incan_unstable_library,
+    feature(fn_traits, ptr_metadata, rustc_attrs, tuple_trait, unboxed_closures)
+)]
 
 pub mod authority;
+// The seed builds the stable primitives closure. The candidate admits this module with its declared Rust features.
+#[cfg(incan_unstable_library)]
+#[doc(hidden)]
+pub mod callable;
 pub mod channel;
 pub mod collections;
 pub mod crumb;

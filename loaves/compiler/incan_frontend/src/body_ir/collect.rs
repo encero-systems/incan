@@ -22,6 +22,7 @@ mod trait_implementations;
 pub(super) use callable_facts::{
     PublishedCallables, collect_function_default_sources, collect_local_function_declarations,
     collect_local_nongeneric_function_identities, collect_published_callables, collect_published_newtype_returns,
+    method_default_key,
 };
 pub(super) use constants_and_statics::{
     collect_computed_constants, collect_constants, collect_local_receiver_methods, collect_published_storage_types,

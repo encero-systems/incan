@@ -229,6 +229,7 @@ impl SymbolTable {
             let id = self.define(Symbol {
                 name: name.to_string(),
                 kind: SymbolKind::Function(FunctionInfo {
+                    result_dependency: Default::default(),
                     params: vec![CallableParam::named("msg", ResolvedType::Str, ParamKind::Normal)],
                     return_type: ResolvedType::Unit,
                     is_async: false,
@@ -245,6 +246,7 @@ impl SymbolTable {
         let id = self.define(Symbol {
             name: builtins::as_str(BuiltinFnId::Len).to_string(),
             kind: SymbolKind::Function(FunctionInfo {
+                result_dependency: Default::default(),
                 params: vec![CallableParam::named(
                     "collection",
                     ResolvedType::Unknown,
@@ -265,6 +267,7 @@ impl SymbolTable {
         let id = self.define(Symbol {
             name: builtins::as_str(BuiltinFnId::Range).to_string(),
             kind: SymbolKind::Function(FunctionInfo {
+                result_dependency: Default::default(),
                 params: vec![CallableParam::named("n", ResolvedType::Int, ParamKind::Normal)],
                 return_type: ResolvedType::Named("Range".to_string()), // Iterator-like
                 is_async: false,

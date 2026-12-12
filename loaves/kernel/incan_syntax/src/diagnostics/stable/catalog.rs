@@ -139,17 +139,11 @@ pub(super) const CALLABLE_MARKER_NOT_SUPPORTED: DiagnosticCatalogEntry = Diagnos
     title: "Callable marker cannot be spelled here",
     severity: "error",
     phase: "typecheck",
-    summary: "An `Fn`, `FnMut` or `FnOnce` marker from `std.rust` names more than two parameters, or bounds a type parameter of a nominal declaration.",
-    explanation: "A callable marker names a callable's parameter list and learns its return type from a function or method call. It currently supports at most two parameters and cannot complete a nominal declaration's type parameter.",
-    examples: &["from std.rust import Fn\n\ndef run[F with Fn[int, int, int]](f: F) -> None:\n    pass"],
-    common_causes: &[
-        "A callback with three or more arguments.",
-        "A nominal declaration bounded with a marker instead of a callable trait.",
-    ],
-    fixes: &[
-        "Write at most two parameters, or gather them into one model.",
-        "Use `Callable1[int, R]` from `std.traits.callable` on a nominal declaration.",
-    ],
+    summary: "An `Fn`, `FnMut` or `FnOnce` marker bounds a type parameter of a nominal declaration.",
+    explanation: "A callable marker names the parameter list and obtains its return type from a function or method call. A nominal declaration uses a callable bound with a written return type.",
+    examples: &["from std.rust import Fn\n\nmodel Holder[F with Fn[int, int, int]]:\n    callback: F"],
+    common_causes: &["A nominal declaration bounds a callback with an invocation marker."],
+    fixes: &["Use `Callable[(int, int, int) -> R]` from `std.traits.callable`, with `R` the return type."],
     docs_url: Some("https://encero-systems.github.io/incan/language/how-to/rust_interop/"),
 };
 
@@ -1022,7 +1016,57 @@ const LOCAL_BINDING_SHADOWED: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     docs_url: Some("https://encero-systems.github.io/incan/language/reference/assignments/"),
 };
 
+const INVALID_CALLABLE_SIGNATURE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0146",
+    title: "Callable requires one function type",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A Callable application has missing, extra, or non-function-type arguments.",
+    explanation: "Callable takes an ordinary function type as its sole argument. Named functions, closures, and objects that explicitly adopt the trait can satisfy its call contract.",
+    examples: &["def render[F with Callable[int, str]](formatter: F) -> str:\n    return formatter(1)"],
+    common_causes: &[
+        "Using a retired fixed-arity trait, using the former two-argument shorthand, or omitting the signature.",
+    ],
+    fixes: &["Wrap the signature in Callable, for example `Callable[(int) -> str]` or `Callable[() -> str]`."],
+    docs_url: None,
+};
+
+const BARE_CALLABLE_SIGNATURE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0147",
+    title: "Bare callable signature in a value annotation",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A callable value annotation needs a Callable wrapper around its signature.",
+    explanation: "Use Callable[(A) -> R] when annotating a parameter, return, field, or container element, and when defining an alias for that value type. The arrow describes the signature inside the wrapper. A function declaration still spells its result as def name(...) -> R.",
+    examples: &["type Handler = Callable[(int) -> str]"],
+    common_causes: &["Using a bare arrow signature where the annotation describes a value."],
+    fixes: &["Wrap the signature in Callable, including any callable parameters and results inside the signature."],
+    docs_url: Some("https://encero-systems.github.io/incan/language/reference/functions/"),
+};
+
+const STORED_CALLABLE_CAPTURE_NOT_THREAD_SAFE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0148",
+    title: "Stored callable captures a value that is not thread-safe",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A closure that captures a value that is not Send, or not Sync for a shared view, cannot be stored.",
+    explanation: "A callable held in a field, a container, a return or a static is a stored value. Like any stored value it can sit in a static or move to another thread, so every value its closure captures must be Send, and Sync when the stored view is shared. The same closure can still be called directly or passed through a generic Callable bound. The diagnostic names the captured value and its type.",
+    examples: &[
+        "model Source:\n    next: Callable[() -> int]\n\ndef numbers() -> Generator[int]:\n    yield 1\n\ndef build() -> Source:\n    items = numbers()\n    return Source(next=() => items.next_value())",
+    ],
+    common_causes: &[
+        "Capturing a generator, a thread-bound Rust handle or another value without Send or Sync evidence in a callable that is then stored.",
+    ],
+    fixes: &[
+        "Capture a thread-safe value, or take the callable through a generic Callable bound instead of storing it.",
+    ],
+    docs_url: Some("https://encero-systems.github.io/incan/language/reference/functions/"),
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
+    STORED_CALLABLE_CAPTURE_NOT_THREAD_SAFE,
+    BARE_CALLABLE_SIGNATURE,
+    INVALID_CALLABLE_SIGNATURE,
     OWNERSHIP_BOUNDARY_UNPROVABLE,
     RESULT_SOURCE_INVALID,
     EXPLICIT_OWNERSHIP_CONFLICT,

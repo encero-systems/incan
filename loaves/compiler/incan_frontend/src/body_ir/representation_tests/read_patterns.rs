@@ -102,11 +102,11 @@ def text_message(error: str, text: str) -> str:
 def field_dependent(field: Field, outcome: Result[int, str]) -> Result[int, str]:
     return outcome.map_err((error) => text_message(error, field.shape.identity))
 
-def invoke(callback: Callable[str, str]) -> str:
+def invoke(callback: Callable[(str) -> str]) -> str:
     return callback("invalid")
 
 class Runner:
-    pub def map_err(self, callback: Callable[str, str]) -> str:
+    pub def map_err(self, callback: Callable[(str) -> str]) -> str:
         return callback("invalid")
 
 def direct(field: Field) -> str:
@@ -115,7 +115,7 @@ def direct(field: Field) -> str:
 def method(field: Field, runner: Runner) -> str:
     return runner.map_err((error) => f"{field.shape.identity}: {error}")
 
-def advance(mut cursor: Cursor, callback: Callable[(), int]) -> int:
+def advance(mut cursor: Cursor, callback: Callable[() -> int]) -> int:
     cursor.take()
     return callback()
 
@@ -128,7 +128,7 @@ def overlap(mut cursor: Cursor) -> int:
 #[test]
 fn immediate_error_callbacks_borrow_read_only_captures() -> Result<(), Box<dyn std::error::Error>> {
     let source = ERROR_CALLBACK_SOURCE;
-    let (_, _, mut module) = checked_seed(source)?;
+    let (_, _, mut module) = super::seed::checked_callable_seed(source)?;
     super::shared_reads::retain_modules(
         std::slice::from_mut(&mut module),
         crate::body_ir::ContextModules::default(),
@@ -280,6 +280,7 @@ pub(super) fn assert_declared_record_namespace() -> Result<(), Box<dyn std::erro
             registry_package: None,
             library_package: Some("example/catalog"),
             include_inline_tests: false,
+            stored_callable_contracts: None,
         };
         let seed = super::build_module_seed(&program, &["records".to_owned()], &facts, &context);
         let model = seed
@@ -416,7 +417,14 @@ def main() -> Result[None, str]:
             ],
         }
     );
-    let decoded: bir::Body = postcard::from_bytes(&postcard::to_allocvec(body)?)?;
+    let decoded = incan_semantics_core::executable_representation::decode_module(
+        &incan_semantics_core::executable_representation::encode_module(&seed)?,
+    )?;
+    let decoded = decoded
+        .bodies
+        .into_iter()
+        .find(|candidate| candidate.canonical == body.canonical)
+        .ok_or("publication lost the generic feed body")?;
     assert_eq!(decoded.checked_input_profile, body.checked_input_profile);
     let mut stripped = decoded;
     stripped

@@ -8,8 +8,8 @@ use crate::plan::{
 use crate::positions::WirePositions;
 use crate::types::{SourceSpan, source_span};
 use crate::wire::{
-    Shape, ShapeBody, Wire, alternative, boolean_value, field, list, number, read_list, text, tuple_items, variant,
-    wire_variant,
+    Shape, ShapeBody, ShapeRevision, Wire, alternative, boolean_value, field, list, number, read_list, text,
+    tuple_items, variant, wire_variant,
 };
 
 const PARAMETER: &[u8] = b"parame";
@@ -18,6 +18,7 @@ const APPLIED: &[u8] = b"applie";
 const TUPLE: &[u8] = b"tuple_";
 const FUNCTION: &[u8] = b"fnptr_";
 const SHARED: &[u8] = b"shared";
+const CALLABLE: &[u8] = b"callab";
 
 /// A checked type expression in a provider's generic layout.
 pub(super) static GENERIC_TYPE: Shape = Shape {
@@ -58,6 +59,19 @@ pub(super) static GENERIC_TYPE: Shape = Shape {
             &[field(b"\x5f\xec\xeb\x66\xff\xc8", "0", "enum@67656e747970")],
         ),
     ]),
+};
+
+/// Extend generic layouts when a provider publishes a field with a callable view.
+pub(super) const GENERIC_CALLABLE_REVISION: ShapeRevision = ShapeRevision {
+    shape: &GENERIC_TYPE,
+    alternatives: &[variant(
+        CALLABLE,
+        "CallableView",
+        &[
+            field(b"\x5f\xec\xeb\x66\xff\xc8", "0", "list<enum@67656e747970>"),
+            field(b"\x6b\x86\xb2\x73\xff\x34", "1", "boolean"),
+        ],
+    )],
 };
 
 /// Serialize one static storage cell with the checked storage type and stable unit slot.
@@ -168,6 +182,10 @@ fn wire_generic_type(value: &GenericLayoutType) -> Result<Wire, String> {
         GenericLayoutType::Tuple(types) => alternative(TUPLE, vec![list(types, wire_generic_type)?]),
         GenericLayoutType::FunctionPointer(types) => alternative(FUNCTION, vec![list(types, wire_generic_type)?]),
         GenericLayoutType::SharedReference(referent) => alternative(SHARED, vec![wire_generic_type(referent)?]),
+        GenericLayoutType::CallableView(signature, exclusive) => alternative(
+            CALLABLE,
+            vec![list(signature, wire_generic_type)?, Wire::Boolean(*exclusive)],
+        ),
     })
 }
 
@@ -183,6 +201,10 @@ fn read_generic_type(value: &Wire) -> Result<GenericLayoutType, String> {
         (TUPLE, [types]) => GenericLayoutType::Tuple(read_list(&types.value, read_generic_type)?),
         (FUNCTION, [types]) => GenericLayoutType::FunctionPointer(read_list(&types.value, read_generic_type)?),
         (SHARED, [referent]) => GenericLayoutType::SharedReference(Box::new(read_generic_type(&referent.value)?)),
+        (CALLABLE, [signature, exclusive]) => GenericLayoutType::CallableView(
+            read_list(&signature.value, read_generic_type)?,
+            boolean_value(&exclusive.value)?,
+        ),
         _ => return Err("invalid native interface generic layout type".to_owned()),
     })
 }

@@ -55,7 +55,8 @@ impl TypeChecker {
                 params.iter().any(|param| self.source_type_contains_alias(&param.node))
                     || self.source_type_contains_alias(&result.node)
             }
-            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => {
+            Type::SignatureParameter(parameter) => self.source_type_contains_alias(&parameter.ty.node),
+            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) | Type::AsyncFunction(inner) => {
                 self.source_type_contains_alias(&inner.node)
             }
             Type::Tuple(items) => items.iter().any(|item| self.source_type_contains_alias(&item.node)),
@@ -71,6 +72,7 @@ impl TypeChecker {
             .map(|param| param.name.clone())
             .collect::<Vec<_>>();
         let target = self.resolve_type_checked(&alias.target);
+        let target = self.callable_value_annotation(target, &alias.target.node, false);
         let mut nominal_identities = std::collections::BTreeMap::new();
         self.retain_alias_nominal_identities(&target, &mut nominal_identities);
         self.type_aliases.insert(
@@ -209,11 +211,14 @@ impl TypeChecker {
         if !expanding.insert(name.clone()) {
             return None;
         }
+        // Keep the callable view on the alias record. Its use site, like a written Callable annotation,
+        // selects the appropriate representation for its own value boundary.
+        let signature = alias.target.stored_callable_signature().unwrap_or(&alias.target);
         let target = if alias.type_params.is_empty() {
-            alias.target.clone()
+            signature.clone()
         } else {
             let subst = type_param_subst_map(&alias.type_params, &args);
-            substitute_resolved_type(&alias.target, &subst)
+            substitute_resolved_type(signature, &subst)
         };
         let expanded = self.expand_type_aliases_inner(target, expanding);
         expanding.remove(&name);
@@ -226,7 +231,19 @@ impl TypeChecker {
     /// compatibility. Rust applications are opaque displays, however, so any imported nominal nested inside them must
     /// be encoded before the structured argument is rendered to text.
     pub(super) fn render_provider_aware_rust_arg(&self, ty: &ResolvedType) -> String {
-        let mut qualified = ty.clone();
+        let callable_alias = match ty {
+            ResolvedType::Named(name) | ResolvedType::Generic(name, _) => self
+                .type_aliases
+                .get(name)
+                .is_some_and(|alias| alias.target.stored_callable_signature().is_some()),
+            _ => false,
+        };
+        // A Rust argument needs the alias's physical signature before the enclosing application becomes opaque.
+        let mut qualified = if callable_alias {
+            self.expand_type_aliases(ty.clone())
+        } else {
+            ty.clone()
+        };
         self.canonicalize_public_library_nominals(&mut qualified);
         render_resolved_type_as_rust_arg(&qualified)
     }

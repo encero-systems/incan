@@ -394,6 +394,15 @@ impl TypeChecker {
         let element = arguments.first().cloned().unwrap_or(ResolvedType::Unknown);
         Some(match list_methods::from_str(call.method)? {
             list_methods::ListMethodId::Append => {
+                let value = match call.args.first() {
+                    Some(CallArg::Positional(value) | CallArg::Named(_, value)) => Some(value),
+                    _ => None,
+                };
+                if let (Some(value), Some(actual)) = (value, arg_types.first())
+                    && self.check_stored_collection_write(call.base, value, actual, &element, "list element")
+                {
+                    return Some(ResolvedType::Unit);
+                }
                 let argument_ty = arg_types.first().unwrap_or(&element);
                 // A reference can be Copy while the element it supplies cannot. Validate the stored element at
                 // that boundary, and keep the list annotation's spelling for a scoped generic binder.
@@ -423,10 +432,6 @@ impl TypeChecker {
                 }
                 // The list keeps the value, as an `Owned[T]` input does (RFC 164): a new value moves in, and so does a
                 // binding the body gives up, which the end of the body decides. Anything else is copied (#1821, #3894).
-                let value = match call.args.first() {
-                    Some(CallArg::Positional(value) | CallArg::Named(_, value)) => Some(value),
-                    _ => None,
-                };
                 let fresh = value.is_some_and(|value| self.is_fresh_value(value));
                 if !fresh
                     && !self.is_copy_type(clone_ty)
@@ -526,7 +531,22 @@ impl TypeChecker {
                 self.note_dict_lookup_value(call.span, &value);
                 option_ty(value.clone())
             }
-            dict_methods::DictMethodId::Insert | dict_methods::DictMethodId::Clear => ResolvedType::Unit,
+            dict_methods::DictMethodId::Insert => {
+                if value.stored_callable_signature().is_some()
+                    && let (Some(CallArg::Positional(entry) | CallArg::Named(_, entry)), Some(actual)) =
+                        (call.args.get(1), arg_types.get(1))
+                    && !self.check_stored_collection_write(call.base, entry, actual, &value, "dict value")
+                    && !self.types_compatible(actual, &value)
+                {
+                    self.errors.push(errors::type_mismatch(
+                        &self.diagnostic_type(&value),
+                        &self.diagnostic_type(actual),
+                        entry.span,
+                    ));
+                }
+                ResolvedType::Unit
+            }
+            dict_methods::DictMethodId::Clear => ResolvedType::Unit,
             dict_methods::DictMethodId::ContainsKey => {
                 self.validate_membership_probe_call("Dict.contains_key", &key, false, call.args, arg_types);
                 ResolvedType::Bool

@@ -13,14 +13,14 @@ use crate::explicit_arguments::{argument_access, parameter_accesses, reference_c
 use crate::frame::{
     Builder, drop_owned, forget_moved_arguments, lend_invocation_storage, literal, read_place, temporary,
 };
-use crate::layout_types::native_source_type;
+use crate::layout_types::{native_source_type, stored_field_type};
 use crate::list_iteration::list_root_place;
 use crate::lists::is_list;
 use crate::mutable_parameters::exclusive_referent;
 use crate::plan_indices::plan_index;
 use crate::statements::lower_statement;
 
-/// Evaluate each omitted field in the frame that declares it. Parent-first layout preserves the slot on that frame.
+/// Evaluate each omitted field in its declaring frame, transporting the result into the owner's exact storage.
 pub fn model_default_arguments(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -32,15 +32,15 @@ pub fn model_default_arguments(
     let program = builder.program.clone();
     let declaration = &program.nominals[index];
     let mut types = Vec::with_capacity(declaration.field_types.len());
-    for ty in &declaration.field_types {
-        types.push(native_source_type(
+    for (slot, _) in declaration.field_types.iter().enumerate() {
+        types.push(stored_field_type(
             builder.constructors(),
             builder.nominals(),
             builder.enums(),
             &builder.unions,
-            ty,
+            declaration,
+            slot,
             &builder.intrinsics,
-            "",
         )?);
     }
     let mut operands = written_operands(builder, binding, elements, &types, span, true, &[])?;
@@ -231,7 +231,7 @@ fn omitted_slots(binding: &ArgumentBinding, count: usize) -> Result<Vec<usize>, 
 }
 
 /// Pass a stdlib default, which a crate-call record holds only as a closed constant with no statements to run.
-fn library_default(
+pub(crate) fn library_default(
     builder: &mut Builder,
     default: &CallableParamDefault,
     ty: &PlanType,
@@ -264,8 +264,8 @@ fn unreachable_slot(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> 
 
 /// Isolate default-local identities from caller locals and drop temporary owners after extracting the result.
 ///
-/// With `owned`, the result moves into the slot that stores it. A reference parameter lends fresh default storage
-/// through the invocation that receives it.
+/// With `owned`, the result moves into the slot that stores it. A callable adapter may own the value an inferred
+/// shared parameter will borrow. A reference parameter lends fresh default storage through its invocation.
 pub fn evaluate_default(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -275,7 +275,10 @@ pub fn evaluate_default(
     span: &SourceSpan,
     owned: bool,
 ) -> Result<Operand, String> {
-    let access = body.params[index].input_access;
+    let access = match body.params[index].input_access {
+        IncanInputAccess::InferredShared if owned && reference_contract(ty).is_err() => IncanInputAccess::Inferred,
+        access => access,
+    };
     if matches!(access, IncanInputAccess::Shared | IncanInputAccess::Exclusive) {
         return Err("unsupported Body IR borrowed default requires retained invocation owner".into());
     }

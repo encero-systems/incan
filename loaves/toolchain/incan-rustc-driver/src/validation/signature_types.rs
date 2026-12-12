@@ -24,6 +24,7 @@ pub(super) fn shared_reference(ty: &Scalar) -> bool {
             | Scalar::ClosureRef(_)
             | Scalar::BorrowingClosureRef(_)
             | Scalar::ExclusiveClosureRef(_)
+            | Scalar::LendingClosureRef(_)
     )
 }
 
@@ -90,6 +91,8 @@ pub(super) fn source_signature_type(ty: &Scalar) -> bool {
     | Scalar::BorrowingClosureRef(signature)
     | Scalar::ExclusiveClosure(signature)
     | Scalar::ExclusiveClosureRef(signature)
+    | Scalar::LendingClosure(signature)
+    | Scalar::LendingClosureRef(signature)
     | Scalar::NativeClosure(signature, _, _) = ty
     {
         return callable_object_signature(signature);
@@ -194,7 +197,7 @@ pub(super) fn external_signature_type(ty: &Scalar) -> bool {
         )
 }
 
-/// The scalar reference carrier borrows primitive storage, a checked tuple, a function pointer, a Rust trait object or
+/// The scalar reference carrier borrows primitive storage, a checked tuple, a callable owner, a Rust trait object or
 /// a sized reference value. Borrowing an exclusive reference's slot does not copy its access or independently borrow
 /// its referent; the outer reference's mutability still decides whether the stored reference can be reborrowed.
 pub(super) fn scalar_referent(ty: &Scalar) -> bool {
@@ -214,7 +217,16 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
     {
         return true;
     }
-    if matches!(ty, Scalar::FunctionPointer(_) | Scalar::Tuple(_) | Scalar::TypeToken(_)) {
+    if matches!(
+        ty,
+        Scalar::FunctionPointer(_)
+            | Scalar::Closure(_)
+            | Scalar::BorrowingClosure(_)
+            | Scalar::ExclusiveClosure(_)
+            | Scalar::LendingClosure(_)
+            | Scalar::Tuple(_)
+            | Scalar::TypeToken(_)
+    ) {
         return source_signature_type(ty);
     }
     sized_numeric(ty).is_some()
@@ -234,17 +246,19 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
 }
 
 /// Callable objects accept exact scalars, text, owned models, enums and validation errors, shared views, and
-/// exclusive borrows. Owned collections and generators can also cross the result slot. Tuple inputs use the
-/// same recursively validated by-value layout as source function parameters, including captured generator steps over
-/// enumerate and zip items. Collection results retain their full
+/// exclusive borrows. Owned collections and generators can also cross the result slot. Nested reusable callable inputs
+/// and results use the same validated object contract. Tuple inputs use the same recursively validated by-value layout
+/// as source function parameters, including captured generator steps over enumerate and zip items. Collection results
+/// retain their full
 /// layout and transfer ownership to the caller; borrowed collection results remain outside this signature contract.
-/// Owned model inputs use the same recursively validated layout as ordinary by-value parameters; external metadata
-/// still checks the exact native carrier and trait bounds.
+/// Owned model inputs and variadic packs move through the same validated storage as ordinary by-value parameters.
+/// External metadata still checks the exact native carrier and trait bounds.
 pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
     let Some((result, inputs)) = signature.split_last() else {
         return false;
     };
     (callable_object_value(result)
+        || matches!(result, Scalar::Closure(signature) if callable_object_signature(signature))
         || matches!(
             result,
             Scalar::List(_, _)
@@ -256,11 +270,14 @@ pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
         ))
         && inputs.iter().all(|ty| {
             callable_object_value(ty)
+                || matches!(ty, Scalar::Closure(signature) if callable_object_signature(signature))
                 || (matches!(ty, Scalar::Tuple(_)) && source_signature_type(ty))
                 || (shared_reference(ty) && external_signature_type(ty))
                 || matches!(
                     ty,
-                    Scalar::ListRef(_, _)
+                    Scalar::List(_, _)
+                        | Scalar::Dict(_, _)
+                        | Scalar::ListRef(_, _)
                         | Scalar::Model(_)
                         | Scalar::ModelRef(_)
                         | Scalar::SetRef(_)

@@ -220,7 +220,7 @@ impl TypeChecker {
         }
     }
 
-    /// Rewrite all resolved carrier types in one imported method signature and its generic or trait-target bounds.
+    /// Rewrite resolved carrier types in an imported method's signature, bounds and checked decorator applications.
     pub(in crate::typechecker::collect) fn remap_method_info_with_import_aliases(
         info: &mut MethodInfo,
         imported_type_aliases: &impl ImportAliases,
@@ -229,6 +229,11 @@ impl TypeChecker {
             Self::remap_resolved_type_with_import_aliases(&mut param.ty, imported_type_aliases);
         }
         Self::remap_resolved_type_with_import_aliases(&mut info.return_type, imported_type_aliases);
+        for application in &mut info.read_decorators {
+            for ty in application.type_arguments.iter_mut().chain([&mut application.result]) {
+                Self::remap_resolved_type_with_import_aliases(ty, imported_type_aliases);
+            }
+        }
         for bounds in info.type_param_bound_details.values_mut() {
             Self::remap_type_bounds_with_import_aliases(bounds, imported_type_aliases);
         }

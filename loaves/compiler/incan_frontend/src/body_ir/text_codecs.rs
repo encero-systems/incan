@@ -56,6 +56,7 @@ impl BodyBuilder<'_, '_> {
                 name: Some((*name).to_owned()),
                 has_default: true,
                 is_partial_preset: false,
+                accepts_position: true,
                 kind: IncanCallableParamKind::Normal,
                 ty: IncanType::Primitive(IncanPrimitiveType::Str),
                 is_mut: false,

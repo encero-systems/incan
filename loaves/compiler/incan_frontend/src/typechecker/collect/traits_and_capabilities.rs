@@ -84,11 +84,12 @@ impl TypeChecker {
         bound: &Spanned<TraitBound>,
     ) -> Option<(String, Vec<ResolvedType>)> {
         let trait_name = self.resolve_trait_bound_name(&bound.node.name, bound.span);
+        let callable = self.is_written_callable_bound(&trait_name, &bound.node);
         let args = bound
             .node
             .type_args
             .iter()
-            .map(|arg| self.resolve_type_checked(arg))
+            .map(|arg| self.resolve_trait_argument(arg, callable && bound.node.type_args.len() == 1))
             .collect::<Vec<_>>();
         // A foreign trait does not have an Incan declaration to collect. Keep its imported identity so the
         // transitive bound graph and Rust lowering both retain the real supertrait. As with direct Rust trait
