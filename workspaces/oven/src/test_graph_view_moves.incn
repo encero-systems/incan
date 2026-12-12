@@ -18,11 +18,16 @@ from pub::internal_models.records import (
 )
 from store_path_conversion import snapshot, store_path
 from compiler_graph_records import (
-    output_index_key, prepare_evaluation, retire_output, reusable_evaluation, supersede_outputs,
+    output_index_key, prepare_evaluation, retire_output, reusable_evaluation, select_edit_readers, supersede_outputs,
 )
+from pub::incan_mir_plan import PLAN_MODULE_FAMILY
+from compiler_owner_retirement import retire_stale_readers
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_prepared_records import PreparedBodyRecordSource
-from compiler_source_projection import SourceProjectionRecord, owner_source_key, raw_source_key
+from compiler_product_requests import prepared_product_request
+from compiler_source_projection import (
+    SourceProjectionRecord, compiler_generation_record, owner_source_key, raw_source_key,
+)
 from graph_view_moves import holding_evaluations, settle_on_moved_view
 from pub::incan_platform.error_text import store_result
 
@@ -273,6 +278,64 @@ pub def test_a_held_function_output_retires_the_current_page_that_folds_the_outp
     page_slot = output_index_key(LOWERING_PROFILE, encode_record_key(current_page)?)?
     selected = store_result(get(published, page_slot))?
     assert selected is None, "the current page still folds the function output this publication replaced"
+    return Ok(None)
+
+
+pub def test_a_compiler_generation_change_retires_pages_of_unrebuilt_functions() -> Result[None, str]:
+    """
+    Two entry points share a graph. The narrower build changes the compiler generation and republishes only the
+    functions it reaches. A retained page of the wider build must leave with the function slot it folds (#4291).
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    steady = dependency(root, "steady", "unchanged")?
+    previous = compiler_generation_record("origin", "old compiler")
+    generation_key = encode_record_key(previous.key)?
+    selected = store_result(snapshot(root))?
+    mut seed = begin(selected)
+    stage_put(seed, generation_key, previous.encoded()?)
+    selected_with_generation = store_result(commit(seed))?
+
+    absent = lowering_key("plan-function", "function:outside_reach", "before")
+    building = lowering_key("plan-function", "function:in_reach", "before")
+    untouched = lowering_key("plan-function", "function:independent", "before")
+    absent_page = lowering_key(PLAN_MODULE_FAMILY, "src/wide.incn", "before")
+    building_page = lowering_key(PLAN_MODULE_FAMILY, "src/narrow.incn", "before")
+    untouched_page = lowering_key(PLAN_MODULE_FAMILY, "src/independent.incn", "before")
+    generation_read = prepared_product_request(previous.key)
+    mut before = begin(selected_with_generation)
+    lower(before, selected_with_generation, absent, [generation_read])?
+    lower(before, selected_with_generation, building, [generation_read])?
+    lower(before, selected_with_generation, untouched, [steady])?
+    fold(before, selected_with_generation, absent_page, [absent])?
+    fold(before, selected_with_generation, building_page, [building])?
+    fold(before, selected_with_generation, untouched_page, [untouched])?
+    base = store_result(commit(before))?
+
+    next_generation = compiler_generation_record("origin", "new compiler")
+    next = lowering_key("plan-function", "function:in_reach", "after")
+    next_page = lowering_key(PLAN_MODULE_FAMILY, "src/narrow.incn", "after")
+    mut after = begin(base)
+    current_generation = next_generation.encoded()?
+    stage_put(after, generation_key, current_generation)
+    scope = ReadScope(snapshot=base.digest, profile=LOWERING_PROFILE)
+    mut source = PreparedBodyRecordSource.open(scope)
+    source.add(generation_key, current_generation)
+    rank = ProducerRank(namespace=2, stage=ProducerStage.PlanFunction, dependency=1)
+    _ = prepare_evaluation(after, "narrow", rank, lowered(next), source.receipt(scope, next, [generation_read])?)?
+    fold(after, base, next_page, [next])?
+    supersede_outputs(base, after)?
+    reached = select_edit_readers(base, [previous.key], [CHECKER_PROFILE, LOWERING_PROFILE], false)?
+    _ = retire_stale_readers(base, after, reached.direct, nothing(), nothing())?
+    published = store_result(commit(after))?
+
+    absent_slot = output_index_key(LOWERING_PROFILE, encode_record_key(absent)?)?
+    page_slot = output_index_key(LOWERING_PROFILE, encode_record_key(absent_page)?)?
+    untouched_slot = output_index_key(LOWERING_PROFILE, encode_record_key(untouched_page)?)?
+    assert store_result(get(published, absent_slot))? is None, "the unreached function's slot was not retired"
+    assert store_result(get(published, page_slot))? is None, "the old page still folds the retired function"
+    assert reusable_evaluation(published, next_page, LOWERING_PROFILE)? is not None, "the replacement page was lost"
+    assert store_result(get(published, untouched_slot))? == store_result(get(base, untouched_slot))?
     return Ok(None)
 
 
