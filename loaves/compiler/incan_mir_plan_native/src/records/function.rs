@@ -140,6 +140,8 @@ pub(super) fn restore_positioned_function(
 }
 
 /// Compare the whole plan's exact encoded function, helper frames and demand with an admitted capture.
+///
+/// The current declaration table can supply a native name even when an operation uses only the declaration's slot.
 pub fn matches_product(
     encoded: &[u8],
     function: &Function,
@@ -150,7 +152,14 @@ pub fn matches_product(
 ) -> Result<bool, String> {
     let mut remap = capture_remap();
     let mut stored = stored_product(function, runtime, frames, &mut remap)?;
-    if remap.references != references || nominals.len() != references.len() {
+    if nominals.len() != references.len()
+        || remap.references.len() != references.len()
+        || !remap
+            .references
+            .iter()
+            .zip(references)
+            .all(|(found, selected)| found.is_bound_by(selected))
+    {
         return Ok(false);
     }
     stored.nominals = nominals.to_vec();
