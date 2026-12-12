@@ -19,6 +19,7 @@ from pub::incan_platform.directory_retention import (
 from pub::incan_platform.probes import ProcessResource, process_table
 from pub::incan_platform.process_lease import held
 from driver_evidence_fixture import assert_driver_evidence
+from release_census_fields import reference_census_jobs
 from release_support import (
     FAMILIES,
     TOOLCHAIN_DIRECTORY,
@@ -37,7 +38,6 @@ from release_support import (
     digest,
     parse_process_identities,
     parse_release_options,
-    reference_census_jobs,
     reference_worker_arguments,
     process_identities,
     release_process_census,
@@ -81,7 +81,7 @@ from check_support import (
     json_result,
     make_directory,
     read,
-    repository_root,
+    repository_from_working_directory,
     required_flag,
     required_items,
     required_text,
@@ -1164,7 +1164,7 @@ def test_the_release_s_registry_closure_records_each_unit_s_pinned_checksum() ->
         Err(reason) =>
             assert other in reason and libc in reason, reason
     # 3. The checked-in pins are `sha256:` digests.
-    released = json_result(JsonValue.parse(read(repository_root()?.joinpath(REGISTRY_CHECKSUMS))?))?
+    released = json_result(JsonValue.parse(read(repository_from_working_directory()?.joinpath(REGISTRY_CHECKSUMS))?))?
     loaves = json_result(released.require("checksums"))?
     mut count = 0
     for loaf in loaves.keys():

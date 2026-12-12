@@ -9,7 +9,7 @@ from check_support import (
     filesystem_error,
     git,
     read,
-    repository_root,
+    repository_from_working_directory,
     source_lines,
     write_stderr,
 )
@@ -67,7 +67,7 @@ def main() -> Result[None, str]:
     # 1. Select the input pages.
     arguments: list[str] = [argument for argument in args()]
     options = command_options(arguments[1:])
-    root = repository_root()?
+    root = repository_from_working_directory()?
     docs = root.joinpath("workspaces/docs-site/docs")
     pages = selected_pages(root, docs, options)?
 
