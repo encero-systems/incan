@@ -181,15 +181,27 @@ fn project(
             }
             return None;
         };
-        let source = whole_slot(&read.place)?;
         let access = ClosureCaptureAccess::from_ownership(read.fact)?;
-        if !scalar || !matches!(access, ClosureCaptureAccess::Copy | ClosureCaptureAccess::Move) {
-            capture_sources.push(ClosureCaptureSource {
-                position,
-                source,
-                access,
-            });
+        if scalar
+            && matches!(access, ClosureCaptureAccess::Copy | ClosureCaptureAccess::Move)
+            && read.place.local_id().is_some()
+            && read.place.projection.iter().all(|step| {
+                matches!(
+                    step,
+                    incan_semantics_core::body_ir::PlaceElem::Deref
+                        | incan_semantics_core::body_ir::PlaceElem::Field { .. }
+                )
+            })
+        {
+            // A scalar place read carries no native allocation or copy effect.
+            continue;
         }
+        let source = whole_slot(&read.place)?;
+        capture_sources.push(ClosureCaptureSource {
+            position,
+            source,
+            access,
+        });
     }
     let closure = ClosureFrameFacts {
         branches: branches.to_vec(),
