@@ -12,6 +12,15 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
     if frames.iter().any(|frame| {
         frame
             .demands
+            .collection_calls
+            .iter()
+            .any(|call| matches!(&call.kind, CollectionCallKind::IndexedMatch(_)))
+    }) {
+        return Some(NominalFrameVersion::IndexedMatches);
+    }
+    if frames.iter().any(|frame| {
+        frame
+            .demands
             .closures
             .iter()
             .flat_map(|closure| &closure.capture_sources)

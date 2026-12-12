@@ -64,6 +64,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::IndexedFieldValue { returned: true, .. } => 41,
         CollectionCallKind::IndexedOperand(_) => 56,
         CollectionCallKind::IndexedCompare { comparison, .. } => 57 + comparison_tag(comparison),
+        CollectionCallKind::IndexedMatch(_) => 63,
         CollectionCallKind::StoreField { .. } => 11,
         CollectionCallKind::BorrowedCursor { .. } => 12,
         CollectionCallKind::Method(ref method) if method.receiver_index.is_some() => 54,
@@ -200,6 +201,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             | CollectionCallKind::BytesAsSlice(payload)
             | CollectionCallKind::ProjectedReturn(payload)
             | CollectionCallKind::IndexedOperand(payload)
+            | CollectionCallKind::IndexedMatch(payload)
             | CollectionCallKind::IndexedFieldValue { source: payload, .. }
             | CollectionCallKind::Enumerate { source: payload }
             | CollectionCallKind::CarrierWrite { payload, .. } => {
@@ -357,6 +359,7 @@ pub(super) fn restore_collection_call(
         .try_into()
         .map_err(|_| "invalid namespace list operation fields")?;
     let tag = usize::restore(tag)?;
+    let local = usize::restore(local)?;
     let kind = match tag {
         0 => CollectionCallKind::Empty,
         1 => CollectionCallKind::Elements,
@@ -593,6 +596,16 @@ pub(super) fn restore_collection_call(
             }
             CollectionCallKind::IndexedOperand(input)
         }
+        63 if version.has_indexed_matches() => {
+            let input = payload.take().ok_or("missing namespace indexed match operand")?;
+            if input.parameter != 0
+                || !matches!(input.access, CheckedOperandAccess::IndexedField { .. })
+                || !matches!(input.value, CheckedTextInput::Local { slot, .. } if slot == local)
+            {
+                return Err("invalid namespace indexed match operand".into());
+            }
+            CollectionCallKind::IndexedMatch(input)
+        }
         40..=41 if version.has_indexed_fields() => {
             let source = payload.take().ok_or("missing namespace indexed field value")?;
             if source.parameter != 0 || !matches!(source.access, CheckedOperandAccess::IndexedField { .. }) {
@@ -732,7 +745,7 @@ pub(super) fn restore_collection_call(
     }
     Ok(CollectionCallFacts {
         kind,
-        local: usize::restore(local)?,
+        local,
         start: usize::restore(start)?,
         text_literal,
     })

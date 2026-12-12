@@ -63,31 +63,42 @@ pub(crate) fn checked_indexed_value(body: &Body, statement: &Statement, polls: &
     })
 }
 
-/// Retain indexed fields materialized by a binary computation before its operator receives them.
+/// Retain the indexed storage selected by a computation or its match scrutinee.
 pub(crate) fn visit_materialized_operands(statement: &Statement, mut retain: impl FnMut(CollectionCallFacts)) {
-    let StatementKind::Assign {
-        rvalue: Rvalue::BinaryOp(_, left, right),
-        ..
-    } = &statement.kind
-    else {
-        return;
-    };
-    for operand in [left, right] {
+    let mut visit = |operand, matched| {
         let Some(input) = crate::frame_native_operands::checked_operand(0, operand) else {
-            continue;
+            return;
         };
         let CheckedTextInput::Local { slot, .. } = input.value else {
-            continue;
+            return;
         };
         if !matches!(input.access, CheckedOperandAccess::IndexedField { .. }) {
-            continue;
+            return;
         }
         retain(CollectionCallFacts {
             local: slot,
-            kind: CollectionCallKind::IndexedOperand(input),
+            kind: if matched {
+                CollectionCallKind::IndexedMatch(input)
+            } else {
+                CollectionCallKind::IndexedOperand(input)
+            },
             start: statement.span.start,
             text_literal: None,
         });
+    };
+    if let StatementKind::Assign { rvalue, .. } = &statement.kind {
+        match rvalue {
+            Rvalue::BinaryOp(_, left, right) => {
+                visit(left, false);
+                visit(right, false);
+            }
+            Rvalue::Match { scrutinee, arms, .. }
+                if !arms.iter().any(|arm| crate::patterns::binds_in_place(&arm.pattern)) =>
+            {
+                visit(scrutinee, true);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -142,7 +153,11 @@ pub(crate) fn declare_indexed_field(
         frame,
         slot,
         operand,
-        borrowed.then_some(expected),
+        if borrowed {
+            IndexedUse::Argument(expected)
+        } else {
+            IndexedUse::Value
+        },
         intrinsics,
         span,
         externals,
@@ -160,7 +175,40 @@ pub(crate) fn declare_materialized_operand(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
 ) -> Result<Option<PlanType>, String> {
-    declare_indexed_access(frame, slot, operand, None, intrinsics, span, externals, effects)
+    declare_indexed_access(
+        frame,
+        slot,
+        operand,
+        IndexedUse::Value,
+        intrinsics,
+        span,
+        externals,
+        effects,
+    )
+}
+
+/// A match lends a list path where possible and otherwise observes the same owned value as native lowering.
+pub(crate) fn declare_indexed_match(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    operand: &NativeOperandFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    let copies = matches!(operand.value, CheckedTextInput::Local { clone: true, .. })
+        && matches!(operand.access, CheckedOperandAccess::IndexedField { borrowed: false });
+    let usage = if copies { IndexedUse::Value } else { IndexedUse::Match };
+    declare_indexed_access(frame, slot, operand, usage, intrinsics, span, externals, effects)?;
+    Ok(())
+}
+
+/// The native consumer chooses whether an indexed path can keep its source loan.
+enum IndexedUse<'a> {
+    Value,
+    Argument(&'a PlanType),
+    Match,
 }
 
 /// Match the emitter's shared field projection, explicit loan, or stepwise owned element read.
@@ -169,7 +217,7 @@ fn declare_indexed_access(
     frame: &FrameSelection<'_>,
     slot: usize,
     operand: &NativeOperandFacts,
-    loan: Option<&PlanType>,
+    usage: IndexedUse<'_>,
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
@@ -178,7 +226,14 @@ fn declare_indexed_access(
     let Some((field, steps)) = resolve(frame, slot, &operand.indexed_field, intrinsics)? else {
         return Ok(None);
     };
-    let lends = loan.is_some_and(|expected| lends_field(&field, expected));
+    let lends = match usage {
+        IndexedUse::Value => false,
+        IndexedUse::Argument(expected) => lends_field(&field, expected),
+        IndexedUse::Match => steps.iter().all(|step| match step {
+            IndexedStep::Index(receiver, _) => viewed_list_shape(receiver).is_some(),
+            IndexedStep::Field(_) => true,
+        }),
+    };
     let viewed_field = matches!(
         operand.indexed_field.last(),
         Some(CloneReceiverStep::Field(_) | CloneReceiverStep::TupleField(_))

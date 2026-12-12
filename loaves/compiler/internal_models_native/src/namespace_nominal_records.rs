@@ -353,6 +353,8 @@ pub enum CollectionCallKind {
     },
     /// An indexed field read before a native operation uses the independent value.
     IndexedOperand(NativeOperandFacts),
+    /// Observe an indexed match scrutinee using the checked place and copy authority.
+    IndexedMatch(NativeOperandFacts),
     /// Compare two operands when at least one uses an indexed projection.
     IndexedCompare {
         /// Checked comparison selected before native layouts are closed.
@@ -420,6 +422,7 @@ impl CollectionCallKind {
             Self::CarrierRead(read) => read.fallback_operand.as_slice(),
             Self::CarrierWrite { payload, .. }
             | Self::IndexedOperand(payload)
+            | Self::IndexedMatch(payload)
             | Self::IndexedFieldValue { source: payload, .. }
             | Self::Enumerate { source: payload }
             | Self::TupleOperand(payload)

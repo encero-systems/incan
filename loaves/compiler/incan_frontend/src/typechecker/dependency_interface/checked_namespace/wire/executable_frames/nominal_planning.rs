@@ -590,7 +590,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 || matches!(&call.kind, CollectionCallKind::SpreadLiteral { entries, .. }
                     if entries.iter().flat_map(|entry| entry.operands()).any(invalid_operand))
                 || matches!(&call.kind, CollectionCallKind::IndexedCompare { operands, .. } if operands.iter().any(invalid_operand))
-                || matches!(&call.kind, CollectionCallKind::IndexedFieldValue { source, .. } | CollectionCallKind::IndexedOperand(source)
+                || matches!(&call.kind, CollectionCallKind::IndexedFieldValue { source, .. } | CollectionCallKind::IndexedOperand(source) | CollectionCallKind::IndexedMatch(source)
                     if invalid_operand(source))
                 || matches!(&call.kind, CollectionCallKind::Enumerate { source } if invalid_operand(source))
                 || matches!(&call.kind, CollectionCallKind::CarrierWrite { payload, .. }

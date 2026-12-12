@@ -493,6 +493,11 @@ pub(crate) fn declare_collection_call(
             )
             .map(|_| ());
         }
+        CollectionCallKind::IndexedMatch(operand) => {
+            return crate::frame_indexed_fields::declare_indexed_match(
+                frame, call.local, operand, intrinsics, span, externals, effects,
+            );
+        }
         CollectionCallKind::IndexedCompare { comparison, operands } => {
             return crate::frame_comparisons::declare_indexed_comparison(
                 frame,
