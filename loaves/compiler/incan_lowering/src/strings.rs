@@ -3,7 +3,7 @@
 use incan_lang::lang::surface::string_methods::StringMethodId;
 use incan_mir_plan_native::{ExternalFunction, ListLeaf, Operand, Place, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    ArgumentElement, BuiltinMethodId, Callee, Constant as SourceConstant, HelperOp, Operand as SourceOperand,
+    ArgumentElement, BinOp, BuiltinMethodId, Callee, Constant as SourceConstant, HelperOp, Operand as SourceOperand,
 };
 
 use crate::frame::{Builder, external_call, temporary};
@@ -167,6 +167,20 @@ impl CheckedTextHelper {
     /// Select the compiler-owned operation before its text operands are materialized.
     pub(crate) fn for_operation(operation: HelperOp) -> Option<&'static Self> {
         Self::select(CheckedTextOperation::Helper(operation))
+    }
+
+    /// Close a checked comparison onto the same borrowed text ABI as the concrete string helpers.
+    pub(crate) fn for_comparison(operator: BinOp) -> Option<&'static Self> {
+        let operation = match operator {
+            BinOp::Eq => HelperOp::StrEq,
+            BinOp::Ne => HelperOp::StrNe,
+            BinOp::Lt => HelperOp::StrLt,
+            BinOp::Le => HelperOp::StrLe,
+            BinOp::Gt => HelperOp::StrGt,
+            BinOp::Ge => HelperOp::StrGe,
+            _ => return None,
+        };
+        Self::for_operation(operation)
     }
 
     /// Resolve text methods and intrinsic operations only from the checked callee.

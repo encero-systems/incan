@@ -1,4 +1,4 @@
-//! Declare checked model and collection comparisons from their two concrete input carriers.
+//! Declare checked comparisons from their two concrete input carriers.
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::IncanType;
@@ -10,10 +10,13 @@ use internal_models_native::namespace_nominal_records::{
 
 use crate::equality::{collection_equality_declaration, equality_shape};
 use crate::frame_collection_uses::{checked_collection_fields_in, selected_field_type};
+use crate::frame_runtime::{FrameRuntimeCall, ScalarFormatter};
 use crate::function_frames::FrameSelection;
 use crate::lists::{list_element, list_shape};
 use crate::operand_borrows::list_slice_declaration;
+use crate::operators::is_text_comparison_type;
 use crate::slice_inputs::{slice_comparison_declaration, slice_element};
+use crate::strings::CheckedTextHelper;
 
 /// Retain canonical operand paths before closing the comparison through the native value contract.
 pub(crate) fn checked_comparison(body: &Body, statement: &Statement) -> Option<CollectionCallFacts> {
@@ -145,9 +148,17 @@ pub(crate) fn declare_indexed_comparison(
         let CheckedTextInput::Local { slot, .. } = operand.value else {
             return Err("checked indexed comparison lost its operand slot".into());
         };
-        let ty = if matches!(operand.access, CheckedOperandAccess::IndexedField { .. }) {
-            let Some(ty) = crate::frame_indexed_fields::declare_materialized_operand(
-                frame, slot, operand, intrinsics, span, externals, effects,
+        let ty = if let CheckedOperandAccess::IndexedField { borrowed } = operand.access {
+            let Some(ty) = crate::frame_indexed_fields::declare_indexed_field(
+                frame,
+                slot,
+                operand,
+                &PlanType::StringRef,
+                borrowed,
+                intrinsics,
+                span,
+                externals,
+                effects,
             )?
             else {
                 return Ok(());
@@ -159,7 +170,9 @@ pub(crate) fn declare_indexed_comparison(
                 let Some(element) = crate::frame_indexed_fields::indexed_element_type(&storage) else {
                     return Ok(());
                 };
-                if borrowed && (equality_shape(&element).is_some() || matches!(element, PlanType::Enum(..))) {
+                if borrowed
+                    && (equality_shape(&element).is_some() || matches!(element, PlanType::String | PlanType::Enum(..)))
+                {
                     crate::frame_projected_aliases::declare_shared_index(
                         frame, &storage, key, intrinsics, span, externals,
                     )?;
@@ -187,6 +200,19 @@ fn declare_closed_comparison(
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<(), String> {
     let [left, right] = inputs.map(comparison_storage);
+    if [&left, &right].into_iter().all(is_text_comparison_type)
+        && let Some(helper) = CheckedTextHelper::for_comparison(operator)
+    {
+        for input in [&left, &right] {
+            if *input == PlanType::StrRef {
+                externals.push(FrameRuntimeCall::ConcatText.declare(span));
+            } else if *input == PlanType::FrozenStr {
+                externals.extend(ScalarFormatter::for_type(input).map(|formatter| formatter.declare(span)));
+            }
+        }
+        externals.push(helper.declare(span));
+        return Ok(());
+    }
     if left == right && matches!(left, PlanType::Model(..)) {
         externals.push(crate::model_values::model_comparison_declaration(
             frame.program,

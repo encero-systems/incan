@@ -47,7 +47,7 @@ use crate::sequence_builtins::source_operand_type;
 use crate::slice_inputs::{slice_comparison, slice_view};
 use crate::statements::is_text_or_nominal;
 use crate::static_observations::{StaticObservation, borrow_observed_place, observed_argument};
-use crate::strings::emit_text_helper;
+use crate::strings::CheckedTextHelper;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::value_enums::value_variant;
 
@@ -1136,7 +1136,7 @@ fn text_comparison_operand(builder: &mut Builder, value: &SourceOperand, span: &
 }
 
 /// Recognize the text carriers handled by the borrowed runtime comparison.
-fn is_text_comparison_type(ty: &PlanType) -> bool {
+pub(crate) fn is_text_comparison_type(ty: &PlanType) -> bool {
     matches!(
         ty,
         PlanType::String | PlanType::StringRef | PlanType::StrRef | PlanType::FrozenStr
@@ -1150,7 +1150,7 @@ fn text_comparison(
     inputs: &ComparisonInputs<'_>,
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
-    let Some(name) = text_comparison_name(operator) else {
+    let Some(helper) = CheckedTextHelper::for_comparison(operator) else {
         return Ok(None);
     };
     let (operands, incoming) = match inputs {
@@ -1178,27 +1178,8 @@ fn text_comparison(
             (operands, Vec::new())
         }
     };
-    let output = emit_text_helper(
-        builder,
-        name,
-        PlanType::Bool,
-        vec![PlanType::StringRef, PlanType::StringRef],
-        operands,
-        span,
-    );
+    let output = temporary(builder, PlanType::Bool, span);
+    crate::frame::emit_declared_external(builder, helper.declare(span), operands, output.clone(), span);
     drop_borrowed_text_temporaries(builder, &incoming, output.local, span);
     Ok(Some(read_place(output, false, span)))
-}
-
-/// Select the runtime operation for the checked text comparison.
-fn text_comparison_name(operator: BinOp) -> Option<&'static str> {
-    Some(match operator {
-        BinOp::Eq => "equal_text",
-        BinOp::Ne => "unequal_text",
-        BinOp::Lt => "less_text",
-        BinOp::Le => "less_equal_text",
-        BinOp::Gt => "greater_text",
-        BinOp::Ge => "greater_equal_text",
-        _ => return None,
-    })
 }
