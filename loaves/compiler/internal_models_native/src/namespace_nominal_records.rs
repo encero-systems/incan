@@ -209,6 +209,19 @@ pub enum CloneReceiverStep {
     TupleField(usize),
     /// Checked scalar or text key identifying an independent element read.
     Index(CheckedTextInput),
+    /// Written nonnegative index whose closed carrier can select a tuple field.
+    LiteralIndex(usize),
+}
+
+impl CloneReceiverStep {
+    /// Lend the runtime key when this projection observes a collection or slice.
+    pub fn index_input(&self) -> Option<CheckedTextInput> {
+        match self {
+            Self::Index(input) => Some(*input),
+            Self::LiteralIndex(_) => Some(CheckedTextInput::Other),
+            Self::Field(_) | Self::TupleField(_) => None,
+        }
+    }
 }
 
 /// A checked collection operation's carrier and source position, retained independently of its operands.

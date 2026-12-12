@@ -275,7 +275,8 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::NestedAssignments
         | NominalFrameVersion::ProjectedVectorMethods
         | NominalFrameVersion::ProjectedCursors
-        | NominalFrameVersion::NativeRecordConstructors => (
+        | NominalFrameVersion::NativeRecordConstructors
+        | NominalFrameVersion::LiteralIndexPaths => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
@@ -308,6 +309,7 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 NominalFrameVersion::ProjectedVectorMethods => "incan.compiler.namespace-nominal-frames/65",
                 NominalFrameVersion::ProjectedCursors => "incan.compiler.namespace-nominal-frames/66",
                 NominalFrameVersion::NativeRecordConstructors => "incan.compiler.namespace-nominal-frames/67",
+                NominalFrameVersion::LiteralIndexPaths => "incan.compiler.namespace-nominal-frames/68",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",

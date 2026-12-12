@@ -1,7 +1,7 @@
 //! Close explicit Clone receivers while retaining the checked accessors that materialize an indexed path.
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
-use incan_semantics_core::body_ir::{Place, PlaceElem};
+use incan_semantics_core::body_ir::{Constant, Operand, Place, PlaceElem};
 use internal_models_native::namespace_nominal_records::{
     CheckedTextInput, CloneCallFacts, CloneReceiverStep, OwnedCloneKind,
 };
@@ -25,7 +25,12 @@ pub(crate) fn checked_projection(place: &Place) -> Option<Vec<CloneReceiverStep>
     projections
         .iter()
         .map(|step| match step {
-            PlaceElem::Index(key) => Some(CloneReceiverStep::Index(checked_text_input(key))),
+            PlaceElem::Index(key) => Some(match key.as_ref() {
+                Operand::Constant(Constant::Int(index)) if let Ok(index) = usize::try_from(*index) => {
+                    CloneReceiverStep::LiteralIndex(index)
+                }
+                _ => CloneReceiverStep::Index(checked_text_input(key)),
+            }),
             PlaceElem::Field {
                 name,
                 canonical: None,
@@ -48,31 +53,36 @@ pub(crate) fn declare(
     let mut storage = selected_field_type(frame, call.local, &[], intrinsics)?;
     let mut materialized = false;
     for step in &call.projection {
-        storage = match step {
+        let selected = match step {
             CloneReceiverStep::Field(field) => {
-                let selected = close_field_path(frame, storage, std::slice::from_ref(field), intrinsics)?;
-                if materialized {
-                    declare_copy(frame, &selected, span, externals, effects)?;
-                }
-                selected
+                close_field_path(frame, storage, std::slice::from_ref(field), intrinsics)?
             }
-            CloneReceiverStep::TupleField(slot) => {
-                let selected = tuple_field_type(&storage, *slot)?;
-                if materialized {
-                    declare_copy(frame, &selected, span, externals, effects)?;
-                }
-                selected
-            }
-            CloneReceiverStep::Index(key) => {
+            CloneReceiverStep::TupleField(slot) => tuple_field_type(&storage, *slot)?,
+            CloneReceiverStep::LiteralIndex(slot) if tuple_storage(&storage) => tuple_field_type(&storage, *slot)?,
+            CloneReceiverStep::Index(_) | CloneReceiverStep::LiteralIndex(_) => {
+                let key = step.index_input().ok_or("checked projection lost its index")?;
                 materialized = true;
-                let Some(selected) = declare_index(frame, storage, *key, intrinsics, span, externals, effects)? else {
+                let Some(selected) = declare_index(frame, storage, key, intrinsics, span, externals, effects)? else {
                     return Ok(None);
                 };
-                selected
+                storage = selected;
+                continue;
             }
         };
+        if materialized {
+            declare_copy(frame, &selected, span, externals, effects)?;
+        }
+        storage = selected;
     }
     Ok(Some(storage))
+}
+
+/// Determine whether a checked literal index selects a positional field instead of a collection entry.
+pub(crate) fn tuple_storage(storage: &PlanType) -> bool {
+    matches!(
+        storage,
+        PlanType::Tuple(_) | PlanType::TupleRef(_) | PlanType::TupleMutRef(_)
+    )
 }
 
 /// Select the checked positional field from its exact tuple representation.

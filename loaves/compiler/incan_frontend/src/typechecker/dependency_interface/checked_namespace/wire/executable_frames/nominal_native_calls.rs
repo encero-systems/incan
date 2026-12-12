@@ -329,13 +329,10 @@ pub(super) fn restore_native_operand(value: Cell, version: NominalFrameVersion) 
     }
     if matches!(access, CheckedOperandAccess::IndexedField { .. }) {
         use internal_models_native::namespace_nominal_records::CloneReceiverStep;
-        let index_depth = indexed_field
-            .iter()
-            .filter(|step| matches!(step, CloneReceiverStep::Index(_)))
-            .count();
+        let index_depth = indexed_field.iter().filter(|step| step.index_input().is_some()).count();
         let supported = match indexed_field.last() {
             Some(CloneReceiverStep::Field(_) | CloneReceiverStep::TupleField(_)) => index_depth > 0,
-            Some(CloneReceiverStep::Index(_)) => {
+            Some(CloneReceiverStep::Index(_) | CloneReceiverStep::LiteralIndex(_)) => {
                 version.has_nested_assignments() || version.has_indexed_value_operands() && index_depth > 1
             }
             None => false,

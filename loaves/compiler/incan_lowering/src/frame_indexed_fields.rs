@@ -30,7 +30,7 @@ pub(crate) fn checked_indexed_method_receiver(operand: &Operand) -> Option<Nativ
     }
     let local = read.place.local_id()?.index();
     let steps = crate::frame_clone_receiver::checked_projection(&read.place)?;
-    if !steps.iter().any(|step| matches!(step, CloneReceiverStep::Index(_))) {
+    if !steps.iter().any(|step| step.index_input().is_some()) {
         return None;
     }
     Some(NativeOperandFacts {
@@ -557,16 +557,18 @@ fn resolve(
 ) -> Result<Option<(PlanType, Vec<IndexedStep>)>, String> {
     let mut storage = selected_field_type(frame, slot, &[], intrinsics)?;
     let mut steps = Vec::new();
-    let mut indexed = false;
     for step in path {
         let selected = match step {
-            CloneReceiverStep::Index(key) => {
+            CloneReceiverStep::LiteralIndex(slot) if crate::frame_clone_receiver::tuple_storage(&storage) => {
+                crate::frame_clone_receiver::tuple_field_type(&storage, *slot)?
+            }
+            CloneReceiverStep::Index(_) | CloneReceiverStep::LiteralIndex(_) => {
+                let key = step.index_input().ok_or("checked projection lost its index")?;
                 let Some(element) = indexed_element_type(&storage) else {
                     return Ok(None);
                 };
-                steps.push(IndexedStep::Index(storage, *key));
+                steps.push(IndexedStep::Index(storage, key));
                 storage = element;
-                indexed = true;
                 continue;
             }
             CloneReceiverStep::Field(field) => {
@@ -577,7 +579,7 @@ fn resolve(
         steps.push(IndexedStep::Field(selected.clone()));
         storage = selected;
     }
-    Ok(indexed.then_some((storage, steps)))
+    Ok(Some((storage, steps)))
 }
 
 /// Select the immediate stored element of a supported shared list or dictionary index.

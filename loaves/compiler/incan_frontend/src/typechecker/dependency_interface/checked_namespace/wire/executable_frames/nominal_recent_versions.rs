@@ -9,6 +9,23 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
     use internal_models_native::namespace_nominal_records::{NativeCallFacts, StaticCollectionOperation};
 
     use internal_models_native::namespace_nominal_records::{CallableArgumentFacts, CheckedOperandAccess};
+    let has_literal_index = |path: &[CloneReceiverStep]| {
+        path.iter()
+            .any(|step| matches!(step, CloneReceiverStep::LiteralIndex(_)))
+    };
+    if frames.iter().any(|frame| {
+        frame
+            .demands
+            .native_operands()
+            .any(|operand| has_literal_index(&operand.indexed_field))
+            || frame
+                .demands
+                .clone_calls
+                .iter()
+                .any(|call| has_literal_index(&call.projection))
+    }) {
+        return Some(NominalFrameVersion::LiteralIndexPaths);
+    }
     if frames
         .iter()
         .any(|frame| frame.demands.native_calls.iter().any(|call| call.native_constructor))

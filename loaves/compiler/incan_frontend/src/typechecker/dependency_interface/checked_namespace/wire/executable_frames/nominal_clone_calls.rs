@@ -73,6 +73,13 @@ pub(super) fn project_place_steps(steps: &[CloneReceiverStep], version: NominalF
                         None,
                     ),
                     CloneReceiverStep::TupleField(slot) => (Cell::None, Cell::None, Some(*slot)),
+                    CloneReceiverStep::LiteralIndex(index) => (
+                        Cell::None,
+                        Cell::Some(Box::new(collections::project_text_input(
+                            internal_models_native::namespace_nominal_records::CheckedTextInput::Other,
+                        ))),
+                        Some(*index),
+                    ),
                 };
                 let mut fields = vec![field, key];
                 if version.has_tuple_index_paths() {
@@ -110,6 +117,14 @@ fn restore_clone_step(value: Cell, version: NominalFrameVersion) -> Result<Clone
         .map_err(|_| "invalid namespace clone receiver step fields")?;
     match (field, key, tuple) {
         (Cell::None, Cell::None, Some(slot)) => Ok(CloneReceiverStep::TupleField(slot)),
+        (Cell::None, Cell::Some(key), Some(slot)) if version.has_literal_index_paths() => {
+            if collections::restore_text_input(*key)?
+                != internal_models_native::namespace_nominal_records::CheckedTextInput::Other
+            {
+                return Err("invalid namespace literal index with another key".into());
+            }
+            Ok(CloneReceiverStep::LiteralIndex(slot))
+        }
         (Cell::Some(field), Cell::None, None) => {
             let fields = collections::restore_fields(Cell::List(vec![*field]))?;
             let [field] = fields

@@ -3,7 +3,7 @@
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{OwnershipFact, PlaceElem, PlaceOperand};
 use internal_models_native::namespace_nominal_records::{
-    CheckedOperandAccess, CheckedTextInput, CloneReceiverStep, CollectionCallKind, NativeOperandFacts,
+    CheckedOperandAccess, CheckedTextInput, CollectionCallKind, NativeOperandFacts,
 };
 
 use crate::frame_collection_uses::{checked_collection_fields_in, selected_field_type};
@@ -21,7 +21,7 @@ pub(crate) fn checked_projected_cursor(read: &PlaceOperand, item: usize) -> Opti
         ),
         _ => {
             let path = crate::frame_clone_receiver::checked_projection(&read.place)?;
-            if !path.iter().any(|step| matches!(step, CloneReceiverStep::Index(_))) {
+            if !path.iter().any(|step| step.index_input().is_some()) {
                 return None;
             }
             (CheckedOperandAccess::IndexedField { borrowed: true }, Vec::new(), path)
