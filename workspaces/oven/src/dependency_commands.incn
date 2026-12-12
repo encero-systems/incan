@@ -201,10 +201,8 @@ def admitted_locals(original: str, manifest: str) -> Result[Dict[str, str], str]
             Err(_) => continue
         if directory.0 != start.0 and document.intent.name not in found:
             found[document.intent.name] = relative_place(start, directory)
-        for dependency in document.intent.dependencies:
-            if dependency.git is not None or dependency.path == "":
-                continue
-            target = match directory.joinpath(dependency.path).resolve():
+        for dependency in document.intent.dependency_paths():
+            target = match directory.joinpath(dependency).resolve():
                 Ok(found_directory) => found_directory
                 Err(_) => continue
             if let Some(workspace) = members:
