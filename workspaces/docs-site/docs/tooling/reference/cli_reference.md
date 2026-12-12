@@ -382,7 +382,7 @@ Each byte count sums the logical lengths of removed regular files in its categor
 
 ## `oven bakery verify`
 
-Reads every record segment the bakery's current views reach, every unit record and every byte of every payload file in the selected bakery. A segment whose bytes do not match its name is reported by its path with `segment does not match its digest`. A damaged record is named. A payload file that does not match its committed digest is reported by its canonical object path. Each damaged object is reported once. Verification does not change records or payloads. Exits `0` when nothing is damaged and `1` otherwise.
+Reads every record segment the bakery's current views reach, every unit record, every byte of every unit payload, and the files of each placed Git tree and admitted local copy in the selected bakery. Placement verification uses the local Git mirror or admission record to distinguish archived source files from later Oven outputs under `target/incan`. A segment whose bytes do not match its name is reported by its path with `segment does not match its digest`. A damaged record is named. A payload file that does not match its committed digest is reported by its canonical object path. A placed source mismatch names the placed directory, the recorded canonical archive digest, and a recovery command to run from a consuming project. Each damaged object is reported once. Verification leaves the bakery contents intact. Exits `0` when nothing is damaged and `1` otherwise.
 
 
 ## `oven bakery repair-payload SHA256 FILE`

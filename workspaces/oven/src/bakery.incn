@@ -30,6 +30,7 @@ from graph_read_demands import note_graph_demand
 from std.fs import Path
 from std.primitives.locking import LockGuard
 from files import make_directory, read_json
+from git_store import GitStore
 from home_paths import home
 pub from home_paths import bakery
 from pub::incan_platform.trace import Operation
@@ -833,7 +834,7 @@ pub def verification_entries() -> int:
 
 pub def verify_all(store: Path) -> Result[list[str], str]:
     """
-    Read every byte of every unit's payloads and compare them with their digests; return what was damaged.
+    Compare record segments, unit payloads and placed source archives with their digests; return what was damaged.
 
     Verification only reports. A damaged payload remains untouched until explicit verified re-admission.
     """
@@ -854,6 +855,7 @@ pub def verify_all(store: Path) -> Result[list[str], str]:
             Ok(found) =>
                 if let Some(value) = found:
                     damaged.extend(verify_record(store, key, value))
+    damaged.extend(GitStore.verify_bakery(store)?)
     return Ok(damaged)
 
 def verify_record(store: Path, key: str, value: bytes) -> list[str]:

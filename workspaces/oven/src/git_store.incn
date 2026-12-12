@@ -15,11 +15,12 @@ from std.tempfile import TemporaryDirectory
 from files import json_text, make_directory, read_json, write
 from git_sources import GitRequest, GitRevisionKind, revision_key
 from home_paths import bakery
-from json_fields import required_text
+from json_fields import required_items, required_text, string_value
 from observation import ObservationClock, settle_source_publication, trace
 from publication import publish
 from request_environment import GIT_CONFIG_INPUTS, environment_value
 from source_archive_codec import TarEntry, archive_digest, read_archive
+from source_tree_entries import source_tree_digest
 from unix_source_mode import set_unix_source_mode
 from pub::incan_platform.error_text import io_result
 
@@ -85,6 +86,14 @@ pub class GitStore:
         if not directory.is_dir():
             return Ok(None)
         return Ok(Some(GitStore(root=io_result(directory.resolve())?)))
+
+    @staticmethod
+    pub def verify_bakery(bakery_root: Path) -> Result[list[str], str]:
+        """Re-form the canonical source archives in this Bakery and report each damaged placement."""
+        if not bakery_root.exists():
+            return Ok([])
+        physical = io_result(bakery_root.resolve())?
+        return GitStore(root=physical.joinpath("git")).verify_placements()
 
     pub def resolved(self, request: GitRequest, mut clock: BorrowedMut[ObservationClock]) -> Result[GitPin, str]:
         """
@@ -182,9 +191,7 @@ pub class GitStore:
         mirror = self.mirror(pin.repository)?
         fetch_commit(mirror, pin)?
         # 2. Regular files only: a link or another entry kind in the commit's tree is refused by the archive reader.
-        reading = f"cannot read {pin.commit} of {pin.repository}"
-        archive = git(["--git-dir", mirror.0, "archive", "--format=tar", pin.commit], reading)?
-        entries = read_archive(archive).map_err((reason) => f"{pin.repository} at {pin.commit}: {reason}")?
+        entries = archived_commit(mirror, pin.repository, pin.commit)?
         digest = archive_digest(entries)?
         # 3. The repository answered a commit whose tree is not the one the lock pinned.
         if pin.digest != "" and digest != pin.digest:
@@ -340,6 +347,65 @@ pub class GitStore:
             return Ok(None)
         return Ok(Some((required_text(value, "name")?, required_text(value, "digest")?)))
 
+    def verify_placements(self) -> Result[list[str], str]:
+        """Audit the recorded Git trees and local generations without fetching, admitting or updating any record."""
+        mut damaged: list[str] = []
+        for repository in placed_children(self.root.joinpath(TREES))?:
+            for record in placed_children(repository)?:
+                if record.name().endswith(".json"):
+                    name = record.name()
+                    tree = repository.joinpath(name[:len(name) - len(".json")])
+                    if let Some(reason) = self.placement_damage(tree, record):
+                        damaged.append(reason)
+        for generation in placed_children(self.root.joinpath(LOCAL))?:
+            if generation.name() != CURRENT:
+                tree = generation.joinpath(LOCAL_SOURCE)
+                if let Some(reason) = self.placement_damage(tree, local_record(tree)):
+                    damaged.append(reason)
+        return Ok(sorted(damaged))
+
+    def placement_damage(self, tree: Path, record: Path) -> Option[str]:
+        """Report an unreadable placement or its actual digest, with the recorded digest and a recovery command."""
+        document = match read_json(record):
+            Ok(found) => found
+            Err(reason) => return Some(f"{tree.0}: cannot read the recorded source digest: {reason}")
+        pinned = match read_origin(document):
+            Ok(found) => found
+            Err(reason) => return Some(f"{tree.0}: cannot read the recorded source digest: {reason}")
+        mut detail = ""
+        match self.placed_digest(tree, pinned, document):
+            Ok(found) =>
+                if found == pinned.digest:
+                    return None
+                detail = f"found {found}"
+            Err(reason) => detail = reason
+        command = self.placement_recovery(tree)
+        return Some(f"{tree.0}: placed source differs from recorded digest {pinned.digest} ({detail}); {command}")
+
+    def placed_digest(self, tree: Path, pinned: GitOrigin, document: JsonValue) -> Result[str, str]:
+        """Get archived membership from the local receipt or Git mirror, then hash the placed files."""
+        mut archived: list[str] = []
+        if pinned.commit == "":
+            for entry in required_items(document, "files")?:
+                archived.append(string_value(entry)?)
+        else:
+            mirror = self.mirror_path(pinned.repository)
+            archived = [entry.path for entry in archived_commit(mirror, pinned.repository, pinned.commit)?]
+        return source_tree_digest(tree, archived)
+
+    def placement_recovery(self, tree: Path) -> str:
+        """Give a shell command that preserves the damaged bytes and rebuilds the pin from the consumer's root."""
+        bakery_root = shell_argument(self.root.parent().0)
+        recover = f"INCAN_BAKERY={bakery_root} oven lock"
+        if not tree.exists() and not tree.is_symlink():
+            return f"from a consuming project, run: {recover}"
+        template = shell_argument(self.root.joinpath(".source-quarantine.XXXXXXXX").0)
+        placed = shell_argument(tree.0)
+        return (
+            f"from a consuming project, run: quarantine=$(mktemp -d {template})"
+            + f" && mv -- {placed} \"$quarantine/source\" && {recover}"
+        )
+
     def place(self, target: Path, entries: list[TarEntry]) -> Result[None, str]:
         """Write a tree's files into a private stage, then move the whole stage to `target` in one rename."""
         stage = self.tree_stage()?
@@ -380,13 +446,17 @@ pub class GitStore:
 
     def mirror(self, repository: str) -> Result[Path, str]:
         """The repository's bare mirror, made on first use with automatic garbage collection off."""
-        path = self.root.joinpath(MIRRORS).joinpath(repository_key(repository))
+        path = self.mirror_path(repository)
         if not path.joinpath("HEAD").is_file():
             make_directory(path.parent())?
             _ = git(["init", "--bare", "--quiet", path.0], f"cannot make the mirror of {repository}")?
             # Fetched commits are reached by no reference, so collection would drop them.
             _ = git(["--git-dir", path.0, "config", "gc.auto", "0"], f"cannot configure the mirror of {repository}")?
         return Ok(path)
+
+    def mirror_path(self, repository: str) -> Path:
+        """Locate the repository's mirror without opening or creating it."""
+        return self.root.joinpath(MIRRORS).joinpath(repository_key(repository))
 
     def recorded(self, repository: str, commit: str) -> Result[Option[GitOrigin], str]:
         """What the store recorded when it extracted `commit` of `repository`; `None` when it has not."""
@@ -396,17 +466,7 @@ pub class GitStore:
         """Read one tree's record: its repository, commit and digest."""
         if not record.is_file():
             return Ok(None)
-        value = read_json(record)?
-        return Ok(
-            Some(
-                GitOrigin(
-                    repository=required_text(value, "repository")?,
-                    commit=required_text(value, "commit")?,
-                    digest=required_text(value, "digest")?,
-                    location="",
-                ),
-            ),
-        )
+        return Ok(Some(read_origin(read_json(record)?)?))
 
     def tree_path(self, repository: str, commit: str) -> Path:
         """Where the extracted tree of `commit` of `repository` lives."""
@@ -436,6 +496,39 @@ pub class GitStore:
         """Where the digest a local Loaf's directory is admitted at is recorded, keyed by that directory."""
         key = hexlify(sha256.digest(directory.encode()))
         return self.root.joinpath(LOCAL).joinpath(CURRENT).joinpath(key + ".json")
+
+
+def placed_children(directory: Path) -> Result[list[Path], str]:
+    """List the direct children of an existing source-store directory without following directory links."""
+    if directory.is_symlink():
+        return Err(f"{directory.0}: a source-store directory is a link")
+    if not directory.exists():
+        return Ok([])
+    return directory.iterdir().map_err((error) => f"{directory.0}: {error.message()}")
+
+
+def read_origin(value: JsonValue) -> Result[GitOrigin, str]:
+    """Decode the common authority fields of a placed Git tree or local admission."""
+    return Ok(
+        GitOrigin(
+            repository=required_text(value, "repository")?,
+            commit=required_text(value, "commit")?,
+            digest=required_text(value, "digest")?,
+            location="",
+        ),
+    )
+
+
+def archived_commit(mirror: Path, repository: str, commit: str) -> Result[list[TarEntry], str]:
+    """Read the exact archive Git produces from a commit already in the local mirror."""
+    reading = f"cannot read {commit} of {repository}"
+    archive = git(["--git-dir", mirror.0, "archive", "--format=tar", commit], reading)?
+    return read_archive(archive).map_err((reason) => f"{repository} at {commit}: {reason}")
+
+
+def shell_argument(value: str) -> str:
+    """Quote a literal filesystem path as one POSIX shell argument."""
+    return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
 def local_record(copy: Path) -> Path:
