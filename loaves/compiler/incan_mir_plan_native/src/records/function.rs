@@ -1079,6 +1079,12 @@ fn store_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result<StoredT
             remap.slot(NominalKind::Model, *owner, "")?.index,
             remap.slot(NominalKind::Model, *carrier, "")?.index,
         ),
+
+        CalleeKind::ShapeMetadata(name, carrier, shape) => StoredTarget::ShapeMetadata(
+            name.clone(),
+            remap.slot(NominalKind::Model, *carrier, "")?.index,
+            shape.clone(),
+        ),
         // A static cell is named by its declaration, through a product-local ordinal like a model or enum.
         CalleeKind::StaticLoad(slot) => StoredTarget::StaticLoad(remap.slot(NominalKind::Static, *slot, "")?.index),
         CalleeKind::StaticStore(slot) => StoredTarget::StaticStore(remap.slot(NominalKind::Static, *slot, "")?.index),
@@ -1137,6 +1143,12 @@ fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) -> Result<Cal
         StoredTarget::FieldMetadata(owner, carrier) => CalleeKind::FieldMetadata(
             remap.slot(NominalKind::Model, *owner, "")?.index,
             remap.slot(NominalKind::Model, *carrier, "")?.index,
+        ),
+
+        StoredTarget::ShapeMetadata(name, carrier, shape) => CalleeKind::ShapeMetadata(
+            name.clone(),
+            remap.slot(NominalKind::Model, *carrier, "")?.index,
+            shape.clone(),
         ),
         StoredTarget::CloneModel(ordinal) => {
             let slot = remap.slot(NominalKind::Model, *ordinal, "")?;

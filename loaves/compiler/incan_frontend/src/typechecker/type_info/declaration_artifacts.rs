@@ -11,6 +11,10 @@ use super::{
 pub struct DeclarationArtifacts {
     /// The producing package's declared namespace for persistent record identity, absent for unscoped sources.
     pub record_package_identity: Option<incan_semantics_core::record_identity::RecordPackageIdentity>,
+    /// The owning unit's cause when it cannot supply a persistent namespace.
+    pub record_identity_absence: Option<incan_semantics_core::record_identity::RecordIdentityAbsence>,
+    /// Checked model, enum and variant rename facts, keyed by their local declaration spans.
+    pub record_renames: HashMap<Span, incan_semantics_core::record_identity::CheckedRename>,
     /// Explicit callable contracts keyed by the checked declaring identity, including refused executable declarations.
     pub ownership_contracts: BTreeMap<CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract>,
     /// Checked source-signature identities published before body checks or native representation selection.
@@ -23,8 +27,8 @@ pub struct DeclarationArtifacts {
     pub body_ir_trait_adoptions: HashMap<String, Vec<BodyIrCheckedTraitAdoption>>,
     /// Rust trait method slots a class fills with its own methods. The native compiler checks each implementation.
     pub native_trait_implementations: Vec<incan_semantics_core::body_ir::TraitImplementation>,
-    /// Authored bodies that fill implicit standard slots. This authorizes dispatch through the source body.
-    pub authored_standard_implementations: Vec<incan_semantics_core::body_ir::TraitImplementation>,
+    /// Checked bodies that fill implicit standard slots, including demand-selected stored-value defaults.
+    pub checked_standard_implementations: Vec<incan_semantics_core::body_ir::TraitImplementation>,
     /// Checked inheritance and ordered ancestor field identities used by native lowering.
     pub body_ir_class_inheritance: HashMap<String, BodyIrClassInheritance>,
     /// Body IR-only source trait slots adopted by checked derive bundles, keyed by the adopting declaration.

@@ -19,6 +19,7 @@ impl Formatter {
         self.writer.write("model ");
         self.writer.write(&model.name);
         self.format_type_params(&model.type_params);
+        self.format_declaration_rename(model.rename.as_ref());
         if !model.traits.is_empty() {
             self.writer.write(" with ");
             for (i, trait_name) in model.traits.iter().enumerate() {
@@ -337,6 +338,7 @@ impl Formatter {
         self.writer.write("enum ");
         self.writer.write(&en.name);
         self.format_type_params(&en.type_params);
+        self.format_declaration_rename(en.rename.as_ref());
         if let Some(value_type) = &en.value_type {
             self.writer.write("(");
             self.format_value_enum_type(value_type.node);
@@ -355,6 +357,7 @@ impl Formatter {
     /// Write an enum variant's name and optional tuple payload types.
     pub(super) fn format_enum_variant(&mut self, variant: &VariantDecl) {
         self.writer.write(&variant.name);
+        self.format_declaration_rename(variant.rename.as_ref());
         if !variant.fields.is_empty() {
             self.writer.write("(");
             for (i, field) in variant.fields.iter().enumerate() {

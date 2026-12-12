@@ -19,6 +19,8 @@ fn model(name: &str, offset: usize) -> NominalDeclaration {
     NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item: String::new(),
         class_inheritance: None,
@@ -40,6 +42,7 @@ fn model(name: &str, offset: usize) -> NominalDeclaration {
         reflection_fields: None,
         display_method: None,
         newtype_deserialize: Default::default(),
+        newtype_predicates: None,
         newtype_string_conversion: Default::default(),
         reflection_metadata: None,
         comparison_equality: None,

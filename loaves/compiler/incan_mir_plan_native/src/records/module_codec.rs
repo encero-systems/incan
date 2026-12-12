@@ -34,7 +34,11 @@ pub(super) fn encode(members: &[(usize, &FunctionSlot)]) -> Result<Vec<u8>, Stri
 
     let mut nominals = writer.write_nominals(remap.references);
     let mut output = Vec::new();
-    output.extend_from_slice(&profile.digest);
+    output.extend_from_slice(if writer.stored_protocol {
+        &profile.digest
+    } else {
+        &profile.legacy_digest
+    });
     write_dictionary(writer.text, &mut output, String::as_bytes);
     output.append(&mut nominals);
     for table in writer.tables {
@@ -48,10 +52,12 @@ pub(super) fn encode(members: &[(usize, &FunctionSlot)]) -> Result<Vec<u8>, Stri
 pub(super) fn decode(row: &[u8]) -> Result<Vec<FunctionSlot>, String> {
     let profile = Profile::get()?;
     let mut input = Input::new(row, MODULE_CELLS, MODULE_TEXT_BYTES);
-    if input.take(profile.digest.len())? != profile.digest {
+    let digest = input.take(profile.digest.len())?;
+    let stored_protocol = digest == profile.digest;
+    if !stored_protocol && digest != profile.legacy_digest {
         return Err("unrecognized positioned module schema".into());
     }
-    let mut reader = Reader::new(profile);
+    let mut reader = Reader::new(profile, stored_protocol);
     reader.read_text(&mut input)?;
     let mut remap = bind_module_remap(reader.read_nominals(&mut input)?, MODULE_TEXT_BYTES);
     for table in Table::ALL {
@@ -85,6 +91,7 @@ fn write_dictionary<T>(values: HashMap<T, usize>, output: &mut Vec<u8>, bytes: i
 /// The writer owns each distinct string or encoded dictionary entry once, keyed by its complete stored value.
 struct Writer<'a> {
     profile: &'a Profile,
+    stored_protocol: bool,
     text: HashMap<String, usize>,
     tables: [HashMap<Vec<u8>, usize>; 3],
 }
@@ -94,6 +101,7 @@ impl<'a> Writer<'a> {
     fn new(profile: &'a Profile) -> Self {
         Self {
             profile,
+            stored_protocol: false,
             text: HashMap::new(),
             tables: std::array::from_fn(|_| HashMap::new()),
         }
@@ -171,6 +179,7 @@ impl<'a> Writer<'a> {
             .enumerate()
             .find(|(_, variant)| variant.identity == identity)
             .ok_or("undeclared positioned module alternative")?;
+        self.stored_protocol |= variant.stored_protocol;
         put_count(index, output);
         self.fields(&variant.fields, values, output)
     }
@@ -197,6 +206,10 @@ impl<'a> Writer<'a> {
                 put_count(self.text_ordinal(text), output);
             }
             (Cell::Float, Wire::Float(64, bits)) if bits.len() == 8 => output.extend_from_slice(&bits),
+            (Cell::Binary, Wire::Binary(bytes)) => {
+                put_count(bytes.len(), output);
+                output.extend_from_slice(&bytes);
+            }
             (Cell::Text, Wire::SourceFile(file)) => put_count(self.file_ordinal(file.as_str()), output),
             (Cell::Flag, Wire::Boolean(flag)) => output.push(u8::from(flag)),
             (Cell::Signed, Wire::Signed(number)) => {
@@ -235,15 +248,17 @@ struct Entry {
 /// One module's shared projection tables. Dropping the reader frees the transient projections.
 struct Reader<'a> {
     profile: &'a Profile,
+    stored_protocol: bool,
     text: Vec<(Rc<Wire>, usize)>,
     tables: [Vec<Entry>; 3],
 }
 
 impl<'a> Reader<'a> {
     /// Prepare a reader whose lookup tables will be filled in dependency order.
-    fn new(profile: &'a Profile) -> Self {
+    fn new(profile: &'a Profile, stored_protocol: bool) -> Self {
         Self {
             profile,
+            stored_protocol,
             text: Vec::new(),
             tables: std::array::from_fn(|_| Vec::new()),
         }
@@ -352,6 +367,7 @@ impl<'a> Reader<'a> {
             Body::Enum(variants) => {
                 let variant = variants
                     .get(input.index()?)
+                    .filter(|variant| self.stored_protocol || !variant.stored_protocol)
                     .ok_or("unknown positioned module alternative")?;
                 Ok(Wire::Enum(
                     variant.identity.to_vec(),
@@ -394,6 +410,11 @@ impl<'a> Reader<'a> {
                 Wire::Shared(Rc::clone(text))
             }
             Cell::Float => Wire::Float(64, input.take(8)?.to_vec()),
+            Cell::Binary => {
+                let length = input.index()?;
+                input.charge_text(length)?;
+                Wire::Binary(input.take(length)?.to_vec())
+            }
             Cell::Flag => Wire::Boolean(read_flag(input)?),
             Cell::Signed => Wire::integer(input.signed()?),
             Cell::Unsigned => Wire::Unsigned(u128::from(input.unsigned()?)),

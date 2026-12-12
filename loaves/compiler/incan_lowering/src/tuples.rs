@@ -114,6 +114,18 @@ pub fn tuple_element(ty: &PlanType, source: &IncanType) -> Result<TupleElement, 
         PlanType::FunctionPointer(signature) => TupleElement::FunctionPointer(signature.clone()),
         PlanType::ScalarRef(elements) => TupleElement::Reference(false, elements.clone()),
         PlanType::ScalarMutRef(elements) => TupleElement::Reference(true, elements.clone()),
+        PlanType::ListRef(..)
+        | PlanType::ListMutRef(..)
+        | PlanType::SetRef(..)
+        | PlanType::SetMutRef(..)
+        | PlanType::DictRef(..)
+        | PlanType::DictMutRef(..)
+        | PlanType::TupleRef(..)
+        | PlanType::TupleMutRef(..)
+        | PlanType::FrozenCollectionRef(..) => {
+            let (referent, mutable) = crate::explicit_arguments::reference_contract(ty)?;
+            TupleElement::Reference(mutable, vec![referent])
+        }
         PlanType::ModelRef(index, name) => TupleElement::ModelRef(*index, name.clone()),
         PlanType::ModelMutRef(index, name) => TupleElement::ModelMutRef(*index, name.clone()),
         PlanType::EnumRef(index, name) => TupleElement::Reference(false, vec![PlanType::Enum(*index, name.clone())]),

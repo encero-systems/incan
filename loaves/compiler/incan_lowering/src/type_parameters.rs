@@ -339,7 +339,9 @@ pub fn instantiate_parameter(
     let concrete = substitute(&parameter.ty, names, arguments)?;
     let mut result = parameter.clone();
     result.ty = concrete.clone();
-    if owns_instantiated_collection(&parameter.ty, parameter.mutable, &concrete) {
+    if parameter.input_access == incan_semantics_core::IncanInputAccess::Inferred
+        && owns_instantiated_collection(&parameter.ty, parameter.mutable, &concrete)
+    {
         result.native_owned = true;
     }
     Ok(result)
