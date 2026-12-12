@@ -11,7 +11,6 @@ use incan_semantics_core::body_ir::{
 
 use crate::async_::is_future;
 use crate::builtin_calls::{lower_boolean_operator, lower_numeric_helper, lower_runtime_helper, validate_exact_float};
-use crate::builtins::list_call;
 use crate::callable_values::register_callable_item;
 use crate::carrier_operands::{bind_payload_in_place, boundary_plan_operand, element_operand, element_plan_operand};
 use crate::checked_values::{scalar_operand, scalar_place};
@@ -35,9 +34,9 @@ use crate::hashed_collections::{collection_assignment, dictionary_entry_assignme
 use crate::list_iteration::{
     inherit_borrowed_item, initialize_text_iterator, iterator_assignment, list_root_place, operand_list_place,
 };
-use crate::list_methods::{indexed_assignment, indexed_assignment_at};
+use crate::list_methods::{indexed_assignment, indexed_assignment_at, set_list_element};
 use crate::list_values::{frozen_list_assignment, list_assignment, list_base_place, list_borrow};
-use crate::lists::{is_exclusive_borrow, is_list, is_owned_list, list_element, require_list_shape};
+use crate::lists::{is_exclusive_borrow, is_list, is_owned_list};
 use crate::matches::lower_enum_match;
 use crate::model_lists::{prefix_place, structural_prefix};
 use crate::model_values::compare_models;
@@ -543,20 +542,7 @@ fn element_assignment(
         if is_list(&container_type) {
             let subscript = scalar_operand(builder, index, span)?;
             let container = mutable_element_prefix(builder, destination, last, span)?;
-            let (leaf, depth) = require_list_shape(&container_type, "invalid Body IR list write container")?;
-            let reference = list_borrow(builder, container, true, span)?;
-            let output = temporary(builder, PlanType::Unit, span);
-            list_call(
-                builder,
-                "set_list",
-                list_element(&leaf, depth),
-                vec![PlanType::ListMutRef(leaf, depth), PlanType::Int, ty],
-                PlanType::Unit,
-                vec![reference, subscript, argument],
-                output,
-                span,
-            );
-            return Ok(());
+            return set_list_element(builder, container, subscript, argument, span);
         }
         if is_collection(&container_type) {
             let types = collection_arguments(&container_type);

@@ -1,7 +1,7 @@
 //! Close checked fields read from shared list, slice, and dictionary elements.
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
-use incan_semantics_core::body_ir::{Body, Operand, PlaceElem, Rvalue, Statement, StatementKind};
+use incan_semantics_core::body_ir::{Body, Operand, Place, PlaceElem, Rvalue, Statement, StatementKind};
 use internal_models_native::namespace_nominal_records::{
     CheckedOperandAccess, CheckedTextInput, CloneReceiverStep, CollectionCallFacts, CollectionCallKind,
     NativeOperandFacts,
@@ -16,13 +16,44 @@ use crate::slice_inputs::viewed_list_shape;
 /// Retain the ordered storage steps for a field after an index or a nested index.
 pub(crate) fn checked_indexed_field(operand: &Operand) -> Option<Vec<CloneReceiverStep>> {
     let Operand::Place(read) = operand else { return None };
-    let index_depth = read
-        .place
+    checked_indexed_path(&read.place)
+}
+
+/// Retain a method receiver's element path even when checked ownership requires an exclusive loan.
+pub(crate) fn checked_indexed_method_receiver(operand: &Operand) -> Option<NativeOperandFacts> {
+    let Operand::Place(read) = operand else { return None };
+    if !matches!(
+        read.fact,
+        incan_semantics_core::body_ir::OwnershipFact::Borrow | incan_semantics_core::body_ir::OwnershipFact::MutBorrow
+    ) {
+        return None;
+    }
+    let local = read.place.local_id()?.index();
+    let steps = crate::frame_clone_receiver::checked_projection(&read.place)?;
+    if !steps.iter().any(|step| matches!(step, CloneReceiverStep::Index(_))) {
+        return None;
+    }
+    Some(NativeOperandFacts {
+        parameter: 0,
+        value: CheckedTextInput::Local {
+            slot: local,
+            clone: false,
+        },
+        fields: Vec::new(),
+        access: CheckedOperandAccess::IndexedField { borrowed: true },
+        indexed_field: steps,
+        payload_steps: Vec::new(),
+    })
+}
+
+/// Retain canonical fields and the evaluated keys of a path beyond one ordinary index.
+fn checked_indexed_path(place: &Place) -> Option<Vec<CloneReceiverStep>> {
+    let index_depth = place
         .projection
         .iter()
         .filter(|step| matches!(step, PlaceElem::Index(_)))
         .count();
-    let supported = match read.place.projection.last() {
+    let supported = match place.projection.last() {
         Some(PlaceElem::Field { .. }) => index_depth > 0,
         Some(PlaceElem::Index(_)) => index_depth > 1,
         _ => false,
@@ -30,7 +61,145 @@ pub(crate) fn checked_indexed_field(operand: &Operand) -> Option<Vec<CloneReceiv
     if !supported {
         return None;
     }
-    crate::frame_clone_receiver::checked_projection(&read.place)
+    crate::frame_clone_receiver::checked_projection(place)
+}
+
+/// Retain a checked replacement and the indexed destination whose owner is reborrowed after it.
+pub(crate) fn checked_indexed_assignment(statement: &Statement) -> Option<CollectionCallFacts> {
+    let StatementKind::Assign { place, rvalue } = &statement.kind else {
+        return None;
+    };
+    let local = place.local_id()?.index();
+    let path = checked_indexed_path(place)?;
+    let target = NativeOperandFacts {
+        parameter: 0,
+        value: CheckedTextInput::Local {
+            slot: local,
+            clone: false,
+        },
+        fields: Vec::new(),
+        access: CheckedOperandAccess::IndexedField { borrowed: false },
+        indexed_field: path,
+        payload_steps: Vec::new(),
+    };
+    let value = match rvalue {
+        Rvalue::Use(input) => crate::frame_native_operands::checked_operand(1, input),
+        _ => None,
+    };
+    Some(CollectionCallFacts {
+        local,
+        kind: CollectionCallKind::IndexedAssignment(std::iter::once(target).chain(value).collect()),
+        start: statement.span.start,
+        text_literal: None,
+    })
+}
+
+/// Declare the replacement before the mutable path, matching the checked indexed assignment order.
+pub(crate) fn declare_indexed_assignment(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    inputs: &[NativeOperandFacts],
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    let (target, replacement) = match inputs {
+        [target] => (target, None),
+        [target, replacement] => (target, Some(replacement)),
+        _ => return Err("checked indexed assignment lost its destination".into()),
+    };
+    let Some((selected, mut steps)) = resolve(frame, slot, &target.indexed_field, intrinsics)? else {
+        return Ok(());
+    };
+    if let Some(replacement) = replacement {
+        crate::frame_native_operands::declare_retained_operand(
+            frame,
+            replacement,
+            &selected,
+            intrinsics,
+            span,
+            externals,
+            effects,
+        )?;
+    }
+    let store = if matches!(steps.last(), Some(IndexedStep::Index(..))) {
+        steps.pop()
+    } else {
+        None
+    };
+    if let Some(IndexedStep::Index(storage, key)) = &store
+        && let Ok([key_type, _]) = <[PlanType; 2]>::try_from(collection_arguments(storage))
+    {
+        externals.extend(crate::frame_collection_uses::declare_text_input(
+            frame, *key, &key_type, intrinsics, span,
+        )?);
+    }
+    declare_exclusive_path(frame, steps, intrinsics, span, externals)?;
+    if let Some(IndexedStep::Index(storage, _)) = store {
+        if let Some((leaf, depth)) = crate::lists::list_shape(&storage) {
+            externals.push(crate::list_methods::set_list_declaration(leaf, depth, span));
+        } else {
+            externals.push(crate::collections::collection_insert_declaration(&storage, span)?);
+        }
+    }
+    Ok(())
+}
+
+/// Close the receiver carrier before selecting an indexed method's exact checked declaration.
+pub(crate) fn indexed_method_owner(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    operand: &NativeOperandFacts,
+    intrinsics: &[EnumDeclaration],
+) -> Result<PlanType, String> {
+    resolve(frame, slot, &operand.indexed_field, intrinsics)?
+        .map(|(owner, _)| owner)
+        .ok_or_else(|| "checked indexed method receiver lost its element type".into())
+}
+
+/// Declare the mutable access chosen by the selected receiver, or its checked shared access.
+#[allow(clippy::too_many_arguments)] // The selected source method determines both loan permissions.
+pub(crate) fn declare_indexed_method_receiver(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    operand: &NativeOperandFacts,
+    writable: bool,
+    compiled: bool,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    if writable {
+        if let Some((_, steps)) = resolve(frame, slot, &operand.indexed_field, intrinsics)? {
+            declare_exclusive_path(frame, steps, intrinsics, span, externals)?;
+        }
+    } else {
+        let usage = if compiled {
+            IndexedUse::Value
+        } else {
+            IndexedUse::Method
+        };
+        declare_indexed_access(frame, slot, operand, usage, intrinsics, span, externals, effects)?;
+    }
+    Ok(())
+}
+
+/// Reborrow each indexed owner before projecting its field or proceeding to the next index.
+fn declare_exclusive_path(
+    frame: &FrameSelection<'_>,
+    steps: Vec<IndexedStep>,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    for step in steps {
+        if let IndexedStep::Index(storage, key) = step {
+            crate::frame_projected_aliases::declare_exclusive_index(frame, &storage, key, intrinsics, span, externals)?;
+        }
+    }
+    Ok(())
 }
 
 /// Retain a value read that has no enclosing call or constructor to carry its indexed field facts.
@@ -209,6 +378,7 @@ enum IndexedUse<'a> {
     Value,
     Argument(&'a PlanType),
     Match,
+    Method,
 }
 
 /// Match the emitter's shared field projection, explicit loan, or stepwise owned element read.
@@ -229,6 +399,16 @@ fn declare_indexed_access(
     let lends = match usage {
         IndexedUse::Value => false,
         IndexedUse::Argument(expected) => lends_field(&field, expected),
+        IndexedUse::Method => steps.iter().all(|step| match step {
+            IndexedStep::Index(receiver, _) => {
+                viewed_list_shape(receiver).is_some()
+                    || matches!(
+                        receiver,
+                        PlanType::Dict(..) | PlanType::DictRef(..) | PlanType::DictMutRef(..)
+                    )
+            }
+            IndexedStep::Field(_) => true,
+        }),
         IndexedUse::Match => steps.iter().all(|step| match step {
             IndexedStep::Index(receiver, _) => viewed_list_shape(receiver).is_some(),
             IndexedStep::Field(_) => true,

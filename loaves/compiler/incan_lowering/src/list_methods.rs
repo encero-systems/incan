@@ -939,20 +939,32 @@ pub fn set_list_element(
         &place_type(&builder.locals, &receiver),
         "unsupported Body IR indexed assignment on non-list",
     )?;
-    let element = list_element(&leaf, depth);
     let reference = list_borrow(builder, receiver, true, span)?;
     let unit = temporary(builder, PlanType::Unit, span);
-    list_call(
+    crate::builtins::emit_list_declaration(
         builder,
-        "set_list",
-        element.clone(),
-        vec![PlanType::ListMutRef(leaf, depth), PlanType::Int, element],
-        PlanType::Unit,
+        set_list_declaration(leaf, depth, span),
         vec![reference, subscript, argument],
         unit,
         span,
     );
     Ok(())
+}
+
+/// Declare the existing list replacement runtime for the selected element layout.
+pub(crate) fn set_list_declaration(
+    leaf: incan_mir_plan_native::ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> ExternalFunction {
+    let element = list_element(&leaf, depth);
+    list_declaration(
+        "set_list",
+        element.clone(),
+        vec![PlanType::ListMutRef(leaf, depth), PlanType::Int, element],
+        PlanType::Unit,
+        span,
+    )
 }
 
 /// Materialize the checked single value before borrowing its indexing destination mutably.

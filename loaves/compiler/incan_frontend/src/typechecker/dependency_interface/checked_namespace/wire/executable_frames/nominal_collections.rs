@@ -65,6 +65,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::IndexedOperand(_) => 56,
         CollectionCallKind::IndexedCompare { comparison, .. } => 57 + comparison_tag(comparison),
         CollectionCallKind::IndexedMatch(_) => 63,
+        CollectionCallKind::IndexedAssignment(_) => 64,
         CollectionCallKind::StoreField { .. } => 11,
         CollectionCallKind::BorrowedCursor { .. } => 12,
         CollectionCallKind::Method(ref method) if method.receiver_index.is_some() => 54,
@@ -241,6 +242,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         let inputs = match &call.kind {
             CollectionCallKind::Method(method) => method.projected_inputs.as_slice(),
             CollectionCallKind::IndexedCompare { operands, .. } => operands,
+            CollectionCallKind::IndexedAssignment(operands) => operands,
             CollectionCallKind::WriteIndex { operands, .. } if version.has_indexed_write_operands() => operands,
             _ => &[],
         };
@@ -608,6 +610,21 @@ pub(super) fn restore_collection_call(
                 return Err("invalid namespace indexed match operand".into());
             }
             CollectionCallKind::IndexedMatch(input)
+        }
+        64 if version.has_nested_assignments() => {
+            let operands = std::mem::take(&mut projected);
+            let target = match operands.as_slice() {
+                [target] => target,
+                [target, value] if value.parameter == 1 => target,
+                _ => return Err("invalid namespace indexed assignment arity".into()),
+            };
+            if target.parameter != 0
+                || !matches!(target.access, CheckedOperandAccess::IndexedField { borrowed: false })
+                || !matches!(target.value, CheckedTextInput::Local { slot, clone: false } if slot == local)
+            {
+                return Err("invalid namespace indexed assignment place".into());
+            }
+            CollectionCallKind::IndexedAssignment(operands)
         }
         40..=41 if version.has_indexed_fields() => {
             let source = payload.take().ok_or("missing namespace indexed field value")?;

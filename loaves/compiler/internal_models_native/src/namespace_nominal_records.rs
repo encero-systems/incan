@@ -355,6 +355,8 @@ pub enum CollectionCallKind {
     IndexedOperand(NativeOperandFacts),
     /// Observe an indexed match scrutinee using the checked place and copy authority.
     IndexedMatch(NativeOperandFacts),
+    /// Replace a field or entry through an indexed path; the destination precedes its optional written value.
+    IndexedAssignment(Vec<NativeOperandFacts>),
     /// Compare two operands when at least one uses an indexed projection.
     IndexedCompare {
         /// Checked comparison selected before native layouts are closed.
@@ -415,7 +417,7 @@ impl CollectionCallKind {
     /// Lend typed input preparations without re-creating the collection operation.
     fn native_operands(&self) -> impl Iterator<Item = &NativeOperandFacts> {
         let direct = match self {
-            Self::WriteIndex { operands, .. } => operands.as_slice(),
+            Self::WriteIndex { operands, .. } | Self::IndexedAssignment(operands) => operands.as_slice(),
             Self::IndexedCompare { operands, .. } => operands,
             Self::Method(method) => method.projected_inputs.as_slice(),
             Self::StoreField { operand, .. } | Self::Repeat(operand) => operand.as_slice(),

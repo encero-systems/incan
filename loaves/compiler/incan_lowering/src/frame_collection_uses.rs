@@ -515,6 +515,11 @@ pub(crate) fn declare_collection_call(
                 frame, call.local, operand, intrinsics, span, externals, effects,
             );
         }
+        CollectionCallKind::IndexedAssignment(operands) => {
+            return crate::frame_indexed_fields::declare_indexed_assignment(
+                frame, call.local, operands, intrinsics, span, externals, effects,
+            );
+        }
         CollectionCallKind::IndexedCompare { comparison, operands } => {
             return crate::frame_comparisons::declare_indexed_comparison(
                 frame,
@@ -973,13 +978,7 @@ fn declare_collection_access(
                         effects,
                     )?;
                 }
-                externals.push(list_declaration(
-                    "set_list",
-                    element.clone(),
-                    vec![PlanType::ListMutRef(leaf, depth), PlanType::Int, element],
-                    PlanType::Unit,
-                    span,
-                ));
+                externals.push(crate::list_methods::set_list_declaration(leaf, depth, span));
             }
         }
         CollectionCallKind::ClonePlace(_) => {

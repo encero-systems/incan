@@ -161,6 +161,9 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
                 CheckedOperandAccess::Direct => !version.has_checked_payloads() || operand.fields.is_empty(),
                 CheckedOperandAccess::Payload => !version.has_checked_payloads() || operand.payload_steps.is_empty(),
                 CheckedOperandAccess::Index { .. } => !version.has_indexed_receivers(),
+                CheckedOperandAccess::IndexedField { borrowed } => {
+                    !version.has_nested_assignments() || !borrowed || !operand.fields.is_empty()
+                }
                 _ => true,
             }
         });
@@ -300,7 +303,9 @@ pub(super) fn restore_native_operand(value: Cell, version: NominalFrameVersion) 
             .count();
         let supported = match indexed_field.last() {
             Some(CloneReceiverStep::Field(_) | CloneReceiverStep::TupleField(_)) => index_depth > 0,
-            Some(CloneReceiverStep::Index(_)) => version.has_indexed_value_operands() && index_depth > 1,
+            Some(CloneReceiverStep::Index(_)) => {
+                version.has_nested_assignments() || version.has_indexed_value_operands() && index_depth > 1
+            }
             None => false,
         };
         if !is_local || !fields.is_empty() || !supported {

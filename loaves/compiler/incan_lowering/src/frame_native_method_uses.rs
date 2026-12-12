@@ -161,10 +161,16 @@ impl FrameSelection<'_> {
         if matches!(selected.identity.origin, SymbolOrigin::Package { .. })
             && let Some(declaration) = self.compiled_call(&selected.identity, Some(&owner), intrinsics, span.clone())?
         {
+            let writable = matches!(
+                declaration.parameters.first(),
+                Some(PlanType::ModelMutRef(..) | PlanType::EnumMutRef(..))
+            );
             crate::frame_method_arguments::declare_indexed_receiver(
                 self,
                 call,
                 &owner,
+                writable,
+                true,
                 intrinsics,
                 &span,
                 &mut dependencies.externals,

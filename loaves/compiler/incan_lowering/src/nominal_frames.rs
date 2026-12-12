@@ -350,6 +350,9 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
             if let Some(value) = crate::frame_indexed_fields::checked_indexed_value(body, statement, &storage.polls) {
                 visit(DeclaredFrameInput::Collection(value), start);
             }
+            if let Some(write) = crate::frame_indexed_fields::checked_indexed_assignment(statement) {
+                visit(DeclaredFrameInput::Collection(write), start);
+            }
             if let Some(alias) = crate::frame_projected_aliases::checked_index_alias(body, statement) {
                 visit(DeclaredFrameInput::Collection(alias), start);
             } else {
@@ -758,7 +761,11 @@ fn checked_receiver_operand(
     args: &[ArgumentElement],
 ) -> Option<internal_models_native::namespace_nominal_records::NativeOperandFacts> {
     use internal_models_native::namespace_nominal_records::CheckedOperandAccess;
-    let input = crate::frame_native_operands::checked_operand(0, args.first()?.as_one()?)?;
+    let operand = args.first()?.as_one()?;
+    if let Some(indexed) = crate::frame_indexed_fields::checked_indexed_method_receiver(operand) {
+        return Some(indexed);
+    }
+    let input = crate::frame_native_operands::checked_operand(0, operand)?;
     match input.access {
         CheckedOperandAccess::Direct if !input.fields.is_empty() => Some(input),
         CheckedOperandAccess::Payload | CheckedOperandAccess::Index { .. } => Some(input),

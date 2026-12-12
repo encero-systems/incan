@@ -107,7 +107,14 @@ pub(crate) fn declare_method_operands(
 ) -> Result<(), String> {
     let method = &frame.module.bodies[selected.position];
     let arguments = &selected.arguments;
-    declare_indexed_receiver(frame, call, owner, intrinsics, span, externals, effects)?;
+    let writable = method
+        .locals
+        .first()
+        .and_then(|local| crate::classes::receiver_mode(&local.origin))
+        == Some(true);
+    declare_indexed_receiver(
+        frame, call, owner, writable, false, intrinsics, span, externals, effects,
+    )?;
     if !arguments.is_empty() {
         let storage =
             crate::type_parameters::callable_storage_arguments(method, arguments, &selected.owned_callable_slots)?;
@@ -153,6 +160,9 @@ pub(crate) fn selected_method_receiver(
         Some(operand) if operand.access == CheckedOperandAccess::Payload => {
             crate::frame_payload_reads::selected_payload_type(frame, receiver, operand, intrinsics)
         }
+        Some(operand) if matches!(operand.access, CheckedOperandAccess::IndexedField { .. }) => {
+            crate::frame_indexed_fields::indexed_method_owner(frame, receiver, operand, intrinsics)
+        }
         Some(operand) if matches!(operand.access, CheckedOperandAccess::Index { .. }) => {
             let storage = selected_field_type(frame, receiver, &operand.fields, intrinsics)?;
             indexed_receiver_carrier(&storage)
@@ -176,11 +186,14 @@ fn indexed_receiver_carrier(storage: &PlanType) -> Result<PlanType, String> {
     Err("checked indexed method receiver lost its element type".into())
 }
 
-/// Declare the same owned element read shared by a selected ordinary method and a compiled Loaf method.
+/// Declare the element access chosen by the exact ordinary or linked receiver contract.
+#[allow(clippy::too_many_arguments)] // The owner and receiver mode come from the selected declaration.
 pub(crate) fn declare_indexed_receiver(
     frame: &FrameSelection<'_>,
     call: &NativeCallFacts,
     expected: &PlanType,
+    writable: bool,
+    compiled: bool,
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
@@ -201,6 +214,10 @@ pub(crate) fn declare_indexed_receiver(
             span,
             externals,
             effects,
+        )?;
+    } else if matches!(input.access, CheckedOperandAccess::IndexedField { .. }) {
+        crate::frame_indexed_fields::declare_indexed_method_receiver(
+            frame, slot, input, writable, compiled, intrinsics, span, externals, effects,
         )?;
     }
     Ok(())

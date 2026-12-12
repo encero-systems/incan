@@ -14,6 +14,19 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
             .demands
             .collection_calls
             .iter()
+            .any(|call| matches!(&call.kind, CollectionCallKind::IndexedAssignment(_)))
+            || frame.demands.native_calls.iter().any(|call| {
+                call.receiver_operand()
+                    .is_some_and(|operand| matches!(operand.access, CheckedOperandAccess::IndexedField { .. }))
+            })
+    }) {
+        return Some(NominalFrameVersion::NestedAssignments);
+    }
+    if frames.iter().any(|frame| {
+        frame
+            .demands
+            .collection_calls
+            .iter()
             .any(|call| matches!(&call.kind, CollectionCallKind::Contains(fields) if !fields.is_empty()))
             || frame
                 .demands
