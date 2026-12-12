@@ -164,7 +164,7 @@ pub(super) fn project_native_operand(operand: &NativeOperandFacts, version: Nomi
         fields.push(Cell::Tuple(vec![tag.project(), key, flag.project()]));
     }
     if version.has_indexed_fields() {
-        fields.push(clone_calls::project_place_steps(&operand.indexed_field));
+        fields.push(clone_calls::project_place_steps(&operand.indexed_field, version));
     }
     if version.has_checked_payloads() {
         fields.push(Cell::List(
@@ -191,7 +191,10 @@ pub(super) fn restore_native_operand(value: Cell, version: NominalFrameVersion) 
         Vec::new()
     };
     let indexed_field = if version.has_indexed_fields() {
-        clone_calls::restore_place_steps(fields.pop().ok_or("missing namespace indexed field selection")?)?
+        clone_calls::restore_place_steps(
+            fields.pop().ok_or("missing namespace indexed field selection")?,
+            version,
+        )?
     } else {
         Vec::new()
     };
@@ -221,7 +224,10 @@ pub(super) fn restore_native_operand(value: Cell, version: NominalFrameVersion) 
         use internal_models_native::namespace_nominal_records::CloneReceiverStep;
         if !is_local
             || !fields.is_empty()
-            || !matches!(indexed_field.last(), Some(CloneReceiverStep::Field(_)))
+            || !matches!(
+                indexed_field.last(),
+                Some(CloneReceiverStep::Field(_) | CloneReceiverStep::TupleField(_))
+            )
             || !indexed_field
                 .iter()
                 .any(|step| matches!(step, CloneReceiverStep::Index(_)))

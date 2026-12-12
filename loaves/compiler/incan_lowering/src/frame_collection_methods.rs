@@ -7,7 +7,7 @@ use incan_mir_plan_native::{Callee as NativeCallee, EnumDeclaration, ExternalFun
 use incan_semantics_core::body_ir::{Callee, HelperOp, Operand, OwnershipFact, PlaceElem, Statement, StatementKind};
 use internal_models_native::namespace_nominal_records::{
     CheckedCollectionMethod, CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
-    CollectionMethodFacts,
+    CollectionMethodFacts, NativeOperandFacts,
 };
 
 use crate::collections::{
@@ -64,8 +64,14 @@ pub(crate) fn checked_collection_method(statement: &Statement) -> Option<Collect
     let projected_inputs = inputs
         .iter()
         .enumerate()
-        .filter_map(|(slot, input)| crate::frame_native_operands::checked_operand(slot, input.as_one()?))
-        .filter(|input| input.access != CheckedOperandAccess::Direct || !input.fields.is_empty())
+        .filter_map(|(slot, input)| {
+            let operand = input.as_one()?;
+            let facts = crate::frame_native_operands::checked_operand(slot, operand)?;
+            (facts.access != CheckedOperandAccess::Direct
+                || !facts.fields.is_empty()
+                || facts.value != checked_text_input(operand))
+            .then_some(facts)
+        })
         .collect();
     let inputs = inputs
         .iter()
@@ -150,6 +156,20 @@ pub(crate) fn declare_collection_method(
                         frame, input, expected, intrinsics, span, externals, effects,
                     )?;
                 }
+            } else if matches!(expected, PlanType::Model(..) | PlanType::Enum(..))
+                && matches!(input, CheckedTextInput::Local { .. })
+            {
+                let operand = NativeOperandFacts {
+                    parameter: slot,
+                    value: input,
+                    fields: Vec::new(),
+                    access: CheckedOperandAccess::Direct,
+                    indexed_field: Vec::new(),
+                    payload_steps: Vec::new(),
+                };
+                crate::frame_native_operands::declare_retained_operand(
+                    frame, &operand, expected, intrinsics, span, externals, effects,
+                )?;
             } else if lent_receiver && *expected == PlanType::StringRef {
                 if matches!(input, CheckedTextInput::Literal | CheckedTextInput::Frozen) {
                     externals.push(crate::frame_runtime::FrameRuntimeCall::ConcatText.declare(span));

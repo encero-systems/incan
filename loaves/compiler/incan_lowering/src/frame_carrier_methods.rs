@@ -2,13 +2,16 @@
 
 use incan_lang::lang::surface::option_methods::OptionMethodId;
 use incan_lang::lang::surface::result_methods::ResultMethodId;
-use incan_mir_plan_native::{Carrier, EnumDeclaration, ExternalFunction, PlanType, SourceSpan, tuple_element_type};
+use incan_mir_plan_native::{
+    Callee as NativeCallee, Carrier, EnumDeclaration, ExternalFunction, PlanType, SourceSpan, tuple_element_type,
+};
 use incan_semantics_core::body_ir::{Callee, Operand, Statement, StatementKind};
 use internal_models_native::namespace_nominal_records::{CarrierReadFacts, CollectionCallFacts, CollectionCallKind};
 
 use crate::frame_collection_uses::{
     checked_collection_fields, checked_text_input, declare_text_input, selected_field_type,
 };
+use crate::frame_native_operands::{checked_operand, declare_retained_operand};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
 use crate::options::{carrier_payload_clone_declaration, retained_carrier_layout};
@@ -38,17 +41,14 @@ pub(crate) fn checked_carrier_read(statement: &Statement) -> Option<CollectionCa
     let Operand::Place(read) = args.first()?.as_one()? else {
         return None;
     };
-    let fallback = if default {
-        Some(checked_text_input(args.get(1)?.as_one()?))
-    } else {
-        None
-    };
+    let fallback = if default { Some(args.get(1)?.as_one()?) } else { None };
     Some(CollectionCallFacts {
         local: read.place.local_id()?.index(),
         kind: CollectionCallKind::CarrierRead(CarrierReadFacts {
             fields: checked_collection_fields(&read.place)?,
             option,
-            fallback,
+            fallback: fallback.map(checked_text_input),
+            fallback_operand: fallback.and_then(|operand| checked_operand(0, operand)),
         }),
         start: statement.span.start,
         text_literal: None,
@@ -63,6 +63,7 @@ pub(crate) fn declare_carrier_read(
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
 ) -> Result<(), String> {
     let storage = selected_field_type(frame, local, &read.fields, intrinsics)?;
     let storage = match storage {
@@ -82,7 +83,9 @@ pub(crate) fn declare_carrier_read(
         .get(present)
         .and_then(|variant| variant.fields.first())
         .ok_or("checked carrier has no present payload")?;
-    if let Some(input) = read.fallback {
+    if let Some(operand) = &read.fallback_operand {
+        declare_retained_operand(frame, operand, payload, intrinsics, span, externals, effects)?;
+    } else if let Some(input) = read.fallback {
         externals.extend(declare_text_input(frame, input, payload, intrinsics, span)?);
     } else if read.option {
         externals.push(unwrap_failure_declaration("unwrap_none", Vec::new(), span));

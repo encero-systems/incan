@@ -117,6 +117,22 @@ pub struct FrameDemandFacts {
     pub rust_items: Vec<String>,
 }
 
+impl FrameDemandFacts {
+    /// Lend every independently typed operand in this frame, including nested aggregate entry fields.
+    pub fn native_operands(&self) -> impl Iterator<Item = &NativeOperandFacts> {
+        self.native_calls
+            .iter()
+            .flat_map(|call| &call.operands)
+            .chain(
+                self.collection_calls
+                    .iter()
+                    .flat_map(|call| call.kind.native_operands()),
+            )
+            .chain(self.static_writes.iter().filter_map(|write| write.operand.as_ref()))
+            .chain(self.static_collections.iter().flat_map(|read| &read.operands))
+    }
+}
+
 /// A native runtime facade selected by checked control flow.
 #[derive(Debug, PartialEq)]
 pub struct RuntimeCallFacts {
@@ -187,6 +203,8 @@ pub struct CloneCallFacts {
 pub enum CloneReceiverStep {
     /// Canonical field with the identity proved by checking.
     Field(FrameFieldRead),
+    /// Positional field on an already checked tuple carrier.
+    TupleField(usize),
     /// Checked scalar or text key identifying an independent element read.
     Index(CheckedTextInput),
 }
@@ -244,6 +262,8 @@ pub enum CollectionCallKind {
         value: CheckedTextInput,
         /// Selected index or key held by the checked projection.
         index: CheckedTextInput,
+        /// Typed value and key operands in the order the indexed assignment evaluates them.
+        operands: Vec<NativeOperandFacts>,
     },
     /// Poll the slice lent by an exact checked parameter and write the item to its checked local.
     SliceCursor { item: usize },
@@ -269,6 +289,8 @@ pub enum CollectionCallKind {
         fields: Vec<FrameFieldRead>,
         /// Checked source whose storage decides whether the assignment takes a copy.
         value: CheckedTextInput,
+        /// Checked source projection and ownership for the exact destination carrier.
+        operand: Option<NativeOperandFacts>,
     },
     /// Poll a shared collection cursor that borrows a local or a canonical nominal field.
     BorrowedCursor {
@@ -376,6 +398,33 @@ impl CheckedLiteralEntry {
     }
 }
 
+impl CollectionCallKind {
+    /// Lend typed input preparations without re-creating the collection operation.
+    fn native_operands(&self) -> impl Iterator<Item = &NativeOperandFacts> {
+        let direct = match self {
+            Self::WriteIndex { operands, .. } => operands.as_slice(),
+            Self::Method(method) => method.projected_inputs.as_slice(),
+            Self::StoreField { operand, .. } | Self::Repeat(operand) => operand.as_slice(),
+            Self::CarrierRead(read) => read.fallback_operand.as_slice(),
+            Self::CarrierWrite { payload, .. }
+            | Self::IndexedFieldValue { source: payload, .. }
+            | Self::Enumerate { source: payload }
+            | Self::TupleOperand(payload)
+            | Self::BytesAsSlice(payload)
+            | Self::ProjectedReturn(payload) => std::slice::from_ref(payload),
+            _ => &[],
+        };
+        let entries = if let Self::SpreadLiteral { entries, .. } = self {
+            entries.as_slice()
+        } else {
+            &[]
+        };
+        direct
+            .iter()
+            .chain(entries.iter().flat_map(CheckedLiteralEntry::operands))
+    }
+}
+
 /// One eager carrier read, preserving its receiver storage and optional fallback.
 #[derive(Debug, PartialEq)]
 pub struct CarrierReadFacts {
@@ -385,6 +434,8 @@ pub struct CarrierReadFacts {
     pub option: bool,
     /// Default evaluated before reading the carrier, or a request to fail on its absent payload.
     pub fallback: Option<CheckedTextInput>,
+    /// Type and access of the checked fallback, when its producer retained those facts.
+    pub fallback_operand: Option<NativeOperandFacts>,
 }
 
 /// A checked value read whose sequence representation determines the native accessor.
@@ -394,6 +445,8 @@ pub enum CheckedSequenceRead {
     Index(CheckedTextInput),
     /// Lend an indexed text value to the checked text operation that borrows it.
     BorrowText(CheckedTextInput),
+    /// Observe a list element under a shared match loan, or materialize an indexed dictionary value.
+    MatchIndex(CheckedTextInput),
     /// Lend the indexed element to its checked reference binding.
     BorrowElement {
         /// The checked index or key at this projection.

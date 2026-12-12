@@ -144,6 +144,7 @@ fn resolve(
             CloneReceiverStep::Field(field) => {
                 close_field_path(frame, storage, std::slice::from_ref(field), intrinsics)?
             }
+            CloneReceiverStep::TupleField(slot) => crate::frame_clone_receiver::tuple_field_type(&storage, *slot)?,
             CloneReceiverStep::Index(key) => {
                 let Some(element) = shared_index_type(&storage) else {
                     return Ok(None);

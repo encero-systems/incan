@@ -1,0 +1,65 @@
+//! Select recent nominal wire versions only when a checked demand needs them.
+
+use internal_models_native::namespace_nominal_records::{
+    CheckedSequenceRead, CloneReceiverStep, CollectionCallKind, NominalFrameFacts, NominalFrameVersion,
+};
+
+/// Choose the version required by typed writes, carrier fallbacks, or guarded observations.
+pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<NominalFrameVersion> {
+    use internal_models_native::namespace_nominal_records::StaticCollectionOperation;
+
+    let has_tuple =
+        |path: &[CloneReceiverStep]| path.iter().any(|step| matches!(step, CloneReceiverStep::TupleField(_)));
+    if frames.iter().any(|frame| {
+        frame
+            .demands
+            .native_operands()
+            .any(|operand| has_tuple(&operand.indexed_field))
+            || frame.demands.clone_calls.iter().any(|call| has_tuple(&call.projection))
+            || frame.demands.collection_calls.iter().any(|call| {
+                matches!(
+                    call.kind,
+                    CollectionCallKind::Read {
+                        operation: CheckedSequenceRead::MatchIndex(_),
+                        ..
+                    }
+                )
+            })
+    }) {
+        return Some(NominalFrameVersion::IndexedMatchAndTuple);
+    }
+    if frames.iter().any(|frame| !frame.demands.callable_items.is_empty()) {
+        return Some(NominalFrameVersion::CallableItems);
+    }
+    if frames.iter().any(|frame| {
+        frame
+            .demands
+            .collection_calls
+            .iter()
+            .any(|call| matches!(&call.kind, CollectionCallKind::CarrierRead(read) if read.fallback_operand.is_some()))
+    }) {
+        return Some(NominalFrameVersion::CarrierFallbackOperands);
+    }
+    if frames.iter().any(|frame| {
+        frame.demands.static_collections.iter().any(|read| {
+            matches!(
+                read.operation,
+                StaticCollectionOperation::TextComparison(_)
+                    | StaticCollectionOperation::FieldCopy
+                    | StaticCollectionOperation::Format(_)
+                    | StaticCollectionOperation::DictionaryWrite(_)
+            )
+        })
+    }) {
+        return Some(NominalFrameVersion::StaticObservations);
+    }
+    frames
+        .iter()
+        .any(|frame| {
+            frame.demands.collection_calls.iter().any(|call| {
+                matches!(&call.kind, CollectionCallKind::WriteIndex { operands, .. } if !operands.is_empty())
+                    || matches!(&call.kind, CollectionCallKind::StoreField { operand: Some(_), .. })
+            })
+        })
+        .then_some(NominalFrameVersion::IndexedWriteOperands)
+}

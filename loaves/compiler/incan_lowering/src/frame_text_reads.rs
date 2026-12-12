@@ -34,7 +34,7 @@ impl TextRead {
         match operation {
             CheckedSequenceRead::Index(_) | CheckedSequenceRead::BorrowText(_) => Some(Self::Index),
             CheckedSequenceRead::Slice => Some(Self::Slice),
-            CheckedSequenceRead::BorrowElement { .. } => None,
+            CheckedSequenceRead::BorrowElement { .. } | CheckedSequenceRead::MatchIndex(_) => None,
         }
     }
 

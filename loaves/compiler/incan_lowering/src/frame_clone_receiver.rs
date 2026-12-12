@@ -18,11 +18,19 @@ use crate::slice_inputs::{slice_element, slice_element_declaration};
 
 /// Retain canonical fields and checked keys in the order that the native receiver visits them.
 pub(crate) fn checked_projection(place: &Place) -> Option<Vec<CloneReceiverStep>> {
-    place
-        .projection
+    let projections = match place.projection.as_slice() {
+        [PlaceElem::Deref, referent @ ..] => referent,
+        projections => projections,
+    };
+    projections
         .iter()
         .map(|step| match step {
             PlaceElem::Index(key) => Some(CloneReceiverStep::Index(checked_text_input(key))),
+            PlaceElem::Field {
+                name,
+                canonical: None,
+                structural: true,
+            } => name.parse().ok().map(CloneReceiverStep::TupleField),
             field => checked_collection_field(field).map(CloneReceiverStep::Field),
         })
         .collect()
@@ -48,6 +56,13 @@ pub(crate) fn declare(
                 }
                 selected
             }
+            CloneReceiverStep::TupleField(slot) => {
+                let selected = tuple_field_type(&storage, *slot)?;
+                if materialized {
+                    declare_copy(frame, &selected, span, externals, effects)?;
+                }
+                selected
+            }
             CloneReceiverStep::Index(key) => {
                 materialized = true;
                 let Some(selected) = declare_index(frame, storage, *key, intrinsics, span, externals, effects)? else {
@@ -58,6 +73,17 @@ pub(crate) fn declare(
         };
     }
     Ok(Some(storage))
+}
+
+/// Select the checked positional field from its exact tuple representation.
+pub(crate) fn tuple_field_type(storage: &PlanType, slot: usize) -> Result<PlanType, String> {
+    let (PlanType::Tuple(fields) | PlanType::TupleRef(fields) | PlanType::TupleMutRef(fields)) = storage else {
+        return Err("checked structural field lost its tuple carrier".into());
+    };
+    fields
+        .get(slot)
+        .map(incan_mir_plan_native::tuple_element_type)
+        .ok_or_else(|| "checked tuple field is outside its carrier".to_owned())
 }
 
 /// Declare the selected owned index; slices materialize only the selected referent.

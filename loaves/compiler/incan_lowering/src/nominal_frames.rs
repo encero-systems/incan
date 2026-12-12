@@ -649,7 +649,7 @@ fn direct_source_operands(call: &incan_semantics_core::body_ir::NamedCallableTar
         && call.binding.slot_arguments().is_some()
 }
 
-/// Lend the whole receiver of an ordinary source or compiled method.
+/// Lend the receiver slot of an ordinary source or compiled method, including a reborrow of its stored referent.
 fn source_method_receiver(call: &MethodTarget, args: &[ArgumentElement]) -> Option<usize> {
     let identity = call.canonical.as_ref()?;
     if !matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
@@ -665,7 +665,12 @@ fn source_method_receiver(call: &MethodTarget, args: &[ArgumentElement]) -> Opti
         return None;
     };
     whole_slot(&read.place).or_else(|| {
-        checked_receiver_operand(args)?;
+        if !matches!(
+            read.place.projection.as_slice(),
+            [incan_semantics_core::body_ir::PlaceElem::Deref]
+        ) {
+            checked_receiver_operand(args)?;
+        }
         read.place.local_id().map(|local| local.index())
     })
 }

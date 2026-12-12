@@ -83,6 +83,10 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             operation: CheckedSequenceRead::BorrowText(_),
             ..
         } => 19,
+        CollectionCallKind::Read {
+            operation: CheckedSequenceRead::MatchIndex(_),
+            ..
+        } => 55,
         CollectionCallKind::CarrierRead(ref read) => {
             20 + 2 * usize::from(!read.option) + usize::from(read.fallback.is_some())
         }
@@ -159,6 +163,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
                 operation:
                     CheckedSequenceRead::Index(input)
                     | CheckedSequenceRead::BorrowText(input)
+                    | CheckedSequenceRead::MatchIndex(input)
                     | CheckedSequenceRead::BorrowElement { key: input, .. },
                 ..
             } => vec![project_text_inputs(input, None)],
@@ -197,6 +202,16 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             | CollectionCallKind::CarrierWrite { payload, .. } => {
                 Cell::Some(Box::new(native_calls::project_native_operand(payload, version)))
             }
+            CollectionCallKind::StoreField {
+                operand: Some(operand), ..
+            } if version.has_indexed_write_operands() => {
+                Cell::Some(Box::new(native_calls::project_native_operand(operand, version)))
+            }
+            CollectionCallKind::CarrierRead(read) if version.has_carrier_fallback_operands() => {
+                read.fallback_operand.as_ref().map_or(Cell::None, |operand| {
+                    Cell::Some(Box::new(native_calls::project_native_operand(operand, version)))
+                })
+            }
             _ => Cell::None,
         };
         row.push(payload);
@@ -219,6 +234,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
     if version.has_collection_operands() {
         let inputs = match &call.kind {
             CollectionCallKind::Method(method) => method.projected_inputs.as_slice(),
+            CollectionCallKind::WriteIndex { operands, .. } if version.has_indexed_write_operands() => operands,
             _ => &[],
         };
         row.push(Cell::List(
@@ -232,7 +248,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
 }
 
 /// Use one stable ordering for both whole-slot and projected comparison tags.
-fn comparison_tag(comparison: CheckedComparison) -> usize {
+pub(super) fn comparison_tag(comparison: CheckedComparison) -> usize {
     match comparison {
         CheckedComparison::Equal => 0,
         CheckedComparison::Unequal => 1,
@@ -244,7 +260,7 @@ fn comparison_tag(comparison: CheckedComparison) -> usize {
 }
 
 /// Recover a checked operation from the offset of its assigned tag.
-fn restore_comparison(offset: usize) -> Result<CheckedComparison, String> {
+pub(super) fn restore_comparison(offset: usize) -> Result<CheckedComparison, String> {
     match offset {
         0 => Ok(CheckedComparison::Equal),
         1 => Ok(CheckedComparison::Unequal),
@@ -352,10 +368,21 @@ pub(super) fn restore_collection_call(
                 .try_into()
                 .map_err(|_| "invalid indexed collection write arity")?;
             let (value, index) = restore_text_inputs(entry)?;
+            let operands = if version.has_indexed_write_operands() {
+                if projected.iter().any(|input| input.parameter > 1)
+                    || projected.windows(2).any(|pair| pair[0].parameter >= pair[1].parameter)
+                {
+                    return Err("invalid namespace indexed write operand position".into());
+                }
+                std::mem::take(&mut projected)
+            } else {
+                Vec::new()
+            };
             CollectionCallKind::WriteIndex {
                 fields: std::mem::take(&mut selectors),
                 value,
                 index: index.ok_or("missing indexed collection write key")?,
+                operands,
             }
         }
         8 if version.has_collection_access() => CollectionCallKind::SliceCursor {
@@ -376,12 +403,21 @@ pub(super) fn restore_collection_call(
                 .try_into()
                 .map_err(|_| "invalid collection field store arity")?;
             let (value, extra) = restore_text_inputs(entry)?;
-            if extra.is_some() || (selectors.is_empty() && !matches!(value, CheckedTextInput::Local { .. })) {
+            let operand = if version.has_indexed_write_operands() {
+                payload.take()
+            } else {
+                None
+            };
+            if extra.is_some()
+                || operand.as_ref().is_some_and(|operand| operand.parameter != 0)
+                || (operand.is_none() && selectors.is_empty() && !matches!(value, CheckedTextInput::Local { .. }))
+            {
                 return Err("unexpected second collection field input".into());
             }
             CollectionCallKind::StoreField {
                 fields: std::mem::take(&mut selectors),
                 value,
+                operand,
             }
         }
         12 if version.has_native_operands() => CollectionCallKind::BorrowedCursor {
@@ -397,7 +433,12 @@ pub(super) fn restore_collection_call(
             item.take(),
             false,
         )?),
-        16 | 19 if version.has_sequence_reads() && (tag == 16 || version.has_source_boundaries()) => {
+        16 | 19 | 55
+            if version.has_sequence_reads()
+                && (tag == 16
+                    || tag == 19 && version.has_source_boundaries()
+                    || tag == 55 && version.has_match_indexes()) =>
+        {
             let [entry] = std::mem::take(&mut inputs)
                 .try_into()
                 .map_err(|_| "invalid collection index read arity")?;
@@ -407,10 +448,10 @@ pub(super) fn restore_collection_call(
             }
             CollectionCallKind::Read {
                 fields: std::mem::take(&mut selectors),
-                operation: if tag == 19 {
-                    CheckedSequenceRead::BorrowText(index)
-                } else {
-                    CheckedSequenceRead::Index(index)
+                operation: match tag {
+                    19 => CheckedSequenceRead::BorrowText(index),
+                    55 => CheckedSequenceRead::MatchIndex(index),
+                    _ => CheckedSequenceRead::Index(index),
                 },
             }
         }
@@ -440,10 +481,20 @@ pub(super) fn restore_collection_call(
             } else {
                 None
             };
+            let fallback_operand = if fallback.is_some() && version.has_carrier_fallback_operands() {
+                let operand = payload.take();
+                if operand.as_ref().is_some_and(|operand| operand.parameter != 0) {
+                    return Err("namespace carrier read must select its sole default".into());
+                }
+                operand
+            } else {
+                None
+            };
             CollectionCallKind::CarrierRead(CarrierReadFacts {
                 fields: std::mem::take(&mut selectors),
                 option: tag <= 21,
                 fallback,
+                fallback_operand,
             })
         }
         24..=29 if version.has_sequence_operations() => CollectionCallKind::Compare {

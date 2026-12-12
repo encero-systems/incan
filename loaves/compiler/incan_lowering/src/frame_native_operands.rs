@@ -103,7 +103,9 @@ pub(crate) fn checked_operand(parameter: usize, argument: &Operand) -> Option<Na
                     (prefix, CheckedOperandAccess::Slice)
                 }
                 // A by-value boundary materializes the referent of a checked loan through its retained reference.
-                Some((PlaceElem::Deref, [])) if clone => (&[][..], CheckedOperandAccess::Direct),
+                Some((PlaceElem::Deref, [])) if clone || read.fact == OwnershipFact::Move => {
+                    (&[][..], CheckedOperandAccess::Direct)
+                }
                 _ if read.fact == OwnershipFact::Copy => return None,
                 _ => (read.place.projection.as_slice(), CheckedOperandAccess::Direct),
             };
@@ -273,7 +275,7 @@ fn declare_direct_operand(
     let expected = payload.as_ref().unwrap_or(expected);
     if matches!(expected, PlanType::Model(..) | PlanType::Enum(..))
         && ((clone && source == *expected)
-            || crate::layout_types::shared_receiver_type(expected.clone()).is_ok_and(|loan| loan == source))
+            || crate::explicit_arguments::reference_contract(&source).is_ok_and(|(referent, _)| &referent == expected))
     {
         if let Some(kind) =
             crate::frame_clone_uses::declare_copy_carrier(frame, source, OwnedCloneKind::Value, span, externals)

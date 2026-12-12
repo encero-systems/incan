@@ -302,6 +302,7 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
             fields: Vec::new(),
             value: super::CheckedTextInput::Literal,
             index: super::CheckedTextInput::Local { slot: 2, clone: false },
+            operands: Vec::new(),
         },
         super::CollectionCallKind::SliceCursor { item: 2 },
     ] {

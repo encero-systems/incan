@@ -41,25 +41,16 @@ use clone_calls::{project_clone_call, restore_clone_call};
 #[path = "nominal_runtime_facts.rs"]
 mod runtime_facts;
 
+#[path = "nominal_recent_versions.rs"]
+mod recent_versions;
+use recent_versions::additional_read_version;
+
 const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    use internal_models_native::namespace_nominal_records::StaticCollectionOperation;
-    let version = if frames.iter().any(|frame| !frame.demands.callable_items.is_empty()) {
-        NominalFrameVersion::CallableItems
-    } else if frames.iter().any(|frame| {
-        frame.demands.static_collections.iter().any(|read| {
-            matches!(
-                read.operation,
-                StaticCollectionOperation::TextComparison(_)
-                    | StaticCollectionOperation::FieldCopy
-                    | StaticCollectionOperation::Format(_)
-                    | StaticCollectionOperation::DictionaryWrite(_)
-            )
-        })
-    }) {
-        NominalFrameVersion::StaticObservations
+    let version = if let Some(version) = additional_read_version(frames) {
+        version
     } else if frames.iter().any(|frame| {
         frame.demands.owned_clones.iter().any(|copy| copy.tuple_slot.is_some())
             || frame.demands.collection_calls.iter().any(
@@ -585,9 +576,12 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 || matches!(&call.kind, CollectionCallKind::Method(method) if method.result.is_some_and(invalid)
                     || method.receiver_index.iter().chain(&method.inputs).any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot)))
                     || method.projected_inputs.iter().any(invalid_operand))
+                || matches!(&call.kind, CollectionCallKind::WriteIndex { operands, .. } if operands.iter().any(invalid_operand))
+                || matches!(&call.kind, CollectionCallKind::StoreField { operand: Some(operand), .. } if invalid_operand(operand))
                 || matches!(call.kind, CollectionCallKind::Read {
                     operation: CheckedSequenceRead::Index(CheckedTextInput::Local { slot, .. })
                         | CheckedSequenceRead::BorrowText(CheckedTextInput::Local { slot, .. })
+                        | CheckedSequenceRead::MatchIndex(CheckedTextInput::Local { slot, .. })
                         | CheckedSequenceRead::BorrowElement { key: CheckedTextInput::Local { slot, .. }, .. }, ..
                 } if invalid(slot))
                 || matches!(call.kind, CollectionCallKind::Concatenate { inputs } if
@@ -605,7 +599,8 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                     | CollectionCallKind::ProjectedReturn(payload)
                     if invalid_operand(payload))
                 || matches!(&call.kind, CollectionCallKind::CarrierRead(read) if
-                    matches!(read.fallback, Some(CheckedTextInput::Local { slot, .. }) if invalid(slot)))
+                    matches!(read.fallback, Some(CheckedTextInput::Local { slot, .. }) if invalid(slot))
+                    || read.fallback_operand.iter().any(invalid_operand))
         })
         || demands.callable_items.iter().any(|item| invalid(item.destination))
         || demands.formats.iter().any(|format| invalid(format.local))

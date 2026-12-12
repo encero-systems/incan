@@ -47,7 +47,11 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     };
     let native_call = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64>>";
     let compiled_method = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>>>";
-    let place_steps = "list<tuple<option<tuple<string,string>>,option<tuple<u64,option<u64>,boolean>>>>";
+    let place_steps = if selected.has_tuple_index_paths() {
+        "list<tuple<option<tuple<string,string>>,option<tuple<u64,option<u64>,boolean>>,option<u64>>>"
+    } else {
+        "list<tuple<option<tuple<string,string>>,option<tuple<u64,option<u64>,boolean>>>>"
+    };
     let indexed_field = if selected.has_indexed_fields() {
         format!(",{place_steps}")
     } else {
@@ -128,9 +132,9 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         )
     };
     let clones = if selected.has_projected_clone() {
-        "list<tuple<u64,option<string>,boolean,u64,list<tuple<option<tuple<string,string>>,option<tuple<u64,option<u64>,boolean>>>>>>"
+        format!("list<tuple<u64,option<string>,boolean,u64,{place_steps}>>")
     } else {
-        "list<tuple<u64,option<string>,boolean,u64>>"
+        "list<tuple<u64,option<string>,boolean,u64>>".to_owned()
     };
     let (version, tail) = match selected {
         NominalFrameVersion::Storage => ("incan.compiler.namespace-nominal-frames/4", String::new()),
@@ -230,8 +234,11 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::TextCheckpoints
         | NominalFrameVersion::IndexedReceivers
         | NominalFrameVersion::CollectionOperands
+        | NominalFrameVersion::IndexedWriteOperands
         | NominalFrameVersion::StaticObservations
-        | NominalFrameVersion::CallableItems => (
+        | NominalFrameVersion::CarrierFallbackOperands
+        | NominalFrameVersion::CallableItems
+        | NominalFrameVersion::IndexedMatchAndTuple => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
@@ -245,8 +252,11 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 NominalFrameVersion::TextCheckpoints => "incan.compiler.namespace-nominal-frames/46",
                 NominalFrameVersion::IndexedReceivers => "incan.compiler.namespace-nominal-frames/47",
                 NominalFrameVersion::CollectionOperands => "incan.compiler.namespace-nominal-frames/48",
+                NominalFrameVersion::IndexedWriteOperands => "incan.compiler.namespace-nominal-frames/49",
                 NominalFrameVersion::StaticObservations => "incan.compiler.namespace-nominal-frames/50",
+                NominalFrameVersion::CarrierFallbackOperands => "incan.compiler.namespace-nominal-frames/51",
                 NominalFrameVersion::CallableItems => "incan.compiler.namespace-nominal-frames/52",
+                NominalFrameVersion::IndexedMatchAndTuple => "incan.compiler.namespace-nominal-frames/53",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",

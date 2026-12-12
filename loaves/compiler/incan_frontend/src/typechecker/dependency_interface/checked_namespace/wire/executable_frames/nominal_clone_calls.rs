@@ -14,7 +14,7 @@ pub(super) fn project_clone_call(call: &CloneCallFacts, version: NominalFrameVer
         call.start.project(),
     ];
     if version.has_projected_clone() {
-        fields.push(project_place_steps(&call.projection));
+        fields.push(project_place_steps(&call.projection, version));
     }
     Cell::Tuple(fields)
 }
@@ -25,7 +25,10 @@ pub(super) fn restore_clone_call(value: Cell, version: NominalFrameVersion) -> R
         return Err("invalid namespace clone operation".into());
     };
     let projection = if version.has_projected_clone() {
-        restore_place_steps(fields.pop().ok_or("missing namespace clone receiver projection")?)?
+        restore_place_steps(
+            fields.pop().ok_or("missing namespace clone receiver projection")?,
+            version,
+        )?
     } else {
         Vec::new()
     };
@@ -50,54 +53,71 @@ pub(super) fn restore_clone_call(value: Cell, version: NominalFrameVersion) -> R
 }
 
 /// Project ordered canonical fields and checked index inputs without evaluating the selected place.
-pub(super) fn project_place_steps(steps: &[CloneReceiverStep]) -> Cell {
+pub(super) fn project_place_steps(steps: &[CloneReceiverStep], version: NominalFrameVersion) -> Cell {
     Cell::List(
         steps
             .iter()
             .map(|step| {
-                let (field, key) = match step {
+                let (field, key, tuple) = match step {
                     CloneReceiverStep::Field(field) => (
                         Cell::Some(Box::new(Cell::Tuple(vec![
                             field.name.project(),
                             encode_incan_symbol_identity(&field.identity).project(),
                         ]))),
                         Cell::None,
+                        None,
                     ),
-                    CloneReceiverStep::Index(key) => {
-                        (Cell::None, Cell::Some(Box::new(collections::project_text_input(*key))))
-                    }
+                    CloneReceiverStep::Index(key) => (
+                        Cell::None,
+                        Cell::Some(Box::new(collections::project_text_input(*key))),
+                        None,
+                    ),
+                    CloneReceiverStep::TupleField(slot) => (Cell::None, Cell::None, Some(*slot)),
                 };
-                Cell::Tuple(vec![field, key])
+                let mut fields = vec![field, key];
+                if version.has_tuple_index_paths() {
+                    fields.push(tuple.project());
+                }
+                Cell::Tuple(fields)
             })
             .collect(),
     )
 }
 
 /// Restore an ordered checked place path in the same form used by executable declaration selection.
-pub(super) fn restore_place_steps(value: Cell) -> Result<Vec<CloneReceiverStep>, String> {
+pub(super) fn restore_place_steps(value: Cell, version: NominalFrameVersion) -> Result<Vec<CloneReceiverStep>, String> {
     let Cell::List(steps) = value else {
         return Err("invalid namespace checked place projection".into());
     };
-    steps.into_iter().map(restore_clone_step).collect()
+    steps
+        .into_iter()
+        .map(|step| restore_clone_step(step, version))
+        .collect()
 }
 
 /// Restore exactly one canonical field or indexed selection in a Clone receiver.
-fn restore_clone_step(value: Cell) -> Result<CloneReceiverStep, String> {
-    let Cell::Tuple(fields) = value else {
+fn restore_clone_step(value: Cell, version: NominalFrameVersion) -> Result<CloneReceiverStep, String> {
+    let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace clone receiver step".into());
+    };
+    let tuple = if version.has_tuple_index_paths() {
+        Option::<usize>::restore(fields.pop().ok_or("missing namespace tuple field selector")?)?
+    } else {
+        None
     };
     let [field, key] = fields
         .try_into()
         .map_err(|_| "invalid namespace clone receiver step fields")?;
-    match (field, key) {
-        (Cell::Some(field), Cell::None) => {
+    match (field, key, tuple) {
+        (Cell::None, Cell::None, Some(slot)) => Ok(CloneReceiverStep::TupleField(slot)),
+        (Cell::Some(field), Cell::None, None) => {
             let fields = collections::restore_fields(Cell::List(vec![*field]))?;
             let [field] = fields
                 .try_into()
                 .map_err(|_| "invalid namespace clone receiver field")?;
             Ok(CloneReceiverStep::Field(field))
         }
-        (Cell::None, Cell::Some(key)) => Ok(CloneReceiverStep::Index(collections::restore_text_input(*key)?)),
+        (Cell::None, Cell::Some(key), None) => Ok(CloneReceiverStep::Index(collections::restore_text_input(*key)?)),
         _ => Err("invalid namespace clone receiver step selection".into()),
     }
 }

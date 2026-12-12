@@ -26,6 +26,16 @@ use crate::slice_inputs::{slice_element, slice_element_declaration, viewed_list_
 
 /// Visit operands that materialize an indexed element or slice before the statement's own operation.
 pub(crate) fn visit_sequence_reads(body: &Body, statement: &Statement, mut retain: impl FnMut(CollectionCallFacts)) {
+    if let StatementKind::Assign {
+        rvalue: Rvalue::Match { scrutinee, arms },
+        ..
+    } = &statement.kind
+    {
+        if let Some(read) = selected_match_read(body, scrutinee, arms, statement.span.start) {
+            retain(read);
+        }
+        return;
+    }
     let mut visit = |operand, text_input| {
         if let Some(read) = selected_read(body, operand, statement.span.start, text_input) {
             retain(read);
@@ -83,6 +93,38 @@ pub(crate) fn visit_sequence_reads(body: &Body, statement: &Statement, mut retai
         }
         _ => {}
     }
+}
+
+/// Select the access used by an indexed match before declaring its arm-local bindings.
+fn selected_match_read(
+    body: &Body,
+    scrutinee: &Operand,
+    arms: &[incan_semantics_core::body_ir::MatchArm],
+    start: usize,
+) -> Option<CollectionCallFacts> {
+    let Operand::Place(read) = scrutinee else { return None };
+    let (PlaceElem::Index(key), prefix) = read.place.projection.split_last()? else {
+        return None;
+    };
+    let operation = if arms.iter().any(|arm| crate::patterns::binds_in_place(&arm.pattern)) {
+        CheckedSequenceRead::BorrowElement {
+            key: checked_text_input(key),
+            mutable: true,
+        }
+    } else if read.fact == OwnershipFact::Clone {
+        return selected_read(body, scrutinee, start, false);
+    } else {
+        CheckedSequenceRead::MatchIndex(checked_text_input(key))
+    };
+    Some(CollectionCallFacts {
+        local: read.place.local_id()?.index(),
+        kind: CollectionCallKind::Read {
+            fields: checked_collection_fields_in(prefix)?,
+            operation,
+        },
+        start,
+        text_literal: None,
+    })
 }
 
 /// Retain a value read with one final index or slice and a canonical nominal prefix.
@@ -149,7 +191,7 @@ pub(crate) fn declare_sequence_read(
     let storage = sequence_value_storage(storage, operation, span, externals);
     if matches!(storage, PlanType::String | PlanType::StringRef | PlanType::StringMutRef) {
         let read = match operation {
-            CheckedSequenceRead::Index(_) | CheckedSequenceRead::BorrowText(_) => {
+            CheckedSequenceRead::Index(_) | CheckedSequenceRead::BorrowText(_) | CheckedSequenceRead::MatchIndex(_) => {
                 crate::frame_text_reads::TextRead::Index
             }
             CheckedSequenceRead::Slice => crate::frame_text_reads::TextRead::Slice,
@@ -184,7 +226,17 @@ pub(crate) fn declare_sequence_read(
                 externals.push(crate::list_values::list_range_declaration(leaf, depth, span));
             }
         }
-        CheckedSequenceRead::Index(key) | CheckedSequenceRead::BorrowText(key) => {
+        CheckedSequenceRead::Index(key)
+        | CheckedSequenceRead::BorrowText(key)
+        | CheckedSequenceRead::MatchIndex(key) => {
+            if matches!(operation, CheckedSequenceRead::MatchIndex(_))
+                && (slice_element(&storage).is_some() || list_shape(&storage).is_some())
+            {
+                crate::frame_projected_aliases::declare_shared_index(
+                    frame, &storage, key, intrinsics, span, externals,
+                )?;
+                return Ok(());
+            }
             let borrows_text = matches!(operation, CheckedSequenceRead::BorrowText(_));
             if let Some(element) = slice_element(&storage) {
                 externals.push(slice_element_declaration(&element, span)?);

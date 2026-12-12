@@ -60,13 +60,11 @@ pub(crate) fn checked_collection_call<'a>(
         StatementKind::Assign {
             place,
             rvalue: Rvalue::Use(Operand::Constant(Constant::Bytes(bytes))),
-        } => {
-            let slot = whole_slot(place)?;
-            if body.locals.get(slot)?.ty
-                != incan_semantics_core::IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Bytes)
-            {
-                return None;
-            }
+        } if let Some(slot) = whole_slot(place)
+            && body.locals.get(slot).is_some_and(|local| {
+                local.ty == incan_semantics_core::IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Bytes)
+            }) =>
+        {
             let kind = if bytes.is_empty() {
                 CollectionCallKind::Empty
             } else {
@@ -177,17 +175,23 @@ pub(crate) fn checked_collection_call<'a>(
             let (PlaceElem::Index(key), fields) = place.projection.split_last()? else {
                 return None;
             };
-            let value = match rvalue {
-                Rvalue::Use(input) => checked_text_input(input),
-                _ => CheckedTextInput::Other,
+            let input = match rvalue {
+                Rvalue::Use(input) => Some(input),
+                _ => None,
             };
             let fields = checked_collection_fields_in(fields)?;
+            let operands = [input, Some(key)]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(slot, input)| crate::frame_native_operands::checked_operand(slot, input?))
+                .collect();
             (
                 place.local_id()?.index(),
                 CollectionCallKind::WriteIndex {
                     fields,
-                    value,
+                    value: input.map_or(CheckedTextInput::Other, checked_text_input),
                     index: checked_text_input(key),
+                    operands,
                 },
                 None,
             )
@@ -197,7 +201,8 @@ pub(crate) fn checked_collection_call<'a>(
             rvalue: Rvalue::Use(input),
         } if !place.projection.is_empty() || copies_whole_collection(body, place, input, polls) => {
             let value = checked_text_input(input);
-            if value == CheckedTextInput::Other {
+            let operand = crate::frame_native_operands::checked_operand(0, input);
+            if value == CheckedTextInput::Other && operand.is_none() {
                 return None;
             }
             (
@@ -205,6 +210,7 @@ pub(crate) fn checked_collection_call<'a>(
                 CollectionCallKind::StoreField {
                     fields: checked_collection_fields(place)?,
                     value,
+                    operand,
                 },
                 None,
             )
@@ -484,7 +490,7 @@ pub(crate) fn declare_collection_call(
     }
     if let CollectionCallKind::CarrierRead(read) = &call.kind {
         return crate::frame_carrier_methods::declare_carrier_read(
-            frame, call.local, read, intrinsics, span, externals,
+            frame, call.local, read, intrinsics, span, externals, effects,
         );
     }
     if let CollectionCallKind::CarrierWrite {
@@ -568,7 +574,7 @@ pub(crate) fn declare_collection_call(
             native
         };
         let selected = close_field_path(frame, native, fields, intrinsics)?;
-        return declare_collection_access(frame, call, selected, intrinsics, span, externals);
+        return declare_collection_access(frame, call, selected, intrinsics, span, externals, effects);
     }
     let PlanType::List(leaf, depth) = &native else {
         return Ok(());
@@ -819,6 +825,7 @@ fn declare_collection_access(
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
 ) -> Result<(), String> {
     let elements = collection_arguments(&selected);
     match &call.kind {
@@ -850,16 +857,44 @@ fn declare_collection_access(
             }
             externals.push(collection_declaration(&selected, &operation, parameters, result, span)?);
         }
-        CollectionCallKind::WriteIndex { value, index, .. } if elements.len() == 2 => {
-            for (input, expected) in [(value, &elements[1]), (index, &elements[0])] {
-                externals.extend(declare_text_input(frame, *input, expected, intrinsics, span)?);
+        CollectionCallKind::WriteIndex {
+            value, index, operands, ..
+        } if elements.len() == 2 => {
+            if operands.is_empty() {
+                for (input, expected) in [(value, &elements[1]), (index, &elements[0])] {
+                    externals.extend(declare_text_input(frame, *input, expected, intrinsics, span)?);
+                }
+            } else {
+                let [key, value] =
+                    <[PlanType; 2]>::try_from(elements).map_err(|_| "checked dictionary write lost its carriers")?;
+                crate::frame_native_operands::declare_native_operands(
+                    frame,
+                    operands,
+                    &[value, key],
+                    intrinsics,
+                    span,
+                    externals,
+                    effects,
+                )?;
             }
             externals.push(collection_insert_declaration(&selected, span)?);
         }
-        CollectionCallKind::WriteIndex { value, .. } => {
+        CollectionCallKind::WriteIndex { value, operands, .. } => {
             if let Some((leaf, depth)) = list_shape(&selected) {
                 let element = list_element(&leaf, depth);
-                externals.extend(declare_text_input(frame, *value, &element, intrinsics, span)?);
+                if operands.is_empty() {
+                    externals.extend(declare_text_input(frame, *value, &element, intrinsics, span)?);
+                } else {
+                    crate::frame_native_operands::declare_native_operands(
+                        frame,
+                        operands,
+                        &[element.clone(), PlanType::Int],
+                        intrinsics,
+                        span,
+                        externals,
+                        effects,
+                    )?;
+                }
                 externals.push(list_declaration(
                     "set_list",
                     element.clone(),
@@ -871,6 +906,13 @@ fn declare_collection_access(
         }
         CollectionCallKind::ClonePlace(_) => {
             externals.extend(declare_collection_copy(&selected, span)?);
+        }
+        CollectionCallKind::StoreField {
+            operand: Some(input), ..
+        } => {
+            crate::frame_native_operands::declare_retained_operand(
+                frame, input, &selected, intrinsics, span, externals, effects,
+            )?;
         }
         CollectionCallKind::StoreField { value, .. } => {
             externals.extend(declare_text_input(frame, *value, &selected, intrinsics, span)?);

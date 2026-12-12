@@ -11,8 +11,11 @@ use crate::plan_wire_rows::PreparedWireReader;
 mod schema;
 use schema::descriptions;
 
+const INDEXED_MATCH_AND_TUPLE_FRAME_VERSION: &[u8] = b"NSNT\x35";
 const CALLABLE_ITEM_FRAME_VERSION: &[u8] = b"NSNT\x34";
+const CARRIER_FALLBACK_FRAME_VERSION: &[u8] = b"NSNT\x33";
 const STATIC_OBSERVATION_FRAME_VERSION: &[u8] = b"NSNT\x32";
+const INDEXED_WRITE_OPERAND_FRAME_VERSION: &[u8] = b"NSNT\x31";
 const COLLECTION_OPERAND_FRAME_VERSION: &[u8] = b"NSNT\x30";
 const INDEXED_RECEIVER_FRAME_VERSION: &[u8] = b"NSNT\x2f";
 const TEXT_CHECKPOINT_FRAME_VERSION: &[u8] = b"NSNT\x2e";
@@ -154,10 +157,16 @@ pub enum NominalFrameVersion {
     IndexedReceivers,
     /// Checked operand paths for collection methods and structural tuple copies.
     CollectionOperands,
-    /// A guarded observation whose ABI follows from its selected static field and operation.
+    /// Typed write operands, including literal vectors and projected storage.
+    IndexedWriteOperands,
+    /// Guarded observations whose helper ABI is fixed by the selected static field and operation.
     StaticObservations,
+    /// Owned fallback arguments prepared before checked Option and Result reads.
+    CarrierFallbackOperands,
     /// Checked named function items with contextual forwarding inputs.
     CallableItems,
+    /// Checked indexed match subjects and structural tuple fields in shared index paths.
+    IndexedMatchAndTuple,
 }
 
 impl NominalFrameVersion {
@@ -379,14 +388,34 @@ impl NominalFrameVersion {
         self >= Self::CollectionOperands
     }
 
-    /// Whether a checked static read can identify its guarded observation.
+    /// Whether an indexed assignment can carry its typed value and key.
+    pub fn has_indexed_write_operands(self) -> bool {
+        self >= Self::IndexedWriteOperands
+    }
+
+    /// Whether a checked static read can identify its guarded comparison.
     pub fn has_static_observations(self) -> bool {
         self >= Self::StaticObservations
+    }
+
+    /// Whether a checked carrier read can declare its fallback operand preparation.
+    pub fn has_carrier_fallback_operands(self) -> bool {
+        self >= Self::CarrierFallbackOperands
     }
 
     /// Whether a checked frame can name contextual adapters for named function values.
     pub fn has_callable_items(self) -> bool {
         self >= Self::CallableItems
+    }
+
+    /// Whether a checked frame can retain a match read with a borrowed list path.
+    pub fn has_match_indexes(self) -> bool {
+        self >= Self::IndexedMatchAndTuple
+    }
+
+    /// Whether an indexed read or explicit Clone can retain a checked tuple field ordinal.
+    pub fn has_tuple_index_paths(self) -> bool {
+        self >= Self::IndexedMatchAndTuple
     }
 
     /// Whether this row admits the generic dictionary lookup-with-default tag.
@@ -524,13 +553,29 @@ impl NominalFrameVersion {
                     "namespace nominal frames with constructor defaults"
                 )
             }
+            Self::IndexedMatchAndTuple => prepared_schema!(
+                IndexedMatchAndTuple,
+                "namespace nominal frames with indexed matches and tuple fields"
+            ),
             Self::CallableItems => {
                 prepared_schema!(CallableItems, "namespace nominal frames with checked callable items")
             }
-            Self::StaticObservations => prepared_schema!(
-                StaticObservations,
-                "namespace nominal frames with checked static observations"
+            Self::CarrierFallbackOperands => prepared_schema!(
+                CarrierFallbackOperands,
+                "namespace nominal frames with checked carrier fallback operands"
             ),
+            Self::StaticObservations => {
+                prepared_schema!(
+                    StaticObservations,
+                    "namespace nominal frames with checked static observations"
+                )
+            }
+            Self::IndexedWriteOperands => {
+                prepared_schema!(
+                    IndexedWriteOperands,
+                    "namespace nominal frames with checked indexed writes"
+                )
+            }
             Self::CollectionOperands => {
                 prepared_schema!(
                     CollectionOperands,
@@ -621,8 +666,11 @@ impl NominalFrameVersion {
             Self::TextCheckpoints => TEXT_CHECKPOINT_FRAME_VERSION,
             Self::IndexedReceivers => INDEXED_RECEIVER_FRAME_VERSION,
             Self::CollectionOperands => COLLECTION_OPERAND_FRAME_VERSION,
+            Self::IndexedWriteOperands => INDEXED_WRITE_OPERAND_FRAME_VERSION,
             Self::StaticObservations => STATIC_OBSERVATION_FRAME_VERSION,
+            Self::CarrierFallbackOperands => CARRIER_FALLBACK_FRAME_VERSION,
             Self::CallableItems => CALLABLE_ITEM_FRAME_VERSION,
+            Self::IndexedMatchAndTuple => INDEXED_MATCH_AND_TUPLE_FRAME_VERSION,
         }
     }
 }
@@ -643,10 +691,16 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(CALLABLE_ITEM_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(INDEXED_MATCH_AND_TUPLE_FRAME_VERSION) {
+        (NominalFrameVersion::IndexedMatchAndTuple, row)
+    } else if let Some(row) = encoded.strip_prefix(CALLABLE_ITEM_FRAME_VERSION) {
         (NominalFrameVersion::CallableItems, row)
+    } else if let Some(row) = encoded.strip_prefix(CARRIER_FALLBACK_FRAME_VERSION) {
+        (NominalFrameVersion::CarrierFallbackOperands, row)
     } else if let Some(row) = encoded.strip_prefix(STATIC_OBSERVATION_FRAME_VERSION) {
         (NominalFrameVersion::StaticObservations, row)
+    } else if let Some(row) = encoded.strip_prefix(INDEXED_WRITE_OPERAND_FRAME_VERSION) {
+        (NominalFrameVersion::IndexedWriteOperands, row)
     } else if let Some(row) = encoded.strip_prefix(COLLECTION_OPERAND_FRAME_VERSION) {
         (NominalFrameVersion::CollectionOperands, row)
     } else if let Some(row) = encoded.strip_prefix(INDEXED_RECEIVER_FRAME_VERSION) {
