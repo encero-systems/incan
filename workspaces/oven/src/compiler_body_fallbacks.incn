@@ -1,7 +1,8 @@
 """Retain the compiler's exact checker-record fallback reasons when a later producer refuses an owner."""
 
 from pub::internal_models import CompiledBodyFallback
-from rust::incan_semantics_core import SymbolNamespace, SymbolOrigin, decode_incan_symbol_identity
+from rust::incan_authority import SymbolNamespace, SymbolOrigin
+from rust::incan_semantics_core import decode_incan_symbol_identity
 from std.fs import Path
 from cfg_predicate import identifier
 from unit import UnitDescription

@@ -7,7 +7,7 @@
 from rust::std::env import current_exe
 from rust::std::process import Command
 from rust::std::string import String as RustString
-from std.environ import args, get, get_as, get_optional, get_or, EnvironErrorKind as LegacyKind
+from std.environ import EnvironError, args, get, get_as, get_optional, get_or, EnvironErrorKind as LegacyKind
 from std.primitives.environ import read, EnvironErrorKind
 
 
@@ -51,9 +51,9 @@ def facade_observations() -> None:
     assert get_or("bad=key", "fallback") == "fallback"
     assert get_optional("bad=key") == None
     match get("bad=key"):
-        Err(error) =>
+        Err(EnvironError(error)) =>
             assert error.kind() == EnvironErrorKind.InvalidKey
-        Ok(_) =>
+        _ =>
             assert false
     match get_as[int]("INCAN_ENV_NUMBER", default=7):
         Ok(value) =>
@@ -66,15 +66,15 @@ def facade_observations() -> None:
         Err(_) =>
             assert false
     match get_as[int]("INCAN_ENV_SECRET", default=7):
-        Err(error) =>
+        Err(EnvironError(error)) =>
             assert error.kind() == EnvironErrorKind.InvalidValue
             assert not error.message().contains("secret-invalid-number")
-        Ok(_) =>
+        _ =>
             assert false
     match get_as[int]("bad=key", default=7):
-        Err(error) =>
+        Err(EnvironError(error)) =>
             assert error.kind() == EnvironErrorKind.InvalidKey
-        Ok(_) =>
+        _ =>
             assert false
 
 
@@ -86,9 +86,9 @@ def nul_key_observation(key: str) -> None:
         _ =>
             assert false
     match get(key):
-        Err(error) =>
+        Err(EnvironError(error)) =>
             assert error.kind() == EnvironErrorKind.InvalidKey
-        Ok(_) =>
+        _ =>
             assert false
 
 

@@ -1,0 +1,34 @@
+from std.environ import get
+from std.runtime import CapabilityDenied
+from std.testing import fixture
+from std.uuid import UUID
+
+
+@fixture(scope="module")
+def owned_value() -> str:
+    """Select the expected value through the governed file-group harness."""
+    return "owned-fixture"
+
+
+def test_governed_denies_ungranted_env_read() -> Result[None, str]:
+    """The default test policy denies undeclared environment access using the typed provider error."""
+    match get("INCAN_AUTHORITY_FORBIDDEN"):
+        Err(CapabilityDenied(_)) => return Ok(None)
+        _ => return Err("ungranted environment read was not refused")
+
+
+def test_allow_flag_grants_env_read(owned_value: str) -> Result[None, str]:
+    """The CLI grant admits exactly the requested environment key."""
+    match get("INCAN_AUTHORITY_FIXTURE"):
+        Ok(value) =>
+            assert value == owned_value
+            println("authority held")
+        Err(_) => return Err("the environment grant did not apply")
+    return Ok(None)
+
+
+def test_random_denied() -> Result[None, str]:
+    """The random UUID provider returns the typed refusal in a governed test."""
+    match UUID.v4():
+        Err(CapabilityDenied(_)) => return Ok(None)
+        _ => return Err("ungranted randomness was not refused")

@@ -1,0 +1,58 @@
+"""Read launch-only policy without adding its mode or grant values to the compilation request."""
+
+from std.toml import TomlValue
+from manifest_errors import IntakeError, IntakeErrorKind
+from manifest_fields import allowed, refusal, required, table, text
+from manifest_models import AuthorityIntent, AuthorityLayer
+from manifest_tool import checked_tool_incan
+
+
+pub def parse_authority(root: dict[str, TomlValue], manifest: str) -> Result[AuthorityIntent, IntakeError]:
+    """Read project authority and each named environment and target override."""
+    tool = checked_tool_incan(root, manifest)?
+    if "authority" not in tool:
+        return Ok(AuthorityIntent())
+    field = ["tool", "incan", "authority"]
+    values = table(tool["authority"], manifest, field)?
+    allowed(values, ["mode", "allow", "environments", "targets"], manifest, field)?
+    return Ok(AuthorityIntent(
+        project=layer(values, manifest, field)?,
+        environments=overlays(values, manifest, field, "environments")?,
+        targets=overlays(values, manifest, field, "targets")?,
+    ))
+
+
+def overlays(
+    values: dict[str, TomlValue], manifest: str, parent: list[str], kind: str,
+) -> Result[dict[str, AuthorityLayer], IntakeError]:
+    """Read policy layers by their authored environment or target name."""
+    mut found: dict[str, AuthorityLayer] = {}
+    if kind not in values:
+        return Ok(found)
+    field = parent + [kind]
+    entries = table(values[kind], manifest, field)?
+    for name in sorted([key for key in entries.keys()]):
+        member = field + [name]
+        selected = table(entries[name], manifest, member)?
+        allowed(selected, ["mode", "allow"], manifest, member)?
+        found[name] = layer(selected, manifest, member)?
+    return Ok(found)
+
+
+def layer(values: dict[str, TomlValue], manifest: str, field: list[str]) -> Result[AuthorityLayer, IntakeError]:
+    """Read one optional mode and its requested grant declarations."""
+    mut mode: Option[str] = None
+    if "mode" in values:
+        selected = required(values, "mode", manifest, field + ["mode"])?
+        if selected not in ["observe", "permissive", "governed"]:
+            return Err(refusal(manifest, field + ["mode"], IntakeErrorKind.Invalid, "unknown authority mode"))
+        mode = Some(selected)
+    mut grants: list[str] = []
+    if "allow" in values:
+        path = field + ["allow"]
+        entries = values["allow"].as_array().map_err(
+            (error) => refusal(manifest, path, IntakeErrorKind.Invalid, error.message()),
+        )?
+        for value in entries:
+            grants.append(text(value, manifest, path)?)
+    return Ok(AuthorityLayer(mode=mode, allow=grants))

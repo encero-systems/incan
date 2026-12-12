@@ -16,3 +16,8 @@ version = "0.6.0-dev.16"
 edition = "2024"
 name = "incan_codegraph"
 type = "lib"
+
+
+# The origins test writes and reopens graph files in the test temporary directory.
+[tool.incan.authority.environments.test]
+allow = ["host.fs.read", "host.fs.write", "host.env.read"]
