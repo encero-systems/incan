@@ -41,7 +41,7 @@ from rust_build import (
     ToolchainLibraries,
     artifact_context,
     incremental_directory,
-    invoke_rustc,
+    invoke_rust_source,
     library_arguments,
     linking,
     materialized_arguments,
@@ -128,7 +128,9 @@ pub def compile_binary(
     discovered_dependencies = discovery.path().joinpath(dependencies.name())
     discovered = dependency_arguments(arguments, discovered_dependencies)
     trace_boundary(f"rust-binary.{output_name}.scan")
-    invoke_rustc(request.rustc, discovered, link.environment, unstable, name)?
+    invoke_rust_source(
+        facet.project, declared.source_root, request.rustc, discovered, link.environment, unstable, name, toolchain,
+    )?
     trace_boundary(f"rust-binary.{output_name}.scanned")
     inputs = binary_key(
         directory, discovered_dependencies, facet, request, arguments, link, selected_binary, declared.source_root,
@@ -157,13 +159,16 @@ pub def compile_binary(
     ]
     scratch = incremental_directory(request, facet, output_name)
     trace_boundary(f"rust-binary.{output_name}.emit-link")
-    invoke_rustc(
+    invoke_rust_source(
+        facet.project,
+        declared.source_root,
         request.rustc,
         emitted + rust_incremental_arguments(scratch, arguments) + link.arguments,
         link.environment,
         unstable,
         name,
-        receipt_path=Some(staged.joinpath(f"{output_name}.{macro_receipt_name()}")),
+        toolchain,
+        Some(staged.joinpath(f"{output_name}.{macro_receipt_name()}")),
     )?
     trace_boundary(f"rust-binary.{output_name}.emitted-linked")
     normalize_release_executable(staged_binary, request.profile)?

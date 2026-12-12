@@ -3,7 +3,7 @@
 from rust::std::process import id
 from std.fs import Path
 from loaf_local_graph import LocalFacet
-from rust_build import RustBuild, extern_artifacts, invoke_rustc, materialized_arguments
+from rust_build import RustBuild, extern_artifacts, invoke_rustc, materialized_arguments, source_scope_arguments
 from rust_freshness import compilation_observations, graph_arguments, inputs_unchanged
 from rust_library_identity import recorded_symbols, rust_library_graph_key, rust_library_producer_key
 from rust_library_items import graph_members, publish_rust_graph, record_graph_observation
@@ -59,7 +59,8 @@ pub def retain_rust_library_graph(
         toolchain,
     )?
     pending = output.joinpath(f"{declared.crate_name}.incngraph.{id()}.checking.pending")
-    inspected = ["--rust-codegraph", pending.0, facet.project] + [
+    scoped = source_scope_arguments(declared.source_root)
+    inspected = ["--rust-codegraph", pending.0, facet.project] + scoped + [
         "--sysroot", toolchain.sysroot,
     ] + graph_arguments(
         materialized_arguments(arguments, native),
