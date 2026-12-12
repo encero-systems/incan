@@ -1,7 +1,7 @@
 # behavior: a checked callback consumes whole local text at its immutable value slot (#3531)
 # expect-diagnostic: INCAN-T0126
 
-def call_with(base: Borrowed[str], select: (str) -> Result[int, str], proof: Owned[int] = 0) -> Result[int, str]:
+def call_with(base: Borrowed[str], select: Callable[(str) -> Result[int, str]], proof: Owned[int] = 0) -> Result[int, str]:
     selected = base + "/x"
     result = select(selected)
     println(selected)

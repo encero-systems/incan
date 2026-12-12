@@ -16,8 +16,8 @@ def index() -> int:
     return 0
 
 
-static MAKE: () -> int = three
-static MAKE_FROM_CLOSURE: (int) -> int = (value) => identity(value)
+static MAKE: Callable[() -> int] = three
+static MAKE_FROM_CLOSURE: Callable[(int) -> int] = (value) => identity(value)
 
 
 pub def main() -> None:
@@ -26,6 +26,6 @@ pub def main() -> None:
     println(IMPORTED_MAKE())
     println(MAKE_FROM_CLOSURE(3))
     println((() => 3)())
-    fs: list[() -> int] = [three]
+    fs: list[Callable[() -> int]] = [three]
     println((fs[0])())
     println((fs[index()])())

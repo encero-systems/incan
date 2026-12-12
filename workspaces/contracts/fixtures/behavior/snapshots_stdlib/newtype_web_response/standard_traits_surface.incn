@@ -3,7 +3,7 @@
 from std.traits.ops import Add, Neg, Sub
 from std.traits.error import Error
 from std.traits.indexing import Index
-from std.traits.callable import Callable1
+from std.traits.callable import Callable
 from std.traits.convert import From, TryFrom
 
 
@@ -41,12 +41,12 @@ model Letters with Index[int, str]:
         return self.values[key]
 
 
-model Tripler with Callable1[int, int]:
+model Tripler with Callable[(int) -> int]:
     def __call__(self, value: int) -> int:
         return value * 3
 
 
-def apply[F with Callable1[int, int]](callable: F, value: int) -> int:
+def apply[F with Callable[(int) -> int]](callable: F, value: int) -> int:
     return callable(value)
 
 

@@ -45,6 +45,8 @@ Callables retain parameter names, types, default values and `is_mut`; function t
 
 A function's `decorators` array includes imported native macros used as decorators. Each entry gives its written `source_name`, checked `path`, and `args`.
 
+A method's optional `read_decorators` array gives the checked applications in execution order when reading the method binds it and applies whole-callable decorators. Each entry has a canonical function `target`, an array of checked `type_arguments` in binder order, and the caller-facing `result` type after that application. The array is omitted for methods with no read-time applications. Each application can also carry `result_dependency`, the selected decorator's checked dependency. Function and projected callable records can carry the same field. Its value is `"independent"` if the result retains no inputs or `{"retains": 0}` if the result retains the input at slot 0. Slots are zero-based in declaration order. An omitted field means the dependency is unknown.
+
 ## Editor preview
 
 LSP hover on an imported public declaration previews its checked signature and documentation. Module hover identifies the imported package namespace. Completion lists public namespace members and child modules. The protocol's supported requests are listed in [LSP protocol support](lsp_protocol_support.md).

@@ -10,7 +10,7 @@ class Record[T]:
     """A class with a field of the witness type."""
     pub value: T
 
-def build[T](witness: () -> T) -> Record[T]:
+def build[T](witness: Callable[() -> T]) -> Record[T]:
     """Call the witness to produce the specialized payload."""
     return Record[T](value=witness())
 

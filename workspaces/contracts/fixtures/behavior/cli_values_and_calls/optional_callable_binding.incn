@@ -1,0 +1,37 @@
+# behavior: an optional stored callable binds in a pattern and calls through the binding (#1752, RFC 128)
+# expect-stdout:
+#   Some(5)
+#   None
+#   10
+#   Some(9)
+
+model Observer:
+    pub start: Option[Callable[() -> int]] = None
+    pub finish: Option[Callable[(int) -> int]] = None
+
+    pub def begin(self) -> Option[int]:
+        if let Some(callback) = self.start:
+            return Some(callback())
+        return None
+
+    pub def end(self, value: int) -> Option[int]:
+        match self.finish:
+            Some(callback) => return Some(callback(value))
+            None => return None
+
+
+def five() -> int:
+    return 5
+
+
+def bump(value: int) -> int:
+    return value + 1
+
+
+def main() -> None:
+    observer = Observer(start=Some(five), finish=Some(bump))
+    println(observer.begin())
+    println(Observer().begin())
+    if let Some(callback) = observer.start:
+        println(callback() + callback())
+    println(observer.end(8))

@@ -6,7 +6,7 @@ def even(value: int) -> bool:
     return value % 2 == 0
 
 
-def selected(predicate: (int) -> bool) -> Generator[int]:
+def selected(predicate: Callable[(int) -> bool]) -> Generator[int]:
     """Retain a callable parameter in the reusable generator step."""
     return (value for value in [1, 2, 3, 4] if predicate(value))
 

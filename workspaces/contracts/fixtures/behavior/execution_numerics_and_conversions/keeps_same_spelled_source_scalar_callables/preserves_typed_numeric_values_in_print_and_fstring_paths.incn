@@ -20,7 +20,7 @@ def returned_interpolation() -> str:
 def captured_print() -> None:
     """Print a single-precision local captured by a closure expression."""
     value: f32 = 1.23456789
-    render: () -> None = () => println(value)
+    render: Callable[() -> None] = () => println(value)
     render()
 
 

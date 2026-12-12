@@ -162,9 +162,9 @@ def inspect_native_text_slice(value: Borrowed[str]) -> None:
 
 def inspect_callback_records() -> None:
     """Keep a tuple's callable identity through collection length and indexed reads."""
-    records: list[tuple[str, () -> str, str]] = [("module", retained_callback_text, "name")]
+    records: list[tuple[str, Callable[() -> str], str]] = [("module", retained_callback_text, "name")]
     assert len(records) == 1
-    callback: () -> str = records[0][1]
+    callback: Callable[() -> str] = records[0][1]
     assert callback() == "retained"
 
 
