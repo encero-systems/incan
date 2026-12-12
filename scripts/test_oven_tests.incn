@@ -136,9 +136,12 @@ def test_verification_phases_reserve_their_complete_parallel_work() -> Result[No
         VerificationPhase.DriverIntegration,
         VerificationPhase.Census,
         VerificationPhase.Memory,
+        VerificationPhase.ReleaseScripts,
     ]
-    assert [plan.reservation for plan in plans] == [2 * GIB, 48 * GIB, 12 * GIB, 6 * GIB, 26 * GIB, 6 * GIB]
-    assert admitted([plan.reservation for plan in plans], [0, 1, 2, 3, 4, 5], [], 6, 0) == [0, 1, 2, 3, 4, 5]
+    gib = [2, 48, 12, 6, 26, 6, 24]
+    assert [plan.reservation for plan in plans] == [amount * GIB for amount in gib]
+    positions = [position for position in range(len(plans))]
+    assert admitted([plan.reservation for plan in plans], positions, [], len(plans), 0) == positions
     assert verification_phase_plans(0)[1].reservation == 8 * GIB
     assert verification_phase_plans(0)[2].reservation == 2 * GIB
     assert verification_phase_plans(0)[4].reservation == 6 * GIB
@@ -380,7 +383,7 @@ def test_the_step_removes_its_tests_temporary_files_with_what_they_sealed() -> R
     io_result(runtime.chmod(true))?
     io_result(outside.chmod(true))?
     # This fixture has no resident and needs no installed stop client.
-    remove_resident_scratch(Path("/bin/false"), directory)?
+    remove_resident_scratch(Path("/usr/bin/false"), directory)?
     assert not directory.exists()
     # The link was removed, never followed: the directory it named keeps its content and stays sealed.
     assert read(outside.joinpath("kept"))? == "outside the step"

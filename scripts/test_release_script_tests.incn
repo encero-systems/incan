@@ -1,0 +1,130 @@
+"""Verify the release-script gate's inventory, file verdicts, logs and process custody."""
+
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.probes import process_table
+from check_support import io_result, make_directory, read
+from check_test_support import write
+from release_script_tests import GATE, INVENTORY, ScriptTests
+
+const EMPTY: str = "def marker() -> str:\n    return \"this is not a test\"\n"
+const PASSING: str = "def test_fixture_passes() -> None:\n    println(\"passing fixture output\")\n"
+const FAILING: str = """
+def test_fixture_fails() -> None:
+    println("failing fixture output")
+    assert false, "refusal from the selected script test"
+"""
+const LEAKING: str = """
+from rust::std::process import Command, Stdio
+from std.environ import get_or
+
+def test_fixture_leaves_a_child_alive() -> Result[None, str]:
+    println("scratch " + get_or("TMPDIR", ""))
+    mut sleeper = Command.new("/bin/sleep")
+    sleeper.arg("15").stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null())
+    child = sleeper.spawn().map_err((error) => str(error))?
+    println(f"fixture child PID {child.id()}")
+    return Ok(None)
+"""
+
+
+def test_the_script_inventory_refuses_unlisted_and_missing_files() -> Result[None, str]:
+    """Require both directions of the file inventory before launching any test."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    gate = fixture(temporary.path())?
+    write(gate.root, "scripts/test_unlisted.incn", PASSING)?
+    write_inventory(gate.root, ["test_missing.incn"])?
+    message = refusal(gate.run())
+    assert "missing inventory entries for test_unlisted.incn" in message, message
+    assert "inventory entries name no test file: test_missing.incn" in message, message
+    assert not gate.evidence.joinpath(GATE).exists(), "an invalid inventory launched a test"
+    return Ok(None)
+
+
+def test_a_script_file_with_no_selected_tests_refuses_the_gate() -> Result[None, str]:
+    """Ask the installed compiler to run an inventoried source with no test declarations."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    gate = fixture(temporary.path())?
+    write(gate.root, "scripts/test_empty.incn", EMPTY)?
+    write_inventory(gate.root, ["test_empty.incn"])?
+    message = refusal(gate.run())
+    assert "test_empty.log" in message, message
+    logs = gate.evidence.joinpath(GATE)
+    log = read(logs.joinpath("test_empty.log"))?
+    assert "No tests collected" in log, log
+    assert read(logs.joinpath("results.tsv"))?.contains("test_empty.incn\tFAIL\ttest_empty.log\n")
+    return Ok(None)
+
+
+def test_a_failing_script_test_refuses_and_keeps_each_files_result() -> Result[None, str]:
+    """A test assertion refuses the step, and the next file still runs with its own log."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    gate = fixture(temporary.path())?
+    write(gate.root, "scripts/test_fail.incn", FAILING)?
+    write(gate.root, "scripts/test_pass.incn", PASSING)?
+    write_inventory(gate.root, ["test_fail.incn", "test_pass.incn"])?
+    message = refusal(gate.run())
+    assert "test_fail.log" in message and "test_pass.log" not in message, message
+    logs = gate.evidence.joinpath(GATE)
+    failed = read(logs.joinpath("test_fail.log"))?
+    passed = read(logs.joinpath("test_pass.log"))?
+    assert "failing fixture output" in failed and "refusal from the selected script test" in failed, failed
+    assert "passing fixture output" in passed, passed
+    results = read(logs.joinpath("results.tsv"))?
+    assert "test_fail.incn\tFAIL\ttest_fail.log\n" in results, results
+    assert "test_pass.incn\tPASS\ttest_pass.log\n" in results, results
+    return Ok(None)
+
+
+def test_a_script_that_passes_but_leaves_a_child_refuses_and_drains() -> Result[None, str]:
+    """A child left by an otherwise passing test is identified and stopped before the gate returns."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    gate = fixture(temporary.path())?
+    write(gate.root, "scripts/test_leaking.incn", LEAKING)?
+    write_inventory(gate.root, ["test_leaking.incn"])?
+    outcome = gate.run()
+    logs = gate.evidence.joinpath(GATE)
+    log = read(logs.joinpath("test_leaking.log"))?
+    scratch = line_value(log, "scratch ")?
+    pid = int(line_value(log, "fixture child PID ")?)
+    live = [row for row in process_table()? if row.pid == pid]
+    assert len(live) == 0, f"fixture child PID {pid} survived\n{log}"
+    assert not Path(scratch).exists(), f"file scratch was retained at {scratch}"
+    message = refusal(outcome)
+    assert "test_leaking.log" in message, message
+    assert "test_fixture_leaves_a_child_alive PASSED" in log, log
+    assert f"left child processes alive: PID {pid}" in log, log
+    assert read(logs.joinpath("results.tsv"))?.contains("test_leaking.incn\tFAIL\ttest_leaking.log\n")
+    return Ok(None)
+
+
+def fixture(root: Path) -> Result[ScriptTests, str]:
+    """Use a private source tree and evidence, with the caller's installed compiler."""
+    evidence = root.joinpath("evidence")
+    make_directory(evidence)?
+    installed = get_or("INCAN_HOME", "")
+    oven = Path(get_or("INCAN", installed + "/bin/incan"))
+    return Ok(ScriptTests(root=root, oven=oven, evidence=evidence, jobs=1, timeout_seconds=120))
+
+
+def write_inventory(root: Path, names: list[str]) -> Result[None, str]:
+    """Declare one complete inventory row for each named fixture."""
+    return write(root, "scripts/" + INVENTORY, "".join([name + "\t-\t-\t-\n" for name in names]))
+
+
+def refusal(outcome: Result[None, str]) -> str:
+    """Require a refusal and return its diagnostic for the caller's assertions."""
+    match outcome:
+        Err(message) => return message
+        Ok(_) =>
+            assert false, "the release-script gate accepted a refusing fixture"
+            return ""
+
+
+def line_value(log: str, prefix: str) -> Result[str, str]:
+    """Read the value printed by one fixture line, or explain its absence."""
+    for line in log.split("\n"):
+        if line.startswith(prefix):
+            return Ok(line[len(prefix):])
+    return Err(f"missing {prefix} in fixture log\n{log}")

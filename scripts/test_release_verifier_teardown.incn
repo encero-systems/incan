@@ -72,8 +72,8 @@ def test_seed_build_residents_retire_before_the_next_phase() -> Result[None, str
     """Build through the seed's installed Oven, then retire its engine, settlement, and compiler worker."""
     temporary = io_result(TemporaryDirectory.try_new())?
     root = io_result(temporary.path().resolve())?
-    home = io_result(Path(get_or("INCAN_HOME", "")).resolve())?
-    oven = home.joinpath("bin/incan")
+    oven = private_launcher(root.joinpath("home"))?
+    home = oven.parent().parent()
     bakery = root.joinpath("seed bakery")
     build_with_residents(home, oven, bakery, root.joinpath("main.incn"))?
 
@@ -94,8 +94,8 @@ def test_a_step_retires_its_private_bakery_before_removing_it() -> Result[None, 
     """Keep the shared compiler home and Bakery live while the step retires its own engine and settlement."""
     temporary = io_result(TemporaryDirectory.try_new())?
     root = io_result(temporary.path().resolve())?
-    home = io_result(Path(get_or("INCAN_HOME", "")).resolve())?
-    oven = home.joinpath("bin/incan")
+    oven = private_launcher(root.joinpath("home"))?
+    home = oven.parent().parent()
     shared = root.joinpath("shared bakery")
     private = root.joinpath("oven test scratch")
     make_directory(private)?
@@ -111,12 +111,8 @@ def test_a_finished_gate_leaves_the_engine_another_gate_uses() -> Result[None, s
     """Keep the original installed engine while a second gate uses it on both sides of the first gate's exit."""
     temporary = io_result(TemporaryDirectory.try_new())?
     root = io_result(temporary.path().resolve())?
-    installed_home = Path(get_or("INCAN_HOME", ""))
     home = root.joinpath("home")
-    oven = home.joinpath("bin/incan")
-    make_directory(oven.parent())?
-    io_result(home.joinpath("toolchains").symlink_to(installed_home.joinpath("toolchains")))?
-    _ = io_result(installed_home.joinpath("bin/incan").copy(oven, true, true))?
+    oven = private_launcher(home)?
     write(root.joinpath("hold.incn"), HOLD_GATE)?
     write(root.joinpath("before.incn"), "def main() -> None:\n    println(\"before gate settlement\")\n")?
     write(root.joinpath("after.incn"), "def main() -> None:\n    println(\"after gate settlement\")\n")?
@@ -124,6 +120,15 @@ def test_a_finished_gate_leaves_the_engine_another_gate_uses() -> Result[None, s
         root=root, home=home, oven=oven, lsp=home.joinpath("bin/incan-lsp"), run=root, jobs=2, timeout_seconds=6,
     )
     return finish_installed_verifier(oven.0, exercise_gate_settlement(installation))
+
+
+def private_launcher(home: Path) -> Result[Path, str]:
+    """Borrow the installed toolchain files while keeping owner stops inside the fixture home."""
+    installed = Path(get_or("INCAN_HOME", ""))
+    oven = home.joinpath("bin/incan")
+    make_directory(oven.parent())?
+    io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+    return io_result(installed.joinpath("bin/incan").copy(oven, true, true))
 
 
 def exercise_gate_settlement(installation: Installation) -> Result[None, str]:
