@@ -131,18 +131,20 @@ pub def verify(directory: Path, root: str, supported: Profile) -> Result[SetSpec
     return Ok(verify_transport(directory, root, supported)?.spec)
 
 
-pub def admit(root: Path, directory: Path, set_root: str, supported: Profile) -> Result[Snapshot, StoreError]:
-    """Admit the verified transport and return the resulting snapshot."""
-    published, _spec = admit_with_spec(root, directory, set_root, supported)?
+pub def admit(
+    root: Path, directory: Path, set_root: str, supported: Profile, portable: bool = false,
+) -> Result[Snapshot, StoreError]:
+    """Admit the verified transport. A portable admission creates the first snapshot under the set's identity."""
+    published, _spec = admit_with_spec(root, directory, set_root, supported, portable=portable)?
     return Ok(published)
 
 
 pub def admit_with_spec(
-    root: Path, directory: Path, set_root: str, supported: Profile,
+    root: Path, directory: Path, set_root: str, supported: Profile, portable: bool = false,
 ) -> Result[tuple[Snapshot, SetSpec], StoreError]:
     """Admit a verified transport and return the exact authenticated specification used for the publication."""
     verified = verify_transport(directory, set_root, supported)?
-    return publish_verified(root, directory, set_root, verified)
+    return publish_verified(root, directory, set_root, verified, portable=portable)
 
 
 pub def admit_content_revisions(
@@ -169,16 +171,20 @@ pub def admit_content_revisions(
 
 
 def publish_verified(
-    root: Path, directory: Path, set_root: str, verified: VerifiedSet,
+    root: Path, directory: Path, set_root: str, verified: VerifiedSet, portable: bool = false,
 ) -> Result[tuple[Snapshot, SetSpec], StoreError]:
     """Install the verified payloads and publish all immutable envelopes and the receipt in one transaction."""
     view = snapshot(root)?
+    if portable and view.generation != 0:
+        return Err(failure(StoreFailure.Conflict, root.0, "portable sealed admission requires a new store"))
     check_dependencies(view, verified.spec.dependencies)?
     check_external(view, verified.spec.records)?
     receipt_key = SET_PREFIX + set_root
     stored = get(view, receipt_key)?
     already = stored != None
     mut transaction = begin(view)
+    if portable:
+        transaction.id = "sealed-" + set_root
     for dependency in verified.spec.dependencies:
         key = SET_PREFIX + dependency
         transaction = put(transaction, key, required_value(view, key)?, EXPECT_ABSENT)

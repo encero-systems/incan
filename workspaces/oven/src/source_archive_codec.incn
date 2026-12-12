@@ -100,13 +100,7 @@ pub def write_archive(entries: list[TarEntry]) -> Result[bytes, str]:
     # `str` ordering compares Unicode scalars, which is the order of their UTF-8 bytes.
     for path in sorted(list(by_path.keys())):
         entry = by_path[path]
-        match ustar_split(path):
-            Some(split) => write_header(out, split[1], split[0], file_mode(entry.executable), len(entry.data), "0")?
-            None =>
-                record = pax_record("path", path)
-                write_header(out, "PaxHeader", "", "0000644", len(record), "x")?
-                write_data(out, record)?
-                write_header(out, last_component(path, NAME_WIDTH), "", file_mode(entry.executable), len(entry.data), "0")?
+        write_member_header(out, path, file_mode(entry.executable), len(entry.data), "0", "")?
         write_data(out, entry.data)?
     write_zeros(out, 2 * BLOCK)?
     return Ok(out.getvalue())
@@ -124,12 +118,58 @@ def file_mode(executable: bool) -> str:
     return "0000644"
 
 
-def write_header(out: _BytesIO, name: str, prefix: str, mode: str, size: int, typeflag: str) -> Result[None, str]:
+pub def member_header(
+    path: str, mode: str, size: int, typeflag: str, link: str = "", modified_seconds: int = 0,
+) -> Result[bytes, str]:
+    """Encode a tar member with an explicit timestamp and POSIX pax fields for long paths and link targets."""
+    out = BytesIO()
+    write_member_header(out, path, mode, size, typeflag, link, modified_seconds)?
+    return Ok(out.getvalue())
+
+
+def write_member_header(
+    out: _BytesIO, path: str, mode: str, size: int, typeflag: str, link: str, modified_seconds: int = 0,
+) -> Result[None, str]:
+    """Write the POSIX headers for a member to the supplied stream."""
+    split = ustar_split(path)
+    long_link = len(link.encode()) > NAME_WIDTH
+    if not long_link:
+        if let Some(fields) = split:
+            return write_header(out, fields[1], fields[0], mode, size, typeflag, link, modified_seconds)
+    fields = BytesIO()
+    mut name = ""
+    mut prefix = ""
+    match split:
+        Some(parts) =>
+            name = parts[1]
+            prefix = parts[0]
+        None =>
+            write_bytes(fields, pax_record("path", path))?
+            name = last_component(path, NAME_WIDTH)
+    mut target = link.clone()
+    if long_link:
+        write_bytes(fields, pax_record("linkpath", link))?
+        # Readers must recognize the ustar entry as a hardlink before they apply the pax link path.
+        target = last_component(link, NAME_WIDTH)
+    extended = fields.getvalue()
+    if len(extended) > 0:
+        write_header(out, "PaxHeader", "", "0000644", len(extended), "x")?
+        write_data(out, extended)?
+    return write_header(out, name, prefix, mode, size, typeflag, target, modified_seconds)
+
+
+def write_header(
+    out: _BytesIO, name: str, prefix: str, mode: str, size: int, typeflag: str,
+    link: str = "", modified_seconds: int = 0,
+) -> Result[None, str]:
     """One ustar header block; the checksum is the byte sum with its own field read as eight spaces."""
     if size >= 8589934592:
         return Err(f"{name}: a ustar entry holds less than 8 GiB")
-    unsummed = header_block(name, prefix, mode, size, typeflag, "        ")?
-    write_bytes(out, header_block(name, prefix, mode, size, typeflag, checksum_field(byte_sum(unsummed)?))?)?
+    if modified_seconds < 0 or modified_seconds >= 8589934592:
+        return Err(f"{name}: modification time is outside the ustar range")
+    unsummed = header_block(name, prefix, mode, size, typeflag, link, modified_seconds, "        ")?
+    checksum = checksum_field(byte_sum(unsummed)?)
+    write_bytes(out, header_block(name, prefix, mode, size, typeflag, link, modified_seconds, checksum)?)?
     return Ok(None)
 
 
@@ -138,7 +178,9 @@ def checksum_field(total: int) -> str:
     return octal(total, 6) + nul() + " "
 
 
-def header_block(name: str, prefix: str, mode: str, size: int, typeflag: str, checksum: str) -> Result[bytes, str]:
+def header_block(
+    name: str, prefix: str, mode: str, size: int, typeflag: str, link: str, modified_seconds: int, checksum: str,
+) -> Result[bytes, str]:
     """Encode one ustar header block with the given checksum field."""
     block = BytesIO()
     field(block, name, NAME_WIDTH, name)?
@@ -146,10 +188,10 @@ def header_block(name: str, prefix: str, mode: str, size: int, typeflag: str, ch
     field(block, "0000000" + nul(), 8, name)?
     field(block, "0000000" + nul(), 8, name)?
     field(block, octal(size, 11) + nul(), 12, name)?
-    field(block, "00000000000" + nul(), 12, name)?
+    field(block, octal(modified_seconds, 11) + nul(), 12, name)?
     field(block, checksum, 8, name)?
     field(block, typeflag, 1, name)?
-    field(block, "", 100, name)?
+    field(block, link, NAME_WIDTH, name)?
     field(block, "ustar" + nul(), 6, name)?
     field(block, "00", 2, name)?
     field(block, "", 32, name)?

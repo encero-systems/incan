@@ -288,6 +288,26 @@ pub def publication(path: Path) -> Result[tuple[str, str], str]:
     return Ok((accepted_identity(proof)?, proof.payload))
 
 
+pub def packing_payload(path: Path, stamp: str) -> Result[PayloadAdmission, str]:
+    """Select an existing publication proof for this generation without reading or readmitting the payload."""
+    admitted = frozen_payload(path)?
+    if let Some(proof) = admitted:
+        return packing_generation(path, stamp, proof)
+    location = record_path(path)
+    if not location.is_file():
+        return Err(missing_producer(path))
+    return packing_generation(path, stamp, read_evidence(location, path)?)
+
+
+def packing_generation(path: Path, stamp: str, proof: PayloadAdmission) -> Result[PayloadAdmission, str]:
+    """Require the selected producer's content identity to cover the generation the pack will stream."""
+    if proof.observation != stamp or proof.payload == "":
+        return Err(f"{path.0}: packing requires a current payload publication")
+    if proof.refusal != "":
+        return Err(proof.refusal)
+    return Ok(proof)
+
+
 pub def import_publication(path: Path) -> Result[None, str]:
     """Verify a transported producer record before an installed toolchain can name its relocated artifact."""
     document = read_json(record_path(path))?

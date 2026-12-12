@@ -185,6 +185,15 @@ def check_pack_source_evidence(scratch: Path) -> Result[None, str]:
     mut sourced = unit.clone()
     sourced.source_archive = archive.0
     sourced.source_digest = digest
+    artifact_directory = "entries/sha256-" + entry[7:] + "/artifacts"
+    artifacts = scratch.joinpath("registry").joinpath(artifact_directory)
+    nested = artifacts.joinpath("artifacts")
+    make_directory(nested)?
+    io_result(nested.joinpath("previous").symlink_to(scratch.joinpath("missing-previous-generation")))?
+    library = artifacts.joinpath("liblegacy.rlib")
+    write_file(library, "legacy library")?
+    sourced.directory = artifacts.0
+    sourced.artifact = library.0
     staged = portable_registry_unit(
         scratch.joinpath("registry/closure.json"),
         document,
@@ -193,6 +202,10 @@ def check_pack_source_evidence(scratch: Path) -> Result[None, str]:
     )?
     assert required_text(staged, "source")? == ("sources/sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.loaf")
     assert required_text(staged, "checksum")? == digest
+    assert required_text(staged, "artifact")? == artifact_directory + "/liblegacy.rlib"
+    staged_artifacts = scratch.joinpath("stage/registry").joinpath(artifact_directory)
+    assert read(staged_artifacts.joinpath("liblegacy.rlib"))? == "legacy library"
+    assert not staged_artifacts.joinpath("artifacts").is_dir()
 
     mut missing = unit.clone()
     missing.source_archive = archive.0
