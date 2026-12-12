@@ -25,9 +25,6 @@ from release_support import (
     TOOLCHAIN_VERSION,
     BaselineReport,
     Counts,
-    ProcessIdentity,
-    ReleaseMember,
-    ReleaseTermination,
     ReleaseTrace,
     Step,
     append_bytes,
@@ -35,13 +32,9 @@ from release_support import (
     check_baseline,
     cancel_background_step,
     digest,
-    parse_process_identities,
     parse_release_options,
     reference_census_jobs,
     reference_worker_arguments,
-    process_identities,
-    release_process_census,
-    release_process_tree,
     record_tree_sample,
     release_rust_cache_root,
     require_candidate_census,
@@ -49,11 +42,14 @@ from release_support import (
     same_bytes,
     seed_toolchain_directory,
     verification_toolchain,
-    signal_release_termination,
     start_background_step,
     tree_bytes,
     tree_digest,
     verification_program,
+)
+from release_processes import (
+    ProcessIdentity, ReleaseMember, ReleaseTermination, parse_process_identities, process_identities,
+    release_process_census, release_process_tree, signal_release_termination,
 )
 from reference_cache import census_inputs
 from release_helpers import install_program, reclaim_release_scratch
