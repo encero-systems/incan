@@ -1,0 +1,61 @@
+"""Read the regular files and executable modes of a placed or explicitly selected source tree."""
+
+from rust::std::fs import symlink_metadata
+from rust::std::os::unix::fs import MetadataExt
+from std.fs import Path
+from source_archive_codec import TarEntry, archive_digest, checked_paths, path_problem
+
+
+pub def source_tree_files(root: Path, skip_oven_outputs: bool = false) -> Result[list[str], str]:
+    """List regular files without following links. Placement verification skips the generated `target/incan` tree."""
+    mut files: list[str] = []
+    mut directories = [root]
+    while len(directories) > 0:
+        directory = directories.pop()
+        info = symlink_metadata(directory.0).map_err((error) => f"{directory.0}: {error}")?
+        if not info.is_dir():
+            return Err(f"{directory.0}: expected a source directory")
+        for child in directory.iterdir().map_err((error) => f"{directory.0}: {error.message()}")?:
+            if skip_oven_outputs and directory.name() == "target" and child.name() == "incan":
+                continue
+            child_info = symlink_metadata(child.0).map_err((error) => f"{child.0}: {error}")?
+            if child_info.is_dir():
+                directories.append(child)
+            elif child_info.is_file():
+                files.append(child.0)
+            else:
+                return Err(f"{child.0}: a source archive holds regular files only")
+    return Ok(sorted(files))
+
+
+pub def source_tree_digest(root: Path, archived: list[str]) -> Result[str, str]:
+    """Re-form the archive of the placed files and additions. Only unarchived Oven build outputs are excluded."""
+    start = len(root.0) + 1
+    mut files = set([file[start:] for file in source_tree_files(root, skip_oven_outputs=true)?])
+    for member in archived:
+        if member in files:
+            continue
+        if let Some(problem) = path_problem(member):
+            return Err(f"{member}: {problem}")
+        file = root.joinpath(member)
+        physical = file.resolve().map_err((error) => f"{file.0}: {error.message()}")?
+        if physical.0 != file.0:
+            return Err(f"{file.0}: an archived member now reaches a link")
+        files.add(member)
+    mut entries: list[TarEntry] = []
+    for path in sorted(list(files)):
+        entries.append(source_entry(root.joinpath(path).0, path)?)
+    return archive_digest(checked_paths(entries)?)
+
+
+pub def source_entry(file: str, relative: str, snapshot: Option[bytes] = None) -> Result[TarEntry, str]:
+    """Read an archive entry with its executable bit, using authenticated bytes when the caller already read it."""
+    info = symlink_metadata(file).map_err((error) => f"{file}: {error}")?
+    if info.file_type().is_symlink():
+        return Err(f"{file} is a link; a Loaf's source archive holds regular files only")
+    if not info.is_file():
+        return Err(f"{file} is not a regular file; a Loaf's source archive holds regular files only")
+    data = match snapshot:
+        Some(found) => found
+        None => Path(file).read_bytes().map_err((error) => f"{file}: {error.message()}")?
+    return Ok(TarEntry(path=relative, executable=(int(info.mode()) & 73) != 0, data=data))
