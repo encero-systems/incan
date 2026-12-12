@@ -1,0 +1,164 @@
+"""A project's current successful result and the operation leases that keep its pending replacement usable."""
+
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.fs.locking import FileLock
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.ipc import session_id
+from pub::incan_platform.process_lease import ProcessLease, held, hold, hold_for_owner
+from files import make_directory, read
+from publication import publish
+from unit_freshness import fingerprint
+
+const SEQUENCE: str = "sequence="
+
+
+pub model Registration:
+    """A pending result of one logical project and variant, ordered before it starts producing its units."""
+
+    store: Path
+    label: str
+    marker: Path
+    sequence: int
+    leases: list[ProcessLease] = []
+
+    @staticmethod
+    pub def start(
+        store: Path, project: str, label: str, identities: list[str] = [],
+    ) -> Result[Registration, str]:
+        """
+        Allocate this slot's next operation sequence and hold the units its producer may use. A pending
+        operation's sequence does not change the current result or retain units after the operation exits.
+        """
+        guard = registration_lock(store)?
+        directory = store.joinpath("roots").joinpath(fingerprint([project])?[:32])
+        make_directory(directory)?
+        owner = directory.joinpath("project")
+        if not owner.is_file():
+            publish(owner, project)?
+        name = fingerprint([label])?[:32]
+        marker = directory.joinpath(name)
+        counter = directory.joinpath(f".{name}.sequence")
+        sequence = max([published_sequence(registered_lines(marker)?), recorded_sequence(counter)?]) + 1
+        publish(counter, f"{SEQUENCE}{sequence}\n")?
+        mut leases: list[ProcessLease] = []
+        for identity in identities:
+            leases.append(open_lease(store, identity, false)?)
+        return Ok(Registration(store=store, label=label, marker=marker, sequence=sequence, leases=leases))
+
+    pub def commit(self, identities: list[str]) -> Result[None, str]:
+        """Replace the current result atomically, unless a newer operation for this same slot already committed."""
+        guard = registration_lock(self.store)?
+        if published_sequence(registered_lines(self.marker)?) > self.sequence:
+            return Ok(None)
+        lines = [self.label, f"{SEQUENCE}{self.sequence}"] + identities
+        return publish(self.marker, "".join([line + "\n" for line in lines]))
+
+pub def register_root(store: Path, project: str, registration: str, identities: list[str]) -> Result[None, str]:
+    """Record an already committed result whose producer serializes publication for its slot."""
+    return Registration.start(store, project, registration)?.commit(identities)
+
+
+pub def registration_lock(store: Path) -> Result[FileLock, str]:
+    """Order registrations and lease enrollment against the unit sweep."""
+    directory = store.joinpath("roots")
+    make_directory(directory)?
+    return io_result(directory.joinpath("registrations").lock_exclusive())
+
+
+def recorded_sequence(counter: Path) -> Result[int, str]:
+    """The most recently allocated operation in this slot, or zero before its first allocation."""
+    lines = registered_lines(counter)?
+    if len(lines) == 0:
+        return Ok(0)
+    return Ok(read_sequence(lines[0]))
+
+
+def published_sequence(lines: list[str]) -> int:
+    """The last committed sequence, or zero for an identity-only legacy marker."""
+    if len(lines) < 2:
+        return 0
+    return read_sequence(lines[1])
+
+
+def read_sequence(line: str) -> int:
+    """Read monotonic ordering evidence without treating legacy unit identities as numbers."""
+    if not line.startswith(SEQUENCE):
+        return 0
+    number = line[len(SEQUENCE):]
+    if len(number) == 0 or len(number) > 18:
+        return 0
+    for digit in number:
+        if digit not in "0123456789":
+            return 0
+    return int(number)
+
+pub def registered(marker: Path) -> Result[list[str], str]:
+    """The identities a registration names after its label, with or without a v2 operation order."""
+    lines = registered_lines(marker)?
+    return Ok([line for line in lines[1:] if unit_identity_line(line)])
+
+
+pub def registered_lines(path: Path) -> Result[list[str], str]:
+    """The nonempty lines of a registration; a missing file has none."""
+    if not path.is_file():
+        return Ok([])
+    content = read(path)?
+    return Ok([line for line in content.split("\n") if line != ""])
+
+
+pub def lease_unit(store: Path, identity: str) -> Result[ProcessLease, str]:
+    """Keep the selected unit and its dependencies through exec and until the last child exits."""
+    guard = registration_lock(store)?
+    return open_lease(store, identity, true)
+
+
+pub def lease_build_unit(store: Path, identity: str) -> Result[ProcessLease, str]:
+    """Protect an in-process build or materialization without publishing an execution pin."""
+    guard = registration_lock(store)?
+    return open_lease(store, identity, false)
+
+
+def open_lease(store: Path, identity: str, inherit: bool) -> Result[ProcessLease, str]:
+    """Publish the unit's process lease while collection cannot be marking its roots."""
+    kind = match inherit:
+        true => "unit-leases"
+        false => "unit-build-leases"
+    directory = store.joinpath(kind)
+    make_directory(directory)?
+    name = f"{identity}.{hexlify(session_id()?)}"
+    if inherit:
+        return hold(directory.0, name)
+    return hold_for_owner(directory.0, name)
+
+
+pub def leased_units(store: Path, reap: bool = true) -> Result[list[str], str]:
+    """The unit identities leased by live build owners or native executions, including their digest prefix."""
+    mut leased: set[str] = set()
+    for kind in ["unit-leases", "unit-build-leases"]:
+        directory = store.joinpath(kind)
+        if not directory.is_dir():
+            continue
+        for entry in io_result(directory.iterdir())?:
+            name = entry.name()
+            if not name.startswith(".") and held(entry.0, reap)?:
+                identity = name.split(".")[0]
+                if unit_identity_line(identity):
+                    leased.add(identity)
+    return Ok(sorted([identity for identity in leased]))
+
+def unit_identity_line(line: str) -> bool:
+    """Whether a line is a full SHA-256 unit name, with or without its algorithm prefix."""
+    if line.startswith("sha256:"):
+        return canonical_digest(line[7:])
+    return canonical_digest(line)
+
+
+pub def canonical_digest(value: str) -> bool:
+    """Whether a unit staging prefix is a full lowercase SHA-256 digest."""
+    if len(value) != 64:
+        return false
+    for character in value:
+        if character not in "0123456789abcdef":
+            return false
+    return true
