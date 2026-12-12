@@ -92,7 +92,8 @@ pub(super) fn refuse(tcx: TyCtxt<'_>, error: PlanError) -> ! {
 
 /// Supply native aliases' exact metadata types, independently of their placeholder AST declarations. Concrete
 /// Option/Result aliases also use retained payload types, including erased native references that cannot be spelled
-/// as a source-owned alias lifetime. Ordinary source aliases keep rustc's provider.
+/// as a source-owned alias lifetime. A bare imported trait alias has Rust's default static object bound, including
+/// inside a model field or another native generic. Ordinary source aliases keep rustc's provider.
 pub(super) fn native_alias_type<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: LocalDefId,
