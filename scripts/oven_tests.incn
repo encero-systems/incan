@@ -90,6 +90,8 @@ const MEMINFO_UNIT_WORD: int = 2
 const USAGE: str = "usage: oven_tests.incn OVEN EVIDENCE [--jobs N] [--memory GIB] [--timeout SECONDS] [--keep-going]"
 const DEFAULT_TIMEOUT_SECONDS: int = 3600
 const TIMEOUT_LOG_PREFIX: str = "Oven invocation timed out: "
+const FAILURE_LOG_BYTES: int = 8192
+const FAILURE_LOG_LINES: int = 12
 # The step reports failures under the installed-verification program's name.
 const REPORTER: str = "verify-installation"
 
@@ -783,13 +785,17 @@ def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[R
             continue
         match item.child.borrow_mut().try_wait():
             Err(error) =>
-                errors.append(f"cannot poll Oven test invocation {item.position}: {error}")
+                message = f"cannot poll {invocation_name(item)}: {error}"
+                report_invocation_failure(item, message)
+                errors.append(message)
                 errors += settle_invocation(item, trace, true, "poll-error", None)
                 stopped = true
                 completed = true
             Ok(Some(status)) =>
                 # The root has exited, so a probe now reaches nothing through it: the members observed stand.
                 succeeded = status.success()
+                if not succeeded:
+                    report_invocation_failure(item, f"{invocation_name(item)} failed: {status}")
                 termination_errors = match status.code():
                     Some(code) => settle_invocation(item, trace, false, "exited", Some(int(code)))
                     None => settle_invocation(item, trace, false, "signaled", None)
@@ -802,9 +808,11 @@ def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[R
                 completed = true
             Ok(None) =>
                 if item.timeout_seconds > 0 and item.started.elapsed().as_secs() >= item.timeout_seconds:
+                    message = f"{TIMEOUT_LOG_PREFIX}{invocation_name(item)} after {item.timeout_seconds}s"
+                    report_invocation_failure(item, message)
                     errors += settle_invocation(item, trace, true, "timeout", None)
-                    if let Err(message) = record_timeout(item):
-                        errors.append(message)
+                    if let Err(error) = record_timeout(item, message):
+                        errors.append(error)
                     failed.append(item.position)
                     stopped = len(errors) > 0 or item.position >= ignored_prefix
                     completed = true
@@ -865,7 +873,7 @@ def start_waiting(
         wait_ns = int(pool_started.elapsed().as_nanos())
         match start(oven, planned[index], worker, observed):
             Err(message) =>
-                errors.append(f"Oven test invocation {index}: {message}")
+                errors.append(f"cannot start {planned[index].log.stem()}: {message}; log: {planned[index].log.0}")
                 break
             Ok(child) =>
                 started_at = Instant.now()
@@ -898,6 +906,7 @@ def start_waiting(
                 if len(errors) > 0:
                     break
     if len(errors) > 0:
+        write_stderr("\n".join(errors) + "\n")
         errors += stop_owned_children(running, trace)
         running = []
     remaining = [index for index in waiting if index not in started]
@@ -953,17 +962,37 @@ def settle_invocation(
     # Residents stay under their owning step or home, with their records available for ordinary retirement.
     spared = spared_members(custody, item.shared)
     if let Some(message) = stop_owned_child(item.child.clone(), custody, item.position, spared):
-        errors.append(message)
+        name = invocation_name(item)
+        outcome = match exit_code:
+            Some(code) => f"exit status {code}"
+            None => disposition
+        cleanup = f"{name} process cleanup failed after {outcome}; log: {item.log.0}"
+        if disposition != "cancelled":
+            write_stderr(cleanup + "\n")
+        errors.append(cleanup + "\n" + message)
     return errors
 
 
-def record_timeout(item: Borrowed[Running]) -> Result[None, str]:
-    """Keep the deadline, source and log path in the invocation log and its caller's diagnostic."""
-    mut name = item.name.clone()
-    if name == "":
-        name = item.log.stem()
-    message = f"{TIMEOUT_LOG_PREFIX}{name} after {item.timeout_seconds}s; log: {item.log.0}"
-    write_stderr(message + "\n")
+def invocation_name(item: Borrowed[Running]) -> str:
+    """Use the declared invocation name or the stem of its file-backed log."""
+    if item.name != "":
+        return item.name.clone()
+    return item.log.stem()
+
+
+def report_invocation_failure(item: Borrowed[Running], reason: str) -> None:
+    """Write the observed failure and a bounded log excerpt before starting process cleanup."""
+    write_stderr(f"{reason}; log: {item.log.0}\n")
+    match item.log.open(errors=Some("replace")).and_then((log) => log.read(FAILURE_LOG_BYTES)):
+        Ok(text) =>
+            if text != "":
+                write_stderr("\n".join(text.split("\n")[:FAILURE_LOG_LINES]) + "\n")
+        Err(error) => write_stderr(f"cannot read invocation log: {error.message()}\n")
+
+
+def record_timeout(item: Borrowed[Running], reason: str) -> Result[None, str]:
+    """Append the deadline to the invocation log once the command can no longer write to it."""
+    message = f"{reason}; log: {item.log.0}"
     mut options = OpenOptions.new()
     options.append(true)
     mut log = options.open(item.log.0).map_err((error) => f"cannot open timeout log {item.log.0}: {error}")?

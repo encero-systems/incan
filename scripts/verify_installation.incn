@@ -214,6 +214,7 @@ pub def verification_invocations(
             make_directory(Path(trace_environment["INCAN_ENGINE_TRACE"]))?
         invocations.append(
             Invocation(
+                name=name,
                 arguments=verification_phase_arguments(
                     name,
                     installation.run,
