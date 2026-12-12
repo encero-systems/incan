@@ -14,6 +14,7 @@ use internal_models_bindings::{
     Budget, IntegerValue, MapEntry, MappedView, Projection, RowAdmission, RowRead, Value, ValueField, binary_message,
     codec_allowance, crumb_message, depth_allowance, read_field_at, refusal, settle, value_hash,
 };
+use std::sync::LazyLock;
 
 /// One identity-addressed field of a namespace record or alternative.
 #[derive(Clone, PartialEq)]
@@ -262,11 +263,14 @@ pub struct PreparedNamespaceReader {
 }
 crate::incan_debug::incan_debug!(PreparedNamespaceReader { reader });
 
+static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> =
+    LazyLock::new(|| PreparedWireReader::create(&namespace_root(), &namespace_descriptions(), "checked namespace"));
+
 impl PreparedNamespaceReader {
-    /// Encode the namespace description dictionary once.
+    /// Share the namespace's immutable dictionary with other readers and the writer.
     pub fn create() -> Result<Self, String> {
         Ok(Self {
-            reader: PreparedWireReader::create(&namespace_root(), &namespace_descriptions(), "checked namespace")?,
+            reader: NAMESPACE_WIRE.as_ref().map_err(Clone::clone)?.clone(),
         })
     }
 
@@ -378,7 +382,10 @@ pub fn identify_prepared_namespace_view(
 
 /// Encode a checked namespace interface.
 pub fn encode_namespace_interface(root: &NamespaceAtom) -> Result<Vec<u8>, String> {
-    write_wire(&namespace_root(), &namespace_descriptions(), logical(root)?)
+    NAMESPACE_WIRE
+        .as_ref()
+        .map_err(Clone::clone)?
+        .write(logical(root)?, &mut graph_read_budget()?)
 }
 
 /// Decode a checked namespace interface without a prepared reader.
@@ -398,6 +405,14 @@ pub fn encode_checked_projection(
         logical(value)?,
         &mut graph_read_budget_at_depth(EXECUTABLE_DEPTH)?,
     )
+}
+
+/// Write a checked executable using the same prepared root and dictionary as its reader.
+pub fn encode_prepared_checked_projection(
+    reader: &PreparedWireReader,
+    value: &NamespaceAtom,
+) -> Result<Vec<u8>, String> {
+    reader.write(logical(value)?, &mut graph_read_budget_at_depth(EXECUTABLE_DEPTH)?)
 }
 
 /// Admit the exact authored root and reference closure before restoring the compiler's logical cells.
@@ -492,7 +507,10 @@ crate::incan_debug::incan_debug!(NamespacePublication {
 /// Hash the same checked rows the compiler emits; canonical field selection preserves expansion identity.
 pub fn publish_namespace_interface(root: &NamespaceAtom) -> Result<NamespacePublication, String> {
     let value = logical(root)?;
-    let interface = write_wire(&namespace_root(), &namespace_descriptions(), value.clone())?;
+    let interface = NAMESPACE_WIRE
+        .as_ref()
+        .map_err(Clone::clone)?
+        .write(value.clone(), &mut graph_read_budget()?)?;
     let mut budget = operation_budget(0)?;
     let semantic = value_hash(value, &Projection::Canonical, &mut budget, false).map_err(|e| crumb_message(&e))?;
     Ok(NamespacePublication {
@@ -540,8 +558,8 @@ mod executable_depth_tests {
     use super::{
         EXECUTABLE_DEPTH, NamespaceAtom, NamespaceField, PreparedWireReader, checked_projection_fields,
         codec_allowance, crumb_message, decode_admitted, decode_admitted_executable, decode_checked_projection,
-        decode_checked_projection_view, encode_checked_projection, graph_read_budget_at_depth, logical,
-        selector_number, write_wire,
+        decode_checked_projection_view, encode_checked_projection, encode_prepared_checked_projection,
+        graph_read_budget_at_depth, logical, selector_number, write_wire,
     };
     use crate::crumb_rows::{ModelField, model_description};
     use internal_models_bindings::{complete_view, create_budget, mapped_bytes};
@@ -584,9 +602,8 @@ mod executable_depth_tests {
         let encoded = encode_checked_projection(ROOT, &descriptions, &expected)?;
         assert_eq!(decode_checked_projection(ROOT, &descriptions, &encoded)?, expected);
 
-        let encoded_again = encode_checked_projection(ROOT, &descriptions, &expected)?;
-        assert_eq!(encoded, encoded_again);
         let reader = PreparedWireReader::create(ROOT, &descriptions, "deep executable fixture")?;
+        assert_eq!(encoded, encode_prepared_checked_projection(&reader, &expected)?);
         let mapped = mapped_bytes(&encoded)?;
         let view = complete_view(&mapped).ok_or("deep executable fixture has no complete mapped view")?;
         assert_eq!(
