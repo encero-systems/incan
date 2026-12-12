@@ -171,10 +171,6 @@ impl TypeChecker {
     ) -> Vec<ResolvedTraitAdoption> {
         let mut resolved_trait_adoptions = Vec::new();
         for trait_ref in &nt.traits {
-            let bootstrap = self
-                .bootstrap_callable_bound(&trait_ref.node)
-                .map(|bound| crate::ast::Spanned::new(bound, trait_ref.span));
-            let trait_ref = bootstrap.as_ref().unwrap_or(trait_ref);
             let trait_name = trait_ref.node.name.as_str();
             if nt.is_rusttype && Self::is_awaitable_trait_name(trait_name) {
                 self.errors

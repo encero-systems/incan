@@ -3,18 +3,18 @@
 use super::{
     PrivateOutput, UnitKind, debuginfo, incremental_session, native_incremental, optimization_level, split_debuginfo,
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-const CALLABLE_LENDING_SOURCE: &str = r#"def twice(callback: (int) -> bool) -> bool:
+const CALLABLE_LENDING_SOURCE: &str = r#"def twice(callback: Callable[(int) -> bool]) -> bool:
     if callback(3):
         return callback(5)
     return false
 
-pub def forward(callback: (int) -> bool) -> bool:
+pub def forward(callback: Callable[(int) -> bool]) -> bool:
     return twice(callback)
 
 pub def read(value: Borrowed[int]) -> bool:
-    show: (int) -> bool = (item) => value < item
+    show: Callable[(int) -> bool] = (item) => value < item
     if show(1):
         return true
     return twice(show)
@@ -27,12 +27,12 @@ class Cart:
 pub def add_twice(mut cart: Cart) -> None:
     """Call the same writable closure twice."""
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(item)
+    add: Callable[(str) -> None] = (item) => items.append(item)
     add("plum")
     add("fig")
     println(cart.items)
 
-def call_twice(callback: (str) -> None) -> None:
+def call_twice(callback: Callable[(str) -> None]) -> None:
     """Invoke the callback twice without retaining it."""
     callback("plum")
     callback("fig")
@@ -40,7 +40,7 @@ def call_twice(callback: (str) -> None) -> None:
 pub def forward_twice(mut cart: Cart) -> None:
     """Observe the list after the forwarded writable callable's final use."""
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(item)
+    add: Callable[(str) -> None] = (item) => items.append(item)
     call_twice(add)
     call_twice(add)
     println(cart.items)
@@ -48,12 +48,12 @@ pub def forward_twice(mut cart: Cart) -> None:
 pub def forward_in_one_arm(mut cart: Cart, flag: bool) -> None:
     """Read the owner after forwarding on one continuing arm."""
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(item)
+    add: Callable[(str) -> None] = (item) => items.append(item)
     if flag:
         call_twice(add)
         println(cart.items)
 
-def make_transform() -> (str) -> str:
+def make_transform() -> Callable[(str) -> str]:
     """Return a callable whose environment the caller owns."""
     suffix = 1
     return (item) => f"{item}-{suffix}"
@@ -70,7 +70,7 @@ pub def mixed_direct(mut cart: Cart, flag: bool) -> None:
     if flag:
         transform = make_transform()
         mut items = cart.items
-        add: (str) -> None = (item) => items.append(transform(item))
+        add: Callable[(str) -> None] = (item) => items.append(transform(item))
         add("plum")
         println(cart.items)
         after_mixed_capture()
@@ -79,7 +79,7 @@ pub def mixed_direct(mut cart: Cart, flag: bool) -> None:
 pub def mixed_forwarded(mut cart: Cart, flag: bool) -> None:
     transform = make_transform()
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(transform(item))
+    add: Callable[(str) -> None] = (item) => items.append(transform(item))
     if flag:
         call_twice(add)
         println(cart.items)
@@ -88,21 +88,21 @@ pub def mixed_forwarded(mut cart: Cart, flag: bool) -> None:
 pub def mixed_repeated(mut cart: Cart, count: int) -> None:
     transform = make_transform()
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(transform(item))
+    add: Callable[(str) -> None] = (item) => items.append(transform(item))
     for _iteration in range(count):
         call_twice(add)
     add("final")
     println(cart.items)
     after_mixed_capture()
 
-def admit_update(callback: (str) -> None) -> bool:
+def admit_update(callback: Callable[(str) -> None]) -> bool:
     callback("guard")
     return true
 
 pub def mixed_guard(mut cart: Cart, flag: bool) -> None:
     transform = make_transform()
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(transform(item))
+    add: Callable[(str) -> None] = (item) => items.append(transform(item))
     match flag:
         true if admit_update(add) => println(cart.items)
         _ => println(cart.items)
@@ -110,7 +110,7 @@ pub def mixed_guard(mut cart: Cart, flag: bool) -> None:
 
 pub def owned(limit: int) -> bool:
     """Call an erased closure that captures an owned scalar."""
-    permits: (int) -> bool = (item) => limit < item
+    permits: Callable[(int) -> bool] = (item) => limit < item
     return permits(5)
 "#;
 
@@ -119,9 +119,11 @@ pub def owned(limit: int) -> bool:
 fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std::error::Error>> {
     use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
     use incan_frontend::{lexer, parser, typechecker::TypeChecker};
+    use incan_lang::lang::callables::{MODULE_PATH, NAME};
     use incan_lowering::{PlanAdmissions, SourceInputs, UnitPlanning, unit_plan};
 
-    let source = CALLABLE_LENDING_SOURCE;
+    let module = MODULE_PATH.join(".");
+    let source = format!("from {module} import {NAME}\n\n{CALLABLE_LENDING_SOURCE}");
     let directory = tempfile::tempdir()?;
     let project = directory.path();
     let file = project.join("src/lib.incn");
@@ -130,21 +132,22 @@ fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std:
         project.join("loaf.toml"),
         "[project]\nname = \"callable_lending\"\nversion = \"0.1.0\"\n",
     )?;
-    std::fs::write(&file, source)?;
-    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    std::fs::write(&file, &source)?;
+    let tokens = lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
     let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let (oven, loaves) = super::callable_fixture::inputs(&file)?;
     let mut checker = TypeChecker::new();
+    checker.set_loaves(loaves);
     checker
         .check_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
-    let providers = ProviderOperationCatalog::new();
     let module = build_body_ir_module(
         &program,
         &[],
         checker.type_info(),
         &BodyIrContext {
             modules: ContextModules::default(),
-            provider_operations: &providers,
+            provider_operations: &ProviderOperationCatalog::new(),
             registry_package: None,
             library_package: None,
             include_inline_tests: false,
@@ -152,7 +155,7 @@ fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std:
         },
     );
     let inputs = SourceInputs {
-        sources: vec![source.to_owned()],
+        sources: vec![source],
         files: vec![file.to_string_lossy().into_owned()],
         ..Default::default()
     };
@@ -177,7 +180,7 @@ fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std:
             .any(|external| external.path == "incan_native_runtime::append_list"),
         "missing the native list append"
     );
-    build_callable_fixture(project)
+    build_callable_fixture(project, &oven)
 }
 
 /// Identify the caller's owned payload and its copied view in the writable environment constructor.
@@ -370,26 +373,8 @@ fn assert_mixed_callable_drops(
 }
 
 /// Compile the fixture through Oven so the selected native macro reach is settled before publication.
-fn build_callable_fixture(project: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let selected_path = |variable| {
-        std::env::var_os(variable)
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-    };
-    let oven = if let Some(engine) = selected_path("OVEN_ENGINE_BINARY") {
-        engine.with_file_name("oven")
-    } else {
-        let home = selected_path("INCAN_HOME")
-            .or_else(|| {
-                ["HOME", "USERPROFILE"]
-                    .into_iter()
-                    .find_map(selected_path)
-                    .map(|home| home.join(".incan"))
-            })
-            .ok_or("no Incan home for the callable fixture")?;
-        home.join("bin").join("oven")
-    };
-    let output = std::process::Command::new(&oven)
+fn build_callable_fixture(project: &Path, oven: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let output = std::process::Command::new(oven)
         .current_dir(project)
         .args(["build", "--profile", "release"])
         .output()
@@ -426,19 +411,7 @@ fn assert_callable_environments(plan: &crate::plan::Plan) -> Result<(), Box<dyn 
             .functions
             .iter()
             .find(|function| function.name.starts_with(&constructor_prefix) && function.name.ends_with("_new"))
-            .ok_or_else(|| {
-                let names: Vec<_> = plan
-                    .functions
-                    .iter()
-                    .filter_map(|function| {
-                        function
-                            .name
-                            .starts_with("__incan_borrowed_callable_")
-                            .then_some(&function.name)
-                    })
-                    .collect();
-                format!("missing {owner} lending envelope among {names:?}")
-            })?;
+            .ok_or_else(|| format!("missing {owner} lending envelope"))?;
         assert!(
             matches!(envelope.return_type, PlanType::LendingClosure(_)),
             "{} has lending carrier {:?}",

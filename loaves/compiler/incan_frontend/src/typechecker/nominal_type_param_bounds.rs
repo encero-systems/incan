@@ -145,8 +145,6 @@ impl TypeChecker {
             .bounds
             .iter()
             .map(|bound| {
-                let bootstrap = self.bootstrap_callable_bound(bound);
-                let bound = bootstrap.as_ref().unwrap_or(bound);
                 let name = self.resolve_generic_bound_name(&bound.name, bound.name_span);
                 let known = name.starts_with("::")
                     || builtin_traits::from_str(&name).is_some()
@@ -332,24 +330,20 @@ impl TypeChecker {
                 let bounds = param
                     .bounds
                     .iter()
-                    .map(|bound| {
-                        let bootstrap = self.bootstrap_callable_bound(bound);
-                        let bound = bootstrap.as_ref().unwrap_or(bound);
-                        TypeBoundInfo {
-                            name: self.resolve_generic_bound_name(&bound.name, bound.name_span),
-                            source_name: self.trait_bound_source_name(&bound.name),
-                            type_args: bound
-                                .type_args
-                                .iter()
-                                .map(|arg| {
-                                    self.resolve_qualified_type_annotations(arg);
-                                    self.resolve_known_annotation(&arg.node)
-                                })
-                                .collect(),
-                            module_path: self.trait_bound_module_path(&bound.name),
-                            implementation_type_params: Vec::new(),
-                            inferred: false,
-                        }
+                    .map(|bound| TypeBoundInfo {
+                        name: self.resolve_generic_bound_name(&bound.name, bound.name_span),
+                        source_name: self.trait_bound_source_name(&bound.name),
+                        type_args: bound
+                            .type_args
+                            .iter()
+                            .map(|arg| {
+                                self.resolve_qualified_type_annotations(arg);
+                                self.resolve_known_annotation(&arg.node)
+                            })
+                            .collect(),
+                        module_path: self.trait_bound_module_path(&bound.name),
+                        implementation_type_params: Vec::new(),
+                        inferred: false,
                     })
                     .map(|bound| bind_nominal_bound_arguments(bound, &binders))
                     .collect();

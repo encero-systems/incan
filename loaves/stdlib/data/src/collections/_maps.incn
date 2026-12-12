@@ -315,7 +315,7 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
 
     pub entries: list[_MapEntry[K, V]] = []
     pub default_value: Option[V] = None
-    pub default_factory: Option[() -> V] = None
+    pub default_factory: Option[Callable[() -> V]] = None
 
     @staticmethod
     def __incan_new() -> Self:
@@ -341,7 +341,7 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
         return DefaultDict(entries=[], default_value=Some(value), default_factory=None)
 
     @staticmethod
-    pub def with_factory(factory: () -> V) -> Self:
+    pub def with_factory(factory: Callable[() -> V]) -> Self:
         """
         Create a default dict from a default factory.
 

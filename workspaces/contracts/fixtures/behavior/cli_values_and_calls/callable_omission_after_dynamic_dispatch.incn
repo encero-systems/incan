@@ -1,0 +1,48 @@
+# behavior: an argument omitted at a call through a stored view, a list element or a forwarding bound is supplied by the callable that was stored (#1752, RFC 128)
+# expect-stdout:
+#   6
+#   12
+#   10
+#   7
+#   6
+#   12
+#   12
+#   14
+#   18
+#   6
+
+
+def scale(value: int, factor: int = 3) -> int:
+    return value * factor
+
+
+def shift(value: int, factor: int = 10) -> int:
+    return value + factor
+
+
+model Holder:
+    run: Callable[(int, factor: int = ...) -> int]
+
+
+def forward[F with Callable[(int, factor: int = ...) -> int]](run: F) -> int:
+    return run(2)
+
+
+def relay(run: Callable[(int, factor: int = ...) -> int]) -> int:
+    return forward(run) + run(4)
+
+
+def main() -> None:
+    scaled = Holder(run=scale)
+    shifted = Holder(run=shift)
+    println(scaled.run(2))
+    println(shifted.run(2))
+    println(scaled.run(2, factor=5))
+    println(shifted.run(2, factor=5))
+    println(forward(scaled.run))
+    println(forward(shifted.run))
+    runs: list[Callable[(int, factor: int = ...) -> int]] = [scale, shift]
+    for run in runs:
+        println(run(4))
+    println(relay(scaled.run))
+    println(relay(shifted.run) - 20)

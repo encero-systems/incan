@@ -87,10 +87,6 @@ impl TypeChecker {
         &mut self,
         bound: &Spanned<TraitBound>,
     ) -> Option<(String, Vec<ResolvedType>)> {
-        let bootstrap = self
-            .bootstrap_callable_bound(&bound.node)
-            .map(|node| Spanned::new(node, bound.span));
-        let bound = bootstrap.as_ref().unwrap_or(bound);
         let trait_name = self.resolve_trait_bound_name(&bound.node.name, bound.span);
         let callable = self.is_written_callable_bound(&trait_name, &bound.node);
         let args = bound

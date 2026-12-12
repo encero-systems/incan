@@ -14,7 +14,7 @@ fn owned_callable_arguments_cannot_move_a_live_view_owner() -> Result<(), Box<dy
 def peek(item: Item) -> int:
     return len(item.name)
 
-def run(consume: (Owned[Item]) -> None) -> None:
+def run(consume: Callable[(Owned[Item]) -> None]) -> None:
     x = Item(name="c")
     view: Borrowed[Item] = x
 "#;

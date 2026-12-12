@@ -1,16 +1,16 @@
-from std.traits.callable import Callable0, Callable1, Callable2
+from std.traits.callable import Callable
 
 
-pub model Seven with Callable0[int]:
+pub model Seven with Callable[() -> int]:
     def __call__(self) -> int:
         return 7
 
 
-pub model Double with Callable1[int, int]:
+pub model Double with Callable[(int) -> int]:
     def __call__(self, value: int) -> int:
         return value * 2
 
 
-pub model Sum2 with Callable2[int, int, int]:
+pub model Sum2 with Callable[(int, int) -> int]:
     def __call__(self, a: int, b: int) -> int:
         return a + b

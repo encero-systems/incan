@@ -105,6 +105,8 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
+        let end = self.tokens[self.pos - 1].span.end;
+        self.refuse_retired_callable_spelling(&name, &type_args, Span::new(start, end));
         Ok(TraitBound {
             name,
             name_span,
@@ -292,8 +294,8 @@ impl<'a> Parser<'a> {
                 "Expected ']' after type arguments",
             )?;
             let end = self.tokens[self.pos - 1].span.end;
-            if !dotted && type_name == incan_lang::lang::callables::NAME && args.len() == 2 {
-                return Ok(Self::legacy_callable_type(type_name, args, Span::new(start, end)));
+            if let Some(name) = path.last() {
+                self.refuse_retired_callable_spelling(name, &args, Span::new(start, end));
             }
             if dotted {
                 Ok(Spanned::new(Type::DottedGeneric(path, args), Span::new(start, end)))
@@ -302,9 +304,13 @@ impl<'a> Parser<'a> {
             }
         } else if path.len() == 1 {
             let end = self.tokens[self.pos - 1].span.end;
+            self.refuse_retired_callable_spelling(&path[0], &[], Span::new(start, end));
             Ok(Spanned::new(Type::Simple(path[0].clone()), Span::new(start, end)))
         } else if dotted {
             let end = self.tokens[self.pos - 1].span.end;
+            if let Some(name) = path.last() {
+                self.refuse_retired_callable_spelling(name, &[], Span::new(start, end));
+            }
             Ok(Spanned::new(Type::Dotted(path), Span::new(start, end)))
         } else {
             let end = self.tokens[self.pos - 1].span.end;
@@ -439,17 +445,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Normalize the stage's two-argument shorthand into the checked signature application.
-    fn legacy_callable_type(name: String, mut args: Vec<Spanned<Type>>, span: Span) -> Spanned<Type> {
-        let parameters = args.remove(0);
-        let result = Box::new(args.remove(0));
-        let params = match parameters.node {
-            Type::Tuple(params) => params,
-            Type::Unit => Vec::new(),
-            item => vec![Spanned::new(item, parameters.span)],
-        };
-        let signature = Spanned::new(Type::Function(params, result), span);
-        Spanned::new(Type::Generic(name, vec![signature]), span)
+    /// Report retired trait names consistently in annotations, adoptions, bounds and imports.
+    fn refuse_retired_callable_spelling(&mut self, spelling: &str, args: &[Spanned<Type>], span: Span) {
+        let name = spelling.rsplit('.').next().unwrap_or(spelling);
+        if let Some(arity) = incan_lang::lang::callables::retired_arity(name) {
+            self.errors
+                .push(errors::removed_callable_trait(name, arity, args, span));
+        }
     }
 
     /// Parse the comma-separated contents of an RFC 017 constrained primitive bracket block.

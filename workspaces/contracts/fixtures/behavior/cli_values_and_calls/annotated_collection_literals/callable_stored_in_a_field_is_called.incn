@@ -1,7 +1,7 @@
 # Former case callable_stored_in_a_field_is_called: a callable stored in a field is called as `self.callback(value)`, when the type has no method of that name, and as `(self.callback)(value)`; each call reads the field and calls the value it holds (#2948)
 
 class Renderer:
-    pub callback: Callable[str, int]
+    pub callback: Callable[(str) -> int]
 
     pub def render(self, value: str) -> int:
         return self.callback(value)

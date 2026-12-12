@@ -36,8 +36,22 @@ type = "lib"
 [rust.source]
 inputs = [
     "src/body_ir/zen.txt",
+    "tests/fixtures/class_inheritance/class_inheritance_members.incn",
+    "tests/fixtures/class_inheritance/inherited_receiver_publication.incn",
     "tests/fixtures/field_metadata/field_info.incn",
     "tests/fixtures/field_metadata/reflection_facade.incn",
+    "tests/fixtures/hash_key_inference/capturing_closures_in_function_types.incn",
+    "tests/fixtures/hash_key_inference/computed_properties.incn",
+    "tests/fixtures/hash_key_inference/decorated_generic_closed_signatures.incn",
+    "tests/fixtures/hash_key_inference/decorated_type_bound_overloads.incn",
+    "tests/fixtures/hash_key_inference/dict_lookups_through_a_mutable_parameter.incn",
+    "tests/fixtures/hash_key_inference/generic_functions_hash_through_dict_and_set_types.incn",
+    "tests/fixtures/hash_key_inference/mut_marked_callable_value_changes_the_argument.incn",
+    "tests/fixtures/hash_key_inference/mut_parameter_changed_through_trait_dispatch_reaches_the_caller.incn",
+    "tests/fixtures/hash_key_inference/refused_immutable_argument_to_trait_dispatched_mut_parameter.incn",
+    "tests/fixtures/hash_key_inference/refused_kept_dict_lookup_of_a_generator.incn",
+    "tests/fixtures/hash_key_inference/trait_supertraits.incn",
+    "tests/fixtures/hash_key_inference/user_defined_decorators.incn",
 ]
 
 # Filesystem fixtures belong to the frontend's own test harness, not its library artifact.

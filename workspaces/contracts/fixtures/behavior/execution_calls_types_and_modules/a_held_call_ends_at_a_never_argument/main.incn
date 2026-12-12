@@ -14,7 +14,7 @@ def combine(first: int, second: int, third: int) -> int:
     return first + second + third
 
 
-def choose() -> (int, int, int) -> int:
+def choose() -> Callable[(int, int, int) -> int]:
     """Produce the function value and record when it is evaluated."""
     println("callee")
     return combine

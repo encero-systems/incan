@@ -3,8 +3,8 @@
 
 from rust::std::sync import Mutex
 
-def invoke(callback: (Borrowed[Mutex[int]]) -> bool, value: Borrowed[Mutex[int]]) -> bool:
+def invoke(callback: Callable[(Borrowed[Mutex[int]]) -> bool], value: Borrowed[Mutex[int]]) -> bool:
     return callback(value)
 
-def forward(held: (Mutex[int]) -> bool, value: Borrowed[Mutex[int]]) -> bool:
+def forward(held: Callable[(Mutex[int]) -> bool], value: Borrowed[Mutex[int]]) -> bool:
     return invoke(held, value)

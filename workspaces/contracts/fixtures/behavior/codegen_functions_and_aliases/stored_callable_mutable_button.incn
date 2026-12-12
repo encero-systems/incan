@@ -1,0 +1,36 @@
+# behavior: a callback field called only through mut self accepts stateful and stateless carriers
+# expect-stdout:
+#   1
+#   2
+#   3
+#   42
+
+from std.traits.callable import Callable
+
+
+model Counter with Callable[() -> int]:
+    total: int
+
+    def __call__(mut self) -> int:
+        self.total += 1
+        return self.total
+
+
+def answer() -> int:
+    return 42
+
+
+model Button:
+    on_click: Callable[() -> int]
+
+    def click(mut self) -> int:
+        return self.on_click()
+
+
+def main() -> None:
+    mut counted = Button(on_click=Counter(total=0))
+    println(counted.click())
+    println(counted.click())
+    println(counted.click())
+    mut plain = Button(on_click=answer)
+    println(plain.click())
