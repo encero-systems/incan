@@ -45,7 +45,20 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
+    use internal_models_native::namespace_nominal_records::StaticCollectionOperation;
     let version = if frames.iter().any(|frame| {
+        frame.demands.static_collections.iter().any(|read| {
+            matches!(
+                read.operation,
+                StaticCollectionOperation::TextComparison(_)
+                    | StaticCollectionOperation::FieldCopy
+                    | StaticCollectionOperation::Format(_)
+                    | StaticCollectionOperation::DictionaryWrite(_)
+            )
+        })
+    }) {
+        NominalFrameVersion::StaticObservations
+    } else if frames.iter().any(|frame| {
         frame.demands.owned_clones.iter().any(|copy| copy.tuple_slot.is_some())
             || frame.demands.collection_calls.iter().any(
                 |call| matches!(&call.kind, CollectionCallKind::Method(method) if !method.projected_inputs.is_empty()),

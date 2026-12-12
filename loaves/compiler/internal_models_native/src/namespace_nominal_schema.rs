@@ -229,7 +229,8 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::IndexedMethods
         | NominalFrameVersion::TextCheckpoints
         | NominalFrameVersion::IndexedReceivers
-        | NominalFrameVersion::CollectionOperands => (
+        | NominalFrameVersion::CollectionOperands
+        | NominalFrameVersion::StaticObservations => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
@@ -243,6 +244,7 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 NominalFrameVersion::TextCheckpoints => "incan.compiler.namespace-nominal-frames/46",
                 NominalFrameVersion::IndexedReceivers => "incan.compiler.namespace-nominal-frames/47",
                 NominalFrameVersion::CollectionOperands => "incan.compiler.namespace-nominal-frames/48",
+                NominalFrameVersion::StaticObservations => "incan.compiler.namespace-nominal-frames/50",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",
@@ -286,8 +288,13 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 if selected.has_static_field_writes() {
                     let mut writes = format!(",list<tuple<{static_access},{static_projection},option<{operand}>>>");
                     if selected.has_static_collection_reads() {
+                        let observation = if selected.has_static_observations() {
+                            ",option<u64>"
+                        } else {
+                            ""
+                        };
                         writes.push_str(&format!(
-                            ",list<tuple<{static_access},{static_projection},option<string>,u64,option<u64>,list<{projected_operand}>>>"
+                            ",list<tuple<{static_access},{static_projection},option<string>,u64,option<u64>,list<{projected_operand}>{observation}>>"
                         ));
                     }
                     writes

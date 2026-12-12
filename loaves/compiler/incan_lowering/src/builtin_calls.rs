@@ -479,16 +479,8 @@ pub fn lower_runtime_helper(
 
 /// Read the comparison kind of a checked text helper without relying on its native symbol spelling.
 fn text_helper_comparison(helper: HelperOp) -> Option<incan_semantics_core::body_ir::BinOp> {
-    use incan_semantics_core::body_ir::BinOp;
-    Some(match helper {
-        HelperOp::StrEq => BinOp::Eq,
-        HelperOp::StrNe => BinOp::Ne,
-        HelperOp::StrLt => BinOp::Lt,
-        HelperOp::StrLe => BinOp::Le,
-        HelperOp::StrGt => BinOp::Gt,
-        HelperOp::StrGe => BinOp::Ge,
-        _ => return None,
-    })
+    internal_models_native::namespace_nominal_records::CheckedComparison::from_text_helper(helper)
+        .map(internal_models_native::namespace_nominal_records::CheckedComparison::operator)
 }
 
 /// Raise the checked value error with its borrowed message; the call never returns.

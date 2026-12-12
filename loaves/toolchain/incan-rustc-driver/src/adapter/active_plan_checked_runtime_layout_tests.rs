@@ -171,6 +171,10 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "model Counter:\n    value: int\n\n",
         "    def current(self) -> int:\n        return self.value\n\n",
         "static COUNTER: Counter = Counter(value=3)\n\n",
+        "model TextState:\n    value: str\n",
+        "static TEXT_STATE: TextState = TextState(value=\"\")\n\n",
+        "pub def guarded_text_matches(value: str) -> bool:\n    return TEXT_STATE.value == value\n",
+        "pub def guarded_text_differs() -> bool:\n    return \"other\" != TEXT_STATE.value\n\n",
         "pub def guarded_value() -> int:\n    return COUNTER.current()\n",
         "\nmodel CounterRoot:\n    pub counter: Counter\n",
         "static COUNTER_ROOT: CounterRoot = CounterRoot(counter=Counter(value=8))\n",
@@ -259,6 +263,36 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         let decoded =
             decode_nominal_frames(&bytes).map_err(|why| format!("decode nominal frame {}: {why}", demand.owner))?;
         assert_eq!(decoded.as_slice(), std::slice::from_ref(demand));
+    }
+    use internal_models_native::namespace_nominal_records::{CheckedComparison, StaticCollectionOperation};
+    for (name, operation) in [
+        (
+            "guarded_text_matches",
+            StaticCollectionOperation::Format(FormatStyle::Display),
+        ),
+        (
+            "guarded_text_differs",
+            StaticCollectionOperation::TextComparison(CheckedComparison::Unequal),
+        ),
+    ] {
+        let source = module
+            .bodies
+            .iter()
+            .find(|body| body.name == name)
+            .ok_or("missing guarded comparison fixture")?;
+        let facts = demands
+            .iter()
+            .find(|frame| frame.owner == source.direct_call_id.path())
+            .ok_or("missing guarded comparison demands")?;
+        assert!(
+            facts
+                .demands
+                .static_collections
+                .iter()
+                .any(|read| read.operation == operation),
+            "checked frame did not retain {operation:?}: {}",
+            source.render_snapshot()
+        );
     }
     let encoded = encode_nominal_frames(&demands).map_err(|why| format!("encode nominal frames: {why}"))?;
     assert_eq!(
@@ -478,12 +512,23 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         .collect();
     assert_eq!(
         guards.len(),
-        9,
-        "fixture did not lower its direct, projected, exclusive, and collection static guards"
+        11,
+        "fixture did not lower its direct, projected, exclusive, collection, and observation static guards"
     );
     let signatures = (0..checked.owners().len())
         .map(|position| checked.signature(position))
         .collect::<Result<Vec<_>, _>>()?;
+    for observer in placed
+        .functions
+        .iter()
+        .filter(|function| function.name.contains("__incan_static_observation"))
+    {
+        assert!(
+            signatures.iter().any(|signature| signature.name == observer.name),
+            "missing checked observer {}",
+            observer.name
+        );
+    }
     let writers = placed
         .functions
         .iter()

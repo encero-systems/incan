@@ -39,29 +39,48 @@ pub enum FieldCopy {
 /// Select how a field of type `result` is copied under the guard, declaring the runtime clone it calls; None for a
 /// carrier this route does not copy. Intrinsic carriers use the native Clone of their concrete payload layout.
 pub fn field_copy(builder: &mut Builder, result: &PlanType, span: &SourceSpan) -> Result<Option<FieldCopy>, String> {
+    let allowed = enum_field_clone_supported(builder.enums(), result);
+    field_copy_declaration(result, allowed, span, &mut builder.externals)
+}
+
+/// Test the source enum's Clone capability before selecting its exact native operation.
+pub(crate) fn enum_field_clone_supported(
+    enums: &[incan_semantics_core::body_ir::EnumDeclaration],
+    result: &PlanType,
+) -> bool {
+    let PlanType::Enum(index, _) = result else { return true };
+    !usize::try_from(*index)
+        .ok()
+        .and_then(|slot| enums.get(slot))
+        .is_some_and(|declaration| {
+            declaration.native_item.is_empty() && !has_derive(&declaration.derives, DeriveId::Clone)
+        })
+}
+
+/// Select the field copy and its external linkage from the admitted carrier.
+pub(crate) fn field_copy_declaration(
+    result: &PlanType,
+    enum_clone_supported: bool,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<Option<FieldCopy>, String> {
     if !snapshot_owns(result) {
         return Ok(Some(FieldCopy::Copy));
     }
     let (reference, callee) = match result {
         PlanType::String => {
             let path = "incan_native_runtime::clone_text";
-            declare(builder, path, Vec::new(), vec![PlanType::StringRef], result, span);
+            declare(externals, path, Vec::new(), vec![PlanType::StringRef], result, span);
             (PlanType::StringRef, CalleeKind::External(path.into()))
         }
         PlanType::Enum(index, name) => {
-            if usize::try_from(*index)
-                .ok()
-                .and_then(|slot| builder.enums().get(slot))
-                .is_some_and(|declaration| {
-                    declaration.native_item.is_empty() && !has_derive(&declaration.derives, DeriveId::Clone)
-                })
-            {
+            if !enum_clone_supported {
                 return Ok(None);
             }
             let reference = PlanType::EnumRef(*index, name.clone());
             let path = "core::clone::Clone::clone";
             declare(
-                builder,
+                externals,
                 path,
                 vec![result.clone()],
                 vec![reference.clone()],
@@ -74,7 +93,7 @@ pub fn field_copy(builder: &mut Builder, result: &PlanType, span: &SourceSpan) -
             let reference = PlanType::TupleRef(elements.clone());
             let path = "core::clone::Clone::clone";
             declare(
-                builder,
+                externals,
                 path,
                 vec![result.clone()],
                 vec![reference.clone()],
@@ -92,7 +111,7 @@ pub fn field_copy(builder: &mut Builder, result: &PlanType, span: &SourceSpan) -
             let path = "incan_native_runtime::clone_list";
             let element = list_element(leaf, *depth);
             declare(
-                builder,
+                externals,
                 path,
                 vec![element.clone()],
                 vec![reference.clone()],
@@ -105,7 +124,14 @@ pub fn field_copy(builder: &mut Builder, result: &PlanType, span: &SourceSpan) -
             let reference = collection_reference(result, false);
             let path = format!("incan_native_runtime::{}", collection_name(result, "clone")?);
             let arguments = collection_arguments(result);
-            declare(builder, &path, arguments.clone(), vec![reference.clone()], result, span);
+            declare(
+                externals,
+                &path,
+                arguments.clone(),
+                vec![reference.clone()],
+                result,
+                span,
+            );
             (reference, CalleeKind::Instantiated(path, arguments))
         }
         _ => return Ok(None),
@@ -115,20 +141,30 @@ pub fn field_copy(builder: &mut Builder, result: &PlanType, span: &SourceSpan) -
 
 /// Declare one external a guarded accessor calls.
 fn declare(
-    builder: &mut Builder,
+    externals: &mut Vec<ExternalFunction>,
     path: &str,
     type_arguments: Vec<PlanType>,
     parameters: Vec<PlanType>,
     result: &PlanType,
     span: &SourceSpan,
 ) {
-    builder.externals.push(ExternalFunction {
+    externals.push(ExternalFunction {
         path: path.into(),
         type_arguments,
         parameters,
         return_type: result.clone(),
         span: span.clone(),
     });
+}
+
+/// Name a field copier by its stable static and statement identities and its checked field path.
+pub(crate) fn field_copy_name(owner: &str, suffix: &str, fields: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    let mut name = format!("{owner}__incan_static_field{suffix}");
+    for field in fields {
+        name.push('_');
+        name.push_str(&hex::encode(field.as_ref()));
+    }
+    name
 }
 
 /// Copy the selected field, or the whole receiver when the path is empty, while the guard is held.
@@ -283,9 +319,8 @@ pub fn guarded_collection_call(
     let reference = collection_reference(&receiver.collection, false);
     let native = guarded_collection_declaration(&receiver.collection, operation, &parameters, &result, span)?;
     let callee = crate::collections::register_collection_declaration(builder, native);
-    let name = GuardedCollectionSignature::name(&builder.name, &builder.static_helper_suffix(receiver.slot));
-    let signature =
-        GuardedCollectionSignature::new(name.clone(), receiver.root.clone(), &parameters, result.clone(), span);
+    let name = GuardedReadSignature::name(&builder.name, &builder.static_helper_suffix(receiver.slot));
+    let signature = GuardedReadSignature::new(name.clone(), receiver.root.clone(), &parameters, result.clone(), span);
     let accessor = collection_accessor(signature, receiver, reference, callee);
     builder.synthesized.push(accessor);
     let declaration = &builder.program.statics[receiver.slot];
@@ -316,15 +351,16 @@ pub(crate) fn guarded_collection_declaration(
     crate::collections::collection_declaration(collection, operation, parameters, result.clone(), span)
 }
 
-/// The signature already fixed by a checked guarded collection read.
-pub(crate) struct GuardedCollectionSignature {
-    name: String,
-    parameters: Vec<Parameter>,
-    result: PlanType,
-    span: SourceSpan,
+/// The helper signature fixed by a checked guarded read.
+pub(crate) struct GuardedReadSignature {
+    pub(crate) name: String,
+    pub(crate) parameters: Vec<Parameter>,
+    pub(crate) result: PlanType,
+    pub(crate) span: SourceSpan,
+    pub(crate) native_effects: Vec<Callee>,
 }
 
-impl GuardedCollectionSignature {
+impl GuardedReadSignature {
     /// Match the exact name the caller's guarded read will publish.
     pub(crate) fn name(owner: &str, suffix: &str) -> String {
         format!("{owner}__incan_static_call{suffix}")
@@ -345,6 +381,34 @@ impl GuardedCollectionSignature {
             parameters,
             result,
             span: span.clone(),
+            native_effects: Vec::new(),
+        }
+    }
+
+    /// Name the guarded observer and declare its root loan followed by its already evaluated inputs.
+    pub(crate) fn observation(
+        owner: &str,
+        suffix: &str,
+        root: PlanType,
+        inputs: impl IntoIterator<Item = PlanType>,
+        result: PlanType,
+        span: &SourceSpan,
+    ) -> Self {
+        let parameters = std::iter::once(root)
+            .chain(inputs)
+            .enumerate()
+            .map(|(index, ty)| Parameter {
+                name: format!("__incan_input_{index}"),
+                ty,
+                span: span.clone(),
+            })
+            .collect();
+        Self {
+            name: format!("{owner}__incan_static_observation{suffix}"),
+            parameters,
+            result,
+            span: span.clone(),
+            native_effects: Vec::new(),
         }
     }
 
@@ -362,7 +426,7 @@ impl GuardedCollectionSignature {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: None,
-            native_effects: &[],
+            native_effects: &self.native_effects,
             rust_items: &[],
             future_callee: None,
         }
@@ -371,16 +435,17 @@ impl GuardedCollectionSignature {
 
 /// Emit the accessor for the exact prepared root and forward the operation's inputs after borrowing the selected field.
 fn collection_accessor(
-    signature: GuardedCollectionSignature,
+    signature: GuardedReadSignature,
     receiver: &GuardedCollection,
     reference: PlanType,
     callee: CalleeKind,
 ) -> Function {
-    let GuardedCollectionSignature {
+    let GuardedReadSignature {
         name,
         parameters,
         result,
         span,
+        ..
     } = signature;
     let span = &span;
     let mut locals = std::iter::once(local(&result, span))
@@ -489,11 +554,7 @@ pub fn guarded_dictionary_write(
     let mut declared = vec![reference.clone()];
     declared.extend(types.iter().cloned());
     let callee = declare_collection_runtime(builder, ty, operation, declared, PlanType::Unit, span)?;
-    let name = format!(
-        "{}__incan_static_{operation}{}",
-        builder.name,
-        builder.static_helper_suffix(slot)
-    );
+    let name = dictionary_write_name(&builder.name, &builder.static_helper_suffix(slot), operation);
     builder
         .synthesized
         .push(write_accessor(name.clone(), reference, callee, types, span));
@@ -506,6 +567,11 @@ pub fn guarded_dictionary_write(
     let callee = guarded_static_call(builder, slot, name, true)?;
     terminate_call(builder, callee, operands, output, span);
     Ok(())
+}
+
+/// Identify one dictionary mutation by the enclosing site and checked target cell.
+pub(crate) fn dictionary_write_name(owner: &str, suffix: &str, operation: &str) -> String {
+    format!("{owner}__incan_static_{operation}{suffix}")
 }
 
 /// Forward a guarded write to the runtime with the dictionary borrowed exclusively.

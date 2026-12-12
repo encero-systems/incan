@@ -287,6 +287,28 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 crate::frame_static_access::visit_checked_accesses(statement, statics, |access| {
                     visit(DeclaredFrameInput::StaticAccess(access), start);
                 });
+                if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site {
+                    if let Some(read) =
+                        crate::frame_static_collections::checked_text_comparison(statement, statics, position, branches)
+                            .or_else(|| {
+                                crate::frame_static_collections::checked_dictionary_write(
+                                    statement, statics, position, branches,
+                                )
+                            })
+                    {
+                        visit(DeclaredFrameInput::StaticCollectionRead(read), start);
+                    }
+                    crate::frame_static_collections::visit_value_reads(
+                        body,
+                        statement,
+                        statics,
+                        position,
+                        branches,
+                        |read| {
+                            visit(DeclaredFrameInput::StaticCollectionRead(read), start);
+                        },
+                    );
+                }
             }
             if let Some(method) = crate::frame_collection_methods::checked_collection_method(statement) {
                 visit(DeclaredFrameInput::Collection(method), start);

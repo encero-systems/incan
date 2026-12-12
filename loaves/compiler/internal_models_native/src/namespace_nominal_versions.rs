@@ -11,6 +11,7 @@ use crate::plan_wire_rows::PreparedWireReader;
 mod schema;
 use schema::descriptions;
 
+const STATIC_OBSERVATION_FRAME_VERSION: &[u8] = b"NSNT\x32";
 const COLLECTION_OPERAND_FRAME_VERSION: &[u8] = b"NSNT\x30";
 const INDEXED_RECEIVER_FRAME_VERSION: &[u8] = b"NSNT\x2f";
 const TEXT_CHECKPOINT_FRAME_VERSION: &[u8] = b"NSNT\x2e";
@@ -152,6 +153,8 @@ pub enum NominalFrameVersion {
     IndexedReceivers,
     /// Checked operand paths for collection methods and structural tuple copies.
     CollectionOperands,
+    /// A guarded observation whose ABI follows from its selected static field and operation.
+    StaticObservations,
 }
 
 impl NominalFrameVersion {
@@ -373,6 +376,11 @@ impl NominalFrameVersion {
         self >= Self::CollectionOperands
     }
 
+    /// Whether a checked static read can identify its guarded observation.
+    pub fn has_static_observations(self) -> bool {
+        self >= Self::StaticObservations
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -508,6 +516,10 @@ impl NominalFrameVersion {
                     "namespace nominal frames with constructor defaults"
                 )
             }
+            Self::StaticObservations => prepared_schema!(
+                StaticObservations,
+                "namespace nominal frames with checked static observations"
+            ),
             Self::CollectionOperands => {
                 prepared_schema!(
                     CollectionOperands,
@@ -598,6 +610,7 @@ impl NominalFrameVersion {
             Self::TextCheckpoints => TEXT_CHECKPOINT_FRAME_VERSION,
             Self::IndexedReceivers => INDEXED_RECEIVER_FRAME_VERSION,
             Self::CollectionOperands => COLLECTION_OPERAND_FRAME_VERSION,
+            Self::StaticObservations => STATIC_OBSERVATION_FRAME_VERSION,
         }
     }
 }
@@ -618,7 +631,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(COLLECTION_OPERAND_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(STATIC_OBSERVATION_FRAME_VERSION) {
+        (NominalFrameVersion::StaticObservations, row)
+    } else if let Some(row) = encoded.strip_prefix(COLLECTION_OPERAND_FRAME_VERSION) {
         (NominalFrameVersion::CollectionOperands, row)
     } else if let Some(row) = encoded.strip_prefix(INDEXED_RECEIVER_FRAME_VERSION) {
         (NominalFrameVersion::IndexedReceivers, row)

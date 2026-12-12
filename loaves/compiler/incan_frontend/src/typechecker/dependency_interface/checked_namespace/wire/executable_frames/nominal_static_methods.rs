@@ -184,15 +184,32 @@ pub(super) fn restore_static_write(value: Cell, version: NominalFrameVersion) ->
     })
 }
 
-/// Preserve a guarded collection operation and its checked receiver, inputs and destination.
+/// Preserve a guarded operation and its checked receiver, inputs and destination.
 pub(super) fn project_static_collection_read(read: &StaticCollectionReadFacts, version: NominalFrameVersion) -> Cell {
-    let method = match read.operation {
-        StaticCollectionOperation::Membership => None,
-        StaticCollectionOperation::Dictionary(method) => {
-            Some(incan_lang::lang::surface::dict_methods::as_str(method).to_owned())
+    let (method, comparison) = match read.operation {
+        StaticCollectionOperation::Membership => (None, None),
+        StaticCollectionOperation::Dictionary(method) => (
+            Some(incan_lang::lang::surface::dict_methods::as_str(method).to_owned()),
+            None,
+        ),
+        StaticCollectionOperation::TextComparison(comparison) => {
+            (None, Some(super::collections::comparison_tag(comparison)))
         }
+        StaticCollectionOperation::FieldCopy => (None, Some(6)),
+        StaticCollectionOperation::DictionaryWrite(method) => (
+            Some(incan_lang::lang::surface::dict_methods::as_str(method).to_owned()),
+            Some(10),
+        ),
+        StaticCollectionOperation::Format(style) => (
+            None,
+            Some(match style {
+                incan_semantics_core::body_ir::FormatStyle::Display => 7,
+                incan_semantics_core::body_ir::FormatStyle::Debug => 8,
+                incan_semantics_core::body_ir::FormatStyle::TypeParameterDisplay => 9,
+            }),
+        ),
     };
-    Cell::Tuple(vec![
+    let mut fields = vec![
         project_static_access(&read.storage),
         project_projection(&read.receiver, version),
         method.project(),
@@ -204,7 +221,11 @@ pub(super) fn project_static_collection_read(read: &StaticCollectionReadFacts, v
                 .map(|operand| native_calls::project_native_operand(operand, version))
                 .collect(),
         ),
-    ])
+    ];
+    if version.has_static_observations() {
+        fields.push(comparison.project());
+    }
+    Cell::Tuple(fields)
 }
 
 /// Admit only receiver selections that can forward the checked operation through their shared static guard.
@@ -212,8 +233,13 @@ pub(super) fn restore_static_collection_read(
     value: Cell,
     version: NominalFrameVersion,
 ) -> Result<StaticCollectionReadFacts, String> {
-    let Cell::Tuple(fields) = value else {
+    let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace guarded collection read".into());
+    };
+    let comparison = if version.has_static_observations() {
+        Option::<usize>::restore(fields.pop().ok_or("missing namespace static observation")?)?
+    } else {
+        None
     };
     let [access, receiver, method, arity, result, Cell::List(operands)]: [_; 6] = fields
         .try_into()
@@ -223,12 +249,26 @@ pub(super) fn restore_static_collection_read(
     };
     let storage = restore_static_access(access)?;
     let method = Option::<String>::restore(method)?;
-    let operation = match method {
-        None => StaticCollectionOperation::Membership,
-        Some(method) => StaticCollectionOperation::Dictionary(
+    let operation = match (method, comparison) {
+        (None, None) => StaticCollectionOperation::Membership,
+        (None, Some(6)) => StaticCollectionOperation::FieldCopy,
+        (None, Some(7)) => StaticCollectionOperation::Format(incan_semantics_core::body_ir::FormatStyle::Display),
+        (None, Some(8)) => StaticCollectionOperation::Format(incan_semantics_core::body_ir::FormatStyle::Debug),
+        (None, Some(9)) => {
+            StaticCollectionOperation::Format(incan_semantics_core::body_ir::FormatStyle::TypeParameterDisplay)
+        }
+        (None, Some(comparison)) => {
+            StaticCollectionOperation::TextComparison(super::collections::restore_comparison(comparison)?)
+        }
+        (Some(method), Some(10)) => StaticCollectionOperation::DictionaryWrite(
+            incan_lang::lang::surface::dict_methods::from_str(&method)
+                .ok_or("invalid namespace guarded dictionary write")?,
+        ),
+        (Some(method), None) => StaticCollectionOperation::Dictionary(
             incan_lang::lang::surface::dict_methods::from_str(&method)
                 .ok_or("invalid namespace guarded dictionary method")?,
         ),
+        _ => return Err("conflicting namespace guarded read kinds".into()),
     };
     let arity = usize::restore(arity)?;
     let result = Option::<usize>::restore(result)?;
@@ -238,6 +278,13 @@ pub(super) fn restore_static_collection_read(
         .collect::<Result<Vec<_>, _>>()?;
     if storage.storage.kind != SemanticSourceTargetKind::Static
         || !operation.accepts_arity(arity)
+        || matches!(operation, StaticCollectionOperation::TextComparison(_)) && result.is_some()
+        || matches!(
+            operation,
+            StaticCollectionOperation::FieldCopy
+                | StaticCollectionOperation::Format(_)
+                | StaticCollectionOperation::DictionaryWrite(_)
+        ) && result.is_some()
         || operands.iter().any(|operand| operand.parameter >= arity)
         || operands.windows(2).any(|pair| pair[0].parameter >= pair[1].parameter)
     {

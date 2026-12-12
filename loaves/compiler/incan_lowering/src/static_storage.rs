@@ -1,9 +1,9 @@
 //! Computed and literal module statics planned as guarded adapter cells (RFC 052), and their reads.
 
 use incan_mir_plan_native::{
-    Callee, CalleeKind, Constant, EnumDeclaration, ExternalFunction, FieldProjection, Function, Local, Operand,
-    OperandKind, Parameter, Place, PlanType, Projection, RvalueKind, SourceSpan, StaticCell, TerminatorKind, Unwind,
-    assign as plan_assign, block as plan_block, place as plan_place,
+    Callee, CalleeKind, Constant, EnumDeclaration, ExternalFunction, Function, Local, Operand, OperandKind, Parameter,
+    Place, PlanType, Projection, RvalueKind, SourceSpan, StaticCell, TerminatorKind, Unwind, assign as plan_assign,
+    block as plan_block, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentElement, Body, BodyIrModule, Constant as SourceConstant, GlobalPlace, GlobalWritePolicy,
@@ -53,7 +53,9 @@ use crate::program_context::ProgramContext;
 use crate::runtime_calls::module_original_positions;
 use crate::statements::is_nominal_type;
 use crate::static_field_writer::StaticFieldWriter;
-use crate::static_guards::{FieldCopy, field_copier, field_copy, guarded_dictionary_static, guarded_insert};
+use crate::static_guards::{
+    FieldCopy, field_copier, field_copy, field_copy_name, guarded_dictionary_static, guarded_insert,
+};
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::type_parameters::merge_instance_requests;
 
@@ -455,17 +457,14 @@ fn guarded_field(
         return Err(format!("invalid checked static field copy for {result:?}"));
     };
     let owned = matches!(copy, FieldCopy::Clone { .. });
-    let mut name = format!(
-        "{}__incan_static_field{}",
-        builder.name,
-        builder.static_helper_suffix(slot)
+    let name = field_copy_name(
+        &builder.name,
+        &builder.static_helper_suffix(slot),
+        value.projection.iter().filter_map(|step| match step {
+            PlaceElem::Field { name, .. } => Some(name.as_str()),
+            _ => None,
+        }),
     );
-    for step in &value.projection {
-        if let PlaceElem::Field { name: field, .. } = step {
-            name.push('_');
-            name.push_str(&hex::encode(field));
-        }
-    }
     synthesize(
         builder,
         field_copier(name.clone(), receiver, result.clone(), fields, copy, span),

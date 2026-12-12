@@ -1,7 +1,7 @@
 //! Lower an observation of a checked static place inside its existing storage guard.
 
 use incan_mir_plan_native::{
-    Function, Local, Operand, Parameter, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
+    Function, Local, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
     place as plan_place,
 };
 use incan_semantics_core::SemanticSourceTargetKind;
@@ -14,6 +14,7 @@ use crate::layout_types::shared_receiver_type;
 use crate::models::field_path;
 use crate::plan_indices::plan_index;
 use crate::statements::finish_return;
+use crate::static_guards::GuardedReadSignature;
 use crate::static_storage::{snapshot_owns, static_carrier};
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 
@@ -101,21 +102,20 @@ impl StaticObservation {
         span: &SourceSpan,
         observe: impl FnOnce(&mut Builder, Place) -> Result<Operand, String>,
     ) -> Result<Place, String> {
-        let name = format!(
-            "{}__incan_static_observation{}",
-            builder.name,
-            builder.static_helper_suffix(self.slot)
+        let GuardedReadSignature {
+            name,
+            parameters,
+            result,
+            ..
+        } = GuardedReadSignature::observation(
+            &builder.name,
+            &builder.static_helper_suffix(self.slot),
+            self.receiver,
+            inputs.iter().map(|(ty, _)| ty.clone()),
+            result,
+            span,
         );
         let callee = guarded_static_call(builder, self.slot, name.clone(), false)?;
-        let parameters: Vec<_> = std::iter::once(self.receiver)
-            .chain(inputs.iter().map(|(ty, _)| ty.clone()))
-            .enumerate()
-            .map(|(index, ty)| Parameter {
-                name: format!("__incan_input_{index}"),
-                ty,
-                span: span.clone(),
-            })
-            .collect();
         let locals = std::iter::once(&result)
             .chain(parameters.iter().map(|parameter| &parameter.ty))
             .map(|ty| Local {

@@ -41,6 +41,15 @@ pub(crate) fn visit_format_uses(body: &Body, statement: &Statement, mut retain: 
             });
         }
     };
+    visit_format_operands(body, statement, &mut observe);
+}
+
+/// Visit checked display and debug operands in their native evaluation order.
+pub(crate) fn visit_format_operands(
+    body: &Body,
+    statement: &Statement,
+    mut observe: impl FnMut(&Operand, FormatStyle),
+) {
     match &statement.kind {
         StatementKind::Assign {
             rvalue: Rvalue::Format(parts),
@@ -142,6 +151,12 @@ pub(crate) fn declare_format_carrier(
                 !library_enum_item(item).is_empty() && matches!(item.canonical.origin, SymbolOrigin::RustCrate(_))
             });
             (native || derives_debug).then(|| PlanType::EnumRef(*owner, name.clone()))
+        }
+        PlanType::FrozenStr if !debug => {
+            let formatter = crate::frame_runtime::ScalarFormatter::for_type(&ty)
+                .ok_or("checked frozen text has no scalar formatter")?;
+            externals.push(formatter.declare(span));
+            None
         }
         PlanType::Float if style == FormatStyle::TypeParameterDisplay => Some(ty),
         _ if style == FormatStyle::TypeParameterDisplay && has_sized_numeric(&ty) => Some(ty),

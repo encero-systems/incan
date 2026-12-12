@@ -2,7 +2,7 @@
 
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
-use super::{ClosureBranch, FrameFieldRead, NativeOperandFacts};
+use super::{CheckedComparison, ClosureBranch, FrameFieldRead, NativeOperandFacts};
 
 /// Exact source method and checked storage supplies for a whole static receiver.
 #[derive(Debug, PartialEq)]
@@ -56,13 +56,21 @@ pub struct StaticFieldWriteFacts {
     pub operand: Option<NativeOperandFacts>,
 }
 
-/// One checker-selected read operation admitted under a static collection's shared guard.
+/// One checker-selected operation admitted under a static cell's shared guard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StaticCollectionOperation {
     /// Set membership or dictionary key membership.
     Membership,
     /// Dictionary lookup, key listing or value listing.
     Dictionary(incan_lang::lang::surface::dict_methods::DictMethodId),
+    /// Comparison of guarded text against an already evaluated text operand.
+    TextComparison(CheckedComparison),
+    /// A selected field copied under the guard for an owned boundary.
+    FieldCopy,
+    /// A selected value rendered under the guard through its checked formatter.
+    Format(incan_semantics_core::body_ir::FormatStyle),
+    /// A mutation forwarding inputs through a dictionary cell's exclusive guard.
+    DictionaryWrite(incan_lang::lang::surface::dict_methods::DictMethodId),
 }
 
 impl StaticCollectionOperation {
@@ -70,15 +78,19 @@ impl StaticCollectionOperation {
     pub fn accepts_arity(self, arity: usize) -> bool {
         use incan_lang::lang::surface::dict_methods::DictMethodId;
         match self {
-            Self::Membership => arity == 1,
+            Self::Membership | Self::TextComparison(_) => arity == 1,
             Self::Dictionary(DictMethodId::Get) => (1..=2).contains(&arity),
-            Self::Dictionary(DictMethodId::Keys | DictMethodId::Values) => arity == 0,
+            Self::DictionaryWrite(DictMethodId::Insert) => arity == 2,
+            Self::DictionaryWrite(DictMethodId::Clear) => arity == 0,
+            Self::Dictionary(DictMethodId::Keys | DictMethodId::Values) | Self::FieldCopy | Self::Format(_) => {
+                arity == 0
+            }
             _ => false,
         }
     }
 }
 
-/// A checked static collection operation and the lexical site naming its guard helper.
+/// A checked static read and the lexical site naming its guard helper.
 #[derive(Debug, PartialEq)]
 pub struct StaticCollectionReadFacts {
     /// Canonical cell storing the receiver or its enclosing model.

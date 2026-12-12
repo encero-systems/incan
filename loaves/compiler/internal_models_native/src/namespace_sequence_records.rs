@@ -1,6 +1,6 @@
 //! Stable checked selections for native comparisons and sequence builtins.
 
-use incan_semantics_core::body_ir::{BinOp, BuiltinFnId};
+use incan_semantics_core::body_ir::{BinOp, BuiltinFnId, HelperOp};
 
 /// Binary operations that may select a collection or model's native comparison trait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +42,31 @@ impl CheckedComparison {
             Self::LessEqual => BinOp::Le,
             Self::Greater => BinOp::Gt,
             Self::GreaterEqual => BinOp::Ge,
+        }
+    }
+
+    /// Keep a checked text helper's ordering independent of the runtime symbol that implements it.
+    pub fn from_text_helper(helper: HelperOp) -> Option<Self> {
+        match helper {
+            HelperOp::StrEq => Some(Self::Equal),
+            HelperOp::StrNe => Some(Self::Unequal),
+            HelperOp::StrLt => Some(Self::Less),
+            HelperOp::StrLe => Some(Self::LessEqual),
+            HelperOp::StrGt => Some(Self::Greater),
+            HelperOp::StrGe => Some(Self::GreaterEqual),
+            _ => None,
+        }
+    }
+
+    /// Name the same helper for a guarded string comparison selected by a binary operator.
+    pub fn text_helper(self) -> HelperOp {
+        match self {
+            Self::Equal => HelperOp::StrEq,
+            Self::Unequal => HelperOp::StrNe,
+            Self::Less => HelperOp::StrLt,
+            Self::LessEqual => HelperOp::StrLe,
+            Self::Greater => HelperOp::StrGt,
+            Self::GreaterEqual => HelperOp::StrGe,
         }
     }
 }

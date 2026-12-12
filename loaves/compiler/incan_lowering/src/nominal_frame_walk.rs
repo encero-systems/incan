@@ -56,6 +56,12 @@ pub(super) fn visit_block<'a>(
                 then_block,
                 else_block,
             } => {
+                if !matches!(cond, Operand::Constant(Constant::Bool(_))) {
+                    visit(
+                        statement,
+                        Some(reached_statement(position, inside_unsafe, reached.as_deref())),
+                    );
+                }
                 if !visit_conditional(
                     frame,
                     cond,
