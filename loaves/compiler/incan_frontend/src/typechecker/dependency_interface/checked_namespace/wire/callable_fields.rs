@@ -89,7 +89,7 @@ model! { CallableRead {
     inputs: 0x32381523e631,
 } }
 
-model! { FunctionExport {
+model_with_empty! { FunctionExport {
     ownership: 0x01b8016fdce4,
     name: 0x82a3537ff0db,
     emitted_name: 0xd41a29ea2171,
@@ -97,6 +97,7 @@ model! { FunctionExport {
     params: 0xa20b52fae57c,
     return_type: 0x407ddf95ec74,
     is_async: 0x4e13cb86ec33,
+    ; result_dependency: 0x9045aed7e19c,
 } }
 
 model! { StableDeclarationId {

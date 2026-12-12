@@ -49,22 +49,66 @@ def checked_identity(name: str, owner: NamespaceAtom, span: NamespaceAtom) -> Na
     ])
 
 
-def namespace(return_type: NamespaceAtom, doc: str = "The labels.", end: u64 = 31u64) -> NamespaceAtom:
-    """Build a checked function with independently variable return type, docs and ending source offset."""
-    path = NamespaceAtom.Items([NamespaceAtom.Text("provider")])
-    span = record([field("start", NamespaceAtom.Unsigned(0u64)), field("end", NamespaceAtom.Unsigned(end)), field("expansion", NamespaceAtom.Missing)])
-    function = record([
-        field("ownership", NamespaceAtom.Missing), field("name", NamespaceAtom.Text("labels")),
-        field("anchor", record([field("id", NamespaceAtom.Text("labels")), field("span", span)])),
-        field("docstring", NamespaceAtom.Present([NamespaceAtom.Text(doc)])), field("docstring_sections", NamespaceAtom.Missing),
-        field("decorators", NamespaceAtom.Items([])), field("type_params", NamespaceAtom.Items([])), field("params", NamespaceAtom.Items([])),
-        field("return_type", return_type), field("is_async", NamespaceAtom.Flag(false)),
+def decorated_callable(name: str, return_type: NamespaceAtom, span: NamespaceAtom) -> NamespaceAtom:
+    """Supply ordinary decorator reflection beside the independent result proof on the function itself."""
+    callable = record([
+        field("ownership", NamespaceAtom.Missing), field("name", NamespaceAtom.Text(name)),
+        field("anchor", record([field("id", NamespaceAtom.Text(name)), field("span", span)])),
+        field("type_params", NamespaceAtom.Items([])), field("receiver", NamespaceAtom.Missing),
+        field("params", NamespaceAtom.Items([])), field("return_type", return_type),
+        field("is_async", NamespaceAtom.Flag(false)),
     ])
-    api = record([field("schema_version", NamespaceAtom.Unsigned(2u64)), field("derivable_traits", NamespaceAtom.Items([])), field("module_path", path), field("declarations", NamespaceAtom.Items([alternative("Function", [field("arg0", function)])]))])
-    owner = checked_identity("labels", alternative("Module", [field("arg0", path)]), span)
+    return record([
+        field("source_name", NamespaceAtom.Text("observe")),
+        field("path", NamespaceAtom.Items([NamespaceAtom.Text("observe")])),
+        field("anchor", span), field("type_args", NamespaceAtom.Items([])), field("args", NamespaceAtom.Items([])),
+        field("decorated_callable", NamespaceAtom.Present([callable])),
+    ])
+
+
+def function_declaration(
+    name: str, return_type: NamespaceAtom, span: NamespaceAtom, doc: str, dependency: Option[NamespaceAtom]
+) -> NamespaceAtom:
+    """Supply an optional checked result dependency only on the declaration that proves it."""
+    mut decorators: list[NamespaceAtom] = []
+    if dependency is not None:
+        decorators.append(decorated_callable(name, return_type, span))
+    mut fields = [
+        field("ownership", NamespaceAtom.Missing), field("name", NamespaceAtom.Text(name)),
+        field("anchor", record([field("id", NamespaceAtom.Text(name)), field("span", span)])),
+        field("docstring", NamespaceAtom.Present([NamespaceAtom.Text(doc)])),
+        field("docstring_sections", NamespaceAtom.Missing), field("decorators", NamespaceAtom.Items(decorators)),
+        field("type_params", NamespaceAtom.Items([])), field("params", NamespaceAtom.Items([])),
+        field("return_type", return_type), field("is_async", NamespaceAtom.Flag(false)),
+    ]
+    if let Some(proof) = dependency:
+        fields.append(field("result_dependency", proof))
+    return alternative("Function", [field("arg0", record(fields))])
+
+
+def namespace(
+    return_type: NamespaceAtom, doc: str = "The labels.", end: u64 = 31u64,
+    dependency: Option[NamespaceAtom] = None,
+) -> NamespaceAtom:
+    """Build a checked function beside an ordinary declaration when testing the dependency extension."""
+    path = NamespaceAtom.Items([NamespaceAtom.Text("provider")])
+    span = record([
+        field("start", NamespaceAtom.Unsigned(0u64)), field("end", NamespaceAtom.Unsigned(end)),
+        field("expansion", NamespaceAtom.Missing),
+    ])
+    owner = alternative("Module", [field("arg0", path)])
+    mut declarations = [function_declaration("labels", return_type, span, doc, dependency)]
+    mut identities = [NamespaceEntry(key=NamespaceAtom.Text("labels"), value=checked_identity("labels", owner, span))]
+    if dependency is not None:
+        declarations.append(function_declaration("other", return_type, span, doc, None))
+        identities.append(NamespaceEntry(key=NamespaceAtom.Text("other"), value=checked_identity("other", owner, span)))
+    api = record([
+        field("schema_version", NamespaceAtom.Unsigned(2u64)), field("derivable_traits", NamespaceAtom.Items([])),
+        field("module_path", path), field("declarations", NamespaceAtom.Items(declarations)),
+    ])
     return record([
         field("schema", NamespaceAtom.Unsigned(9u64)), field("module_name", NamespaceAtom.Text("provider")), field("module_path", path),
-        field("api", api), field("identities", NamespaceAtom.Mapping([NamespaceEntry(key=NamespaceAtom.Text("labels"), value=owner)])),
+        field("api", api), field("identities", NamespaceAtom.Mapping(identities)),
         field("members", NamespaceAtom.Mapping([])), field("constructor_defaults", NamespaceAtom.Items([])), field("nominal_scope", NamespaceAtom.Mapping([])),
         field("provider_carriers", NamespaceAtom.Missing),
         field("compiled_libraries", NamespaceAtom.Items([])), field("compiled_providers", NamespaceAtom.Items([])),
@@ -93,6 +137,13 @@ pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Re
     assert changed.semantic_interface != first.semantic_interface
     decoded = decode_namespace_interface(encoded)?
     assert encode_namespace_interface(decoded)? == encoded
+    for subject in [NamespaceAtom.Missing, NamespaceAtom.Present([NamespaceAtom.Unsigned(0u64)])]:
+        proof = NamespaceAtom.Items([subject])
+        with_dependency = publish_namespace_interface(namespace(result_type, dependency=Some(proof)))?
+        reopened_dependency = decode_namespace_interface(with_dependency.interface)?
+        assert encode_namespace_interface(reopened_dependency)? == with_dependency.interface
+        assert publish_namespace_interface(reopened_dependency)?.semantic_interface == with_dependency.semantic_interface
+
     reader = prepare_namespace_reader()?
     rebound = decode_prepared_namespace(reader, encoded)?
     assert encode_namespace_interface(rebound)? == encoded

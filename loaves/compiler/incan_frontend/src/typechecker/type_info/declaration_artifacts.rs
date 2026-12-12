@@ -9,6 +9,11 @@ use super::{
 /// Declaration-level binding rewrites and visibility facts consumed by lowering.
 #[derive(Debug, Default, Clone)]
 pub struct DeclarationArtifacts {
+    /// Declaration-owned callable result proofs, keyed by the exact source function header.
+    pub(crate) callable_result_dependencies:
+        HashMap<crate::ast::Span, incan_semantics_core::body_ir::CallableResultDependency>,
+    /// Checked declaration identities for fields whose annotation gives them callable-view storage.
+    pub(crate) callable_view_fields: HashSet<CanonicalSymbolId>,
     /// The producing package's declared namespace for persistent record identity, absent for unscoped sources.
     pub record_package_identity: Option<incan_semantics_core::record_identity::RecordPackageIdentity>,
     /// The owning unit's cause when it cannot supply a persistent namespace.
@@ -189,6 +194,8 @@ pub struct DeclarationArtifacts {
     /// This relation is captured before substitution, so native representation can follow the input callable
     /// without inferring representation identity from structurally equal result types.
     pub generic_identity_decorator_applications: HashSet<crate::ast::Span>,
+    /// Local decorator applications whose checked bodies return their immutable callable argument unchanged.
+    pub body_ir_decorator_identity_results: HashSet<crate::ast::Span>,
     /// Validated decorator substitutions and ordered factory arguments retained exclusively for Body IR.
     /// Legacy keeps its original expression and call-site tables; this snapshot closes the factory only after its
     /// returned decorator has been checked against the decorated declaration.
@@ -198,6 +205,8 @@ pub struct DeclarationArtifacts {
     pub body_ir_decorator_static_receivers: HashMap<crate::ast::Span, BodyIrDecoratorStaticReceiver>,
     /// RFC 036: Method names whose declaration was rebound through a user-defined decorator chain.
     pub decorated_method_bindings: HashMap<(String, String), DecoratedMethodBindingInfo>,
+    /// Whole-callable decorators run when a reader constructs the method value, in application order.
+    pub(crate) method_read_decorators: HashMap<CanonicalSymbolId, Vec<MethodReadDecorator>>,
     /// Local function declarations that take a decorated method's receiver, keyed by declaration span (#1790).
     ///
     /// Source spells a method decorator's receiver the way the method does, `(Box, int) -> str`, and the checker
@@ -213,6 +222,19 @@ pub struct DeclarationArtifacts {
     /// recorded too, for their trait defaults expanded into this module; the name keeps them apart from this module's
     /// parameters at the same offsets.
     pub mut_param_markers: HashMap<(crate::ast::Span, String), bool>,
+}
+
+/// One checked application of a whole-callable decorator to an ordinary bound method value.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct MethodReadDecorator {
+    /// Selected source function that executes the decorator.
+    pub(crate) target: CanonicalSymbolId,
+    /// The declaring function's checked callable result dependency.
+    pub(crate) result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
+    /// Arguments closing that function's binders in declaration order.
+    pub(crate) type_arguments: Vec<ResolvedType>,
+    /// Caller-facing result before constructing any outer decorator.
+    pub(crate) result: ResolvedType,
 }
 
 /// A checked decorator application before substitution, with the bindings needed for its native instance.

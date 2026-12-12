@@ -81,6 +81,27 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             scope,
             hir_span: hir_span(span),
         };
+        if self
+            .type_info
+            .expressions
+            .bound_method_values
+            .get(&span)
+            .is_some_and(|selected| selected.undecorated.is_some())
+        {
+            let callee = ast::Spanned::new(ast::Expr::Field(Box::new(recv.clone()), name.to_owned()), span);
+            if let Some(bir::Operand::Place(bound)) =
+                self.lower_bound_method_value(&callee, recv, scope, call.hir_span, out)
+                && let Some(local) = bound.place.local_id()
+            {
+                return self.lower_local_callable_value(&callee, name, local, &call, out);
+            }
+            return self.unsupported_operand(
+                "decorated method read without local callable storage".into(),
+                scope,
+                call.hir_span,
+                out,
+            );
+        }
         if self.is_scalar_copy_clone(recv, name, type_args, args) {
             return self.lower_expr_to_operand(recv, scope, out);
         }
@@ -606,7 +627,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         let (type_args, args, span, scope, hir_span_value) =
             (call.type_args, call.args, call.span, call.scope, call.hir_span);
-        let IncanType::Function { params, .. } = &ty else {
+        let IncanType::Function { params, .. } = ty.callable_view_signature() else {
             return self.unsupported_operand(
                 "callable expression without a checked function signature".to_string(),
                 scope,
@@ -633,7 +654,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 out,
             );
         }
-        let slots = params.iter().map(DeclaredSlot::from_semantic_param).collect::<Vec<_>>();
+        let slots = super::super::args::held_slots(params, self.type_info.body_ir_call_site_callable_params(span));
         let planned = match plan_declared_args("callable expression", &slots, args) {
             Ok(planned) => planned,
             Err(description) => return self.unsupported_operand(description, scope, hir_span_value, out),

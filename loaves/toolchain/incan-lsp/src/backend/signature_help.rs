@@ -7,6 +7,7 @@ use super::{
 };
 use crate::diagnostics::protocol_count;
 use incan_lang::lang::types::ownership::OwnershipMode;
+use incan_syntax::editor_document::CallableSurface;
 
 /// Format a function signature for display using source-backed default expressions.
 pub(super) fn format_function_signature(func: &incan_syntax::ast::FunctionDecl, source: &str) -> String {
@@ -20,13 +21,12 @@ pub(super) fn format_function_signature(func: &incan_syntax::ast::FunctionDecl, 
     sig.push_str(&func.name);
     sig.push('(');
 
-    let params: Vec<String> = func
-        .params
-        .iter()
-        .map(|param| format_local_param(param, source))
-        .collect();
-
-    sig.push_str(&params.join(", "));
+    let params = format_parameter_surface(
+        &func.params,
+        |parameter| parameter.node.kind,
+        |parameter| format_local_param(parameter, source),
+    );
+    sig.push_str(&params);
     sig.push(')');
 
     sig.push_str(" -> ");
@@ -69,11 +69,7 @@ pub(super) fn format_partial_decl_signature(partial: &incan_syntax::ast::Partial
 /// Format one AST parameter with the same local default-expression display used by hover, completion, and signature
 /// help.
 pub(super) fn format_local_param(param: &Spanned<Param>, source: &str) -> String {
-    let prefix = match param.node.kind {
-        ParamKind::Normal => "",
-        ParamKind::RestPositional => "*",
-        ParamKind::RestKeyword => "**",
-    };
+    let prefix = param.node.kind.rest_prefix();
     let mutability = if param.node.is_mut { "mut " } else { "" };
     let default = param
         .node
@@ -100,6 +96,31 @@ pub(super) fn source_snippet(source: &str, span: Span) -> Option<&str> {
 /// Build LSP signature help for a parsed local function call at the cursor offset.
 pub(super) fn local_signature_help_at_offset(ast: &Program, source: &str, offset: usize) -> Option<SignatureHelp> {
     let signature = local_call_signature_at_offset(ast, source, offset)?;
+    Some(protocol_signature_help(signature))
+}
+
+/// Read the innermost rich invocation whose arguments contain the cursor, using the checked parameter labels.
+pub(super) fn checked_signature_help_at_offset(
+    sites: &[CallableSurface],
+    source: &str,
+    offset: usize,
+) -> Option<SignatureHelp> {
+    let (site, arguments) = sites
+        .iter()
+        .filter_map(|site| site.arguments.map(|arguments| (site, arguments)))
+        .filter(|(_, span)| span.start <= offset && offset <= span.end)
+        .min_by_key(|(_, span)| span.end.saturating_sub(span.start))?;
+    let active_parameter =
+        active_parameter_index(source, arguments.start.checked_sub(1)?, offset, site.parameters.len());
+    Some(protocol_signature_help(LocalCallSignature {
+        label: site.label.clone(),
+        parameters: site.parameters.clone(),
+        active_parameter,
+    }))
+}
+
+/// Convert an authored or checked display into the protocol's single selected signature.
+fn protocol_signature_help(signature: LocalCallSignature) -> SignatureHelp {
     let parameters = signature
         .parameters
         .into_iter()
@@ -108,7 +129,7 @@ pub(super) fn local_signature_help_at_offset(ast: &Program, source: &str, offset
             documentation: None,
         })
         .collect();
-    Some(SignatureHelp {
+    SignatureHelp {
         signatures: vec![SignatureInformation {
             label: signature.label,
             documentation: None,
@@ -117,7 +138,7 @@ pub(super) fn local_signature_help_at_offset(ast: &Program, source: &str, offset
         }],
         active_signature: Some(0),
         active_parameter: signature.active_parameter,
-    })
+    }
 }
 
 /// Return the local function signature associated with the innermost call containing an offset.
@@ -572,6 +593,27 @@ pub(super) fn find_property_symbol_info(
     None
 }
 
+/// Include the separators that define where a call can use positional or keyword arguments.
+fn format_parameter_surface<T>(params: &[T], kind: impl Fn(&T) -> ParamKind, render: impl Fn(&T) -> String) -> String {
+    let positional_end = params
+        .iter()
+        .rposition(|parameter| kind(parameter) == ParamKind::PositionalOnly);
+    let mut entries = Vec::with_capacity(params.len());
+    let mut previous = None;
+    for (index, parameter) in params.iter().enumerate() {
+        let role = kind(parameter);
+        if role.starts_bare_keyword_group(previous) {
+            entries.push("*".to_owned());
+        }
+        entries.push(render(parameter));
+        if positional_end == Some(index) {
+            entries.push("/".to_owned());
+        }
+        previous = Some(role);
+    }
+    entries.join(", ")
+}
+
 /// Format a Type for display
 pub(super) fn format_type(ty: &Type) -> String {
     match ty {
@@ -592,13 +634,25 @@ pub(super) fn format_type(ty: &Type) -> String {
             format!("({})", types_str.join(", "))
         }
         Type::Function(params, ret) => {
-            let params_str: Vec<String> = params.iter().map(|p| format_type(&p.node)).collect();
-            format!("({}) -> {}", params_str.join(", "), format_type(&ret.node))
+            let params = format_parameter_surface(
+                params,
+                |parameter| parameter.node.signature_parameter_kind(),
+                |parameter| format_type(&parameter.node),
+            );
+            format!("({params}) -> {}", format_type(&ret.node))
         }
         // RFC 164: a reference reads as `Borrowed[T]` or `BorrowedMut[T]` in every tool.
         Type::Ref(inner) => format!("{}[{}]", OwnershipMode::Borrowed.as_str(), format_type(&inner.node)),
         Type::RefMut(inner) => format!("{}[{}]", OwnershipMode::BorrowedMut.as_str(), format_type(&inner.node)),
         Type::MutParam(inner) => format!("mut {}", format_type(&inner.node)),
+        Type::AsyncFunction(inner) => format!("async {}", format_type(&inner.node)),
+        Type::SignatureParameter(parameter) => {
+            let mutable = if parameter.is_mut { "mut " } else { "" };
+            let rest = parameter.kind.rest_prefix();
+            let omission = if parameter.omittable { " = ..." } else { "" };
+            let ty = format_type(&parameter.ty.node);
+            format!("{mutable}{rest}{}: {ty}{omission}", parameter.name)
+        }
         Type::IntLiteral(value) => value.repr.clone(),
         Type::Unit => "()".to_string(),
         Type::SelfType => "Self".to_string(),

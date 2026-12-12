@@ -58,6 +58,22 @@ pub fn rust_callback_capture_missing_auto_trait(name: &str, ty: &str, marker: &s
     .with_hint(format!("Use captured values with a retained `{marker}` implementation"))
 }
 
+/// A callable becomes a stored view while it captures a value that cannot cross threads. A stored view sits in a
+/// field, a container or a `static`, so its environment must be `Send`, and `Sync` when the view is shared.
+pub fn stored_callable_capture_not_thread_safe(name: &str, ty: &str, marker: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("Captured value '{name}' of type '{ty}' is not `{marker}`, so this callable cannot be stored"),
+        span,
+    )
+    .with_stable_code("INCAN-T0148")
+    .with_note(
+        "A stored callable can sit in a `static` or move to another thread with the value that holds it. The callable can still be called directly or passed through a generic `Callable` bound",
+    )
+    .with_hint(format!(
+        "Capture a value that is `{marker}`, or pass the callable through a generic bound instead of storing it"
+    ))
+}
+
 /// Refuse a method of a value as a local partial's target (RFC 084): an overloaded method, a generic method, or one
 /// that takes `mut self`. `reason` says which, as the end of the sentence the message starts.
 pub fn local_partial_method_target_refused(method: &str, reason: &str, span: Span) -> CompileError {

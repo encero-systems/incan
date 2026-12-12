@@ -59,13 +59,17 @@ pub fn owner_implementation(
         |entry| receiver_implementation(class, &entry.implementation),
     );
     let mut selected: Option<&TraitImplementation> = None;
+    let marker_projection = incan_semantics_core::body_ir::callable_slot_owner(checked).is_some()
+        && matches!(trait_arguments, Some([IncanType::Function { return_type, .. }])
+            if matches!(return_type.as_ref(), IncanType::Generic { base, .. }
+                if base == incan_lang::lang::callables::RESULT_PROJECTION));
     for implementation in &module.trait_implementations {
         if implementation.owner != identity || implementation.method != canonical {
             continue;
         }
         let matches = match trait_arguments {
-            Some(arguments) => arguments == implementation.slot_arguments,
-            None => receiver_selects_slot_arguments(module, implementation, owner),
+            Some(arguments) if !marker_projection => arguments == implementation.slot_arguments,
+            _ => receiver_selects_slot_arguments(module, implementation, owner),
         };
         if !matches {
             continue;

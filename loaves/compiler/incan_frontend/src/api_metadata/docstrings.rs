@@ -583,7 +583,10 @@ fn write_type_ref_doc_name(f: &mut fmt::Formatter<'_>, ty: &TypeRef, checked: &T
         }
         TypeRef::Function { params, return_type } => {
             f.write_char('(')?;
-            write_type_ref_doc_list(f, params, ", ", checked)?;
+            f.write_str(&crate::checked_document::api_markdown::format_signature_parameters(
+                params,
+                |ty| fmt::from_fn(|f| write_type_ref_doc_name(f, ty, checked)).to_string(),
+            ))?;
             f.write_str(") -> ")?;
             write_type_ref_doc_name(f, return_type, checked)
         }
@@ -615,6 +618,11 @@ fn write_type_ref_doc_name(f: &mut fmt::Formatter<'_>, ty: &TypeRef, checked: &T
             f.write_str("mut ")?;
             write_type_ref_doc_name(f, inner, checked)
         }
+        TypeRef::SignatureParam { .. } => f.write_str(
+            &crate::checked_document::api_markdown::format_signature_parameters(std::slice::from_ref(ty), |ty| {
+                fmt::from_fn(|f| write_type_ref_doc_name(f, ty, checked)).to_string()
+            }),
+        ),
         TypeRef::Ownership { mode, inner } => {
             write!(f, "{}[", mode.as_str())?;
             write_type_ref_doc_name(f, inner, checked)?;

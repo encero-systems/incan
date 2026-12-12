@@ -16,17 +16,24 @@ use crate::types::{ListLeaf, PlanType, TupleElement, source_span};
 use crate::wire::read_wire;
 use incan_lang::lang::derives::{self, DeriveId};
 
-/// Generator calls keep the producer name and relocate their yield carrier like any other nominal.
+/// Generator and call-only callback targets retain their distinct signatures through the shared function codec.
 #[test]
 fn generator_calls_round_trip_with_other_revised_targets() -> Result<(), String> {
     let span = source_span("generator_calls.incn", 1, 1);
     let mut function = empty_function("main", PlanType::Unit, &span);
+    for ty in [
+        PlanType::LendingClosure(vec![PlanType::Unit]),
+        PlanType::LendingClosureRef(vec![PlanType::Unit]),
+    ] {
+        function.locals.push(crate::Local { ty, span: span.clone() });
+    }
     let leaf = ListLeaf::Model(4, "Item".into());
     for kind in [
         CalleeKind::SpawnGenerator("items".into(), leaf.clone(), 2),
         CalleeKind::YieldGenerator(leaf.clone(), 2),
         CalleeKind::CollectGenerator(leaf, 2),
         CalleeKind::CallExclusiveClosure(vec![PlanType::Unit]),
+        CalleeKind::CallLendingClosure(vec![PlanType::Unit]),
         CalleeKind::CloneModel(4, "Item".into()),
     ] {
         let call = TerminatorKind::Call(
@@ -135,11 +142,19 @@ fn complete_plan_round_trip() -> Result<(), String> {
     plan.enums.push(optional);
     assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
 
-    // Exercise each revised description independently and both together in the same model row.
+    // Exercise each aggregate extension alone and together with earlier alternatives in the same model row.
     let empty_list = PlanType::List(ListLeaf::Never, 1);
     let tuple = PlanType::Tuple(vec![TupleElement::Int, TupleElement::Never]);
     let nested = PlanType::Tuple(vec![TupleElement::List(ListLeaf::Never, 1), TupleElement::Never]);
-    for ty in [empty_list, tuple, nested] {
+    let shared = TupleElement::Closure(vec![PlanType::Int, PlanType::Int]);
+    let exclusive = TupleElement::ExclusiveClosure(vec![PlanType::Unit]);
+    let callable_tuple = PlanType::Tuple(vec![shared.clone(), exclusive]);
+    let mixed = PlanType::Tuple(vec![
+        TupleElement::Never,
+        TupleElement::List(ListLeaf::Never, 1),
+        shared,
+    ]);
+    for ty in [empty_list, tuple, nested, callable_tuple, mixed] {
         plan.models[0].fields[0].ty = ty;
         assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
     }

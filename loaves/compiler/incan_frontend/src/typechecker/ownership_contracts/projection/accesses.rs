@@ -837,6 +837,22 @@ impl SourceAccesses<'_, '_> {
             return self.closure_invocation_accesses(callee, expression.span);
         }
         if let Some(invocation) = self.proof.graph.invocations.get(&expression.span) {
+            if let Some(access) = self
+                .proof
+                .facts
+                .resolved_operator_call(expression.span)
+                .and_then(|call| super::super::callable_receiver_access(call.kind))
+                && let Some((place, through)) = self.place(callee)?
+            {
+                self.place_evaluation(callee)?;
+                if let flow::Root::Binding(root) = &place.root
+                    && let Some(loans) = self.proof.graph.dependent_locals.get(root)
+                {
+                    let loans = loans.clone();
+                    self.closure_capture_accesses(callee.span, &loans)?;
+                }
+                self.access(callee.span, &place, through, access)?;
+            }
             return self.invocation_arguments(expression.span, None, invocation, arguments);
         }
         let carrier = super::super::builtins::carrier_constructor(self.proof.facts, callee).is_some();

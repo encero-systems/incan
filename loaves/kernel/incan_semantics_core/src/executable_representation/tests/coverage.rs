@@ -660,6 +660,7 @@ const COVERAGE_BODY_CASES: &[SourceMutRow<Body>] = &[
             let mut compiled = module;
             compiled.bodies[2].type_parameters.clear();
             compiled.bodies[2].callable_representation = Some(crate::body_ir::CallableRepresentation {
+                callable_result_dependency: Default::default(),
                 function_pointer_locals: Vec::new(),
                 closure_holding_locals: Vec::new(),
                 closure_holding_parameters: Vec::new(),

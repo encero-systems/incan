@@ -446,6 +446,7 @@ pub(in crate::body_ir) fn collect_local_trait_implementations(
             continue;
         }
         let first = implementations.len();
+        implementations.extend(checked_callable_implementations(type_info, methods, owner));
         implementations.extend(imported_trait_implementations(
             program, type_info, adoptions, methods, owner,
         ));
@@ -498,6 +499,48 @@ pub(in crate::body_ir) fn collect_local_trait_implementations(
         project_adoption_arguments(&mut implementations[first..], owner, parameters, type_info);
     }
     implementations
+}
+
+/// Project the checker's pairing for compiler-derived callable slots, whose source trait has no method to collect.
+fn checked_callable_implementations(
+    type_info: &TypeCheckInfo,
+    methods: &[ast::Spanned<ast::MethodDecl>],
+    owner: &CanonicalSymbolId,
+) -> Vec<bir::TraitImplementation> {
+    methods
+        .iter()
+        .filter_map(|method| {
+            type_info
+                .declarations
+                .method_bindings_by_span
+                .get(&method.span)?
+                .identity
+                .as_ref()
+        })
+        .flat_map(|implementation| {
+            type_info
+                .declarations
+                .implemented_traits
+                .get(implementation)
+                .into_iter()
+                .flatten()
+                .filter_map(|adoption| {
+                    if !bir::is_callable_trait_identity(&adoption.trait_identity) {
+                        return None;
+                    }
+                    Some(bir::TraitImplementation {
+                        owner: owner.clone(),
+                        method: adoption.trait_identity.generated_member(
+                            incan_lang::lang::callables::METHOD_NAME,
+                            incan_semantics_core::SemanticSourceTargetKind::Method,
+                        ),
+                        implementation: implementation.clone(),
+                        slot_arguments: adoption.arguments.clone(),
+                        type_arguments: Vec::new(),
+                    })
+                })
+        })
+        .collect()
 }
 
 /// Close Self and use the accepting checker's storage for both dispatch and the default's specialization frame.

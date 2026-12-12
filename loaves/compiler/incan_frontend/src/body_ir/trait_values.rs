@@ -127,7 +127,14 @@ fn retain_annotation_identities(body: &mut bir::Body, program: &ast::Program, fa
         };
         let name = match &parameter.ty {
             IncanType::Named(name) => name,
-            IncanType::Generic { base, .. } => base,
+            IncanType::Generic { base, .. }
+                if !matches!(
+                    base.as_str(),
+                    incan_semantics_core::OWNED_CALLABLE_STORAGE | incan_semantics_core::MUTABLE_CALLABLE_STORAGE
+                ) =>
+            {
+                base
+            }
             _ => continue,
         };
         super::nominal_carriers::retain_binding(&mut body.named_type_identities, name, identity);

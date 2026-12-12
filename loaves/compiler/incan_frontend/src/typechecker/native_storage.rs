@@ -96,6 +96,7 @@ impl TypeChecker {
             .chain(&expressions.body_ir_expr_types)
             .chain(&expressions.assignment_binding_types)
             .chain(&expressions.value_destination_types)
+            .chain(&expressions.nominal_callable_projections)
             .chain(&self.type_info.calls.inferred_call_result_types)
             .chain(&self.type_info.calls.body_ir_constructor_types)
         {
@@ -620,6 +621,12 @@ impl TypeChecker {
                 IncanType::Ref(projected) | IncanType::RefMut(projected) | IncanType::TypeToken(projected),
             ) => {
                 self.remember_rust_storage(original, projected, storage);
+            }
+            (ResolvedType::Function(original_params, original_result), IncanType::Function { params, return_type }) => {
+                for (original, projected) in original_params.iter().zip(params) {
+                    self.remember_rust_storage(&original.ty, &projected.ty, storage);
+                }
+                self.remember_rust_storage(original_result, return_type, storage);
             }
             _ => {}
         }

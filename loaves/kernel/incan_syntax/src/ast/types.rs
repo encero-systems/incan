@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use super::{Ident, IntLiteral, Spanned};
+use super::{Ident, IntLiteral, ParamKind, Spanned};
 
 // ============================================================================
 // Types
@@ -30,6 +30,10 @@ pub enum Type {
     IntLiteral(IntLiteral),
     /// Function type: `(int, str) -> bool`
     Function(Vec<Spanned<Type>>, Box<Spanned<Type>>),
+    /// Signature with an explicit async effect. Its inner node is a function type.
+    AsyncFunction(Box<Spanned<Type>>),
+    /// Named parameter of a function signature. This node appears only in its parameter list.
+    SignatureParameter(Box<SignatureParameter>),
     /// Immutable reference type: `&T`
     Ref(Box<Spanned<Type>>),
     /// Mutable reference type: `&mut T`
@@ -48,6 +52,31 @@ pub enum Type {
     SelfType,
     /// Call-site type inference placeholder (`_` in `f[int, _](...)`), RFC 054.
     Infer,
+}
+
+/// Declaration-style parameter of a function signature, without a default expression.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SignatureParameter {
+    /// Name visible to callers of the signature.
+    pub name: Ident,
+    /// Declared argument type, or the element type for a rest parameter.
+    pub ty: Spanned<Type>,
+    /// Fixed or variadic parameter role, shared with declarations.
+    pub kind: ParamKind,
+    /// Whether this parameter permits writes through the supplied argument.
+    pub is_mut: bool,
+    /// Whether the implementation must supply a value when the caller omits this argument.
+    pub omittable: bool,
+}
+
+impl fmt::Display for SignatureParameter {
+    /// Spell the signature parameter without inventing a default value.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mutable = if self.is_mut { "mut " } else { "" };
+        let rest = self.kind.rest_prefix();
+        let omission = if self.omittable { " = ..." } else { "" };
+        write!(f, "{mutable}{rest}{}: {}{omission}", self.name, self.ty.node)
+    }
 }
 
 /// Ordered comparison key accepted inside an RFC 017 constrained primitive type.
@@ -103,6 +132,14 @@ pub struct TypeConstraint {
 }
 
 impl Type {
+    /// Read the explicit role retained by a named signature entry.
+    pub fn signature_parameter_kind(&self) -> ParamKind {
+        match self {
+            Self::SignatureParameter(parameter) => parameter.kind,
+            _ => ParamKind::Normal,
+        }
+    }
+
     /// Return whether this annotation mentions `name` as a bare or applied type name anywhere in its structure.
     ///
     /// This is a purely syntactic query over the annotation: `name` counts when it is the whole type (`T`), the head
@@ -118,7 +155,10 @@ impl Type {
             Type::Function(params, ret) => {
                 params.iter().any(|param| param.node.mentions_name(name)) || ret.node.mentions_name(name)
             }
-            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => inner.node.mentions_name(name),
+            Type::SignatureParameter(parameter) => parameter.ty.node.mentions_name(name),
+            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) | Type::AsyncFunction(inner) => {
+                inner.node.mentions_name(name)
+            }
             Type::Tuple(elems) => elems.iter().any(|elem| elem.node.mentions_name(name)),
             Type::Qualified(_) | Type::Dotted(_) | Type::IntLiteral(_) | Type::Unit | Type::SelfType | Type::Infer => {
                 false
@@ -188,15 +228,29 @@ impl fmt::Display for Type {
             }
             Type::IntLiteral(value) => write!(f, "{}", value.repr),
             Type::Function(params, ret) => {
+                let positional_end = params
+                    .iter()
+                    .rposition(|entry| entry.node.signature_parameter_kind() == ParamKind::PositionalOnly);
+                let mut previous = None;
                 write!(f, "(")?;
                 for (i, p) in params.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
+                    let kind = p.node.signature_parameter_kind();
+                    if kind.starts_bare_keyword_group(previous) {
+                        write!(f, "*, ")?;
+                    }
                     write!(f, "{}", p.node)?;
+                    if positional_end == Some(i) {
+                        write!(f, ", /")?;
+                    }
+                    previous = Some(kind);
                 }
                 write!(f, ") -> {}", ret.node)
             }
+            Type::AsyncFunction(signature) => write!(f, "async {}", signature.node),
+            Type::SignatureParameter(parameter) => write!(f, "{parameter}"),
             Type::Ref(inner) => write!(f, "&{}", inner.node),
             Type::RefMut(inner) => write!(f, "&mut {}", inner.node),
             Type::MutParam(inner) => write!(f, "mut {}", inner.node),

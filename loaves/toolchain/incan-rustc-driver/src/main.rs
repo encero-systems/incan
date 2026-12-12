@@ -63,6 +63,7 @@ mod library_exports;
 mod model_debug;
 mod model_emit;
 mod native_attributes;
+mod native_callable_traits;
 mod native_crates;
 mod native_loans;
 mod native_macro_reach;

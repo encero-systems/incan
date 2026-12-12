@@ -200,8 +200,11 @@ fn lower_model_declaration(
             });
         }
     }
-    let (callable_name, callable_signature) =
-        callable_methods(constructors, module, owner, native_names, intrinsics, unions)?;
+    let (callable_name, callable_signature, _) = if native_names.contains(&declaration.name) {
+        callable_methods(constructors, module, owner, intrinsics, unions)?
+    } else {
+        (String::new(), Vec::new(), false)
+    };
     let mut view_lifetime_count = 0;
     if item.is_empty() {
         validate_marker_traits(declaration)?;
@@ -321,6 +324,9 @@ impl ViewLifetimeLayout {
                 self.index_type(owner, inner);
             }
             IncanType::Named(name) => self.record_dependency(name, owner),
+            IncanType::Generic { base, .. } if base == incan_semantics_core::MUTABLE_CALLABLE_STORAGE => {
+                self.seed(owner);
+            }
             IncanType::Generic { base, args } => {
                 if FROZEN.contains(&base.as_str()) {
                     return;
@@ -507,6 +513,12 @@ impl ViewLifetimeLayout {
                 }
             }
             IncanType::Named(name) => self.named(name, declarations, enums),
+            IncanType::Generic { base, .. } if base == incan_semantics_core::MUTABLE_CALLABLE_STORAGE => {
+                ViewLifetimeCount {
+                    count: 1,
+                    complete: true,
+                }
+            }
             IncanType::Generic { base, args } => {
                 let arguments_count = self.element_lifetimes(args, declarations, enums);
                 match ownership_mode(base) {

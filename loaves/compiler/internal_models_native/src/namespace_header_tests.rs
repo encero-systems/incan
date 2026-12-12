@@ -1,7 +1,9 @@
 //! A namespace header carries a checked namespace record's admission facts, and nothing else.
 
 use crate::checker_record_models::{GraphNamespaceValue, SettledCallRead};
-use crate::checker_records::{encode_graph_namespace_value, encode_graph_namespace_with_warnings};
+use crate::checker_records::{
+    encode_graph_namespace_value, encode_graph_namespace_with_warnings, published_namespace_body,
+};
 use crate::namespace_headers::{
     NamespaceHeaderValue, decode_namespace_header, decode_namespace_header_with_warnings, encode_namespace_header,
     namespace_admission_records, namespace_header_of,
@@ -26,13 +28,16 @@ fn namespace() -> GraphNamespaceValue {
         }],
         call_reads_known: true,
         identity_proof: b"proof bytes".to_vec(),
+        stored_callable_evidence: Vec::new(),
     }
 }
 
 /// A namespace record's header carries its admission facts exactly and none of its interface or Body IR bytes.
 #[test]
 fn a_namespace_header_carries_the_records_admission_facts_without_its_payloads() -> Result<(), String> {
-    let value = namespace();
+    use internal_models_bindings::{complete_view, mapped_bytes, view_bytes};
+
+    let mut value = namespace();
     let record = encode_graph_namespace_value(&value).map_err(|fault| format!("{fault:?}"))?;
     let header = namespace_header_of(&record)?.ok_or("a current namespace record has no header")?;
     let (selected_header, selected_interface) =
@@ -46,6 +51,7 @@ fn a_namespace_header_carries_the_records_admission_facts_without_its_payloads()
     let expected = NamespaceHeaderValue {
         module: value.module.clone(),
         identity_proof: value.identity_proof.clone(),
+        stored_callable_evidence: Vec::new(),
         lowering_inputs: value.lowering_inputs.clone(),
         package_roots: value.package_roots.clone(),
         call_reads: value.call_reads.clone(),
@@ -59,6 +65,12 @@ fn a_namespace_header_carries_the_records_admission_facts_without_its_payloads()
         decode_namespace_header_with_warnings(&header)?,
         (expected, warnings.to_vec())
     );
+    value.stored_callable_evidence = b"checked stored callable guarantees".to_vec();
+    let record = encode_graph_namespace_value(&value).map_err(|fault| format!("{fault:?}"))?;
+    let mapped = mapped_bytes(&record).map_err(|fault| format!("{fault:?}"))?;
+    let view = complete_view(&mapped).ok_or("a published namespace has no complete view")?;
+    let body = published_namespace_body(&view).map_err(|fault| format!("{fault:?}"))?;
+    assert_eq!(view_bytes(&body), value.body_ir);
     Ok(())
 }
 

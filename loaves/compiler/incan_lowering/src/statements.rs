@@ -64,7 +64,10 @@ pub fn is_text_or_nominal(ty: &PlanType) -> bool {
 pub fn is_owned_callable(ty: &PlanType) -> bool {
     matches!(
         ty,
-        PlanType::Closure(_) | PlanType::BorrowingClosure(_) | PlanType::ExclusiveClosure(_)
+        PlanType::Closure(_)
+            | PlanType::BorrowingClosure(_)
+            | PlanType::ExclusiveClosure(_)
+            | PlanType::LendingClosure(_)
     )
 }
 

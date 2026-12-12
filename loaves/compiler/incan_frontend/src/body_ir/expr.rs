@@ -349,6 +349,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         self.retain_result_scalar_context(expr);
         let span = hir_span(expr.span);
+        if let Some(projection) = self.stored_callable_projection(expr.span) {
+            let value = self.lower_expression_form(expr, scope, span, out);
+            return self.lower_projected_stored_callable(projection, value, scope, span, out);
+        }
         if let Some((actual, expected)) = self.type_info.held_callable_conversion(expr) {
             let actual = self.checked_type(actual);
             let destination = self
@@ -571,6 +575,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             let ty = self.resolve_ty(expr.span);
             return self.source_place_operand(place, &ty, span);
         }
+        if let Some(value) = self.lower_bound_method_value(expr, base, scope, span, out) {
+            return value;
+        }
         if self
             .type_info
             .expressions
@@ -641,7 +648,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.source_place_operand(place, &ty, span)
     }
 
-    /// Materialize an already selected function item as a capture-free partial and retain its callable storage.
+    /// Materialize a selected function item. A checked erased view with a different slot layout receives a
+    /// forwarding closure instead of treating the item's declaration order as its caller order.
     fn lower_function_item_value(
         &mut self,
         expr: &ast::Spanned<ast::Expr>,
@@ -653,6 +661,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             type_args: Vec::new(),
             args: Vec::new(),
         };
+        if let Some(value) = self.lower_projected_function_item(&partial, scope, out) {
+            return value;
+        }
         let value = self.lower_partial(&partial, expr.span, scope, out);
         self.retain_function_item(out);
         value

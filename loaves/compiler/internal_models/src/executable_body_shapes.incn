@@ -313,6 +313,7 @@ def describe_callable_representation() -> Description:
         ModelField(identity=b"\xcd\x2f\xc3\x0d\x93\xe4", name="closure_holding_locals", storage="list<record@41bbcf7a3323>", canonical=true),
         ModelField(identity=b"\x6f\xeb\xe5\x51\x98\x66", name="closure_holding_parameters", storage="list<record@41bbcf7a3323>", canonical=true),
         ModelField(identity=b"\xc1\x0a\xac\x4d\xb0\x7f", name="closure_holding_return", storage="boolean", canonical=true),
+        ModelField(identity=b"\x82\xdc\x9b\x07\xa6\x63", name="callable_result_dependency", storage="list<option<u64>>", canonical=true),
     ])
 
 def describe_callable_target() -> Description:

@@ -215,7 +215,8 @@ pub(super) fn has_direct_replacement_model_shape(model: &ast::ModelDecl, type_in
             has_direct_replacement_method_decorators(&method.node)
                 || model.type_params.is_empty()
                     && type_info.is_some_and(|info| {
-                        decorated_bindings::supports_method(&method.node, &model.name, info)
+                        supports_method_read_decoration(method.span, info)
+                            || decorated_bindings::supports_method(&method.node, &model.name, info)
                             || registry_descriptions::supports_method(&method.node, &model.name, info)
                     })
         })
@@ -387,9 +388,19 @@ pub fn is_direct_replacement_checked_class(class: &ast::ClassDecl, type_info: &T
         && class.methods.iter().all(|method| {
             has_direct_replacement_method_decorators(&method.node)
                 || class.type_params.is_empty()
-                    && (decorated_bindings::supports_method(&method.node, &class.name, type_info)
+                    && (supports_method_read_decoration(method.span, type_info)
+                        || decorated_bindings::supports_method(&method.node, &class.name, type_info)
                         || registry_descriptions::supports_method(&method.node, &class.name, type_info))
         })
+}
+
+/// Admit the original body when checking selected an ordinary decorator application at each method read.
+fn supports_method_read_decoration(span: ast::Span, info: &TypeCheckInfo) -> bool {
+    info.declarations
+        .method_bindings_by_span
+        .get(&span)
+        .and_then(|binding| binding.identity.as_ref())
+        .is_some_and(|identity| info.declarations.method_read_decorators.contains_key(identity))
 }
 
 /// Determine whether an enum carries the narrow source-local fieldless normal-enum declaration fact.

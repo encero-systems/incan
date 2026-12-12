@@ -190,7 +190,7 @@ impl TypeChecker {
             .iter()
             .map(|param| {
                 let prefix = match param.kind {
-                    ParamKind::Normal => "",
+                    ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly => "",
                     ParamKind::RestPositional => "*",
                     ParamKind::RestKeyword => "**",
                 };
@@ -218,7 +218,7 @@ impl TypeChecker {
         let normal_params = info
             .params
             .iter()
-            .filter(|param| param.kind == ParamKind::Normal)
+            .filter(|param| param.kind.is_fixed())
             .collect::<Vec<_>>();
         let required = normal_params.iter().filter(|param| !param.has_default).count();
         let accepts_extra = info

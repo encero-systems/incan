@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use super::model::{
     AliasExport, ClassExport, ConstExport, EnumExport, EnumVariantExport, FieldExport, FieldRequirementExport,
     FunctionExport, ImplementationAssociatedTypeExport, ImplementationTraitBoundExport, ImplementationTypeParamExport,
-    LibraryContractMetadata, LibraryExports, LibraryManifest, MethodExport, ModelExport, NewtypeExport,
-    NominalTypeOriginExport, ParamDefaultCallArgExport, ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport,
-    ParamDefaultExport, ParamExport, PartialExport, PartialPresetExport, PropertyExport, StaticExport, TraitExport,
-    TypeAliasExport, TypeBoundExport, TypeParamExport, TypeRef,
+    LibraryContractMetadata, LibraryExports, LibraryManifest, MethodExport, MethodReadDecoratorExport, ModelExport,
+    NewtypeExport, NominalTypeOriginExport, ParamDefaultCallArgExport, ParamDefaultCallSignatureExport,
+    ParamDefaultDictEntryExport, ParamDefaultExport, ParamExport, PartialExport, PartialPresetExport, PropertyExport,
+    StaticExport, TraitExport, TypeAliasExport, TypeBoundExport, TypeParamExport, TypeRef,
 };
 use crate::api_metadata::{
     ApiAlias, ApiCallableMetadata, ApiClass, ApiConst, ApiDeclaration, ApiEnum, ApiEnumVariant, ApiFunction, ApiMethod,
@@ -62,6 +62,7 @@ impl VisitTypeRefs for TypeRef {
             Self::Ownership { inner, .. }
             | Self::TypeToken { inner }
             | Self::Ref { inner }
+            | Self::SignatureParam { inner, .. }
             | Self::MutParam { inner } => inner.visit_type_refs(visit),
             Self::Tuple { elements } => elements.visit_type_refs(visit),
             Self::Named { .. }
@@ -133,7 +134,8 @@ type_fields! {
     ParamDefaultCallArgExport => [value];
     ParamDefaultDictEntryExport => [key, value];
     FunctionExport => [type_params, params, return_type, ownership];
-    MethodExport => [type_params, params, return_type, ownership];
+    MethodExport => [type_params, params, return_type, ownership, read_decorators];
+    MethodReadDecoratorExport => [type_arguments, result];
     FieldExport => [ty, default];
     PropertyExport => [return_type];
     FieldRequirementExport => [ty];
@@ -152,7 +154,7 @@ type_fields! {
     CheckedApiMetadataPackage => [modules];
     CheckedApiMetadata => [declarations];
     ApiFunction => [decorators, type_params, params, return_type, ownership];
-    ApiMethod => [decorators, type_params, params, return_type, ownership];
+    ApiMethod => [decorators, type_params, params, return_type, ownership, read_decorators];
     ApiCallableMetadata => [type_params, params, return_type, ownership];
     ApiProjectedFunction => [callable, decorators];
     ApiModel => [decorators, type_params, trait_adoptions, fields, properties, methods];

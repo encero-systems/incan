@@ -172,8 +172,12 @@ impl TypeChecker {
                     };
                     taken.sort_unstable();
                     let mut traits: Vec<ImplementedTrait> = Vec::new();
-                    for (origin, arguments, _) in taken.into_iter().map(|index| asked[index]) {
-                        let Some(trait_identity) = self.trait_identity_named(origin) else {
+                    for (origin, arguments, slot) in taken.into_iter().map(|index| asked[index]) {
+                        let callable_owner = slot
+                            .identity
+                            .as_ref()
+                            .and_then(incan_semantics_core::body_ir::callable_slot_owner);
+                        let Some(trait_identity) = callable_owner.or_else(|| self.trait_identity_named(origin)) else {
                             continue;
                         };
                         let arguments = arguments.iter().map(semantic_type_from_resolved).collect();

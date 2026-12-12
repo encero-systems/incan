@@ -105,6 +105,7 @@ impl TypeChecker {
 
         // Record for downstream stages (lowering/codegen).
         self.record_expr_type(expr.span, ty.clone());
+        self.note_stored_result_expression(expr, &ty);
         self.record_call_input_overlaps(expr);
         self.retain_body_ir_result_value(expr, &ty);
         self.refuse_capturing_callables_held_in(expr);
@@ -196,6 +197,7 @@ impl TypeChecker {
     /// Option literal meaning. Calls record their `mut` arguments as [`Self::check_expr`] does.
     pub fn check_expr_with_expected(&mut self, expr: &Spanned<Expr>, expected: Option<&ResolvedType>) -> ResolvedType {
         let errors_before = self.errors.len();
+        let expected = expected.map(|ty| ty.stored_callable_signature().unwrap_or(ty));
         self.refuse_mut_params_held_in(expr);
         let literal_destination = self.contextual_literal_destination(expr, expected);
         let expected = literal_destination.as_ref().or(expected);
@@ -352,6 +354,7 @@ impl TypeChecker {
             self.refuse_collection_literal_without_one_member(&ty, expected, expr.span);
         }
         self.record_expr_type(expr.span, ty.clone());
+        self.note_stored_result_expression(expr, &ty);
         self.record_call_input_overlaps(expr);
         self.retain_body_ir_result_value(expr, &ty);
         self.retain_body_ir_value_destination(expr, &ty, expected);

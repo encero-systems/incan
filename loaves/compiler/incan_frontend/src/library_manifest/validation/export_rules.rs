@@ -88,25 +88,31 @@ pub(super) fn validate_partial_export(partial: &PartialExport) -> Result<(), Lib
 pub(super) fn validate_callable_params(owner: &str, params: &[ParamExport]) -> Result<(), LibraryManifestError> {
     let mut saw_rest_positional = false;
     let mut saw_rest_keyword = false;
-    let mut saw_rest = false;
+    let mut saw_keyword_only = false;
 
     for param in params {
         match param.kind {
-            ParamKindExport::Normal => {
+            ParamKindExport::Normal | ParamKindExport::PositionalOnly | ParamKindExport::KeywordOnly => {
                 if saw_rest_keyword {
                     return Err(LibraryManifestError::Invalid(format!(
                         "{owner} parameter `{}` cannot appear after a `**kwargs` rest parameter",
                         param.name
                     )));
                 }
-                if saw_rest {
+                if param.kind != ParamKindExport::KeywordOnly && (saw_rest_positional || saw_keyword_only) {
                     return Err(LibraryManifestError::Invalid(format!(
                         "{owner} parameter `{}` cannot appear after a rest parameter",
                         param.name
                     )));
                 }
+                saw_keyword_only |= param.kind == ParamKindExport::KeywordOnly;
             }
             ParamKindExport::RestPositional => {
+                if saw_keyword_only {
+                    return Err(LibraryManifestError::Invalid(format!(
+                        "{owner} positional rest parameter cannot follow a keyword-only parameter"
+                    )));
+                }
                 if saw_rest_positional {
                     return Err(LibraryManifestError::Invalid(format!(
                         "{owner} declares more than one `*args` rest parameter"
@@ -119,7 +125,6 @@ pub(super) fn validate_callable_params(owner: &str, params: &[ParamExport]) -> R
                 }
                 validate_rest_param_has_no_default(owner, param)?;
                 saw_rest_positional = true;
-                saw_rest = true;
             }
             ParamKindExport::RestKeyword => {
                 if saw_rest_keyword {
@@ -129,7 +134,6 @@ pub(super) fn validate_callable_params(owner: &str, params: &[ParamExport]) -> R
                 }
                 validate_rest_param_has_no_default(owner, param)?;
                 saw_rest_keyword = true;
-                saw_rest = true;
             }
         }
     }

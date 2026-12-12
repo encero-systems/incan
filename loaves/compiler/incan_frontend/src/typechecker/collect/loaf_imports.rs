@@ -115,6 +115,8 @@ pub(in crate::typechecker) struct ResolvedPublicModuleSymbol {
 fn param_kind_from_manifest(kind: ParamKindExport) -> ParamKind {
     match kind {
         ParamKindExport::Normal => ParamKind::Normal,
+        ParamKindExport::PositionalOnly => ParamKind::PositionalOnly,
+        ParamKindExport::KeywordOnly => ParamKind::KeywordOnly,
         ParamKindExport::RestPositional => ParamKind::RestPositional,
         ParamKindExport::RestKeyword => ParamKind::RestKeyword,
     }
