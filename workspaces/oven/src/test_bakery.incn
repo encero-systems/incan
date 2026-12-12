@@ -33,7 +33,8 @@ from bakery_records import Fact, claim_file, decode_fact, layout_fact_text, reco
 from bakery_views import VIEW_RECORD, layout_identity, read_view
 from view_lock import read_view_lock, write_view_lock
 from store_selection_records import read_binding
-from bakery_roots import collect, collection_preview, lease_unit, leased_units, register_root
+from bakery_roots import collect, collection_preview, lease_unit, leased_units, project_roots, register_root
+from bakery_registration import Registration
 from pub::incan_platform.process_lease import ProcessLease
 from pub::incan_platform.store import Snapshot, begin, commit, delete, fork, get, keys, put, segments
 from store_path_conversion import payload_path, put_payload, readmit_payload, snapshot
@@ -425,8 +426,8 @@ pub def test_collection_preserves_published_units_for_cold_and_warm_readers() ->
 
 pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]:
     """
-    Collection sweeps units with no live root, with their payloads and names. Installed libraries and
-    the transitive closure of current projects remain live regardless of age.
+    Collection expires unreachable units, their payloads and name bindings. A live or installed registration
+    keeps its closure regardless of age. Supersession happens only after a newer result of the same slot commits.
     """
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
@@ -438,6 +439,7 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     linked = digest_of("a9")
     assert bake(store, shared, "shared")?
     assert bake(store, old, "old", [shared], "app-old")?
+    assert bake(store, recent, "recent", [shared], "app")?
     assert bake(store, unrooted, "unrooted")?
     assert bake(store, gone, "gone", [], "tool")?
     assert bake(store, linked, "linked", [], "linked-tool")?
@@ -449,12 +451,21 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     register_root(store, removed.0, "program\ttool", [gone])?
     register_root(store, removed.0, "program\tlinked", [linked])?
     old_payload = stored_payload(store, old, "payload")?
-    # A live registration keeps what it names; `--keep-days` expires nothing by age.
+    # Starting an incomplete replacement and committing an unrelated variant leave the current result live.
+    stalled = Registration.start(store, project.0, "program\tapp", [recent])?
+    register_root(store, project.0, "program\tapp\tdifferent-variant", [shared])?
     kept = collect(store, 0)?
     assert kept.removed == 1 and kept.roots_dropped == 0 and found(find(store, old)?), "a live registration expired"
-    # A newer result of the same registration supersedes the earlier one; removing a project orphans its own.
-    assert bake(store, recent, "recent", [shared], "app")?
-    register_root(store, project.0, "program\tapp", [recent])?
+    assert not found(find(store, unrooted)?), "a never-registered unit survived collection"
+    # A newer operation commits first. The older operation's late completion cannot replace it.
+    newer = Registration.start(store, project.0, "program\tapp")?
+    newer.commit([recent])?
+    stalled.commit([old])?
+    for root in project_roots(store)?:
+        if root.project == project.0:
+            assert root.registrations["program\tapp"] == [recent]
+            assert root.registrations["program\tapp\tdifferent-variant"] == [shared]
+    # Removing a project orphans its own registrations.
     remove_dir_all(removed.0).map_err((error) => str(error))?
     linked_fact = match find(store, linked)?:
         Some(fact) => fact
@@ -469,7 +480,6 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     assert not named(lookup(store, "app-old")?) and not named(lookup(store, "tool")?), "an expired name was kept"
     assert found(find(store, recent)?) and named(lookup(store, "app")?), "the current result expired"
     assert found(find(store, shared)?), "a record the current result reaches through another record expired"
-    assert not found(find(store, unrooted)?), "a unit no registration named was retained"
     assert payload_text(store, shared, "payload")? == "shared"
     again = collect(store, -1, installed)?
     assert again.removed == 0 and again.roots_dropped == 0, "a second collection expired more"
@@ -500,9 +510,11 @@ pub def test_prefixed_unit_identities_register_and_expire() -> Result[None, str]
     project = scratch.path().joinpath("project")
     make_directory(project)?
     register_root(store, project.0, "unit\tapp\tprogram", [old])?
+    pending = lease_unit(store, recent)?
     kept = collect(store, -1)?
     assert kept.removed == 0 and found(find(store, old)?), "a registered program unit expired"
     register_root(store, project.0, "unit\tapp\tprogram", [recent])?
+    drop(pending)
     collected = collect(store, -1)?
     assert collected.removed == 1 and not found(find(store, old)?), "a replaced program unit was kept"
     assert found(find(store, recent)?), "the current program unit expired"
