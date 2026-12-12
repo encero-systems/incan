@@ -267,6 +267,9 @@ fn assign_stored_value(
             return iterator_assignment(builder, target, value, span);
         }
         PlanType::FrozenCollection(name, _) => {
+            if builder.iteration_locals.contains(&target.local) {
+                return iterator_assignment(builder, target, value, span);
+            }
             if name == "FrozenList"
                 && let Rvalue::Aggregate(AggregateKind::List, _) = value
             {
