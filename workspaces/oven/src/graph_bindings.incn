@@ -1,0 +1,47 @@
+"""Own the checked graph directories and their lifetime through Bakery collection."""
+
+from std.fs import Path
+from std.fs.locking import FileLock
+from bakery_records import Fact
+from bakery_registration import canonical_digest
+from files import make_directory, remove
+from home_paths import bakery
+from pub::incan_platform.error_text import io_result
+
+pub const BOUND: str = ".bound-with-interface-producer"
+
+
+pub def graph_directory(store: Path) -> Path:
+    """The Bakery's bound graph directories, one per sealed graph unit."""
+    return store.joinpath("graphs")
+
+
+pub def read_graph_bindings() -> Result[FileLock, str]:
+    """Hold the selected Bakery's graph bindings until a request finishes reading or publishing them."""
+    store = bakery()?
+    make_directory(store)?
+    return io_result(graph_directory(store).lock_shared())
+
+
+pub def write_graph_bindings(store: Path) -> Result[FileLock, str]:
+    """Exclude graph readers and publishers before deciding which bound directories to retire."""
+    make_directory(store)?
+    return io_result(graph_directory(store).lock_exclusive())
+
+
+pub def retire_graph_bindings(
+    store: Path, facts: dict[str, list[Fact]], expired: dict[str, bool],
+) -> Result[None, str]:
+    """Retire the bindings of expired units, including bound directories a previous collection orphaned."""
+    directory = graph_directory(store)
+    if not directory.is_dir():
+        return Ok(None)
+    for bound in io_result(directory.iterdir())?:
+        identity = bound.name()
+        if not canonical_digest(identity) or (identity in facts and identity not in expired):
+            continue
+        marker = bound.joinpath(BOUND)
+        if marker.is_file():
+            remove(marker)?
+        io_result(bound.remove_tree())?
+    return Ok(None)
