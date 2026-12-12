@@ -67,10 +67,12 @@ from check_support import (
 )
 from repository_workspace import oven_copy_workspace
 from release_support import (
-    ReleaseMember,
     ReleaseSpan,
-    ReleaseTermination,
     ReleaseTrace,
+)
+from release_processes import (
+    ReleaseMember,
+    ReleaseTermination,
     live_invocation_children,
     merge_release_terminations,
     observe_release_processes,

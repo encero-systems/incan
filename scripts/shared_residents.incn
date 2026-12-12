@@ -5,7 +5,7 @@ from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.resident_processes import resident_within
-from release_support import ReleaseTermination, release_descendant_pids
+from release_processes import ReleaseTermination, release_descendant_pids
 
 # Where the pid, the parent and the command start in a `ps -o pid=,ppid=,command=` row.
 const HEADER_FIELDS: int = 2
