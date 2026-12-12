@@ -539,7 +539,7 @@ def lock(command: str, arguments: list[str]) -> None:
             Ok(request) =>
                 match lock_project(request):
                     Err(reason) => outcome = Err(reason)
-                    Ok(result) => outcome = Ok(locked_report(result))
+                    Ok(result) => outcome = Ok(locked_report(result, request.check))
     else:
         match parse_dependency_command(command, arguments):
             Err(reason) => syntax_error(command, reason)

@@ -1,6 +1,6 @@
 # Lock file (`oven.lock`)
 
-`oven.lock` is generated TOML at a root project's directory. Path dependencies do not contribute another lock. `oven lock`, `oven add`, `oven dependency add` and `remove`, `oven update`, `oven interop stage` and the root project's `oven run`, `oven build` and `oven test` write the file atomically. `oven check`, `oven describe-unit` and `oven inspect dependencies` may read it and do not write it.
+`oven.lock` is generated TOML at a root project's directory. The root lock records the entire resolved graph. `oven lock`, `oven add`, `oven dependency add` and `remove`, `oven update` and `oven interop stage` write the file atomically. [`oven lock --check`](cli_reference.md#oven-lock) exits `0` for a current lock and `1` for a missing or stale lock. It leaves the existing file byte-for-byte unchanged and leaves a missing file absent. Run, build, test and lint use the selected resolution in memory and leave the lock file intact. `oven check`, `oven describe-unit` and `oven inspect dependencies` may also read it.
 
 ## Root fields
 
@@ -17,7 +17,7 @@ Unknown fields are refused.
 
 ## Toolchain table
 
-`toolchain.version` is required. `toolchain.identity` records the content identity of the compiler, Rust fact caches, linked native units, target and selected SDK facts. `--locked` refuses a different version or identity. An ordinary lock refresh under a different toolchain keeps the recorded mode and retains every exact producer selection that still satisfies the graph.
+`toolchain.version` is required. `toolchain.identity` records the content identity of the compiler, Rust fact caches, linked native units, target and selected SDK facts. A different build identity within the same version leaves the lock current for ordinary execution when the selected graph is identical. `--locked` and `oven lock --check` require the recorded version and build identity. When the build identity is the only difference, `oven lock --check` reports `toolchain build identity (RECORDED -> ACTIVE)` on stderr and `oven lock` prints it on stdout. `oven lock` records the active identity, keeps the recorded mode unless `--versions` selects another, and retains exact producer selections that still satisfy the graph.
 
 ## Loaf entries
 
