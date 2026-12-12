@@ -1,0 +1,25 @@
+from std.runtime import CapabilityDenied, host as capabilities
+
+
+@provider_operation(capabilities.process.spawn)
+pub def process(executable: str) -> Result[str, CapabilityDenied]:
+    """Return the admitted fixture executable."""
+    return Ok(executable)
+
+
+@provider_operation(capabilities.http.request)
+pub def request(host: str, method: str) -> Result[str, CapabilityDenied]:
+    """Return the admitted fixture request without opening a network connection."""
+    return Ok(method + " " + host)
+
+
+@provider_operation(capabilities.model.invoke)
+pub def invoke_model(name: str) -> Result[str, CapabilityDenied]:
+    """Return the admitted fixture model name."""
+    return Ok(name)
+
+
+@provider_operation(capabilities.tool.invoke)
+pub def invoke_tool(name: str) -> Result[str, CapabilityDenied]:
+    """Return the admitted fixture tool name."""
+    return Ok(name)

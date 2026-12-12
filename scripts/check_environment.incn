@@ -1,0 +1,12 @@
+"""Render failures from the governed environment provider."""
+
+from std.environ import EnvironError
+from std.runtime import CapabilityDenied
+
+
+pub def environ_result[T](result: Result[T, Union[EnvironError, CapabilityDenied]]) -> Result[T, str]:
+    """Render either a host environment error or an authority refusal."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(EnvironError(error)) => return Err(error.message())
+        Err(CapabilityDenied(error)) => return Err(error.message())

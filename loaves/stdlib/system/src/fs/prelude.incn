@@ -25,4 +25,5 @@ pub from crate.fs.file import File, OpenFileMode, OpenOptions
 pub from crate.fs.locking import FileLock
 pub from crate.fs.mapping import MappedFile, MappedView
 pub from crate.fs.metadata import DirEntry, PathStat, DiskUsage
+pub from crate.fs.path import read_file, write_file
 pub from std.io import IoError

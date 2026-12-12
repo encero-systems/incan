@@ -1,9 +1,9 @@
 """Run the checked-namespace generator in the Loaf that owns its native schema dependency."""
 
 from rust::std::process import Command
-from std.environ import args, get_or
+from std.environ import get_or
 from std.fs import Path
-from check_support import environ_result, repository_root
+from check_support import command_line_args, repository_root
 
 const GENERATOR: str = "scripts/namespace_projection/src/main.incn"
 const TARGET: str = "loaves/compiler/incan_frontend/src/typechecker/dependency_interface/checked_namespace/wire/projection.rs"
@@ -12,7 +12,7 @@ const TARGET: str = "loaves/compiler/incan_frontend/src/typechecker/dependency_i
 def main() -> Result[None, str]:
     """Keep the repository command while loading the schema only for namespace generation."""
     root = repository_root()?
-    options = environ_result(args())?
+    options = command_line_args()?
     compiler = selected_compiler()
     mut command = Command.new(compiler)
     command.current_dir(root.0)
