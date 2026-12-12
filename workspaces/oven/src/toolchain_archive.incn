@@ -48,6 +48,7 @@ from toolchain_target_pack import target_installation
 from rust_target import decoded
 from registry_units import RegistryUnit
 from registry_shipping import packed_checkout, ships, ships_search, shipped_entries
+from archive_graph_refresh import ArchiveGraphRefresh
 from graph_cache import GraphUnit, read_origins_of
 from observation import file_digest
 from unit_publication import publication, published_identity, record_path, record_payload
@@ -193,7 +194,7 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     # 4. A release must be able to read the graphs in its final staged closure, including inherited companions.
     # Cross-target support is staged before its driver can run here. The target host qualifies it when it packs.
     if sealing != "":
-        require_readable_packed_graphs(toolchain, stage)?
+        require_readable_packed_graphs(toolchain, stage, get_or("INCAN_RELEASE_GRAPH_SEED_HOME", ""), externs)?
     # The description names only paths inside the toolchain, so the archive installs wherever it is unpacked.
     mut description = portable_description(driver, abi, externs, search)
     if let Some(dispatch) = stage_rust_std_dispatch(directory, stage)?:
@@ -253,8 +254,11 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     return archive(stage, output)
 
 
-pub def require_readable_packed_graphs(toolchain: Toolchain, stage: Path) -> Result[None, str]:
-    """Require the shipped graph reader to accept every staged graph's origins and layout before archiving."""
+pub def require_readable_packed_graphs(
+    toolchain: Toolchain, stage: Path, seed_home: str = "", support: list[JsonValue] = [],
+) -> Result[None, str]:
+    """Qualify every staged graph with the shipped reader, refreshing authenticated Rust companions during release."""
+    mut refresh = ArchiveGraphRefresh(stage=stage, candidate=toolchain, seed_home=Path(seed_home), support=support)
     mut graphs: list[GraphUnit] = []
     mut bytes: int = 0
     for path in io_result(stage.rglob("*.incngraph"))?:
@@ -264,10 +268,18 @@ pub def require_readable_packed_graphs(toolchain: Toolchain, stage: Path) -> Res
         graphs.append(GraphUnit(path=path, root=stage))
         # Bound argument size even when many registry entries or deeply located releases are packed.
         if bytes >= 16384:
-            require_graph_batch(toolchain, graphs)?
+            if seed_home == "":
+                require_graph_batch(toolchain, graphs)?
+            else:
+                refresh.qualify(graphs)?
             graphs = []
             bytes = 0
-    return require_graph_batch(toolchain, graphs)
+    if seed_home == "":
+        return require_graph_batch(toolchain, graphs)
+    refresh.qualify(graphs)?
+    if refresh.replaced != 0:
+        println(f"re-encoded {refresh.replaced} Rust codegraphs")
+    return Ok(None)
 
 
 def require_graph_batch(toolchain: Toolchain, graphs: list[GraphUnit]) -> Result[None, str]:

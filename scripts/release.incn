@@ -806,6 +806,8 @@ def pack_bundle(run: ReleaseRun, oven: Path, lsp: Path) -> Result[tuple[Path, Pa
     context = native_context(run, bundle_oven, run.paths.home)
     record_oven_source(context, require_oven_sources(context, bundle_oven)?)?
     build_rust_std_dispatch(run.paths.source, run.paths.toolchain)?
+    mut environment = build_environment(run, run.paths.home, bundle_oven)
+    environment["INCAN_RELEASE_GRAPH_SEED_HOME"] = run.seed_home.0
     require_release_step(
         run,
         release_step(
@@ -814,7 +816,7 @@ def pack_bundle(run: ReleaseRun, oven: Path, lsp: Path) -> Result[tuple[Path, Pa
             bundle_oven.0,
             ["toolchain", "pack", run.paths.bundle.joinpath("toolchain.tar.zst").0],
             run.paths.source,
-            build_environment(run, run.paths.home, bundle_oven),
+            environment,
         ),
     )?
     return Ok((bundle_oven, bundle_lsp))
