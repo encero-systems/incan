@@ -785,7 +785,14 @@ impl<'a> PublicationAudit<'a> {
             }
             Callee::Helper(_) => {}
             Callee::TypeMetadata(target) => self.type_metadata(target)?,
-            Callee::ProviderOperation(_) | Callee::CheckedForeign(_) | Callee::CheckedBridge(_) => {
+            Callee::ProviderOperation(plan) => {
+                self.identity(&mut plan.operation, true)?;
+                self.rebase(&mut plan.required_capability);
+                for input in &mut plan.inputs {
+                    self.ty(&mut input.ty)?;
+                }
+            }
+            Callee::CheckedForeign(_) | Callee::CheckedBridge(_) => {
                 return Err(CoverageReason::UnsupportedConstruct);
             }
         }

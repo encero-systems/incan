@@ -129,7 +129,8 @@ use crate::body_ir::{
 /// Version 68 retains checked rename history and the reason a source declaration has no record namespace.
 /// Version 69 retains metadata for every stored model field. The checked reflection slots still select the public view.
 /// Version 70 retains checked primitive predicates for final-state reconstruction of newtypes.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 70;
+/// Version 71 retains checked provider-operation authority.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 71;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned

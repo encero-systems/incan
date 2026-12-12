@@ -210,7 +210,7 @@ impl TypeChecker {
             decl_span,
             SemanticRegistrySubjectKind::Function,
         );
-        self.check_provider_operation_decorators(func, decl_span);
+        let provider_operation = self.resolve_provider_operation_decorator(func, decl_span);
         self.validate_callable_rest_params(&func.params);
         let fixture_args = self.check_function_fixture_marker(func);
         self.validate_surface_modifier_typecheck_actions(&func.surface_modifiers, &func.return_type);
@@ -227,6 +227,9 @@ impl TypeChecker {
             None,
         );
         let return_type = self.resolve_callable_return_annotation(&route.result, route.source.is_some());
+        if let Some(operation) = provider_operation {
+            self.record_provider_operation(operation, &return_type, func.return_type.span);
+        }
         if let Some(source) = route.native_source {
             self.check_native_result_elision(&func.name, &func.params, source, None);
         }

@@ -7,25 +7,17 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write};
 
-use serde::{Deserialize, Serialize};
-
 use crate::IncanType;
 
-mod authority_decisions;
-mod canonical_symbols;
 mod registry_values;
-mod source_targets;
 
-pub use authority_decisions::{
+pub use incan_authority::{
     AuthorityDecision, AuthorityDenialReason, AuthorityGrantContext, AuthorityMode, AuthorityOutcome,
-    AuthorityProvenance,
-};
-pub use canonical_symbols::{
-    CanonicalStableDeclarationContext, CanonicalSymbolId, ScopeDiscriminant, SymbolNamespace, SymbolOrigin,
-    canonical_module_identity, module_identity_for_path, package_module_identity,
+    AuthorityProvenance, CanonicalStableDeclarationContext, CanonicalSymbolId, ScopeDiscriminant, SemanticSourceTarget,
+    SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin, canonical_module_identity, module_identity_for_path,
+    package_module_identity,
 };
 pub use registry_values::{SemanticRegistryEntry, SemanticRegistrySubjectKind, SemanticRegistryValue};
-pub use source_targets::{SemanticSourceTarget, SemanticSourceTargetKind};
 
 /// Kind of compiler-owned node that can receive semantic facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]

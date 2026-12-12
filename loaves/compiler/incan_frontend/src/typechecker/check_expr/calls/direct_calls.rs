@@ -106,6 +106,9 @@ impl TypeChecker {
 
     /// Check C ABI and explicit builtin syntax before general receiver evaluation or declaration lookup.
     pub(super) fn check_compiler_known_direct_call(&mut self, call: &DirectCallSite<'_>) -> Option<ResolvedType> {
+        if let Some(restriction) = self.check_restriction_call(call) {
+            return Some(restriction);
+        }
         let (callee, type_args, args, span) = (call.callee, call.type_args, call.args, call.span);
         if let Expr::Field(base, member) = &callee.node
             && let Some(result) = self.check_c_abi_c_string_constructor(base, member, type_args, args, span)

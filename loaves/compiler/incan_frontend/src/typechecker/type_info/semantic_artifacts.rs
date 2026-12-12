@@ -126,6 +126,8 @@ pub(crate) struct BodyIrEmptyCollectionRequirement {
 /// Expression-local resolution facts keyed by source spans.
 #[derive(Debug, Default, Clone)]
 pub struct ExpressionArtifacts {
+    /// Checked schema used by a standard Restriction constructor at this call span.
+    pub restriction_declarations: HashMap<crate::ast::Span, String>,
     /// Opaque wire values for checked helper arguments, lowered as ordinary byte literals.
     pub(crate) vocabulary_helper_tokens: HashMap<Span, Vec<u8>>,
     /// Unbounded source call binders awaiting constraints from their exact lexical result values.
