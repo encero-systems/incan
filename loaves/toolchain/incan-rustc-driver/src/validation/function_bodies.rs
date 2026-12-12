@@ -223,6 +223,10 @@ pub(super) fn field_owner(function: &Function, ty: Scalar, dereference: bool) ->
         Scalar::TupleRef(elements) | Scalar::TupleMutRef(elements) => Ok(Scalar::Tuple(elements)),
         Scalar::ScalarRef(elements) | Scalar::ScalarMutRef(elements) if elements.len() == 1 => Ok(elements[0].clone()),
         Scalar::StringRef | Scalar::StringMutRef => Ok(Scalar::String),
+        Scalar::ListRef(leaf, depth) | Scalar::ListMutRef(leaf, depth) => Ok(Scalar::List(leaf, depth)),
+        Scalar::SetRef(leaf) | Scalar::SetMutRef(leaf) => Ok(Scalar::Set(leaf)),
+        Scalar::DictRef(key, value) | Scalar::DictMutRef(key, value) => Ok(Scalar::Dict(key, value)),
+        Scalar::FrozenCollectionRef(name, elements) => Ok(Scalar::FrozenCollection(name, elements)),
         Scalar::Boxed(elements) if elements.len() == 1 => Ok(elements[0].clone()),
         _ => Err(invalid(
             function,
@@ -462,6 +466,7 @@ pub(super) fn operand(plan: &Plan, function: &Function, value: &Operand) -> Resu
                         | Scalar::GeneratorMutRef(_, _)
                         | Scalar::ListIntoIter(_, _)
                         | Scalar::ListIntoIterMutRef(_, _)
+                        | Scalar::HashedIterator(_)
                         | Scalar::GeneratorYield(_, _)
                         | Scalar::StringArray(_)
                         | Scalar::Model(_)

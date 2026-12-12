@@ -181,10 +181,10 @@ fn fresh_keyed_plan_retains_the_whole_program_function() -> Result<(), String> {
     Ok(())
 }
 
-/// A warm publication writes one changed source module and one changed unit table, with a fresh-equivalent root.
+/// A warm publication replaces the prior model schema and writes only the edited module and table beside it.
 #[test]
 fn interface_writes_only_changed_parts() -> Result<(), String> {
-    use incan_mir_plan_native::{INTERFACE_PART_SUFFIX, INTERFACE_PARTS, interface_module_id};
+    use incan_mir_plan_native::{INTERFACE_PART_SUFFIX, INTERFACE_PARTS, UnitTable, interface_module_id};
 
     let original = Request::new("interface-original")?;
     let edit = Request::new("interface-edit")?;
@@ -194,12 +194,19 @@ fn interface_writes_only_changed_parts() -> Result<(), String> {
     helper.span = source_span("helper.incn", 1, 1);
     let plan = plan(vec![main, helper], &[]);
     publish_whole_plan_record(&plan, Path::new(&original.report))?;
+    let models = UnitTable::Models.name();
+    let models_part = format!("{models}{INTERFACE_PART_SUFFIX}");
     for part in file_access::read_dir(Path::new(&original.report))? {
         let name = part
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or("invalid part name")?;
-        if name == INTERFACE_PARTS || name.ends_with(INTERFACE_PART_SUFFIX) {
+        if name == INTERFACE_PARTS {
+            let current = file_access::read_text(&part)?;
+            let previous = current.replace(&format!("{models}\t"), "unit-models\t");
+            assert_ne!(previous, current);
+            file_access::write_file(Path::new(&edit.products).join(name), previous.as_bytes())?;
+        } else if name.ends_with(INTERFACE_PART_SUFFIX) && name != models_part {
             file_access::copy_file(&part, Path::new(&edit.products).join(name))?;
         }
     }
@@ -235,7 +242,10 @@ fn interface_writes_only_changed_parts() -> Result<(), String> {
         }
     }
     written.sort();
-    assert_eq!(written, [changed_part, format!("unit-tests{INTERFACE_PART_SUFFIX}")]);
+    assert_eq!(
+        written,
+        [changed_part, models_part, format!("unit-tests{INTERFACE_PART_SUFFIX}")]
+    );
     assert_eq!(
         file_access::read_file(edit.report(INTERFACE_REPORT))?,
         file_access::read_file(fresh.report(INTERFACE_REPORT))?,

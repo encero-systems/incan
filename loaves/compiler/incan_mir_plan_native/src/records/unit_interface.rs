@@ -86,7 +86,8 @@ unit_tables! {
     GenericModels(generic_models, b"genmod", "generic-models",
         "list<tuple<string,string,list<string>,list<tuple<string,enum@67656e747970,boolean>>,list<string>,tuple<string,i64,i64>>>",
         wire_generic_models, read_generic_models),
-    Models(models, b"models", "models", "list<binary>", wire_models, read_models),
+    // Field metadata has a new description. Version this table independently of the other native interface parts.
+    Models(models, b"models", "models-v2", "list<binary>", wire_models, read_models),
     Programs(programs, b"progra", "programs", "list<string>", wire_text, read_unit_text),
     Runtime(externals, b"runtim", "runtime", "list<binary>", wire_runtime, read_runtime),
     Span(span, b"span__", "span", "tuple<string,i64,i64>", wire_unit_span, read_unit_span),

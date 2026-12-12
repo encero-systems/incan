@@ -126,7 +126,10 @@ use crate::body_ir::{
 /// Version 65 includes the shared input decisions for tuples, dictionaries, sets, Option, and Result.
 /// Version 66 publishes executable indexes and checked declarations as compiler-owned Crumb rows.
 /// Version 67 gives equal values one address within each independently readable checked declaration or body.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 67;
+/// Version 68 retains checked rename history and the reason a source declaration has no record namespace.
+/// Version 69 retains metadata for every stored model field. The checked reflection slots still select the public view.
+/// Version 70 retains checked primitive predicates for final-state reconstruction of newtypes.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 70;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned

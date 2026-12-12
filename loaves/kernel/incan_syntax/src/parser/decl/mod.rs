@@ -13,6 +13,7 @@ include!("capabilities.rs");
 include!("decorators.rs");
 include!("imports.rs");
 include!("models.rs");
+include!("rename_metadata.rs");
 include!("types.rs");
 include!("adt.rs");
 include!("functions.rs");

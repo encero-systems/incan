@@ -177,6 +177,7 @@ pub(super) fn external_signature_type(ty: &Scalar) -> bool {
             Scalar::ZipIteratorRef(_, _)
                 | Scalar::ListIntoIter(_, _)
                 | Scalar::ListIntoIterMutRef(_, _)
+                | Scalar::HashedIterator(_)
                 | Scalar::ValidationErrorRef
                 | Scalar::FrozenCollectionRef(_, _)
                 | Scalar::StringRef
@@ -197,6 +198,9 @@ pub(super) fn external_signature_type(ty: &Scalar) -> bool {
 /// a sized reference value. Borrowing an exclusive reference's slot does not copy its access or independently borrow
 /// its referent; the outer reference's mutability still decides whether the stored reference can be reborrowed.
 pub(super) fn scalar_referent(ty: &Scalar) -> bool {
+    if let Scalar::HashedIterator(elements) = ty {
+        return matches!(elements.as_slice(), [_] | [_, _]);
+    }
     if shared_reference(ty)
         || matches!(
             ty,

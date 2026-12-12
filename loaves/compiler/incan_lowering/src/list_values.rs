@@ -72,9 +72,11 @@ pub fn list_borrow(builder: &mut Builder, place: Place, mutable: bool, span: &So
             if mutable {
                 return Err("unsupported Body IR mutable access through shared list parameter".into());
             }
-            source.projection = Projection::Deref(PlanType::List(leaf.clone(), depth));
+            source = crate::frame::dereferenced_place(&source, PlanType::List(leaf.clone(), depth), span)?;
         }
-        PlanType::ListMutRef(..) => source.projection = Projection::Deref(PlanType::List(leaf.clone(), depth)),
+        PlanType::ListMutRef(..) => {
+            source = crate::frame::dereferenced_place(&source, PlanType::List(leaf.clone(), depth), span)?;
+        }
         _ => {}
     }
     let (reference_type, operation) = if mutable {
