@@ -6,7 +6,7 @@ use crate::rust_abi_cache::{
     select_rust_type, type_paths,
 };
 use incan_lang::interop::{RustItemKind, RustItemMetadata, rust_thread_safety_key};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -48,7 +48,39 @@ pub(super) struct ResolvedRustFact {
     declaration: Option<Arc<NativeDeclaration>>,
 }
 
+/// Decoded items shared by every checker in this compilation and released together after checking.
+#[derive(Debug, Default)]
+pub(super) struct ResolvedRustItems {
+    /// Direct lookups use the unit's provider order and project names for its native bindings.
+    pub(super) projected: HashMap<String, ResolvedRustFact>,
+    /// An explicit re-export keeps its producer's spelling. The selected Loaf key and path jointly name the item.
+    reexports: HashMap<String, HashMap<String, Arc<RustItemMetadata>>>,
+}
+
 impl LoafIndex {
+    /// Share the unprojected ABI item shipped by the exact Loaf defining this public Rust re-export.
+    pub(crate) fn indexed_rust_reexport(&self, key: &str, path: &str) -> Option<Arc<RustItemMetadata>> {
+        let entry = self.entries.get(key)?;
+        let mut items = self.resolved_rust_items.lock().ok()?;
+        if let Some(item) = items.reexports.get(key).and_then(|items| items.get(path)) {
+            return Some(Arc::clone(item));
+        }
+        let cache = match entry.indexed_rust_reexports() {
+            Ok(cache) => cache?,
+            Err(error) => {
+                let _ = self.rust_abi_failure.set(error);
+                return None;
+            }
+        };
+        let item = Arc::new(self.cache_fact(cache.get(path), || entry.dir.clone())?);
+        items
+            .reexports
+            .entry(key.to_owned())
+            .or_default()
+            .insert(path.to_owned(), Arc::clone(&item));
+        Some(item)
+    }
+
     /// Select public type names through the native bindings in this exact unit description.
     pub fn bind_rust_crates<'a>(&mut self, crates: impl IntoIterator<Item = (&'a str, &'a Path)>) {
         let crates = crates.into_iter().collect::<Vec<_>>();
@@ -208,13 +240,13 @@ impl LoafIndex {
     /// indexed item authority over a checked import.
     pub(crate) fn attached_rust_origin(&self, path: &str, item: &RustItemMetadata) -> Option<Arc<NativeDeclaration>> {
         let resolved = self.resolved_rust_items.lock().ok()?;
-        let selected = resolved.get(path)?;
+        let selected = resolved.projected.get(path)?;
         std::ptr::eq(selected.item.as_ref(), item).then(|| selected.declaration.clone())?
     }
 
     /// Keep a found declaration and metadata together, rather than trying to infer the source of a memo hit.
     fn rust_abi_fact<T>(&self, path: &str, project: impl FnOnce(&ResolvedRustFact) -> T) -> Option<T> {
-        if let Some(resolved) = self.resolved_rust_items.lock().ok()?.get(path) {
+        if let Some(resolved) = self.resolved_rust_items.lock().ok()?.projected.get(path) {
             return Some(project(resolved));
         }
         let lookup = self.resolve_rust_fact(
@@ -228,7 +260,7 @@ impl LoafIndex {
         };
         let result = project(&resolved);
         if let Ok(mut items) = self.resolved_rust_items.lock() {
-            items.insert(path.to_owned(), resolved);
+            items.projected.insert(path.to_owned(), resolved);
         }
         Some(result)
     }
