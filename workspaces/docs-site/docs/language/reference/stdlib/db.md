@@ -36,6 +36,8 @@ View names are nonempty. ASCII whitespace and controls and leading or trailing U
 
 `Family[T]` binds a model and its stored field types to a name within a store. `T` must provide `Reconstruct` and `Walk` and a closed persistent record selector. A compatible description can rename a field using its earliest name, reorder fields, and add an optional field. A missing required field or incompatible written field type returns `db.schema` during family admission. Model and field identities follow the [stored-type selector contract](reflection.md#stored-type-selectors).
 
+The typed family contract excludes the standard secret types `SecretStr` and `SecretBytes`, including nested or optional fields. Checking identifies the field path before a record can reach storage or indexing.
+
 `Family[T].name(self) -> str` returns the declared name, `store_identity(self) -> str` the store identity, `namespace(self) -> str` the family scope, `descriptor(self) -> Description` the checked Crumb model descriptor, and `shape(self) -> ShapeInfo` the checked stored model shape.
 
 `RecordId[T].identity(self) -> str` returns the opaque identifier within its family. `store_identity(self) -> str` and `family_identity(self) -> str` return its originating scope. Two insertions create independent identities. A record handle is scoped to its originating store and family.
