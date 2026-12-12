@@ -1,22 +1,56 @@
 """Pump RFC 173 typed values directly between protocol callbacks and canonical Crumb cells."""
 
+from rust::std::primitive import str as NativeText
 from std.derives.copying import Clone
+from rust::std::rc import Rc
+from crate.primitives.crumb.admission import ValuePlan
 from crate.primitives.crumb.budget import Budget
 from crate.primitives.crumb.description_dictionary import Dictionary
-from crate.primitives.crumb.descriptions import StoredDescription
+from crate.primitives.crumb.descriptions import StoredDescription, StoredField
 from crate.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
 from crate.primitives.crumb.encoding_cursor import EncodingCursor, copied
-from crate.primitives.crumb.encoding_errors import BinaryError
+from crate.primitives.crumb.encoding_errors import BinaryError, BinaryFailure
 from crate.primitives.crumb.encoding_index import CellIndex, RecordIndex, bit, rank, read_index, read_record_index, selected
-from crate.primitives.crumb.errors import CrumbError
+from crate.primitives.crumb.errors import CrumbError, CrumbFailure
 from crate.primitives.crumb.framing import frame
 from crate.primitives.crumb.scalar_cells import integer_cell, decimal_native_cell
 from crate.primitives.crumb.scalar_read import typed_integer, typed_boolean, typed_text, typed_bytes, typed_decimal
+from crate.primitives.crumb.typed_schema import FieldPlans, RowCompatibility, prepare_fields
+pub from crate.primitives.crumb.typed_schema import model_key
 from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, NominalKind, ScalarKind, TypeNode
 from crate.primitives.crumb.values import IntegerValue
-from crate.primitives.reflection import DecimalValue, FieldInfo, Reconstruct, SequenceKind, ShapeInfo, Source, VariantInfo, Walk, Walker
-from crate.primitives.text import copy_frozen_bytes, encode_utf8
+from crate.primitives.reflection import (
+    ByteView,
+    DecimalValue,
+    FieldInfo,
+    Reconstruct,
+    SequenceKind,
+    ShapeInfo,
+    Source,
+    TextView,
+    VariantInfo,
+    Walk,
+    Walker,
+)
+from crate.primitives.hex import hexlify
+from crate.primitives.text import copy_frozen_bytes
 from crate.primitives.views import MappedView
+
+
+pub def match_model_key(
+    shape: Borrowed[ShapeInfo],
+    written: Borrowed[StoredDescription],
+    mut budget: Budget,
+) -> Result[None, CrumbError]:
+    """Require the written and requested closed selectors to identify the same model."""
+    if model_key(shape, budget)? != written.key:
+        return Err(
+            CrumbError(
+                kind=CrumbFailure.ModelIdentityMismatch,
+                detail="requested selector differs from stored selector",
+            ),
+        )
+    return Ok(None)
 
 
 pub model TypedRootCell:
@@ -106,18 +140,20 @@ pub class TypedCellWriter with Walker[CrumbError]:
             self.result = Some(b"\x00")
         return Ok(None)
 
-    def str(mut self, value: str) -> Result[None, CrumbError]:
+    def str(mut self, value: TextView) -> Result[None, CrumbError]:
         """Encode one UTF-8 string selected by the caller-supplied description."""
         self.expect_scalar(ScalarKind.String)?
-        for _ in range(4):
-            self.budget.charge_bytes(len(value))?
-        self.result = Some(frame(encode_utf8(value), self.budget)?)
+        encoded = NativeText.as_bytes(value.as_str())
+        self.budget.charge_bytes(int(encoded.len()))?
+        self.result = Some(frame(encoded.to_vec(), self.budget)?)
         return Ok(None)
 
-    def bytes(mut self, value: bytes) -> Result[None, CrumbError]:
+    def bytes(mut self, value: ByteView) -> Result[None, CrumbError]:
         """Encode one byte string selected by the caller-supplied description."""
         self.expect_scalar(ScalarKind.Binary)?
-        self.result = Some(frame(value, self.budget)?)
+        payload = value.as_slice()
+        self.budget.charge_bytes(int(payload.len()))?
+        self.result = Some(frame(payload.to_vec(), self.budget)?)
         return Ok(None)
 
     def integer(mut self, value: i128) -> Result[None, CrumbError]:
@@ -266,8 +302,9 @@ pub class TypedCellWriter with Walker[CrumbError]:
     def begin_model(mut self, shape: ShapeInfo) -> Result[None, CrumbError]:
         """Bind a root model walk to the caller's exact admitted description."""
         description = self.writer_description()?
-        if description.kind != NominalKind.Record or copy_frozen_bytes(shape.identity) != description.key or self.model_begun:
+        if description.kind != NominalKind.Record or self.model_begun:
             return Err(CrumbError.invalid_input("typed root model shape"))
+        match_model_key(shape, description, self.budget)?
         self.model_begun = true
         self.field_cells = []
         self.field_present = []
@@ -379,7 +416,11 @@ pub class TypedCellSource with Source[CrumbError]:
     entries: int = 0
     description: Option[StoredDescription] = None
     record: Option[RecordIndex] = None
-    field_seen: list[bool] = []
+    present_outer_option: bool = false
+    fields: FieldPlans = Rc.new({})
+    compatibility: Option[RowCompatibility] = None
+    seen_fields: set[str] = set()
+    conversion: ValuePlan = ValuePlan.Identity
     column_views: list[MappedView] = []
     column_origins: list[int] = []
     column_present: list[bool] = []
@@ -398,6 +439,7 @@ pub class TypedCellSource with Source[CrumbError]:
         origin: int,
         dictionary: Dictionary,
         budget: Budget,
+        compatibility: Option[RowCompatibility] = None,
     ) -> Self:
         """Create one root source whose model shape comes from an admitted caller description."""
         return TypedCellSource(
@@ -407,6 +449,7 @@ pub class TypedCellSource with Source[CrumbError]:
             dictionary=dictionary,
             budget=budget,
             description=Some(description),
+            compatibility=compatibility,
         )
 
     @staticmethod
@@ -487,6 +530,28 @@ pub class TypedCellSource with Source[CrumbError]:
 
     def some[V with Reconstruct](mut self) -> Result[Option[V], CrumbError]:
         """Read one optional layer and reconstruct its present child directly."""
+        match self.conversion:
+            ValuePlan.Wrap(steps) =>
+                mut wrapped = TypedCellSource.create(self.node, self.view, self.origin, self.dictionary, self.budget)
+                wrapped.conversion = steps[0]
+                wrapped.present_outer_option = self.present_outer_option
+                return Ok(Some(restore_child[V](wrapped, self.budget)?))
+            _ => pass
+        inner = match self.conversion:
+            ValuePlan.Optional(steps) => steps[0]
+            _ => ValuePlan.Identity
+        if self.present_outer_option:
+            match self.node:
+                TypeNode.Container(ContainerKind.Option, arguments) =>
+                    if len(arguments) == 1:
+                        mut child = TypedCellSource.create(
+                            arguments[0], self.view, self.origin, self.dictionary, self.budget,
+                        )
+                        child.conversion = inner
+                        return Ok(Some(restore_child[V](child, self.budget)?))
+                _ => pass
+            return Err(CrumbError.invalid_input("typed root optional shape"))
+
         mut cursor = self.option_cursor()?
         tag = cursor.byte(self.budget).map_err(as_crumb)?
         if tag == 0:
@@ -507,7 +572,8 @@ pub class TypedCellSource with Source[CrumbError]:
                     self.dictionary,
                     self.budget,
                 )
-                return Ok(Some(V.__reconstruct__(child)?))
+                child.conversion = inner
+                return Ok(Some(restore_child[V](child, self.budget)?))
             _ => return Err(CrumbError.invalid_input("typed option shape"))
 
     def begin_sequence(mut self, kind: SequenceKind) -> Result[None, CrumbError]:
@@ -536,9 +602,13 @@ pub class TypedCellSource with Source[CrumbError]:
                     return Ok(None)
                 view, origin = selected(admitted, self.position, self.budget).map_err(as_crumb)?
                 node = self.sequence_element(self.position)?
-                self.position += 1
                 mut child = TypedCellSource.create(node, view, origin, self.dictionary, self.budget)
-                return Ok(Some(V.__reconstruct__(child)?))
+                match self.conversion:
+                    ValuePlan.Container(ContainerKind.List, steps) => child.conversion = steps[0]
+                    ValuePlan.Container(ContainerKind.Tuple, steps) => child.conversion = steps[self.position]
+                    _ => pass
+                self.position += 1
+                return Ok(Some(restore_child[V](child, self.budget)?))
 
     def end_sequence(mut self) -> Result[None, CrumbError]:
         """Require complete sequence consumption."""
@@ -557,8 +627,11 @@ pub class TypedCellSource with Source[CrumbError]:
                     return Err(CrumbError.invalid_input("typed map shape"))
             _ => return Err(CrumbError.invalid_input("typed map kind"))
         mut cursor = EncodingCursor.create(self.view, self.origin).map_err(as_crumb)?
-        self.entries = cursor.length(self.budget).map_err(as_crumb)?
-        self.index = Some(read_index(cursor, self.entries * 2, self.budget).map_err(as_crumb)?)
+        entries = cursor.length(self.budget).map_err(as_crumb)?
+        if entries > cursor.remaining() // 2:
+            return Err(CrumbError.truncated(cursor.absolute() + cursor.remaining()))
+        self.index = Some(read_index(cursor, entries * 2, self.budget).map_err(as_crumb)?)
+        self.entries = entries
         self.position = 0
         return Ok(None)
 
@@ -597,7 +670,7 @@ pub class TypedCellSource with Source[CrumbError]:
     def begin_model(mut self, shape: ShapeInfo) -> Result[None, CrumbError]:
         """Bind a root model reconstruction to the caller's exact admitted description."""
         description = self.source_description()?
-        if description.kind != NominalKind.Record or copy_frozen_bytes(shape.identity) != description.key or self.model_begun:
+        if description.kind != NominalKind.Record or self.model_begun:
             return Err(CrumbError.invalid_input("typed root model shape"))
         if len(self.column_views) == 0:
             mut cursor = EncodingCursor.create(self.view, self.origin).map_err(as_crumb)?
@@ -606,51 +679,40 @@ pub class TypedCellSource with Source[CrumbError]:
             self.column_present,
         ) != len(description.fields):
             return Err(CrumbError.invalid_input("typed column field count"))
-        self.field_seen = []
-        for _ in description.fields:
-            self.field_seen.append(false)
+        self.fields = match self.compatibility:
+            Some(known) => known.prepare(description, shape, self.budget)?
+            None => prepare_fields(description, shape, self.budget)?
+        self.seen_fields = set()
         self.model_begun = true
         return Ok(None)
 
     def field[V with Reconstruct](mut self, info: FieldInfo) -> Result[Option[V], CrumbError]:
         """Reconstruct one identity-selected root field directly from its retained cell range."""
         description = self.source_description()?
-        mut selected_field = -1
-        for index in range(len(description.fields)):
-            if copy_frozen_bytes(info.identity) == description.fields[index].shape.identity:
-                selected_field = index
-        if selected_field < 0 or self.field_seen[selected_field]:
+        identity = hexlify(copy_frozen_bytes(info.identity))
+        if identity not in self.fields.as_ref() or identity in self.seen_fields:
             return Err(CrumbError.invalid_input("typed root field identity"))
-        if info.canonical != description.fields[selected_field].shape.canonical:
-            return Err(CrumbError.invalid_input("typed root field contract"))
+        plan = self.fields.as_ref()[identity]
+        self.seen_fields.add(identity)
+        selected_field = match plan.source:
+            Some(position) => position
+            None => return Ok(None)
         field = description.fields[selected_field]
         if len(self.column_views) != 0:
-            self.field_seen[selected_field] = true
             if not self.column_present[selected_field]:
                 return Ok(None)
-            mut column_node = field.shape.storage_type.clone()
-            if field.shape.absent == AbsentPolicy.NoneValue:
-                match column_node:
-                    TypeNode.Container(ContainerKind.Option, arguments) =>
-                        if len(arguments) != 1:
-                            return Err(CrumbError.invalid_input("typed optional field shape"))
-                        column_node = arguments[0]
-                    _ => return Err(CrumbError.invalid_input("typed optional field shape"))
-            mut column_child = TypedCellSource.create(
-                column_node,
+            return self.read_present_field[V](
+                field,
+                plan.conversion,
                 self.column_views[selected_field],
                 self.column_origins[selected_field],
-                self.dictionary,
-                self.budget,
             )
-            return Ok(Some(V.__reconstruct__(column_child)?))
         index = match self.record:
             None => return Err(CrumbError.invalid_input("typed root model not begun"))
             Some(value) => value
         mut present = true
         if field.shape.absent != AbsentPolicy.Required:
             present = bit(index.bitmap, field.eligible_before, index.bitmap_origin).map_err(as_crumb)?
-        self.field_seen[selected_field] = true
         if not present:
             return Ok(None)
         position = field.required_before + rank(
@@ -660,24 +722,24 @@ pub class TypedCellSource with Source[CrumbError]:
             self.budget,
         ).map_err(as_crumb)?
         raw, origin = selected(index.cells, position, self.budget).map_err(as_crumb)?
-        mut node = field.shape.storage_type.clone()
-        if field.shape.absent == AbsentPolicy.NoneValue:
-            match node:
-                TypeNode.Container(ContainerKind.Option, arguments) =>
-                    if len(arguments) != 1:
-                        return Err(CrumbError.invalid_input("typed optional field shape"))
-                    node = arguments[0]
-                _ => return Err(CrumbError.invalid_input("typed optional field shape"))
-        mut child = TypedCellSource.create(node, raw, origin, self.dictionary, self.budget)
-        return Ok(Some(V.__reconstruct__(child)?))
+        return self.read_present_field[V](field, plan.conversion, raw, origin)
+
+    def read_present_field[V with Reconstruct](
+        self, field: StoredField, conversion: ValuePlan, view: MappedView, origin: int,
+    ) -> Result[Option[V], CrumbError]:
+        """Lend a present cell with its full type and the outer option layer recorded by the root frame."""
+        mut budget = self.budget.clone()
+        mut child = TypedCellSource.create(field.shape.storage_type, view, origin, self.dictionary, budget)
+        child.present_outer_option = field.shape.absent == AbsentPolicy.NoneValue
+        child.conversion = conversion
+        return Ok(Some(restore_child[V](child, budget)?))
 
     def end_model(mut self) -> Result[None, CrumbError]:
         """Require every declared root field to have been requested exactly once."""
         if not self.model_begun or self.model_finished:
             return Err(CrumbError.invalid_input("typed root model state"))
-        for seen in self.field_seen:
-            if not seen:
-                return Err(CrumbError.invalid_input("typed root unread field"))
+        if len(self.seen_fields) != len(self.fields.as_ref()):
+            return Err(CrumbError.invalid_input("typed root unread field"))
         self.model_finished = true
         return Ok(None)
 
@@ -702,8 +764,9 @@ pub class TypedCellSource with Source[CrumbError]:
         return CrumbError.invalid_input("missing typed field " + str(info.name))
 
     def takes_default(self, info: FieldInfo) -> bool:
-        """Cell sources never invent a missing field default."""
-        return false
+        """Permit only the checked empty-value policy of the reader's field."""
+        key = hexlify(copy_frozen_bytes(info.identity))
+        return key in self.fields.as_ref() and self.fields.as_ref()[key].requested.absent == AbsentPolicy.Empty
 
     def invalid(mut self, error: ValidationError) -> CrumbError:
         """Preserve a validation failure's text in Crumb's typed failure channel."""
@@ -774,6 +837,23 @@ pub class TypedCellSource with Source[CrumbError]:
             None => return Err(CrumbError.invalid_input("typed nested model unavailable"))
 
 
-def as_crumb(error: BinaryError) -> CrumbError:
-    """Keep one binary refusal in the typed Crumb failure channel."""
-    return CrumbError.invalid_input(error.message())
+def restore_child[V with Reconstruct](mut child: TypedCellSource, mut budget: Budget) -> Result[V, CrumbError]:
+    """Share the enclosing request's depth allowance and balance its depth on either outcome."""
+    budget.enter()?
+    result = V.__reconstruct__(child)
+    budget.leave()?
+    return result
+
+
+pub def as_crumb(error: BinaryError) -> CrumbError:
+    """Preserve framing and budget failures when crossing the typed-codec boundary."""
+    match error.kind:
+        BinaryFailure.LimitExceeded =>
+            if let Some(cause) = error.cause:
+                if cause.kind == CrumbFailure.Limit:
+                    return cause
+            return CrumbError.limit("binary read")
+        BinaryFailure.Truncated => return CrumbError.truncated(error.offset)
+        BinaryFailure.NoncanonicalInteger => return CrumbError.nonminimal(error.offset)
+        BinaryFailure.IntegerOverflow => return CrumbError.overflow(error.offset)
+        _ => return CrumbError.invalid_input(error.message())

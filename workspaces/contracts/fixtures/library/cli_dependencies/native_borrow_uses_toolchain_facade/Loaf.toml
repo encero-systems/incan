@@ -1,0 +1,7 @@
+[project]
+name = "fixtures/native-borrow-uses-toolchain-facade"
+version = "0.1.0"
+registry-id = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+[project.scripts]
+main = "src/main.incn"

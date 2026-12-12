@@ -1,6 +1,6 @@
-# behavior: enum variants whose RFC 165 six-byte identities collide are refused and name both variants
+# behavior: enum variants whose RFC 165 six-byte identities collide after following a rename are refused
 # expect-diagnostic: INCAN-T0128
 
 enum CollidingVariants:
-    fieldbbea15ef9eff
+    First [renamed_from="fieldbbea15ef9eff"]
     field3d4624c2d3a2
