@@ -53,18 +53,20 @@ pub def place_tool(built: Path, destination: Path) -> Result[None, str]:
     return Ok(None)
 
 
-pub def pack_release_home(context: NativeContext, archive: Path) -> Result[None, str]:
+pub def pack_release_home(context: NativeContext, archive: Path, seed_home: str) -> Result[None, str]:
     """
     Pack the home's toolchain into `archive` with the home's Oven, as a release packs its bundle: `incan toolchain pack`
     relocates the standard Loaves' native closures into the archive, with this tree's standard sources beside them.
     """
     oven = context.home.joinpath("bin/incan")
+    mut environment = tool_environment(context, oven)
+    environment["INCAN_RELEASE_GRAPH_SEED_HOME"] = seed_home
     packing = step(
         context,
         "relink-pack",
         oven.0,
         ["toolchain", "pack", archive.0],
-        tool_environment(context, oven),
+        environment,
         context.repo,
         context.evidence.joinpath("relink-pack.log"),
     )

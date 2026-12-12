@@ -452,7 +452,12 @@ def commit_installed_relink(relink: Relink, relinked: InstalledRelink) -> Result
     oven = relinked.conductor.unwrap_or(relink.toolchain_home.joinpath("bin/incan"))
     candidate = open_candidate(relink.toolchain_home, oven)?
     building = relink.in_candidate(candidate)
-    archive = build_candidate(building, relinked).map_err((reason) => stopped_before_commit(reason, candidate))?
+    mut seed_home = relink.seed_driver_home.clone()
+    if seed_home == "":
+        seed_home = relink.toolchain_home.0
+    archive = build_candidate(building, relinked, seed_home).map_err(
+        (reason) => stopped_before_commit(reason, candidate),
+    )?
     # 6. The commit, then the compiler home follows the installation, which names its natives inside it now.
     home = standard_context(relink)?
     commit_candidate(standard_context(building)?, home, archive)?
@@ -462,7 +467,7 @@ def commit_installed_relink(relink: Relink, relinked: InstalledRelink) -> Result
     return remove_resident_scratch(candidate.joinpath("bin/incan"), candidate)
 
 
-def build_candidate(building: Relink, relinked: InstalledRelink) -> Result[Path, str]:
+def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str) -> Result[Path, str]:
     """
     Install the driver into the candidate home, rebuild its providers with it, and install and run the candidate's own
     archive (steps 3 to 5 of `run`); return the archive.
@@ -499,7 +504,7 @@ def build_candidate(building: Relink, relinked: InstalledRelink) -> Result[Path,
     record_oven_source(context, identity)?
     build_rust_std_dispatch(building.repo, toolchain)?
     archive = building.toolchain_home.joinpath(CANDIDATE_ARCHIVE)
-    pack_release_home(context, archive)?
+    pack_release_home(context, archive, seed_home)?
     install_release_archive(context, context.home.joinpath("bin/incan"), archive, "relink-candidate-install")?
     require_relinked_generation(context, building.repo, relinked.conductor)?
     return Ok(archive)
