@@ -1,5 +1,7 @@
 //! Body checking of functions, declaration owners, callables and properties, settlement, and checked body reuse.
 
+use crate::symbols::ResolvedType;
+
 use super::{
     AnchorFault, AnchoredDiagnostic, Arc, BodyCheckInput, BodyCheckScope, BodyDiagnosticOrder, BodyIrBaselineInputs,
     CallableSource, CheckedBodyView, CompileError, DiagnosticPositions, DiagnosticValueFault, FunctionDecl,
@@ -420,6 +422,7 @@ impl TypeChecker {
     }
 
     /// Bind one validated prior output to this activation's traversal order without replaying semantic checks.
+    /// Restore the implicit SDK carrier demand of accepted metadata result types before publishing module facts.
     pub(super) fn reuse_checked_local(
         &mut self,
         checked: Arc<CheckedBodyView>,
@@ -435,6 +438,15 @@ impl TypeChecker {
             .iter()
             .map(|value| positions.render(value))
             .collect::<Result<Vec<_>, _>>()?;
+        self.restore_field_metadata_carrier(checked.local.expressions.expr_types.values().filter_map(|ty| {
+            let ResolvedType::FrozenList(inner) = ty else {
+                return None;
+            };
+            let ResolvedType::Named(name) = inner.as_ref() else {
+                return None;
+            };
+            Some(name.as_str())
+        }));
         self.errors.extend(errors);
         self.warnings.extend(warnings);
         let order = BodyDiagnosticOrder {

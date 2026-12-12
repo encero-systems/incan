@@ -167,6 +167,56 @@ impl TypeChecker {
             .and_then(|(_, symbol)| self.symbols.identity_of(*symbol).cloned())
     }
 
+    /// Retain the published SDK carrier selected by a fresh generated field metadata call.
+    pub(in crate::typechecker) fn retain_field_metadata_carrier(&mut self) -> Option<String> {
+        let (carrier, identity) = self.checked_field_metadata_carrier()?;
+        self.type_info
+            .declarations
+            .body_ir_native_type_identities
+            .insert(carrier.clone(), identity);
+        Some(carrier)
+    }
+
+    /// Rebind checked field metadata result types from a reused callable to the current SDK declaration.
+    /// The record supplies the type demand, and the published Loaf authenticates the exact nominal.
+    pub(in crate::typechecker) fn restore_field_metadata_carrier<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
+        let name = surface_types::as_str(SurfaceTypeId::FieldInfo);
+        let mut names = names.filter(|candidate| {
+            super::split_canonical_public_library_type_name(candidate)
+                .is_some_and(|(_, path)| path.rsplit("::").next() == Some(name))
+        });
+        if let Some(first) = names.next()
+            && let Some((carrier, identity)) = self.checked_field_metadata_carrier()
+            && (first == carrier || names.any(|name| name == carrier))
+        {
+            self.type_info
+                .declarations
+                .body_ir_native_type_identities
+                .insert(carrier, identity);
+        }
+    }
+
+    /// Return the exact standard Loaf binding used by both fresh and reused field metadata results.
+    fn checked_field_metadata_carrier(&self) -> Option<(String, CanonicalSymbolId)> {
+        let surface = SurfaceTypeId::FieldInfo;
+        let name = surface_types::as_str(surface);
+        let module = surface_types::stdlib_module_path(surface)?
+            .split('.')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let identity = self.loaf_member_identity(&module, name)?;
+        let SymbolOrigin::Package { library, module_path } = &identity.origin else {
+            return None;
+        };
+        let path = module_path
+            .iter()
+            .map(String::as_str)
+            .chain([identity.declaration_name.as_str()])
+            .collect::<Vec<_>>();
+        let carrier = super::canonical_public_library_type_name(library, &path.join("::"));
+        Some((carrier, identity))
+    }
+
     /// Retain active native builtin owners once for opaque nominal storage and checked runtime operations, without
     /// changing legacy lookup. Active rusttype aliases retain their checked source owner for native enum contracts.
     /// Web placeholders use their checked surface binding and original Rust re-export;

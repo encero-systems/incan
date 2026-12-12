@@ -2,8 +2,8 @@
 
 use super::{
     BuiltinMethodId, CallArg, CanonicalSymbolId, CollectionTypeId, Expr, FieldInfo, ImplementationTypeParamInfo,
-    ResolvedType, SemanticSourceTargetKind, Span, Spanned, SurfaceTypeId, SymbolKind, SymbolOrigin, TraitId, Type,
-    TypeChecker, TypeInfo, ValueEnumGeneratedCall, collection_type_id, core_traits, errors, iterator_methods, list_ty,
+    ResolvedType, SemanticSourceTargetKind, Span, Spanned, SurfaceTypeId, SymbolKind, TraitId, Type, TypeChecker,
+    TypeInfo, ValueEnumGeneratedCall, collection_type_id, core_traits, errors, iterator_methods, list_ty,
     magic_methods, option_ty, stdlib, substitute_resolved_type, surface_types, trait_bounds, type_param_subst_map,
     union_ty,
 };
@@ -440,26 +440,12 @@ impl TypeChecker {
         }
     }
 
-    /// Retain the published metadata carrier selected by a generated reflection call, without requiring a source
-    /// import. The SDK declaration supplies its identity and field layout; no consumer recreates the record by its
-    /// spelling.
+    /// Type a generated reflection result with the SDK's retained carrier when the standard package is present.
     pub(super) fn reflection_metadata_type(&mut self) -> ResolvedType {
-        let name = surface_types::as_str(SurfaceTypeId::FieldInfo);
-        let module = vec![stdlib::STDLIB_ROOT.to_owned(), stdlib::STDLIB_REFLECTION.to_owned()];
-        if let Some(identity) = self.loaf_member_identity(&module, name) {
-            let SymbolOrigin::Package { library, module_path } = &identity.origin else {
-                return ResolvedType::FrozenList(Box::new(ResolvedType::Named(name.to_owned())));
-            };
-            let mut path = module_path.clone();
-            path.push(identity.declaration_name.clone());
-            let carrier = crate::typechecker::canonical_public_library_type_name(library, &path.join("::"));
-            self.type_info
-                .declarations
-                .body_ir_native_type_identities
-                .insert(carrier.clone(), identity);
-            return ResolvedType::FrozenList(Box::new(ResolvedType::Named(carrier)));
-        }
-        ResolvedType::FrozenList(Box::new(ResolvedType::Named(name.to_owned())))
+        let carrier = self
+            .retain_field_metadata_carrier()
+            .unwrap_or_else(|| surface_types::as_str(SurfaceTypeId::FieldInfo).to_owned());
+        ResolvedType::FrozenList(Box::new(ResolvedType::Named(carrier)))
     }
 
     /// Validate a reflection magic-method call.
