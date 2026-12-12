@@ -8,8 +8,8 @@ use incan_mir_plan_native::{
 };
 
 use super::{
-    AdmittedProduct, FRAME_LIST, PlanAdmissions, PlanModuleSelection, admitted_page, admitted_plan_page, read_admitted,
-    report_admitted, staged_page, staged_page_reads,
+    AdmittedProduct, FRAME_LIST, PlanAdmissions, PlanModuleSelection, SegmentRange, admitted_page, admitted_plan_page,
+    listed_frame, read_admitted, report_admitted, staged_page, staged_page_reads,
 };
 use crate::LoweringError;
 use crate::file_access;
@@ -593,6 +593,76 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                     .events
                     .is_empty()
             );
+            let _ = std::fs::remove_dir_all(&root);
+            Ok(())
+        },
+    },
+    SourceMutRow {
+        name: "an_equal_segment_stamp_without_freshness_does_not_lend_a_positioned_page",
+        source: "segment-same-stamp",
+        check: |_source, root| {
+            let module = "segment_same_stamp";
+            let page = PlanModuleValue {
+                module: module.into(),
+                functions: vec![PlanModuleFunction {
+                    identity: format!("pub::{module}::a"),
+                    symbol: format!("pub::{module}::a"),
+                    function: "a".into(),
+                    key: "ab".repeat(32),
+                    event: vec![6],
+                }],
+            };
+            let encoded = encode_plan_module(&page)?;
+            let segment = root.join("positioned.seg");
+            let path = root.join(format!("{}{}", hex::encode(module), POSITIONED_MODULE_PAGE));
+            file_access::write_file(&segment, &encoded)?;
+            list_frame(&path, &segment, 0, encoded.len(), &Sha256::digest(&encoded))?;
+            let products = root.to_string_lossy();
+            let original = admitted_page(Some(&products), module, Some("profile"));
+            assert!(original.current_positioned_bytes());
+
+            file_access::write_file(&segment, vec![0; encoded.len()])?;
+            let frame = listed_frame(&path).ok_or("missing frame")?;
+            let file = std::fs::File::open(&segment).map_err(|error| error.to_string())?;
+            // Model a clock that did not advance: the remembered stamp is exactly the one the rewrite reports.
+            if let Some(equal_stamp) = SegmentRange::observe(&frame, &file) {
+                original.resident().remember_segment(equal_stamp);
+            }
+            let replaced = admitted_page(Some(&products), module, Some("profile"));
+            assert!(Arc::ptr_eq(original.resident(), replaced.resident()));
+            assert!(!replaced.current_positioned_bytes());
+            let _ = std::fs::remove_dir_all(&root);
+            Ok(())
+        },
+    },
+    SourceMutRow {
+        name: "a_frame_list_replaced_with_the_same_length_and_mtime_is_read_again",
+        source: "list-same-mtime",
+        check: |_source, root| {
+            let page = root.join("before");
+            let replacement = root.join("after_");
+            let list = root.join(FRAME_LIST);
+            let segment = root.join("positioned.seg");
+            let digest = Sha256::digest(b"page bytes");
+            list_frame(&page, &segment, 0, 10, &digest)?;
+            assert!(listed_frame(&page).is_some());
+
+            let original = std::fs::metadata(&list).map_err(|error| error.to_string())?;
+            let modified = original.modified().map_err(|error| error.to_string())?;
+            let text = std::fs::read_to_string(&list).map_err(|error| error.to_string())?;
+            let text = text.replacen("before\t", "after_\t", 1);
+            file_access::write_file(&list, text)?;
+            let current = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&list)
+                .map_err(|error| error.to_string())?;
+            current.set_modified(modified).map_err(|error| error.to_string())?;
+            let current = current.metadata().map_err(|error| error.to_string())?;
+            assert_eq!(current.len(), original.len());
+            assert_eq!(current.modified().map_err(|error| error.to_string())?, modified);
+
+            assert!(listed_frame(&page).is_none());
+            assert!(listed_frame(&replacement).is_some());
             let _ = std::fs::remove_dir_all(&root);
             Ok(())
         },
