@@ -38,6 +38,7 @@ pub(crate) fn checked_comparison(body: &Body, statement: &Statement) -> Option<C
                 IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Bytes)
                     | IncanType::Named(_)
                     | IncanType::Generic { .. }
+                    | IncanType::Tuple(_)
                     | IncanType::TypeVar(_)
                     | IncanType::SelfType
                     | IncanType::Ref(_)
@@ -188,6 +189,14 @@ fn declare_closed_comparison(
             crate::operators::enum_comparison_declaration(frame.program, intrinsics, &left, operator, span)?
         {
             externals.push(declaration);
+        }
+        return Ok(());
+    }
+    if let Some((owned, reference)) = crate::operators::tuple_comparison_layout(&left) {
+        if crate::operators::tuple_comparison_layout(&right).is_some_and(|(other, _)| other == owned) {
+            externals.push(crate::operators::tuple_comparison_declaration(
+                owned, reference, operator, span,
+            ));
         }
         return Ok(());
     }

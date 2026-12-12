@@ -1006,24 +1006,32 @@ fn emit_tuple_comparison(
     span: &SourceSpan,
 ) -> Result<Operand, String> {
     let output = temporary(builder, PlanType::Bool, span);
-    instantiated_external_call(
-        builder,
-        ordering_path(operator),
-        vec![owned.clone(), owned],
-        vec![reference.clone(), reference],
-        PlanType::Bool,
-        operands,
-        output.clone(),
-        span,
-    )?;
+    let declaration = tuple_comparison_declaration(owned, reference, operator, span);
+    crate::calls::emit_instantiated_external(builder, declaration, operands, output.clone())?;
     if operator == BinOp::Ne {
         return Ok(negated_result(builder, output, span));
     }
     Ok(read_place(output, false, span))
 }
 
+/// Declare the native tuple comparison over two identical checked shared layouts.
+pub(crate) fn tuple_comparison_declaration(
+    owned: PlanType,
+    reference: PlanType,
+    operator: BinOp,
+    span: &SourceSpan,
+) -> ExternalFunction {
+    ExternalFunction {
+        path: ordering_path(operator).into(),
+        type_arguments: vec![owned.clone(), owned],
+        parameters: vec![reference.clone(), reference],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    }
+}
+
 /// Normalize tuple storage and its shared view while preserving every structural field carrier.
-fn tuple_comparison_layout(ty: &PlanType) -> Option<(PlanType, PlanType)> {
+pub(crate) fn tuple_comparison_layout(ty: &PlanType) -> Option<(PlanType, PlanType)> {
     match ty {
         PlanType::Tuple(fields) | PlanType::TupleRef(fields) | PlanType::TupleMutRef(fields) => {
             Some((PlanType::Tuple(fields.clone()), PlanType::TupleRef(fields.clone())))
