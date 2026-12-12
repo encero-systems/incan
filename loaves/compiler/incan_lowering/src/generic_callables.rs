@@ -1,8 +1,11 @@
 //! Owned callable storage at generic value parameters.
 
+use crate::function_frames::FrameSelection;
+use incan_mir_plan_native::EnumDeclaration;
 use incan_mir_plan_native::PlanType;
 use incan_semantics_core::IncanType;
-use incan_semantics_core::body_ir::{ArgumentBinding, ArgumentElement, Body, BoundArgument, Operand};
+use incan_semantics_core::body_ir::{ArgumentBinding, ArgumentElement, Body, BoundArgument, CallableParam, Operand};
+use internal_models_native::namespace_nominal_records::{CheckedOperandAccess, CheckedTextInput, NativeOperandFacts};
 
 use crate::frame::Builder;
 use crate::layout_types::native_source_type;
@@ -57,37 +60,90 @@ fn owned_slots_for_bindings(
             if bound.slot + receiver_slots != slot {
                 continue;
             }
-            match argument_storage(builder, &arguments[index + receiver_slots]) {
-                Some(PlanType::Closure(signature)) => {
-                    if parameter.mutable {
-                        return Err("unsupported Body IR mutable generic callable storage".into());
-                    }
-                    let expected = native_source_type(
-                        builder.constructors(),
-                        builder.nominals(),
-                        builder.enums(),
-                        &builder.unions,
-                        &closed.params[slot].ty,
-                        &builder.intrinsics,
-                        "",
-                    )?;
-                    if !matches!(
-                        &expected,
-                        PlanType::FunctionPointer(checked) | PlanType::Closure(checked) if checked == signature
-                    ) {
-                        return Err("unsupported Body IR generic callable signature mismatch".into());
-                    }
-                    owned.push(plan_index(slot));
-                }
-                Some(PlanType::ClosureRef(_)) => {
-                    return Err("unsupported Body IR borrowed generic callable storage".into());
-                }
-                _ => {}
+            let storage = argument_storage(builder, &arguments[index + receiver_slots]);
+            if owns_callable_value(parameter, storage, || {
+                native_source_type(
+                    builder.constructors(),
+                    builder.nominals(),
+                    builder.enums(),
+                    &builder.unions,
+                    &closed.params[slot].ty,
+                    &builder.intrinsics,
+                    "",
+                )
+            })? {
+                owned.push(plan_index(slot));
             }
         }
     }
     validate_uniform_storage(original, &owned)?;
     Ok(owned)
+}
+
+/// Use the same generic function-value storage contract before a checked method instance is issued.
+pub(crate) fn declared_owned_callable_slots(
+    frame: &FrameSelection<'_>,
+    method: &Body,
+    arguments: &[IncanType],
+    inputs: &[NativeOperandFacts],
+    intrinsics: &[EnumDeclaration],
+) -> Result<Vec<i64>, String> {
+    let mut owned = Vec::new();
+    for input in inputs {
+        let parameter = method
+            .params
+            .get(input.parameter)
+            .ok_or("checked generic method lost its input slot")?;
+        if !matches!(parameter.ty, IncanType::TypeVar(_))
+            || !input.fields.is_empty()
+            || input.access != CheckedOperandAccess::Direct
+        {
+            continue;
+        }
+        let CheckedTextInput::Local { slot, .. } = input.value else {
+            continue;
+        };
+        let observed = crate::frame_collection_uses::selected_field_type(frame, slot, &[], intrinsics)?;
+        if owns_callable_value(parameter, Some(&observed), || {
+            let typed = crate::type_parameters::instantiate_declaration_parameter(method, parameter, arguments)?;
+            native_source_type(
+                &frame.program.constructors,
+                &frame.program.nominals,
+                &frame.program.enums,
+                frame.unions,
+                &typed.ty,
+                intrinsics,
+                "",
+            )
+        })? {
+            owned.push(plan_index(input.parameter));
+        }
+    }
+    owned.sort_unstable();
+    validate_uniform_storage(method, &owned)?;
+    Ok(owned)
+}
+
+/// Validate an owned callable argument against its closed parameter before choosing the storage binding.
+fn owns_callable_value(
+    parameter: &CallableParam,
+    storage: Option<&PlanType>,
+    closed: impl FnOnce() -> Result<PlanType, String>,
+) -> Result<bool, String> {
+    match storage {
+        Some(PlanType::Closure(signature)) => {
+            if parameter.mutable {
+                return Err("unsupported Body IR mutable generic callable storage".into());
+            }
+            if !matches!(&closed()?, PlanType::FunctionPointer(checked) | PlanType::Closure(checked) if checked == signature)
+            {
+                return Err("unsupported Body IR generic callable signature mismatch".into());
+            }
+            Ok(true)
+        }
+        Some(PlanType::ClosureRef(_)) => Err("unsupported Body IR borrowed generic callable storage".into()),
+        _ => Ok(false),
+    }
 }
 
 /// Refuse one generic type variable used at incompatible callable ABIs or an unevaluated default.

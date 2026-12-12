@@ -23,20 +23,35 @@ use crate::nominal_frames::ClosedCallable;
 use crate::options::retain_instance_carriers;
 use crate::plan_product_inputs::native_executable_input;
 use crate::program_context::ProgramContext;
-use crate::type_parameters::{Instance, instantiate_declaration};
+use crate::type_parameters::{Instance, callable_storage_arguments, instantiate_declaration};
 
 /// A checked template's closed declaration and the exact slot that supplies its executable.
 pub(super) struct ClosedInstanceFrame {
     template: usize,
-    arguments: Arc<[IncanType]>,
+    application: InstanceApplication,
+    storage_arguments: Option<Vec<IncanType>>,
     body: Body,
     pub(super) declaration: FrameDeclaration,
+}
+
+/// The complete generic application key shared by frame placement and executable admission.
+#[derive(Clone)]
+struct InstanceApplication {
+    arguments: Arc<[IncanType]>,
+    owned_callable_slots: Arc<[i64]>,
+}
+
+impl InstanceApplication {
+    /// Require the declared concrete types and callable storage together.
+    fn matches(&self, arguments: &[IncanType], owned_callable_slots: &[i64]) -> bool {
+        self.arguments.as_ref() == arguments && self.owned_callable_slots.as_ref() == owned_callable_slots
+    }
 }
 
 /// Stable instance authority, including applications whose executable has already been claimed.
 #[derive(Default)]
 pub(super) struct DeclaredInstances {
-    applications: BTreeMap<usize, Vec<Arc<[IncanType]>>>,
+    applications: BTreeMap<usize, Vec<InstanceApplication>>,
     guarded_methods: BTreeSet<usize>,
 }
 
@@ -48,13 +63,14 @@ impl DeclaredInstances {
 
     /// Validate the complete checked template shape and storage role, independently of native symbol spelling.
     pub(super) fn contains(&self, module: &BodyIrModule, program: &ProgramContext, request: &Instance) -> bool {
-        if request.original_callable || !request.owned_callable_slots.is_empty() {
+        if request.original_callable {
             return false;
         }
         let Some(identity) = &request.body.canonical else {
             return false;
         };
         if request.arguments.is_empty()
+            && request.owned_callable_slots.is_empty()
             && program.body_indices.positions(identity).iter().any(|position| {
                 self.guarded_methods.contains(position)
                     && module.bodies.get(*position).is_some_and(|body| {
@@ -73,10 +89,11 @@ impl DeclaredInstances {
                 && request.body.locals == template.locals
                 && request.body.nominal_instantiation == template.nominal_instantiation
                 && request.body.trait_default_instantiation == template.trait_default_instantiation
-                && self
-                    .applications
-                    .get(position)
-                    .is_some_and(|arguments| arguments.iter().any(|entry| entry.as_ref() == request.arguments))
+                && self.applications.get(position).is_some_and(|arguments| {
+                    arguments
+                        .iter()
+                        .any(|entry| entry.matches(&request.arguments, &request.owned_callable_slots))
+                })
         })
     }
 
@@ -128,6 +145,7 @@ impl PreparedOrdinaryFrames {
             self.declare_instance(
                 template,
                 callable.arguments,
+                Vec::new(),
                 source,
                 locations[source].shared(),
                 &sources[source],
@@ -146,6 +164,7 @@ impl PreparedOrdinaryFrames {
         &mut self,
         template: usize,
         arguments: Vec<IncanType>,
+        owned_callable_slots: Vec<i64>,
         source: usize,
         line_starts: Arc<[i64]>,
         source_text: &str,
@@ -154,17 +173,25 @@ impl PreparedOrdinaryFrames {
         positions: &mut BTreeMap<Arc<str>, usize>,
         pending: &mut Vec<PendingFrame>,
     ) -> Result<(), String> {
-        if self
-            .instances
-            .applications
-            .get(&template)
-            .is_some_and(|applications| applications.iter().any(|admitted| admitted.as_ref() == arguments))
-        {
+        if self.instances.applications.get(&template).is_some_and(|applications| {
+            applications
+                .iter()
+                .any(|admitted| admitted.matches(&arguments, &owned_callable_slots))
+        }) {
             return Ok(());
         }
         let declaration = &self.context.bodies[template];
-        let arguments: Arc<[_]> = arguments.into();
-        let body = instantiate_declaration(declaration, &arguments, &[])?;
+        let application = InstanceApplication {
+            arguments: arguments.into(),
+            owned_callable_slots: owned_callable_slots.into(),
+        };
+        let arguments = application.arguments.as_ref();
+        let owned_callable_slots = application.owned_callable_slots.as_ref();
+        let body = instantiate_declaration(declaration, arguments, owned_callable_slots)?;
+        let storage_arguments = (!owned_callable_slots.is_empty())
+            .then(|| callable_storage_arguments(declaration, arguments, owned_callable_slots))
+            .transpose()?;
+        let storage = storage_arguments.as_deref().unwrap_or(arguments);
         let file = &self.files[source];
         retain_instance_carriers(
             &self.program.constructors,
@@ -176,12 +203,12 @@ impl PreparedOrdinaryFrames {
             &self.program.recorded,
             CheckedBodyRole::Callable,
         )?;
-        let selection = self.instance_selection(&body, &arguments, source);
+        let selection = self.instance_selection(&body, storage, source);
         let mut placed = selection.declare(line_starts, &self.intrinsics).map_err(String::from)?;
-        let abi = InstanceSignature::new(templates, constructors, declaration, &arguments)?.place(
+        let abi = InstanceSignature::new(templates, constructors, declaration, arguments)?.place(
             &self.program,
             &self.context,
-            (declaration, &arguments),
+            (declaration, arguments),
             &self.unions,
             &self.intrinsics,
         )?;
@@ -205,12 +232,13 @@ impl PreparedOrdinaryFrames {
             .applications
             .entry(template)
             .or_default()
-            .push(Arc::clone(&arguments));
+            .push(application.clone());
         let helpers = placed.take_lifted_declarations();
         let owner = pending.len();
         let instance = ClosedInstanceFrame {
             template,
-            arguments,
+            application,
+            storage_arguments,
             body,
             declaration: placed,
         };
@@ -267,14 +295,20 @@ impl ClosedInstanceFrame {
         else {
             return Ok(None);
         };
-        let digest = semantic_digest(&(
+        let input = (
             "incan.checked-native-instance/2",
             &template.canonical,
             input,
-            &*self.arguments,
+            self.application.arguments.as_ref(),
             &prepared.files[source],
             prepared.program.overflow_checks,
-        ))
+        );
+        let slots = self.application.owned_callable_slots.as_ref();
+        let digest = if slots.is_empty() {
+            semantic_digest(&input)
+        } else {
+            semantic_digest(&("incan.checked-native-instance/3", input, slots))
+        }
         .map_err(|why| why.to_string())?;
         Ok(Some(digest))
     }
@@ -283,7 +317,8 @@ impl ClosedInstanceFrame {
     pub(super) fn lower(self, prepared: &PreparedOrdinaryFrames, source: usize) -> Result<LoweredFrame, LoweringError> {
         let Self {
             template,
-            arguments,
+            application,
+            storage_arguments,
             mut body,
             declaration,
         } = self;
@@ -297,7 +332,8 @@ impl ClosedInstanceFrame {
             body.scopes.clone_from(&authored.scopes);
             body.panic_facts.clone_from(&authored.panic_facts);
         }
-        let selected = prepared.instance_selection(&body, &arguments, source);
+        let arguments = storage_arguments.as_deref().unwrap_or(application.arguments.as_ref());
+        let selected = prepared.instance_selection(&body, arguments, source);
         let file = selected.file;
         selected
             .with_declaration(&prepared.intrinsics, Ok(declaration))

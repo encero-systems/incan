@@ -14,7 +14,7 @@ impl FrameSelection<'_> {
         &self,
         call: &NativeCallFacts,
         target: usize,
-        arguments: &[IncanType],
+        (arguments, owned_callable_slots): (&[IncanType], &[i64]),
         intrinsics: &[EnumDeclaration],
         native_owner: &str,
         span: &SourceSpan,
@@ -27,7 +27,7 @@ impl FrameSelection<'_> {
             std::borrow::Cow::Owned(crate::type_parameters::instantiate_declaration(
                 template,
                 arguments,
-                &[],
+                owned_callable_slots,
             )?)
         };
         let (captures, output) = crate::async_::source_future_storage(

@@ -49,6 +49,7 @@ impl PreparedOrdinaryFrames {
                     self.declare_instance(
                         position,
                         request.arguments,
+                        request.owned_callable_slots,
                         source,
                         locations[source].shared(),
                         &sources[source],

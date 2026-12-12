@@ -5,6 +5,7 @@ use incan_semantics_core::IncanType;
 use internal_models_native::namespace_nominal_records::NativeCallFacts;
 
 use crate::call_arguments::declare_call_parameter_type;
+use crate::frame_call_types::close_arguments;
 use crate::frame_collection_uses::selected_field_type;
 use crate::frame_native_operands::declare_retained_operand;
 use crate::function_frames::FrameSelection;
@@ -31,20 +32,14 @@ pub(crate) fn selected_implementation(
     )
 }
 
-/// Resolve the written method binder and trait argument types in their caller's scope.
-pub(crate) fn close_arguments(frame: &FrameSelection<'_>, arguments: &[IncanType]) -> Result<Vec<IncanType>, String> {
-    crate::traits::close_trait_dispatch_arguments(&frame.body.trait_default_instantiation, arguments.to_vec())
-        .iter()
-        .map(|ty| crate::type_parameters::substitute(ty, &frame.body.type_parameters, frame.type_arguments))
-        .collect()
-}
-
 /// One retained method instance required by a reached checked call.
 pub(crate) struct CheckedMethodRequest {
     /// Position of the receiver-specialized declaration in the prepared module.
     pub(crate) position: usize,
     /// Exact arguments of the remaining method binders.
     pub(crate) arguments: Vec<IncanType>,
+    /// Generic input slots that own their selected callable values.
+    pub(crate) owned_callable_slots: Vec<i64>,
 }
 
 /// Identify the selected retained declaration and close its remaining method arguments in the caller's scope.
@@ -60,7 +55,25 @@ pub(crate) fn selected_method_request(
     };
     let arguments = close_arguments(frame, &call.arguments)?;
     let method = &frame.module.bodies[position];
-    Ok((method.type_parameters.len() == arguments.len()).then_some(CheckedMethodRequest { position, arguments }))
+    if method.type_parameters.len() != arguments.len() {
+        return Ok(None);
+    }
+    let owned_callable_slots = if arguments.is_empty() {
+        Vec::new()
+    } else {
+        crate::generic_callables::declared_owned_callable_slots(
+            frame,
+            method,
+            &arguments,
+            call.ordinary_operands(),
+            intrinsics,
+        )?
+    };
+    Ok(Some(CheckedMethodRequest {
+        position,
+        arguments,
+        owned_callable_slots,
+    }))
 }
 
 /// Settle ordinary argument storage only after the checked receiver selects an exact source method.
@@ -77,11 +90,13 @@ pub(crate) fn declare_method_operands(
     let arguments = &selected.arguments;
     declare_indexed_receiver(frame, call, owner, intrinsics, span, externals, effects)?;
     if !arguments.is_empty() {
+        let storage =
+            crate::type_parameters::callable_storage_arguments(method, arguments, &selected.owned_callable_slots)?;
         crate::frame_generic_arguments::declare_bound_operands(
             frame,
             method,
             call.ordinary_operands(),
-            arguments,
+            &storage,
             intrinsics,
             span,
             externals,

@@ -799,8 +799,9 @@ impl FrameSelection<'_> {
             && let Some(target) = self.program.body_indices.unique(&call.target)
             && self.module.bodies[target].is_async
         {
-            let arguments = crate::frame_method_arguments::close_arguments(self, &call.arguments)?;
-            let constructor = self.declare_source_future(call, target, &arguments, intrinsics, native_owner, &span)?;
+            let arguments = crate::frame_call_types::close_arguments(self, &call.arguments)?;
+            let constructor =
+                self.declare_source_future(call, target, (&arguments, &[]), intrinsics, native_owner, &span)?;
             dependencies.guarded_helpers.extend(constructor);
         }
         if !call.operands.is_empty()
@@ -867,7 +868,7 @@ impl FrameSelection<'_> {
                 let constructor = self.declare_source_future(
                     call,
                     method.position,
-                    &method.arguments,
+                    (&method.arguments, &method.owned_callable_slots),
                     intrinsics,
                     native_owner,
                     &span,
@@ -1016,7 +1017,13 @@ impl FrameSelection<'_> {
             };
         }
         let binders = (&self.body.type_parameters[..], self.type_arguments);
-        let close = |ty: &IncanType| substitute(ty, binders.0, binders.1);
+        let close = |ty: &IncanType| {
+            substitute(
+                &crate::frame_call_types::owner_scoped_type(self, ty),
+                binders.0,
+                binders.1,
+            )
+        };
         let arguments = call.arguments.iter().map(close).collect::<Result<Vec<_>, _>>()?;
         let result = call
             .result
@@ -1058,7 +1065,15 @@ impl FrameSelection<'_> {
                 self.file,
             )
         };
-        let declared_type = |ty: &IncanType| crate::calls::delegated_type(ty, binders, intrinsics, true, resolve);
+        let declared_type = |ty: &IncanType| {
+            crate::calls::delegated_type(
+                &crate::frame_call_types::owner_scoped_type(self, ty),
+                binders,
+                intrinsics,
+                true,
+                resolve,
+            )
+        };
         let return_type = declared_type(&declaration.return_type)?;
         let parameters = declaration
             .parameters
@@ -1231,6 +1246,7 @@ impl FrameSelection<'_> {
                         .push(crate::frame_method_arguments::CheckedMethodRequest {
                             position: method.position,
                             arguments: Vec::new(),
+                            owned_callable_slots: Vec::new(),
                         });
                 }
                 dependencies

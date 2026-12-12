@@ -86,8 +86,14 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    mut value: bytes = b\"\"\n    if enabled:\n        value = b\"ok\"\n    return len(value)\n",
         "pub model GenericReader:\n    pub tag: int\n",
         "    pub def read[T](self, value: T) -> T:\n        return value\n",
+        "    pub def keep[Callback](self, callback: Callback) -> Callback:\n",
+        "        return callback\n",
         "pub def apply_generic_reader(reader: GenericReader, value: u16) -> u16:\n",
         "    return reader.read[u16](value)\n",
+        "pub def captured_generic_reader(reader: GenericReader, offset: int) -> int:\n",
+        "    transform: Callable[int, int] = (value) => value + offset\n",
+        "    selected = reader.keep(transform)\n",
+        "    return selected(3)\n",
         "pub def fraction_power(base: float, exponent: int) -> float:\n    return base ** exponent\n\n",
         "pub def spread_list(values: List[int]) -> List[int]:\n    return [1, *values, 2]\n\n",
         "pub def spread_set(values: List[int]) -> Set[int]:\n    return set(values)\n\n",
@@ -363,6 +369,17 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         .find(|function| function.span.line == generic_line && function.return_type == PlanType::U16)
         .ok_or("positioned fixture did not close the generic method")?;
     assert!(checked.owners().any(|owner| owner == generic_method.name));
+    let callable_line = SOURCE
+        .lines()
+        .position(|line| line.contains("pub def keep[Callback]"))
+        .ok_or("fixture has no generic callable input method")?;
+    let callable_line = i64::try_from(callable_line)? + 1;
+    let callable_method = placed
+        .functions
+        .iter()
+        .find(|function| function.span.line == callable_line && matches!(function.return_type, PlanType::Closure(_)))
+        .ok_or("positioned fixture did not close the owned callable method")?;
+    assert!(checked.owners().any(|owner| owner == callable_method.name));
     for path in [
         "[]::len",
         "[]::to_vec",
@@ -640,7 +657,11 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         .iter()
         .filter(|function| function.name.starts_with("__incan_closure_"))
         .collect::<Vec<_>>();
-    assert_eq!(helpers.len(), 4, "expected two checked evaluator and constructor pairs");
+    assert_eq!(
+        helpers.len(),
+        6,
+        "expected three checked evaluator and constructor pairs"
+    );
     for helper in helpers {
         assert!(
             checked.owners().any(|owner| owner == helper.name),

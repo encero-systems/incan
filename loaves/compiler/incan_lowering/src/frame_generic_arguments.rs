@@ -7,8 +7,7 @@ use internal_models_native::namespace_nominal_records::{NativeCallFacts, NativeO
 use crate::call_arguments::declare_instantiated_parameter_type;
 use crate::frame_native_operands::declare_retained_operand;
 use crate::function_frames::FrameSelection;
-use crate::traits::close_trait_dispatch_arguments;
-use crate::type_parameters::{instantiated_signature_result, substitute};
+use crate::type_parameters::instantiated_signature_result;
 
 /// Determine the bound operand types once before the closed callable is available for MIR demand.
 pub(crate) fn declare_generic_source_operands(
@@ -20,11 +19,7 @@ pub(crate) fn declare_generic_source_operands(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
 ) -> Result<(), String> {
-    let written = close_trait_dispatch_arguments(&frame.body.trait_default_instantiation, call.arguments.clone());
-    let bound = written
-        .iter()
-        .map(|argument| substitute(argument, &frame.body.type_parameters, frame.type_arguments))
-        .collect::<Result<Vec<_>, _>>()?;
+    let bound = crate::frame_call_types::close_arguments(frame, &call.arguments)?;
     declare_bound_operands(
         frame,
         callee,
