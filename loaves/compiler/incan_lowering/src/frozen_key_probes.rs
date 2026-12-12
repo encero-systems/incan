@@ -1,6 +1,7 @@
 //! Borrowed membership and dictionary probes over baked collection storage.
 
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
+use incan_mir_plan_native::frozen_keys::key_is_indexed;
 use incan_mir_plan_native::{
     Constant, Function, Local, Operand, OperandKind, Parameter, Place, PlanType, RvalueKind, SourceSpan,
     TerminatorKind, UnaryOp, assign as plan_assign, place as plan_place,
@@ -17,7 +18,7 @@ use crate::generator_expressions::step_pointer;
 use crate::layout_types::shared_receiver_type;
 use crate::list_methods::{argument_value, call_destination};
 use crate::list_values::collection_read_storage;
-use crate::operand_borrows::borrow_text_operand;
+use crate::operand_borrows::borrow_str_operand;
 use crate::sequence_builtins::argument_type;
 use crate::statements::finish_return;
 use crate::static_observations::borrow_observed_place;
@@ -90,21 +91,30 @@ pub(crate) fn frozen_sequence_contains(
     else {
         return Ok(false);
     };
-    let (text, exact, different) = match collections::from_str(&name) {
+    let kind = collections::from_str(&name);
+    if !matches!(kind, Some(CollectionTypeId::FrozenList | CollectionTypeId::FrozenSet)) {
+        return Ok(false);
+    }
+    let ([storage], Some(source)) = (fields.as_slice(), arguments[1].as_one()) else {
+        return Err("unsupported Body IR frozen membership shape".into());
+    };
+    let (text, exact, different) = match kind {
         Some(CollectionTypeId::FrozenList) => (
-            "incan_std_primitives::frozen::frozen_list_contains_text",
+            "incan_std_primitives::frozen::frozen_list_contains_str",
             "incan_native_runtime::frozen_list_contains",
             "incan_native_runtime::frozen_list_contains_by",
         ),
+        Some(CollectionTypeId::FrozenSet) if key_is_indexed(storage) => (
+            "incan_std_primitives::frozen::frozen_set_contains_str",
+            "incan_native_runtime::frozen_set_indexed_contains",
+            "incan_native_runtime::frozen_set_indexed_contains_by",
+        ),
         Some(CollectionTypeId::FrozenSet) => (
-            "incan_std_primitives::frozen::frozen_set_contains_text",
+            "incan_std_primitives::frozen::frozen_set_contains_str",
             "incan_native_runtime::frozen_set_contains",
             "incan_native_runtime::frozen_set_contains_by",
         ),
-        _ => return Ok(false),
-    };
-    let ([storage], Some(source)) = (fields.as_slice(), arguments[1].as_one()) else {
-        return Err("unsupported Body IR frozen membership shape".into());
+        _ => return Err("unsupported Body IR frozen membership kind".into()),
     };
     let (OperandKind::Copy(receiver) | OperandKind::Move(receiver)) = argument_value(builder, arguments, 0, span)?.kind
     else {
@@ -113,10 +123,10 @@ pub(crate) fn frozen_sequence_contains(
     let output = call_destination(builder, destination, PlanType::Bool, span)?;
     if matches!(storage, PlanType::StaticText | PlanType::FrozenStr) {
         let receiver = collection_read_storage(builder, receiver, span)?;
-        let probe = borrow_text_operand(builder, source, span)?;
+        let probe = borrow_str_operand(builder, source, span)?;
         let parameters = vec![
             PlanType::FrozenCollection(name, vec![storage.clone()]),
-            PlanType::StringRef,
+            PlanType::StrRef,
         ];
         instantiated_external_call(
             builder,
@@ -164,15 +174,12 @@ pub(crate) fn borrow_dictionary_value(
 ) -> Result<Place, String> {
     let value = &fields[1];
     let output = temporary(builder, shared_receiver_type(value.clone())?, span);
-    run_probe(
-        builder,
-        "incan_native_runtime::borrow_frozen_dict_by",
-        receiver,
-        fields,
-        probe,
-        output.clone(),
-        span,
-    )?;
+    let path = if key_is_indexed(&fields[0]) {
+        "incan_native_runtime::borrow_indexed_frozen_dict_by"
+    } else {
+        "incan_native_runtime::borrow_frozen_dict_by"
+    };
+    run_probe(builder, path, receiver, fields, probe, output.clone(), span)?;
     dereferenced_place(&output, value.clone(), span)
 }
 
@@ -185,15 +192,12 @@ pub(crate) fn contains_dictionary_key(
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    run_probe(
-        builder,
-        "incan_native_runtime::frozen_dict_contains_by",
-        receiver,
-        fields,
-        probe,
-        output,
-        span,
-    )
+    let path = if key_is_indexed(&fields[0]) {
+        "incan_native_runtime::frozen_dict_indexed_contains_by"
+    } else {
+        "incan_native_runtime::frozen_dict_contains_by"
+    };
+    run_probe(builder, path, receiver, fields, probe, output, span)
 }
 
 /// Connect a borrowed lookup to a predicate over the baked and observed layouts.

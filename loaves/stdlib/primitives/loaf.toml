@@ -13,6 +13,7 @@ edition = "2024"
 root = "rust"
 
 [dependencies]
+incan_frozen_index = { loaf = "incan_frozen_index", path = "../../kernel/incan_frozen_index" }
 crc32fast = { loaf = "crates-io/crc32fast", version = "1", features = [], default-features = true }
 hmac = { loaf = "crates-io/hmac", version = "0.12", features = ["reset"], default-features = true }
 incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }

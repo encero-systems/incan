@@ -124,16 +124,23 @@ impl TypeChecker {
             &method.signature,
             &native_parameters,
         );
+        let signature_loans = Self::native_signature_loan_identities_with_owner(
+            &method.signature,
+            |name| {
+                native_parameters
+                    .iter()
+                    .zip(&type_arguments)
+                    .find(|(parameter, _)| parameter.as_str() == name)
+                    .is_some_and(|(_, argument)| self.type_holds_native_signature_loan(argument))
+            },
+            method.impl_self_type.as_deref(),
+        );
         self.type_info.rust.checked_calls.insert(
             span,
             crate::typechecker::type_info::RustCheckedCall {
                 storage: None,
                 source_type_parameters: self.native_call_type_parameters(),
-                signature_loans: Self::native_signature_loan_identities_with_owner(
-                    &method.signature,
-                    &native_parameters,
-                    method.impl_self_type.as_deref(),
-                ),
+                signature_loans,
                 receiver_adjustments: Vec::new(),
                 path: format!("{callee_owner}::{}", method.name),
                 type_arguments,
