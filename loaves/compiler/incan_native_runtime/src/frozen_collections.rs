@@ -74,6 +74,21 @@ pub fn frozen_dict_length_ref<K: 'static, V: 'static>(value: &FrozenDict<K, V>) 
     int_length(value.len())
 }
 
+/// Lend one visited list element directly from its static slice.
+pub fn frozen_list_item<T: 'static>(value: &FrozenList<T>, position: i64) -> &'static T {
+    list_get(value.as_slice(), position)
+}
+
+/// Lend one visited set element directly from its static slice.
+pub fn frozen_set_item<T: 'static>(value: &FrozenSet<T>, position: i64) -> &'static T {
+    list_get(value.as_slice(), position)
+}
+
+/// Lend the visited dictionary key in declaration order without touching its value.
+pub fn frozen_dict_key<K: 'static, V: 'static>(value: &FrozenDict<K, V>, position: i64) -> &'static K {
+    &list_get(value.as_slice(), position).0
+}
+
 /// Owned elements in baked order through their Clone implementations.
 pub fn frozen_list_items<T: Clone + 'static>(value: FrozenList<T>) -> Vec<T> {
     value.as_slice().to_vec()

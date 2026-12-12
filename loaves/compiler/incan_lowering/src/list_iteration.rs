@@ -27,8 +27,10 @@ use crate::frozen_key_probes::{
 use crate::frozen_plan::{frozen_collection_literal, frozen_read_type};
 use crate::generators::{generator_collect, generator_next, generator_shape};
 use crate::hashed_collections::iterable_call;
-use crate::layout_types::collection_leaf;
-use crate::list_methods::{argument_value, call_destination, materialized_receiver, shared_receiver_place};
+use crate::layout_types::{collection_leaf, shared_receiver_type};
+use crate::list_methods::{
+    argument_value, call_destination, frozen_length, materialized_receiver, shared_receiver_place,
+};
 use crate::list_values::{collection_read_storage, list_base_place, list_borrow, owned_slice_element, value_operand};
 use crate::lists::{
     exclusive_reference, is_builtin_iteration, is_list, is_mutable_list_reference, list_element, list_shape,
@@ -397,8 +399,8 @@ pub fn set_constructor_source(
     }
 }
 
-/// Start a fresh cursor for a constant's immutable snapshot without inventing a mutable source place.
-fn initialize_frozen_iterator(builder: &mut Builder, iterator: &Place, span: &SourceSpan) {
+/// Start a fresh cursor at the first element of the selected iterable storage.
+fn initialize_cursor(builder: &mut Builder, iterator: &Place, span: &SourceSpan) {
     let cursor = temporary(builder, PlanType::Int, span);
     builder.emit(plan_assign(
         cursor.clone(),
@@ -413,7 +415,7 @@ fn initialize_list_iterator(builder: &mut Builder, iterator: &Place, source: &So
     if let SourceOperand::Place(read) = source
         && (read.fact == OwnershipFact::Borrow || read.fact == OwnershipFact::MutBorrow)
     {
-        initialize_frozen_iterator(builder, iterator, span);
+        initialize_cursor(builder, iterator, span);
     }
 }
 
@@ -456,13 +458,11 @@ pub fn list_next(
     let element = match (list_shape(&ty), slice_element(&ty)) {
         (Some((leaf, depth)), _) => list_element(&leaf, depth),
         (None, Some(element)) => element,
-        (None, None) => {
-            let mut arguments = collection_arguments(&ty);
-            if arguments.is_empty() {
-                return Err("unsupported Body IR noncollection IterNext".into());
-            }
-            arguments.swap_remove(0)
+        (None, None) => match &ty {
+            PlanType::FrozenCollection(_, arguments) => arguments.first().cloned(),
+            _ => collection_arguments(&ty).into_iter().next(),
         }
+        .ok_or("unsupported Body IR noncollection IterNext")?,
     };
     let cursor = builder
         .iterators
@@ -509,6 +509,10 @@ fn poll_cursor(
     let length = temporary(builder, PlanType::Int, span);
     if let Some((view, element)) = slice_view(builder, receiver, span) {
         slice_length(builder, view, &element, length.clone(), span)?;
+    } else if let PlanType::FrozenCollection(name, elements) = ty {
+        let value = borrow_frozen_receiver(builder, receiver.clone(), span)?;
+        let reference = value_type(builder, &value)?;
+        frozen_length(builder, name, elements.clone(), reference, value, length.clone(), span)?;
     } else {
         let reference = list_borrow(builder, receiver.clone(), false, span)?;
         iterable_call(
@@ -555,6 +559,9 @@ fn bind_item(
     position: Operand,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    if let PlanType::FrozenCollection(name, elements) = ty {
+        return bind_frozen_item(builder, receiver, name, elements, target, element, position, span);
+    }
     if is_list(ty) && is_mutable_list_reference(ty) {
         return in_place_item(builder, receiver, &target, element, position, span);
     }
@@ -614,6 +621,74 @@ fn bind_item(
             builder.owned.push(target.local);
         }
     }
+    Ok(())
+}
+
+/// Lend just the visited frozen element and materialize it only when the loop item requires ownership.
+#[allow(clippy::too_many_arguments)] // The frozen carrier, the selected element and the cursor position.
+fn bind_frozen_item(
+    builder: &mut Builder,
+    receiver: Place,
+    name: &str,
+    elements: &[PlanType],
+    target: Place,
+    element: PlanType,
+    position: Operand,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let path = match collections::from_str(name) {
+        Some(CollectionTypeId::FrozenList) => "incan_native_runtime::frozen_list_item",
+        Some(CollectionTypeId::FrozenSet) => "incan_native_runtime::frozen_set_item",
+        Some(CollectionTypeId::FrozenDict) => "incan_native_runtime::frozen_dict_key",
+        _ => return Err("unsupported Body IR frozen loop kind".into()),
+    };
+    let receiver = borrow_frozen_receiver(builder, receiver, span)?;
+    let receiver_type = value_type(builder, &receiver)?;
+    let reference = shared_receiver_type(element.clone())?;
+    let item = temporary(builder, reference.clone(), span);
+    instantiated_external_call(
+        builder,
+        path,
+        elements.to_vec(),
+        vec![receiver_type, PlanType::Int],
+        reference.clone(),
+        vec![receiver, position],
+        item.clone(),
+        span,
+    )?;
+    let target_type = place_type(&builder.locals, &target);
+    drop_owned(builder, target.local, span);
+    if target_type == reference {
+        builder.emit(plan_assign(
+            target,
+            RvalueKind::Use(read_place(item, false, span)),
+            span,
+        ));
+        return Ok(());
+    }
+    let selected = Place {
+        local: item.local,
+        projection: Projection::Deref(element),
+        span: span.clone(),
+    };
+    let raw = owned_slice_element(builder, selected, span)?;
+    let owned = own_frozen_read(builder, raw, span)?;
+    let actual = place_type(&builder.locals, &owned);
+    if target_type == PlanType::StringRef && actual == PlanType::String {
+        builder.locals[table_position(target.local)].ty = PlanType::String;
+    } else if actual != target_type {
+        return Err(format!(
+            "unsupported Body IR frozen loop item {actual:?} as {target_type:?}"
+        ));
+    }
+    let move_item = snapshot_owns(&actual);
+    forget_owned(builder, owned.local);
+    if move_item {
+        builder.owned.push(target.local);
+        borrow_iteration_item(builder, target.local);
+    }
+    let output = read_place(owned, move_item, span);
+    builder.emit(plan_assign(target, RvalueKind::Use(output), span));
     Ok(())
 }
 
@@ -723,7 +798,7 @@ fn in_place_item(
     Ok(())
 }
 
-/// Materialize the explicit builtin iterator's live list view and initialize its cursor once.
+/// Materialize the explicit builtin iterator's live collection view and initialize its cursor once.
 ///
 /// The view is shared, unless the loop changes its items in place: then Body IR borrows the list exclusively and each
 /// item becomes an exclusive reference to its element (see `in_place_item`).
@@ -739,10 +814,8 @@ pub fn iterator_assignment(
     let read = match value {
         SourceOperand::Constant(constant @ SourceConstant::FrozenAggregate(..)) => {
             let frozen = frozen_collection_literal(builder, constant, span)?;
-            let snapshot = frozen_list_snapshot(builder, frozen, span)?;
-            let reference = list_borrow(builder, snapshot, false, span)?;
-            builder.emit(plan_assign(destination.clone(), RvalueKind::Use(reference), span));
-            initialize_frozen_iterator(builder, &destination, span);
+            builder.emit(plan_assign(destination.clone(), RvalueKind::Use(frozen), span));
+            initialize_cursor(builder, &destination, span);
             return Ok(());
         }
         SourceOperand::Constant(_) => return Err("unsupported Body IR list iterator constant".into()),
@@ -753,7 +826,7 @@ pub fn iterator_assignment(
         OwnershipFact::MutBorrow => true,
         _ => return Err("unsupported Body IR list iterator initialization ownership".into()),
     };
-    let mut root = iteration_root(builder, &read.place, exclusive, span)?;
+    let root = iteration_root(builder, &read.place, exclusive, span)?;
     // A lent slice is the cursor's view itself; its elements cannot change in place.
     if let Some((view, _)) = slice_view(builder, &root, span) {
         if exclusive {
@@ -764,11 +837,18 @@ pub fn iterator_assignment(
         initialize_list_iterator(builder, &destination, value, span);
         return Ok(());
     }
-    if let PlanType::FrozenCollection(..) = place_type(&builder.locals, &root) {
+    if matches!(
+        place_type(&builder.locals, &root),
+        PlanType::FrozenCollection(..) | PlanType::FrozenCollectionRef(..)
+    ) {
         if exclusive {
             return Err("unsupported Body IR mutable frozen iteration".into());
         }
-        root = frozen_list_snapshot(builder, read_place(root, false, span), span)?;
+        let storage = collection_read_storage(builder, root, span)?;
+        let handle = RvalueKind::Use(read_place(storage, false, span));
+        builder.emit(plan_assign(destination.clone(), handle, span));
+        initialize_cursor(builder, &destination, span);
+        return Ok(());
     }
     let root_type = place_type(&builder.locals, &root);
     let dictionary = collection_arguments(&root_type).len() == 2;
