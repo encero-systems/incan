@@ -356,9 +356,7 @@ pub(crate) fn declare_source_operands(
     else {
         return Ok(false);
     };
-    if call.uses_associated_operands()
-        && (callee.declaring_receiver_type().is_some() || !callee.type_parameters.is_empty())
-    {
+    if call.uses_associated_operands() && callee.declaring_receiver_type().is_some() {
         return Ok(false);
     }
     if !callee.type_parameters.is_empty() {

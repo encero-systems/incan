@@ -11,6 +11,7 @@ use crate::plan_wire_rows::PreparedWireReader;
 mod schema;
 use schema::descriptions;
 
+const ASSOCIATED_APPLICATION_FRAME_VERSION: &[u8] = b"NSNT\x39";
 const FUTURE_SITE_FRAME_VERSION: &[u8] = b"NSNT\x38";
 const SELECTED_METHOD_FRAME_VERSION: &[u8] = b"NSNT\x37";
 const INDEXED_OPERAND_FRAME_VERSION: &[u8] = b"NSNT\x36";
@@ -176,6 +177,8 @@ pub enum NominalFrameVersion {
     SelectedMethods,
     /// A native future can name the checked statement that constructs it.
     FutureSites,
+    /// A named associated call closes its applied owner and method binders.
+    AssociatedApplications,
 }
 
 impl NominalFrameVersion {
@@ -442,6 +445,11 @@ impl NominalFrameVersion {
         self >= Self::FutureSites
     }
 
+    /// Whether a named associated call can specify its applied owner and method arguments.
+    pub fn has_associated_applications(self) -> bool {
+        self >= Self::AssociatedApplications
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -577,6 +585,10 @@ impl NominalFrameVersion {
                     "namespace nominal frames with constructor defaults"
                 )
             }
+            Self::AssociatedApplications => prepared_schema!(
+                AssociatedApplications,
+                "namespace nominal frames with checked associated applications"
+            ),
             Self::FutureSites => prepared_schema!(FutureSites, "namespace nominal frames with checked future sites"),
             Self::SelectedMethods => prepared_schema!(
                 SelectedMethods,
@@ -707,6 +719,7 @@ impl NominalFrameVersion {
             Self::IndexedOperands => INDEXED_OPERAND_FRAME_VERSION,
             Self::SelectedMethods => SELECTED_METHOD_FRAME_VERSION,
             Self::FutureSites => FUTURE_SITE_FRAME_VERSION,
+            Self::AssociatedApplications => ASSOCIATED_APPLICATION_FRAME_VERSION,
         }
     }
 }
@@ -727,7 +740,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(FUTURE_SITE_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(ASSOCIATED_APPLICATION_FRAME_VERSION) {
+        (NominalFrameVersion::AssociatedApplications, row)
+    } else if let Some(row) = encoded.strip_prefix(FUTURE_SITE_FRAME_VERSION) {
         (NominalFrameVersion::FutureSites, row)
     } else if let Some(row) = encoded.strip_prefix(SELECTED_METHOD_FRAME_VERSION) {
         (NominalFrameVersion::SelectedMethods, row)

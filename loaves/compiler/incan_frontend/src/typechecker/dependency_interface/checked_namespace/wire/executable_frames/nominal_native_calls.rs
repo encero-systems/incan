@@ -177,7 +177,9 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
         return Ok(call);
     }
     if call.uses_associated_operands() {
-        if !version.has_aggregate_operands() {
+        if !version.has_aggregate_operands()
+            || call.uses_associated_application() && !version.has_associated_applications()
+        {
             return Err("associated callable operands require the typed boundary record".into());
         }
         return Ok(call);

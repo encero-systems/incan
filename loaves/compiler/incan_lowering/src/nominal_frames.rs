@@ -595,6 +595,7 @@ pub(crate) fn native_call(
         Callee::Function(CallableTarget::Named(call)) if direct_source_operands(call) => {
             let needs_literal_selection = crate::call_arguments::has_defaulted_slots(&call.binding)
                 || !call.type_args.is_empty()
+                || !associated_owner_arguments(call).is_empty()
                 || call.direct_call_id.is_none();
             crate::frame_native_operands::checked_native_operands(body, &call.binding, args)
                 .into_iter()
@@ -636,9 +637,13 @@ pub(crate) fn native_call(
     {
         return None;
     }
+    let associated = match callee {
+        Callee::Function(CallableTarget::Named(call)) => associated_owner_arguments(call),
+        _ => &[],
+    };
     Some(NativeCallFacts {
         target: target.clone(),
-        arguments: arguments.to_vec(),
+        arguments: associated.iter().chain(arguments).cloned().collect(),
         receiver,
         trait_arguments,
         future_site: None,
@@ -690,6 +695,20 @@ fn selected_native_call<'a>(
     Some((target, arguments, receiver))
 }
 
+/// Bind an ordinary associated owner's lexical arguments before the method's own binders.
+fn associated_owner_arguments(call: &incan_semantics_core::body_ir::NamedCallableTarget) -> &[IncanType] {
+    if call
+        .canonical
+        .as_ref()
+        .is_some_and(|target| target.kind == SemanticSourceTargetKind::Method)
+        && call.trait_arguments.is_none()
+        && let Some(IncanType::Generic { args, .. }) = &call.receiver_type
+    {
+        return args;
+    }
+    &[]
+}
+
 /// Lend an ordinary source call's written slot selections, including calls with omitted inputs.
 fn direct_source_operands(call: &incan_semantics_core::body_ir::NamedCallableTarget) -> bool {
     call.canonical.as_ref().is_some_and(|identity| {
@@ -698,7 +717,7 @@ fn direct_source_operands(call: &incan_semantics_core::body_ir::NamedCallableTar
         }
         match identity.kind {
             SemanticSourceTargetKind::Function => call.receiver_type.is_none(),
-            SemanticSourceTargetKind::Method => call.type_args.is_empty() && call.trait_arguments.is_none(),
+            SemanticSourceTargetKind::Method => call.trait_arguments.is_none(),
             _ => false,
         }
     }) && call.builtin.is_none()

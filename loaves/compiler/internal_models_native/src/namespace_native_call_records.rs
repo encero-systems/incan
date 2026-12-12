@@ -9,7 +9,8 @@ use super::{CheckedTextInput, CloneReceiverStep, ClosureBranch, FrameFieldRead};
 pub struct NativeCallFacts {
     /// Canonical Rust item or compiled Loaf callable selected by the checker.
     pub target: CanonicalSymbolId,
-    /// The call's native type arguments in checked declaration order.
+    /// Checked type arguments in declaration order. A named associated call includes its applied owner before its
+    /// method arguments.
     pub arguments: Vec<IncanType>,
     /// The whole checked receiver local when a source or compiled method selects the signature.
     pub receiver: Option<usize>,
@@ -115,10 +116,14 @@ impl NativeCallFacts {
                 self.target.origin,
                 SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
             )
-            && self.arguments.is_empty()
             && self.receiver.is_none()
             && !self.operands.is_empty()
             && self.defaults.is_empty()
+    }
+
+    /// Whether an associated call's arguments include binders from its applied owner or method.
+    pub fn uses_associated_application(&self) -> bool {
+        self.uses_associated_operands() && !self.arguments.is_empty()
     }
 
     /// Whether a checked call supplies arguments through a function-valued parameter's own storage.
