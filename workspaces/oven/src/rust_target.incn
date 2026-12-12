@@ -12,7 +12,7 @@ from request_environment import environment_value, rust_environment
 
 # rustc_session/src/session.rs reads the selection from the process. rustc_target/src/spec/base/apple/mod.rs
 # defines the exact environment names for the supported Apple OS targets.
-pub const DEPLOYMENT_INPUTS = [
+pub const DEPLOYMENT_INPUTS: FrozenList[str] = [
     "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET",
     "TVOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET",
 ]

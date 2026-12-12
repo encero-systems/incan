@@ -6,6 +6,7 @@ from std.fs import Path
 from files import read
 from freshness_fixtures import write
 from home_paths import TOOLCHAIN
+from rust_macro_files import macro_receipt_name
 from rust_target import decoded
 from toolchain_archive import ToolchainStage, admit_archive_member, require_rust_components
 from unit_publication import record_payload
@@ -79,7 +80,7 @@ pub def verify_archive_members(scratch: Path) -> Result[None, str]:
 
 
 def verify_staged_loaf_artifacts(scratch: Path) -> Result[None, str]:
-    """Archive staging preserves compiled Loaf files while leaving builder logs and unit descriptions at source."""
+    """Archive staging preserves compiled Loaf files and keeps the invocation diagnostics with the builder."""
     source = scratch.joinpath("staged-loaf-source")
     stage = scratch.joinpath("staged-loaf-target")
     for profile in ["debug", "release"]:
@@ -91,6 +92,7 @@ def verify_staged_loaf_artifacts(scratch: Path) -> Result[None, str]:
             record_payload(original.joinpath(name), f"{name} in {profile}")?
         write(original.joinpath("build.log"), f"warning INCAN-T0145 at {scratch.0}/private/source.incn:1")?
         write(original.joinpath("example.unit.json"), "builder unit")?
+        write(original.joinpath(macro_receipt_name()), "builder macro process receipt")?
     mut contents = ToolchainStage(path=stage)
     contents.standard_loaves(source)?
     for profile in ["debug", "release"]:
@@ -102,6 +104,8 @@ def verify_staged_loaf_artifacts(scratch: Path) -> Result[None, str]:
         assert not packed.joinpath("build.log").exists()
         assert not packed.joinpath("example.unit.json").exists()
         assert original.joinpath("build.log").is_file()
+        assert not packed.joinpath(macro_receipt_name()).exists()
+        assert original.joinpath(macro_receipt_name()).is_file()
     return Ok(None)
 
 

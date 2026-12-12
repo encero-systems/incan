@@ -25,14 +25,20 @@ from driver_command import driver_command
 from compiler_worker import Completion, captured_resident, observe_plan_module_dispatch, show_compiler_warnings
 from files import json_text, open_stream, read_bytes
 from observation import trace
-from core_process import capture_command
+from core_process import CompilerOutput, capture_command
 from exit_status import status_code
+from mixed_macro_compiler import capture_mixed_compiler, mixed_macro_process
+from mixed_rust_inputs import mixed_rust_arguments, verify_mixed_rust
+from native_macro_handoff import capture_native_macro_handoff, submitted_handoff
+from pub::incan_platform.children import ChildTerminal
 from publication import publish_binary
 from preparation_evidence import CompilerRejection
 from rust_target import decoded
+from scratch import scratch_directory
 from toolchain import Toolchain
 from unit import UnitDescription
 from unit_freshness import Key, artifact_available, artifact_files, fingerprint, unit_key
+from unit_transport import captured_source_arguments
 from pub::incan_platform.trace import Operation
 from jec import begin, record, invocation_key
 
@@ -96,9 +102,11 @@ pub def compile_or_replay_status(
     2. Compile through the resident worker, or one compiler process, with a fresh, private certification path.
     3. Publish a certified refusal only if the complete input identity is still unchanged.
     """
+    # Mixed macro expansion has a process-wide grant. A resident or refusal replay does not carry that grant.
+    scoped = mixed_macro_process(unit, toolchain)?
     # 1. Replay a complete matching refusal unless a caller requested compiler side effects.
     refused = refusal_identity(key, selected_rust)?
-    cacheable = key.refusal == "" and ordinary_compilation() and complete_artifacts(unit)?
+    cacheable = not scoped and key.refusal == "" and ordinary_compilation() and complete_artifacts(unit)?
     requested = unit.preparation is not None
     if cacheable:
         if let Some(refusal) = load_outcome(store, refused, unit.project_root, unit.source)?:
@@ -106,10 +114,17 @@ pub def compile_or_replay_status(
             return compilation_status(refusal, toolchain.console, requested, true)
     # 2. The worker and a single process capture the same streams; only the compiler's receipt certifies a refusal.
     trace(f"unit {unit.package} {unit.kind}: compiled ({reason})")
-    certificate = fresh_certificate(store, refused, checked_warnings is not None)?
+    output = Path(invocation[3])
+    receipts = match scoped:
+        true => output.parent()
+        false => store.joinpath("receipts")
+    certificate = fresh_certificate(receipts, refused, checked_warnings is not None)?
     companion = warning_companion(certificate)
     withdraw(companion)
-    refusal = completed(toolchain, invocation + ["--certify", certificate.0] + options)?
+    arguments = invocation + ["--certify", certificate.0] + options
+    refusal = match scoped:
+        true => mixed_completion(unit, toolchain, arguments, Path(invocation[1]), output)?
+        false => completed(toolchain, arguments)?
     # 3. Publish a certified refusal only if the complete input identity is still unchanged.
     is_refusal = (cacheable or requested) and refusal.exited and refusal.code == 1
     verified = is_refusal and certified(certificate, REFUSAL_RECEIPT)
@@ -195,11 +210,9 @@ pub def check_for_warnings(
         )?:
             return Ok(None)
     # 2. The certificate covers the check's actual stderr. Its success message stays private to the check.
-    certificate = fresh_certificate(store, identity)?
-    arguments = ["--check", description.0, toolchain.sysroot, "--certify", certificate.0]
-    found = completed(toolchain, arguments + product_options)?
-    verified = found.exited and found.code == 0 and certified(certificate, CHECK_RECEIPT)
-    withdraw(certificate)
+    found, verified = match unit.mixed_rust:
+        Some(native) => mixed_warnings(unit, toolchain, description, identity, native.crate_name)?
+        None => checked_warnings(unit, toolchain, description, identity, store, product_options)?
     warnings = Completion(code=found.code, exited=found.exited, output=b"", error=found.error)
     if not verified or not still_keyed(unit, toolchain, key):
         _ = show(warnings, toolchain.console)?
@@ -210,6 +223,39 @@ pub def check_for_warnings(
             prepared = retain_warning_outcome(store, identity, unit, relative, warning_claim, defer_publication)?
     _ = show(warnings, toolchain.console)?
     return Ok(prepared)
+
+
+def checked_warnings(
+    unit: UnitDescription, toolchain: Toolchain, description: Path, identity: str, store: Path, options: list[str],
+) -> Result[tuple[Completion, bool], str]:
+    """Request the ordinary source check and read its receipt before releasing the temporary certificate."""
+    certificate = fresh_certificate(store.joinpath("receipts"), identity)?
+    arguments = ["--check", description.0, toolchain.sysroot, "--certify", certificate.0]
+    found = completed(toolchain, arguments + options)?
+    verified = found.exited and found.code == 0 and certified(certificate, CHECK_RECEIPT)
+    withdraw(certificate)
+    return Ok((found, verified))
+
+
+def mixed_warnings(
+    unit: UnitDescription, toolchain: Toolchain, description: Path, identity: str, native_name: str,
+) -> Result[tuple[Completion, bool], str]:
+    """Certify edited source through the mixed compiler's analysis phase while keeping the selected executable."""
+    attempt = scratch_directory()?
+    directory = attempt.path()
+    output = directory.joinpath("analysis")
+    certificate = fresh_certificate(directory, identity, true)?
+    companion = warning_companion(certificate)
+    arguments = ["--unit", description.0, native_name, output.0, toolchain.sysroot, "--certify", certificate.0]
+    # The driver reads the captured source directory before parsing native options.
+    mut options = captured_source_arguments(toolchain) + mixed_rust_arguments(unit, output, analysis_only=true)?
+    options.append("--no-codegraph")
+    found = mixed_completion(unit, toolchain, arguments + options, description, output, analysis_only=true)?
+    if not found.exited or found.code != 0 or not companion.is_file():
+        return Ok((found, false))
+    verify_mixed_rust(unit, toolchain, output)?
+    warnings = Completion(code=0, exited=true, output=b"", error=read_bytes(companion)?)
+    return Ok((warnings, true))
 
 
 def retain_warning_outcome(
@@ -266,7 +312,7 @@ pub def check_or_replay(
             return show(report, toolchain.console)
     # 2. The compiler certifies only a pass or a refusal by source diagnostics.
     trace(f"{label}: checked ({check_reason(store, outcome_name(unit, format))})")
-    certificate = fresh_certificate(store, identity)?
+    certificate = fresh_certificate(store.joinpath("receipts"), identity)?
     report = completed(toolchain, arguments + ["--certify", certificate.0] + options)?
     # 3. A crash, a signal, an uncertified failure or an edit made meanwhile is checked again next time.
     if cacheable and reported(report) and certified(certificate, CHECK_RECEIPT):
@@ -336,20 +382,52 @@ def cold_completion(toolchain: Toolchain, arguments: list[str]) -> Result[Comple
     for argument in arguments:
         command.arg(argument)
     clock = begin()
-    status, output, error = capture_command(command, toolchain.driver)?
+    captured = capture_command(command, toolchain.driver)?
     record(Operation.DriverSpawn, invocation_key(arguments), clock)
     observe_plan_module_dispatch(arguments, "cold")
-    mut code: i32 = 1
-    mut exited = false
-    if let Some(exited_code) = status.code():
-        code = exited_code
-        exited = true
-    return Ok(Completion(code=code, exited=exited, output=output, error=error))
+    if captured.terminal.succeeded():
+        if let Some(packet) = submitted_handoff(arguments):
+            if let Some(native) = capture_native_macro_handoff(toolchain, packet)?:
+                mut result = completion(native)
+                result.output = joined_streams(captured.stdout, result.output)?
+                result.error = joined_streams(captured.stderr, result.error)?
+                return Ok(result)
+    return Ok(completion(captured))
 
 
-def fresh_certificate(store: Path, identity: str, warnings: bool = false) -> Result[Path, str]:
+def joined_streams(first: bytes, second: bytes) -> Result[bytes, str]:
+    """Preserve the order and exact bytes from lowering and native compilation."""
+    if len(first) == 0:
+        return Ok(second)
+    if len(second) == 0:
+        return Ok(first)
+    stream = BytesIO(first)
+    stream.seek(0, 2).map_err((error) => error.message())?
+    stream.write_bytes(second).map_err((error) => error.message())?
+    return Ok(stream.getvalue())
+
+
+def mixed_completion(
+    unit: UnitDescription, toolchain: Toolchain, arguments: list[str], descriptor: Path, output: Path,
+    analysis_only: bool = false,
+) -> Result[Completion, str]:
+    """Run the mixed driver once under the selected macro authority."""
+    mut command = driver_command(toolchain)?
+    command.args(arguments)
+    captured = capture_mixed_compiler(command, unit, toolchain, descriptor, output, analysis_only=analysis_only)?
+    return Ok(completion(captured))
+
+
+def completion(captured: CompilerOutput) -> Completion:
+    """Project the typed process terminal and captured streams into the compiler outcome."""
+    match captured.terminal:
+        ChildTerminal.Exited(code) =>
+            return Completion(code=status_code(code), exited=true, output=captured.stdout, error=captured.stderr)
+        _ => return Completion(code=1, exited=false, output=captured.stdout, error=captured.stderr)
+
+
+def fresh_certificate(receipts: Path, identity: str, warnings: bool = false) -> Result[Path, str]:
     """Name an empty private receipt path and request the compiler's warning companion only when needed."""
-    receipts = store.joinpath("receipts")
     receipts.mkdir(true, true).map_err((error) => f"{receipts.0}: {error.message()}")?
     mut extension = "certificate"
     if warnings:

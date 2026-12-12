@@ -1,0 +1,171 @@
+"""Native staging lifecycle through installed builds and explicit Bakery collection."""
+
+from rust::std::os::unix::process import CommandExt
+from rust::std::process import Child, Command, Stdio
+from rust::std::str import from_utf8
+from rust::std::thread import sleep
+from rust::std::time import Duration, Instant
+from std.environ import get_or
+from std.fs import Path
+from bakery_records import staging_root
+from bakery_roots import collect, ended_staging
+from engine_client_fixtures import client_project, running, traced_pid
+from engine_protocol_fixtures import linked_home, owner_stop
+from files import make_directory, write
+from pub::incan_platform.error_text import io_result
+from scratch import scratch_directory
+from storage_admission import tree_bytes
+
+
+pub def test_a_rust_source_error_leaves_no_native_staging() -> Result[None, str]:
+    """A rejected Rust facet publishes no product and leaves no native compiler exchange."""
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("project")
+    store = scratch.path().joinpath("bakery")
+    home = linked_home(scratch.path().joinpath("home"))?
+    make_directory(project.joinpath("src"))?
+    write(project.joinpath("loaf.toml"), """[project]
+name = "invalid_staging_probe"
+version = "1.0.0"
+[rust]
+type = "lib"
+build-script = false
+""")?
+    write(project.joinpath("src/lib.rs"), "pub fn invalid() -> i32 { \"not an integer\" }\n")?
+    binary = installed_binary()
+    outcome = build(binary, home, store, project).output().map_err((error) => str(error))?
+    owner_stop(binary, home, store)?
+    assert not outcome.status.success(), "rustc accepted the invalid Rust source"
+    errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
+    assert "E0308" in errors, errors
+    assert len(staging_paths(store)?) == 0
+    return Ok(None)
+
+
+pub def test_collection_preserves_active_native_staging_and_reclaims_it_after_term() -> Result[None, str]:
+    """
+    1. Start a governed compiler and keep its grant for an edit.
+    2. Pause the compiler with a staged request. Collection must preserve its exchange.
+    3. End the caller and producer process groups with TERM. Collection must reclaim and count their staging.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    home = linked_home(root.joinpath("home"))?
+    store = root.joinpath("bakery")
+    trace = root.joinpath("trace")
+    make_directory(trace)?
+    source = client_project(root.joinpath("project"))?
+    binary = installed_binary()
+    verified = prove_term(binary, home, store, trace, source)
+    stopped = owner_stop(binary, home, store)
+    verified?
+    return stopped
+
+
+def prove_term(binary: str, home: Path, store: Path, trace: Path, source: Path) -> Result[None, str]:
+    """Stop only a compiler started with this fixture's private home and Bakery."""
+    mut first = build(binary, home, store, source)
+    initial = first.env("INCAN_ENGINE_TRACE", trace.0).output().map_err((error) => str(error))?
+    if not initial.status.success():
+        return Err(str(from_utf8(initial.stderr).map_err((error) => str(error))?))
+    pid = traced_pid(trace, "native macro compiler started:", "pid")?
+    group = compiler_group(pid, store)?
+    staged = staging_paths(store)?
+    assert len(staged) == 1
+    exchange = staged[0]
+    packet = exchange.joinpath("in/request.rustc-handoff")
+    assert not packet.exists()
+    write(source, "def main() -> None:\n    println(\"edited request\")\n")?
+    mut edit = build(binary, home, store, source)
+    edit.env("INCAN_ENGINE_TRACE", trace.0).process_group(0).stdout(Stdio.null()).stderr(Stdio.null())
+    send_signal("STOP", pid)?
+    mut caller = match edit.spawn():
+        Ok(child) => child
+        Err(error) =>
+            _ = send_signal("CONT", pid)
+            return Err(str(error))
+    verified = verify_active_exchange(caller, packet, store)
+    caller_end = send_signal("TERM", f"-{caller.id()}")
+    producer_end = send_signal("TERM", f"-{group}")
+    resumed = send_signal("CONT", pid)
+    _ = caller.wait().map_err((error) => str(error))?
+    verified?
+    caller_end?
+    producer_end?
+    resumed?
+    return collect_ended_exchange(pid, store, exchange)
+
+
+def verify_active_exchange(mut caller: BorrowedMut[Child], packet: Path, store: Path) -> Result[None, str]:
+    """Keep collecting while the kernel still reports the producer's claim as held."""
+    started = Instant.now()
+    while not packet.is_file():
+        if started.elapsed().as_secs() >= 60 or caller.try_wait().map_err((error) => str(error))?.is_some():
+            return Err("edited build did not stage a request in the retained compiler")
+        sleep(Duration.from_millis(10))
+    reclaimed = collect(store, 0)?
+    if reclaimed.staging_cleared != 0 or not packet.is_file():
+        return Err("collection removed the active native exchange")
+    return Ok(None)
+
+
+def collect_ended_exchange(pid: str, store: Path, exchange: Path) -> Result[None, str]:
+    """Wait for the terminated compiler, then require collection to count all remaining staging bytes."""
+    started = Instant.now()
+    while running(pid)? or exchange not in ended_staging(store)?:
+        if started.elapsed().as_secs() >= 10:
+            return Err("the native compiler survived TERM")
+        sleep(Duration.from_millis(10))
+    abandoned = staging_paths(store)?
+    assert exchange.is_dir(), "the interrupted exchange did not survive TERM"
+    expected_bytes = sum([tree_bytes(path) for path in abandoned])
+    assert expected_bytes > 0
+    reclaimed = collect(store, 0)?
+    assert reclaimed.staging_cleared == len(abandoned)
+    assert reclaimed.staging_bytes == expected_bytes
+    assert len(staging_paths(store)?) == 0
+    return Ok(None)
+
+
+def compiler_group(pid: str, store: Path) -> Result[str, str]:
+    """Verify that the native compiler belongs to the engine group of this fixture's private store."""
+    result = Command.new("/bin/ps").args(["-o", "pgid=", "-p", pid]).output().map_err((error) => str(error))?
+    group = from_utf8(result.stdout).map_err((error) => str(error))?.strip()
+    if not result.status.success() or group == "" or group == "0" or group == "1":
+        return Err("the native compiler has no process group")
+    leader = Command.new("/bin/ps").args(["-ww", "-o", "command=", "-p", group]).output().map_err(
+        (error) => str(error),
+    )?
+    command = from_utf8(leader.stdout).map_err((error) => str(error))?
+    canonical = io_result(store.resolve())?
+    if not leader.status.success() or f"--internal-engine {canonical.0} " not in command:
+        return Err("the observed compiler is outside the fixture's engine process group")
+    return Ok(group)
+
+
+def send_signal(signal: str, target: str) -> Result[None, str]:
+    """Signal a process or process group created by this test."""
+    status = Command.new("/bin/kill").args([f"-{signal}", "--", target]).status().map_err((error) => str(error))?
+    if not status.success():
+        return Err(f"cannot send {signal} to {target}")
+    return Ok(None)
+
+
+def staging_paths(store: Path) -> Result[list[Path], str]:
+    """Inventory the exact staging directory, including dot-prefixed entries."""
+    staging = staging_root(store)
+    if not staging.is_dir():
+        return Ok([])
+    return io_result(staging.iterdir())
+
+
+def installed_binary() -> str:
+    """Select the same installed command as the engine integration tests."""
+    return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+
+
+def build(binary: str, home: Path, store: Path, source: Path) -> Command:
+    """Construct an ordinary build of the fixture under its own home and Bakery."""
+    mut command = Command.new(binary)
+    command.args(["build", source.0, "--profile", "release"]).env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0)
+    return command

@@ -199,16 +199,17 @@ impl<'a> UnitIntake<'a> {
         })?;
         let mut publication = None;
         let mut incan_graph = None;
+        let receipt = self.receipt.clone();
         compiler.compile(declarations, |headers| {
-            let mut checked = self
-                .check(resident, Some(sources), Some(headers), Some(native_name))
-                .map_err(|error| error.to_string())?;
-            if incan_graph_path.is_some() {
-                incan_graph = checked.program.graph.take();
-            }
-            let receipt = checked.receipt.clone();
-            let lowered = receipt
-                .checked_warnings(|| checked.lower())
+            let (checked, lowered) = receipt
+                .checked_warnings(|| {
+                    let mut checked = self.check(resident, Some(sources), Some(headers), Some(native_name))?;
+                    if incan_graph_path.is_some() {
+                        incan_graph = checked.program.graph.take();
+                    }
+                    let lowered = checked.lower()?;
+                    Ok::<_, Box<dyn std::error::Error>>((checked, lowered))
+                })
                 .map_err(|error| error.to_string())?;
             let prepared = checked
                 .prepare_native(lowered, arguments)

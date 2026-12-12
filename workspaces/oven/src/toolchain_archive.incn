@@ -43,6 +43,7 @@ from native_references import (
     native_anchors,
 )
 from rust_registry import read_registry_units
+from rust_macro_files import macro_receipt_name
 from target_selection import cross_target
 from toolchain_target_pack import target_installation
 from rust_target import decoded
@@ -373,11 +374,10 @@ pub class ToolchainStage:
 
     pub def standard_loaves(mut self, source: Path) -> Result[None, str]:
         """
-        Ship compiled standard Loaves and their portable native closures, excluding unit descriptions and build logs.
+        Ship compiled standard Loaves and their portable native closures.
 
-        Only the `debug` and `release` profiles travel; a builder's other directories, such as a replaced profile kept
-        while its successor was built, are never part of the toolchain. Build logs remain with the builder because
-        diagnostics may contain its private source paths; they are not inputs to an installed compilation.
+        Only the `debug` and `release` profiles travel. Unit descriptions, build logs, and native macro process receipts
+        stay with the builder because they describe its invocation and physical paths.
         """
         if not source.is_dir():
             return Err(f"no standard Loaves at {source.0}")
@@ -842,6 +842,7 @@ def standard_archive_member(artifact: Path) -> bool:
     name = artifact.name()
     return (
         artifact.is_file() and name != "build.log" and ".unit.json" not in name and ".unit.crumb" not in name
+        and name != macro_receipt_name()
         and not name.endswith(RESTATED_RECORD_SUFFIX) and not name.endswith(FILE_VIEW_SUFFIX)
     )
 

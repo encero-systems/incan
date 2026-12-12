@@ -365,6 +365,7 @@ impl RustcHandoff {
             "carrier_store": self.installed.store,
             "link_tools": self.installed.tools,
             "rustc_args": self.rustc_args,
+            "linked_archives": crate::foreign::linked_archives(&self.plan, &self.rustc_args),
             "library": self.kind == UnitKind::Library,
             "publication_stage": self.publication.as_ref().map(StagedLoafPublication::directory_name),
         });

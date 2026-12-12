@@ -8,12 +8,14 @@ from codegen import compiled_arguments
 from compiler_body_values import SelectedBodyPage
 from core_process import capture_command
 from driver_command import driver_command
+from exit_status import status_code
 from compiler_rust_records import supports_rust_records
 from files import read, read_bytes
 from native_references import anchor_arguments
 from rust_target import decoded
 from unit_transport import captured_source_arguments
 from pub::incan_mir_plan import INTERFACE_REPORT, decode_lowering_refusal, decode_native_interface
+from pub::incan_platform.children import ChildTerminal
 from pub::incan_platform.error_text import io_result
 from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_FORMAT, EXECUTABLE_GRAPH_INPUT
 from toolchain import Toolchain
@@ -110,11 +112,11 @@ def produce_operand(
     mut command = driver_command(toolchain)?
     for argument in arguments:
         command.arg(argument)
-    status, _, error = capture_command(command, toolchain.driver)?
-    problem = decoded(error).strip()
-    code = match status.code():
-        Some(value) => value
-        None => return Err(f"{directory.name()} Plan compiler terminated before completing its request: {problem}")
+    captured = capture_command(command, toolchain.driver)?
+    problem = decoded(captured.stderr).strip()
+    code = match captured.terminal:
+        ChildTerminal.Exited(value) => status_code(value)
+        _ => return Err(f"{directory.name()} Plan compiler terminated before completing its request: {problem}")
     interface = report.joinpath(str(INTERFACE_REPORT))
     if interface.is_file():
         _ = decode_native_interface(read_bytes(interface)?)?

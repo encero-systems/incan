@@ -9,9 +9,17 @@ pub def declaration_set(graph: Path) -> Path:
     return Path(graph.0 + ".rustabi")
 
 
+pub def mixed_rust_graph(output: Path) -> Path:
+    """The Rust graph emitted beside a checked mixed artifact, separate from its Incan graph."""
+    return Path(output.0 + ".rust.incngraph")
+
+
 pub def linked_record_path(native: NativeCrate) -> Path:
     """Locate the record set by the archive's published crate name, regardless of the consumer's alias."""
     artifact = Path(native.path)
+    mixed = mixed_rust_graph(artifact)
+    if mixed.is_file():
+        return declaration_set(mixed)
     name = artifact.name().split(".")[0].split("-")[0]
     native_name = match name.startswith("lib"):
         true => name[3:]

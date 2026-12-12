@@ -6,6 +6,8 @@ from std.toml import TomlValue
 from manifest_errors import IntakeError, IntakeErrorKind
 from semver_req import parse_requirement
 
+pub const RUST_MACRO_INPUTS: str = "inputs"
+
 
 pub def refusal(manifest: str, field: list[str], kind: IntakeErrorKind, detail: str) -> IntakeError:
     """Create an unlocated refusal before a source-bearing caller attaches its span."""
