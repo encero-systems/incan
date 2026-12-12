@@ -298,7 +298,7 @@ where
         let headers = RustAbiCache::decode_owned(bytes).map_err(|error| error.to_string())?;
         let finish = self.finish.take().ok_or("the mixed body phase already ran")?;
         let bodies = finish(Arc::new(headers))?;
-        let plan = PlanReader::new(bodies.plan, bodies.report.as_deref(), bodies.definitions)?;
+        let plan = PlanReader::for_unit(bodies.plan, bodies.report.as_deref(), bodies.definitions, false)?;
         compare_declarations(&self.declarations.written.plan, &plan)?;
         super::validate_compile_plan(
             &plan,

@@ -1,12 +1,13 @@
 //! Planned native types, the active plan, refusals, and the native alias, signature and MIR queries.
 
+use super::active_plan::DefinitionInput;
 use super::{
-    Arc, Body, COMPILATION, Carrier, DriverError, FAILURE, LocalDefId, PlanError, PlanReader, PlanType, Steal, Ty,
-    TyCtxt,
-    active_plan::{self},
+    Arc, Body, COMPILATION, Carrier, DriverError, FAILURE, LocalDefId, PlanError, PlanReader, Steal, Ty, TyCtxt,
     bodies, callees, declarations, types,
 };
+use crate::plan::PlanType;
 use incan_mir_plan_native::FunctionSlot;
+use rustc_middle::dep_graph::DepKind;
 use std::cell::RefCell;
 
 thread_local! {
@@ -80,37 +81,6 @@ pub(crate) fn active_plan() -> Result<Arc<PlanReader>, DriverError> {
     REQUEST_PLAN.with(|slot| slot.borrow().as_ref().map(Arc::clone).ok_or(DriverError::State))
 }
 
-/// The existing selected input and HIR map read by its query.
-struct TrackedDefinition<'tcx, 'plan> {
-    input: &'plan active_plan::DefinitionInput,
-    hir: rustc_hir::HirId,
-    attrs: &'tcx rustc_hir::AttributeMap<'tcx>,
-}
-
-/// Register the HIR owner carrying this definition's complete plan-record fingerprint as a query dependency.
-fn track_definition<'tcx, 'plan>(
-    tcx: TyCtxt<'tcx>,
-    def: LocalDefId,
-    plan: &'plan PlanReader,
-) -> Option<TrackedDefinition<'tcx, 'plan>> {
-    let direct = tcx.opt_item_name(def.to_def_id()).map(|name| name.as_str().to_owned());
-    let parent = tcx
-        .opt_item_name(tcx.parent(def.to_def_id()))
-        .map(|name| name.as_str().to_owned());
-    let tracked = super::late_hir::adopted_name(def)
-        .and_then(|name| plan.function_input(name.as_str()))
-        .or_else(|| {
-            direct
-                .as_deref()
-                .and_then(|name| plan.function_input(name).or_else(|| plan.alias_input(name)))
-        })
-        .or_else(|| parent.as_deref().and_then(|name| plan.function_input(name)));
-    let input = tracked?;
-    let hir = tcx.local_def_id_to_hir_id(def);
-    let attrs = tcx.hir_attr_map(hir.owner);
-    Some(TrackedDefinition { input, hir, attrs })
-}
-
 /// Retain a typed adapter error, then abort this rustc invocation through its diagnostic boundary.
 pub(super) fn refuse(tcx: TyCtxt<'_>, error: PlanError) -> ! {
     let message = error.to_string();
@@ -130,11 +100,13 @@ pub(super) fn native_alias_type<'tcx>(
     if tcx.def_kind(def) != rustc_hir::def::DefKind::TyAlias || !tcx.parent(def.to_def_id()).is_crate_root() {
         return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.type_of)(tcx, def);
     }
+    super::query_report::evaluated(tcx, def.to_def_id(), DepKind::type_of);
     let plan = match active_plan() {
         Ok(plan) => plan,
         Err(error) => tcx.dcx().fatal(error.to_string()),
     };
-    let _ = track_definition(tcx, def, &plan);
+    // Track the alias declaration even when the ordinary provider handles this name.
+    tcx.hir_attr_map(rustc_hir::OwnerId { def_id: def });
     let name = tcx.item_name(def.to_def_id());
     if let Some(carrier) = plan
         .enums
@@ -211,6 +183,37 @@ pub(crate) fn mixed_layout_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Option<R
     })
 }
 
+/// The existing selected input and HIR map read by its query.
+struct TrackedDefinition<'tcx, 'plan> {
+    input: &'plan DefinitionInput,
+    hir: rustc_hir::HirId,
+    attrs: &'tcx rustc_hir::AttributeMap<'tcx>,
+}
+
+/// Register the HIR owner carrying this definition's complete plan-record fingerprint as a query dependency.
+fn track_definition<'tcx, 'plan>(
+    tcx: TyCtxt<'tcx>,
+    def: LocalDefId,
+    plan: &'plan PlanReader,
+) -> Option<TrackedDefinition<'tcx, 'plan>> {
+    let direct = tcx.opt_item_name(def.to_def_id()).map(|name| name.as_str().to_owned());
+    let parent = tcx
+        .opt_item_name(tcx.parent(def.to_def_id()))
+        .map(|name| name.as_str().to_owned());
+    let tracked = super::late_hir::adopted_name(def)
+        .and_then(|name| plan.function_input(name.as_str()))
+        .or_else(|| {
+            direct
+                .as_deref()
+                .and_then(|name| plan.function_input(name).or_else(|| plan.alias_input(name)))
+        })
+        .or_else(|| parent.as_deref().and_then(|name| plan.function_input(name)));
+    let input = tracked?;
+    let hir = tcx.local_def_id_to_hir_id(def);
+    let attrs = tcx.hir_attr_map(hir.owner);
+    Some(TrackedDefinition { input, hir, attrs })
+}
+
 /// Retain source type-parameter loan relationships and independently bind other opaque native inputs before rustc
 /// computes implied outlives bounds. Only injected source functions and native callback bridges use this provider;
 /// external metadata stays with rustc's separate provider, and body-local native storage remains region-erased.
@@ -221,6 +224,7 @@ pub(super) fn native_function_signature<'tcx>(
     if super::late_hir::owns(def) == Some(false) || active_plan().is_err() {
         return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.fn_sig)(tcx, def);
     }
+    super::query_report::evaluated(tcx, def.to_def_id(), DepKind::fn_sig);
     let plan = match active_plan() {
         Ok(plan) => plan,
         Err(error) => tcx.dcx().fatal(error.to_string()),
@@ -233,7 +237,10 @@ pub(super) fn native_function_signature<'tcx>(
         let signature = super::late_closure::native_signature(tcx, function).unwrap_or_else(|error| refuse(tcx, error));
         return rustc_middle::ty::EarlyBinder::bind(tcx, signature);
     }
-    let tracked = track_definition(tcx, def, &plan);
+    let function = planned_function(tcx, def, &plan);
+    if let Some(function) = &function {
+        plan.query_inputs.track_signature(tcx, &function.name);
+    }
     (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.fn_sig)(tcx, def).map_bound(|signature| {
         let sites = function
             .as_ref()
@@ -252,10 +259,10 @@ pub(super) fn native_function_signature<'tcx>(
             None => retained,
         };
         let native = crate::native_loans::signature(tcx, retained);
-        if let (Some(function), Some(tracked)) = (function.as_deref(), tracked.as_ref())
+        if let Some(function) = function.as_deref()
             && function.name == "main"
         {
-            record_main_signature(tcx, def, &plan, function, tracked, (signature, native));
+            record_main_signature(tcx, def, &plan, function, (signature, native));
         }
         native
     })
@@ -267,7 +274,6 @@ fn record_main_signature<'tcx>(
     def: LocalDefId,
     plan: &PlanReader,
     function: &crate::plan::Function,
-    tracked: &TrackedDefinition<'tcx, '_>,
     (stock, native): (rustc_middle::ty::PolyFnSig<'tcx>, rustc_middle::ty::PolyFnSig<'tcx>),
 ) {
     if std::env::var_os("INCAN_NATIVE_TIMING").as_deref() != Some(std::ffi::OsStr::new("incremental"))
@@ -276,6 +282,9 @@ fn record_main_signature<'tcx>(
     {
         return;
     }
+    let Some(tracked) = track_definition(tcx, def, plan) else {
+        return;
+    };
     let input = tracked.input;
     let selected = tracked.hir.is_owner()
         && tracked.hir.owner.def_id == def
@@ -319,9 +328,13 @@ fn record_main_signature<'tcx>(
     );
 }
 
-/// Select only the plan's source-named root functions; synthesized closures retain their separate contracts.
-fn planned_function(tcx: TyCtxt<'_>, def: LocalDefId, plan: &PlanReader) -> Option<FunctionSlot> {
-    let name = super::native_frames::function_name(tcx, def)?;
+/// Borrow the admitted mixed owner or the exact declaration of an ordinary native partition.
+pub(super) fn planned_function(tcx: TyCtxt<'_>, def: LocalDefId, plan: &PlanReader) -> Option<FunctionSlot> {
+    let name = if super::late_hir::active() {
+        super::native_frames::function_name(tcx, def)?
+    } else {
+        plan.function_name_at(tcx, def)?
+    };
     match plan.function(name.as_str()) {
         Ok(function) => function,
         Err(error) => tcx.dcx().fatal(error.to_string()),
@@ -351,13 +364,14 @@ pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal
         Ok(plan) => plan,
         Err(error) => tcx.dcx().fatal(error.to_string()),
     };
-    let _ = track_definition(tcx, def, &plan);
     let read = match plan.mir_function(tcx, def) {
         Ok(Some(read)) => read,
         Ok(None) => return placeholders::stock_mir(tcx, def),
         Err(error) => tcx.dcx().fatal(error.to_string()),
     };
+    super::query_report::evaluated(tcx, def.to_def_id(), DepKind::mir_built);
     let function = read.function();
+    plan.query_inputs.track_body(tcx, &function.name);
     let result = match read.kind() {
         MirKind::Ordinary => bodies::body(tcx, def, function),
         MirKind::GeneratorConstructor => crate::captured_generators::constructor(tcx, def, function),

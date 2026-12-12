@@ -1,11 +1,12 @@
 //! One compilation's record-backed native definitions and stable rustc definition index.
 
 use super::native_frames::{MirFrames, MirRead};
-use super::{DriverError, LocalDefId, Path, Plan, TyCtxt};
+use super::query_inputs::{ExternalSite, QueryInputs};
+use super::{Arc, DriverError, Path, Plan, TyCtxt};
 use incan_mir_plan_native::AdmittedDefinition;
 use incan_mir_plan_native::FunctionSlot;
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::DefId;
+use rustc_hir::def_id::{DefId, LocalDefId};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::OnceLock;
@@ -49,15 +50,36 @@ impl DefinitionInput {
 pub(crate) struct PlanReader {
     plan: Plan,
     mir: Option<MirFrames>,
+    original_externals: Option<Arc<Vec<crate::plan::ExternalFunction>>>,
     by_name: HashMap<String, usize>,
     function_inputs: HashMap<String, DefinitionInput>,
     alias_inputs: HashMap<String, DefinitionInput>,
     named_items: OnceLock<HashMap<String, DefId>>,
+    partition: bool,
+    pub(super) query_inputs: Arc<QueryInputs>,
 }
 
 impl PlanReader {
+    /// Open the unit's records and retain its declaration namespace across metadata refinement.
+    pub(super) fn for_unit(
+        plan: Plan,
+        report: Option<&Path>,
+        compact: Vec<AdmittedDefinition>,
+        partition: bool,
+    ) -> Result<Self, String> {
+        let mut reader = Self::new(plan, report, compact)?;
+        reader.partition = partition;
+        Ok(reader)
+    }
+
+    /// Issue independent HIR input owners for a request with an incremental session.
+    pub(super) fn issue_query_inputs(&mut self) -> Result<(), String> {
+        self.query_inputs = Arc::new(QueryInputs::issued(self)?);
+        Ok(())
+    }
+
     /// Authenticate the native-interface and every per-function product before exposing query answers.
-    pub(super) fn new(plan: Plan, report: Option<&Path>, compact: Vec<AdmittedDefinition>) -> Result<Self, String> {
+    fn new(plan: Plan, report: Option<&Path>, compact: Vec<AdmittedDefinition>) -> Result<Self, String> {
         let mut reader = Self::with_inputs(plan, HashMap::new(), HashMap::new());
         let compact = reader.index_compact_definitions(compact)?;
         let strict = !compact.is_empty();
@@ -107,10 +129,13 @@ impl PlanReader {
         Self {
             plan,
             mir: None,
+            original_externals: None,
             by_name,
             function_inputs,
             alias_inputs,
             named_items: OnceLock::new(),
+            partition: false,
+            query_inputs: Arc::default(),
         }
     }
 
@@ -121,7 +146,16 @@ impl PlanReader {
 
     /// Keep authenticated definition inputs when native metadata refines only invocation-local plan facts.
     pub(super) fn with_plan(&self, plan: Plan) -> Self {
-        Self::with_inputs(plan, self.function_inputs.clone(), self.alias_inputs.clone())
+        let mut reader = Self::with_inputs(plan, self.function_inputs.clone(), self.alias_inputs.clone());
+        // Metadata refinement needs the original external selectors, never the replaced executable frames.
+        reader.original_externals = Some(
+            self.original_externals
+                .clone()
+                .unwrap_or_else(|| Arc::new(self.plan.externals.clone())),
+        );
+        reader.partition = self.partition;
+        reader.query_inputs = Arc::clone(&self.query_inputs);
+        reader
     }
 
     /// Validate each authenticated compact definition against the existing indexed active plan exactly once.
@@ -300,12 +334,16 @@ impl PlanReader {
         self.by_name.contains_key(name)
     }
 
-    /// Fingerprint every model and enum layout of the plan from its debug text, keyed and identified by its name.
+    /// Fingerprint the inputs read by the native alias query. Rustc tracks ordinary declarations and layout
+    /// access separately through their HIR and ADT queries.
     fn layout_inputs(plan: &Plan) -> Result<HashMap<String, DefinitionInput>, String> {
         let mut inputs = HashMap::new();
-        for layout in &plan.models {
-            let fingerprint = incan_semantics_core::semantic_digest::semantic_digest(&format!("{layout:?}"))
-                .map_err(|error| format!("cannot fingerprint native layout input: {error}"))?;
+        for layout in plan.models.iter().filter(|layout| !layout.library_item.is_empty()) {
+            let fingerprint = incan_semantics_core::semantic_digest::semantic_digest(&(
+                &layout.library_item,
+                &layout.library_type_arguments,
+            ))
+            .map_err(|error| format!("cannot fingerprint native layout input: {error}"))?;
             inputs.insert(
                 layout.name.clone(),
                 DefinitionInput {
@@ -315,9 +353,22 @@ impl PlanReader {
                 },
             );
         }
-        for layout in &plan.enums {
-            let fingerprint = incan_semantics_core::semantic_digest::semantic_digest(&format!("{layout:?}"))
-                .map_err(|error| format!("cannot fingerprint native layout input: {error}"))?;
+        for layout in plan
+            .enums
+            .iter()
+            .filter(|layout| layout.carrier != crate::plan::Carrier::Declared || !layout.library_item.is_empty())
+        {
+            let fields: Vec<_> = layout.variants.iter().map(|variant| &variant.fields).collect();
+            let fingerprint = if layout.carrier == crate::plan::Carrier::Declared {
+                incan_semantics_core::semantic_digest::semantic_digest(&(
+                    &layout.carrier,
+                    &layout.library_item,
+                    &layout.library_type_arguments,
+                ))
+            } else {
+                incan_semantics_core::semantic_digest::semantic_digest(&(&layout.carrier, fields))
+            }
+            .map_err(|error| format!("cannot fingerprint native layout input: {error}"))?;
             inputs.insert(
                 layout.name.clone(),
                 DefinitionInput {
@@ -378,6 +429,60 @@ impl PlanReader {
         self.mir.as_ref().ok_or(DriverError::State)?.remaining()
     }
 
+    /// Select the checked external signature used for disambiguation or a call site's const-argument equation.
+    /// Record order is preserved when a native metadata refinement supplies inferred type arguments.
+    pub(crate) fn external(
+        &self,
+        tcx: TyCtxt<'_>,
+        path: &str,
+        types: &[crate::plan::PlanType],
+        site: ExternalSite<'_>,
+    ) -> Result<&crate::plan::ExternalFunction, super::PlanError> {
+        let original = self.original_externals.as_deref().unwrap_or(&self.plan.externals);
+        let (index, _) = original
+            .iter()
+            .enumerate()
+            .find(|(_, external)| {
+                external.path == path
+                    && external.type_arguments == types
+                    && match site {
+                        ExternalSite::Signature => true,
+                        ExternalSite::Call(span) => external.span == *span,
+                    }
+            })
+            .ok_or_else(|| super::PlanError::UnknownCallee(path.into()))?;
+        self.query_inputs.track_external(tcx, index, site);
+        Ok(&self.externals[index])
+    }
+
+    /// Select only the owner emitted for this Plan function. The process dispatcher and macro-generated items
+    /// may have the same spelling without owning the record.
+    pub(super) fn function_name_at(&self, tcx: TyCtxt<'_>, def: LocalDefId) -> Option<rustc_span::Symbol> {
+        if tcx.def_kind(def) != DefKind::Fn {
+            return None;
+        }
+        let id = def.to_def_id();
+        let name = tcx.opt_item_name(id)?;
+        let parent = tcx.parent(id);
+        if self.partition {
+            if tcx.def_kind(parent) != DefKind::Mod || !tcx.opt_parent(parent).is_some_and(DefId::is_crate_root) {
+                return None;
+            }
+            let partition = tcx.opt_item_name(parent).and_then(|module| {
+                module
+                    .as_str()
+                    .strip_prefix(super::declarations::PARTITION_MODULE_PREFIX)
+                    .and_then(|partition| partition.parse::<usize>().ok())
+            });
+            if partition != Some(self.function_partition(name.as_str())) {
+                return None;
+            }
+        } else if !parent.is_crate_root() {
+            return None;
+        }
+        self.by_name.contains_key(name.as_str()).then_some(name)
+    }
+
     /// The authenticated record input of the active function `name`, when the report supplied one.
     pub(super) fn function_input(&self, name: &str) -> Option<&DefinitionInput> {
         self.function_inputs.get(name)
@@ -397,7 +502,7 @@ impl PlanReader {
             .unwrap_or_else(|| stable_partition(name))
     }
 
-    /// The first source-local function item named `name` among the session's crate items.
+    /// Resolve a source function in its issued namespace or an adapter bridge emitted outside the Plan's roster.
     pub(crate) fn item(&self, tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
         if super::late_hir::active() {
             return super::late_hir::item(name);
@@ -407,16 +512,26 @@ impl PlanReader {
                 let mut items = HashMap::new();
                 for item in tcx.hir_crate_items(()).free_items() {
                     let definition = item.owner_id.to_def_id();
-                    if tcx.def_kind(definition) == DefKind::Fn
-                        && let Some(symbol) = tcx.opt_item_name(definition)
-                    {
-                        items.entry(symbol.as_str().to_owned()).or_insert(definition);
+                    if tcx.def_kind(definition) != DefKind::Fn {
+                        continue;
                     }
+                    let Some(symbol) = tcx.opt_item_name(definition) else {
+                        continue;
+                    };
+                    let name = symbol.as_str();
+                    if self.by_name.contains_key(name) && self.function_name_at(tcx, item.owner_id.def_id).is_none() {
+                        continue;
+                    }
+                    items.entry(name.to_owned()).or_insert(definition);
                 }
                 items
             })
             .get(name)
             .copied()
+            .inspect(|def| {
+                // This per-definition read also applies when the request-local index was already populated.
+                tcx.def_kind(*def);
+            })
     }
 
     /// Emit deterministic test evidence only when explicitly requested by the caller.
