@@ -74,7 +74,7 @@ from compiler_body_projection import (
     source_projection,
 )
 from compiler_body_keys import body_key, namespace_header_key, namespace_key, project_declaration_slot
-from compiler_rust_records import RUST_SLOT, SelectedRustRecords, checked_rust_slots, selected_rust_values
+from compiler_rust_witnesses import checked_rust_slots, read_rust_witnesses
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_body_values import CoveredBodyOwners, SelectedBodyRecord
 from compiler_selected_body_roots import BodyRootSelection
@@ -198,6 +198,7 @@ pub def prepare_compiled_bodies(
     report_roots: bool = false,
     provider_shapes: ProviderCallShapeSelection = ProviderCallShapeSelection(),
     ranked_methods: Dict[str, list[MethodLookup]] = {},
+    ranked_rust_witnesses: str = "",
 ) -> Result[PreparedCompiledBodies, str]:
     """
     Stage one successful compiler sidecar through source projections and witnessed checker evaluations.
@@ -223,6 +224,11 @@ pub def prepare_compiled_bodies(
         transaction, unit, origin, authenticated.outputs, authenticated.methods, authenticated.project_sources,
         compiler, captured_sources, selected,
     )?
+    if unit.graph_rust_selection != "":
+        observed = read_rust_witnesses(ranked_rust_witnesses + authenticated.rust_witnesses, origin)?
+        staged.source.bind_rust_witnesses(
+            selected, origin, unit.graph_rust_replay, observed,
+        )
     for slot in provider_shapes.values.keys():
         staged.source.add(slot, provider_shapes.values[slot].digest)
     for positioned in captured_positions.keys():
@@ -332,7 +338,7 @@ def stage_compiled_scope_and_namespaces(
     for slot in dependencies.retained.keys():
         staged.source.add(slot, dependencies.retained[slot])
     if staged.source.rust_records:
-        stage_namespace_rust_reads(staged.source, authenticated, retained, origin, dependencies.modules)?
+        stage_namespace_rust_reads(staged.transaction, staged.source, authenticated, retained, origin, dependencies.modules)?
     record_work(Operation.EngineGraphStaging, "compiled-scope-order", staging_scope)
     staging_namespaces = begin_work()
     stage_compiled_namespaces(
@@ -412,8 +418,8 @@ def stage_compiled_body_values(
                     local_reads.append(prepared_product_request(signature_scope_key(key)))
                 None => pass
         local_reads.extend([prepared_product_request(key) for key in offered])
-        if unit.graph_rust_slots != "":
-            local_reads.extend(rust_inputs(source, value, origin)?)
+        if source.rust_records:
+            local_reads.extend([prepared_product_request(key) for key in source.rust_reads_by_owner(value.identity)])
         local_receipt = source.receipt(scope, local_key, local_reads, position.evidence)?
         local = prepare_evaluation(
             prepared,
@@ -468,44 +474,33 @@ def stage_compiled_body_values(
     return Ok(published)
 
 
-def rust_inputs(
-    mut source: PreparedBodyRecordSource, value: CompiledBodyValue, origin: str,
-) -> Result[list[RecordRequest], str]:
-    """Bind the owner to the selected mutable slots it read. Frozen toolchain facts witness the compiler generation."""
-    declared = bound_rust_inputs(source, value.declaration, value.identity, origin)?
-    statements = bound_rust_inputs(source, value.final, value.identity, origin)?
-    return Ok([prepared_product_request(key) for key in declared + statements])
-
-
 def bound_rust_inputs(
-    mut source: PreparedBodyRecordSource, fields: bytes, identity: str, origin: str,
+    mut prepared: Transaction, mut source: PreparedBodyRecordSource, fields: bytes, identity: str, origin: str,
 ) -> Result[list[RecordKey], str]:
     """Validate absent slots against this request's selected facts and keep the exact checked keys."""
     mut keys: list[RecordKey] = []
     for key, absent in checked_rust_slots(fields, identity, origin)?:
-        if absent:
-            source.add_absence(key)?
-            keys.append(key)
-        elif source.holds_rust(key)?:
-            keys.append(key)
+        source.bind_rust_read(prepared, key, absent)?
+        keys.append(key)
     return Ok(keys)
 
 
 def stage_namespace_rust_reads(
-    mut source: PreparedBodyRecordSource, authenticated: Borrowed[AuthenticatedCompiledBodies],
+    mut prepared: Transaction, mut source: PreparedBodyRecordSource, authenticated: Borrowed[AuthenticatedCompiledBodies],
     retained: list[SelectedBodyRecord], origin: str, mut dependencies: Dict[str, list[RecordKey]],
 ) -> Result[None, str]:
     """A whole-namespace restore also restores each contained owner's checked Rust inputs."""
     for value in authenticated.outputs.values:
-        mut reads = bound_rust_inputs(source, value.declaration, value.identity, origin)?
-        reads.extend(bound_rust_inputs(source, value.final, value.identity, origin)?)
+        mut reads = bound_rust_inputs(prepared, source, value.declaration, value.identity, origin)?
+        reads.extend(bound_rust_inputs(prepared, source, value.final, value.identity, origin)?)
         for key in reads:
             add_namespace_read(dependencies, value.module, key)
+        source.remember_rust_reads(value.identity, reads)
     reader = prepare_executable_owner_reader()?
     for record in retained:
         if record.identity not in authenticated.restored_owners or len(record.body_ir) == 0:
             continue
-        reads = bound_rust_inputs(source, record.final, record.identity, origin)?
+        reads = bound_rust_inputs(prepared, source, record.final, record.identity, origin)?
         if len(reads) > 0:
             owner = typed_owner_metadata(reader, record.body_ir)?
             for key in reads:
@@ -717,11 +712,6 @@ def stage_compiled_body_sources(
     generation = compiler_generation_record(origin, compiler)
     stage_source_record(prepared, source, generation)?
     source.bind_compiler(generation.key)
-    if unit.graph_rust_slots != "":
-        selecting_rust = begin_work()
-        selection = SelectedRustRecords(cache=unit.graph_rust_cache, slots=unit.graph_rust_slots)
-        source.bind_rust_selection(selected, origin, selection)?
-        record_work(Operation.EngineGraphStaging, "compiled-rust-slot-values", selecting_rust)
     projecting = begin_work()
     mut lookup_modules: set[str] = set()
     for groups in methods.groups.values():
@@ -998,7 +988,7 @@ def lowering_witnesses(
 
                         source.add(encoded, value)
                         signatures.append(input)
-                ReadWitness.Absent(missing) if missing.request.key.family == RUST_SLOT => pass
+                ReadWitness.Absent(missing) if missing.request.key.family == SourceFamily.DeclarationLookup.value() => pass
                 _ => return Err("retained lowering owner has an unsupported checker witness")
         if not carried:
             for feature in projections[decoded.source].feature_inputs:

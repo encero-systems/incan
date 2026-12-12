@@ -128,6 +128,39 @@ pub fn rust_thread_safety_owner(key: &str) -> Option<&str> {
     key.strip_suffix(THREAD_SAFETY_SUFFIX)
 }
 
+/// Name the alias-only Rust lookup independently of a complete item lookup.
+pub fn rust_type_alias_key(path: &str) -> String {
+    format!("{path}{TYPE_ALIAS_SUFFIX}")
+}
+
+/// Recover the item path of a selector that reads only its type alias.
+pub fn rust_type_alias_owner(key: &str) -> Option<&str> {
+    key.strip_suffix(TYPE_ALIAS_SUFFIX)
+}
+
+/// Name an indexed public re-export supplied by one selected Loaf.
+pub fn rust_reexport_key(library: &str, path: &str) -> String {
+    format!("{path}{REEXPORT_PREFIX}{library}]")
+}
+
+/// Recover a re-export's explicit Loaf authority and original Rust path.
+pub fn rust_reexport_owner(key: &str) -> Option<(&str, &str)> {
+    let (path, library) = key.strip_suffix(']')?.rsplit_once(REEXPORT_PREFIX)?;
+    Some((library, path))
+}
+
+/// Compiler-generation facts have no mutable project slot.
+pub fn rust_lookup_is_frozen(path: &str) -> bool {
+    if rust_reexport_owner(path).is_some() {
+        return false;
+    }
+    let path = path.strip_prefix("dyn ").unwrap_or(path);
+    matches!(path.split("::").next(), Some("std" | "core" | "alloc" | "[]"))
+}
+
+const TYPE_ALIAS_SUFFIX: &str = "::[type-alias]";
+const REEXPORT_PREFIX: &str = "::[loaf-reexport:";
+
 const THREAD_SAFETY_SUFFIX: &str = "::[thread-safety]";
 
 /// Metadata for one resolved Rust item (type, fn, module, …).

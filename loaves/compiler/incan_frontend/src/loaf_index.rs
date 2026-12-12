@@ -31,6 +31,8 @@ mod published_artifact;
 pub(crate) use published_artifact::read_fact_manifest;
 mod retained;
 mod rust_facts;
+mod rust_witnesses;
+pub use rust_witnesses::RustLookupWitness;
 
 use lazy_entry::IndexedLoaf;
 pub use lazy_entry::{CHECKED_BODY_ARCHIVE_EXTENSION, EXECUTABLE_REPRESENTATION_EXTENSION};
@@ -246,6 +248,8 @@ pub struct LoafIndex {
     /// Items already resolved through the lookup order, decoded once and shared: the checker asks for the same
     /// items many times, and a trait's metadata carries every implementation it has.
     resolved_rust_items: Arc<Mutex<rust_facts::ResolvedRustItems>>,
+    /// Witnesses belong to one explicitly requested checking or validation activation.
+    rust_witnesses: Option<Arc<Mutex<rust_witnesses::RustLookupWitnesses>>>,
     /// The first Rust ABI cache read that failed during a lookup, which `validate_demands` reports: a cache that
     /// cannot answer refuses the compilation instead of looking like a missing item.
     rust_abi_failure: Arc<OnceLock<LoafIndexError>>,
@@ -296,6 +300,7 @@ impl LoafIndex {
             absent_rust_paths: BTreeSet::new(),
             unadmitted_rust: BTreeMap::new(),
             resolved_rust_items: Arc::default(),
+            rust_witnesses: None,
             rust_abi_failure: Arc::default(),
         })
     }
