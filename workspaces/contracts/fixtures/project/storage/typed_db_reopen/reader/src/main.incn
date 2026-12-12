@@ -1,0 +1,33 @@
+from std import db
+from std.fs import Path
+
+
+pub model Invoice:
+    pub amount: int
+    pub buyer [renamed_from="customer"]: str
+    pub memo: Option[str]
+
+
+def main() -> Result[None, db.DbError]:
+    """Read the exact row from the prior process under a compatible schema."""
+    database = db.open(Path("rows.db"))
+    identity = Path("record-id").read_text("utf-8", "strict").map_err(
+        (_) => db.DbError(kind=db.DbFailure.Io, operation="read fixture identity", object="record-id"),
+    )?
+    # --8<-- [start:read]
+    mut reader = database.read().acquire()?
+    invoices = reader.family[Invoice]("invoices")?
+    record = reader.record_id(invoices, identity)?
+    match reader.get(invoices, record)?:
+        db.RecordState.Present(row) =>
+            assert row.value.amount == 37
+            assert row.value.buyer == "Ada"
+            assert row.value.memo is None
+        _ => assert false
+    # --8<-- [end:read]
+    match reader.get(invoices, record)?:
+        db.RecordState.Present(row) => assert row.value.buyer == "Ada" and row.value.memo is None
+        _ => assert false
+    reader.close()
+    println("typed rows agree")
+    return Ok(None)

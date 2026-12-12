@@ -1,0 +1,183 @@
+# behavior: typed rows survive a compatible model edit and reopen, abort, and acquiring an absent read view
+# fresh-project:
+# cli-commands:
+#   run src/main.incn
+#   run reader/src/main.incn
+# expect-stdout:
+#   typed rows agree
+
+from rust::std::thread import sleep
+from rust::std::time import Duration as RustDuration
+from std import db
+from std.datetime.runtime import Duration
+from std.fs import Path
+from std.primitives.crumb import CrumbError, operation_budget
+from std.primitives.crumb.encoding_buffer import EncodingBuffer
+
+
+pub model Invoice:
+    pub customer: str
+    pub amount: int
+
+
+def main() -> Result[None, db.DbError]:
+    """Publish a row, verify a staged edit, then close without publishing it."""
+    verify_crumb_conversion()?
+    database = db.open(Path("rows.db"))
+    # --8<-- [start:write]
+    mut store = database.acquire()?
+    invoices = store.family[Invoice]("invoices")?
+    mut writer = database.write().acquire()?
+    _ = writer.declare(invoices)?
+    record = writer.insert(invoices, Invoice(customer="Ada", amount=37))?
+
+    mut pending = database.transaction().acquire()?
+    pending.put(invoices, record, Invoice(customer="Ada", amount=41))?
+    match pending.get(invoices, record)?:
+        db.RecordState.Present(staged) => assert staged.value.amount == 41
+        _ => assert false
+    pending.abort()
+    check_grants(database, invoices, record)?
+    writer.close()
+    store.close()
+    # --8<-- [end:write]
+    check_read_scope(database)?
+    check_history(database, invoices, record)?
+    _ = Path("record-id").write_text(record.identity(), "utf-8", "strict", "").map_err(
+        (_) => db.DbError(kind=db.DbFailure.Io, operation="write fixture identity", object="record-id"),
+    )?
+    println("typed rows agree")
+    return Ok(None)
+
+
+def check_read_scope(database: db.Database) -> Result[None, db.DbError]:
+    """A read scope can see an absent view without registering the view name."""
+    store = database.acquire()?
+    unseen = database.read("preview").acquire()?
+    _ = store.fork(unseen, "preview")?
+    return Ok(None)
+
+
+def check_history(
+    database: db.Database, invoices: db.Family[Invoice], record: db.RecordId[Invoice],
+) -> Result[None, db.DbError]:
+    """Keep a leased revision readable across policy shortening and physical reclamation."""
+    store = database.acquire()?
+    source = database.read().acquire()?
+    view = store.fork(source, "history")?
+    view.set_history(db.HistoryPolicy(expire_after=None))?
+    mut first = view.snapshot()?
+    revision = first.revision()?
+    mut write = view.begin()?
+    write.put(invoices, record, Invoice(customer="Ada", amount=101))?
+    _ = write.commit()?
+    assert view.history()?.readable_revisions == 2
+    mut extra = view.snapshot_at(revision)?
+    extra.close()
+    middle = view.snapshot()?.revision()?
+    mut next = view.begin()?
+    next.put(invoices, record, Invoice(customer="Ada", amount=103))?
+    _ = next.commit()?
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0)), keep_last=1))?
+    assert view.history()?.oldest_revision == middle
+    assert view.history()?.readable_revisions == 2
+    assert_unavailable(view, revision)?
+
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0))))?
+    assert view.history()?.readable_revisions == 1
+    assert len(view.history()?.holders) > 0
+    assert_unavailable(view, revision)?
+    held = store.compact()?
+    assert revision in [holder.revision for holder in held.holders if holder.view == "history"]
+    match first.get(invoices, record)?:
+        db.RecordState.Present(old) => assert old.value.amount == 37
+        _ => assert false
+    first.close()
+    reclaimed = store.compact()?
+    assert reclaimed.bytes_reclaimed > 0
+    assert revision in [item.revision for item in reclaimed.revisions if item.view == "history"]
+    assert_unavailable(view, revision)?
+    view.set_history(db.HistoryPolicy(expire_after=None))?
+    assert_unavailable(view, revision)?
+    check_elapsed_history(store, source, invoices, record)?
+    return Ok(None)
+
+
+def check_elapsed_history(
+    store: db.Store, source: db.Snapshot, invoices: db.Family[Invoice], record: db.RecordId[Invoice],
+) -> Result[None, db.DbError]:
+    """Apply elapsed expiry on acquisition and preserve that release through a subsequent policy extension."""
+    view = store.fork(source, "timed")?
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.milliseconds(1))))?
+    earlier = view.snapshot()?.revision()?
+    mut write = view.begin()?
+    write.put(invoices, record, Invoice(customer="Ada", amount=107))?
+    _ = write.commit()?
+    sleep(RustDuration.from_millis(5u64))
+    assert_unavailable(view, earlier)?
+    view.set_history(db.HistoryPolicy(expire_after=None))?
+    assert_unavailable(view, earlier)?
+    return Ok(None)
+
+
+def assert_unavailable(view: db.View, revision: int) -> Result[None, db.DbError]:
+    """Require logical unavailability regardless of the continued presence of the released bytes."""
+    match view.snapshot_at(revision):
+        Err(error) => assert error.kind == db.DbFailure.Unavailable
+        Ok(_) => assert false
+    return Ok(None)
+
+
+def verify_crumb_conversion() -> Result[None, db.DbError]:
+    """Convert a declared model through both automatic Crumb members."""
+    original = Invoice(customer="Ada", amount=37)
+    encoded = original.crumble().map_err(codec_failure)?
+    mut cold = operation_budget().map_err(codec_failure)?
+    _ = encoded.reconstruct[Invoice](cold).map_err(codec_failure)?
+    mut warm = operation_budget().map_err(codec_failure)?
+    again = encoded.reconstruct[Invoice](warm).map_err(codec_failure)?
+    cold_bytes, cold_elements = cold.codec_allowance()
+    warm_bytes, warm_elements = warm.codec_allowance()
+    assert warm_bytes > cold_bytes and warm_elements > cold_elements
+    assert again.customer == "Ada" and again.amount == 37
+    restored = Invoice.from_crumb(encoded).map_err(codec_failure)?
+    assert restored.customer == "Ada" and restored.amount == 37
+    return Ok(None)
+
+
+def check_grants(
+    database: db.Database, invoices: db.Family[Invoice], record: db.RecordId[Invoice],
+) -> Result[None, db.DbError]:
+    """Require independent authority for a claim and refuse a different revision coordinate."""
+    reader = database.read().acquire()?
+    mut budget = operation_budget().map_err(codec_failure)?
+    permit = reader.grant(invoices, record, budget)?
+    encoded = permit.claim_bytes(budget).map_err(codec_failure)?
+    bytes_before, steps_before = budget.codec_allowance()
+    claim = db.read_claim[Invoice](encoded, budget)?
+    bytes_after, steps_after = budget.codec_allowance()
+    assert bytes_after < bytes_before and steps_after < steps_before
+    assert claim.identity() == record.identity()
+    admitted = db.reconstruct_grant(claim, permit, budget)?
+    result = admitted.read(invoices)?
+    assert result.value.amount == 37
+
+    last = len(encoded) - 1
+    mut replacement = 48
+    if encoded[last] == 48u8:
+        replacement = 49
+    mut pending = EncodingBuffer.create()
+    pending.append(encoded[:last], budget).map_err(codec_failure)?
+    pending.octet(replacement, budget).map_err(codec_failure)?
+    forged = db.read_claim[Invoice](pending.finish(budget).map_err(codec_failure)?, budget)?
+    assert forged.identity() == claim.identity()
+    assert forged.revision_identity() != claim.revision_identity()
+    match db.reconstruct_grant(forged, permit, budget):
+        Err(error) => assert error.kind == db.DbFailure.Access
+        Ok(_) => assert false
+    return Ok(None)
+
+
+def codec_failure(error: CrumbError) -> db.DbError:
+    """Preserve the Crumb error if a reference fixture cannot be prepared."""
+    return db.DbError(kind=db.DbFailure.Codec, operation="reference fixture", object="", cause=Some(error))
