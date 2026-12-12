@@ -3,7 +3,9 @@
 use crate::error::PlanError;
 use crate::plan::{Constant, FrozenValue, PlanType};
 use crate::types::native_type;
+use incan_frozen_index::{Fingerprint, FrozenKey, bake_buckets};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
+use incan_mir_plan_native::{frozen_keys::key_is_indexed, tuple_element_type};
 use rustc_abi::{FieldIdx, Size, TagEncoding, VariantIdx, Variants};
 use rustc_index::IndexVec;
 use rustc_middle::mir::{
@@ -32,10 +34,12 @@ pub fn construct<'tcx>(
 ) -> Result<mir::Rvalue<'tcx>, PlanError> {
     let carrier = native_type(tcx, ty)?;
     let storage = storage(tcx, carrier, ty)?;
-    let (id, count) = allocate(tcx, storage.element, collection_width(ty)?, values)?;
+    let width = collection_width(ty)?;
+    let (id, count) = allocate(tcx, storage.element, width, values)?;
     let mut operands = vec![literal_slice(id, count, storage.data)];
     if let Some(index) = storage.index {
-        operands.push(literal_slice(empty_index(tcx)?, 0, index));
+        let (id, count) = allocate_index(tcx, ty, width, values)?;
+        operands.push(literal_slice(id, count, index));
     }
     Ok(mir::Rvalue::Aggregate(
         Box::new(mir::AggregateKind::Adt(
@@ -133,12 +137,6 @@ fn slice_element(field: Ty<'_>) -> Option<Ty<'_>> {
     }
 }
 
-/// Give the next runtime an empty index with the target's usize alignment so it uses ordinary key comparisons.
-fn empty_index(tcx: TyCtxt<'_>) -> Result<AllocId, PlanError> {
-    let (id, _) = allocate(tcx, tcx.types.usize, 1, &[])?;
-    Ok(id)
-}
-
 /// A dictionary row has two logical storage arguments. A list item or set item is one value, even if it is a pair.
 fn collection_width(ty: &PlanType) -> Result<usize, PlanError> {
     match ty {
@@ -178,6 +176,90 @@ fn allocate<'tcx>(
     allocation.mutability = rustc_hir::Mutability::Not;
     let id = tcx.reserve_and_set_memory_dedup(tcx.mk_const_alloc(allocation), mir::interpret::CTFE_ALLOC_SALT);
     Ok((id, count))
+}
+
+/// Hash each admitted key once, then emit the bucket offsets and row ordinals with target width and alignment.
+fn allocate_index(
+    tcx: TyCtxt<'_>,
+    ty: &PlanType,
+    width: usize,
+    values: &[FrozenValue],
+) -> Result<(AllocId, u64), PlanError> {
+    let mut hashes = Vec::new();
+    if let PlanType::FrozenCollection(_, fields) = ty
+        && let Some(key) = fields.first()
+        && key_is_indexed(key)
+    {
+        hashes.reserve(values.len() / width);
+        for row in values.chunks_exact(width) {
+            let mut state = Fingerprint::new();
+            fingerprint(key, &row[0], &mut state)?;
+            hashes.push(state.finish());
+        }
+    }
+    let index = bake_buckets(&hashes);
+    let count = u64::try_from(index.len()).map_err(|_| invalid("bucket table length"))?;
+    let layout = tcx
+        .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(tcx.types.usize))
+        .map_err(|error| invalid(format!("bucket ordinal layout: {error:?}")))?;
+    let word = layout.size;
+    let size = word
+        .checked_mul(count, &tcx.data_layout)
+        .ok_or_else(|| invalid("bucket table exceeds target limits"))?;
+    let mut allocation = Allocation::new(size, layout.align.abi, AllocInit::Uninit, ());
+    let mut offset = Size::ZERO;
+    for ordinal in index {
+        put(
+            tcx,
+            &mut allocation,
+            offset,
+            word,
+            Scalar::from_uint(ordinal as u128, word),
+        )?;
+        offset += word;
+    }
+    allocation.mutability = rustc_hir::Mutability::Not;
+    let id = tcx.reserve_and_set_memory_dedup(tcx.mk_const_alloc(allocation), mir::interpret::CTFE_ALLOC_SALT);
+    Ok((id, count))
+}
+
+/// Hash a native literal through the same component encoding used by its runtime probe.
+fn fingerprint(key: &PlanType, value: &FrozenValue, state: &mut Fingerprint) -> Result<(), PlanError> {
+    match (key, value) {
+        (_, FrozenValue::Scalar(Constant::Int(value))) => value.fingerprint_into(state),
+        (_, FrozenValue::Scalar(Constant::Bool(value))) => value.fingerprint_into(state),
+        (_, FrozenValue::Scalar(Constant::Float(value))) => value.fingerprint_into(state),
+        (_, FrozenValue::Scalar(Constant::Text(value))) => value.fingerprint_into(state),
+        (_, FrozenValue::Scalar(Constant::Numeric(value, ty))) => fingerprint_numeric(ty, value, state)?,
+        (_, FrozenValue::Bytes(values)) => {
+            state.word(values.len() as u128);
+            for &value in values {
+                let byte = u8::try_from(value).map_err(|_| invalid("non-byte hash input"))?;
+                state.push_byte(byte);
+            }
+        }
+        (PlanType::Tuple(fields), FrozenValue::Collection(_, values)) if fields.len() == values.len() => {
+            for (field, value) in fields.iter().zip(values) {
+                fingerprint(&tuple_element_type(field), value, state)?;
+            }
+        }
+        _ => return Err(invalid("key fingerprint layout")),
+    }
+    Ok(())
+}
+
+/// Interpret checked exact-width literal payloads, including floating-point bit payloads.
+fn fingerprint_numeric(ty: &PlanType, value: &str, state: &mut Fingerprint) -> Result<(), PlanError> {
+    let invalid_value = |_: std::num::ParseIntError| invalid("numeric hash input");
+    match ty {
+        PlanType::F32 => f32::from_bits(value.parse().map_err(invalid_value)?).fingerprint_into(state),
+        PlanType::F64 => f64::from_bits(value.parse().map_err(invalid_value)?).fingerprint_into(state),
+        PlanType::Int | PlanType::I8 | PlanType::I16 | PlanType::I32 | PlanType::I128 | PlanType::ISize => {
+            value.parse::<i128>().map_err(invalid_value)?.fingerprint_into(state);
+        }
+        _ => value.parse::<u128>().map_err(invalid_value)?.fingerprint_into(state),
+    }
+    Ok(())
 }
 
 /// Write a tuple or a model in declaration order, using only the linked type's offsets and field types.
@@ -305,10 +387,12 @@ fn write<'tcx>(
         }
         (ty::Adt(..), FrozenValue::Collection(carrier, values)) if native_type(tcx, carrier)? == ty => {
             let storage = storage(tcx, ty, carrier)?;
-            let (id, count) = allocate(tcx, storage.element, collection_width(carrier)?, values)?;
+            let width = collection_width(carrier)?;
+            let (id, count) = allocate(tcx, storage.element, width, values)?;
             fat_pointer(tcx, allocation, offset + layout.fields.offset(0), id, count)?;
             if storage.index.is_some() {
-                fat_pointer(tcx, allocation, offset + layout.fields.offset(1), empty_index(tcx)?, 0)?;
+                let (id, count) = allocate_index(tcx, carrier, width, values)?;
+                fat_pointer(tcx, allocation, offset + layout.fields.offset(1), id, count)?;
             }
             Ok(())
         }
