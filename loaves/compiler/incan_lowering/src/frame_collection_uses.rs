@@ -331,7 +331,7 @@ fn copies_whole_collection(body: &Body, place: &Place, input: &Operand, polls: &
     let Some(source) = read.place.local_id() else {
         return false;
     };
-    if !read.place.projection.is_empty() || polls.contains(&(plan_index(local.index()) + 1)) {
+    if polls.contains(&(plan_index(local.index()) + 1)) {
         return false;
     }
     let owns_collection = body.locals.get(local.index()).is_some_and(|local| {
@@ -339,12 +339,19 @@ fn copies_whole_collection(body: &Body, place: &Place, input: &Operand, polls: &
             .into_iter()
             .any(|collection| local.ty.collection_arguments(collection).is_some())
     });
-    owns_collection
-        && match read.fact {
-            OwnershipFact::Clone | OwnershipFact::Borrow => true,
-            OwnershipFact::Move => body.params.iter().any(|parameter| parameter.local == source),
-            _ => false,
-        }
+    if !owns_collection {
+        return false;
+    }
+    if !read.place.projection.is_empty() {
+        // A field loan assigned to an owned collection materializes a snapshot. Explicit field clones and
+        // indexed paths already have their own checked producers.
+        return read.fact == OwnershipFact::Borrow && checked_collection_fields(&read.place).is_some();
+    }
+    match read.fact {
+        OwnershipFact::Clone | OwnershipFact::Borrow => true,
+        OwnershipFact::Move => body.params.iter().any(|parameter| parameter.local == source),
+        _ => false,
+    }
 }
 
 /// Retain the checked provenance of a whole local or a literal that an owned text destination can copy.
