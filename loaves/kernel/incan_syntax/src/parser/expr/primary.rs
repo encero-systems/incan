@@ -13,6 +13,10 @@ impl<'a> Parser<'a> {
             }
         }
 
+        if self.check_keyword(KeywordId::Let) {
+            return Err(Self::combined_let_condition(self.current_span()));
+        }
+
         // Yield expression (for fixtures/generators)
         if self.match_token(&TokenKind::Keyword(KeywordId::Yield)) {
             // yield can be followed by an expression or stand alone

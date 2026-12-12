@@ -3,7 +3,7 @@
 use super::{
     BTreeMap, CanonicalSymbolId, CheckedIdentityOccurrence, CheckedIdentitySnapshot, ClassmethodContext, Declaration,
     DocumentState, HashMap, Hover, HoverContents, Location, MarkupContent, MarkupKind, MethodDecl, PathBuf, Program,
-    Span, SymbolOrigin, TypeParam, Url, ValueTypeFact, ValueTypeKind, decorators, fs, keywords, span_to_range,
+    Span, SymbolOrigin, TypeParam, Url, ValueTypeKind, decorators, fs, keywords, span_to_range,
 };
 
 pub(super) use incan_syntax::source_tokens::identifier_at_offset;
@@ -215,29 +215,23 @@ pub(super) fn receiver_identifier_before_method(source: &str, span: Span) -> Opt
     }
 }
 
-/// Return the nearest known type fact for a value before the given source offset.
-pub(super) fn value_type_kind_at(facts: &[ValueTypeFact], name: &str, offset: usize) -> Option<ValueTypeKind> {
-    facts
-        .iter()
-        .filter(|fact| fact.name == name && fact.span.start <= offset)
-        .max_by_key(|fact| fact.span.start)
-        .map(|fact| fact.kind)
-}
-
 /// Return warning hover markdown for explicit unchecked `OrdinalMap` lookup methods.
-pub(super) fn unchecked_lookup_hover(
-    source: &str,
-    value_types: &[ValueTypeFact],
-    ident: &str,
-    span: Span,
-) -> Option<String> {
+pub(super) fn unchecked_lookup_hover(source: &str, doc: &DocumentState, ident: &str, span: Span) -> Option<String> {
     let signature = match ident {
         "get_unchecked" => "get_unchecked(...)",
         "get_many_unchecked" => "get_many_unchecked(...)",
         _ => return None,
     };
-    let (receiver, receiver_span) = receiver_identifier_before_method(source, span)?;
-    if value_type_kind_at(value_types, receiver, receiver_span.start) != Some(ValueTypeKind::OrdinalMap) {
+    let (_, receiver_span) = receiver_identifier_before_method(source, span)?;
+    let receiver = checked_identity_at_offset(source, &doc.checked_identities, receiver_span.start)?;
+    let declaration = receiver.identity.declaration_span;
+    if receiver.identity.origin != SymbolOrigin::Module(doc.checked_identities.module_path.clone())
+        || !doc.value_types.iter().any(|fact| {
+            fact.span == declaration
+                && fact.name == receiver.identity.declaration_name
+                && fact.kind == ValueTypeKind::OrdinalMap
+        })
+    {
         return None;
     }
     Some(format!(
