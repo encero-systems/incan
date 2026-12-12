@@ -1,0 +1,25 @@
+# behavior: aliases preserve the selected host capabilities and their declared scopes
+# expect-accepted:
+
+from std.runtime import Restriction
+from std.runtime.host import random as host_random
+from std.runtime.host.clock import read as clock_read
+from std.runtime.host.env import read as environment_read
+from std.runtime.host.fs import read as file_read, write as file_write
+from std.runtime.host.http import request as http_request
+from std.runtime.host.model import invoke as model_invoke
+from std.runtime.host.process import spawn as process_spawn
+from std.runtime.host.tool import invoke as tool_invoke
+
+
+def main() -> None:
+    """Use aliases to distinguish capabilities that share a declaration name."""
+    random_limit = Restriction(host_random)
+    clock_limit = Restriction(clock_read)
+    environment_limit = Restriction(environment_read, key="HOME")
+    read_limit = Restriction(file_read, path=".")
+    write_limit = Restriction(file_write, path=".")
+    http_limit = Restriction(http_request, host="127.0.0.1", method="GET")
+    model_limit = Restriction(model_invoke, name="selected")
+    process_limit = Restriction(process_spawn, executable="/bin/echo")
+    tool_limit = Restriction(tool_invoke, name="selected")

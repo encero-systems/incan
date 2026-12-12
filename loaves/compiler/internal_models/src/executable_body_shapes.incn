@@ -658,6 +658,7 @@ def describe_helper_op() -> Description:
         variant_schema(b"\xcf\xef\x03\x32\xa3\x50", "NewtypeSumAdd", []),
         variant_schema(b"\x88\x61\x9c\x6e\x60\x23", "NewtypeSumExtract", []),
         variant_schema(b"\xef\x2a\x85\x51\x26\x45", "CallableName", []),
+        variant_schema(b"\x54\x86\x18\x89\xea\x48", "BuildRestriction", []),
         variant_schema(b"\x96\x25\xdb\x3f\x8e\xa0", "RaiseValueError", []),
         variant_schema(b"\xf2\x11\x0d\xaf\xbf\x90", "TextCodecEncodingValid", []),
         variant_schema(b"\x24\x92\x03\x94\x9f\x1f", "TextCodecErrorsValid", []),
@@ -1019,6 +1020,7 @@ def describe_provider_operation_input() -> Description:
         ModelField(identity=b"\x4e\x4e\x06\xb0\x77\xa7", name="written_position", storage="u64", canonical=true),
         ModelField(identity=b"\x4f\x9d\xb7\xf8\xe5\x06", name="ty", storage="enum@b0e0f36c4c22", canonical=true),
         ModelField(identity=b"\x37\xa0\x02\x5a\xa1\xf2", name="span", storage="record@74a6fa8e9339", canonical=true),
+        ModelField(identity=b"\xfa\x00\xaf\xc2\x94\xc1", name="scope_dimension", storage="option<string>", canonical=true),
     ])
 
 def describe_provider_operation_plan() -> Description:

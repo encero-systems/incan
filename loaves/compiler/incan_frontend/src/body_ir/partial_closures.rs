@@ -328,24 +328,20 @@ impl BodyBuilder<'_, '_> {
         }
 
         // ---- Checked function forwarding ----
-        self.push_call_temp(
-            bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
-                receiver_type: None,
-                trait_arguments: None,
-                name: target.name,
-                direct_call_id: target.direct_call_id,
-                builtin: None,
-                canonical: target.binding.identity,
-                type_args: target.type_args,
-                binding,
-            })),
-            fixed_elements(arguments),
-            ty,
-            frame.scope,
-            span,
-            false,
-            out,
-        )
+        let callee = bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+            receiver_type: None,
+            trait_arguments: None,
+            name: target.name,
+            direct_call_id: target.direct_call_id,
+            builtin: None,
+            canonical: target.binding.identity,
+            type_args: target.type_args,
+            binding,
+        }));
+        match self.guard_provider_forwarding(callee, &frame.parameters, span) {
+            Ok(callee) => self.push_call_temp(callee, fixed_elements(arguments), ty, frame.scope, span, false, out),
+            Err(reason) => self.unsupported_operand(reason, frame.scope, span, out),
+        }
     }
 
     /// Build a reusable preset environment and restore every private binding before returning its closure operand.

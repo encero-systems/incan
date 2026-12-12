@@ -195,7 +195,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                         .iter()
                         .map(|(name, ty)| CodegraphCapabilityScopeDimension {
                             name: name.clone(),
-                            ty: ty.clone(),
+                            ty: ty.to_string(),
                         })
                         .collect(),
                     requires: declaration.requires.iter().map(codegraph_canonical_identity).collect(),
