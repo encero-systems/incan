@@ -1,0 +1,22 @@
+"""Identify which published result a new Incan unit can replace."""
+
+from target_selection import cross_target
+from unit import UnitDescription
+from unit_freshness import fingerprint
+
+
+pub def registration_label(unit: Borrowed[UnitDescription], shared: bool = false) -> Result[str, str]:
+    """
+    Key a project slot by target, variant and exact ordered test sources.
+
+    Source contents, compiler identities and output digests change between generations of the same slot. A different
+    source entry, feature selection, profile, target or linkage kind has its own current result.
+    """
+    linkage = match shared:
+        true => "shared"
+        false => "static"
+    mut inputs = [unit.kind, unit.package, unit.source, unit.profile, cross_target(), linkage]
+    if let Some(target) = unit.c_abi_target:
+        inputs.append(target.target)
+    variant = fingerprint(inputs + [fingerprint(sorted(unit.active_features))?, fingerprint(unit.test_batch)?])?
+    return Ok(f"unit-v2\t{unit.kind}\t{unit.package}\t{variant}")
