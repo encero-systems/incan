@@ -8,7 +8,7 @@ use incan_semantics_core::body_ir::{
     Place as SourcePlace, ValidatedConstructor,
 };
 
-use crate::callable_calls::emit_selected_body_call;
+use crate::callable_calls::lower_callable_result;
 use crate::calls::instantiated_external_call;
 use crate::classes::{frame_type, function_name};
 use crate::closures::return_representation;
@@ -42,26 +42,70 @@ pub fn lower_validated_constructor(
     track_rvalue_moves(builder, &construction);
     builder.emit(plan_assign(value.clone(), construction, span));
     builder.owned.push(value.local);
-    match validated_method_body(module, builder, owner, &contract.validator)? {
-        Some(body) => {
-            let receiver_type = frame_type(
-                builder.constructors(),
-                builder.nominals(),
-                builder.enums(),
-                &body.locals[0],
-                &builder.intrinsics,
-                "",
-            )?;
-            require_validated_receiver(owner, &receiver_type)?;
-            let receiver = temporary(builder, receiver_type, span);
-            builder.emit(plan_assign(receiver.clone(), RvalueKind::Borrow(value), span));
-            let callee = CalleeKind::Planned(function_name(module, &body));
-            let operands = vec![read_place(receiver, true, span)];
-            emit_selected_body_call(module, builder, &body, callee, operands, destination, span)?;
-        }
-        None => lower_compiled_validator(module, builder, owner, &contract.validator, value, destination, span)?,
-    }
+    call_validator(module, builder, owner, &contract.validator, &value, destination, span)?;
     Ok(true)
+}
+
+/// Invoke the existing checked final-state validator after stored fields have been restored.
+pub(super) fn call_stored_validator(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    owner: usize,
+    validator: &CanonicalSymbolId,
+    value: &Place,
+    span: &SourceSpan,
+) -> Result<Place, String> {
+    call_validator(module, builder, owner, validator, value, &None, span)
+}
+
+/// Share the exact validator slot between construction and reconstruction.
+fn call_validator(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    owner: usize,
+    validator: &CanonicalSymbolId,
+    value: &Place,
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<Place, String> {
+    let Some(body) = validated_method_body(module, builder, owner, validator)? else {
+        return lower_compiled_validator(module, builder, owner, validator, value.clone(), destination, span);
+    };
+    let receiver_type = frame_type(
+        builder.constructors(),
+        builder.nominals(),
+        builder.enums(),
+        &body.locals[0],
+        &builder.intrinsics,
+        "",
+    )?;
+    require_validated_receiver(owner, &receiver_type)?;
+    let receiver = temporary(builder, receiver_type, span);
+    builder.emit(plan_assign(receiver.clone(), RvalueKind::Borrow(value.clone()), span));
+    crate::explicit_arguments::validate_source_input_call(module, builder, &body)?;
+    let result = return_representation(
+        &body,
+        native_source_type(
+            builder.constructors(),
+            builder.nominals(),
+            builder.enums(),
+            &builder.unions,
+            &body.return_type,
+            &builder.intrinsics,
+            "",
+        )?,
+    )?;
+    let output = call_destination(builder, destination, result.clone(), span)?;
+    let callee = CalleeKind::Planned(function_name(module, &body));
+    lower_callable_result(
+        builder,
+        callee,
+        vec![read_place(receiver, true, span)],
+        output.clone(),
+        result,
+        span,
+    )?;
+    Ok(output)
 }
 
 /// Resolve a generated constructor only through its checked receiver layout and retained exact identity.
@@ -298,7 +342,7 @@ fn lower_compiled_validator(
     value: Place,
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
-) -> Result<(), String> {
+) -> Result<Place, String> {
     let mut candidates = module
         .loaf_callables
         .iter()
@@ -343,7 +387,8 @@ fn lower_compiled_validator(
         vec![receiver_type],
         result,
         vec![read_place(receiver, true, span)],
-        output,
+        output.clone(),
         span,
-    )
+    )?;
+    Ok(output)
 }

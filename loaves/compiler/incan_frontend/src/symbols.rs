@@ -32,6 +32,7 @@ mod resolved_types;
 mod symbol_kinds;
 mod table_setup;
 mod type_infos;
+pub(crate) use type_infos::checked_rename_lifecycle;
 mod type_resolution;
 
 use resolved_types::canonical_incan_type_name;

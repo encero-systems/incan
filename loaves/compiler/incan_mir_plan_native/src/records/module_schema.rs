@@ -5,10 +5,15 @@ use std::sync::OnceLock;
 use sha2::{Digest, Sha256};
 
 use super::schema_body_records::SHAPE_BODY_RECORDS_STORED_TYPE;
-use super::schema_function_records::{SHAPE_FUNCTION_RECORDS_STORED_FUNCTION, SHAPE_FUNCTION_RECORDS_STORED_TARGET};
-use super::schema_layout_type_records::SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE;
+use super::schema_function_records::{
+    SHAPE_FUNCTION_RECORDS_STORED_FUNCTION, SHAPE_FUNCTION_RECORDS_STORED_TARGET, SHAPE_METADATA,
+};
+use super::schema_layout_type_records::{HASHED_ITERATOR, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE};
 use super::wire_schema::STORED_FUNCTION_SCHEMA;
 use crate::wire::{Shape, ShapeBody, ShapeField};
+
+/// Alternatives appended when the positioned module profile gained stored-value protocol members.
+const STORED_PROTOCOL: &[&[u8]] = &[SHAPE_METADATA, HASHED_ITERATOR];
 
 /// One cell in the positioned module profile. Records and alternatives use their declared field order.
 pub(super) enum Cell {
@@ -18,6 +23,7 @@ pub(super) enum Cell {
     Unsigned,
     Byte,
     Float,
+    Binary,
     List(Box<Cell>),
     Optional(Box<Cell>),
     Shape(usize),
@@ -77,6 +83,7 @@ pub(super) struct Field {
 pub(super) struct Variant {
     pub(super) identity: &'static [u8],
     pub(super) fields: Vec<Field>,
+    pub(super) stored_protocol: bool,
 }
 
 /// A closed record or enum in its declared field order.
@@ -94,6 +101,7 @@ pub(super) struct ValueShape {
 /// The function schema is bound once per module and shared across all module reads in this process.
 pub(super) struct Profile {
     pub(super) digest: [u8; 32],
+    pub(super) legacy_digest: [u8; 32],
     pub(super) function: usize,
     pub(super) shapes: Vec<ValueShape>,
 }
@@ -112,16 +120,22 @@ impl Profile {
             .iter()
             .map(|shape| ValueShape::compile(shape, Self::fields))
             .collect::<Result<_, _>>()?;
-        let mut digest = Sha256::new();
-        for description in STORED_FUNCTION_SCHEMA.profile_descriptions() {
-            digest.update(Sha256::digest(description));
-        }
         let function = shape_index(|shape| shape.selector == SHAPE_FUNCTION_RECORDS_STORED_FUNCTION.selector)?;
         Ok(Self {
-            digest: digest.finalize().into(),
+            digest: Self::digest(&[]),
+            legacy_digest: Self::digest(STORED_PROTOCOL),
             function,
             shapes,
         })
+    }
+
+    /// Bind the retained description order and exactly the revisions a module can refer to.
+    fn digest(later_alternatives: &[&[u8]]) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        for description in STORED_FUNCTION_SCHEMA.profile_descriptions(later_alternatives) {
+            digest.update(Sha256::digest(description));
+        }
+        digest.finalize().into()
     }
 
     /// Compile the existing field contracts without copying names or declaring a second set of type relationships.
@@ -153,6 +167,7 @@ impl ValueShape {
                             Ok(Variant {
                                 identity: variant.identity,
                                 fields: fields(variant.fields)?,
+                                stored_protocol: STORED_PROTOCOL.contains(&variant.identity),
                             })
                         })
                         .collect::<Result<_, String>>()?,
@@ -191,6 +206,7 @@ impl Cell {
             "u64" => Ok(Self::Unsigned),
             "u8" => Ok(Self::Byte),
             "fp64" => Ok(Self::Float),
+            "binary" => Ok(Self::Binary),
             _ => Err(format!("unknown positioned function field type {storage}")),
         }
     }

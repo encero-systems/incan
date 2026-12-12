@@ -782,6 +782,10 @@ impl TypeChecker {
         if let Some(result) = self.check_stored_callable_call(call, base_ty, arg_types) {
             return result;
         }
+        if let Some(error) = self.stored_protocol_member_refusal(base_ty, call.method, call.span) {
+            self.errors.push(error);
+            return ResolvedType::Unknown;
+        }
         if !matches!(
             declaration,
             Some(TypeInfo::Model(_) | TypeInfo::Class(_) | TypeInfo::Enum(_) | TypeInfo::Newtype(_))

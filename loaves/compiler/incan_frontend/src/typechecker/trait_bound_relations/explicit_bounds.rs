@@ -163,6 +163,9 @@ impl TypeChecker {
         if let Some(satisfies) = self.function_type_satisfies_callable_marker(ty, bound, bindings) {
             return satisfies;
         }
+        if let Some(satisfies) = self.type_satisfies_stored_protocol_bound(ty, bound) {
+            return satisfies;
+        }
         if let Some(capability) = self.temporary_trait_capability_for_bound_info(bound, bindings)
             && let Some(satisfies) = self.temporary_trait_capability_supports_type(capability, ty)
         {

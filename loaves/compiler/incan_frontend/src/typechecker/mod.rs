@@ -112,6 +112,8 @@ pub(crate) use ownership_contracts::projection::{CheckedInputBody, CheckedInputI
 mod reachability;
 mod receiver_change;
 mod record_identities;
+mod rename_history;
+pub use rename_history::declaration_rename_conflicts;
 mod reserved_names;
 mod source_signatures;
 pub use declaration_views::{CheckEnvironmentView, CheckedBindingView, DeclarationView, VisibilityPoint};
@@ -553,6 +555,7 @@ pub struct TypeChecker {
     deferred_callable: Option<CanonicalSymbolId>,
     /// The active source package's declared persistent-record namespace; compiler ownership remains separate.
     record_package_identity: Option<incan_semantics_core::record_identity::RecordPackageIdentity>,
+    record_identity_absence: Option<incan_semantics_core::record_identity::RecordIdentityAbsence>,
     /// The project library this unit links, when it is a unit of that library's own package (DD-0007).
     project_library: Option<String>,
     /// Test-only cold baseline bypasses local table extraction while retaining the original semantic operations.

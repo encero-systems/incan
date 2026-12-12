@@ -84,6 +84,12 @@ pub struct EnumDeclaration {
     /// Declared persistent namespace of the source producer; absent for runtime or unscoped declarations.
     #[serde(default)]
     pub record_package_identity: Option<crate::record_identity::RecordPackageIdentity>,
+    /// Why an authored enum's current namespace does not provide a persistent identity.
+    #[serde(default)]
+    pub record_identity_absence: Option<crate::record_identity::RecordIdentityAbsence>,
+    /// Checked stored-name continuity of this source enum.
+    #[serde(default)]
+    pub renamed_from: Option<crate::record_identity::CheckedRename>,
     /// The compiled item a linked Loaf declares this enum as (DD-0007); empty for an enum this compilation declares.
     #[serde(default)]
     pub native_item: String,
@@ -123,8 +129,19 @@ pub struct EnumVariantDeclaration {
     pub canonical: CanonicalSymbolId,
     /// Source variant name, used only after identity resolution.
     pub name: String,
+    /// Checked earlier names of this variant, used for its stored identity.
+    #[serde(default)]
+    pub renamed_from: Option<crate::record_identity::CheckedRename>,
     /// Checked payload types in declaration order.
     pub fields: Vec<IncanType>,
+}
+
+impl EnumVariantDeclaration {
+    /// Derive the stored variant identity from the checked name, independent of the runtime discriminant.
+    pub fn record_identity(&self) -> crate::record_identity::RecordMemberIdentity {
+        use crate::record_identity::{CheckedRename, record_member_identity};
+        record_member_identity(CheckedRename::earliest_name(self.renamed_from.as_ref(), &self.name))
+    }
 }
 
 /// Canonical member identity and physical declaration coordinate for a selected native enum variant. Native items
@@ -162,6 +179,7 @@ pub fn native_enum_declaration(
                 direct_declaration_id,
                 canonical,
                 name,
+                renamed_from: None,
                 fields,
             })
         })
@@ -169,6 +187,8 @@ pub fn native_enum_declaration(
     Some(EnumDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         native_item: path.to_owned(),
         direct_declaration_id: CompilerNodeId::declaration_span(&module, 0, 0),
         canonical,

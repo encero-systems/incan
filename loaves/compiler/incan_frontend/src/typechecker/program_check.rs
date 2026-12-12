@@ -188,6 +188,7 @@ impl TypeChecker {
             )
             .entered();
             self.record_source_declaration_identities(program);
+            self.check_declaration_rename_facts(program);
         }
         {
             let _trace = tracing::trace_span!(
@@ -304,6 +305,7 @@ impl TypeChecker {
             self.dependency_input_contracts.clear();
         }
         self.type_info.declarations.record_package_identity = self.record_package_identity.clone();
+        self.type_info.declarations.record_identity_absence = self.record_identity_absence;
         self.warnings.clear();
         self.errors.clear();
         self.pending_uncopyable_dict_lookups.clear();

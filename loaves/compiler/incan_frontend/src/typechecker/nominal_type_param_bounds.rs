@@ -630,7 +630,8 @@ impl TypeChecker {
                         argument_span,
                     )
                 };
-                errors.push(self.explain_comparison_bound(error, argument, &bound.name));
+                let error = self.explain_comparison_bound(error, argument, &bound.name);
+                errors.push(self.explain_stored_protocol_bound(error, argument, bound));
             }
         }
         errors

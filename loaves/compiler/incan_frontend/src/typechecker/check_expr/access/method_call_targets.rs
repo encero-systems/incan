@@ -507,6 +507,38 @@ impl TypeChecker {
         Some(result)
     }
 
+    /// Check a direct, associated shape hook after source members have had priority.
+    pub(super) fn check_stored_shape_call(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        receiver: &ResolvedType,
+        surface: MemberBindingSurface,
+    ) -> Option<ResolvedType> {
+        use incan_lang::lang::stdlib;
+
+        let member = magic_methods::MagicMethodId::Shape;
+        if magic_methods::from_str(call.method) != Some(member) || surface != MemberBindingSurface::Type {
+            return None;
+        }
+        let owner = self.generated_stored_owner(receiver, stdlib::WALK_TRAIT)?;
+        let result = self.reflection_carrier_type(stdlib::SHAPE_INFO)?;
+        self.record_compiler_generated_member_identity(
+            owner,
+            magic_methods::as_str(member),
+            Some(call.base.span),
+            call.span,
+        );
+        if !call.type_args.is_empty() {
+            self.errors
+                .push(errors::explicit_call_site_type_args_not_supported(call.span));
+        }
+        if !call.args.is_empty() {
+            self.errors
+                .push(errors::builtin_arity(call.method, 0, call.args.len(), call.span));
+        }
+        Some(result)
+    }
+
     /// Check generated enum members, validate constructor arguments and retain the selected payload signature.
     ///
     /// A constructor preserves explicit or expected type arguments, or infers them from its checked payloads when

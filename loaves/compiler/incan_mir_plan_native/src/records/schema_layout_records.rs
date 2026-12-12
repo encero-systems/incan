@@ -58,7 +58,7 @@ pub(crate) static SHAPE_LAYOUT_RECORDS_STORED_LAYOUT_FIELD_LIFECYCLE: Shape = Sh
 
 pub(crate) static SHAPE_LAYOUT_RECORDS_STORED_LAYOUT_FIELD_METADATA: Shape = Shape {
     selector: b"[\xf1\x88\xbeZK\x00",
-    path: "incan.native-plan/5.layout_records.StoredLayoutFieldMetadata",
+    path: "incan.native-plan/6.layout_records.StoredLayoutFieldMetadata",
     body: ShapeBody::Record(&[
         field(b"\x82\xa3S\x7f\xf0\xdb", "name", "string"),
         field(b"E\xb0f\xb7\x9aM", "record_identity", "list<i64>"),
@@ -72,6 +72,7 @@ pub(crate) static SHAPE_LAYOUT_RECORDS_STORED_LAYOUT_FIELD_METADATA: Shape = Sha
         field(b"ZE$YP;", "position", "i64"),
         field(b"\xda\xd0\x8fy8\xe2", "default_is_empty", "boolean"),
         field(b"\x92\x7f\x03~3p", "stored_type", "option<string>"),
+        field(b"\x8c\x9b\xd0E\xb8\x9b", "stored_identity_absence", "option<string>"),
         field(b"\x1a\x0aj6\xca\x0a", "alias", "option<string>"),
         field(b"\xc9\x04oz7\xad", "description", "option<string>"),
         field(b"%\x01\xa7\xdd\xe4V", "type_name", "string"),

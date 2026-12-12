@@ -57,6 +57,11 @@ pub(super) fn signature(plan: &Plan, function: &Function, callee: &Callee) -> Re
                 .ok_or_else(|| invalid(function, "local callable has no result type"))?;
             Ok((signature, result))
         }
+
+        CalleeKind::ShapeMetadata(name, carrier, _) => Ok((
+            Vec::new(),
+            scalar(&crate::shape_metadata::result(plan, name, *carrier)?),
+        )),
         CalleeKind::FieldMetadata(owner, info) => {
             Ok((Vec::new(), scalar(&crate::field_metadata::result(plan, *owner, *info)?)))
         }

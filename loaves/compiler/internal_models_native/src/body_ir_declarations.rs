@@ -7,9 +7,9 @@ use incan_semantics_core::body_ir::{
     CallableParam, CallableParamDefault, CallableRepresentation, CheckedInputProfile, ClassInheritance,
     ConstantDeclaration, DecoratedBinding, EntrypointEffect, EnumDeclaration, ExplicitInputBinding, FieldMetadata,
     FieldlessEnumDeclaration, LocalDecl, MethodPartialDefaults, NativeAttribute, NativeCallableParameter,
-    NativeUnionDeclaration, NewtypeDeserialize, NewtypeStringConversion, PanicFact, PrimitiveTraitAdapter,
-    ReturnedView, RuntimeCallableBinding, ScopeInfo, StaticDeclaration, StringConversionContract, TraitImplementation,
-    TypeAliasDeclaration, ValueEnumDeclaration,
+    NativeUnionDeclaration, NewtypeDeserialize, NewtypePredicate, NewtypeStringConversion, PanicFact,
+    PrimitiveTraitAdapter, ReturnedView, RuntimeCallableBinding, ScopeInfo, StaticDeclaration,
+    StringConversionContract, TraitImplementation, TypeAliasDeclaration, ValueEnumDeclaration,
 };
 use incan_semantics_core::record_identity::RecordPackageIdentity;
 use incan_semantics_core::{AbiV0RuntimeRequirement, CompilerNodeId};
@@ -186,6 +186,8 @@ pub struct CompilerNominalDeclaration {
     pub method_partial_defaults: Vec<MethodPartialDefaults>,
     pub display_method: Option<CanonicalSymbolId>,
     pub newtype_deserialize: NewtypeDeserialize,
+    /// Final-state predicates carried by the checked newtype layout, when it authorizes automatic restoration.
+    pub newtype_predicates: Option<Vec<NewtypePredicate>>,
     pub newtype_string_conversion: NewtypeStringConversion,
     pub derives: Vec<String>,
     pub named_type_identities: Vec<NamedTypeIdentity>,
@@ -217,6 +219,7 @@ crate::incan_debug::incan_debug!(CompilerNominalDeclaration {
     method_partial_defaults,
     display_method,
     newtype_deserialize,
+    newtype_predicates,
     newtype_string_conversion,
     derives,
     named_type_identities,
