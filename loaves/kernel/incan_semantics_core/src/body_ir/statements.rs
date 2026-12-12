@@ -143,6 +143,8 @@ pub enum HelperOp {
     /// Read the source name of one checked callable value. Type reflection and ordinary fields remain separate.
     /// Consumers validate its concrete function-pointer signature and name-resolution profile before admission.
     CallableName,
+    /// Construct a standard Restriction from a checked declaration and evaluated scope attributes.
+    BuildRestriction,
     /// Invoke the canonical core ValueError primitive without a result; consumers must terminate the normal edge.
     RaiseValueError,
     /// Test a builtin codec's encoding label before evaluating later policy or receiver expressions.
@@ -195,6 +197,7 @@ impl HelperOp {
             Self::NewtypeSumAdd => "newtype_sum_add",
             Self::NewtypeSumExtract => "newtype_sum_extract",
             Self::CallableName => "callable_name",
+            Self::BuildRestriction => "build_restriction",
             Self::RaiseValueError => "raise_value_error",
             Self::TextCodecEncodingValid => "text_codec_encoding_valid",
             Self::TextCodecErrorsValid => "text_codec_errors_valid",

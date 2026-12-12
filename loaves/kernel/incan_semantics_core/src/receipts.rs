@@ -597,6 +597,7 @@ mod tests {
             crate::HirSourceSpan::new(10, 20),
         );
         let provenance = AuthorityProvenance {
+            invocation: None,
             operation: CanonicalSymbolId::module_declaration(
                 vec!["app".to_string(), "billing".to_string()],
                 "charge",

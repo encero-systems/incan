@@ -171,6 +171,7 @@ fn sample_provider_operation_plan() -> ProviderOperationPlan {
         ),
         runtime_requirements: vec![AbiV0RuntimeRequirement::HostedStd],
         inputs: vec![ProviderOperationInput {
+            scope_dimension: None,
             slot: 0,
             written_position: 0,
             ty: IncanType::Primitive(IncanPrimitiveType::Str),
