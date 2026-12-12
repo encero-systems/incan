@@ -7,6 +7,7 @@ from pub::internal_models import CompiledBodyOutputs, CompiledBodyValue, encode_
 from pub::internal_models.checked_body_counts import CheckedBodyCounts, encode_checked_body_counts, encode_provider_body_tally
 from checker_record_fixtures import empty_checker_record, executable_owner
 from pub::internal_models.checker_records import CheckedFamily
+from std.environ import get_or
 from std.fs import Path
 from compiler_body_publication import prepare_compiled_bodies
 from compiler_body_values import SelectedBodyRecord
