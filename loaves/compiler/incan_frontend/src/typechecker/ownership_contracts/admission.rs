@@ -74,10 +74,9 @@ fn input_statements_supported(body: &[Spanned<Statement>], conditionals: bool) -
         Statement::If(branch) if conditionals => {
             matches!(branch.condition, Condition::Expr(_))
                 && input_statements_supported(&branch.then_body, true)
-                && branch
-                    .elif_branches
-                    .iter()
-                    .all(|(_, body)| input_statements_supported(body, true))
+                && branch.elif_branches.iter().all(|(condition, body)| {
+                    matches!(condition, Condition::Expr(_)) && input_statements_supported(body, true)
+                })
                 && branch
                     .else_body
                     .as_ref()

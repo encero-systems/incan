@@ -228,18 +228,38 @@ impl TypeChecker {
         columns: &[ResolvedType],
         depth: usize,
     ) -> bool {
+        self.coverage_rows(rows, columns, depth, true)
+    }
+
+    /// Require a coverage proof before calling later code unreachable. Unknown constructor sets and the recursion
+    /// limit are tolerated for match acceptance but cannot prove that a fallback is dead.
+    pub(super) fn coverage_rows_proven(&self, rows: Vec<CoverageRow<'_>>, columns: &[ResolvedType]) -> bool {
+        self.coverage_rows(rows, columns, 0, false)
+    }
+
+    /// Walk the shared coverage matrix, choosing how to treat unverified patterns or subject types.
+    fn coverage_rows(
+        &self,
+        rows: Vec<CoverageRow<'_>>,
+        columns: &[ResolvedType],
+        depth: usize,
+        assume_unverified_coverage: bool,
+    ) -> bool {
         let Some((column, rest)) = columns.split_first() else {
             return !rows.is_empty();
         };
+        if !assume_unverified_coverage && rows.is_empty() {
+            return false;
+        }
         if depth > MAX_COVERAGE_DEPTH {
-            return true;
+            return assume_unverified_coverage;
         }
         let rows = expand_coverage_heads(rows);
 
         // ---- Every head matches anything: the column decides nothing ----
         if rows.iter().all(coverage_row_head_is_wild) {
             let tails: Vec<CoverageRow<'_>> = rows.into_iter().map(|row| row.into_iter().skip(1).collect()).collect();
-            return self.coverage_rows_exhaustive(tails, rest, depth + 1);
+            return self.coverage_rows(tails, rest, depth + 1, assume_unverified_coverage);
         }
 
         let (column, _) = borrowed_pattern_subject(column);
@@ -249,14 +269,14 @@ impl TypeChecker {
                 .iter()
                 .all(|row| coverage_row_head_is_wild(row) || matches!(row_head(row), Some(Pattern::Literal(_))));
             if !coverage_column_is_open_scalar(column) || !literal_heads_only {
-                return true;
+                return assume_unverified_coverage;
             }
             let defaults: Vec<CoverageRow<'_>> = rows
                 .into_iter()
                 .filter(coverage_row_head_is_wild)
                 .map(|row| row.into_iter().skip(1).collect())
                 .collect();
-            return self.coverage_rows_exhaustive(defaults, rest, depth + 1);
+            return self.coverage_rows(defaults, rest, depth + 1, assume_unverified_coverage);
         };
 
         // ---- Enumerable column: every constructor's payload must be covered ----
@@ -269,13 +289,13 @@ impl TypeChecker {
                 })
         });
         if !every_head_is_placed {
-            return true;
+            return assume_unverified_coverage;
         }
         column_constructors.iter().all(|constructor| {
             let specialized = self.specialize_coverage_rows(&rows, constructor);
             let mut payload_columns = constructor.fields.clone();
             payload_columns.extend_from_slice(rest);
-            self.coverage_rows_exhaustive(specialized, &payload_columns, depth + 1)
+            self.coverage_rows(specialized, &payload_columns, depth + 1, assume_unverified_coverage)
         })
     }
 
