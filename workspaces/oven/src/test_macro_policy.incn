@@ -5,6 +5,7 @@ from macro_policy import MacroMode, read_macro_authority
 from rust_macro_inputs import macro_artifacts
 from scratch import scratch_directory
 from toolchain import load_toolchain
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_macro_mode_requires_agreement_and_complete_artifact_coverage() -> Result[None, str]:
@@ -48,7 +49,7 @@ pub def test_macro_mode_requires_agreement_and_complete_artifact_coverage() -> R
 
 
 pub def test_a_rust_consumer_retains_a_selected_incan_facades_macro_reach() -> Result[None, str]:
-    """Include a sealed Incan facade's dependencies when granting a Rust compiler its exact inputs (E0463)."""
+    """Include a facade's exact dependencies through both its own directory and a linked registry (E0463)."""
     scratch = scratch_directory()?
     root = scratch.path()
     facade = root.joinpath("libfacade.rlib")
@@ -66,4 +67,27 @@ pub def test_a_rust_consumer_retains_a_selected_incan_facades_macro_reach() -> R
             assert artifacts.paths == [macro.0]
             assert artifacts.native_reads == sorted([facade.0, macro.0])
         None => assert false, "the Rust compiler lost the selected facade's native dependency"
+    registry = root.joinpath("registry")
+    make_directory(registry)?
+    linked = root.joinpath("compiler-registry")
+    io_result(linked.symlink_to(registry))?
+    support = registry.joinpath("libsupport.rlib")
+    reader = registry.joinpath("libreader.so")
+    write(support, "support bytes")?
+    write(reader, "reader bytes")?
+    write(registry.joinpath("closure.json"), """{"units":[
+        {"entry":"support","artifact":"sibling:libsupport.rlib","dependencies":[{"entry":"reader"}]},
+        {"entry":"reader","artifact":"sibling:libreader.so","dependencies":[]}
+    ]}""")?
+    write(
+        root.joinpath("facade.native.json"),
+        '{"schema":"incan.native-closure/2","externs":[["support","sibling:registry/libsupport.rlib"]],"search":[]}',
+    )?
+    mut derived = load_toolchain()?
+    derived.registry_units = linked.joinpath("closure.json").0
+    match macro_artifacts(root, [facade.0], derived)?:
+        Some(artifacts) =>
+            assert artifacts.paths == [reader.0]
+            assert artifacts.native_reads == sorted([facade.0, support.0, reader.0])
+        None => assert false, "the compiler-home registry link lost the selected macro dependency"
     return Ok(None)

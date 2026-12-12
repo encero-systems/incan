@@ -57,21 +57,25 @@ def reachable_artifacts(externs: list[str], toolchain: Toolchain) -> Result[list
     native bindings alongside the loaded artifact.
     """
     registry = Path(toolchain.registry_units)
+    directory = registry.parent().0
+    mut selected_root = ""
+    if registry.is_file():
+        selected_root = registry.parent().resolve().map_err((error) => error.message())?.0
     mut entries: Dict[str, str] = {}
     mut dependencies: Dict[str, list[str]] = {}
     mut loaded = false
     mut visited: set[str] = set()
     mut pending = externs.clone()
     while len(pending) > 0:
-        artifact = pending.pop()
+        artifact = registry_spelling(pending.pop(), directory, selected_root)
         if artifact in visited:
             continue
         visited.add(artifact)
         if is_dynamic_library(artifact):
             continue
-        if registry.is_file() and artifact.startswith(registry.parent().0 + "/"):
+        if selected_root != "" and artifact.startswith(selected_root + "/"):
             if not loaded:
-                artifacts, edges = installed_native_edges(registry)?
+                artifacts, edges = installed_native_edges(registry, selected_root)?
                 entries = artifacts
                 dependencies = edges
                 loaded = true
@@ -102,8 +106,18 @@ def producer_closure(artifact: Path, parent: Path) -> Path:
     return parent.joinpath("native.json")
 
 
-def installed_native_edges(registry: Path) -> Result[tuple[Dict[str, str], Dict[str, list[str]]], str]:
+def registry_spelling(artifact: str, directory: str, selected_root: str) -> str:
+    """Use one physical spelling for the selected registry and its compiler-home link."""
+    if selected_root != "" and directory != selected_root and artifact.startswith(directory + "/"):
+        return selected_root + artifact[len(directory):]
+    return artifact
+
+
+def installed_native_edges(
+    registry: Path, selected_root: str,
+) -> Result[tuple[Dict[str, str], Dict[str, list[str]]], str]:
     """Project exact artifact paths and producer edges from the selected installation's admitted registry closure."""
+    directory = registry.parent()
     document = read_json(registry)?
     anchors = native_anchors()?
     mut paths: Dict[str, str] = {}
@@ -111,7 +125,7 @@ def installed_native_edges(registry: Path) -> Result[tuple[Dict[str, str], Dict[
     for unit in required_items(document, "units")?:
         identity = required_text(unit, "entry")?
         reference = required_text(unit, "artifact")?
-        artifact = closure_reference(registry.parent(), reference, anchors)?
+        artifact = registry_spelling(closure_reference(directory, reference, anchors)?, directory.0, selected_root)
         paths[identity] = artifact
         if unit.contains_key("dependencies"):
             edges[artifact] = [required_text(edge, "entry")? for edge in required_items(unit, "dependencies")?]
