@@ -1,6 +1,7 @@
 //! Inject target-verified foreign declarations structurally; executable bridge behavior remains in Incan.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use crate::ast_build::{binding, ident};
 use crate::declarations::{item, ty};
@@ -43,6 +44,63 @@ pub(crate) fn items(
         .values()
         .map(|declaration| foreign_module(declaration, generator, span))
         .collect())
+}
+
+/// The static archives the native link line names, each where the linker finds it. A Clove names its library through
+/// the plan's foreign calls and a declared C artifact through `-l static=`; both are searched in the `-L` native
+/// directories in order, so the governed compiler can be granted exactly these files and nothing beside them.
+pub(crate) fn linked_archives(plan: &Plan, rustc_args: &[String]) -> Vec<PathBuf> {
+    let mut names: Vec<String> = Vec::new();
+    for function in &plan.functions {
+        for block in &function.blocks {
+            if let TerminatorKind::Call(callee, ..) = &block.terminator.kind
+                && let CalleeKind::Foreign(declaration) = &callee.kind
+                && !declaration.clove.is_empty()
+                && !names.contains(&declaration.library)
+            {
+                names.push(declaration.library.clone());
+            }
+        }
+    }
+    static_archives(&names, rustc_args)
+}
+
+/// Resolve `names` and each `-l static=` library in the native search directories of `rustc_args`, first match wins.
+fn static_archives(names: &[String], rustc_args: &[String]) -> Vec<PathBuf> {
+    let mut directories: Vec<PathBuf> = Vec::new();
+    let mut libraries: Vec<String> = names.to_vec();
+    let mut arguments = rustc_args.iter();
+    while let Some(argument) = arguments.next() {
+        let (flag, value) = match argument.as_str() {
+            "-L" | "-l" => (argument.as_str(), arguments.next().map(String::as_str)),
+            spelled if spelled.starts_with("-L") || spelled.starts_with("-l") => (&spelled[..2], Some(&spelled[2..])),
+            _ => continue,
+        };
+        let Some(value) = value else { continue };
+        if flag == "-L" {
+            let path = value
+                .strip_prefix("native=")
+                .or_else(|| value.strip_prefix("all="))
+                .or_else(|| (!value.contains('=')).then_some(value));
+            directories.extend(path.map(PathBuf::from));
+        } else if let Some((kind, name)) = value.split_once('=')
+            && kind.split(':').next() == Some("static")
+            && !libraries.iter().any(|library| library == name)
+        {
+            libraries.push(name.to_owned());
+        }
+    }
+    libraries
+        .iter()
+        .filter_map(|name| {
+            let file = format!("lib{name}.a");
+            directories
+                .iter()
+                .map(|directory| directory.join(&file))
+                .find(|path| path.is_file())
+        })
+        .filter_map(|path| path.canonicalize().ok())
+        .collect()
 }
 
 /// The search directories and runtime libraries of the Clove archives the plan's foreign calls link (RFC 159).
@@ -217,4 +275,41 @@ fn foreign_module(declaration: &ForeignFunction, generator: &ast::attr::AttrIdGe
         span,
     ));
     module
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::static_archives;
+    use std::{fs, io};
+
+    /// The link line names exactly its archives; an archive beside them that it does not name is left out.
+    #[test]
+    fn linked_archives_name_only_the_archives_the_link_line_names() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let interop = directory.path().join("interop");
+        let clove = directory.path().join("clove");
+        fs::create_dir_all(&interop)?;
+        fs::create_dir_all(&clove)?;
+        for path in [
+            interop.join("libbridge.a"),
+            interop.join("libunnamed.a"),
+            clove.join("libshim.a"),
+        ] {
+            fs::write(path, b"!<arch>\n")?;
+        }
+        let arguments = [
+            format!("-Lnative={}", interop.display()),
+            "-lstatic=bridge".to_owned(),
+            "-L".to_owned(),
+            format!("native={}", clove.display()),
+        ];
+        let archives = static_archives(&["shim".to_owned()], &arguments);
+        let expected = vec![
+            clove.join("libshim.a").canonicalize()?,
+            interop.join("libbridge.a").canonicalize()?,
+        ];
+        assert_eq!(archives, expected);
+        assert!(!archives.contains(&interop.join("libunnamed.a").canonicalize()?));
+        Ok(())
+    }
 }

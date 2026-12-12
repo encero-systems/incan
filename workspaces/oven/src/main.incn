@@ -14,6 +14,7 @@ from overlay_request import parse_overlay, parse_serve
 from engine_proofs import report as proof_report
 from engine_service import serve as serve_engine, refusal_code
 from engine_settlement import serve as serve_settlement
+from native_macro_handoff import retire_native_macro_worker
 from bakery import bakery, bakery_command, parse_bakery, repair_payload_command
 from storage_admission import take_decision
 from store_status import parse_status, status_command
@@ -123,6 +124,12 @@ def main() -> None:
     """Dispatch the CLI and drain observations on normal return; explicit exits drain at their own boundary."""
     observe_work(WorkObserver(start=Some(begin_work), finish=Some(record_work)))
     command_line()
+    finish_command()
+
+
+def finish_command() -> None:
+    """Reap the CLI's native compiler before closing its trace, including on an explicit exit."""
+    retire_native_macro_worker()
     finish_trace()
 
 
@@ -451,7 +458,7 @@ def scheduled_unit_command(arguments: list[str]) -> None:
         (request) => scheduled_unit(request, facet, inputs, output),
     )
     delivered = publish_worker_reply(output, facet, outcome)
-    finish_trace()
+    finish_command()
     if delivered.is_ok():
         exit(0)
     exit(1)
@@ -549,7 +556,7 @@ def fail(message: str, code: i32) -> None:
     if code == 2:
         text += f"{help_hint(invoked())}\n"
     _ = err.write_all(RustString.from(text).into_bytes())
-    finish_trace()
+    finish_command()
     exit(code)
 
 
@@ -1040,7 +1047,7 @@ def finish(command: str, result: Result[i32, str], format: str = "text") -> None
             decide(command, reason, format)
             fail(f"{invoked()} {command}: {reason}", 1)
         Ok(code) =>
-            finish_trace()
+            finish_command()
             exit(code)
 
 
@@ -1062,7 +1069,7 @@ def decide(command: str, reason: str, format: str) -> None:
                 mut err = stderr()
                 # A closed standard error cannot be told about, so a failed write is ignored.
                 _ = err.write_all(RustString.from(f"{invoked()} {command}: {decided.text}\n").into_bytes())
-            finish_trace()
+            finish_command()
             exit(3)
 
 

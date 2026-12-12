@@ -11,7 +11,7 @@ from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
-from files import discard_file, parse_json
+from files import discard_file, parse_json, read, write
 from home_paths import installation_catalog
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from engine_client import service_generation, service_identity
@@ -28,7 +28,6 @@ from engine_state import Identity, ServiceState
 from engine_view_names import project_view_source
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
-from home import owners_dir
 from resident_endpoints import recorded_socket
 from engine_wire import CONTROL, Header, Refusal, RefusalKind, encode_header, joined, zero_id
 from engine_protocol_fixtures import (
@@ -39,22 +38,19 @@ from bakery_roots import unit_facts
 from json_fields import required_int, required_text
 from error_text import json_result
 from pub::incan_platform.error_text import io_result, store_result
-from pub::incan_platform.probes import process_tree_usage
-from pub::incan_platform.resident_processes import process_rows
+from engine_client_fixtures import (
+    EDITED_ENTRY,
+    client_project,
+    run_client_project,
+    run_project_argument,
+    traced,
+    traced_within,
+    traced_pid,
+    running,
+)
 
-# The entry a crash-matrix project builds after its first build, so the build at the boundary compiles and publishes.
-const EDITED_ENTRY: str = "def main() -> None:\n    shown = \"admitted\"\n    println(shown)\n"
-# How long a coordinator ended by the crash matrix and its settlement may take to be gone, in milliseconds.
-const ORPHAN_BOUND_MILLIS: u64 = 60000
-# A compiler worker whose socket `oven owner stop` withdrew retires on its own within this bound, as the release's
-# teardown allows, in milliseconds.
-const WORKER_RETIRE_MILLIS: u64 = 10000
 # How many entries each of two clients records at once into a full resubmission journal.
 const CONCURRENT_ENTRIES: int = 16
-# How long an idle engine is watched after a build, and the CPU it and its residents may use meanwhile: a resident that
-# polled every 2 ms used about 4 ms each second.
-const IDLE_SECONDS: u64 = 2
-const IDLE_CPU_NS: int = 2_000_000
 # The release window an idle-release case gives its compiler worker, and how long it waits for that to pass. The
 # setting is part of the worker's generation, so only this case's own builds reach that worker.
 const WORKER_RELEASE_MILLIS: str = "4000"
@@ -87,188 +83,6 @@ pub def test_a_records_client_authenticates_its_bakery_once_before_submit() -> R
     println(f"installation catalog manifest opens in compiler admission: {catalog_reads}")
     assert catalog_reads == 1, f"compiler admission opened the same installation catalog manifest {catalog_reads} times"
     return check_enclosing_view_spelling(binary, root)
-
-
-def check_enclosing_view_spelling(binary: str, root: Path) -> Result[None, str]:
-    """Directory spellings reuse one selected project view while symbolic links and other roots stay distinct."""
-    project = root.joinpath("enclosing")
-    _ = client_project(project)?
-    store = root.joinpath("enclosing-bakery")
-    run_project_argument(binary, project, store, [])?
-    run_project_argument(binary, project, store, [])?
-    before = store_result(snapshot(store))?
-    run_project_argument(binary, project, store, ["src"])?
-    equivalent = store_result(snapshot(store))?
-    if equivalent.digest != before.digest:
-        stop_example_engine(binary, store)?
-        return Err(
-            f"equivalent project-directory spelling published generation {equivalent.generation} after {before.generation}",
-        )
-
-    linked = root.joinpath("enclosing-link")
-    symlink(project.0, linked.0).map_err((error) => str(error))?
-    units = built_payloads(store)?
-    run_project_argument(binary, root, store, [linked.0])?
-    through_link = store_result(snapshot(store))?
-    linked_units = built_payloads(store)?
-    other = root.joinpath("another-project")
-    _ = client_project(other)?
-    run_project_argument(binary, other, store, [])?
-    distinct = store_result(snapshot(store))?
-    stop_example_engine(binary, store)?
-    assert linked_units == units, "the directory symlink published a new build unit or payload"
-    original = {entry.view: entry.root for entry in before.views.as_ref()}
-    aliases = [entry for entry in through_link.views.as_ref() if entry.view not in original]
-    assert len(aliases) == 1, "the directory symlink did not add exactly one view"
-    physical = project_view_source(aliases[0].view)
-    assert physical in original, "the link's view did not name the physical project it forked"
-    assert aliases[0].root == original[physical], "the link's view did not reuse the physical project's root"
-    for entry in through_link.views.as_ref():
-        if entry.view in original:
-            assert entry.root == original[entry.view], "the link's view changed an existing root"
-    assert len(through_link.views.as_ref()) == len(before.views.as_ref()) + 1
-    assert len(distinct.views.as_ref()) == len(through_link.views.as_ref()) + 1
-    return Ok(None)
-
-
-def built_payloads(store: Path) -> Result[list[tuple[str, str, str]], str]:
-    """List the physical Bakery units and their payload identities independently of the caller's project view."""
-    units = unit_facts(store)?
-    mut payloads: list[tuple[str, str, str]] = []
-    for identity in units.keys():
-        for variant in units[identity]:
-            payloads.append((identity, "", ""))
-            for file in variant.files:
-                payloads.append((identity, file.path, file.digest))
-    return Ok(sorted(payloads))
-
-
-pub def test_a_resident_started_from_a_deleted_directory_still_serves() -> Result[None, str]:
-    """
-    A resident starts in its home's owners directory, not in its starter's: the engine a project build starts, and the
-    compiler workers a direct run starts, from a directory that is then deleted still serve the next build from
-    elsewhere. Each worker's starter records in the home where it listens. Between builds, the engine, its settlement
-    and their compiler workers wait for their next request without using CPU.
-    """
-    scratch = scratch_directory()?
-    root = scratch.path()
-    store = root.joinpath("resident-bakery")
-    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    starter = root.joinpath("starter")
-    _ = client_project(starter)?
-    started = run_project_argument(binary, starter, store, [])
-    if started.is_ok():
-        io_result(starter.remove_tree())?
-    later = client_project(root.joinpath("later"))?
-    # Another body, so the next build compiles through the residents instead of reusing the first unit.
-    body = "def main() -> None:\n    shown = \"admitted\"\n    println(shown)\n"
-    io_result(later.write_text(body, "utf-8", "strict", None))?
-    served = run_client_project(binary, later, store, None)
-    idle = residents_cpu_while_idle(binary, store)
-    stopped = stop_example_engine(binary, store)
-    started?
-    served?
-    idle?
-    stopped?
-    # A direct run prepares its unit in the command itself, through the home's compiler workers.
-    direct = root.joinpath("direct-starter")
-    first = direct.joinpath("first.incn")
-    io_result(direct.mkdir(true, true))?
-    io_result(first.write_text("def main() -> None:\n    println(\"admitted\")\n", "utf-8", "strict", None))?
-    run_direct(binary, first, direct)?
-    io_result(direct.remove_tree())?
-    second = root.joinpath("direct-later/second.incn")
-    io_result(second.parent().mkdir(true, true))?
-    io_result(second.write_text(body, "utf-8", "strict", None))?
-    run_direct(binary, second, root)?
-    # A worker's starter records where it listens, so a stop from another environment finds it.
-    assert recorded_live_worker(owners_dir()?)?, "no compiler worker of the home recorded where it listens"
-    return Ok(None)
-
-
-def recorded_live_worker(owners: Path) -> Result[bool, str]:
-    """Whether a compiler worker of the home recorded a socket that is still there."""
-    for entry in io_result(owners.iterdir())?:
-        if entry.name().startswith("endpoint-c-"):
-            if let Some(socket) = recorded_socket(entry.0):
-                if Path(socket).exists():
-                    return Ok(true)
-    return Ok(false)
-
-
-def residents_cpu_while_idle(binary: str, store: Path) -> Result[None, str]:
-    """
-    Require the engine serving `store`, its settlements and their compiler workers to use less than 2 ms of CPU over
-    the 2 s after its last build: each waits for its next request without polling, where one that polled every few
-    milliseconds used several.
-    """
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    channel = connect_with(store, identity, binary).map_err(detail)?
-    peer = channel.transport.peer()
-    _ = channel.transport.close()
-    engine = match peer?.pid:
-        Some(pid) => pid
-        None => return Err("the engine's socket names no process")
-
-    before = process_tree_usage(engine)?.cpu_ns
-    sleep(Duration.from_secs(IDLE_SECONDS))
-    used = process_tree_usage(engine)?.cpu_ns - before
-    assert used < IDLE_CPU_NS, f"the idle engine and its residents used {used} ns of CPU in {IDLE_SECONDS} s"
-    return Ok(None)
-
-
-def run_direct(binary: str, source: Path, directory: Path) -> Result[None, str]:
-    """Run one file directly from `directory`, requiring the fixture's output."""
-    mut command = Command.new(binary)
-    command.arg("run").arg(source.0).current_dir(directory.0).env_remove("INCAN_ENGINE_TRACE")
-    return check_client_output(command)
-
-
-def client_project(project: Path) -> Result[Path, str]:
-    """Write a named unit so its CLI takes the ordinary project-lock preparation route."""
-    source = project.joinpath("src/main.incn")
-    io_result(source.parent().mkdir(true, true))?
-    io_result(
-        project
-            .joinpath("loaf.toml")
-            .write_text(
-                "[project]\nname = \"client_admission_probe\"\nversion = \"0.1.0\"\n[project.scripts]\nmain = \"src/main.incn\"\n",
-                "utf-8",
-                "strict",
-                None,
-            ),
-    )?
-    io_result(source.write_text("def main() -> None:\n    println(\"admitted\")\n", "utf-8", "strict", None))?
-    return Ok(source)
-
-
-def run_client_project(binary: str, source: Path, store: Path, trace: Option[Path]) -> Result[None, str]:
-    """Require the same real native stdout before counting the normal client's work."""
-    mut command = Command.new(binary)
-    command.arg("run").arg(source.0).env("INCAN_BAKERY", store.0)
-    command.env_remove("INCAN_ENGINE_TRACE")
-    if let Some(observation) = trace:
-        command.env("INCAN_ENGINE_TRACE", observation.0)
-    return check_client_output(command)
-
-
-def run_project_argument(binary: str, project: Path, store: Path, arguments: list[str]) -> Result[None, str]:
-    """Invoke one directory spelling through the normal Records command."""
-    mut command = Command.new(binary)
-    command.arg("run").args(arguments).current_dir(project.0)
-    command.env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
-    return check_client_output(command)
-
-
-def check_client_output(mut command: BorrowedMut[Command]) -> Result[None, str]:
-    """Require the exact fixture output on both console streams."""
-    outcome = command.output().map_err((error) => str(error))?
-    if not outcome.status.success():
-        return Err(str(from_utf8(outcome.stderr).map_err((error) => str(error))?))
-    assert from_utf8(outcome.stdout).map_err((error) => str(error))? == "admitted\n"
-    assert outcome.stderr == b""
-    return Ok(None)
 
 
 def client_submission_trace(trace: Path) -> Result[list[JsonValue], str]:
@@ -327,237 +141,186 @@ def client_submission_reads(rows: list[JsonValue], store: Path) -> Result[tuple[
     return Ok((before, after))
 
 
-pub def test_a_settlement_ended_at_any_boundary_leaves_the_store_whole() -> Result[None, str]:
-    """
-    The crash matrix. A settlement ended at a named boundary of a request (before it reads its first request, once
-    the request reached it, after its capture, just before and just after its publication commits, or while it holds
-    its caller's lease) leaves the store at its earlier generation, or at its new one once the publication committed,
-    never between. Its coordinator reaps it with its own exit and refuses its caller before the commit, and the same
-    engine then serves the next build with the same output. An arming file that names no boundary changes nothing.
-    """
+pub def test_a_native_macro_compiler_reuses_its_grant_across_edits() -> Result[None, str]:
+    """Two edits each serialize one plan and reuse the contained child that compiled the first revision."""
     scratch = scratch_directory()?
     root = scratch.path()
+    store = root.joinpath("bakery")
+    trace = root.joinpath("native-trace")
+    io_result(trace.mkdir(true, true))?
+    source = client_project(root.joinpath("app"))?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    for boundary in ["waiting", "submitted", "captured", "publishing", "committed", "releasing", "nowhere"]:
-        settlement_row(binary, root, boundary)?
+    verified = compile_macro_revisions(binary, source, store, trace)
+    stopped = stop_example_engine(binary, store)
+    verified?
+    stopped?
+    assert len(io_result(store.joinpath("staging").iterdir())?) == 0
     return Ok(None)
 
 
-def settlement_row(binary: str, root: Path, boundary: str) -> Result[None, str]:
-    """One row of the matrix: the build that loses its settlement at `boundary`, then the same engine's next build."""
-    store, source = edited_project(binary, root, boundary)?
-    before = store_result(snapshot(store))?.generation
-    trace = root.joinpath(f"{boundary}-trace")
-    printed = run_with_fault(binary, source, store, boundary, trace)?
-    after = store_result(snapshot(store))?.generation
-    if boundary in ["waiting", "submitted", "captured", "publishing"]:
-        if let Some(_) = printed:
-            return Err(f"a build whose settlement ended at {boundary} completed")
-        assert after == before, f"a settlement ended at {boundary} moved the store from {before} to {after}"
-    else:
-        assert after > before, f"the publication before the {boundary} boundary is missing"
-    if boundary in ["releasing", "nowhere"]:
-        match printed:
-            Some(output) =>
-                assert output == "admitted\n", f"the build ended at {boundary} printed {output}"
-            None => return Err(f"the program of the build ended at {boundary} did not run")
-    # A lease ends after its caller has gone, so the loss at `releasing` may reach the trace after the build returned.
-    mut expected = 1
-    if boundary == "nowhere":
-        expected = 0
-    lost = traced_within(trace, "engine lost settlement: ", expected, ORPHAN_BOUND_MILLIS)?
-    if boundary == "nowhere":
-        assert len(lost) == 0, f"an arming file that names no boundary lost {lost}"
-    else:
-        assert len(lost) == 1, f"the engine lost {len(lost)} settlements at {boundary}: {lost}"
-        assert " child exited 86 after: " in lost[0], f"the settlement lost at {boundary} was reaped as {lost[0]}"
-    if boundary == "waiting":
-        # Whether the coordinator's first write or its first read found the settlement gone; both refuse alike.
-        println(f"a settlement ended before its first request: {lost[0]}")
-    # The coordinator that lost the settlement holds the store's lifetime lock, so it alone serves the next build.
-    coordinator = traced_pid(trace, "engine settlement started: ", "coordinator")?
-    run_client_project(binary, source, store, None)?
-    assert running(coordinator)?, f"the engine that lost its settlement at {boundary} did not serve the next build"
-    stop_example_engine(binary, store)?
+def compile_macro_revisions(binary: str, source: Path, store: Path, trace: Path) -> Result[None, str]:
+    """Retain an unchanged module while inspecting the governed process across two entry module edits."""
+    stable = source.parent().joinpath("stable.incn")
+    io_result(stable.write_text("pub def unchanged() -> int:\n    return 17 * 23\n", "utf-8", "strict", None))?
+    for revision in [41, 43, 47]:
+        delta = revision - 391
+        content = f"from stable import unchanged\n\ndef main() -> None:\n    println(unchanged() + ({delta}))\n"
+        io_result(source.write_text(content, "utf-8", "strict", None))?
+        outcome = Command.new(binary).args(["run", source.0, "--profile", "release"])
+            .env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0).output().map_err((error) => str(error))?
+        if not outcome.status.success():
+            return Err(str(from_utf8(outcome.stderr).map_err((error) => str(error))?))
+        assert from_utf8(outcome.stdout).map_err((error) => str(error))? == f"{revision}\n"
+        assert len(traced(trace, "native macro compiler started:")?) == 1
+        staging = io_result(store.joinpath("staging").iterdir())?
+        assert len(staging) == 1
+        exchange = staging[0]
+        inputs = io_result(exchange.joinpath("in").iterdir())?
+        assert sorted([path.name() for path in inputs]) == ["frames", "objects"]
+        for member in ["tmp", "products", "report"]:
+            assert len(io_result(exchange.joinpath("out").joinpath(member).iterdir())?) == 0
+        assert not exchange.joinpath("out/compiler.stdout").exists()
+        assert not exchange.joinpath("out/compiler.stderr").exists()
+    pid = traced_pid(trace, "native macro compiler started:", "pid")?
+    assert len(traced(trace, f"native macro compiler reused: pid={pid}")?) == 2
+    assert len(traced(trace, "native macro handoff serialized for ")?) == 3
+    assert len(traced(trace, f"native macro compiler settled: pid={pid} mechanism=")?) == 3
     return Ok(None)
 
 
-pub def test_a_coordinator_ended_under_a_live_settlement_leaves_the_store_whole() -> Result[None, str]:
+pub def test_a_governed_debug_link_admits_shared_products_across_grants() -> Result[None, str]:
     """
-    A coordinator that ends as it relays its settlement's capture leaves the store at its earlier generation or at its
-    new one, and the store opens cleanly; it and its settlement are gone within the bound. Its caller, in a home of the
-    test's own, submits the request once more to a fresh engine, which builds the same program with the same output:
-    one resubmission, in that home's journal and in the report. `oven owner stop` then leaves none of its residents.
+    Run two editions of a Debug program under two physical grants in a fresh home. Each grant keeps its worker
+    across edits. The second grant selects the products published by the first grant.
     """
     scratch = scratch_directory()?
     root = scratch.path()
+    home = root.joinpath("home")
+    installed = Path(get_or("INCAN_HOME", ""))
+    io_result(home.joinpath("owners").mkdir(true, true))?
+    io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+    store = root.joinpath("bakery")
+    app = root.joinpath("app")
+    source = client_project(app)?
+    write(source.parent().joinpath("stable.incn"), "pub def unchanged() -> int:\n    return 17 * 23\n")?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    home = linked_home(root.joinpath("home"))?
-    store, source = edited_project(binary, root, "relaying")?
-    before = store_result(snapshot(store))?.generation
-    trace = root.joinpath("relaying-trace")
-    report, printed = resubmitted_run(binary, home, source, store, trace)?
-    assert printed == "admitted\n", f"the resubmitted build printed {printed}"
-    assert required_int(report, "engine_resubmissions")? == 1, "the report counts another number of resubmissions"
-    journal = io_result(home.joinpath("owners").joinpath("engine-resubmissions").read_text("utf-8", "strict"))?
-    entries = [entry for entry in journal.split("\n") if entry != ""]
-    assert len(entries) == 1, f"the home's journal records {entries}"
-    mut serving: list[str] = []
-    for started in started_settlements(trace)?:
-        if running(started[0])?:
-            if started[0] not in serving:
-                serving.append(started[0])
+    verified = governed_debug_revisions(binary, home, store, app, source)
+    stopped = owner_stop(binary, home, store)
+    verified?
+    return stopped
+
+
+def governed_debug_revisions(binary: str, home: Path, store: Path, app: Path, source: Path) -> Result[None, str]:
+    """Exercise four new native links, carrying a stable module through a change in declared authority."""
+    manifest = app.joinpath("loaf.toml")
+    original = read(manifest)?
+    mut first_pid = ""
+    for grant in ["a", "b"]:
+        name = f"grant-{grant}.txt"
+        write(app.joinpath(name), grant)?
+        write(manifest, original + f'\n[rust.source]\ninputs = ["{name}"]\n')?
+        trace = app.joinpath(f"trace-{grant}")
+        io_result(trace.mkdir(true, true))?
+        revisions = match grant == "a":
+            true => [41, 43]
+            false => [47, 53]
+        for revision in revisions:
+            debug_macro_revision(binary, home, store, app, source, trace, revision)?
+        starts = traced(trace, "native macro compiler started:")?
+        reuses = traced(trace, "native macro compiler reused:")?
+        productions = traced(trace, "native carrier produced:")?
+        carriers = traced(trace, "native carriers admitted:", unique=false)?
+        objects = traced(trace, "native link objects admitted:", unique=false)?
+        published = traced(trace, "native link objects published:", unique=false)?
+        assert len(starts) == 1 and len(reuses) == 1, f"grant {grant}: {starts}, {reuses}"
+        assert len(carriers) == 2 and len([line for line in carriers if "count=0" in line]) == 0, f"{carriers}"
+        assert len(objects) == 2, f"{objects}"
+        admitted_carriers = sorted([line.split("count=")[1] for line in carriers])
+        admitted_objects = sorted([line.split("count=")[1] for line in objects])
+        reused = sorted([line.split("reused=")[1] for line in published])
+        pid = traced_pid(trace, "native macro compiler started:", "pid")?
+        println(
+            f"grant {grant}: carrier productions={len(productions)}, pid={pid}, "
+            + f"carrier admissions={admitted_carriers}, object admissions={admitted_objects}, object reuses={reused}",
+        )
+        if grant == "a":
+            assert len(productions) >= 1, f"cold grant produced no carrier: {productions}"
+            assert len([line for line in published if "reused=0" not in line]) == 1, f"{published}"
+            first_pid = pid
         else:
-            ended_within(started[1], ORPHAN_BOUND_MILLIS)?
-    assert len(serving) == 1, f"{len(serving)} engines serve the store after the resubmission"
-    after = store_result(snapshot(store))?.generation
-    assert after >= before, f"a coordinator ended under its settlement moved the store from {before} to {after}"
-    owner_stop(binary, home, store)?
-    ended_within(serving[0], ORPHAN_BOUND_MILLIS)?
-    for started in started_settlements(trace)?:
-        ended_within(started[1], ORPHAN_BOUND_MILLIS)?
-    left = residents_within(home, WORKER_RETIRE_MILLIS)?
-    assert len(left) == 0, f"`oven owner stop` left the home's residents {left}"
+            assert pid != first_pid and len(productions) == 0, f"new grant reproduced its carrier: {productions}"
+            assert len([line for line in objects if "count=0" in line]) == 0, f"{objects}"
+            assert len([line for line in published if "reused=0" not in line]) == 2, f"{published}"
     return Ok(None)
 
 
-def resubmitted_run(
-    binary: str,
-    home: Path,
-    source: Path,
-    store: Path,
-    trace: Path,
-) -> Result[tuple[JsonValue, str], str]:
-    """
-    Run `source` from `home` with the switch armed once for `relaying`, its engines traced into `trace` and the
-    engine report on; the report and what the program printed. The run must succeed.
-    """
-    io_result(trace.mkdir(true, true))?
-    armed = trace.parent().joinpath("relaying-armed")
-    io_result(armed.write_text("relaying", "utf-8", "strict", None))?
-    mut command = Command.new(binary)
-    command.arg("run").arg(source.0).arg("--engine-report").env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0)
-    command.env("INCAN_ENGINE_INTERNAL_FAULT", armed.0).env("INCAN_ENGINE_TRACE", trace.0)
-    outcome = command.output().map_err((error) => str(error))?
-    output = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
-    if not outcome.status.success():
-        return Err(f"the resubmitted run failed: {str(from_utf8(outcome.stderr).map_err((error) => str(error))?)}")
-    return Ok((command_proof(outcome.stdout)?, "\n".join(output.split("\n")[1:])))
+def debug_macro_revision(
+    binary: str, home: Path, store: Path, app: Path, source: Path, trace: Path, revision: int,
+) -> Result[None, str]:
+    """Run one normal Debug request and require the edited source's executable output."""
+    content = f"from stable import unchanged\n\ndef main() -> None:\n    println(unchanged() + ({revision - 391}))\n"
+    write(source, content)?
+    result = Command.new(binary).args(["run", source.0, "--profile", "debug"]).current_dir(app.0)
+        .env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+        .output().map_err((error) => str(error))?
+    if not result.status.success():
+        return Err(str(from_utf8(result.stderr).map_err((error) => str(error))?))
+    assert from_utf8(result.stdout).map_err((error) => str(error))? == f"{revision}\n"
+    return Ok(None)
 
 
-def residents_within(home: Path, bound: u64) -> Result[list[str], str]:
-    """The processes that still name `home` once none does, or once `bound` milliseconds have passed."""
-    started = Instant.now()
-    mut left = residents_of(home)?
-    while len(left) > 0 and started.elapsed() < Duration.from_millis(bound):
-        sleep(Duration.from_millis(100))
-        left = residents_of(home)?
-    return Ok(left)
+def check_enclosing_view_spelling(binary: str, root: Path) -> Result[None, str]:
+    """Directory spellings reuse one selected project view while symbolic links and other roots stay distinct."""
+    project = root.joinpath("enclosing")
+    _ = client_project(project)?
+    store = root.joinpath("enclosing-bakery")
+    run_project_argument(binary, project, store, [])?
+    run_project_argument(binary, project, store, [])?
+    before = store_result(snapshot(store))?
+    run_project_argument(binary, project, store, ["src"])?
+    equivalent = store_result(snapshot(store))?
+    if equivalent.digest != before.digest:
+        stop_example_engine(binary, store)?
+        return Err(
+            f"equivalent project-directory spelling published generation {equivalent.generation} after {before.generation}",
+        )
 
-
-def residents_of(home: Path) -> Result[list[str], str]:
-    """The running processes whose command line names `home`: its engines' and compiler workers' processes."""
-    outcome = Command.new("ps").args(["-axo", "pid=,command="]).output().map_err((error) => str(error))?
-    listing = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
-    return Ok([line for line in listing.split("\n") if home.0 in line])
-
-
-def started_settlements(trace: Path) -> Result[list[list[str]], str]:
-    """Each traced settlement start, as its coordinator's process id and its own."""
-    mut started: list[list[str]] = []
-    for line in traced(trace, "engine settlement started: ")?:
-        mut pair: list[str] = ["", ""]
-        for word in line.split(" "):
-            if word.startswith("coordinator="):
-                pair[0] = word[len("coordinator="):]
-            elif word.startswith("settlement="):
-                pair[1] = word[len("settlement="):]
-        started.append(pair)
-    return Ok(started)
-
-
-def edited_project(binary: str, root: Path, name: str) -> Result[tuple[Path, Path], str]:
-    """
-    A project and its store, built once by an engine that is then stopped, with the entry edited so that its next
-    build compiles and publishes instead of reusing the first.
-    """
-    store = root.joinpath(f"{name}-bakery")
-    source = client_project(root.joinpath(f"{name}-project"))?
-    run_client_project(binary, source, store, None)?
+    linked = root.joinpath("enclosing-link")
+    symlink(project.0, linked.0).map_err((error) => str(error))?
+    units = built_payloads(store)?
+    run_project_argument(binary, root, store, [linked.0])?
+    through_link = store_result(snapshot(store))?
+    linked_units = built_payloads(store)?
+    other = root.joinpath("another-project")
+    _ = client_project(other)?
+    run_project_argument(binary, other, store, [])?
+    distinct = store_result(snapshot(store))?
     stop_example_engine(binary, store)?
-    io_result(source.write_text(EDITED_ENTRY, "utf-8", "strict", None))?
-    return Ok((store, source))
-
-
-def run_with_fault(binary: str, source: Path, store: Path, boundary: str, trace: Path) -> Result[Option[str], str]:
-    """
-    Run `source` through an engine started with the crash-matrix switch armed once for `boundary` and its trace in
-    `trace`; what the program printed when the run succeeded, None when it was refused.
-    """
-    io_result(trace.mkdir(true, true))?
-    armed = trace.parent().joinpath(f"{boundary}-armed")
-    io_result(armed.write_text(boundary, "utf-8", "strict", None))?
-    mut command = Command.new(binary)
-    command.arg("run").arg(source.0).env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_INTERNAL_FAULT", armed.0)
-    command.env("INCAN_ENGINE_TRACE", trace.0)
-    outcome = command.output().map_err((error) => str(error))?
-    if not outcome.status.success():
-        return Ok(None)
-    return Ok(Some(str(from_utf8(outcome.stdout).map_err((error) => str(error))?)))
-
-
-def traced(trace: Path, prefix: str) -> Result[list[str], str]:
-    """Each distinct line of the engine's trace that starts with `prefix`, from every file in the directory."""
-    mut found: list[str] = []
-    for path in io_result(trace.glob("*"))?:
-        match path.read_text("utf-8", "strict"):
-            Ok(text) =>
-                for line in text.split("\n"):
-                    if prefix in line:
-                        entry = prefix + line.split(prefix)[1].split("\"")[0]
-                        if entry not in found:
-                            found.append(entry)
-            Err(_) => pass
-    return Ok(found)
-
-
-def traced_within(trace: Path, prefix: str, expected: int, bound: u64) -> Result[list[str], str]:
-    """The traced lines starting with `prefix` once `expected` of them have appeared, waiting at most `bound` ms."""
-    started = Instant.now()
-    mut found = traced(trace, prefix)?
-    while len(found) < expected and started.elapsed() < Duration.from_millis(bound):
-        sleep(Duration.from_millis(50))
-        found = traced(trace, prefix)?
-    return Ok(found)
-
-
-def traced_pid(trace: Path, prefix: str, field: str) -> Result[str, str]:
-    """The process id that `field=` names in the first traced line starting with `prefix`."""
-    lines = traced(trace, prefix)?
-    if len(lines) == 0:
-        return Err(f"the engine traced no `{prefix}` line")
-    for word in lines[0].split(" "):
-        if word.startswith(field + "="):
-            return Ok(word[len(field) + 1:])
-    return Err(f"`{lines[0]}` names no {field}")
-
-
-def running(pid: str) -> Result[bool, str]:
-    """Whether `pid` names a process that can still serve, including while its parent is exiting."""
-    for process in process_rows()?:
-        if process.pid == pid:
-            return Ok(true)
-    return Ok(false)
-
-
-def ended_within(pid: str, bound: u64) -> Result[None, str]:
-    """Wait for process `pid` to end, for at most `bound` milliseconds."""
-    started = Instant.now()
-    while running(pid)?:
-        if started.elapsed() > Duration.from_millis(bound):
-            return Err(f"process {pid} still runs {bound} ms after its coordinator ended")
-        sleep(Duration.from_millis(50))
+    assert linked_units == units, "the directory symlink published a new build unit or payload"
+    original = {entry.view: entry.root for entry in before.views.as_ref()}
+    aliases = [entry for entry in through_link.views.as_ref() if entry.view not in original]
+    assert len(aliases) == 1, "the directory symlink did not add exactly one view"
+    physical = project_view_source(aliases[0].view)
+    assert physical in original, "the link's view did not name the physical project it forked"
+    assert aliases[0].root == original[physical], "the link's view did not reuse the physical project's root"
+    for entry in through_link.views.as_ref():
+        if entry.view in original:
+            assert entry.root == original[entry.view], "the link's view changed an existing root"
+    assert len(through_link.views.as_ref()) == len(before.views.as_ref()) + 1
+    assert len(distinct.views.as_ref()) == len(through_link.views.as_ref()) + 1
     return Ok(None)
+
+
+def built_payloads(store: Path) -> Result[list[tuple[str, str, str]], str]:
+    """List the physical Bakery units and their payload identities independently of the caller's project view."""
+    units = unit_facts(store)?
+    mut payloads: list[tuple[str, str, str]] = []
+    for identity in units.keys():
+        for variant in units[identity]:
+            payloads.append((identity, "", ""))
+            for file in variant.files:
+                payloads.append((identity, file.path, file.digest))
+    return Ok(sorted(payloads))
 
 
 pub def test_a_caller_waits_for_a_busy_engine_to_answer_hello() -> Result[None, str]:

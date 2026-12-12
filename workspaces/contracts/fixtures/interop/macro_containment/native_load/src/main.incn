@@ -1,0 +1,7 @@
+# behavior: An ordinary program runs when native crate registration reaches procedural macros (#1486)
+# hosts: linux, macos
+# expect-stdout:
+#   41
+
+def main() -> None:
+    println(41)

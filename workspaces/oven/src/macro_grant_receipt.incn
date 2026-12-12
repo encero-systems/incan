@@ -1,0 +1,62 @@
+"""Name a governed compiler's granted locations independently of the builder's directory layout."""
+
+from std.fs import Path
+from std.json import JsonValue
+from pub::incan_platform.error_text import io_result
+from apple_sdk_receipt import sdk_relative
+from home_paths import home
+from native_references import native_anchors
+from toolchain_types import Toolchain
+
+
+pub model MacroGrantPaths:
+    """The logical roots the coordinator selected before it launched the compiler."""
+
+    roots: list[tuple[str, str]]
+
+    pub def select(
+        toolchain: Toolchain, project: Path, compiler: str, scratch: Path, sdk: str, writes: list[str],
+    ) -> Result[Self, str]:
+        """Bind the SDK, selected compiler and inputs, and the invocation's private outputs to their owners."""
+        anchors = native_anchors()?
+        mut roots = [
+            ("sdk", sdk), ("sysroot", toolchain.sysroot), ("scratch", scratch.0),
+            ("compiler-installation", Path(compiler).parent().parent().0), ("bakery", anchors.bakery),
+            ("toolchain", anchors.toolchain), ("project", project.0), ("home", home()?.0),
+        ]
+        for index in range(len(writes)):
+            roots.append((f"output-{index}", writes[index]))
+        for tree, target in anchors.linked:
+            roots.append((f"toolchain-{tree}", target))
+        for directory in ["/System/Library", "/usr/lib", "/usr/lib64", "/lib", "/lib64", "/dev", "/etc"]:
+            roots.append(("system-" + directory[1:].replace("/", "-"), directory))
+        if sdk != "":
+            sdk_path = Path(sdk)
+            parent = sdk_path.parent().parent().parent()
+            if parent.name().ends_with(".platform"):
+                roots.append(("apple-developer", parent.parent().parent().0))
+            else:
+                roots.append(("apple-developer", sdk_path.parent().parent().0))
+        mut resolved: list[tuple[str, str]] = []
+        for name, root in roots:
+            if root == "" or root == "/":
+                continue
+            resolved.append((name, root))
+            if Path(root).exists():
+                physical = io_result(Path(root).resolve())?.0
+                if physical != root:
+                    resolved.append((name, physical))
+        return Ok(MacroGrantPaths(roots=resolved))
+
+    pub def reference(self, path: str) -> str:
+        """Express a granted location from its selected owner, preserving an unknown path as explicit evidence."""
+        for label, root in self.roots:
+            if path == root:
+                return f"{label}:."
+            if let Some(relative) = sdk_relative(path, root, root):
+                return f"{label}:{relative}"
+        return path
+
+    pub def references(self, paths: list[str]) -> JsonValue:
+        """Keep grant order and cardinality while replacing each builders' spelling with its logical reference."""
+        return JsonValue.array([JsonValue.string(self.reference(path)) for path in paths])

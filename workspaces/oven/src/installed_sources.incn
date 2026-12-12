@@ -20,6 +20,7 @@ from observation import load_ledger
 from rust_build import RustBuild, native_artifacts, selected_toolchain
 from rust_freshness import dependency_inputs, recorded_sources, source_paths
 from rust_manifest import rust_facet
+from rust_macro_inputs import macro_source_reach
 from unit_freshness import fingerprint
 
 pub def mismatch(differing: list[str]) -> str:
@@ -49,7 +50,7 @@ pub def differing_crates(facets: list[LocalFacet], request: RustBuild) -> Result
         match installed_directory(artifacts, declared.crate_name):
             None => pass
             Some(directory) =>
-                if not built_from(Path(facet.project), directory)?:
+                if not built_from(Path(facet.project), directory, declared.library)?:
                     differing.append(declared.crate_name)
     return Ok(sorted(differing))
 
@@ -68,17 +69,20 @@ def installed_directory(artifacts: Dict[str, list[str]], name: str) -> Option[Pa
     return Some(Path(artifacts[name][0]).parent())
 
 
-def read_source_proof(directory: Path) -> Result[str, str]:
-    """Read the first available source dimension through Oven's file observation boundary."""
+def read_source_proof(directory: Path) -> Result[tuple[str, str, bool], str]:
+    """Read dep-info and macro source dimensions, identifying older combined proofs when present."""
     for name in SOURCE_PROOFS:
         proof = directory.joinpath(name)
         if proof.is_file():
-            if let Some(digest) = recorded_sources_part(read(proof)?):
-                return Ok(digest)
-    return Ok("")
+            content = read(proof)?
+            if let Some(digest) = recorded_sources_part(content):
+                macro_sources = "".join([line[14:] for line in content.split("\n") if line.startswith("macro-sources ")])
+                combined = macro_sources == "" and "\nmacro-authority " in content
+                return Ok((digest, macro_sources, combined))
+    return Ok(("", "", false))
 
 
-pub def built_from(project: Path, directory: Path) -> Result[bool, str]:
+pub def built_from(project: Path, directory: Path, library: str) -> Result[bool, str]:
     """
     Whether the installed producer in `directory` was built from the sources `project` holds now.
 
@@ -87,7 +91,7 @@ pub def built_from(project: Path, directory: Path) -> Result[bool, str]:
     3. Missing evidence, or a listed file the project lacks, is no proof that it was.
     """
     # 1. A producer without a recorded source dimension was never proved against any sources.
-    recorded = read_source_proof(directory)?
+    recorded, macro_sources, combined = read_source_proof(directory)?
     inventory = directory.joinpath("library.d")
     if recorded == "" or not inventory.is_file():
         return Ok(false)
@@ -95,12 +99,18 @@ pub def built_from(project: Path, directory: Path) -> Result[bool, str]:
     paths, _ = dependency_inputs(read(inventory)?)?
     match source_paths(project, inventory, [], paths):
         Err(_) => return Ok(false)
-        Ok(selected) =>
+        Ok(mut selected) =>
             # The guard reads the same ledger next, so digests taken here are not taken twice.
             state = installed_native_state(directory)?
             make_directory(state)?
             reading = state.lock_exclusive().map_err((error) => f"cannot {error.message()}")?
             mut ledger = load_ledger(state.joinpath("observations.crumb"), raw_only=true)
+            if combined or macro_sources != "":
+                requested = macro_source_reach(project, [library])?
+                if combined:
+                    selected.extend(requested)
+                elif fingerprint(recorded_sources(requested, project, ledger)?)? != macro_sources:
+                    return Ok(false)
             # 3. A file the inventory lists and the project lacks is a different source.
             match recorded_sources(selected, project, ledger):
                 Err(_) => return Ok(false)

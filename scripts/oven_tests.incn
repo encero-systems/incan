@@ -651,6 +651,9 @@ pub def oven_worker_project(root: Path, checkout: Path) -> Result[Path, str]:
     make_directory(checkout.joinpath(contracts_fixtures))?
     project_fixtures = f"{contracts_fixtures}/project"
     io_result(checkout.joinpath(project_fixtures).symlink_to(root.joinpath(project_fixtures)))?
+    macro_fixtures = f"{contracts_fixtures}/interop/macro_containment"
+    make_directory(checkout.joinpath(macro_fixtures).parent())?
+    io_result(checkout.joinpath(macro_fixtures).symlink_to(root.joinpath(macro_fixtures)))?
     return Ok(project)
 
 
