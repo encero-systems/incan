@@ -9,6 +9,7 @@ from toolchain import Toolchain
 from unit_freshness import Key, compiler_fingerprint, fingerprint
 from unit_publication import publication, published_identity, source_origins
 from invocation_identity import invocation_facts
+from local_admission import require_admitted_reads
 from lock_format import LOCK_NAME
 from source_identity import source_inputs
 from compiler_observations import CompilerObservations, captured_compiler_inputs, collecting_compiler_observations
@@ -104,6 +105,15 @@ pub def source_paths(
     Fresh dep-info names the actual entry already. A relocated proof preserves its original source root; paths outside
     that root require an explicit logical mapping rather than accidentally checking another checkout's files.
     """
+    selected = located_source_paths(project, dependencies, arguments, paths)?
+    require_admitted_reads(project, selected)?
+    return Ok(selected)
+
+
+def located_source_paths(
+    project: Path, dependencies: Path, arguments: list[str], paths: list[str],
+) -> Result[list[str], str]:
+    """Translate the inventory's source provenance into the selected checkout."""
     if relative_dependencies(paths):
         return Ok([dependency_location(project, path).0 for path in paths])
     if len(arguments) > 0 and arguments[0] in paths:

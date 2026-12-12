@@ -127,6 +127,17 @@ pub model ProjectIntent:
         """Whether this environment selected a local list different from production."""
         return environment in self.environment_local_dependencies
 
+    pub def dependency_paths(self) -> list[str]:
+        """List production path declarations, including Rust slots with no corresponding Incan edge."""
+        mut paths = [edge.path for edge in self.dependencies if edge.git is None and edge.path != ""]
+        mut seen: set[str] = set(paths)
+        for request in self.rust_inputs:
+            if let Some(path) = request.path:
+                if path not in seen:
+                    seen.add(path)
+                    paths.append(path)
+        return paths
+
 
 pub model ManifestSnapshot:
     """One exact source generation and its parsed document, before any view imposes its own validation policy."""
