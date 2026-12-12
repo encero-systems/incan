@@ -11,6 +11,7 @@ use crate::plan_wire_rows::PreparedWireReader;
 mod schema;
 use schema::descriptions;
 
+const PROJECTED_VECTOR_METHOD_FRAME_VERSION: &[u8] = b"NSNT\x41";
 const NESTED_ASSIGNMENT_FRAME_VERSION: &[u8] = b"NSNT\x40";
 const SEQUENCE_OBSERVATIONS_FRAME_VERSION: &[u8] = b"NSNT\x3f";
 const GUARDED_ENTRY_FRAME_VERSION: &[u8] = b"NSNT\x3e";
@@ -200,6 +201,8 @@ pub enum NominalFrameVersion {
     SequenceObservations,
     /// An assignment or selected method retains its exact indexed path and receiver mode.
     NestedAssignments,
+    /// Vector methods retain the full checked indexed receiver and its materialization.
+    ProjectedVectorMethods,
 }
 
 impl NominalFrameVersion {
@@ -506,6 +509,11 @@ impl NominalFrameVersion {
         self >= Self::NestedAssignments
     }
 
+    /// Whether a checked vector method can retain a receiver with a full indexed path.
+    pub fn has_projected_vector_methods(self) -> bool {
+        self >= Self::ProjectedVectorMethods
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -641,6 +649,10 @@ impl NominalFrameVersion {
                     "namespace nominal frames with constructor defaults"
                 )
             }
+            Self::ProjectedVectorMethods => prepared_schema!(
+                ProjectedVectorMethods,
+                "namespace nominal frames with projected vector methods"
+            ),
             Self::NestedAssignments => prepared_schema!(
                 NestedAssignments,
                 "namespace nominal frames with nested indexed assignments"
@@ -807,6 +819,7 @@ impl NominalFrameVersion {
             Self::GuardedEntries => GUARDED_ENTRY_FRAME_VERSION,
             Self::SequenceObservations => SEQUENCE_OBSERVATIONS_FRAME_VERSION,
             Self::NestedAssignments => NESTED_ASSIGNMENT_FRAME_VERSION,
+            Self::ProjectedVectorMethods => PROJECTED_VECTOR_METHOD_FRAME_VERSION,
         }
     }
 }
@@ -827,7 +840,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(NESTED_ASSIGNMENT_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(PROJECTED_VECTOR_METHOD_FRAME_VERSION) {
+        (NominalFrameVersion::ProjectedVectorMethods, row)
+    } else if let Some(row) = encoded.strip_prefix(NESTED_ASSIGNMENT_FRAME_VERSION) {
         (NominalFrameVersion::NestedAssignments, row)
     } else if let Some(row) = encoded.strip_prefix(SEQUENCE_OBSERVATIONS_FRAME_VERSION) {
         (NominalFrameVersion::SequenceObservations, row)

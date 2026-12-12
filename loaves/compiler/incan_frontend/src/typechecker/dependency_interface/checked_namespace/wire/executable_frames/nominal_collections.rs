@@ -219,6 +219,11 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
                     Cell::Some(Box::new(native_calls::project_native_operand(operand, version)))
                 })
             }
+            CollectionCallKind::Method(method) if version.has_projected_vector_methods() => {
+                method.receiver_path.as_ref().map_or(Cell::None, |operand| {
+                    Cell::Some(Box::new(native_calls::project_native_operand(operand, version)))
+                })
+            }
             _ => Cell::None,
         };
         row.push(payload);
@@ -436,15 +441,31 @@ pub(super) fn restore_collection_call(
             fields: std::mem::take(&mut selectors),
             item: item.take().ok_or("missing namespace borrowed cursor item slot")?,
         },
-        13..=15 if version.has_selected_effects() => CollectionCallKind::Method(restore_collection_method(
-            tag,
-            method.take().ok_or("missing namespace collection method")?,
-            std::mem::take(&mut selectors),
-            std::mem::take(&mut inputs),
-            std::mem::take(&mut projected),
-            item.take(),
-            false,
-        )?),
+        13..=15 if version.has_selected_effects() => {
+            let mut selected = restore_collection_method(
+                tag,
+                method.take().ok_or("missing namespace collection method")?,
+                std::mem::take(&mut selectors),
+                std::mem::take(&mut inputs),
+                std::mem::take(&mut projected),
+                item.take(),
+                false,
+            )?;
+            if tag == 13
+                && version.has_projected_vector_methods()
+                && let Some(path) = payload.take()
+            {
+                if path.parameter != 0
+                    || !matches!(path.value, CheckedTextInput::Local { slot, clone: false } if slot == local)
+                    || !matches!(path.access, CheckedOperandAccess::IndexedField { borrowed: true })
+                    || !selected.fields.is_empty()
+                {
+                    return Err("invalid namespace projected vector method receiver".into());
+                }
+                selected.receiver_path = Some(path);
+            }
+            CollectionCallKind::Method(selected)
+        }
         16 | 19 | 55
             if version.has_sequence_reads()
                 && (tag == 16
@@ -823,6 +844,7 @@ fn restore_collection_method(
     Ok(CollectionMethodFacts {
         fields,
         receiver_index,
+        receiver_path: None,
         method,
         inputs,
         projected_inputs,

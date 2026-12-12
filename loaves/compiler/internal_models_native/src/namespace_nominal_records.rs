@@ -439,6 +439,10 @@ impl CollectionCallKind {
         };
         direct
             .iter()
+            .chain(match self {
+                Self::Method(method) => method.receiver_path.as_ref(),
+                _ => None,
+            })
             .chain(entries.iter().flat_map(CheckedLiteralEntry::operands))
     }
 }
@@ -511,6 +515,8 @@ pub struct CollectionMethodFacts {
     pub fields: Vec<FrameFieldRead>,
     /// Key of the stored element lent exclusively to a checked mutable sequence method.
     pub receiver_index: Option<CheckedTextInput>,
+    /// Full path of an indexed vector that the method copies or reborrows.
+    pub receiver_path: Option<NativeOperandFacts>,
     /// Method selected by the checker or by typed membership syntax.
     pub method: CheckedCollectionMethod,
     /// Written inputs after the receiver, in evaluation order.

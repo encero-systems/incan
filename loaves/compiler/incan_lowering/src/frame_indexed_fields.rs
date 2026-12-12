@@ -177,7 +177,7 @@ pub(crate) fn declare_indexed_method_receiver(
         }
     } else {
         let usage = if compiled {
-            IndexedUse::Value
+            IndexedUse::Materialized
         } else {
             IndexedUse::Method
         };
@@ -376,6 +376,7 @@ pub(crate) fn declare_indexed_match(
 /// The native consumer chooses whether an indexed path can keep its source loan.
 enum IndexedUse<'a> {
     Value,
+    Materialized,
     Argument(&'a PlanType),
     Match,
     Method,
@@ -397,7 +398,7 @@ fn declare_indexed_access(
         return Ok(None);
     };
     let lends = match usage {
-        IndexedUse::Value => false,
+        IndexedUse::Value | IndexedUse::Materialized => false,
         IndexedUse::Argument(expected) => lends_field(&field, expected),
         IndexedUse::Method => steps.iter().all(|step| match step {
             IndexedStep::Index(receiver, _) => {
@@ -418,7 +419,8 @@ fn declare_indexed_access(
         operand.indexed_field.last(),
         Some(CloneReceiverStep::Field(_) | CloneReceiverStep::TupleField(_))
     );
-    let shared = lends || viewed_field;
+    let shared = lends || viewed_field && !matches!(usage, IndexedUse::Materialized);
+    let mut through_index = false;
     for step in steps {
         match step {
             IndexedStep::Index(receiver, key) if shared => {
@@ -428,17 +430,49 @@ fn declare_indexed_access(
             }
             IndexedStep::Index(receiver, key) => {
                 declare_owned_index(frame, receiver, key, intrinsics, span, externals, effects)?;
+                through_index = true;
             }
-            IndexedStep::Field(ty) if !shared => {
+            IndexedStep::Field(ty) if !shared && through_index => {
                 crate::frame_clone_receiver::declare_copy(frame, &ty, span, externals, effects)?;
             }
             IndexedStep::Field(_) => {}
         }
     }
-    if viewed_field && !lends {
+    if shared && viewed_field && !lends {
         crate::frame_clone_receiver::declare_copy(frame, &field, span, externals, effects)?;
     }
     Ok(Some(field))
+}
+
+/// Reborrow a stored vector in place or materialize the value an ordinary vector loan refers to.
+#[allow(clippy::too_many_arguments)] // One retained path yields both its carrier and acquisition effects.
+pub(crate) fn declare_indexed_list_input(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    source: &NativeOperandFacts,
+    writable: bool,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<Option<PlanType>, String> {
+    if !writable {
+        return declare_indexed_access(
+            frame,
+            slot,
+            source,
+            IndexedUse::Materialized,
+            intrinsics,
+            span,
+            externals,
+            effects,
+        );
+    }
+    let Some((storage, steps)) = resolve(frame, slot, &source.indexed_field, intrinsics)? else {
+        return Ok(None);
+    };
+    declare_exclusive_path(frame, steps, intrinsics, span, externals)?;
+    Ok(Some(storage))
 }
 
 /// Declare the ordinary value read from a list, a slice, or a dictionary without borrowing an intermediate owner.

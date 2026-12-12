@@ -85,12 +85,24 @@ pub(crate) fn checked_collection_method(statement: &Statement) -> Option<Collect
         }
         _ => (None, read.place.projection.as_slice()),
     };
+    let (fields, receiver_index, receiver_path) = match checked_collection_fields_in(fields) {
+        Some(fields) => (fields, receiver_index, None),
+        None if matches!(method, CheckedCollectionMethod::List(_)) => (
+            Vec::new(),
+            None,
+            Some(crate::frame_indexed_fields::checked_indexed_method_receiver(
+                receiver.as_one()?,
+            )?),
+        ),
+        None => return None,
+    };
     let result = destination.as_ref().and_then(whole_slot);
     Some(CollectionCallFacts {
         local: read.place.local_id()?.index(),
         kind: CollectionCallKind::Method(CollectionMethodFacts {
-            fields: checked_collection_fields_in(fields)?,
+            fields,
             receiver_index,
+            receiver_path,
             method,
             inputs,
             projected_inputs,
@@ -111,16 +123,40 @@ pub(crate) fn declare_collection_method(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<NativeCallee>,
 ) -> Result<(), String> {
-    let container = selected_field_type(frame, slot, &call.fields, intrinsics)?;
-    let storage = match call.receiver_index {
-        Some(_) if let Some((leaf, depth)) = list_shape(&container) => crate::lists::list_element(&leaf, depth),
-        Some(_) => {
-            let Ok([_, value]) = <[PlanType; 2]>::try_from(collection_arguments(&container)) else {
+    let mut receiver_externals = Vec::new();
+    let mut receiver_effects = Vec::new();
+    let mut indexed_container = None;
+    let storage = match (&call.receiver_path, call.receiver_index) {
+        (Some(path), _) => {
+            let Some(storage) = crate::frame_indexed_fields::declare_indexed_list_input(
+                frame,
+                slot,
+                path,
+                call.method.mutates_indexed_list(),
+                intrinsics,
+                span,
+                &mut receiver_externals,
+                &mut receiver_effects,
+            )?
+            else {
                 return Ok(());
             };
+            storage
+        }
+        (None, Some(key)) => {
+            let container = selected_field_type(frame, slot, &call.fields, intrinsics)?;
+            let value = if let Some((leaf, depth)) = list_shape(&container) {
+                crate::lists::list_element(&leaf, depth)
+            } else {
+                let Ok([_, value]) = <[PlanType; 2]>::try_from(collection_arguments(&container)) else {
+                    return Ok(());
+                };
+                value
+            };
+            indexed_container = Some((container, key));
             value
         }
-        None => container.clone(),
+        (None, None) => selected_field_type(frame, slot, &call.fields, intrinsics)?,
     };
     let (declaration, lent_receiver) = match call.method {
         CheckedCollectionMethod::List(method) => {
@@ -147,53 +183,123 @@ pub(crate) fn declare_collection_method(
         }
     };
     if let Some(declaration) = declaration {
-        let parameters = &declaration.parameters[1..];
-        let mut projected = call.projected_inputs.iter().peekable();
-        for (slot, (&input, expected)) in call.inputs.iter().zip(parameters).enumerate() {
-            if projected.peek().is_some_and(|input| input.parameter == slot) {
-                if let Some(input) = projected.next() {
-                    crate::frame_native_operands::declare_retained_operand(
-                        frame, input, expected, intrinsics, span, externals, effects,
-                    )?;
-                }
-            } else if matches!(expected, PlanType::Model(..) | PlanType::Enum(..))
-                && matches!(input, CheckedTextInput::Local { .. })
-            {
-                let operand = NativeOperandFacts {
-                    parameter: slot,
-                    value: input,
-                    fields: Vec::new(),
-                    access: CheckedOperandAccess::Direct,
-                    indexed_field: Vec::new(),
-                    payload_steps: Vec::new(),
-                };
-                crate::frame_native_operands::declare_retained_operand(
-                    frame, &operand, expected, intrinsics, span, externals, effects,
-                )?;
-            } else if lent_receiver && *expected == PlanType::StringRef {
-                if matches!(input, CheckedTextInput::Literal | CheckedTextInput::Frozen) {
-                    externals.push(crate::frame_runtime::FrameRuntimeCall::ConcatText.declare(span));
-                }
-            } else {
-                externals.extend(declare_text_input(frame, input, expected, intrinsics, span)?);
-                if let CheckedTextInput::Local { slot, clone } = input
-                    && (crate::call_arguments::owned_collection(expected) || matches!(expected, PlanType::ListRef(..)))
-                {
-                    let source = selected_field_type(frame, slot, &[], intrinsics)?;
-                    if (crate::call_arguments::owned_collection(expected) && (clone || source != *expected))
-                        || crate::slice_inputs::slice_element(&source).is_some()
-                    {
-                        externals.extend(declare_collection_copy(&source, span)?);
-                    }
-                }
-            }
-        }
-        if let Some(key) = call.receiver_index {
+        declare_method_inputs(
+            frame,
+            call,
+            &declaration.parameters[1..],
+            lent_receiver,
+            intrinsics,
+            span,
+            externals,
+            effects,
+        )?;
+        if let Some((container, key)) = indexed_container {
             crate::frame_projected_aliases::declare_exclusive_index(
                 frame, &container, key, intrinsics, span, externals,
             )?;
         }
+        externals.extend(receiver_externals);
+        effects.extend(receiver_effects);
         externals.push(declaration);
+    }
+    Ok(())
+}
+
+/// Prepare the checked method's arguments in their written evaluation order before lending its receiver.
+#[allow(clippy::too_many_arguments)] // The selected method ABI supplies an exact carrier for each input.
+fn declare_method_inputs(
+    frame: &FrameSelection<'_>,
+    call: &CollectionMethodFacts,
+    parameters: &[PlanType],
+    lent_receiver: bool,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<(), String> {
+    let mut projected = call.projected_inputs.iter().peekable();
+    for (slot, (&input, expected)) in call.inputs.iter().zip(parameters).enumerate() {
+        if projected.peek().is_some_and(|input| input.parameter == slot) {
+            if let Some(input) = projected.next() {
+                if call.method == CheckedCollectionMethod::List(ListMethodId::Extend)
+                    && matches!(expected, PlanType::ListRef(..))
+                    && matches!(
+                        input.access,
+                        CheckedOperandAccess::Index { .. } | CheckedOperandAccess::IndexedField { .. }
+                    )
+                {
+                    declare_vector_argument(frame, input, expected, intrinsics, span, externals, effects)?;
+                } else {
+                    crate::frame_native_operands::declare_retained_operand(
+                        frame, input, expected, intrinsics, span, externals, effects,
+                    )?;
+                }
+            }
+        } else if matches!(expected, PlanType::Model(..) | PlanType::Enum(..))
+            && matches!(input, CheckedTextInput::Local { .. })
+        {
+            let operand = NativeOperandFacts {
+                parameter: slot,
+                value: input,
+                fields: Vec::new(),
+                access: CheckedOperandAccess::Direct,
+                indexed_field: Vec::new(),
+                payload_steps: Vec::new(),
+            };
+            crate::frame_native_operands::declare_retained_operand(
+                frame, &operand, expected, intrinsics, span, externals, effects,
+            )?;
+        } else if lent_receiver && *expected == PlanType::StringRef {
+            if matches!(input, CheckedTextInput::Literal | CheckedTextInput::Frozen) {
+                externals.push(crate::frame_runtime::FrameRuntimeCall::ConcatText.declare(span));
+            }
+        } else {
+            externals.extend(declare_text_input(frame, input, expected, intrinsics, span)?);
+            if let CheckedTextInput::Local { slot, clone } = input
+                && (crate::call_arguments::owned_collection(expected) || matches!(expected, PlanType::ListRef(..)))
+            {
+                let source = selected_field_type(frame, slot, &[], intrinsics)?;
+                if (crate::call_arguments::owned_collection(expected) && (clone || source != *expected))
+                    || crate::slice_inputs::slice_element(&source).is_some()
+                {
+                    externals.extend(declare_collection_copy(&source, span)?);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A borrowed vector argument materializes the checked indexed owner before lending its vector reference.
+#[allow(clippy::too_many_arguments)] // The selected vector type closes the retained place.
+fn declare_vector_argument(
+    frame: &FrameSelection<'_>,
+    input: &NativeOperandFacts,
+    expected: &PlanType,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<(), String> {
+    let CheckedTextInput::Local { slot, .. } = input.value else {
+        return Ok(());
+    };
+    if let CheckedOperandAccess::Index { key, .. } = input.access {
+        crate::frame_argument_reads::declare_argument_read(
+            frame,
+            slot,
+            input,
+            CheckedOperandAccess::Index { key, borrowed: false },
+            expected,
+            intrinsics,
+            span,
+            externals,
+            effects,
+        )?;
+    } else {
+        crate::frame_indexed_fields::declare_indexed_list_input(
+            frame, slot, input, false, intrinsics, span, externals, effects,
+        )?;
     }
     Ok(())
 }
