@@ -1,0 +1,4 @@
+"""Minimal SDK carrier for the fields intrinsic in a checked library body."""
+
+pub model FieldInfo:
+    pub name: FrozenStr

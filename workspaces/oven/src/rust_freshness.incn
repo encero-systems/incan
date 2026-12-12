@@ -1,6 +1,10 @@
 """Validate Rust library reuse against rustc's recorded file and environment dependencies."""
 
 from rust::std::mem import take
+from rust_macro_inputs import macro_artifacts, macro_source_reach
+pub from rust_macro_inputs import extern_paths
+from macro_policy import MacroMode
+pub from macro_policy import RELAXED_MACRO_REFUSAL
 from std.fs import Path
 pub from pub::incan_platform.native_source_evidence import dependency_inputs
 from files import read, write
@@ -25,6 +29,14 @@ const CODEGEN_DOMAIN: str = "incan.oven.rust-codegen/2"
 const LIBRARY_CODEGEN_DOMAIN: str = "incan.oven.rust-library-codegen/1"
 
 
+pub def has_macro_grant(key: Key) -> bool:
+    """Whether reuse of this key requires the governed compiler receipt retained with the product."""
+    for part in key.parts:
+        if part.startswith("macro-authority "):
+            return true
+    return false
+
+
 pub def library_key(
     project: Path,
     directory: Path,
@@ -35,10 +47,11 @@ pub def library_key(
     toolchain: Toolchain,
     compiler: str = "",
     content_symbols: bool = false,
+    source_root: str = "",
 ) -> Result[Key, str]:
     """Identify admitted Rust inputs, or explicitly refuse portable identity while allowing an uncached local bake."""
     match observed_library_key(
-        project, directory, dependencies, arguments, environment, linked, toolchain, compiler, content_symbols,
+        project, directory, dependencies, arguments, environment, linked, toolchain, compiler, content_symbols, source_root,
     ):
         Ok(key) => return Ok(key)
         Err(reason) =>
@@ -57,6 +70,7 @@ def observed_library_key(
     toolchain: Toolchain,
     compiler: str,
     content_symbols: bool,
+    source_root: str,
 ) -> Result[Key, str]:
     """
     Key the actual compiler inputs; unavailable dependency evidence prevents reuse.
@@ -71,12 +85,20 @@ def observed_library_key(
     text = read(dependencies)?
     paths, variables = dependency_inputs(text)?
     selected = source_paths(project, dependencies, arguments, paths)?
+    if source_root != "":
+        require_source_root(project, Path(source_root), selected)?
     mut ledger = load_ledger(directory.joinpath("observations.crumb"), raw_only=true)
     mut selected_compiler = compiler.clone()
     if selected_compiler == "":
         selected_compiler = compiler_fingerprint(toolchain)?
-    # 2. Reconcile the exact observed inputs through the same unit identity function for libraries and binaries.
-    key = reconciled_rust_key(
+    # 2. Keep rustc's dependency inventory and the extra macro grant separate in the producer proof.
+    macros = macro_artifacts(project, extern_paths(arguments), toolchain)?
+    mut macro_sources = ""
+    if let Some(selection) = macros:
+        if selection.authority.mode == MacroMode.Governed:
+            reach = macro_source_reach(project, arguments)?
+            macro_sources = fingerprint(recorded_sources(reach, project, ledger)?)?
+    mut key = reconciled_rust_key(
         project,
         directory,
         selected,
@@ -88,9 +110,32 @@ def observed_library_key(
         ledger,
         content_symbols,
     )?
+    if let Some(macros) = macros:
+        if macros.authority.mode == MacroMode.Governed and key.digest != "":
+            boundary = fingerprint(["incan.oven.macro-governed/2", build_host(), macro_sources] + sorted(macros.digests))?
+            key.digest = "sha256:" + fingerprint([key.digest, boundary])?
+            key.codegen = "sha256:" + fingerprint([key.codegen, macro_sources])?
+            key.parts.append(f"macro-authority {boundary}")
+            key.parts.append(f"macro-sources {macro_sources}")
+        elif macros.authority.mode != MacroMode.Governed:
+            mode = macros.authority.mode.value()
+            key.refusal = f"{RELAXED_MACRO_REFUSAL} ({mode})"
     # 3. Retain observations separately from the portable identity.
     ledger.save()?
     return Ok(key)
+
+
+def require_source_root(project: Path, source_root: Path, paths: list[str]) -> Result[None, str]:
+    """Revalidate a previous dep-info hint against the same physical root as rustc's source loader."""
+    project_root = project.resolve().map_err((error) => f"cannot {error.message()}")?.0
+    root = source_root.resolve().map_err((error) => f"cannot {error.message()}")?.0
+    if root != project_root and not root.startswith(project_root + "/"):
+        return Err(f"Rust source reach is incomplete: declared root `{root}` is outside Loaf `{project_root}`")
+    for path in paths:
+        physical = Path(path).resolve().map_err((_error) => f"{STALE_SCAN}: {path}")?.0
+        if not physical.startswith(root + "/"):
+            return Err(f"{STALE_SCAN}: `{path}` is outside the declared Rust source root `{root}`")
+    return Ok(None)
 
 
 pub def source_paths(
@@ -439,14 +484,6 @@ def authored_files(root: Path, mut visited: set[str]) -> Result[list[str], str]:
         paths.extend(authored_files(entry, visited)?)
     return Ok(paths)
 
-
-pub def extern_paths(arguments: list[str]) -> list[str]:
-    """Extract named native libraries; rustc's built-in `proc_macro` has no artifact argument."""
-    mut paths: list[str] = []
-    for index in range(1, len(arguments)):
-        if arguments[index - 1] == "--extern" and "=" in arguments[index]:
-            paths.append("=".join(arguments[index].split("=")[1:]))
-    return paths
 
 
 def environment_inputs(

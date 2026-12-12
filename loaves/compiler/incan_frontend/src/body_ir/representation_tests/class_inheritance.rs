@@ -43,10 +43,10 @@ class Child extends Parent with Score:
 /// The forward parent's field retains its original identity and its getter occupies a dispatch slot.
 #[test]
 fn forward_class_keeps_the_parent_field_and_getter() -> Result<(), Box<dyn std::error::Error>> {
-    let source = include_str!(
-        "../../../../../../workspaces/contracts/fixtures/behavior/regressions/class_inheritance_members.incn"
-    );
-    let (_, facts, module) = checked_seed(source)?;
+    let source = crate::read_workspace_fixture(
+        "workspaces/contracts/fixtures/behavior/regressions/class_inheritance_members.incn",
+    )?;
+    let (_, facts, module) = checked_seed(&source)?;
     let declaration = |name| {
         module
             .nominal_declarations
@@ -92,9 +92,9 @@ fn class_receiver_publication_preserves_the_compiled_declaration() -> Result<(),
     use incan_semantics_core::executable_representation::{ExecutableDeclaration, SurfaceReader, prepare_surface};
     use std::collections::BTreeSet;
 
-    let source = include_str!(
-        "../../../../../../workspaces/contracts/fixtures/library/cli_dependencies/inherited_class_receiver/deps/parents/src/lib.incn"
-    )
+    let source = crate::read_workspace_fixture(
+        "workspaces/contracts/fixtures/library/cli_dependencies/inherited_class_receiver/deps/parents/src/lib.incn",
+    )?
     .replace("add_offset(self.hook())", "add_offset(self.hook() + 0)");
     let publish = |source| -> Result<_, Box<dyn std::error::Error>> {
         let tokens = crate::lexer::lex(source).map_err(|error| format!("{error:?}"))?;

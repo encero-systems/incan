@@ -1,0 +1,315 @@
+"""Exercise the Oven resident lifecycle and recovery at settlement boundaries."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from rust::std::thread import sleep
+from rust::std::time import Duration, Instant
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from lowering_record_fixtures import command_proof, stop_example_engine
+from engine_client import service_generation, service_identity
+from engine_client_fixtures import (
+    EDITED_ENTRY, check_client_output, client_project, run_client_project, run_project_argument,
+    running, traced, traced_pid, traced_within,
+)
+from engine_endpoint import endpoint, connect_with
+from engine_messages import Submit
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
+from home import owners_dir
+from resident_endpoints import recorded_socket
+from engine_protocol_fixtures import detail, linked_home, owner_stop
+from store_path_conversion import snapshot
+from json_fields import required_int
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.probes import process_tree_usage
+
+# How long a coordinator ended by the crash matrix and its settlement may take to be gone, in milliseconds.
+const ORPHAN_BOUND_MILLIS: u64 = 60000
+# A compiler worker whose socket `oven owner stop` withdrew retires on its own within this bound, as the release's
+# teardown allows, in milliseconds.
+const WORKER_RETIRE_MILLIS: u64 = 10000
+# How long an idle engine is watched after a build, and the CPU it and its residents may use meanwhile: a resident that
+# polled every 2 ms used about 4 ms each second.
+const IDLE_SECONDS: u64 = 2
+const IDLE_CPU_NS: int = 2_000_000
+
+
+pub def test_a_resident_started_from_a_deleted_directory_still_serves() -> Result[None, str]:
+    """
+    A resident starts in its home's owners directory, not in its starter's: the engine a project build starts, and the
+    compiler workers a direct run starts, from a directory that is then deleted still serve the next build from
+    elsewhere. Each worker's starter records in the home where it listens. Between builds, the engine, its settlement
+    and their compiler workers wait for their next request without using CPU.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("resident-bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    starter = root.joinpath("starter")
+    _ = client_project(starter)?
+    started = run_project_argument(binary, starter, store, [])
+    if started.is_ok():
+        io_result(starter.remove_tree())?
+    later = client_project(root.joinpath("later"))?
+    # Another body, so the next build compiles through the residents instead of reusing the first unit.
+    body = "def main() -> None:\n    shown = \"admitted\"\n    println(shown)\n"
+    io_result(later.write_text(body, "utf-8", "strict", None))?
+    served = run_client_project(binary, later, store, None)
+    idle = residents_cpu_while_idle(binary, store)
+    stopped = stop_example_engine(binary, store)
+    started?
+    served?
+    idle?
+    stopped?
+    # A direct run prepares its unit in the command itself, through the home's compiler workers.
+    direct = root.joinpath("direct-starter")
+    first = direct.joinpath("first.incn")
+    io_result(direct.mkdir(true, true))?
+    io_result(first.write_text("def main() -> None:\n    println(\"admitted\")\n", "utf-8", "strict", None))?
+    run_direct(binary, first, direct)?
+    io_result(direct.remove_tree())?
+    second = root.joinpath("direct-later/second.incn")
+    io_result(second.parent().mkdir(true, true))?
+    io_result(second.write_text(body, "utf-8", "strict", None))?
+    run_direct(binary, second, root)?
+    # A worker's starter records where it listens, so a stop from another environment finds it.
+    assert recorded_live_worker(owners_dir()?)?, "no compiler worker of the home recorded where it listens"
+    return Ok(None)
+
+
+def recorded_live_worker(owners: Path) -> Result[bool, str]:
+    """Whether a compiler worker of the home recorded a socket that is still there."""
+    for entry in io_result(owners.iterdir())?:
+        if entry.name().startswith("endpoint-c-"):
+            if let Some(socket) = recorded_socket(entry.0):
+                if Path(socket).exists():
+                    return Ok(true)
+    return Ok(false)
+
+
+def residents_cpu_while_idle(binary: str, store: Path) -> Result[None, str]:
+    """
+    Require the engine serving `store`, its settlements and their compiler workers to use less than 2 ms of CPU over
+    the 2 s after its last build: each waits for its next request without polling, where one that polled every few
+    milliseconds used several.
+    """
+    mut identity = service_identity(store)?
+    identity.service_generation = service_generation(binary)?
+    channel = connect_with(store, identity, binary).map_err(detail)?
+    peer = channel.transport.peer()
+    _ = channel.transport.close()
+    engine = match peer?.pid:
+        Some(pid) => pid
+        None => return Err("the engine's socket names no process")
+
+    before = process_tree_usage(engine)?.cpu_ns
+    sleep(Duration.from_secs(IDLE_SECONDS))
+    used = process_tree_usage(engine)?.cpu_ns - before
+    assert used < IDLE_CPU_NS, f"the idle engine and its residents used {used} ns of CPU in {IDLE_SECONDS} s"
+    return Ok(None)
+
+
+def run_direct(binary: str, source: Path, directory: Path) -> Result[None, str]:
+    """Run one file directly from `directory`, requiring the fixture's output."""
+    mut command = Command.new(binary)
+    command.arg("run").arg(source.0).current_dir(directory.0).env_remove("INCAN_ENGINE_TRACE")
+    return check_client_output(command)
+
+
+pub def test_a_settlement_ended_at_any_boundary_leaves_the_store_whole() -> Result[None, str]:
+    """
+    The crash matrix. A settlement ended at a named boundary of a request (before it reads its first request, once
+    the request reached it, after its capture, just before and just after its publication commits, or while it holds
+    its caller's lease) leaves the store at its earlier generation, or at its new one once the publication committed,
+    never between. Its coordinator reaps it with its own exit and refuses its caller before the commit, and the same
+    engine then serves the next build with the same output. An arming file that names no boundary changes nothing.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    for boundary in ["waiting", "submitted", "captured", "publishing", "committed", "releasing", "nowhere"]:
+        settlement_row(binary, root, boundary)?
+    return Ok(None)
+
+
+def settlement_row(binary: str, root: Path, boundary: str) -> Result[None, str]:
+    """One row of the matrix: the build that loses its settlement at `boundary`, then the same engine's next build."""
+    store, source = edited_project(binary, root, boundary)?
+    before = store_result(snapshot(store))?.generation
+    trace = root.joinpath(f"{boundary}-trace")
+    printed = run_with_fault(binary, source, store, boundary, trace)?
+    after = store_result(snapshot(store))?.generation
+    if boundary in ["waiting", "submitted", "captured", "publishing"]:
+        if let Some(_) = printed:
+            return Err(f"a build whose settlement ended at {boundary} completed")
+        assert after == before, f"a settlement ended at {boundary} moved the store from {before} to {after}"
+    else:
+        assert after > before, f"the publication before the {boundary} boundary is missing"
+    if boundary in ["releasing", "nowhere"]:
+        match printed:
+            Some(output) =>
+                assert output == "admitted\n", f"the build ended at {boundary} printed {output}"
+            None => return Err(f"the program of the build ended at {boundary} did not run")
+    # A lease ends after its caller has gone, so the loss at `releasing` may reach the trace after the build returned.
+    mut expected = 1
+    if boundary == "nowhere":
+        expected = 0
+    lost = traced_within(trace, "engine lost settlement: ", expected, ORPHAN_BOUND_MILLIS)?
+    if boundary == "nowhere":
+        assert len(lost) == 0, f"an arming file that names no boundary lost {lost}"
+    else:
+        assert len(lost) == 1, f"the engine lost {len(lost)} settlements at {boundary}: {lost}"
+        assert " child exited 86 after: " in lost[0], f"the settlement lost at {boundary} was reaped as {lost[0]}"
+    if boundary == "waiting":
+        # Whether the coordinator's first write or its first read found the settlement gone; both refuse alike.
+        println(f"a settlement ended before its first request: {lost[0]}")
+    # The coordinator that lost the settlement holds the store's lifetime lock, so it alone serves the next build.
+    coordinator = traced_pid(trace, "engine settlement started: ", "coordinator")?
+    run_client_project(binary, source, store, None)?
+    assert running(coordinator)?, f"the engine that lost its settlement at {boundary} did not serve the next build"
+    stop_example_engine(binary, store)?
+    return Ok(None)
+
+
+pub def test_a_coordinator_ended_under_a_live_settlement_leaves_the_store_whole() -> Result[None, str]:
+    """
+    A coordinator that ends as it relays its settlement's capture leaves the store at its earlier generation or at its
+    new one, and the store opens cleanly; it and its settlement are gone within the bound. Its caller, in a home of the
+    test's own, submits the request once more to a fresh engine, which builds the same program with the same output:
+    one resubmission, in that home's journal and in the report. `oven owner stop` then leaves none of its residents.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    home = linked_home(root.joinpath("home"))?
+    store, source = edited_project(binary, root, "relaying")?
+    before = store_result(snapshot(store))?.generation
+    trace = root.joinpath("relaying-trace")
+    report, printed = resubmitted_run(binary, home, source, store, trace)?
+    assert printed == "admitted\n", f"the resubmitted build printed {printed}"
+    assert required_int(report, "engine_resubmissions")? == 1, "the report counts another number of resubmissions"
+    journal = io_result(home.joinpath("owners").joinpath("engine-resubmissions").read_text("utf-8", "strict"))?
+    entries = [entry for entry in journal.split("\n") if entry != ""]
+    assert len(entries) == 1, f"the home's journal records {entries}"
+    mut serving: list[str] = []
+    for started in started_settlements(trace)?:
+        if running(started[0])?:
+            if started[0] not in serving:
+                serving.append(started[0])
+        else:
+            ended_within(started[1], ORPHAN_BOUND_MILLIS)?
+    assert len(serving) == 1, f"{len(serving)} engines serve the store after the resubmission"
+    after = store_result(snapshot(store))?.generation
+    assert after >= before, f"a coordinator ended under its settlement moved the store from {before} to {after}"
+    owner_stop(binary, home, store)?
+    ended_within(serving[0], ORPHAN_BOUND_MILLIS)?
+    for started in started_settlements(trace)?:
+        ended_within(started[1], ORPHAN_BOUND_MILLIS)?
+    left = residents_within(home, WORKER_RETIRE_MILLIS)?
+    assert len(left) == 0, f"`oven owner stop` left the home's residents {left}"
+    return Ok(None)
+
+
+def resubmitted_run(
+    binary: str,
+    home: Path,
+    source: Path,
+    store: Path,
+    trace: Path,
+) -> Result[tuple[JsonValue, str], str]:
+    """
+    Run `source` from `home` with the switch armed once for `relaying`, its engines traced into `trace` and the
+    engine report on; the report and what the program printed. The run must succeed.
+    """
+    io_result(trace.mkdir(true, true))?
+    armed = trace.parent().joinpath("relaying-armed")
+    io_result(armed.write_text("relaying", "utf-8", "strict", None))?
+    mut command = Command.new(binary)
+    command.arg("run").arg(source.0).arg("--engine-report").env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0)
+    command.env("INCAN_ENGINE_INTERNAL_FAULT", armed.0).env("INCAN_ENGINE_TRACE", trace.0)
+    outcome = command.output().map_err((error) => str(error))?
+    output = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    if not outcome.status.success():
+        return Err(f"the resubmitted run failed: {str(from_utf8(outcome.stderr).map_err((error) => str(error))?)}")
+    return Ok((command_proof(outcome.stdout)?, "\n".join(output.split("\n")[1:])))
+
+
+def residents_within(home: Path, bound: u64) -> Result[list[str], str]:
+    """The processes that still name `home` once none does, or once `bound` milliseconds have passed."""
+    started = Instant.now()
+    mut left = residents_of(home)?
+    while len(left) > 0 and started.elapsed() < Duration.from_millis(bound):
+        sleep(Duration.from_millis(100))
+        left = residents_of(home)?
+    return Ok(left)
+
+
+def residents_of(home: Path) -> Result[list[str], str]:
+    """The running processes whose command line names `home`: its engines' and compiler workers' processes."""
+    outcome = Command.new("ps").args(["-axo", "pid=,command="]).output().map_err((error) => str(error))?
+    listing = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    return Ok([line for line in listing.split("\n") if home.0 in line])
+
+
+def started_settlements(trace: Path) -> Result[list[list[str]], str]:
+    """Each traced settlement start, as its coordinator's process id and its own."""
+    mut started: list[list[str]] = []
+    for line in traced(trace, "engine settlement started: ")?:
+        mut pair: list[str] = ["", ""]
+        for word in line.split(" "):
+            if word.startswith("coordinator="):
+                pair[0] = word[len("coordinator="):]
+            elif word.startswith("settlement="):
+                pair[1] = word[len("settlement="):]
+        started.append(pair)
+    return Ok(started)
+
+
+def edited_project(binary: str, root: Path, name: str) -> Result[tuple[Path, Path], str]:
+    """
+    A project and its store, built once by an engine that is then stopped, with the entry edited so that its next
+    build compiles and publishes instead of reusing the first.
+    """
+    store = root.joinpath(f"{name}-bakery")
+    source = client_project(root.joinpath(f"{name}-project"))?
+    run_client_project(binary, source, store, None)?
+    stop_example_engine(binary, store)?
+    io_result(source.write_text(EDITED_ENTRY, "utf-8", "strict", None))?
+    return Ok((store, source))
+
+
+def run_with_fault(binary: str, source: Path, store: Path, boundary: str, trace: Path) -> Result[Option[str], str]:
+    """
+    Run `source` through an engine started with the crash-matrix switch armed once for `boundary` and its trace in
+    `trace`; what the program printed when the run succeeded, None when it was refused.
+    """
+    io_result(trace.mkdir(true, true))?
+    armed = trace.parent().joinpath(f"{boundary}-armed")
+    io_result(armed.write_text(boundary, "utf-8", "strict", None))?
+    mut command = Command.new(binary)
+    command.arg("run").arg(source.0).env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_INTERNAL_FAULT", armed.0)
+    command.env("INCAN_ENGINE_TRACE", trace.0)
+    outcome = command.output().map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Ok(None)
+    return Ok(Some(str(from_utf8(outcome.stdout).map_err((error) => str(error))?)))
+
+
+def ended_within(pid: str, bound: u64) -> Result[None, str]:
+    """Wait for process `pid` to end, for at most `bound` milliseconds."""
+    started = Instant.now()
+    while running(pid)?:
+        if started.elapsed() > Duration.from_millis(bound):
+            return Err(f"process {pid} still runs {bound} ms after its coordinator ended")
+        sleep(Duration.from_millis(50))
+    return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

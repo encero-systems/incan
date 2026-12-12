@@ -16,6 +16,7 @@ from std.encoding.hex import hexlify
 from bakery_records import FactFile
 from codegen import rust_arguments, unit_metadata
 from driver_command import driver_command
+from rust_macro_compiler import capture_rust_compiler
 from request_directory import compiler_command
 from request_environment import rust_environment
 from git_store import GitStore
@@ -171,6 +172,13 @@ pub model RustBuild:
     # A lint checks and links nothing it compiles from edited prebuilt sources: their consumers keep the installed
     # crate, so an edit to it never mixes native generations or refuses the lint (#3126).
     pub check_only: bool = false
+
+
+pub def selected_producer_profile(requested: str, producer: str) -> str:
+    """Use an installed producer's policy when supplied, or the local consumer's requested profile otherwise."""
+    if producer != "":
+        return producer
+    return requested
 
 
 pub def rust_output(project: Path, profile: str) -> Path:
@@ -806,6 +814,33 @@ pub def target_toolchain_libraries(rustc: str, sysroot: str, target: str) -> Res
     )
 
 
+pub def source_scope_arguments(source_root: str) -> list[str]:
+    """Pass the selected authored root to the driver, outside the rustc argument vector."""
+    if source_root == "":
+        return []
+    return ["--incan-rust-source-root", source_root]
+
+
+pub def invoke_rust_source(
+    project: str,
+    source_root: str,
+    rustc: str,
+    arguments: list[str],
+    environment: Dict[str, str],
+    unstable: bool,
+    unit: str,
+    toolchain: Toolchain,
+    receipt_path: Option[Path] = None,
+) -> Result[None, str]:
+    """Use the ordinary invocation, with rustc's source loader bound when a facet declares a root."""
+    if source_root == "":
+        return invoke_rustc(rustc, arguments, environment, unstable, unit, receipt_path=receipt_path)
+    mut scoped = ["--rust-scoped", project, source_root] + arguments
+    if "--sysroot" not in arguments:
+        scoped.extend(["--sysroot", toolchain.sysroot])
+    return invoke_rustc(toolchain.driver, scoped, environment, unstable, unit, Some(toolchain), receipt_path)
+
+
 pub def invoke_rustc(
     rustc: str,
     arguments: list[str],
@@ -813,6 +848,7 @@ pub def invoke_rustc(
     unstable: bool,
     unit: str,
     driver: Option[Toolchain] = None,
+    receipt_path: Option[Path] = None,
 ) -> Result[None, str]:
     """
     Run the pinned rustc for one unit; a failure carries rustc's diagnostics.
@@ -838,14 +874,24 @@ pub def invoke_rustc(
     command.env_remove("RUSTC_BOOTSTRAP")
     if unstable or dual:
         command.env("RUSTC_BOOTSTRAP", "1")
-    match command.output():
+    invocation = match dual:
+        true => arguments + ["-Zdual-proc-macros"]
+        false => arguments
+    mut selected_environment = environment.clone()
+    if unstable or dual:
+        selected_environment["RUSTC_BOOTSTRAP"] = "1"
+    match capture_rust_compiler(
+        command, rustc, invocation, selected_environment, unit, driver, receipt_path=receipt_path,
+    ):
         Err(error) => return Err(f"cannot run {rustc}: {error}")
         Ok(result) =>
-            if result.status.success():
+            if result.terminal.succeeded():
                 return Ok(None)
             trace(f"Rust compile failed: unit={unit}")
             detail = decoded(result.stderr)
             # A read the admitted copy cannot answer says which file the Loaf's facets left out.
             notes = "".join([f"{line}\n" for line in unselected_reads(detail)?])
             diagnostic = GitStore.authored_spelling(detail)? + notes
+            if not result.exited():
+                return Err(f"rustc interrupted for {unit} ({result.terminal.describe()}):\n{diagnostic}")
             return Err(f"rustc failed for {unit}:\n{diagnostic}")

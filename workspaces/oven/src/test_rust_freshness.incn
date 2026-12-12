@@ -741,6 +741,8 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     write(closure, "immutable installed closure")?
     publish_native_inputs(facet, request, built, [], retained)?
     assert read(closure)? == "immutable installed closure"
+    # The intentionally invalid closure belongs only to the immutability assertion.
+    remove(closure)?
     verify_relocated_rust_producer(facet, declared, output, request, built, artifact)?
     verify_installed_graph_refresh(facet, declared, output, request, built, artifact, graph, dependencies, included)?
     # 3. Each proof dimension independently prevents reuse.

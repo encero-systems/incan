@@ -1,0 +1,12 @@
+[project]
+name = "macro_undeclared_read"
+version = "1.0.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+consumer = { loaf = "macro_undeclared_read_consumer", path = "./consumer" }
+
+[workspace]
+members = ["consumer", "reader"]

@@ -1,0 +1,177 @@
+"""Move only the previous executable's selected link objects across the native worker boundary."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import NamedTemporaryFile
+from compiler_plan_frames import canonical_digest
+from files import json_text, make_directory, read_json
+from json_fields import required_int, required_items, required_text
+from observation import file_digest, trace
+from pub::incan_platform.error_text import io_result
+from publication import place, publish
+from retained_readings import installed_digest
+
+const PREDECESSOR: str = "native-link-predecessor.json"
+const CONTENT: str = "link-inputs/sha256"
+
+
+pub def stage_link_objects(records: Path, store: Path, cache: Path) -> Result[int, str]:
+    """
+    1. Read the selected predecessor witness while the publication's lease protects it.
+    2. Stage and authenticate its named objects in the read-only exchange.
+    3. Withdraw all preceding selections and return the admitted object count.
+    """
+    # 1. Decode the witness independently of the compiler receiving it.
+    selected = selected_predecessor(records.joinpath(PREDECESSOR), store)?
+    # 2. Stage only distinct digests. The same worker keeps an unchanged selected object in place.
+    mut kept: set[str] = set()
+    mut products: list[JsonValue] = []
+    for product in selected:
+        digest = required_text(product, "sha256")?
+        if not canonical_digest(digest):
+            return Err("invalid selected native link object digest")
+        source = object_path(store, digest)
+        if not source.is_file():
+            continue
+        if digest not in kept:
+            transfer_object(source, object_path(cache, digest), digest)?
+            kept.add(digest)
+        products.append(product)
+    # 3. The next turn sees only the current predecessor's objects and receipt.
+    prune_link_objects(cache.joinpath(CONTENT), kept)?
+    witness = JsonValue.object({"format": JsonValue.int(2), "products": JsonValue.array(products)})
+    publish(cache.joinpath(PREDECESSOR), json_text(witness)?)?
+    return Ok(len(kept))
+
+
+def selected_predecessor(locator: Path, store: Path) -> Result[list[JsonValue], str]:
+    """Accept the exact witness selected through the Bakery payload lease."""
+    if not locator.is_file():
+        return Ok([])
+    selection = read_json(locator)?
+    digest = required_text(selection, "sha256")?
+    if not canonical_digest(digest):
+        return Err("invalid selected native link witness digest")
+    source = store.parent().joinpath("payloads").joinpath(digest[:2]).joinpath(digest)
+    if required_text(selection, "path")? != source.0:
+        return Err("native link witness is outside its selected Bakery payload")
+    if installed_digest(source)? != digest:
+        return Err(f"selected native link witness differs from its content digest: {source.0}")
+    witness = read_json(source)?
+    format = required_int(witness, "format")?
+    if format == 2:
+        return required_items(witness, "products")
+    if format == 1:
+        return legacy_objects(witness, store)
+    return Err("unknown selected native link witness format")
+
+
+def legacy_objects(witness: JsonValue, store: Path) -> Result[list[JsonValue], str]:
+    """Normalize an earlier ordinary link's content names without importing its private session paths."""
+    mut products: list[JsonValue] = []
+    for record in required_items(witness, "products")?:
+        product = record.get("product").unwrap_or(JsonValue.null())
+        path = Path(required_text(product, "selected")?)
+        digest = path.stem()
+        if not canonical_digest(digest) or object_path(store, digest).0 != path.0:
+            return Err(f"invalid legacy native link object: {path.0}")
+        products.append(JsonValue.object({
+            "group": JsonValue.string(required_text(record, "group")?),
+            "saved_name": JsonValue.string(required_text(product, "saved_name")?),
+            "sha256": JsonValue.string(digest),
+        }))
+    return Ok(products)
+
+
+pub def link_object_mirror(outputs: Path, store: Path) -> Result[Path, str]:
+    """Resolve the private mirror that lets Darwin ld name the final published paths in its debug map."""
+    if not store.0.startswith("/"):
+        return Err("native link object store must be absolute")
+    mut current = outputs.joinpath("cache")
+    if current.is_symlink():
+        return Err(f"native link output directory is a symbolic link: {current.0}")
+    for component in ["objects"] + store.0[1:].split("/"):
+        if component in ["", ".", ".."]:
+            return Err("invalid native link object store component")
+        current = current.joinpath(component)
+        if current.is_symlink():
+            return Err(f"native link output directory is a symbolic link: {current.0}")
+    return Ok(current)
+
+
+pub def withdraw_link_objects(scratch: Path) -> Result[None, str]:
+    """Retain the same grant's archive inputs and digest memos. Remove regular objects before the next selection."""
+    for shard in object_shards(scratch)?:
+        for path in io_result(shard.iterdir())?:
+            if path.name().endswith(".o"):
+                io_result(path.unlink())?
+    return Ok(None)
+
+
+pub def publish_link_objects(scratch: Path, store: Path, admitted: Path) -> Result[None, str]:
+    """Publish the linker's regular object and archive bytes. Predecessor aliases refer to existing publications."""
+    mut published = 0
+    mut reused = 0
+    for shard in object_shards(scratch)?:
+        for source in io_result(shard.iterdir())?:
+            digest = source.stem()
+            suffix = source.name()[len(digest):]
+            if suffix not in [".o", ".a"]:
+                continue
+            if not canonical_digest(digest) or shard.name() != digest[:2]:
+                return Err(f"invalid native link output object: {source.0}")
+            target = store.joinpath(CONTENT).joinpath(shard.name()).joinpath(source.name())
+            if source.is_symlink():
+                selected = io_result(source.resolve())?
+                expected = io_result(object_path(admitted, digest).resolve())?
+                if suffix != ".o" or selected.0 != expected.0 or not target.is_file():
+                    return Err(f"unexpected native link object alias: {source.0}")
+                reused += 1
+            elif not target.is_file() or target.is_symlink() or installed_digest(target)? != digest:
+                transfer_object(source, target, digest)?
+                published += 1
+    trace(f"native link objects published: count={published} reused={reused}")
+    return Ok(None)
+
+
+def object_shards(scratch: Path) -> Result[list[Path], str]:
+    """Check all directories the child writes before Oven reads or clears any of their members."""
+    root = scratch.joinpath(CONTENT)
+    if root.is_symlink() or root.parent().is_symlink():
+        return Err(f"native link output store is a symbolic link: {root.0}")
+    if not root.is_dir():
+        return Ok([])
+    shards = io_result(root.iterdir())?
+    for shard in shards:
+        if not shard.is_dir() or shard.is_symlink():
+            return Err(f"invalid native link output shard: {shard.0}")
+    return Ok(shards)
+
+
+def transfer_object(source: Path, target: Path, digest: str) -> Result[None, str]:
+    """Copy one immutable object into its new store, accepting an already authenticated member."""
+    if source.is_symlink() or source.parent().is_symlink() or not source.is_file():
+        return Err(f"selected native link object is not a regular file: {source.0}")
+    if target.is_file() and not target.is_symlink() and installed_digest(target)? == digest:
+        return Ok(None)
+    make_directory(target.parent())?
+    staged = io_result(NamedTemporaryFile.try_new_with(".native-link-object-", "", Some(target.parent())))?
+    _ = io_result(source.copy(staged.path(), follow_symlinks=false, preserve_metadata=true))?
+    if file_digest(staged.path())? != digest:
+        return Err(f"selected native link object differs from its content digest: {source.0}")
+    return place(staged.path(), target)
+
+
+def prune_link_objects(root: Path, kept: set[str]) -> Result[None, str]:
+    """Remove only prior selections in Oven's private read-only exchange."""
+    if root.is_dir():
+        for shard in io_result(root.iterdir())?:
+            for object in io_result(shard.iterdir())?:
+                if object.stem() not in kept:
+                    io_result(object.unlink())?
+    return Ok(None)
+
+
+def object_path(root: Path, digest: str) -> Path:
+    """Resolve the stable linker's canonical regular object name."""
+    return root.joinpath(CONTENT).joinpath(digest[:2]).joinpath(digest + ".o")
