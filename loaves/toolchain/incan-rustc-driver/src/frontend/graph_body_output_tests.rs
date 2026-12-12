@@ -109,6 +109,7 @@ fn attached_output(
             registry_package: None,
             library_package: None,
             include_inline_tests: false,
+            stored_callable_contracts: None,
         },
     );
     let module = incan_frontend::parsed_module::ParsedModule {

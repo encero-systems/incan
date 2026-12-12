@@ -299,6 +299,7 @@ mod tests {
                 registry_package: None,
                 library_package: None,
                 include_inline_tests: false,
+                stored_callable_contracts: None,
             };
             let mut module = crate::body_ir::build_body_ir_module(&program, &[], &checker.type_info, &context);
             let body = module

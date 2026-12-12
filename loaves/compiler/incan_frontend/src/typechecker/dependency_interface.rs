@@ -7,8 +7,9 @@ use super::nominal_type_param_bounds::NominalBoundTable;
 use super::{
     Arc, CanonicalSymbolId, Declaration, DeclarationCallableTypes, DependencyMemberReexport,
     DependencyRegistryDefinitions, ExportedSymbol, FieldInfo, FunctionOverloadInfo, HashMap, ImportPath, MethodInfo,
-    PartialProjectionInfo, Program, PropertyInfo, PublicLibraryTypeIdentity, SemanticSourceTargetKind, Symbol,
-    SymbolKind, SymbolOrigin, TraitInfo, TransitiveLayout, TypeAliasTarget, TypeChecker, TypeInfo, ownership_contracts,
+    MethodReadDecorator, PartialProjectionInfo, Program, PropertyInfo, PublicLibraryTypeIdentity,
+    SemanticSourceTargetKind, Symbol, SymbolKind, SymbolOrigin, TraitInfo, TransitiveLayout, TypeAliasTarget,
+    TypeChecker, TypeInfo, ownership_contracts,
 };
 #[cfg(test)]
 use super::{CompileError, ResolvedType};
@@ -213,6 +214,8 @@ pub struct ModuleDependencyInterface {
     /// types and access obligations as a caller in the provider's own module.
     input_contracts:
         Arc<std::collections::BTreeMap<CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract>>,
+    /// Read-time applications published by the exact completed source module check.
+    method_read_decorators: Option<Arc<HashMap<CanonicalSymbolId, Vec<MethodReadDecorator>>>>,
     /// Closed ownership defaults include any private constructor reached by a public declaration.
     constructor_defaults: Arc<HashMap<CanonicalSymbolId, Vec<Option<ownership_contracts::defaults::DefaultValue>>>>,
     /// Source re-export links published by the provider.
@@ -547,6 +550,8 @@ impl TypeChecker {
                 libraries
             });
         let owned_identity = |identity: &CanonicalSymbolId| identity_owned_by(identity, &module_path);
+        let method_read_decorators: HashMap<_, _> =
+            selected_entries(&self.type_info.declarations.method_read_decorators, owned_identity);
         let qualified = |key: &String| key_owned_by(key, &module_path);
         let symbol_rows = self
             .symbols
@@ -582,6 +587,7 @@ impl TypeChecker {
             input_contracts: Arc::new(selected_entries(&self.dependency_input_contracts, |identity| {
                 provider_input_contract(identity, &module_path)
             })),
+            method_read_decorators: (!method_read_decorators.is_empty()).then(|| Arc::new(method_read_decorators)),
             member_reexports: cached_entry(self.dependency_member_reexports.get(module_name)),
             body_ir_pub_reexports: cached_entry(self.body_ir_dependency_pub_reexports.get(module_name)),
             direct_member_partial_projections: cached_entry(
@@ -740,6 +746,7 @@ impl TypeChecker {
         self.declaration_callables.clear();
         self.constructor_defaults.clear();
         self.dependency_input_contracts.clear();
+        self.dependency_method_read_decorators.clear();
         self.dependency_member_reexports.clear();
         self.body_ir_dependency_pub_reexports.clear();
         self.dependency_direct_member_partial_projections.clear();
@@ -828,6 +835,10 @@ impl TypeChecker {
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
+        if let Some(chains) = &interface.method_read_decorators {
+            self.dependency_method_read_decorators
+                .extend(chains.iter().map(|(method, chain)| (method.clone(), chain.clone())));
+        }
         self.dependency_member_reexports
             .insert(name.clone(), Arc::clone(&interface.member_reexports));
         self.body_ir_dependency_pub_reexports

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use sha2::{Digest, Sha256};
 
 use super::module_codec;
-use super::module_schema::Profile;
+use super::module_schema::{Profile, Revision};
 use super::unit_interface::UnitTable;
 use crate::plan::{FunctionSlot, Plan};
 use crate::types::source_span;
@@ -136,16 +136,16 @@ impl InterfaceParts {
     }
 }
 
-/// Address a positioned module by source file, storage version and the function schema it uses.
+/// Address a positioned module by source file and the stable address for this storage version.
 pub fn interface_module_id(source: &str) -> Result<String, String> {
     Ok(module_id(source, Profile::get()?))
 }
 
-/// Authenticate a restored part against the exact profile that gives its module address meaning.
+/// Keep the stored-protocol address as new payload revisions extend the same module storage.
 fn module_id(source: &str, profile: &Profile) -> String {
     let mut digest = Sha256::new();
     digest.update(MODULE_STORAGE);
-    digest.update(profile.digest);
+    digest.update(profile.digest(Revision::StoredProtocol));
     digest.update(source.as_bytes());
     format!("{:x}", digest.finalize())
 }

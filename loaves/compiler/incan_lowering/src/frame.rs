@@ -81,6 +81,15 @@ pub struct Builder {
     pub borrowed_items: Vec<i64>,
     pub in_place_items: Vec<i64>,
     pub partial_callables: Vec<(i64, Vec<bool>)>,
+    /// Exact declaration that owns defaults for each named item minted in this frame.
+    pub(crate) item_defaults: std::collections::BTreeMap<String, crate::function_items::ItemDefaultSource>,
+    /// Named callable arguments whose checked forwarding can require the supplier's defaults.
+    pub(crate) forwarded_callable_defaults: Vec<(
+        incan_semantics_core::body_ir::LocalId,
+        crate::function_items::ItemDefaultSource,
+    )>,
+    /// Omission adapters demanded by callable conversions in this frame.
+    pub(crate) optional_adapters: Vec<crate::callable_optionals::OptionalAdapter>,
     pub scalar_closures: Vec<i64>,
     pub unproven_closures: Vec<i64>,
     /// Whether each locally constructed or moved closure slot holds only storage-releasing environments.
@@ -174,7 +183,7 @@ impl Builder {
     pub fn closure_releases_only_storage(&self, local: i64) -> bool {
         matches!(
             &self.locals[table_position(local)].ty,
-            PlanType::BorrowingClosure(_) | PlanType::ExclusiveClosure(_)
+            PlanType::BorrowingClosure(_) | PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)
         ) && self.closure_drop.iter().any(|&(slot, proven)| slot == local && proven)
     }
 

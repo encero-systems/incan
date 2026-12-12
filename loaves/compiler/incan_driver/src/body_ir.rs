@@ -10,7 +10,7 @@ use incan_frontend::body_ir::{
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeCheckInfo;
-use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::body_ir::{BodyIrModule, callable_slot_owner};
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -576,6 +576,7 @@ fn lower_component(
                 registry_package: Some(registry_package),
                 library_package,
                 include_inline_tests,
+                stored_callable_contracts: Some(&analysis.stored_callable_contracts),
             };
             if let Some(directory) = std::env::var_os("INCAN_BODY_IR_FREE_BASELINE") {
                 incan_frontend::body_ir::verify_free_function_inputs(
@@ -803,12 +804,15 @@ pub fn checked_package_roots(
             declarations
                 .chain(references)
                 .chain(calls)
-                .chain(adoptions)
                 .chain(coercions)
                 .chain(info.declarations.body_ir_native_type_identities.values())
                 .filter(|identity| is_dependency(identity))
                 .cloned(),
         );
+        requested.extend(adoptions.filter_map(|method| match callable_slot_owner(method) {
+            Some(owner) => is_dependency(&owner).then_some(owner),
+            None => is_dependency(method).then(|| method.clone()),
+        }));
         requested.extend(
             incan_frontend::body_ir::registry_helper_identities(info)
                 .into_iter()

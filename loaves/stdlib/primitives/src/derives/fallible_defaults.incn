@@ -17,10 +17,16 @@ from std.derives.collection import (
     InspectErrFallibleIterator,
 )
 from std.derives.copying import Clone
-from std.traits.callable import Callable1, Callable2
+from std.traits.callable import Callable
 
 
-pub def fallible_map[T with Clone, E with Clone, Source with (Clone, FallibleIterator[T, E]), U with Clone, Mapper with (Clone, Callable1[T, U])](
+pub def fallible_map[
+    T with Clone,
+    E with Clone,
+    Source with (Clone, FallibleIterator[T, E]),
+    U with Clone,
+    Mapper with (Clone, Callable[(T) -> U]),
+](
     source: Source,
     f: Mapper,
 ) -> MapFallibleIterator[T, E, Source, U, Mapper]:
@@ -34,7 +40,12 @@ pub def fallible_map[T with Clone, E with Clone, Source with (Clone, FallibleIte
     )
 
 
-pub def fallible_filter[T with Clone, E with Clone, Source with (Clone, FallibleIterator[T, E]), Predicate with (Clone, Callable1[T, bool])](
+pub def fallible_filter[
+    T with Clone,
+    E with Clone,
+    Source with (Clone, FallibleIterator[T, E]),
+    Predicate with (Clone, Callable[(T) -> bool]),
+](
     source: Source,
     f: Predicate,
 ) -> FilterFallibleIterator[T, E, Source, Predicate]:
@@ -42,7 +53,13 @@ pub def fallible_filter[T with Clone, E with Clone, Source with (Clone, Fallible
     return FilterFallibleIterator[T, E, Source, Predicate](source=source, f=f, item_marker=None, error_marker=None)
 
 
-pub def fallible_flat_map[T with Clone, E with Clone, Source with (Clone, FallibleIterator[T, E]), U with Clone, Expand with (Clone, Callable1[T, list[U]])](
+pub def fallible_flat_map[
+    T with Clone,
+    E with Clone,
+    Source with (Clone, FallibleIterator[T, E]),
+    U with Clone,
+    Expand with (Clone, Callable[(T) -> list[U]]),
+](
     source: Source,
     f: Expand,
 ) -> FlatMapFallibleIterator[T, E, Source, U, Expand]:
@@ -65,7 +82,12 @@ pub def fallible_take[T with Clone, E with Clone, Source with (Clone, FallibleIt
     return TakeFallibleIterator[T, E, Source](source=source, remaining=count, item_marker=None, error_marker=None)
 
 
-pub def fallible_inspect[T with Clone, E with Clone, Source with (Clone, FallibleIterator[T, E]), Observer with (Clone, Callable1[T, None])](
+pub def fallible_inspect[
+    T with Clone,
+    E with Clone,
+    Source with (Clone, FallibleIterator[T, E]),
+    Observer with (Clone, Callable[(T) -> None]),
+](
     source: Source,
     f: Observer,
 ) -> InspectFallibleIterator[T, E, Source, Observer]:
@@ -73,7 +95,13 @@ pub def fallible_inspect[T with Clone, E with Clone, Source with (Clone, Fallibl
     return InspectFallibleIterator[T, E, Source, Observer](source=source, f=f, item_marker=None, error_marker=None)
 
 
-pub def fallible_map_err[T with Clone, E with Clone, Source with (Clone, FallibleIterator[T, E]), F with Clone, Mapper with (Clone, Callable1[E, F])](
+pub def fallible_map_err[
+    T with Clone,
+    E with Clone,
+    Source with (Clone, FallibleIterator[T, E]),
+    F with Clone,
+    Mapper with (Clone, Callable[(E) -> F]),
+](
     source: Source,
     f: Mapper,
 ) -> MapErrFallibleIterator[T, E, Source, F, Mapper]:
@@ -87,7 +115,12 @@ pub def fallible_map_err[T with Clone, E with Clone, Source with (Clone, Fallibl
     )
 
 
-pub def fallible_inspect_err[T with Clone, E with Clone, Source with (Clone, FallibleIterator[T, E]), Observer with (Clone, Callable1[E, None])](
+pub def fallible_inspect_err[
+    T with Clone,
+    E with Clone,
+    Source with (Clone, FallibleIterator[T, E]),
+    Observer with (Clone, Callable[(E) -> None]),
+](
     source: Source,
     f: Observer,
 ) -> InspectErrFallibleIterator[T, E, Source, Observer]:
@@ -106,7 +139,13 @@ pub def fallible_collect[T with Clone, E with Clone, Source with FallibleIterato
             None => return Ok(items)
 
 
-pub def fallible_fold[T with Clone, E with Clone, Source with FallibleIterator[T, E], U with Clone, Folder with (Clone, Callable2[U, T, U])](
+pub def fallible_fold[
+    T with Clone,
+    E with Clone,
+    Source with FallibleIterator[T, E],
+    U with Clone,
+    Folder with (Clone, Callable[(U, T) -> U]),
+](
     mut source: Source,
     initial: U,
     f: Folder,

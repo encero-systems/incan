@@ -96,9 +96,23 @@ pub fn substitute_property_info(info: &PropertyInfo, map: &HashMap<String, Resol
     }
 }
 
-/// Substitute every parameter and return type in a [`MethodInfo`] using `map`.
+/// Substitute the parameter, return and decorator application types in a [`MethodInfo`] using `map`.
 pub fn substitute_method_info(info: &MethodInfo, map: &HashMap<String, ResolvedType>) -> MethodInfo {
     MethodInfo {
+        read_decorators: info
+            .read_decorators
+            .iter()
+            .map(|application| crate::typechecker::MethodReadDecorator {
+                target: application.target.clone(),
+                result_dependency: application.result_dependency,
+                type_arguments: application
+                    .type_arguments
+                    .iter()
+                    .map(|ty| substitute_resolved_type(ty, map))
+                    .collect(),
+                result: substitute_resolved_type(&application.result, map),
+            })
+            .collect(),
         identity: info.identity.clone(),
         scope: info.scope,
         owner: info.owner.clone(),
@@ -188,25 +202,29 @@ fn substitute_implementation_type_params(
 #[cfg(test)]
 mod tests {
     use super::{HashMap, MethodInfo, ResolvedType, TypeBoundInfo, substitute_method_info};
+    use crate::symbols::CallableParam;
+    use incan_lang::lang::callables;
 
+    /// Outer substitutions reach both the parameter types and the result of a callable bound.
     #[test]
     fn method_substitution_rewrites_generic_bound_arguments() {
         let mut type_param_bound_details = HashMap::new();
         type_param_bound_details.insert(
             "Mapper".to_string(),
             vec![TypeBoundInfo {
-                name: "Callable1".to_string(),
-                source_name: Some("Callable1".to_string()),
-                type_args: vec![
-                    ResolvedType::TypeVar("E".to_string()),
-                    ResolvedType::TypeVar("F".to_string()),
-                ],
-                module_path: Some(vec!["std".to_string(), "traits".to_string(), "callable".to_string()]),
+                name: callables::NAME.to_string(),
+                source_name: Some(callables::NAME.to_string()),
+                type_args: vec![ResolvedType::Function(
+                    vec![CallableParam::positional(ResolvedType::TypeVar("E".to_string()))],
+                    Box::new(ResolvedType::TypeVar("F".to_string())),
+                )],
+                module_path: Some(callables::MODULE_PATH.iter().map(|name| (*name).to_string()).collect()),
                 implementation_type_params: Vec::new(),
                 inferred: false,
             }],
         );
         let method = MethodInfo {
+            read_decorators: Vec::new(),
             identity: None,
             scope: crate::symbols::MethodScope::Public,
             owner: None,
@@ -227,10 +245,10 @@ mod tests {
         let substituted = substitute_method_info(&method, &substitutions);
         assert_eq!(
             substituted.type_param_bound_details["Mapper"][0].type_args,
-            vec![
-                ResolvedType::Named("IoError".to_string()),
-                ResolvedType::TypeVar("F".to_string())
-            ]
+            vec![ResolvedType::Function(
+                vec![CallableParam::positional(ResolvedType::Named("IoError".to_string()))],
+                Box::new(ResolvedType::TypeVar("F".to_string())),
+            )]
         );
     }
 }

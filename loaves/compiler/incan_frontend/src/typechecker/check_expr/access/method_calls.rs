@@ -30,7 +30,8 @@ impl TypeChecker {
         let Some(arg_ty) = arg_types.first() else {
             return ResolvedType::Unknown;
         };
-        let ResolvedType::Function(params, ret) = arg_ty else {
+        let signature = arg_ty.stored_callable_signature().unwrap_or(arg_ty);
+        let ResolvedType::Function(params, ret) = signature else {
             self.errors.push(errors::type_mismatch(
                 &format!("({}) -> _", self.diagnostic_type(elem)),
                 &self.diagnostic_type(arg_ty),
@@ -46,7 +47,11 @@ impl TypeChecker {
             ));
             return ResolvedType::Unknown;
         };
-        if !self.types_compatible(elem, &param.ty) {
+        if arg_ty.stored_callable_requires_mut()
+            || param.is_mut
+            || !param.kind.accepts_position()
+            || !self.types_compatible(elem, &param.ty)
+        {
             self.errors.push(errors::type_mismatch(
                 &self.diagnostic_type(&param.ty),
                 &self.diagnostic_type(elem),
@@ -76,7 +81,8 @@ impl TypeChecker {
         let Some(arg_ty) = arg_types.first() else {
             return;
         };
-        let ResolvedType::Function(params, ret) = arg_ty else {
+        let signature = arg_ty.stored_callable_signature().unwrap_or(arg_ty);
+        let ResolvedType::Function(params, ret) = signature else {
             self.errors.push(errors::type_mismatch(
                 &format!("({}) -> bool", self.diagnostic_type(elem)),
                 &self.diagnostic_type(arg_ty),
@@ -92,7 +98,11 @@ impl TypeChecker {
             ));
             return;
         };
-        if !self.types_compatible(elem, &param.ty) {
+        if arg_ty.stored_callable_requires_mut()
+            || param.is_mut
+            || !param.kind.accepts_position()
+            || !self.types_compatible(elem, &param.ty)
+        {
             self.errors.push(errors::type_mismatch(
                 &self.diagnostic_type(&param.ty),
                 &self.diagnostic_type(elem),
@@ -774,6 +784,33 @@ impl TypeChecker {
             span,
             ..
         } = *call;
+
+        if receiver_surface == MemberBindingSurface::Instance && self.has_method_read_decoration(base_ty, method) {
+            if let Some(ResolvedType::Function(params, result)) =
+                self.check_bound_method_value(call.base, base_ty, method, span)
+                && type_args.is_empty()
+            {
+                return self.check_function_value_call(
+                    method,
+                    &params,
+                    &result,
+                    None,
+                    ResolvedCallSite {
+                        callee_span: None,
+                        type_args,
+                        args,
+                        span,
+                        expected_return_ty: call.expected_return_ty,
+                    },
+                );
+            }
+            self.check_call_args(args);
+            self.errors.push(crate::diagnostics::CompileError::type_error(
+                format!("Decorated method '{method}' requires a bound receiver and ordinary arguments"),
+                span,
+            ));
+            return ResolvedType::Unknown;
+        }
 
         if let Some(result) = self.resolve_source_method_before_arguments(call, base_ty, receiver_surface) {
             return result;

@@ -17,6 +17,7 @@ use crate::decorator_caches::{CachedBinding, cached_binding_frames, frame_signat
 use crate::decorator_caches::{DecoratorFrame, validate_binding_policy};
 use crate::function_frames::lower_function;
 use crate::generators::append_generator_constructor;
+use crate::generic_callable_defaults::{name_default_instance, specialize_default_calls};
 use crate::instance_products::{
     InstanceProducts, InstanceSource, instance_key, retain_instance_product, reused_instance,
 };
@@ -87,7 +88,9 @@ pub fn lower_instances(
     let source_indexes = owners.iter().map(String::as_str).zip(0..).collect();
     enqueue_instances(&mut queue, instances);
     while let Some(request) = queue.pending.pop_front() {
-        let body = instantiate(&request.body, &request.arguments, &request.owned_callable_slots)?;
+        let mut body = instantiate(&request.body, &request.arguments, &request.owned_callable_slots)?;
+        name_default_instance(&mut body, &request.callable_defaults)?;
+        specialize_default_calls(context, &program.body_indices, &mut body, &request.callable_defaults)?;
         let storage_arguments =
             callable_storage_arguments(&request.body, &request.arguments, &request.owned_callable_slots)?;
         let (lifetimes, linked_loans) = instance_signature(templates, template_constructors, &request)?;
@@ -285,6 +288,7 @@ fn lower_instance_frame(
         intrinsics,
         frame.storage_arguments,
         frame.role,
+        &frame.request.callable_defaults,
     )
     .map_err(|refusal| {
         if frame.source.is_empty()
@@ -440,6 +444,7 @@ fn retain_generic_decorator_frames(
             intrinsics,
             arguments,
             DecoratorFrame::Original,
+            &[],
         )?;
         let signature = frame_signature(&function);
         let original_name = function.name.clone();
@@ -458,6 +463,7 @@ fn retain_generic_decorator_frames(
             intrinsics,
             arguments,
             DecoratorFrame::Initializer,
+            &[],
         )?;
         // Decorators generic over the whole callable return the original's exact closed signature.
         if init_function.return_type != PlanType::FunctionPointer(signature.clone()) {

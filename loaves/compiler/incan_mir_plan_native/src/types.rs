@@ -43,6 +43,10 @@ pub enum TupleElement {
     FrozenCollection(String, Vec<PlanType>),
     /// An owned, uninhabited field retains the checked type even in a tuple no expression can construct.
     Never,
+    /// An owned, read-only callable view retains its exact invocation signature as a tuple field.
+    Closure(Vec<PlanType>),
+    /// An owned callable view invoked through exclusive access to its tuple field.
+    ExclusiveClosure(Vec<PlanType>),
 }
 
 /// One rare native type payload that would reserve space in every Plan type if held inline.
@@ -153,6 +157,10 @@ pub enum ListLeaf {
     Reference(Vec<PlanType>),
     /// An uninhabited element type still gives an empty collection an exact layout.
     Never,
+    /// An owned, read-only callable view stored as a collection element or dictionary value.
+    Closure(Vec<PlanType>),
+    /// An owned callable view invoked through exclusive access to its collection element.
+    ExclusiveClosure(Vec<PlanType>),
 }
 
 /// Exact sized carrier retained by an overflow pair.
@@ -319,6 +327,10 @@ pub enum PlanType {
     Trait(SharedPlanValue<CanonicalSymbolId>),
     /// A body-local standard hash iterator lending one value or a key and value from its owner.
     HashedIterator(Vec<PlanType>),
+    /// A temporary native FnMut environment owned by a call-only parameter.
+    LendingClosure(Vec<PlanType>),
+    /// One invocation loans the call-only parameter's callable receiver.
+    LendingClosureRef(Vec<PlanType>),
 }
 
 /// Recover one admitted leaf's exact representation for lowering and adapter consumers.
@@ -344,6 +356,8 @@ pub fn list_leaf_type(leaf: &ListLeaf) -> PlanType {
         ListLeaf::FrozenBytes => PlanType::FrozenBytes,
         ListLeaf::FrozenCollection(name, elements) => PlanType::FrozenCollection(name.clone(), elements.clone()),
         ListLeaf::FunctionPointer(signature) => PlanType::FunctionPointer(signature.clone()),
+        ListLeaf::Closure(signature) => PlanType::Closure(signature.clone()),
+        ListLeaf::ExclusiveClosure(signature) => PlanType::ExclusiveClosure(signature.clone()),
         ListLeaf::TypeToken(represented) => PlanType::TypeToken(represented.clone()),
         ListLeaf::List(element, depth) => match element.first() {
             Some(first) => PlanType::List(first.clone(), *depth),
@@ -405,6 +419,8 @@ pub fn tuple_element_type(element: &TupleElement) -> PlanType {
         TupleElement::Enum(owner, name) => PlanType::Enum(*owner, name.clone()),
         TupleElement::Tuple(elements) => PlanType::Tuple(elements.clone()),
         TupleElement::FunctionPointer(signature) => PlanType::FunctionPointer(signature.clone()),
+        TupleElement::Closure(signature) => PlanType::Closure(signature.clone()),
+        TupleElement::ExclusiveClosure(signature) => PlanType::ExclusiveClosure(signature.clone()),
         TupleElement::Reference(mutable, elements) => reference_type(*mutable, elements),
         TupleElement::ModelRef(index, name) => PlanType::ModelRef(*index, name.clone()),
         TupleElement::ModelMutRef(index, name) => PlanType::ModelMutRef(*index, name.clone()),

@@ -25,8 +25,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 continue;
             }
             let first_temporary = self.locals.len();
+            self.insert_dependent_storage_drops(out, scope, hir_span(stmt.span), true);
             self.lower_stmt_into(stmt, scope, out);
             self.insert_statement_temporary_drops(out, scope, first_temporary, None, hir_span(stmt.span));
+            self.insert_dependent_storage_drops(out, scope, hir_span(stmt.span), false);
             if self.input_paths_checked && !super::conditional_inputs::reaches_join(std::slice::from_ref(stmt)) {
                 break;
             }

@@ -180,6 +180,7 @@ impl<'a> UnitIntake<'a> {
         let declarations = MixedDeclarations {
             written: crate::rust_imports::mixed_declarations(
                 sources.modules(),
+                sources.loaves(),
                 &native_name,
                 (self.unit.kind == UnitKind::Library).then_some(self.unit.package.as_str()),
             )?,

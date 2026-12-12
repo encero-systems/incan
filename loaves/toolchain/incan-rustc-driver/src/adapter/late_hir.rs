@@ -14,7 +14,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use super::late_adoptions::Adoptions;
-use super::late_clone_groups::CloneGroups;
 use super::late_closure;
 use crate::plan::{Function, PlanType};
 
@@ -31,7 +30,6 @@ pub(super) struct Bindings {
     model_defs: HashSet<LocalDefId>,
     generated: HashMap<LocalDefId, Generated>,
     inputs: HashMap<LocalDefId, LocalDefId>,
-    clone_groups: CloneGroups,
     adoptions: Adoptions,
     late_impls: FxIndexMap<DefId, Vec<LocalDefId>>,
     native_layouts: HashMap<String, NativeLayout>,
@@ -61,7 +59,6 @@ impl Bindings {
             model_defs,
             generated: HashMap::new(),
             inputs: HashMap::new(),
-            clone_groups: CloneGroups::default(),
             adoptions: Adoptions::default(),
             late_impls: FxIndexMap::default(),
             native_layouts: HashMap::new(),
@@ -82,9 +79,8 @@ impl Bindings {
     /// the companion for an early declaration changes its tracked HIR input without changing its signature.
     pub(super) fn complete(mut self, tcx: TyCtxt<'_>, plan: &super::PlanReader) -> Result<(), String> {
         let mut disambiguator = PerParentDisambiguatorState::new(self.module);
-        self.clone_groups = CloneGroups::declare(tcx, self.module, &mut disambiguator, plan)?;
         self.adoptions = Adoptions::declare(tcx, self.module, &mut disambiguator, plan, &self.models)?;
-        for (trait_id, implementation) in self.clone_groups.trait_impls().chain(self.adoptions.trait_impls()) {
+        for (trait_id, implementation) in self.adoptions.trait_impls() {
             self.late_impls.entry(trait_id).or_default().push(implementation);
         }
         self.index_native_layouts(plan);
@@ -232,7 +228,6 @@ pub(crate) fn item(name: &str) -> Option<DefId> {
                     .iter()
                     .find_map(|(def, generated)| (generated.function && generated.name == name).then_some(*def))
             })
-            .or_else(|| bindings.clone_groups.alias(name))
             .map(LocalDefId::to_def_id)
     })
 }
@@ -338,10 +333,6 @@ pub(super) fn lower_to_hir<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> hir::May
     if let Some(adoption) = adoption {
         return adoption.lower(tcx, def);
     }
-    let glue = MIXED.with_borrow(|slot| slot.as_ref()?.clone_groups.owner(def));
-    if let Some((group, role)) = glue {
-        return group.lower(tcx, def, role);
-    }
     let generated = MIXED.with_borrow(|slot| slot.as_ref()?.generated.get(&def).cloned());
     if let Some(generated) = generated {
         return function_owner(tcx, def, &generated);
@@ -349,7 +340,6 @@ pub(super) fn lower_to_hir<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> hir::May
     let children = MIXED.with_borrow(|slot| {
         let bindings = slot.as_ref().filter(|bindings| def == bindings.module)?;
         let mut ids = bindings.generated.keys().copied().collect::<Vec<_>>();
-        ids.extend(bindings.clone_groups.items());
         ids.extend(bindings.adoptions.items());
         ids.sort_unstable_by_key(|id| id.local_def_index.as_u32());
         Some(ids)

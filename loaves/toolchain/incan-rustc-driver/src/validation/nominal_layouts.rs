@@ -119,7 +119,7 @@ pub(super) fn generic_field_type(ty: &GenericLayoutType, parameters: &BTreeSet<&
         GenericLayoutType::Parameter(name) => parameters.contains(name.as_str()),
         GenericLayoutType::Concrete(ty) => source_signature_type(&scalar(ty)),
         GenericLayoutType::Tuple(elements) => elements.iter().all(|element| generic_field_type(element, parameters)),
-        GenericLayoutType::FunctionPointer(signature) => {
+        GenericLayoutType::FunctionPointer(signature) | GenericLayoutType::CallableView(signature, _) => {
             let Some((result, inputs)) = signature.split_last() else {
                 return false;
             };
@@ -230,7 +230,6 @@ pub(super) fn validate_models(plan: &Plan, borrowed_aliases: &BorrowedAliasInven
                     | PlanType::ClosureRef(_)
                     | PlanType::BorrowingClosure(_)
                     | PlanType::BorrowingClosureRef(_)
-                    | PlanType::ExclusiveClosure(_)
                     | PlanType::ExclusiveClosureRef(_)
             ) {
                 return Err(PlanError::Invalid {
@@ -645,6 +644,8 @@ pub(super) fn library_argument_models(
         | PlanType::BorrowingClosureRef(signature)
         | PlanType::ExclusiveClosure(signature)
         | PlanType::ExclusiveClosureRef(signature)
+        | PlanType::LendingClosure(signature)
+        | PlanType::LendingClosureRef(signature)
         | PlanType::SharedCallable(signature)
         | PlanType::Future(signature)
         | PlanType::FrozenCollection(_, signature)
@@ -823,6 +824,8 @@ fn borrowed_alias_dependencies(plan: &Plan, ty: &PlanType, dependencies: &mut BT
         | PlanType::BorrowingClosureRef(elements)
         | PlanType::ExclusiveClosure(elements)
         | PlanType::ExclusiveClosureRef(elements)
+        | PlanType::LendingClosure(elements)
+        | PlanType::LendingClosureRef(elements)
         | PlanType::SharedCallable(elements)
         | PlanType::FrozenCollection(_, elements)
         | PlanType::FrozenCollectionRef(_, elements)

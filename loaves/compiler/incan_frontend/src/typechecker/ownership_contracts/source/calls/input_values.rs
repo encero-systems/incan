@@ -106,7 +106,9 @@ impl Builder<'_> {
             span: expression.span,
             reason: "call input has no checked type".into(),
         })?;
-        if matches!(ty, ResolvedType::Function(..)) && matches!(expression.node, Expr::Closure(..)) {
+        if (matches!(ty, ResolvedType::Function(..)) && matches!(expression.node, Expr::Closure(..)))
+            || self.bound_method_value(expression)
+        {
             return self
                 .inline_closure_input(expression, incoming)
                 .map(|result| (result, None));

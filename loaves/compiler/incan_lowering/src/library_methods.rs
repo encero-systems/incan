@@ -449,7 +449,7 @@ pub fn lower_standard_slot(
         lower_display_str(builder, arguments, destination, span)?;
         return Ok(true);
     }
-    lower_callable_bound_call(builder, target, arguments, destination, span)
+    lower_callable_bound_call(module, builder, target, arguments, destination, span)
 }
 
 /// Borrow an indexed receiver as the stdlib method declares it: exclusively in place, or shared through its copy.

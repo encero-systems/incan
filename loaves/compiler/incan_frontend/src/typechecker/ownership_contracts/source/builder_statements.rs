@@ -350,11 +350,23 @@ impl Builder<'_> {
         incoming: Vec<usize>,
     ) -> Result<(Vec<usize>, bool), Unavailable> {
         // A new local initialized by a closure holds the closure's captured borrow, if it has one.
-        if matches!(assignment.value.node, Expr::Closure(..)) {
+        if matches!(assignment.value.node, Expr::Closure(..)) || self.bound_method_value(&assignment.value) {
             let incoming = self.bind_closure(root.clone(), &assignment.value, incoming)?;
             return Ok((incoming, true));
         }
         let value = &assignment.value;
+        let stored_callables = if self.checker.type_info.calls.stored_callable_places.get(&value.span) == Some(root) {
+            Some(self.stored_callable_collection(value, incoming.clone())?)
+        } else {
+            self.stored_callable_constructor(value, incoming.clone())?
+        };
+        if let Some(result) = stored_callables {
+            if !result.loans.is_empty() {
+                self.root(root, assignment.name_span)?;
+                self.retain_dependent_local(assignment, root, result.loans, "stored callable aggregate")?;
+            }
+            return Ok((result.incoming, true));
+        }
         if self.projection_holds_dependency(value)
             && let Some(result) = self.retained_projection(value, incoming.clone())?
         {
@@ -954,7 +966,7 @@ impl Builder<'_> {
                 Some(view) => Ok(self.evaluate_view_source(value, view, incoming)?.0),
                 None => match self.call_relation(value)?.filter(|relation| relation.carried.is_some()) {
                     Some(relation) => Ok(self.evaluate_view_call(value, relation, incoming)?.0),
-                    None => self.expression(value, incoming, false),
+                    None => self.discard_expression_result(value, incoming),
                 },
             },
             Statement::Assert(assertion) => self.assert_statement(statement.span, assertion, incoming),
@@ -1015,6 +1027,27 @@ impl Builder<'_> {
                 reason: "statement needs additional checked dependency facts".into(),
             }),
         }
+    }
+
+    /// Keep a consuming invocation's source effects while discarding its abstract return value. The statement
+    /// retains no loan from that result after the invocation completes.
+    fn discard_expression_result(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let consumes = self
+            .checker
+            .type_info
+            .resolved_operator_call(expression.span)
+            .is_some_and(|call| call.kind == crate::typechecker::ResolvedOperatorKind::ConsumingCall);
+        if !consumes {
+            return self.expression(expression, incoming, false);
+        }
+        self.independent_call_results.insert(expression.span);
+        let result = self.expression(expression, incoming, false);
+        self.independent_call_results.remove(&expression.span);
+        result
     }
 
     /// Evaluate a checked assertion with no payload bindings. The text message is read only on the failure path, so the
@@ -1095,15 +1128,12 @@ impl Builder<'_> {
                 });
             }
             (Some(value), None, None) => {
-                if matches!(value.node, Expr::Closure(..)) {
-                    if !self.prospective {
-                        self.require_source_profile(Unavailable {
-                            span: value.span,
-                            reason: "a closure needs a local binding before it is called".into(),
-                        })?;
-                    }
-                    let result = self.inline_closure_input(value, incoming)?;
-                    self.escape_retained_result(result, value.span)?;
+                let mut expression = value;
+                while let Expr::Paren(inner) = &expression.node {
+                    expression = inner;
+                }
+                if matches!(expression.node, Expr::Closure(..)) || self.bound_method_value(expression) {
+                    self.return_closure(expression, incoming)?;
                 } else if let Some(result) = self.retained_result(value, incoming.clone(), true)? {
                     self.escape_retained_result(result, value.span)?;
                 } else if let Some(result) = self.stored_result(value, incoming.clone())? {
