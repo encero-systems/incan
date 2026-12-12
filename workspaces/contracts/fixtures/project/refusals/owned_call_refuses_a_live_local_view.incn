@@ -29,7 +29,7 @@ def keep(value: Owned[Item]) -> None:
     pass
 
 
-def invoke(consume: (Owned[Item]) -> None) -> None:
+def invoke(consume: Callable[(Owned[Item]) -> None]) -> None:
     x = Item(name="c")
     v: Borrowed[Item] = x
     consume(x)

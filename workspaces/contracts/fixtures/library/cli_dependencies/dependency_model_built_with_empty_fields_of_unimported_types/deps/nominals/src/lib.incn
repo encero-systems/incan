@@ -77,7 +77,7 @@ pub model Bundle:
 
 pub model Callback[T]:
     """Store an ordinary function pointer with its declared input and output binder."""
-    pub f: (T) -> T
+    pub f: Callable[(T) -> T]
 
 
 pub def apply_callback(callback: Callback[int], value: int) -> int:

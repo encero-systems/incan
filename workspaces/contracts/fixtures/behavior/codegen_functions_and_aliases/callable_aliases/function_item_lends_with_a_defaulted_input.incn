@@ -7,6 +7,6 @@ def record(target: str, bytes: int = 0) -> str:
 
 pub def main() -> None:
     """Call the same function through a callable value and directly."""
-    callback: (str, int) -> str = record
+    callback: Callable[(str, int) -> str] = record
     println(callback("a", 7))
     println(record("b"))

@@ -1,0 +1,49 @@
+# behavior: A decorator returning an independent callable releases its receiver in local and published declarations.
+# expect-stdout:
+#   30
+#   5
+#   40
+#   6
+#   50
+#   7
+
+from pub::decorators import PublishedCounter, discard
+
+
+def discard_local[F with Callable[(value: int) -> int]](_callback: F) -> Callable[(value: int) -> int]:
+    wrapper: Callable[(value: int) -> int] = (value) => value * 10
+    return wrapper
+
+
+class LocalCounter:
+    pub value: int
+
+    @discard_local
+    pub def read(self, value: int) -> int:
+        return self.value + value
+
+    @discard
+    pub def read_with_published_decorator(self, value: int) -> int:
+        return self.value + value
+
+    pub def bump(mut self) -> None:
+        self.value += 1
+
+
+def main() -> None:
+    mut counter = LocalCounter(value=4)
+    read = counter.read
+    counter.bump()
+    println(read(3))
+    println(counter.value)
+
+    read_published = counter.read_with_published_decorator
+    counter.bump()
+    println(read_published(4))
+    println(counter.value)
+
+    mut published = PublishedCounter(value=6)
+    read_published_method = published.read
+    published.bump()
+    println(read_published_method(5))
+    println(published.value)

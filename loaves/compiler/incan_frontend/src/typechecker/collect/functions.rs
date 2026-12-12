@@ -189,10 +189,7 @@ impl TypeChecker {
                     tp.name.clone(),
                     tp.bounds
                         .iter()
-                        .map(|bound| {
-                            let bootstrap = self.bootstrap_callable_bound(bound);
-                            self.resolve_generic_bound_name(&bootstrap.as_ref().unwrap_or(bound).name, bound.name_span)
-                        })
+                        .map(|bound| self.resolve_generic_bound_name(&bound.name, Span::default()))
                         .collect(),
                 )
             })
@@ -204,21 +201,17 @@ impl TypeChecker {
                     tp.name.clone(),
                     tp.bounds
                         .iter()
-                        .map(|bound| {
-                            let bootstrap = self.bootstrap_callable_bound(bound);
-                            let bound = bootstrap.as_ref().unwrap_or(bound);
-                            TypeBoundInfo {
-                                name: self.resolve_generic_bound_name(&bound.name, bound.name_span),
-                                source_name: self.trait_bound_source_name(&bound.name),
-                                type_args: bound
-                                    .type_args
-                                    .iter()
-                                    .map(|type_arg| self.resolve_type_checked(type_arg))
-                                    .collect(),
-                                module_path: self.trait_bound_module_path(&bound.name),
-                                implementation_type_params: Vec::new(),
-                                inferred: false,
-                            }
+                        .map(|bound| TypeBoundInfo {
+                            name: self.resolve_generic_bound_name(&bound.name, Span::default()),
+                            source_name: self.trait_bound_source_name(&bound.name),
+                            type_args: bound
+                                .type_args
+                                .iter()
+                                .map(|type_arg| self.resolve_type_checked(type_arg))
+                                .collect(),
+                            module_path: self.trait_bound_module_path(&bound.name),
+                            implementation_type_params: Vec::new(),
+                            inferred: false,
                         })
                         .collect(),
                 )

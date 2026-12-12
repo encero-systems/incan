@@ -1,10 +1,10 @@
 # Former case generator_sources_consumed_and_reused: generator expressions snapshot lists, retain callbacks across polls and collect generators (#2256)
 
 from std.rust import Static
-from std.traits.callable import Callable1
+from std.traits.callable import Callable
 
 
-def transformed[F with (Callable1[int, int], Static)](step: F) -> Generator[int]:
+def transformed[F with (Callable[(int) -> int], Static)](step: F) -> Generator[int]:
     """Keep a captured callable alive for every deferred step."""
     return (step(value) for value in [1, 2])
 

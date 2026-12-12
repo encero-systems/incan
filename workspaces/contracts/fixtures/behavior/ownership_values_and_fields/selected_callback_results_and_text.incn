@@ -1,13 +1,13 @@
 # behavior: a selected callback returns its declared value and takes whole local text by value (#3531)
 # expect-stdout:
 
-def pick[T](text: Borrowed[str], select: (Borrowed[str]) -> Result[T, str]) -> Result[Option[T], str]:
+def pick[T](text: Borrowed[str], select: Callable[(Borrowed[str]) -> Result[T, str]]) -> Result[Option[T], str]:
     return Ok(Some(select(text)?))
 
 def length(text: Borrowed[str]) -> Result[int, str]:
     return Ok(len(text))
 
-def call_with(base: Borrowed[str], select: (str) -> Result[int, str], proof: Owned[int] = 0) -> Result[int, str]:
+def call_with(base: Borrowed[str], select: Callable[(str) -> Result[int, str]], proof: Owned[int] = 0) -> Result[int, str]:
     selected = base + "/x"
     return select(selected)
 
@@ -17,7 +17,7 @@ def check_result() -> None:
         _ => assert False
 
 def check_text_transfer() -> None:
-    selector: (str) -> Result[int, str] = (text) => Ok(len(text))
+    selector: Callable[(str) -> Result[int, str]] = (text) => Ok(len(text))
     match call_with("abc", selector):
         Ok(count) => assert count == 5
         _ => assert False

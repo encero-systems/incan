@@ -72,7 +72,7 @@ def main() -> None:
     app = write_path_dependency(root, LIBRARY, main)?
     reader = """from pub::pathlib import other
 
-pub def read_moved(convert: Callable[str, str]) -> str:
+pub def read_moved(convert: Callable[(str) -> str]) -> str:
     return convert(other())
 """
     write(app.joinpath("src/reader.incn"), reader)?

@@ -1,0 +1,19 @@
+# behavior: retired callable names show the replacement with the written types
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Callable[() -> int]
+#   Callable[(str) -> int]
+#   Callable[(int, str) -> bool]
+
+def zero[F with Callable0[int]](callback: F) -> None:
+    pass
+
+
+model Adopter with Callable1[str, int]:
+    value: int
+
+
+def two(callback: Callable2[int, str, bool]) -> None:
+    pass

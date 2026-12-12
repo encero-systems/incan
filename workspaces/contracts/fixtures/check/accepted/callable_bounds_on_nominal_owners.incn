@@ -1,0 +1,25 @@
+# behavior: each nominal declaration can carry a signature-bound type parameter
+# expect-accepted:
+
+from std.traits.callable import Callable
+
+
+model Stored[F with Callable[(int) -> str]]:
+    callback: F
+
+
+class Holder[F with Callable[(int) -> str]]:
+    callback: F
+
+
+enum MaybeCallback[F with Callable[(int) -> str]]:
+    Present(F)
+    Absent
+
+
+trait Factory[F with Callable[(int) -> str]]:
+    def build(self) -> F: ...
+
+
+type CallbackBox[F with Callable[(int) -> str]] = newtype F
+type Callbacks[F with Callable[(int) -> str]] = list[F]

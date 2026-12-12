@@ -4,6 +4,6 @@
 def conflict(start: int) -> int:
     mut owned = f"{start}"
     view = owned
-    read: () -> int = () => len(view)
+    read: Callable[() -> int] = () => len(view)
     owned = f"{start + 10}"
     return read()

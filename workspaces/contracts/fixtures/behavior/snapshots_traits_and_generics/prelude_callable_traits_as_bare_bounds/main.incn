@@ -1,4 +1,4 @@
-# behavior: Callable0, Callable1 and Callable2 bound a generic function without an import, as the standard prelude publishes them and 0.5.1 accepted
+# behavior: Callable bound a generic function without an import, as the standard prelude publishes them and 0.5.1 accepted
 # expect-stdout:
 #   7 42 5
 

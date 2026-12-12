@@ -599,6 +599,9 @@ impl TypeChecker {
             }
             Type::ConstrainedPrimitive(name, _) => self.validate_source_type_annotation_name(name, span),
             Type::Function(params, ret) => {
+                if !signature_component {
+                    self.errors.push(errors::bare_callable_signature(ty, span));
+                }
                 self.validate_callable_param_order(params.iter().map(|param| match &param.node {
                     Type::SignatureParameter(parameter) => {
                         (parameter.kind, parameter.name.as_str(), parameter.omittable, param.span)
@@ -619,6 +622,8 @@ impl TypeChecker {
                         "Async callable signatures are unavailable in this compiler".to_owned(),
                         span,
                     ));
+                } else {
+                    self.errors.push(errors::bare_callable_signature(ty, span));
                 }
                 self.validate_source_type_annotation(&inner.node, inner.span, true);
             }

@@ -1,0 +1,31 @@
+# behavior: a consumer binds keywords through a producer's generic bound and a stored callable alias
+# expect-stdout:
+#   hel
+#   he
+#   hell
+#   3
+#   3
+#   hell
+#   he
+
+from pub::formatters import Counter, Holder, count_through, render_default, render_through, slice_published
+
+
+def slice(text: str, /, *, limit: int = 4) -> str:
+    return text[:limit]
+
+
+def count(*values: int, **options: str) -> int:
+    return len(values) + len(options)
+
+
+def main() -> None:
+    println(render_through(slice))
+    holder = Holder(render=slice)
+    println(holder.render("hello", limit=2))
+    println(holder.render("hello"))
+    println(count_through(count))
+    counter = Counter(count=count)
+    println(counter.count(1, 2, label="example"))
+    println(render_default(slice))
+    println(render_default(slice_published))

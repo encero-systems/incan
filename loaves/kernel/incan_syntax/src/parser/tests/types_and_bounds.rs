@@ -172,7 +172,7 @@ const PRICE: decimal[10, 2] = 19.99d
     ParseCase {
         name: "test_callable_single_param_retains_function_type",
         source: r#"
-def apply(f: Callable[int, int], x: int) -> int:
+def apply(f: Callable[(int) -> int], x: int) -> int:
   return f(x)
 "#,
         check: |_source, program| {
@@ -503,6 +503,20 @@ const TYPE_BOUND_REFUSAL_CASES: &[RefusalCase] = &[
                 errs.iter()
                     .any(|err| err.message.contains("Expected integer literal constraint value")),
                 "Expected integer literal constraint value error, got: {:?}",
+                errs.iter().map(|err| &err.message).collect::<Vec<_>>()
+            );
+        },
+    },
+    RefusalCase {
+        name: "test_retired_callable_spelling_carries_migration_code",
+        source: r#"
+def bad(f: Callable1[int, str]) -> None:
+  pass
+"#,
+        check: |_source, errs| {
+            assert!(
+                errs.iter().any(|err| err.stable_code() == Some("INCAN-T0146")),
+                "Expected Callable arity error, got: {:?}",
                 errs.iter().map(|err| &err.message).collect::<Vec<_>>()
             );
         },

@@ -1,0 +1,9 @@
+[project]
+name = "independent_decorator_releases_bound_receiver"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+decorators = { path = "deps/decorators" }

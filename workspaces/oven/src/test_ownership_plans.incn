@@ -897,6 +897,115 @@ def plan_function_names(report: str) -> list[str]:
     return names
 
 
+const STATELESS_STORED_CALLABLES: str = """model Holder:
+    callback: Callable[(int) -> int]
+
+
+def double(value: int) -> int:
+    return value * 2
+
+
+def main() -> None:
+    first = Holder(callback=double)
+    second = Holder(callback=(value) => value + 1)
+    println(first.callback(3) + second.callback(3))
+"""
+
+
+const STATELESS_MUTABLE_CALLABLES: str = """model Holder:
+    callback: Callable[(int) -> int]
+
+    def apply(mut self, value: int) -> int:
+        return self.callback(value)
+
+
+def double(value: int) -> int:
+    return value * 2
+
+
+def main() -> None:
+    mut first = Holder(callback=double)
+    mut second = Holder(callback=(value) => value + 1)
+    println(first.apply(3) + second.apply(3))
+"""
+
+
+const STATELESS_OMITTABLE_CALLABLE: str = """model Holder:
+    callback: Callable[(value: int, factor: int = ...) -> int]
+
+
+def scale(value: int, factor: int = 2) -> int:
+    return value * factor
+
+
+def main() -> None:
+    holder = Holder(callback=scale)
+    println(holder.callback(factor=4, value=2))
+    println(holder.callback(value=2))
+"""
+
+
+pub def test_stateless_stored_callables_need_no_environment_allocation() -> Result[None, str]:
+    """Named functions and noncapturing closures enter the same view through a zero-capture constructor."""
+    shared = plan_report("stateless_stored_callables", STATELESS_STORED_CALLABLES, "10")?
+    mutable_view = plan_report("stateless_mutable_callables", STATELESS_MUTABLE_CALLABLES, "10")?
+    omittable = plan_report("stateless_omittable_callable", STATELESS_OMITTABLE_CALLABLE, "8\n4")?
+    assert_stateless_callable_constructors(shared, 2)?
+    assert_stateless_callable_constructors(mutable_view, 2)?
+    assert_stateless_callable_constructors(omittable, 1)?
+    return Ok(None)
+
+
+def assert_stateless_callable_constructors(report: str, expected: int) -> Result[None, str]:
+    """Each stateless supplier uses a constructor whose only local is its result."""
+    names = plan_function_names(report)
+    constructors = [name for name in names if name.startswith("__incan_item_closure_")]
+    assert len(constructors) == expected, "each stateless carrier must use a zero-capture constructor"
+    for constructor in constructors:
+        assert plan_counts(report, constructor, ["locals"])? == 1, "the constructor holds only its result slot"
+    pointer_wrappers = [name for name in names if name.startswith("__incan_pointer_closure_")]
+    assert len(pointer_wrappers) == 0, "a pointer capture allocates"
+    return Ok(None)
+
+
+const GENERIC_CALLABLE_CARRIERS: str = """model Holder[F with Callable[(int) -> int]]:
+    callback: F
+
+    def apply(mut self, value: int) -> int:
+        return self.callback(value)
+
+
+model Scale with Callable[(int) -> int]:
+    factor: int
+
+    def __call__(self, value: int) -> int:
+        return value * self.factor
+
+
+def apply[F with Callable[(int) -> int]](mut callback: F, value: int) -> int:
+    return callback(value)
+
+
+def main() -> None:
+    mut holder = Holder(callback=Scale(factor=3))
+    println(holder.apply(4) + apply(Scale(factor=4), 3))
+"""
+
+
+pub def test_generic_callable_slots_keep_the_nominal_carrier() -> Result[None, str]:
+    """The generic field and callable parameter invoke the existing adopter without building a view."""
+    report = plan_report("generic_callable_carriers", GENERIC_CALLABLE_CARRIERS, "24")?
+    names = plan_function_names(report)
+    views = [
+        name
+        for name in names
+        if name.startswith("__incan_item_closure_") or name.startswith("__incan_pointer_closure_")
+    ]
+    assert len(views) == 0, "a generic invocation constructed a callable view"
+    assert "std::boxed::Box<" not in report, "the concrete adopter acquired boxed storage"
+    return Ok(None)
+
+
 def encoded_name(name: str) -> str:
     """A function name as a records plan spells it inside a module item's name: its bytes in decimal, joined by `_`."""
     return "_".join([str(int(byte)) for byte in name.encode("utf-8")])

@@ -3,9 +3,9 @@
 #   6
 #   6
 
-from std.traits.callable import Callable1
+from std.traits.callable import Callable
 
-def repeat[F with (Clone, Callable1[int, int])](callback: F, value: int) -> None:
+def repeat[F with (Clone, Callable[(int) -> int])](callback: F, value: int) -> None:
     input = value
     println(callback(input))
     println(callback(value))

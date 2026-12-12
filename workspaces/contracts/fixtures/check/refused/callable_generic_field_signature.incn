@@ -1,0 +1,16 @@
+# behavior: a callable with an incompatible result cannot fill a callable-bounded generic field
+# expect-diagnostic: INCAN-T0001
+
+from std.traits.callable import Callable
+
+
+model Holder[F with Callable[(int) -> int]]:
+    callback: F
+
+
+def stringify(value: int) -> str:
+    return str(value)
+
+
+def main() -> None:
+    holder = Holder(callback=stringify)
