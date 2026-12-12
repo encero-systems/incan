@@ -211,6 +211,19 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 self.lower_collection_comparison_operand(lhs, scope, out),
                 self.lower_collection_comparison_operand(rhs, scope, out),
             )
+        } else if matches!(op, ast::BinaryOp::In | ast::BinaryOp::NotIn)
+            && is_string_like(&lhs_ty)
+            && self
+                .type_info
+                .resolved_identity(rhs.span)
+                .and_then(|identity| self.published_constants.get(identity))
+                .is_some_and(|constant| matches!(constant, bir::Constant::FrozenAggregate(..)))
+        {
+            // A baked collection read cannot change the probe's storage between its read and the lookup.
+            (
+                self.lower_text_comparison_operand(lhs, false, scope, out),
+                self.lower_binary_operand(rhs, scope, out),
+            )
         } else if is_string_like(&lhs_ty)
             && is_string_like(&rhs_ty)
             && matches!(string_helper_for_binop(op), Some(helper) if !matches!(helper, bir::HelperOp::StrConcat))
@@ -265,8 +278,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         value
     }
 
-    /// Borrow local text and a static read with no later effect between the read and comparison. Other projected
-    /// values keep their evaluation-point snapshot. The comparison never transfers the compared owner.
+    /// Borrow local text for comparison or a baked membership probe. A static read can be lent when no later effect
+    /// intervenes. Other projected values keep their evaluation-point snapshot.
     fn lower_text_comparison_operand(
         &mut self,
         expression: &ast::Spanned<ast::Expr>,
