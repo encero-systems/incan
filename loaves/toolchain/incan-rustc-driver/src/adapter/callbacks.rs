@@ -45,13 +45,6 @@ impl Callbacks {
                 Ok(item) => item,
                 Err(error) => compiler.sess.dcx().fatal(error.to_string()),
             };
-            if let Some(input) = plan.function_input(&function.name) {
-                item.attrs.push(tracked_input_attribute(
-                    &compiler.sess.psess.attr_id_generator,
-                    input,
-                    span,
-                ));
-            }
             if !function.attributes.is_empty() {
                 item.attrs.extend(crate::native_attributes::attributes(
                     &compiler.sess.psess.attr_id_generator,
@@ -228,17 +221,28 @@ impl rustc_driver::Callbacks for Callbacks {
             config.opts.unstable_features = rustc_feature::UnstableFeatures::Allow;
         }
         self.timing.configure(config);
+        if config.opts.incremental.is_some() && super::query_report::requested().is_some() {
+            config.opts.unstable_opts.query_dep_graph = true;
+        }
         crate::cross_target::configure(config);
         completed_codegen::install(config, self.completed_objects.take(), self.development);
         config.input = Input::Str {
             name: FileName::Custom(SYNTHETIC_SOURCE_NAME.to_owned()),
             input: String::new(),
         };
-        config.override_queries = Some(|_session, providers| {
+        config.override_queries = Some(|session, providers| {
             crate::native_timing::provide_codegen(providers);
             providers.queries.mir_built = mir_built;
             providers.queries.type_of = native_alias_type;
             providers.queries.fn_sig = native_function_signature;
+            if session.opts.optimize == rustc_session::config::OptLevel::Aggressive
+                && session
+                    .opts
+                    .crate_types
+                    .contains(&rustc_session::config::CrateType::Rlib)
+            {
+                providers.queries.cross_crate_inlinable = super::library_inlining::cross_crate_inlinable;
+            }
         });
     }
 
@@ -276,13 +280,17 @@ impl rustc_driver::Callbacks for Callbacks {
                 continue;
             };
             if let Some(input) = plan.alias_input(alias.ident.name.as_str()) {
-                item.attrs.push(tracked_input_attribute(
+                item.attrs.push(super::query_inputs::attribute(
                     &compiler.sess.psess.attr_id_generator,
-                    input,
+                    input.fingerprint(),
                     item.span,
                 ));
             }
         }
+        krate.items.extend(
+            plan.query_inputs
+                .declaration(&compiler.sess.psess.attr_id_generator, krate.spans.inner_span),
+        );
 
         // ---- Callable declarations and canonical entries ----
         self.declare_callables(compiler, krate, &sources, &plan);
@@ -315,6 +323,9 @@ impl rustc_driver::Callbacks for Callbacks {
         let plan = active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
         if let Err(error) = crate::native_plan_report::write(&plan, tcx) {
             tcx.dcx().fatal(error);
+        }
+        if let Err(error) = super::query_report::write(tcx, &plan) {
+            tcx.dcx().fatal(format!("cannot write native query report: {error}"));
         }
         if self.development {
             self.loaded = match crate::native_shared::loaded(tcx) {
@@ -378,14 +389,4 @@ impl Callbacks {
         drop(externals);
         self.timing.mark("incan_native_verification");
     }
-}
-
-/// Carry a complete record fingerprint in the definition's HIR owner, where overridden queries can track it. The
-/// attribute has its tokens, so an attribute macro on the definition (a route, an async entry) passes it through.
-fn tracked_input_attribute(
-    generator: &ast::attr::AttrIdGenerator,
-    input: &super::active_plan::DefinitionInput,
-    span: rustc_span::Span,
-) -> ast::Attribute {
-    crate::native_attributes::doc_attribute(generator, &format!("incan-native-input:{}", input.fingerprint()), span)
 }
