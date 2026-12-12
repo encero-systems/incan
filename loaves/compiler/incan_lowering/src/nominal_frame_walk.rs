@@ -7,8 +7,8 @@ use internal_models_native::namespace_nominal_records::{ClosureBranch, ClosureRe
 
 use super::selected_native_call;
 
-/// A checked source visitor whose conditional path lends helper identity without retaining the block.
-pub(super) type StatementSites<'body, 'visit> = dyn FnMut(usize, &'body Statement, &[ClosureBranch]) + 'visit;
+/// A reached statement visitor. True means its evaluator already has an independent demand record.
+pub(super) type StatementSites<'body, 'visit> = dyn FnMut(usize, &'body Statement, &[ClosureBranch]) -> bool + 'visit;
 
 /// A reached statement's original lexical address and the loops that can lend its text checkpoints.
 #[derive(Clone, Copy)]
@@ -43,9 +43,9 @@ pub(super) fn visit_block<'a>(
     use incan_semantics_core::body_ir::{AssertionKind, HelperOp, Rvalue, StatementKind, TryErrorRouting};
 
     for (position, statement) in statements.iter().enumerate() {
-        if let Some(sites) = reached.as_deref_mut() {
-            (sites.visit)(position, statement, &sites.branches);
-        }
+        let scoped_evaluator = reached
+            .as_deref_mut()
+            .is_some_and(|sites| (sites.visit)(position, statement, &sites.branches));
         match &statement.kind {
             StatementKind::Call {
                 callee: Callee::CheckedForeign(_),
@@ -148,7 +148,9 @@ pub(super) fn visit_block<'a>(
                         Some(reached_statement(position, inside_unsafe, reached.as_deref())),
                     );
                 }
-                visit_evaluator_inputs(frame, &body.stmts, visit);
+                if !scoped_evaluator {
+                    visit_evaluator_inputs(frame, &body.stmts, visit);
+                }
             }
             StatementKind::Assign {
                 rvalue: Rvalue::Match { arms, .. },

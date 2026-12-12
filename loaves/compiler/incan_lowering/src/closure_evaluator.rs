@@ -13,7 +13,7 @@ use crate::helper_sites::HelperSite;
 use crate::partial_callables::with_supplied_flags;
 use crate::statements::is_owned_callable;
 use crate::static_field_writer::StaticFieldWriter;
-use crate::static_guards::GuardedCollectionSignature;
+use crate::static_guards::GuardedReadSignature;
 use crate::static_projection_forwarder::StaticProjectionForwarder;
 
 /// A checked helper header whose executable is produced with its enclosing frame.
@@ -24,7 +24,7 @@ pub(crate) enum LiftedDeclaration {
     PointerForwarder(PointerForwarder),
     StaticProjection(StaticProjectionForwarder),
     StaticFieldWriter(StaticFieldWriter),
-    StaticCollectionRead(GuardedCollectionSignature),
+    StaticCollectionRead(GuardedReadSignature),
 }
 
 impl LiftedDeclaration {
@@ -38,6 +38,7 @@ impl LiftedDeclaration {
         file: &str,
         line_starts: &[i64],
         native_effects: Vec<Callee>,
+        rust_items: Vec<String>,
     ) -> Result<(Vec<Self>, PlanType), String> {
         let mut signature = callable_signature(target)?;
         let borrowing = captures.iter().any(crate::closures::borrowed_capture);
@@ -54,6 +55,7 @@ impl LiftedDeclaration {
         let span = indexed_location(line_starts, &HirSourceSpan::new(site.start, site.start), file);
         let mut evaluator = ClosureEvaluator::checked(&name, captures, &signature, &site.defaults, &span)?;
         evaluator.native_effects = native_effects;
+        evaluator.rust_items = rust_items;
         let mut declarations = vec![Self::Evaluator(evaluator)];
         let carrier = if !captures.is_empty() || is_owned_callable(target) {
             closure_arguments(&signature)?;
@@ -161,6 +163,7 @@ pub(crate) struct ClosureEvaluator {
     result: PlanType,
     span: SourceSpan,
     native_effects: Vec<Callee>,
+    rust_items: Vec<String>,
 }
 
 impl ClosureEvaluator {
@@ -195,6 +198,7 @@ impl ClosureEvaluator {
             result: result.clone(),
             span: span.clone(),
             native_effects: Vec::new(),
+            rust_items: Vec::new(),
         })
     }
 
@@ -213,7 +217,7 @@ impl ClosureEvaluator {
             retained_result_source: -1,
             injected_call: None,
             native_effects: &self.native_effects,
-            rust_items: &[],
+            rust_items: &self.rust_items,
             future_callee: None,
         }
     }

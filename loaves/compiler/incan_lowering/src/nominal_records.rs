@@ -478,6 +478,15 @@ impl RecordedLayouts {
         self.nominal_record(body, &crate::nominal_frames::model_default_owner(body, slot))
     }
 
+    /// Select a lifted evaluator's demands from the same authenticated namespace as its parent.
+    pub(crate) fn namespace_evaluator(
+        &self,
+        body: &incan_semantics_core::body_ir::Body,
+        address: &str,
+    ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
+        self.nominal_record(body, address)
+    }
+
     /// Resolve a checked record from its module and exact address within the shared planning rows.
     fn nominal_record(
         &self,

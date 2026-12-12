@@ -21,15 +21,24 @@ use crate::types::primitive_type;
 #[derive(Default)]
 pub(crate) struct Projection {
     live: BTreeMap<usize, usize>,
+    separate_evaluator_demands: bool,
     pub(crate) closures: Vec<ClosureFrameFacts>,
     pub(crate) arguments: Vec<CallableArgumentFacts>,
 }
 
 impl Projection {
+    /// Keep executable role demands in independent namespace records.
+    pub(crate) fn for_namespace() -> Self {
+        Self {
+            separate_evaluator_demands: true,
+            ..Self::default()
+        }
+    }
+
     /// Keep a callable locally available until its checked destination changes or its value is dropped.
     pub(crate) fn observe(&mut self, owner: &Body, statement: &Statement, position: usize, branches: &[ClosureBranch]) {
         if !branches.is_empty() {
-            if let Some(closure) = project(owner, statement, position, branches) {
+            if let Some(closure) = project(owner, statement, position, branches, self.separate_evaluator_demands) {
                 self.closures.push(closure);
             }
             return;
@@ -45,7 +54,7 @@ impl Projection {
                 if let Some(local) = place.local_id() {
                     self.live.remove(&local.index());
                 }
-                if let Some(closure) = project(owner, statement, position, branches) {
+                if let Some(closure) = project(owner, statement, position, branches, self.separate_evaluator_demands) {
                     self.live.insert(closure.destination, position);
                     self.closures.push(closure);
                 } else if let Some((destination, source)) = whole_slot(place).zip(moved) {
@@ -126,6 +135,7 @@ fn project(
     statement: &Statement,
     position: usize,
     branches: &[ClosureBranch],
+    separate_evaluator_demands: bool,
 ) -> Option<ClosureFrameFacts> {
     let StatementKind::Assign {
         place,
@@ -188,7 +198,11 @@ fn project(
         consumes: body.consumes_environment,
         send: body.native_storage.as_ref().is_some_and(|storage| storage.send),
         sync: body.native_storage.as_ref().is_some_and(|storage| storage.sync),
-        formats: crate::nominal_frames::closure_format_uses(owner, &body.stmts),
+        formats: if separate_evaluator_demands {
+            Vec::new()
+        } else {
+            crate::nominal_frames::closure_format_uses(owner, &body.stmts)
+        },
     };
     Some(closure)
 }

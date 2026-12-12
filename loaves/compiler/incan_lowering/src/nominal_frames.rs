@@ -11,9 +11,8 @@ use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
 use internal_models_native::namespace_nominal_records::{
-    CheckedTextInput, CloneCallFacts, ClosureBranch, CollectionCallFacts, CollectionCallKind, FrameFormatFacts,
-    FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, NativeCallFacts, NominalFrameFacts, OwnedCloneFacts,
-    StaticMethodFacts,
+    CheckedTextInput, CloneCallFacts, CollectionCallFacts, CollectionCallKind, FrameFormatFacts, FrameMemberRead,
+    FrameMemberReceiver, FrameStorageFacts, NativeCallFacts, NominalFrameFacts, OwnedCloneFacts, StaticMethodFacts,
 };
 
 use crate::frame_runtime::FrameRuntimeCall;
@@ -37,7 +36,7 @@ pub(crate) mod closure_frames;
 #[path = "nominal_frame_projection.rs"]
 mod projection;
 pub use projection::namespace_nominal_frames;
-pub(crate) use projection::{model_default_owner, project_model_default};
+pub(crate) use projection::{evaluator_owner, model_default_owner, project_model_default};
 
 /// The storage and selected-member inputs of a nominal frame. Closing a generic's types does not copy its statements.
 pub enum NominalFrame<'a> {

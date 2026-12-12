@@ -3,15 +3,18 @@
 use std::{collections::BTreeMap, convert::Infallible};
 
 use incan_semantics_core::CanonicalSymbolId;
-use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, Statement};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, Rvalue, Statement, StatementKind};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
-use internal_models_native::namespace_nominal_records::{ClosureBranch, ExternalUseOrder, NominalFrameFacts};
+use internal_models_native::namespace_nominal_records::{
+    ClosureBranch, ClosureFrameFacts, ExternalUseOrder, FrameDemandFacts, NominalFrameFacts, RuntimeCallFacts,
+};
 
 use super::{
     DeclaredFrameInput, FrameNativeUse, GenericCall, checked_native_use, closure_frames, member_read, native_call,
     records_nominal_frame, visit_declared_inputs,
 };
 use crate::frame_storage_inputs::{FrameStorageProjection, visit_frame_statements};
+use crate::helper_sites::HelperSite;
 
 /// Keep one positioned source fact per unambiguous owner above the executable frame's statement boundary.
 pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts> {
@@ -33,20 +36,22 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 .or_insert(Some(body));
         }
     }
-    let mut facts = owners
-        .into_iter()
-        .filter_map(|(owner, body)| {
-            let body = body?;
-            project_frame(
-                module,
-                &declarations,
-                body,
-                &body.block.stmts,
-                owner.into_owned(),
-                body.is_generator(),
-            )
-        })
-        .collect::<Vec<_>>();
+    let mut facts = Vec::new();
+    for (owner, body) in owners {
+        let Some(body) = body else { continue };
+        if let Some(frame) = project_frame(
+            module,
+            &declarations,
+            body,
+            &body.block.stmts,
+            owner.into_owned(),
+            body.is_generator(),
+            &mut facts,
+            false,
+        ) {
+            facts.push(frame);
+        }
+    }
     for model in &module.nominal_declarations {
         if let Some(body) = model.field_default_body.as_deref()
             && records_nominal_frame(body)
@@ -59,6 +64,8 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                         body,
                         &computation.stmts,
                         model_default_owner(body, slot),
+                        false,
+                        &mut facts,
                         false,
                     )
                 {
@@ -99,50 +106,40 @@ pub(crate) fn project_model_default(
         &computation.stmts,
         model_default_owner(body, slot),
         false,
+        &mut Vec::new(),
+        false,
+    )
+}
+
+/// Identify one evaluator declaration inside the authored frame's checked lexical tree.
+pub(crate) fn evaluator_owner(parent: &str, site: &ClosureFrameFacts) -> String {
+    format!(
+        "{parent}/evaluator{}",
+        HelperSite::closure_suffix(&site.branches, site.statement)
     )
 }
 
 /// Retain declaration inputs from the selected statement sequence and its own checked local storage.
-fn project_frame(
+fn project_frame<'body>(
     module: &BodyIrModule,
-    declarations: &BTreeMap<&CanonicalSymbolId, Option<&Body>>,
-    body: &Body,
-    statements: &[Statement],
+    declarations: &BTreeMap<&CanonicalSymbolId, Option<&'body Body>>,
+    body: &'body Body,
+    statements: &'body [Statement],
     owner: String,
     generator: bool,
+    evaluators: &mut Vec<NominalFrameFacts>,
+    nested: bool,
 ) -> Option<NominalFrameFacts> {
     let mut generic_calls = Vec::new();
-    let mut member_reads = Vec::new();
-    let mut runtime_calls = Vec::new();
-    let mut foreign_calls = Vec::new();
-    let mut field_tables = Vec::new();
-    let mut native_calls = Vec::new();
-    let mut collection_calls = Vec::new();
-    let mut clone_calls = Vec::new();
-    let mut formats = Vec::new();
-    let mut owned_clones = Vec::new();
-    let mut static_accesses = Vec::new();
-    let mut static_writes = Vec::new();
-    let mut static_collections = Vec::new();
-    let mut static_methods = Vec::new();
-    let mut rust_items = Vec::new();
-    let mut external_order = Vec::new();
-    let mut last_external_start = None;
-    let mut nonlexical_external_order = false;
-    let mut order_external = |order, start| {
-        if last_external_start.is_some_and(|last| last > start) {
-            nonlexical_external_order = true;
-        }
-        last_external_start = Some(start);
-        external_order.push(order);
-    };
-    let mut callables = closure_frames::Projection::default();
+    let mut projection = DemandProjection::default();
+    let mut callables = closure_frames::Projection::for_namespace();
+    let mut scopes = Vec::new();
     let mut storage = FrameStorageProjection::default();
     let mut project_statement = |statement: &incan_semantics_core::body_ir::Statement| {
         storage.observe(body, statement);
         if let incan_semantics_core::body_ir::StatementKind::Call { callee, args, .. } = &statement.kind {
             if let Some(read) = member_read(callee, args) {
-                member_reads.push(read);
+                projection.facts.members.push(read);
             }
             if let Some(call) = GenericCall::from_callee(callee) {
                 generic_calls.push(call.record());
@@ -152,10 +149,21 @@ fn project_frame(
     };
     let _ = visit_frame_statements(statements, &mut project_statement);
     let storage = storage.finish();
-    let mut visit_statement = |position, statement: &Statement, branches: &[ClosureBranch]| {
+    let mut visit_statement = |position, statement: &'body Statement, branches: &[ClosureBranch]| {
         if !generator && !body.is_async {
+            let previous = callables.closures.len();
             callables.observe(body, statement, position, branches);
+            if let Some(site) = callables.closures.get(previous)
+                && let StatementKind::Assign {
+                    rvalue: Rvalue::Closure { body: closure, .. },
+                    ..
+                } = &statement.kind
+            {
+                scopes.push((evaluator_owner(&owner, site), closure.stmts.as_slice()));
+                return true;
+            }
         }
+        false
     };
     visit_declared_inputs(
         |identity| declarations.get(identity).copied().flatten(),
@@ -163,57 +171,105 @@ fn project_frame(
         Some(generator),
         &storage,
         Some(&module.static_declarations),
-        |input, start| match input {
+        |input, start| projection.observe(body, input, start),
+        Some(&mut visit_statement),
+    );
+    for (address, statements) in scopes {
+        if let Some(mut evaluator) =
+            project_frame(module, declarations, body, statements, address, false, evaluators, true)
+        {
+            generic_calls.append(&mut evaluator.generic_calls);
+            projection.facts.members.append(&mut evaluator.demands.members);
+            evaluators.push(evaluator);
+        }
+    }
+    let mut demands = projection.finish();
+    demands.generator = generator;
+    if !nested {
+        demands.receiver_aliases = crate::class_inheritance::receiver_alias_edges(body);
+        demands.carriers = crate::carrier_reads::record_carrier_reads(body, &storage.taking);
+    }
+    demands.closures = callables.closures;
+    demands.callable_arguments = callables.arguments;
+    demands.storage = storage;
+    Some(NominalFrameFacts {
+        owner,
+        canonical: body.canonical.clone()?,
+        local_count: body.locals.len(),
+        generic_calls,
+        demands,
+    })
+}
+
+/// The independently retained effects and the order in which the checker selected them.
+#[derive(Default)]
+struct DemandProjection {
+    facts: FrameDemandFacts,
+    last_external: Option<usize>,
+    nonlexical: bool,
+}
+
+impl DemandProjection {
+    /// Record the merge order of linkage and native effects across source operands.
+    fn ordered(&mut self, order: ExternalUseOrder, start: usize) {
+        self.nonlexical |= self.last_external.is_some_and(|last| last > start);
+        self.last_external = Some(start);
+        self.facts.external_order.push(order);
+    }
+
+    /// Retain the checked declaration associated with one reached executable operation.
+    fn observe(&mut self, body: &Body, input: DeclaredFrameInput<'_>, start: usize) {
+        match input {
             DeclaredFrameInput::Runtime(path) | DeclaredFrameInput::TypedRuntime(path, _) => {
                 let local = match input {
                     DeclaredFrameInput::TypedRuntime(_, local) => Some(local),
                     _ => None,
                 };
-                runtime_calls.push(internal_models_native::namespace_nominal_records::RuntimeCallFacts {
+                self.facts.runtime_calls.push(RuntimeCallFacts {
                     path: path.to_owned(),
                     start,
                     local,
                 });
-                order_external(ExternalUseOrder::Runtime, start);
+                self.ordered(ExternalUseOrder::Runtime, start);
             }
             DeclaredFrameInput::Collection(call) => {
-                collection_calls.push(call);
-                order_external(ExternalUseOrder::Collection, start);
+                self.facts.collection_calls.push(call);
+                self.ordered(ExternalUseOrder::Collection, start);
             }
             DeclaredFrameInput::Clone(call) => {
                 if !call.projection.is_empty() {
-                    order_external(ExternalUseOrder::ProjectedClone, start);
+                    self.ordered(ExternalUseOrder::ProjectedClone, start);
                 }
-                clone_calls.push(call);
+                self.facts.clone_calls.push(call);
             }
-            DeclaredFrameInput::Format(format) => formats.push(format),
+            DeclaredFrameInput::Format(format) => self.facts.formats.push(format),
             DeclaredFrameInput::OwnedClone(clone) => {
-                order_external(ExternalUseOrder::OwnedClone, start);
-                owned_clones.push(clone);
+                self.ordered(ExternalUseOrder::OwnedClone, start);
+                self.facts.owned_clones.push(clone);
             }
-            DeclaredFrameInput::StaticMethod(call) => static_methods.push(call),
-            DeclaredFrameInput::StaticAccess(access) => static_accesses.push(access),
+            DeclaredFrameInput::StaticMethod(call) => self.facts.static_methods.push(call),
+            DeclaredFrameInput::StaticAccess(access) => self.facts.static_accesses.push(access),
             DeclaredFrameInput::StaticWrite(write) => {
-                order_external(ExternalUseOrder::StaticWrite, start);
-                static_writes.push(write);
+                self.ordered(ExternalUseOrder::StaticWrite, start);
+                self.facts.static_writes.push(write);
             }
             DeclaredFrameInput::StaticCollectionRead(read) => {
-                order_external(ExternalUseOrder::StaticCollectionRead, start);
-                static_collections.push(read);
+                self.ordered(ExternalUseOrder::StaticCollectionRead, start);
+                self.facts.static_collections.push(read);
             }
             DeclaredFrameInput::RustItem(path) => {
-                if !rust_items.iter().any(|item| item == path) {
-                    rust_items.push(path.to_owned());
+                if !self.facts.rust_items.iter().any(|item| item == path) {
+                    self.facts.rust_items.push(path.to_owned());
                 }
             }
             DeclaredFrameInput::SelectedCall(call) => {
-                order_external(ExternalUseOrder::Native, start);
-                native_calls.push(call);
+                self.ordered(ExternalUseOrder::Native, start);
+                self.facts.native_calls.push(call);
             }
             DeclaredFrameInput::Call(callee, args, destination) => {
                 match checked_native_use(callee, args) {
-                    Some(FrameNativeUse::Foreign(target)) => foreign_calls.push((target.clone(), start)),
-                    Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), start)),
+                    Some(FrameNativeUse::Foreign(target)) => self.facts.foreign_calls.push((target.clone(), start)),
+                    Some(FrameNativeUse::FieldTable(target)) => self.facts.field_tables.push((target.clone(), start)),
                     Some(
                         FrameNativeUse::Clone(_)
                         | FrameNativeUse::Format(_)
@@ -223,49 +279,25 @@ fn project_frame(
                     | None => {}
                 }
                 if let Some(call) = native_call(body, callee, args, destination, start) {
-                    native_calls.push(call);
-                    order_external(ExternalUseOrder::Native, start);
+                    self.facts.native_calls.push(call);
+                    self.ordered(ExternalUseOrder::Native, start);
                 }
             }
-        },
-        Some(&mut visit_statement),
-    );
-    if collection_calls.is_empty()
-        && owned_clones.is_empty()
-        && static_writes.is_empty()
-        && static_collections.is_empty()
-        && clone_calls.iter().all(|call| call.projection.is_empty())
-        && !nonlexical_external_order
-    {
-        external_order.clear();
+        }
     }
-    Some(NominalFrameFacts {
-        owner,
-        canonical: body.canonical.clone()?,
-        local_count: body.locals.len(),
-        generic_calls,
-        demands: internal_models_native::namespace_nominal_records::FrameDemandFacts {
-            generator,
-            receiver_aliases: crate::class_inheritance::receiver_alias_edges(body),
-            carriers: crate::carrier_reads::record_carrier_reads(body, &storage.taking),
-            members: member_reads,
-            runtime_calls,
-            foreign_calls,
-            field_tables,
-            closures: callables.closures,
-            callable_arguments: callables.arguments,
-            native_calls,
-            collection_calls,
-            clone_calls,
-            formats,
-            owned_clones,
-            static_methods,
-            static_accesses,
-            static_writes,
-            static_collections,
-            rust_items,
-            external_order,
-            storage,
-        },
-    })
+
+    /// Keep a merge row only when source offsets and declaration families cannot recover the order.
+    fn finish(mut self) -> FrameDemandFacts {
+        let facts = &mut self.facts;
+        if facts.collection_calls.is_empty()
+            && facts.owned_clones.is_empty()
+            && facts.static_writes.is_empty()
+            && facts.static_collections.is_empty()
+            && facts.clone_calls.iter().all(|call| call.projection.is_empty())
+            && !self.nonlexical
+        {
+            facts.external_order.clear();
+        }
+        self.facts
+    }
 }
