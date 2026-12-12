@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use incan_driver::loaf_publication::StagedLoafPublication;
 use incan_driver::unit::{ToolchainAccess, UnitKind};
@@ -25,6 +26,7 @@ use sha2::{Digest, Sha256};
 
 use crate::identity::DriverIdentity;
 use crate::library_exports::LibraryFacade;
+use crate::native_macro_reach::NativeMacroReach;
 use crate::native_plan_report::PlanDigest;
 use crate::native_timing::Timing;
 use crate::plan::Plan;
@@ -55,6 +57,10 @@ pub(crate) struct RustcHandoff<NativePlan = Plan> {
     pub(crate) plan: NativePlan,
     pub(crate) crate_name: String,
     pub(crate) output: PathBuf,
+    /// The consuming Loaf owns external policy and any extra declared inputs.
+    pub(crate) project_root: PathBuf,
+    /// The authored files whose spans the native compiler reads when the current request has no captured copy.
+    pub(crate) source_paths: Vec<String>,
     pub(crate) sysroot: PathBuf,
     pub(crate) externs: Vec<(String, PathBuf)>,
     pub(crate) dependency_search_paths: Vec<PathBuf>,
@@ -64,7 +70,8 @@ pub(crate) struct RustcHandoff<NativePlan = Plan> {
     pub(crate) installed: crate::native_shared::InstalledNative,
     pub(crate) kind: UnitKind,
     pub(crate) overflow_checks: bool,
-    pub(crate) library_facades: Vec<LibraryFacade>,
+    #[serde(with = "shared_value")]
+    pub(crate) library_facades: Arc<Vec<LibraryFacade>>,
     pub(crate) plan_record_report: Option<PathBuf>,
     pub(crate) plan_record_products: Option<PlanRecordProducts>,
     /// A test unit's collected tests, written beside the executable once it links.
@@ -83,6 +90,32 @@ pub(crate) struct RustcHandoff<NativePlan = Plan> {
     /// Fingerprints already settled by lowering. A fresh process authenticates the staged notes instead.
     #[serde(skip)]
     pub(crate) compact_definitions: Option<Vec<incan_mir_plan_native::AdmittedDefinition>>,
+    /// The pre-expansion compiler's native reach. Only the selected process may handle this packet.
+    #[serde(skip)]
+    pub(crate) macro_reach: Option<NativeMacroReach>,
+    /// Exact immutable carriers named in the worker's read grant.
+    #[serde(skip)]
+    pub(crate) admitted_carriers: Option<Vec<(String, PathBuf)>>,
+}
+
+/// Share the facade table during local compilation and write its ordinary value when handing it off.
+mod shared_value {
+    use super::{Arc, Deserialize, Serialize};
+
+    /// Encode the shared value directly without cloning its contents.
+    pub(super) fn serialize<T: Serialize, S: serde::Serializer>(
+        value: &Arc<T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.as_ref().serialize(serializer)
+    }
+
+    /// Restore one owned value for the native invocation.
+    pub(super) fn deserialize<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<T>, D::Error> {
+        T::deserialize(deserializer).map(Arc::new)
+    }
 }
 
 /// The handoff file is the last frontend reader of each executable frame. Serialize the same ordered
@@ -114,7 +147,11 @@ impl Serialize for WrittenFrames {
 
 impl RustcHandoff {
     /// Run rustc, then write the test report and publish the Loaf; native-boundary failures remain retryable.
-    pub(crate) fn compile(mut self, identity: &DriverIdentity) -> Result<(), Box<dyn std::error::Error>> {
+    pub(crate) fn compile(
+        mut self,
+        identity: &DriverIdentity,
+        contained: bool,
+    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let native = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::native_compile", input = %self.output.display(), functions = self.plan.functions.len()).entered();
         let compact = {
             let _admission =
@@ -127,34 +164,58 @@ impl RustcHandoff {
             .plan_record_products
             .as_ref()
             .map(|products| products.root.join(crate::adapter::PREDECESSOR_LOCATOR));
-        crate::adapter::compile(
-            self.plan,
-            &self.crate_name,
-            &self.output,
+        let admitted_objects = self.admitted_carriers.as_ref().and_then(|_| {
+            previous_link
+                .as_ref()
+                .and_then(|locator| locator.parent()?.parent())
+                .map(|inputs| inputs.join("objects"))
+        });
+        let mut plan = None;
+        let mut handoff = self.map_plan(|value| plan = Some(value));
+        let defer = crate::adapter::compile(
+            plan.ok_or("native handoff has no plan")?,
+            &handoff.crate_name,
+            &handoff.output,
             identity,
-            &self.externs,
-            &self.dependency_search_paths,
-            &self.rustc_args,
-            &self.access,
-            self.shared_store.as_deref(),
-            &self.installed,
-            self.kind,
-            self.overflow_checks,
-            self.library_facades,
-            self.plan_record_report.as_deref(),
+            &handoff.externs,
+            &handoff.dependency_search_paths,
+            &handoff.rustc_args,
+            &handoff.access,
+            handoff.shared_store.as_deref(),
+            &handoff.installed,
+            handoff.kind,
+            handoff.overflow_checks,
+            Arc::clone(&handoff.library_facades),
+            handoff.plan_record_report.as_deref(),
             compact,
             previous_link.as_deref(),
-            self.captured_sources,
-            self.captured_texts,
+            handoff.captured_sources.clone(),
+            std::mem::take(&mut handoff.captured_texts),
+            contained,
+            handoff.admitted_carriers.take(),
+            admitted_objects.as_deref(),
         )
         .map_err(|error| error.to_string())?;
         drop(native);
-        if let Some(tests) = self.tests {
-            std::fs::write(self.output.with_extension("tests.json"), tests)?;
+        if let Some((reach, plan)) = defer {
+            handoff.macro_reach = Some(reach);
+            return Ok(Some(handoff.map_plan(|()| plan)));
         }
-        if let Some(publication) = self.publication {
-            let directory = self.output.parent().ok_or("library output has no directory")?;
+        if let Some(tests) = handoff.tests {
+            std::fs::write(handoff.output.with_extension("tests.json"), tests)?;
+        }
+        if let Some(publication) = handoff.publication {
+            let directory = handoff.output.parent().ok_or("library output has no directory")?;
             publication.publish(directory).map_err(|error| error.to_string())?;
+        }
+        Ok(None)
+    }
+
+    /// Own the transferred publication in this placement's output directory before native compilation begins.
+    fn adopt_publication(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(publication) = &mut self.publication {
+            let directory = self.output.parent().ok_or("library output has no directory")?;
+            publication.adopt(directory)?;
         }
         Ok(())
     }
@@ -217,7 +278,11 @@ impl RustcHandoff {
 
     /// Write the handoff beside its output, encoded straight into the file without a whole-plan buffer, and return
     /// its path for the caller that runs it.
-    pub(crate) fn hand_off(mut self, timing: &mut Timing) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    pub(crate) fn hand_off(
+        mut self,
+        identity: &DriverIdentity,
+        timing: &mut Timing,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let _span = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::write_rustc_handoff",
         )
@@ -225,9 +290,15 @@ impl RustcHandoff {
         self.captured_texts.clear();
         self.checked_sources = crate::spans::checked_texts()?;
         let path = self.output.with_extension("rustc-handoff");
+        let carrier_request = self.macro_carrier_request(identity)?;
         let mut handoff = self.into_writer();
-        let written = if timing.observes_handoff() {
-            write_with_proof(&handoff, &path).map(|proof| handoff.record_packet("writer", &path, proof))
+        let written = if timing.observes_handoff() || handoff.macro_reach.is_some() {
+            write_with_proof(&handoff, &path).and_then(|proof| {
+                if timing.observes_handoff() {
+                    handoff.record_packet("writer", &path, proof);
+                }
+                handoff.write_macro_selection(&path, proof.1, carrier_request)
+            })
         } else {
             write(&handoff, &path)
         };
@@ -245,6 +316,37 @@ impl RustcHandoff {
         Ok(path)
     }
 
+    /// Select governed carrier inputs before the native handoff writer consumes the executable frames.
+    fn macro_carrier_request(
+        &self,
+        identity: &DriverIdentity,
+    ) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
+        if self.macro_reach.is_none() {
+            return Ok(None);
+        }
+        let carrier_request = self.shared_store.as_deref().map(|store| {
+            crate::native_shared::governed::for_program(
+                crate::native_crates::native_roots(&self.plan),
+                self.kind == UnitKind::Test,
+                &self.externs,
+                &self.dependency_search_paths,
+                &self.installed,
+                store,
+                &self.sysroot,
+            )
+        });
+        let carrier_selection = carrier_request
+            .as_ref()
+            .map(|request| request.select(identity))
+            .transpose()?;
+        let carrier_request = carrier_request.filter(|_| {
+            carrier_selection
+                .as_ref()
+                .is_some_and(crate::native_shared::governed::Selection::needs_producer)
+        });
+        Ok(Some(serde_json::json!([carrier_request, carrier_selection])))
+    }
+
     /// Transfer the Plan's executable readers to a consuming writer with the same wire order.
     fn into_writer(self) -> RustcHandoff<Plan<WrittenFrames>> {
         self.map_plan(|plan| plan.map_functions(WrittenFrames::new))
@@ -258,6 +360,8 @@ impl<NativePlan> RustcHandoff<NativePlan> {
             plan: map(self.plan),
             crate_name: self.crate_name,
             output: self.output,
+            project_root: self.project_root,
+            source_paths: self.source_paths,
             sysroot: self.sysroot,
             externs: self.externs,
             dependency_search_paths: self.dependency_search_paths,
@@ -276,7 +380,52 @@ impl<NativePlan> RustcHandoff<NativePlan> {
             captured_sources: self.captured_sources,
             captured_texts: self.captured_texts,
             compact_definitions: self.compact_definitions,
+            macro_reach: self.macro_reach,
+            admitted_carriers: self.admitted_carriers,
         }
+    }
+
+    /// Bind the native reach to the original packet bytes.
+    fn write_macro_selection(
+        &self,
+        packet: &Path,
+        digest: [u8; 32],
+        carriers: Option<serde_json::Value>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(reach) = &self.macro_reach else {
+            return Ok(());
+        };
+        let carriers = carriers.ok_or("native handoff has no governed carrier selection")?;
+        let carrier_request = &carriers[0];
+        let carrier_selection = &carriers[1];
+        let records = self.plan_record_products.as_ref().map(|product| &product.root);
+        let receipt = serde_json::json!({
+            "schema": "incan.oven.native-macro-reach/1",
+            "carrier_request": carrier_request,
+            "carrier_selection": carrier_selection,
+            "packet_digest": hex::encode(digest),
+            "artifacts": reach.artifacts,
+            "macros": reach.macros,
+            "output": self.output,
+            "unit": self.crate_name,
+            "project_root": self.project_root,
+            "source_paths": self.source_paths,
+            "captured_sources": self.captured_sources,
+            "plan_record_report": self.plan_record_report,
+            "plan_record_products": records,
+            "shared_store": self.shared_store,
+            "carrier_store": self.installed.store,
+            "link_tools": self.installed.tools,
+            "rustc_args": self.rustc_args,
+            "library": self.kind == UnitKind::Library,
+            "publication_stage": self.publication.as_ref().map(StagedLoafPublication::directory_name),
+        });
+        let path = packet.with_extension("rustc-macro-reach");
+        let parent = path.parent().ok_or("native handoff receipt has no parent directory")?;
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&mut staged, &receipt)?;
+        staged.persist(path)?;
+        Ok(())
     }
 
     /// Record the original packet identity with the expectation and settled outcome carried by its bytes.
@@ -299,32 +448,173 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
     let [path] = arguments else {
         return Err("usage: incan-rustc-driver --rustc-handoff PATH".into());
     };
+    compile_packet(Path::new(path), None)
+}
+
+/// Compile through an inherited request stream. One owner holds the exchange directory and supplies exactly one
+/// packet per turn. The OS grants this process the same filesystem and execution authority for its whole lifetime.
+#[cfg(unix)]
+pub(crate) fn serve_worker(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, stdin, stdout};
+
+    let [directory, sysroot, options @ ..] = arguments else {
+        return Err("usage: incan-rustc-driver --rustc-handoff-worker EXCHANGE SYSROOT [LINK OPTIONS]".into());
+    };
+    let exchange = std::fs::canonicalize(directory)?;
+    let identity = crate::identity::verify(Path::new(sysroot))?;
+    let packet = exchange.join("in/request.rustc-handoff");
+    let output = exchange.join("out/compiler.stdout");
+    let errors = exchange.join("out/compiler.stderr");
+    writeln!(stdout(), "incan.rustc-handoff-worker/1")?;
+    stdout().flush()?;
+    for request in stdin().lock().lines() {
+        if request? != "compile" {
+            return Err("invalid native compiler worker request".into());
+        }
+        let console = crate::worker::console::Capture::open_current(&output, &errors)?;
+        let result = compile_packet(&packet, Some((&identity, &exchange, options)));
+        let status = match result {
+            Ok(()) => 0,
+            Err(error) => crate::report(error.as_ref()),
+        };
+        console.restore()?;
+        if status != 0 {
+            crate::adapter::recover();
+        }
+        crate::spans::retain_checked_sources(&[])?;
+        incan_platform_clock::release_free_heap();
+        writeln!(stdout(), "{status}")?;
+        stdout().flush()?;
+    }
+    Ok(())
+}
+
+/// Validate the handoff's own sysroot or require it to match the worker's already authenticated identity.
+fn compile_packet(
+    path: &Path,
+    expected: Option<(&DriverIdentity, &Path, &[String])>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut timing = Timing::requested();
-    let path = Path::new(path);
     let reading = tracing::trace_span!(
         target: "incan::invocation", "incan_rustc_driver::read_rustc_handoff",
     )
     .entered();
+    if expected.is_none() && path.with_extension("rustc-macro-reach").exists() {
+        return Err("this native handoff requires its selected macro compiler process".into());
+    }
     let encoded = std::fs::read(path)?;
     let mut handoff: RustcHandoff = postcard::from_bytes(&encoded)?;
     if timing.observes_handoff() {
         handoff.record_packet("reader", path, (encoded.len(), Sha256::digest(&encoded).into()));
     }
     drop(encoded);
-    let adopted = if let Some(publication) = &mut handoff.publication {
-        let directory = handoff.output.parent().ok_or("library output has no directory")?;
-        publication.adopt(directory).map_err(|error| error.to_string())
-    } else {
-        Ok(())
-    };
-    std::fs::remove_file(path)?;
-    adopted?;
     timing.mark("rustc_handoff_read");
-    crate::spans::retain_checked_sources(&handoff.checked_sources)?;
     drop(reading);
-    let identity = crate::identity::verify(&handoff.sysroot)?;
-    timing.mark("rustc_identity_verified");
-    handoff.compile(&identity)
+    match expected {
+        Some((identity, exchange, options)) => {
+            if handoff.sysroot.canonicalize()? != identity.sysroot {
+                return Err("native handoff names a different sysroot from its worker".into());
+            }
+            handoff.place_under_grant(exchange, options)?;
+            handoff.adopt_publication()?;
+            crate::spans::retain_checked_sources(&handoff.checked_sources)?;
+            handoff.compile(identity, true).map(|_| ())
+        }
+        None => {
+            let compile = || {
+                handoff.adopt_publication()?;
+                crate::spans::retain_checked_sources(&handoff.checked_sources)?;
+                let identity = crate::identity::verify(&handoff.sysroot)?;
+                timing.mark("rustc_identity_verified");
+                handoff
+                    .compile(&identity, false)
+                    .map(|deferred| deferred.map(|handoff| (handoff, identity)))
+            };
+            match compile() {
+                Ok(Some((mut deferred, identity))) => {
+                    let mut digest = PlanDigest::new(std::io::sink());
+                    std::io::copy(&mut File::open(path)?, &mut digest)?;
+                    deferred.write_macro_selection(path, digest.finish().1, &identity)?;
+                    if let Some(publication) = deferred.publication.take() {
+                        publication.transfer();
+                    }
+                    Ok(())
+                }
+                result => {
+                    std::fs::remove_file(path)?;
+                    result.map(|_| ())
+                }
+            }
+        }
+    }
+}
+
+impl RustcHandoff {
+    /// Use the owner's exchange paths for per-request files. All native compiler writes stay in its output tree.
+    fn place_under_grant(
+        &mut self,
+        exchange: &Path,
+        link_options: &[String],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let inputs = exchange.join("in");
+        let outputs = exchange.join("out");
+        if let Some(published) = self.shared_store.take() {
+            self.admitted_carriers = Some(serde_json::from_reader(File::open(
+                inputs.join("native-carriers.json"),
+            )?)?);
+            self.installed.store = None;
+            let prefix = outputs.join("cache/objects");
+            let destination = published.strip_prefix("/")?;
+            self.shared_store = Some(prefix.join(destination));
+            self.rustc_args.push(format!(
+                "-Clink-arg={}{}",
+                crate::adapter::stable_link::ADMITTED_OBJECTS_ARGUMENT,
+                inputs.join("objects").display(),
+            ));
+            if cfg!(target_os = "macos") {
+                self.rustc_args.push(format!(
+                    "-Clink-arg={}{}",
+                    crate::adapter::stable_link::DEBUG_MAP_PREFIX_ARGUMENT,
+                    prefix.display(),
+                ));
+            } else if cfg!(target_os = "linux") {
+                let linker = crate::adapter::development_linker()?;
+                let cc = self
+                    .installed
+                    .tools
+                    .first()
+                    .ok_or("governed development link has no selected C driver")?;
+                self.rustc_args.extend([
+                    format!("-Clinker={}", linker.display()),
+                    "-Clinker-flavor=gcc".into(),
+                    format!(
+                        "-Clink-arg={}{}",
+                        crate::adapter::stable_link::NATIVE_LINKER_ARGUMENT,
+                        cc.display()
+                    ),
+                    format!(
+                        "-Clink-arg={}{}",
+                        crate::adapter::stable_link::STORE_ARGUMENT,
+                        prefix.join(destination).display(),
+                    ),
+                ]);
+            }
+        }
+        self.output = outputs
+            .join("products")
+            .join(self.output.file_name().ok_or("native output has no file name")?);
+        if let Some(path) = &mut self.captured_sources {
+            *path = inputs.join("sources");
+        }
+        if let Some(products) = &mut self.plan_record_products {
+            products.root = inputs.join("records");
+        }
+        if let Some(report) = &mut self.plan_record_report {
+            *report = outputs.join("report");
+        }
+        self.rustc_args.extend_from_slice(link_options);
+        Ok(())
+    }
 }
 
 /// Encode the handoff into its file.
@@ -368,6 +658,8 @@ mod tests {
             plan: Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), span),
             crate_name: "handoff".into(),
             output: root.join("output"),
+            project_root: root.to_owned(),
+            source_paths: Vec::new(),
             sysroot: root.join("sysroot"),
             externs: Vec::new(),
             dependency_search_paths: Vec::new(),
@@ -377,7 +669,7 @@ mod tests {
             installed: Default::default(),
             kind: UnitKind::Program,
             overflow_checks: true,
-            library_facades: Vec::new(),
+            library_facades: std::sync::Arc::new(Vec::new()),
             plan_record_report: Some(root.join("report")),
             plan_record_products: Some(PlanRecordProducts {
                 root: root.join("products"),
@@ -390,6 +682,8 @@ mod tests {
             captured_sources: None,
             captured_texts: BTreeMap::new(),
             compact_definitions: None,
+            macro_reach: None,
+            admitted_carriers: None,
         }
     }
 
@@ -407,9 +701,9 @@ mod tests {
     #[test]
     fn native_handoff_refuses_a_replaced_named_plan_selection() -> Result<(), Box<dyn std::error::Error>> {
         // Incan's plan_module_authority authored the two graph generations from the same positioned probe page.
-        let selection_a = include_bytes!("../tests/fixtures/plan_module_selection/selection-a.crumb");
-        let selection_b = include_bytes!("../tests/fixtures/plan_module_selection/selection-b.crumb");
-        let positioned = include_bytes!("../tests/fixtures/plan_module_selection/70726f6265.incnmodule.positioned");
+        let selection_a = include_bytes!("fixtures/plan_module_selection/selection-a.crumb");
+        let selection_b = include_bytes!("fixtures/plan_module_selection/selection-b.crumb");
+        let positioned = include_bytes!("fixtures/plan_module_selection/70726f6265.incnmodule.positioned");
         let root = tempfile::tempdir()?;
         let products = root.path().join("products");
         std::fs::create_dir(&products)?;
@@ -462,9 +756,9 @@ mod tests {
     }
 
     const MODULE: &str = "probe";
-    const PAGE: &[u8] = include_bytes!("../tests/fixtures/plan_module_selection/70726f6265.incnmodule.positioned");
-    const SELECTION_A: &[u8] = include_bytes!("../tests/fixtures/plan_module_selection/selection-a.crumb");
-    const SELECTION_B: &[u8] = include_bytes!("../tests/fixtures/plan_module_selection/selection-b.crumb");
+    const PAGE: &[u8] = include_bytes!("fixtures/plan_module_selection/70726f6265.incnmodule.positioned");
+    const SELECTION_A: &[u8] = include_bytes!("fixtures/plan_module_selection/selection-a.crumb");
+    const SELECTION_B: &[u8] = include_bytes!("fixtures/plan_module_selection/selection-b.crumb");
     const PROFILE: &[u8] = b"a86e4d83e0cb13ca8ffccd67993a2ed8ce5a663c53893c0cc802dc181d3e79b6";
 
     struct Fixture {
@@ -762,11 +1056,11 @@ mod tests {
             if kind == UnitKind::Library {
                 resident.publication = Some(stage_probe_loaf(output.path())?);
             }
-            check("resident", resident.compile(identity))?;
+            check("resident", resident.compile(identity, false).map(|_| ()))?;
             if kind == UnitKind::Library {
                 handed.publication = Some(stage_probe_loaf(output.path())?);
             }
-            let packet = handed.hand_off(&mut crate::native_timing::Timing::requested())?;
+            let packet = handed.hand_off(identity, &mut crate::native_timing::Timing::requested())?;
             check("handoff", super::serve(&[packet.to_string_lossy().into_owned()]))?;
             assert!(!packet.exists(), "the detached entry did not consume its handoff");
         }
