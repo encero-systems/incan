@@ -6,7 +6,7 @@ from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
 from proc_identities import identity_row, linux_identity_rows
-from release_support import parse_process_identities, process_identities
+from release_processes import parse_process_identities, process_identities
 
 
 def test_a_stat_record_gives_its_group_and_start_time() -> Result[None, str]:
