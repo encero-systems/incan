@@ -3,8 +3,8 @@
 use super::{Cell, CheckedNamespaceError, Project, read_fields, restore_executable_module_value, to_atom, to_cell};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, SharedIdentities};
 use incan_semantics_core::executable_representation::{
-    EXECUTABLE_REPRESENTATION_VERSION, EncodedOwnerRepresentation, MAX_OWNER_COORDINATES, executable_owner_scopes,
-    executable_scope_directory,
+    EXECUTABLE_REPRESENTATION_VERSION, EncodedOwnerRepresentation, MAX_OWNER_COORDINATES, executable_scope_directory,
+    visit_executable_namespace_scopes,
 };
 use incan_semantics_core::{CompilerNodeId, encode_incan_symbol_identity};
 use internal_models::{NamespaceAtom, PreparedWireReader};
@@ -57,7 +57,7 @@ pub struct ExecutableScopeRecords {
     pub digests: Vec<Option<String>>,
     /// The original shared maps in the same first-use order as their wire digests.
     pub bindings: Vec<SharedIdentities>,
-    /// Scope slots for visible bodies, models, enums, aliases and decorator originals, in that order.
+    /// Scope slots for visible owners followed by their embedded initializer and default bodies.
     pub slots: Vec<usize>,
     /// Exact typed source-module records by complete value digest.
     pub values: BTreeMap<String, Vec<u8>>,
@@ -381,7 +381,7 @@ fn validate_scope_slots(scopes: &[Option<String>], slots: &[usize]) -> Result<()
     Ok(())
 }
 
-/// Share directory scopes across the outer bodies, decorator originals, models, enums and aliases of a namespace.
+/// Publish each distinct scope once for the namespace, including the executable bodies nested in declarations.
 pub fn encode_graph_executable_namespace(
     source: &str,
     module: &mut BodyIrModule,
@@ -390,9 +390,10 @@ pub fn encode_graph_executable_namespace(
 ) -> Result<Vec<u8>, CheckedNamespaceError> {
     validate_scope_slots(scopes, slots).map_err(CheckedNamespaceError::Invalid)?;
     let empty = SharedIdentities::default();
-    let original: Vec<_> = executable_owner_scopes(module)
-        .map(|scope| std::mem::replace(scope, Arc::clone(&empty)))
-        .collect();
+    let mut original = Vec::with_capacity(slots.len());
+    visit_executable_namespace_scopes(module, |scope| {
+        original.push(std::mem::replace(scope, Arc::clone(&empty)));
+    });
     let valid = !source.is_empty()
         && original.len() == slots.len()
         && original
@@ -400,9 +401,12 @@ pub fn encode_graph_executable_namespace(
             .zip(slots)
             .all(|(scope, slot)| scopes[*slot].is_some() != scope.is_empty());
     let body = valid.then(|| module.project());
-    for (scope, original) in executable_owner_scopes(module).zip(original) {
-        *scope = original;
-    }
+    let mut original = original.into_iter();
+    visit_executable_namespace_scopes(module, |scope| {
+        if let Some(saved) = original.next() {
+            *scope = saved;
+        }
+    });
     let body = body.ok_or_else(|| {
         CheckedNamespaceError::Invalid("executable namespace scope directory does not cover its exact owners".into())
     })?;
@@ -484,9 +488,11 @@ pub fn restore_graph_executable_namespace<E: From<CheckedNamespaceError>>(
             None => Ok(SharedIdentities::default()),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    for (scope, slot) in executable_owner_scopes(&mut module).zip(slots) {
-        *scope = Arc::clone(&maps[slot]);
-    }
+    let mut position = 0;
+    visit_executable_namespace_scopes(&mut module, |scope| {
+        *scope = Arc::clone(&maps[slots[position]]);
+        position += 1;
+    });
     Ok(module)
 }
 
@@ -512,9 +518,13 @@ fn restore_namespace_directory(
     let scopes = Vec::<Option<String>>::restore(scopes).map_err(restore)?;
     let slots = Vec::<usize>::restore(slots).map_err(restore)?;
     validate_scope_slots(&scopes, &slots).map_err(CheckedNamespaceError::Invalid)?;
-    if executable_owner_scopes(&mut module).count() != slots.len()
-        || executable_owner_scopes(&mut module).any(|scope| !scope.is_empty())
-    {
+    let mut owners = 0;
+    let mut has_inline_scope = false;
+    visit_executable_namespace_scopes(&mut module, |scope| {
+        owners += 1;
+        has_inline_scope |= !scope.is_empty();
+    });
+    if owners != slots.len() || has_inline_scope {
         return Err(CheckedNamespaceError::Invalid(
             "executable namespace has conflicting scope ownership".into(),
         ));

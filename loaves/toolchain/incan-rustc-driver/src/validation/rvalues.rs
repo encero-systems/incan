@@ -106,6 +106,7 @@ fn closure_receiver(plan: &Plan, function: &Function, value: &Place) -> Result<S
         Scalar::Closure(signature) => Ok(Scalar::ClosureRef(signature)),
         Scalar::BorrowingClosure(signature) => Ok(Scalar::BorrowingClosureRef(signature)),
         Scalar::ExclusiveClosure(signature) => Ok(Scalar::ExclusiveClosureRef(signature)),
+        Scalar::LendingClosure(signature) => Ok(Scalar::LendingClosureRef(signature)),
         _ => Err(invalid(
             function,
             "callable-object borrow requires an owned closure payload",
@@ -445,8 +446,8 @@ pub(super) fn pointer_cast_result(
     Ok(scalar(target))
 }
 
-/// Admit a trait-object conversion only from the operand's own reference type to an object reference of the same
-/// mutability. Whether the referent implements the object is rustc's to prove when it builds the conversion.
+/// Admit reference conversions with unchanged access and owned conversions that transfer a callable's storage.
+/// Rustc proves the complete trait obligation before building the conversion.
 pub(super) fn trait_object_result(
     plan: &Plan,
     function: &Function,
@@ -466,12 +467,18 @@ pub(super) fn trait_object_result(
         | (Scalar::ScalarMutRef(inner), Scalar::ModelMutRef(_) | Scalar::ScalarMutRef(_)) => {
             matches!(inner.as_slice(), [Scalar::NativeTraitObject(..)])
         }
+        (Scalar::Closure(_) | Scalar::ExclusiveClosure(_), Scalar::Boxed(inner)) => {
+            matches!(inner.as_slice(), [Scalar::Model(_)]) && matches!(value.kind, OperandKind::Move(_))
+        }
+        (Scalar::ExclusiveClosure(target), Scalar::Closure(source)) => {
+            target == &source && matches!(value.kind, OperandKind::Move(_))
+        }
         _ => false,
     };
     if !preserved {
         return Err(invalid(
             function,
-            "a trait object conversion keeps its reference's mutability",
+            "a trait object conversion must preserve reference access or transfer a boxed callable adopter",
         ));
     }
     Ok(target)
@@ -625,6 +632,7 @@ pub(super) fn validate_closure_constructor(function: &Function) -> Result<(), Pl
                 | PlanType::NativeClosure(..)
                 | PlanType::BorrowingClosure(_)
                 | PlanType::ExclusiveClosure(_)
+                | PlanType::LendingClosure(_)
         )
         || usize::try_from(count).ok() != Some(function.parameters.len())
     {
@@ -641,11 +649,13 @@ pub(super) fn validate_closure_constructor(function: &Function) -> Result<(), Pl
         .parameters
         .iter()
         .any(|parameter| crate::plan::exclusive_capture(&parameter.ty));
-    let exclusive = matches!(function.return_type, PlanType::ExclusiveClosure(_));
-    // A shared lending adapter implements Fn and can fill the call-only FnMut carrier.
-    let lends_shared_callable = matches!(function.parameters.as_slice(), [parameter]
-        if matches!(parameter.ty, PlanType::ClosureRef(_) | PlanType::BorrowingClosureRef(_)));
-    if (exclusive != has_exclusive_capture && !(exclusive && lends_shared_callable))
+    let exclusive = matches!(
+        function.return_type,
+        PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)
+    );
+    // Exclusive storage can also own stateless or read-only environments. Only shared storage forbids exclusive
+    // captures.
+    if (has_exclusive_capture && !exclusive)
         || consumes_environment != matches!(callee.kind, CalleeKind::ClosureBodyOnce(..))
         || (consumes_environment && function.parameters.is_empty())
     {

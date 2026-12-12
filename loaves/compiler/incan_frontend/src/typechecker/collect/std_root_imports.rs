@@ -16,7 +16,7 @@ impl TypeChecker {
     /// Refuse an item of `from std import …` that names no standard-library namespace.
     ///
     /// The root's source imports the prelude traits (`Debug`, `Eq`, `Clone`, `From`, `Add`, `Error`, `Index`,
-    /// `Callable1`, …), but that does not make them members of the root: each is declared in a `std.*` module (#1767).
+    /// `Callable`, …), but that does not make them members of the root: each is declared in a `std.*` module (#1767).
     /// The refusal names the declaring module when the compiler knows it.
     pub(super) fn refuse_std_root_member_import(&mut self, item: &ImportItem, span: Span) {
         let declaring_module = self.prelude_trait_declaring_module(&item.name);
@@ -35,7 +35,7 @@ impl TypeChecker {
         if let Some(module) = traits::from_str(name).and_then(traits::source_module) {
             return Some(module.to_string());
         }
-        if callables::from_str(name).is_some() {
+        if name == callables::NAME {
             return Some(callables::MODULE_PATH.join("."));
         }
         for namespace in PRELUDE_TRAIT_NAMESPACES {

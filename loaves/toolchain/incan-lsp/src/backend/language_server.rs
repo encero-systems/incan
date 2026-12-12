@@ -361,7 +361,7 @@ impl LanguageServer for IncanLanguageServer {
         Ok(None)
     }
 
-    /// Provide signature help for parsed local function calls.
+    /// Provide signature help from the current checker, retaining authored help for unanalyzed local calls.
     async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
         let uri = &params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
@@ -371,14 +371,15 @@ impl LanguageServer for IncanLanguageServer {
             Some(doc) => doc,
             None => return Ok(None),
         };
-        let ast = match &doc.ast {
-            Some(ast) => ast,
-            None => return Ok(None),
-        };
         let Some(offset) = position_to_offset(&doc.source, position) else {
             return Ok(None);
         };
-        Ok(local_signature_help_at_offset(ast, &doc.source, offset))
+        let checked = super::signature_help::checked_signature_help_at_offset(
+            &doc.checked_identities.callable_surfaces,
+            &doc.source,
+            offset,
+        );
+        Ok(checked.or_else(|| local_signature_help_at_offset(doc.ast.as_ref()?, &doc.source, offset)))
     }
 
     /// Return document symbols for the current parsed document, if available. Answer

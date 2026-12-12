@@ -14,7 +14,9 @@ use incan_semantics_core::IncanCallableParamKind;
 /// Preserve the already checked source role independently from its element or packed carrier type.
 pub(super) fn source_parameter_kind(kind: ast::ParamKind) -> IncanCallableParamKind {
     match kind {
-        ast::ParamKind::Normal => IncanCallableParamKind::Normal,
+        ast::ParamKind::Normal | ast::ParamKind::PositionalOnly | ast::ParamKind::KeywordOnly => {
+            IncanCallableParamKind::Normal
+        }
         ast::ParamKind::RestPositional => IncanCallableParamKind::RestPositional,
         ast::ParamKind::RestKeyword => IncanCallableParamKind::RestKeyword,
     }

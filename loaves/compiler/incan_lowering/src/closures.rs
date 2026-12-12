@@ -220,6 +220,17 @@ pub fn validate_callable_representation(body: &Body) -> Result<(), String> {
 
 /// A selected generic value owns its environment; a call-only parameter owns one temporary lending envelope.
 pub fn parameter_representation(body: &Body, local: usize, ty: PlanType) -> Result<PlanType, String> {
+    if let PlanType::Closure(signature) = &ty
+        && body.callable_representation.as_ref().is_some_and(|representation| {
+            representation
+                .closure_holding_parameters
+                .iter()
+                .any(|held| held.index() == local)
+        })
+    {
+        closure_arguments(signature)?;
+        return Ok(PlanType::LendingClosure(signature.clone()));
+    }
     if let PlanType::FunctionPointer(signature) = &ty
         && let Some(representation) = &body.callable_representation
     {
@@ -236,7 +247,7 @@ pub fn parameter_representation(body: &Body, local: usize, ty: PlanType) -> Resu
             .any(|held| held.index() == local)
         {
             closure_arguments(signature)?;
-            return Ok(PlanType::ExclusiveClosure(signature.clone()));
+            return Ok(PlanType::LendingClosure(signature.clone()));
         }
     }
     Ok(ty)
@@ -273,7 +284,7 @@ pub fn return_representation(body: &Body, ty: PlanType) -> Result<PlanType, Stri
     Ok(ty)
 }
 
-/// Validate a closure's retained input and result storage, including native validation errors and shared loans.
+/// Validate retained input and result storage, including native validation errors, loans and reusable callables.
 ///
 /// 1. Validate scalar/text inputs, owned nominal values, shared views, and exclusive `mut` borrows.
 /// 2. Validate the result's scalar or owned transfer carrier.
@@ -286,7 +297,9 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
     for input in inputs {
         if !closure_value_type(input) && !owned_nominal_value(input) && !borrowed_capture(input) {
             match input {
-                PlanType::ListRef(..)
+                PlanType::List(..)
+                | PlanType::Dict(..)
+                | PlanType::ListRef(..)
                 | PlanType::SetRef(_)
                 | PlanType::DictRef(..)
                 | PlanType::ListMutRef(..)
@@ -296,7 +309,8 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
                 | PlanType::Model(..)
                 | PlanType::ModelMutRef(..)
                 | PlanType::ModelRef(..)
-                | PlanType::EnumMutRef(..) => {}
+                | PlanType::EnumMutRef(..)
+                | PlanType::Closure(_) => {}
                 _ => {
                     return Err(
                         "unsupported Body IR closure input outside scalars, text, nominal values, collection views and borrows"
@@ -311,6 +325,7 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
         && !is_owned_collection(result)
         && !is_generator_type(result)
         && !owned_nominal_value(result)
+        && !matches!(result, PlanType::Closure(_))
     {
         return Err(
             "unsupported Body IR closure result outside scalars, owned text, collections and retained nominal values"
@@ -333,7 +348,8 @@ pub fn closure_value_type(ty: &PlanType) -> bool {
 
 /// Admit captures according to the retained reusable or consuming environment contract.
 ///
-/// Reusable environments copy scalars and clone owned text, collection, model, and enum snapshots for every call.
+/// Reusable environments copy scalars and function pointers, and clone owned text, collection, model, and enum
+/// snapshots for every call.
 /// A reusable environment can also hold checked loans. Each invocation copies a shared reference or reborrows an
 /// exclusive reference for the duration of the call.
 /// A proven consuming environment transfers its captured owners into the lifted body once.
@@ -342,6 +358,7 @@ pub fn closure_capture_type(ty: &PlanType, consumes_environment: bool) -> bool {
         PlanType::ZipIterator(..) => consumes_environment,
         _ => {
             owned_capture(ty)
+                || matches!(ty, PlanType::FunctionPointer(_))
                 || (closure_value_type(ty) && *ty != PlanType::Unit)
                 || (!consumes_environment && (reference_capture(ty) || exclusive_capture(ty)))
         }
@@ -362,19 +379,23 @@ pub fn reference_capture(ty: &PlanType) -> bool {
             | PlanType::EnumRef(..)
             | PlanType::ValidationErrorRef
             | PlanType::TupleRef(_)
+            | PlanType::ZipIteratorRef(..)
             | PlanType::ScalarRef(_)
+            | PlanType::BorrowingClosureRef(_)
     )
 }
 
 /// A checked reference carrier an exclusive closure can retain and reborrow.
 pub fn exclusive_capture(ty: &PlanType) -> bool {
-    matches!(ty, PlanType::ExclusiveClosureRef(_))
+    matches!(ty, PlanType::ExclusiveClosureRef(_) | PlanType::LendingClosureRef(_))
         || crate::explicit_arguments::reference_contract(ty).is_ok_and(|(_, exclusive)| exclusive)
 }
 
 /// Identify capture fields that borrow storage retained outside a reusable closure's environment.
 pub fn borrowed_capture(ty: &PlanType) -> bool {
-    reference_capture(ty) || exclusive_capture(ty) || matches!(ty, PlanType::ClosureRef(_))
+    reference_capture(ty)
+        || exclusive_capture(ty)
+        || matches!(ty, PlanType::ClosureRef(_) | PlanType::BorrowingClosure(_))
 }
 
 /// Select owned snapshots for construction, validation and invocation. Reusable calls clone these snapshots.
@@ -387,6 +408,7 @@ pub fn owned_capture(ty: &PlanType) -> bool {
                 | PlanType::Set(_)
                 | PlanType::Dict(..)
                 | PlanType::Closure(_)
+                | PlanType::BorrowingClosure(_)
                 | PlanType::NativeClosure(..)
                 | PlanType::ZipIterator(..)
         )
@@ -482,8 +504,10 @@ pub fn callable_signature(ty: &PlanType) -> Result<Vec<PlanType>, String> {
         | PlanType::BorrowingClosure(signature)
         | PlanType::BorrowingClosureRef(signature)
         | PlanType::ExclusiveClosure(signature)
-        | PlanType::ExclusiveClosureRef(signature) => Ok(signature.clone()),
-        _ => Err("unsupported Body IR local callable representation".into()),
+        | PlanType::ExclusiveClosureRef(signature)
+        | PlanType::LendingClosure(signature)
+        | PlanType::LendingClosureRef(signature) => Ok(signature.clone()),
+        _ => Err(format!("unsupported Body IR local callable representation {ty:?}")),
     }
 }
 
@@ -615,6 +639,7 @@ pub fn borrowed_callable_forwarder(
         PlanType::ClosureRef(signature) => CalleeKind::CallClosure(signature.clone()),
         PlanType::BorrowingClosureRef(signature) => CalleeKind::CallBorrowingClosure(signature.clone()),
         PlanType::ExclusiveClosureRef(signature) => CalleeKind::CallExclusiveClosure(signature.clone()),
+        PlanType::LendingClosureRef(signature) => CalleeKind::CallLendingClosure(signature.clone()),
         _ => return Err("unsupported Body IR borrowing callable argument".into()),
     };
     let receiver = if exclusive_capture(&source) {

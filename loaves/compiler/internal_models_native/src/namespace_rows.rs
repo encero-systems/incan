@@ -1,19 +1,23 @@
 //! The native frontend's typed checked namespace projection, framed by the public Crumb row codec.
 
-use crate::callable_schema::{CALLABLE_PRODUCT, callable_descriptions};
+mod extensions;
+
+use crate::callable_schema::{CALLABLE_PRODUCT, callable_descriptions, callable_result_export_description};
 use crate::crumb_rows::{field_value, operation_budget, required_value};
 use crate::graph_crumb_fields::{graph_read_budget, graph_read_budget_at_depth, items, text};
 use crate::namespace_schema::{
-    NAMESPACE_INTERFACE_DESCRIPTION, NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA, REGISTRY_SUBJECTS,
-    checked_namespace_interface_description, namespace_descriptions_with_registries, namespace_field_is_canonical,
-    namespace_root,
+    API_METHOD_DESCRIPTION, CALLABLE_RESULT_DEPENDENCY, METHOD_READ_DECORATORS, NAMESPACE_INTERFACE_DESCRIPTION,
+    NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA, REGISTRY_SUBJECTS, SIGNATURE_PARAM,
+    callable_result_api_descriptions, checked_namespace_interface_description, decorated_method_description,
+    namespace_descriptions_for_signature, namespace_field_is_canonical, namespace_root, rich_type_ref_description,
 };
-use crate::plan_wire_rows::{PreparedWireReader, read_wire, wire_field, write_wire, write_wire_with_budget};
+use crate::plan_wire_rows::{PreparedWireReader, wire_field, write_wire, write_wire_with_budget};
 use internal_models_bindings::{
-    AbsentPolicy, Budget, IntegerValue, MapEntry, MappedView, Projection, RowAdmission, RowRead, Value, ValueField,
-    binary_message, codec_allowance, crumb_message, depth_allowance, refusal, settle, value_hash,
+    AbsentPolicy, Budget, Description, IntegerValue, MapEntry, MappedView, Projection, RowAdmission, RowRead, Value,
+    ValueField, binary_message, build_value, codec_allowance, crumb_message, depth_allowance, refusal, settle,
+    value_hash,
 };
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// One identity-addressed field of a namespace record or alternative.
 #[derive(Clone, PartialEq)]
@@ -78,14 +82,21 @@ fn selector_number(value: &[u8]) -> Result<u64, String> {
 
 /// Convert compiler fields into Crumb value fields, marking the reserved documentation and coordinate selectors
 /// noncanonical.
-fn fields(values: &[NamespaceField]) -> Result<Vec<ValueField>, String> {
+fn fields(values: &[NamespaceField], shape: &mut NamespaceShape) -> Result<Vec<ValueField>, String> {
     values
         .iter()
         .map(|field| {
             let key = selector(field.identity)?;
             let canonical = namespace_field_is_canonical(&key);
-            let mut projected = field_value(&key, logical(&field.value)?, canonical);
-            if field.identity == REGISTRY_SUBJECTS {
+            let mut projected = field_value(&key, logical_with_shape(&field.value, shape)?, canonical);
+            if field.identity == METHOD_READ_DECORATORS {
+                shape.method_reads = true;
+                projected.absent = AbsentPolicy::Empty;
+            } else if field.identity == CALLABLE_RESULT_DEPENDENCY {
+                shape.result_dependencies = true;
+                projected.absent = AbsentPolicy::Empty;
+            } else if field.identity == REGISTRY_SUBJECTS {
+                shape.registries = true;
                 projected.absent = AbsentPolicy::Empty;
             }
             Ok(projected)
@@ -95,6 +106,20 @@ fn fields(values: &[NamespaceField]) -> Result<Vec<ValueField>, String> {
 
 /// Convert compiler cells into the logical values required by the declared Crumb shape.
 fn logical(cell: &NamespaceAtom) -> Result<Value, String> {
+    logical_with_shape(cell, &mut NamespaceShape::default())
+}
+
+/// Declaration extensions selected by actual checked values during their existing traversal.
+#[derive(Default)]
+struct NamespaceShape {
+    rich: bool,
+    method_reads: bool,
+    result_dependencies: bool,
+    registries: bool,
+}
+
+/// Detect declared extensions during projection so ordinary namespaces retain their exact byte format.
+fn logical_with_shape(cell: &NamespaceAtom, shape: &mut NamespaceShape) -> Result<Value, String> {
     Ok(match cell {
         NamespaceAtom::Text(s) => Value::Text(s.clone()),
         NamespaceAtom::Binary(data) => Value::Binary(data.clone()),
@@ -106,24 +131,37 @@ fn logical(cell: &NamespaceAtom) -> Result<Value, String> {
         NamespaceAtom::Real(number) => Value::Float(64, number.to_bits().to_be_bytes().to_vec()),
         NamespaceAtom::Missing => Value::NoneValue,
         NamespaceAtom::Present(items) => match items.as_slice() {
-            [item] => Value::Some(vec![logical(item)?]),
+            [item] => Value::Some(vec![logical_with_shape(item, shape)?]),
             _ => return Err("namespace option needs one value".into()),
         },
-        NamespaceAtom::Items(items) => Value::List(items.iter().map(logical).collect::<Result<_, _>>()?),
-        NamespaceAtom::TupleItems(items) => Value::Tuple(items.iter().map(logical).collect::<Result<_, _>>()?),
+        NamespaceAtom::Items(items) => Value::List(
+            items
+                .iter()
+                .map(|item| logical_with_shape(item, shape))
+                .collect::<Result<_, _>>()?,
+        ),
+        NamespaceAtom::TupleItems(items) => Value::Tuple(
+            items
+                .iter()
+                .map(|item| logical_with_shape(item, shape))
+                .collect::<Result<_, _>>()?,
+        ),
         NamespaceAtom::Mapping(pairs) => Value::Map(
             pairs
                 .iter()
                 .map(|entry| {
                     Ok(MapEntry {
-                        key: logical(&entry.key)?,
-                        value: logical(&entry.value)?,
+                        key: logical_with_shape(&entry.key, shape)?,
+                        value: logical_with_shape(&entry.value, shape)?,
                     })
                 })
                 .collect::<Result<_, String>>()?,
         ),
-        NamespaceAtom::Fields(items) => Value::Record(fields(items)?),
-        NamespaceAtom::Alternative(identity, items) => Value::Enum(selector(*identity)?, fields(items)?),
+        NamespaceAtom::Fields(items) => Value::Record(fields(items, shape)?),
+        NamespaceAtom::Alternative(identity, items) => {
+            shape.rich |= *identity == SIGNATURE_PARAM;
+            Value::Enum(selector(*identity)?, fields(items, shape)?)
+        }
     })
 }
 
@@ -267,34 +305,46 @@ pub struct PreparedNamespaceReader {
 crate::incan_debug::incan_debug!(PreparedNamespaceReader { reader });
 
 static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-    PreparedWireReader::create(
+    let descriptions = namespace_descriptions_for_signature(false, false, false, false);
+    let mut reader = revision_reader(
         &namespace_root(),
-        &namespace_descriptions_with_registries(false),
+        &descriptions,
+        descriptions.len() - 1,
         "checked namespace",
     )?
+    .with_revision(API_METHOD_DESCRIPTION, decorated_method_description())?
     .with_revision(
         NAMESPACE_INTERFACE_DESCRIPTION,
         checked_namespace_interface_description(true),
-    )
+    )?;
+    for (slot, description) in callable_result_api_descriptions() {
+        reader = reader.with_revision(slot, description)?;
+    }
+    Ok(reader)
 });
-static REGISTRY_NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-    PreparedWireReader::create(
-        &namespace_root(),
-        &namespace_descriptions_with_registries(true),
-        "checked namespace",
-    )
-});
+static NAMESPACE_WRITERS: [OnceLock<Result<PreparedWireReader, String>>; 16] = [const { OnceLock::new() }; 16];
 
-/// Encode the extended root only when this interface contributes a registry contract.
-fn namespace_writer(root: &NamespaceAtom) -> Result<&'static PreparedWireReader, String> {
-    let has_registries = matches!(root, NamespaceAtom::Fields(fields)
-        if fields.iter().any(|field| field.identity == REGISTRY_SUBJECTS));
-    let writer = if has_registries {
-        &REGISTRY_NAMESPACE_WIRE
-    } else {
-        &NAMESPACE_WIRE
-    };
-    writer.as_ref().map_err(Clone::clone)
+/// Prepare each of the finite namespace dictionaries once for all writes of that shape.
+fn namespace_writer(shape: &NamespaceShape) -> Result<&'static PreparedWireReader, String> {
+    let index = usize::from(shape.rich)
+        | (usize::from(shape.method_reads) << 1)
+        | (usize::from(shape.result_dependencies) << 2)
+        | (usize::from(shape.registries) << 3);
+    if index == 0 {
+        return NAMESPACE_WIRE.as_ref().map_err(Clone::clone);
+    }
+    NAMESPACE_WRITERS[index]
+        .get_or_init(|| {
+            let descriptions = namespace_descriptions_for_signature(
+                shape.rich,
+                shape.method_reads,
+                shape.result_dependencies,
+                shape.registries,
+            );
+            PreparedWireReader::create(&namespace_root(), &descriptions, "checked namespace")
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 impl PreparedNamespaceReader {
@@ -332,6 +382,16 @@ impl PreparedNamespaceReader {
         let row = self.reader.admit_view(view, &mut budget)?;
         identity_admitted(&row, schema, &mut budget)
     }
+}
+
+/// Admit the original type shape or the published extension used by a rich signature.
+fn revision_reader(
+    root: &[u8],
+    descriptions: &[Description],
+    type_ref: usize,
+    name: &str,
+) -> Result<PreparedWireReader, String> {
+    PreparedWireReader::create(root, descriptions, name)?.with_revision(type_ref, rich_type_ref_description())
 }
 
 /// Project the admitted namespace into the frontend's cells under the remaining allowance.
@@ -413,7 +473,10 @@ pub fn identify_prepared_namespace_view(
 
 /// Encode a checked namespace interface.
 pub fn encode_namespace_interface(root: &NamespaceAtom) -> Result<Vec<u8>, String> {
-    namespace_writer(root)?.write(logical(root)?, &mut graph_read_budget()?)
+    let mut shape = NamespaceShape::default();
+    let mut value = logical_with_shape(root, &mut shape)?;
+    extensions::complete(&mut value, &shape)?;
+    namespace_writer(&shape)?.write(value, &mut graph_read_budget()?)
 }
 
 /// Decode a checked namespace interface without a prepared reader.
@@ -525,8 +588,10 @@ crate::incan_debug::incan_debug!(NamespacePublication {
 
 /// Hash the same checked rows the compiler emits; canonical field selection preserves expansion identity.
 pub fn publish_namespace_interface(root: &NamespaceAtom) -> Result<NamespacePublication, String> {
-    let value = logical(root)?;
-    let interface = namespace_writer(root)?.write(value.clone(), &mut graph_read_budget()?)?;
+    let mut shape = NamespaceShape::default();
+    let mut value = logical_with_shape(root, &mut shape)?;
+    extensions::complete(&mut value, &shape)?;
+    let interface = namespace_writer(&shape)?.write(value.clone(), &mut graph_read_budget()?)?;
     let mut budget = operation_budget(0)?;
     let semantic = value_hash(value, &Projection::Canonical, &mut budget, false).map_err(|e| crumb_message(&e))?;
     Ok(NamespacePublication {
@@ -537,19 +602,30 @@ pub fn publish_namespace_interface(root: &NamespaceAtom) -> Result<NamespacePubl
 
 /// Keep the full checked product and its integrity witness in the same schema-bound Crumb row.
 pub fn encode_callable_inventory(root: &NamespaceAtom) -> Result<Vec<u8>, String> {
-    let value = logical(root)?;
+    let mut shape = NamespaceShape::default();
+    let mut value = logical_with_shape(root, &mut shape)?;
+    extensions::complete(&mut value, &shape)?;
     let mut budget = operation_budget(0)?;
     let checksum = value_hash(value.clone(), &Projection::Object, &mut budget, false).map_err(|e| crumb_message(&e))?;
     let envelope = Value::Record(vec![
         required_value(b"digest", Value::Binary(checksum.digest)),
         required_value(b"produc", value),
     ]);
-    write_wire(CALLABLE_PRODUCT, &callable_descriptions(), envelope)
+    let (descriptions, _) = callable_descriptions(shape.rich, shape.result_dependencies);
+    write_wire(CALLABLE_PRODUCT, &descriptions, envelope)
 }
 
 /// Authenticate all fields, including the current source positions, before rebuilding any callable.
 pub fn decode_callable_inventory(encoded: &[u8]) -> Result<NamespaceAtom, String> {
-    let envelope = read_wire(encoded, CALLABLE_PRODUCT, &callable_descriptions())?;
+    let (descriptions, type_ref) = callable_descriptions(false, false);
+    let reader = revision_reader(CALLABLE_PRODUCT, &descriptions, type_ref, "callable publication")?
+        .with_revision(descriptions.len() - 2, callable_result_export_description())?;
+    let mut budget = graph_read_budget()?;
+    let row = reader.admit(encoded, &mut budget, &mut Vec::new())?;
+    let (bytes, elements) = codec_allowance(&budget);
+    let decoded = row.read_record(0, bytes, elements, depth_allowance(&budget));
+    settle(&decoded, &mut budget).map_err(|error| binary_message(&error))?;
+    let envelope = build_value(decoded).map_err(|error| binary_message(&error))?;
     let Value::Record(fields) = envelope else {
         return Err("invalid callable publication".into());
     };

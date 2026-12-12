@@ -1,14 +1,14 @@
 //! Explicit generic bounds: display, targets, callable markers, future bounds and builtin derive bounds.
 
 use super::{
-    CallableMarkerOwner, CallableMarkerRefusal, CollectionTypeId, DeriveId, DeriveSupport, GenericBoundTarget, HashMap,
-    OwnershipMode, Receiver, ResolvedType, SymbolKind, TraitId, Type, TypeBoundInfo, TypeChecker, TypeParam,
-    builtin_traits, callables, canonical_module_identity, collection_type_id, derives, errors,
-    is_rust_callable_capability_bound, is_rust_capability_bound, is_rust_future_capability_bound, resolve_type, stdlib,
-    substitute_resolved_type,
+    CallableMarkerOwner, CollectionTypeId, DeriveId, DeriveSupport, GenericBoundTarget, HashMap, OwnershipMode,
+    Receiver, ResolvedType, SymbolKind, TraitId, Type, TypeBoundInfo, TypeChecker, TypeParam, builtin_traits,
+    callables, canonical_module_identity, collection_type_id, derives, errors, is_rust_callable_capability_bound,
+    is_rust_capability_bound, is_rust_future_capability_bound, resolve_type, stdlib, substitute_resolved_type,
 };
 use crate::typechecker::hash_key_inference::inferred_operator;
 use crate::{numeric_adapters::numeric_op_from_ast, typechecker::numeric_type_id_for_compat};
+use incan_lang::interop::capabilities::{CallableReceiver, callable_receiver};
 
 impl TypeChecker {
     /// Render a type-parameter bound with call-site substitutions applied.
@@ -21,13 +21,43 @@ impl TypeChecker {
         if bound.type_args.is_empty() {
             return name.to_owned();
         }
+        let show_parameter_shape = self.bound_has_callable_parameter_shape(bound);
         let args = bound
             .type_args
             .iter()
-            .map(|arg| self.diagnostic_type(&substitute_resolved_type(arg, bindings)))
+            .map(|arg| {
+                let argument = substitute_resolved_type(arg, bindings);
+                self.diagnostic_callable_argument(&argument, show_parameter_shape)
+            })
             .collect::<Vec<_>>()
             .join(", ");
         format!("{name}[{args}]")
+    }
+
+    /// Keep range and type mismatches on the ordinary diagnostic path. Named signatures need their binding shape,
+    /// since types alone cannot distinguish a keyword mismatch, a positional restriction, and a missing default.
+    pub(in crate::typechecker) fn bound_has_callable_parameter_shape(&self, bound: &TypeBoundInfo) -> bool {
+        self.is_callable_bound(bound)
+            && matches!(bound.type_args.as_slice(), [ResolvedType::Function(parameters, _)]
+                if parameters.iter().any(|parameter| parameter.name().is_some()))
+    }
+
+    /// Render the caller-visible names and omission contract for a checked callable bound mismatch.
+    pub(in crate::typechecker) fn diagnostic_callable_argument(&self, ty: &ResolvedType, show_shape: bool) -> String {
+        let signature = ty.stored_callable_signature().unwrap_or(ty);
+        let ResolvedType::Function(parameters, result) = signature else {
+            return self.diagnostic_type(ty);
+        };
+        if !show_shape {
+            return self.diagnostic_type(ty);
+        }
+        let (argument_list, _) = crate::symbols::render_callable_parameters(parameters, |ty| self.diagnostic_type(ty));
+        let result = self.diagnostic_type(result);
+        let surface = format!("({argument_list}) -> {result}");
+        if ty.stored_callable_signature().is_some() {
+            return format!("{}[{surface}]", callables::NAME);
+        }
+        surface
     }
 
     /// Classify what a `with` bound names, for the bound relation and the remedy a violation offers (#1373, #1033).
@@ -165,7 +195,7 @@ impl TypeChecker {
         if let Some(satisfies) = self.function_type_satisfies_callable_bound(ty, bound, bindings) {
             return satisfies;
         }
-        if let Some(satisfies) = self.function_type_satisfies_callable_marker(ty, bound, bindings) {
+        if let Some(satisfies) = self.type_satisfies_callable_marker(ty, bound, bindings) {
             return satisfies;
         }
         if let Some(satisfies) = self.type_satisfies_stored_protocol_bound(ty, bound) {
@@ -404,80 +434,114 @@ impl TypeChecker {
         ))
     }
 
-    /// Match a function or closure value against the exact `std.traits.callable.CallableN` signature.
+    /// Match an ordinary checked function type against the canonical callable contract.
     pub(super) fn function_type_satisfies_callable_bound(
         &self,
         ty: &ResolvedType,
         bound: &TypeBoundInfo,
         bindings: &HashMap<String, ResolvedType>,
     ) -> Option<bool> {
-        let callable = self.callable_trait_for_bound(bound)?;
-        let ResolvedType::Function(params, return_type) = ty else {
+        if !self.is_callable_bound(bound) {
+            return None;
+        }
+        let ResolvedType::Function(params, return_type) = ty.stored_callable_signature().unwrap_or(ty) else {
             return None;
         };
-        let arity = callables::info_for(callable).arity;
-        if params.len() != arity || bound.type_args.len() != arity + 1 {
+        let [expected] = bound.type_args.as_slice() else {
             return Some(false);
-        }
-        let expected = bound
-            .type_args
-            .iter()
-            .map(|arg| substitute_resolved_type(arg, bindings))
-            .collect::<Vec<_>>();
-        let params_match = params.iter().zip(&expected[..arity]).all(|(actual, expected)| {
-            if self.function_input_mode(&actual.ty).is_some() || self.function_input_mode(expected).is_some() {
-                self.callable_param_types_compatible(&actual.ty, expected)
-            } else {
-                self.types_compatible(&actual.ty, expected)
-            }
-        });
-        Some(params_match && self.types_compatible(return_type, &expected[arity]))
+        };
+        let expected = substitute_resolved_type(expected, bindings);
+        let ResolvedType::Function(required, result) = expected else {
+            return Some(false);
+        };
+        Some(self.callable_signature_covers(params, return_type, &required, &result))
     }
 
-    /// Match a function value against the parameter list of an RFC 041 `Fn`-family capability marker.
+    /// Compare the argument modes of the required signature with the supplied implementation.
+    /// A named slot must keep its keyword when the required surface exposes it. Unnamed slots promise positions
+    /// only. A supplied parameter can accept more ways of binding, but it cannot require an omittable value.
+    pub(in crate::typechecker) fn callable_signature_covers(
+        &self,
+        supplied: &[crate::symbols::CallableParam],
+        supplied_result: &ResolvedType,
+        required: &[crate::symbols::CallableParam],
+        required_result: &ResolvedType,
+    ) -> bool {
+        let Some(projection) = crate::symbols::callable_slot_projection(supplied, required) else {
+            return false;
+        };
+        projection.into_iter().zip(required).all(|(slot, expected)| {
+            let actual = &supplied[slot];
+            actual.is_mut == expected.is_mut && self.callable_param_types_compatible(&actual.ty, &expected.ty)
+        }) && self.types_compatible(supplied_result, required_result)
+    }
+
+    /// Match an Incan value against the signature and receiver contract of a callable marker.
     ///
     /// `Fn[int]`, `FnMut[int]` and `FnOnce[int]` name the callable's parameters and nothing else: the return type is
-    /// whatever the value passed returns. The native bound asks for exactly that shape (the canonical `CallableN`
-    /// bound with a free return type, #1716), so a function whose arity or parameter types do not match the marker is
-    /// refused here rather than by rustc. A value that is not a function answers `None`: a nominal type can satisfy
-    /// the callable requirement through its own `__call__` adoption, which the marker cannot see.
-    pub(super) fn function_type_satisfies_callable_marker(
+    /// whatever the value passed returns. Adopted callables use their checked nominal contract and retain their
+    /// original type. Foreign values continue to use the Rust interop boundary's native proof.
+    fn type_satisfies_callable_marker(
         &self,
         ty: &ResolvedType,
         bound: &TypeBoundInfo,
         bindings: &HashMap<String, ResolvedType>,
     ) -> Option<bool> {
-        if !is_rust_callable_capability_bound(&bound.name) {
-            return None;
-        }
-        let ResolvedType::Function(params, _) = ty else {
-            return None;
+        let authored = callable_receiver(&bound.name);
+        let access = authored.or_else(|| CallableReceiver::from_requirement(&bound.name))?;
+        let required = authored.map(|_| {
+            bound
+                .type_args
+                .iter()
+                .map(|ty| crate::symbols::CallableParam::positional(substitute_resolved_type(ty, bindings)))
+                .collect::<Vec<_>>()
+        });
+        let signature_matches = |parameters: &[crate::symbols::CallableParam], result: &ResolvedType| {
+            required
+                .as_ref()
+                .is_none_or(|required| self.callable_signature_covers(parameters, result, required, result))
         };
-        if params.len() != bound.type_args.len() {
+        if let Some(ResolvedType::Function(params, result)) = ty.stored_callable_signature() {
+            return Some(
+                (!ty.stored_callable_requires_mut() || access != CallableReceiver::Shared)
+                    && signature_matches(params, result),
+            );
+        }
+        let (name, arguments) = match ty {
+            ResolvedType::Function(params, result) => return Some(signature_matches(params, result)),
+            ResolvedType::Named(name) => (name, &[][..]),
+            ResolvedType::Generic(name, arguments) => (name, arguments.as_slice()),
+            ResolvedType::Ref(inner) if access == CallableReceiver::Shared => {
+                return self.type_satisfies_callable_marker(inner, bound, bindings);
+            }
+            ResolvedType::RefMut(inner) if access != CallableReceiver::Consuming => {
+                return self.type_satisfies_callable_marker(inner, bound, bindings);
+            }
+            ResolvedType::Unknown | ResolvedType::Never | ResolvedType::RustPath(_) | ResolvedType::CallSiteInfer => {
+                return None;
+            }
+            _ => return Some(false),
+        };
+        let Some((receivers, _)) = self.declared_method_receivers_and_adoptions(name, callables::METHOD_NAME) else {
+            return Some(false);
+        };
+        if access == CallableReceiver::Shared && receivers.contains(&Some(Receiver::Mutable)) {
             return Some(false);
         }
-        let params_match = params
-            .iter()
-            .zip(&bound.type_args)
-            .all(|(actual, expected)| self.types_compatible(&actual.ty, &substitute_resolved_type(expected, bindings)));
-        Some(params_match)
+        let mut canonical = crate::typechecker::nominal_type_param_bounds::builtin_bound(callables::NAME);
+        canonical.module_path = Some(callables::MODULE_PATH.iter().map(|name| (*name).to_owned()).collect());
+        let adopted = self.unique_nominal_trait_arguments(name, arguments, &canonical);
+        Some(
+            matches!(adopted.as_deref(), Some([ResolvedType::Function(params, result)]) if signature_matches(params, result)),
+        )
     }
 
-    /// Refuse the RFC 041 `Fn`-family markers a declaration's type parameters carry where no bound can stand for
-    /// them (#1716).
-    ///
-    /// A marker lowers to the canonical `CallableN` bound by its parameter count, with the return type left to the
-    /// call that passes the value. Two shapes have no such bound: a marker naming more parameters than the callable
-    /// vocabulary spells ([`callables::max_arity`]), on any declaration, and a marker on a nominal declaration's
-    /// type parameter (`model Holder[F with Fn[int]]`), whose return type no call can determine. Both are refused
-    /// at the declaration, before a call is checked against them, with the alternative to write in the message.
-    /// The count is checked first, so a nominal owner hears about the count when both apply.
+    /// Refuse invocation markers on nominal binders, which need a signature with a written return type.
     pub(in crate::typechecker) fn refuse_unsupported_callable_markers(
         &mut self,
         type_params: &[TypeParam],
         owner: CallableMarkerOwner<'_>,
     ) {
-        let limit = callables::max_arity();
         for type_param in type_params {
             for bound in &type_param.bounds {
                 if !is_rust_callable_capability_bound(&bound.name) {
@@ -493,24 +557,12 @@ impl TypeChecker {
                 } else {
                     format!("{}[{}]", bound.name, parameter_types.join(", "))
                 };
-                let refusal = if parameter_types.len() > limit {
-                    CallableMarkerRefusal::ParameterCount {
-                        count: parameter_types.len(),
-                        limit,
-                    }
-                } else if let CallableMarkerOwner::Nominal { kind, name } = owner {
-                    CallableMarkerRefusal::NominalOwner {
-                        owner_kind: kind,
-                        owner_name: name,
-                    }
-                } else {
-                    continue;
-                };
                 self.errors.push(errors::callable_marker_not_supported(
                     &marker,
                     &type_param.name,
                     &parameter_types,
-                    refusal,
+                    owner.kind,
+                    owner.name,
                     type_param.span,
                 ));
             }
@@ -520,31 +572,23 @@ impl TypeChecker {
     /// Resolve a checked bound to the canonical source callable trait registry. Published package spellings must
     /// select the same admitted declaration as the standard namespace; an equal name or path suffix grants no
     /// callable behavior, and missing provider evidence does not fall back to source-name recognition.
-    pub(in crate::typechecker) fn callable_trait_for_bound(
-        &self,
-        bound: &TypeBoundInfo,
-    ) -> Option<callables::CallableTraitId> {
-        let (module_path, trait_name) = self.type_bound_identity(bound)?;
-        self.callable_trait_for_identity(&module_path, &trait_name)
+    pub(in crate::typechecker) fn is_callable_bound(&self, bound: &TypeBoundInfo) -> bool {
+        self.type_bound_identity(bound)
+            .is_some_and(|(path, name)| self.is_callable_trait(&path, &name))
     }
 
     /// Authenticate a callable trait from the module and declaration selected by method or bound resolution.
-    pub(in crate::typechecker) fn callable_trait_for_identity(
-        &self,
-        module_path: &[String],
-        trait_name: &str,
-    ) -> Option<callables::CallableTraitId> {
+    pub(in crate::typechecker) fn is_callable_trait(&self, module_path: &[String], trait_name: &str) -> bool {
         if callables::module_path_matches(module_path) {
-            return callables::from_str(trait_name);
+            return trait_name == callables::NAME;
         }
-        let selected = self.package_trait_declaration(module_path, trait_name)?;
-        let callable = callables::from_str(&selected.declaration_name)?;
-        let standard_path = callables::MODULE_PATH
-            .iter()
-            .map(|part| (*part).to_string())
-            .collect::<Vec<_>>();
-        let standard = self.package_trait_declaration(&standard_path, callables::info_for(callable).name)?;
-        (selected == standard).then_some(callable)
+        let Some(selected) = self.package_trait_declaration(module_path, trait_name) else {
+            return false;
+        };
+        selected.declaration_name == callables::NAME
+            && self
+                .standard_declaring_module(&selected)
+                .is_some_and(|path| callables::module_path_matches(&path))
     }
 
     /// Return whether a bound names a capability marker that requires a future (`RuntimeFuture`), under any spelling.

@@ -666,6 +666,7 @@ fn lower_fresh_ordinary_frame(
         intrinsics,
         &[],
         DecoratorFrame::Normal,
+        &[],
     )?;
     finish_producer(attempt, "produced");
     record_lowered_ordinary(

@@ -145,6 +145,8 @@ impl TypeChecker {
             .bounds
             .iter()
             .map(|bound| {
+                let bootstrap = self.bootstrap_callable_bound(bound);
+                let bound = bootstrap.as_ref().unwrap_or(bound);
                 let name = self.resolve_generic_bound_name(&bound.name, bound.name_span);
                 let known = name.starts_with("::")
                     || builtin_traits::from_str(&name).is_some()
@@ -330,20 +332,24 @@ impl TypeChecker {
                 let bounds = param
                     .bounds
                     .iter()
-                    .map(|bound| TypeBoundInfo {
-                        name: self.resolve_generic_bound_name(&bound.name, bound.name_span),
-                        source_name: self.trait_bound_source_name(&bound.name),
-                        type_args: bound
-                            .type_args
-                            .iter()
-                            .map(|arg| {
-                                self.resolve_qualified_type_annotations(arg);
-                                self.resolve_known_annotation(&arg.node)
-                            })
-                            .collect(),
-                        module_path: self.trait_bound_module_path(&bound.name),
-                        implementation_type_params: Vec::new(),
-                        inferred: false,
+                    .map(|bound| {
+                        let bootstrap = self.bootstrap_callable_bound(bound);
+                        let bound = bootstrap.as_ref().unwrap_or(bound);
+                        TypeBoundInfo {
+                            name: self.resolve_generic_bound_name(&bound.name, bound.name_span),
+                            source_name: self.trait_bound_source_name(&bound.name),
+                            type_args: bound
+                                .type_args
+                                .iter()
+                                .map(|arg| {
+                                    self.resolve_qualified_type_annotations(arg);
+                                    self.resolve_known_annotation(&arg.node)
+                                })
+                                .collect(),
+                            module_path: self.trait_bound_module_path(&bound.name),
+                            implementation_type_params: Vec::new(),
+                            inferred: false,
+                        }
                     })
                     .map(|bound| bind_nominal_bound_arguments(bound, &binders))
                     .collect();
@@ -415,6 +421,7 @@ impl TypeChecker {
                 self.refuse_written_type_bounds(source, item);
             }
             (Type::MutParam(source), item) => self.refuse_written_type_bounds(source, item),
+            (Type::SignatureParameter(parameter), item) => self.refuse_written_type_bounds(&parameter.ty, item),
             _ => {}
         }
     }
@@ -427,46 +434,35 @@ impl TypeChecker {
         bound: &TraitBound,
         span: Span,
     ) -> Vec<ResolvedType> {
-        let input_count = self.written_callable_bound_inputs(name, bound);
+        let callable = self.is_written_callable_bound(name, bound);
         let resolved = bound
             .type_args
             .iter()
-            .enumerate()
-            .map(|(slot, arg)| {
-                if slot < input_count {
-                    use incan_lang::lang::types::ownership::OwnershipMode;
-                    self.resolve_type_checked_deferring(
-                        arg,
-                        |mode| matches!(mode, OwnershipMode::Owned | OwnershipMode::Borrowed),
-                        false,
-                    )
-                } else {
-                    self.resolve_type_checked(arg)
-                }
-            })
+            .map(|arg| self.resolve_trait_argument(arg, callable && bound.type_args.len() == 1))
             .collect::<Vec<_>>();
+        if callable {
+            if !matches!(resolved.as_slice(), [ResolvedType::Function(..)])
+                && !matches!(bound.type_args.as_slice(), [signature] if matches!(signature.node, Type::AsyncFunction(_)))
+            {
+                self.errors
+                    .push(errors::invalid_callable_signature(&bound.type_args, span));
+            }
+            return resolved;
+        }
         self.refuse_positional_nominal_arguments(name, &resolved, &bound.type_args, span, TypeArgumentOrigin::Explicit);
         resolved
     }
 
-    /// Ownership modes in a trait application are callable inputs only when the bound selects a canonical
-    /// callable trait. Its final type argument remains the result.
-    fn written_callable_bound_inputs(&self, name: &str, bound: &TraitBound) -> usize {
-        if !bound.type_args.iter().any(|argument| {
-            matches!(&argument.node, Type::Generic(name, _) if incan_lang::lang::types::ownership::from_str(name).is_some())
-        }) {
-            return 0;
-        }
-        let selected = TypeBoundInfo {
+    /// Authenticate a callable application before assigning its arguments callable semantics.
+    pub(super) fn is_written_callable_bound(&self, name: &str, bound: &TraitBound) -> bool {
+        self.is_callable_bound(&TypeBoundInfo {
             name: name.to_owned(),
             source_name: self.trait_bound_source_name(&bound.name),
             module_path: self.trait_bound_module_path(&bound.name),
             type_args: Vec::new(),
             implementation_type_params: Vec::new(),
             inferred: false,
-        };
-        self.callable_trait_for_bound(&selected)
-            .map_or(0, |id| incan_lang::lang::callables::info_for(id).arity)
+        })
     }
 
     /// Bind already resolved positional arguments to the declaration's parameter names. Written paths use the

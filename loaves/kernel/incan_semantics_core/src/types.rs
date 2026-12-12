@@ -13,6 +13,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::facts::CanonicalSymbolId;
 
+/// Compiler-only generic wrapper that retains a signature in owned, read-only callable storage.
+pub const OWNED_CALLABLE_STORAGE: &str = "<owned-callable>";
+
+/// Compiler-only storage for an owned callback whose environment retains a loan.
+pub const BORROWING_CALLABLE_STORAGE: &str = "<borrowing-callable>";
+
+/// A checked stored callable whose invocation requires mutable access.
+pub const MUTABLE_CALLABLE_STORAGE: &str = "<mutable-callable>";
+
+/// Native presence carries one omittable erased-call input. An authored Option remains an ordinary argument type.
+pub const OPTIONAL_CALLABLE_INPUT: &str = "<callable-optional>";
+
 /// Read the arity of a Rust tuple type spelling, or `None` when the shape cannot be established.
 ///
 /// This is the single place the compiler decides whether an interop value is destructurable, shared by the
@@ -162,6 +174,27 @@ impl<'de> Deserialize<'de> for TraitTokenIdentity {
     /// Restore the same canonical identity carried by a checked type token.
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         CanonicalSymbolId::deserialize(deserializer).map(Self::from)
+    }
+}
+
+impl IncanType {
+    /// Whether calls through this stored view need exclusive access to its environment.
+    pub fn stored_callable_requires_mut(&self) -> bool {
+        matches!(self, Self::Generic { base, .. } if base == MUTABLE_CALLABLE_STORAGE)
+    }
+
+    /// Read the signature of a stored callable without replacing the type of its place.
+    pub fn callable_view_signature(&self) -> &Self {
+        if let Self::Generic { base, args } = self
+            && matches!(
+                base.as_str(),
+                OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE | BORROWING_CALLABLE_STORAGE
+            )
+            && let [signature] = args.as_slice()
+        {
+            return signature;
+        }
+        self
     }
 }
 

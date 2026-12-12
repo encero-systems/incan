@@ -60,7 +60,8 @@ impl BodyIrModule {
     }
 
     /// Validate a replacement against its module's storage and the retained project-wide callable declarations.
-    /// Context contributes authenticated signatures only; it grants no additional original implementation body.
+    /// Context contributes authenticated signatures only. A replacement's initializer agrees with its storage
+    /// carrier, while its public wrapper agrees with the caller-facing signature of that carrier.
     pub fn is_well_formed_decorated_binding_in_project(
         &self,
         binding: &crate::body_ir::DecoratedBinding,
@@ -105,7 +106,7 @@ impl BodyIrModule {
             && initializer_matches
             && modules.iter().flat_map(Self::callable_declaration_frames).any(|body| {
                 body.canonical == original.canonical
-                    && matches!(&replacement.ty, IncanType::Function { params, return_type }
+                    && matches!(replacement.ty.callable_view_signature(), IncanType::Function { params, return_type }
                         if params.len() == body.params.len()
                             && params.iter().zip(&body.params).all(|(left, right)| decorated_parameter_matches(body, left, right))
                             && **return_type == body.return_type)

@@ -139,11 +139,17 @@ impl Schema {
         })
     }
 
-    /// Select the added description by its enum selector, since different enums can share an alternative identity.
-    fn scoped_revision_mask(&self, selector: &[u8]) -> usize {
+    /// Select the earliest description admitting this member of this enum, where member identities can be shared.
+    fn scoped_revision_mask(&self, selector: &[u8], alternative: &[u8]) -> usize {
         self.scoped_revisions
             .iter()
-            .position(|revision| revision.shape.selector == selector)
+            .position(|revision| {
+                revision.shape.selector == selector
+                    && revision
+                        .alternatives
+                        .iter()
+                        .any(|variant| variant.identity == alternative)
+            })
             .map_or(0, |index| 1 << (self.revisions.len() + index))
     }
 
@@ -200,7 +206,7 @@ impl Schema {
     /// The profile used to authenticate a grouped value, omitting revisions introduced after that profile.
     pub(crate) fn profile_descriptions<'a>(
         &'a self,
-        later_alternatives: &'a [&'a [u8]],
+        includes_revision: impl Fn(&Shape, &[u8]) -> bool + 'a,
     ) -> impl Iterator<Item = &'a [u8]> {
         let revisions = self
             .revisions
@@ -209,7 +215,7 @@ impl Schema {
             .zip(self.revised_descriptions())
             .filter_map(move |(revision, description)| {
                 let newest = revision.alternatives.last()?.identity;
-                (!later_alternatives.contains(&newest)).then_some(description)
+                includes_revision(revision.shape, newest).then_some(description)
             });
         self.descriptions().iter().chain(revisions).map(Vec::as_slice)
     }
@@ -780,7 +786,7 @@ fn append(request: &mut RowWriteRequest, value: Wire, schema: &Schema, revisions
             append_alternative(request, identity, fields, schema, revisions);
         }
         Wire::RevisedEnum(identity, selector, fields) => {
-            *revisions |= schema.scoped_revision_mask(selector);
+            *revisions |= schema.scoped_revision_mask(selector, identity);
             append_alternative(request, identity.to_vec(), fields, schema, revisions);
         }
         Wire::Shared(value) => append(request, Rc::unwrap_or_clone(value), schema, revisions),

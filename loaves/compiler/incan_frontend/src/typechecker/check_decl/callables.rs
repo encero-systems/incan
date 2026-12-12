@@ -1,9 +1,9 @@
 //! Testing fixtures, callable parameter and return rules, function preparation, and callable check frames.
 
 use super::{
-    AsyncFixtureYieldShape, CallableCheckRestore, CallableMarkerOwner, Declaration, Decorator, DecoratorId, Expr,
-    FieldDecl, FunctionBindingInfo, FunctionDecl, HashMap, HashSet, MethodDecl, Param, ParamKind,
-    PreparedCallableCheck, PreparedFunctionCheck, PreparedMethodCheck, Program, Receiver, ResolvedType, ScopeKind,
+    AsyncFixtureYieldShape, CallableCheckRestore, Declaration, Decorator, DecoratorId, Expr, FieldDecl,
+    FunctionBindingInfo, FunctionDecl, HashMap, HashSet, MethodDecl, Param, ParamKind, PreparedCallableCheck,
+    PreparedFunctionCheck, PreparedMethodCheck, Program, Receiver, ResolvedType, ScopeKind,
     SemanticRegistrySubjectKind, SemanticSourceTargetKind, Span, Spanned, Statement, SurfaceModifier,
     SurfaceModifierTypeCheck, Symbol, SymbolKind, TestingFixtureMarkerArgs, TestingMarkerSemantics, Type,
     TypeBoundInfo, TypeChecker, TypeInfo, TypeParam, VariableInfo, YieldContext, any_expr_in_body,
@@ -11,17 +11,6 @@ use super::{
     is_possible_testing_fixture_decorator, local_type_for_param, resolve_testing_fixture_marker_args,
     validate_async_fixture_yield_shape,
 };
-
-/// Keep return sites only for declarations that can enter shared method-decorator planning. That plan requires
-/// written callable shapes, and a decorator factory must spell its returned callable.
-fn method_decorator_return_owner(function: &FunctionDecl, span: Span) -> Option<Span> {
-    (matches!(function.return_type.node, Type::Function(..))
-        || function
-            .params
-            .first()
-            .is_some_and(|parameter| matches!(parameter.node.ty.node, Type::Function(..))))
-    .then_some(span)
-}
 
 impl TypeChecker {
     /// Collect fixture names before function bodies are checked so dependency metadata is independent of declaration
@@ -87,53 +76,62 @@ impl TypeChecker {
 
     /// Enforce source-language ordering and default rules for `*args` / `**kwargs` declarations.
     pub(super) fn validate_callable_rest_params(&mut self, params: &[Spanned<Param>]) {
+        self.validate_callable_param_order(params.iter().map(|param| {
+            (
+                param.node.kind,
+                param.node.name.as_str(),
+                param.node.default.is_some(),
+                param.span,
+            )
+        }));
+    }
+
+    /// Validate the same parameter ordering and omission rules for declarations and function signatures.
+    pub(in crate::typechecker) fn validate_callable_param_order<'a>(
+        &mut self,
+        params: impl Iterator<Item = (ParamKind, &'a str, bool, Span)>,
+    ) {
         let mut saw_rest_positional = false;
         let mut saw_rest_keyword = false;
-        let mut saw_rest = false;
 
-        for param in params {
-            match param.node.kind {
-                ParamKind::Normal => {
+        for (kind, name, omittable, span) in params {
+            match kind {
+                ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly => {
                     if saw_rest_keyword {
                         self.errors.push(errors::invalid_rest_parameter_order(
                             "Normal parameters cannot appear after a `**kwargs` rest parameter",
-                            param.span,
+                            span,
                         ));
-                    } else if saw_rest {
+                    } else if saw_rest_positional && kind.accepts_position() {
                         self.errors.push(errors::invalid_rest_parameter_order(
                             "Normal parameters cannot appear after a rest parameter",
-                            param.span,
+                            span,
                         ));
                     }
                 }
                 ParamKind::RestPositional => {
                     if saw_rest_positional {
-                        self.errors.push(errors::duplicate_rest_parameter("*args", param.span));
+                        self.errors.push(errors::duplicate_rest_parameter("*args", span));
                     }
                     if saw_rest_keyword {
                         self.errors.push(errors::invalid_rest_parameter_order(
                             "`*args` must appear before `**kwargs`",
-                            param.span,
+                            span,
                         ));
                     }
-                    if param.node.default.is_some() {
-                        self.errors
-                            .push(errors::rest_parameter_default_not_allowed(&param.node.name, param.span));
+                    if omittable {
+                        self.errors.push(errors::rest_parameter_default_not_allowed(name, span));
                     }
                     saw_rest_positional = true;
-                    saw_rest = true;
                 }
                 ParamKind::RestKeyword => {
                     if saw_rest_keyword {
-                        self.errors
-                            .push(errors::duplicate_rest_parameter("**kwargs", param.span));
+                        self.errors.push(errors::duplicate_rest_parameter("**kwargs", span));
                     }
-                    if param.node.default.is_some() {
-                        self.errors
-                            .push(errors::rest_parameter_default_not_allowed(&param.node.name, param.span));
+                    if omittable {
+                        self.errors.push(errors::rest_parameter_default_not_allowed(name, span));
                     }
                     saw_rest_keyword = true;
-                    saw_rest = true;
                 }
             }
         }
@@ -255,6 +253,7 @@ impl TypeChecker {
             &func.params,
             &resolved_param_types,
         );
+        self.note_callable_return_annotation(&func.return_type);
         for (slot, (param, resolved_ty)) in func.params.iter().zip(resolved_param_types).enumerate() {
             self.bind_checked_callable_parameter(param, resolved_ty, slot, None);
         }
@@ -304,7 +303,7 @@ impl TypeChecker {
                 yield_context,
                 true,
             ),
-            function: method_decorator_return_owner(func, decl_span),
+            function: self.method_decorator_return_owner(func, decl_span),
             c_abi_raw_call_owner: std::mem::replace(
                 &mut self.current_c_abi_raw_call_owner,
                 previous_c_abi_raw_call_owner,
@@ -338,6 +337,7 @@ impl TypeChecker {
             &func.params,
             &resolved_param_types,
         );
+        self.note_callable_return_annotation(&func.return_type);
         for (slot, (param, resolved_ty)) in func.params.iter().zip(resolved_param_types).enumerate() {
             self.bind_checked_callable_parameter(param, resolved_ty, slot, None);
         }
@@ -364,7 +364,7 @@ impl TypeChecker {
                 YieldContext::Disallowed,
                 true,
             ),
-            function: method_decorator_return_owner(func, decl_span),
+            function: self.method_decorator_return_owner(func, decl_span),
             c_abi_raw_call_owner: std::mem::replace(
                 &mut self.current_c_abi_raw_call_owner,
                 previous_c_abi_raw_call_owner,
@@ -390,7 +390,6 @@ impl TypeChecker {
                 SemanticSourceTargetKind::GenericBinder,
             );
         }
-        self.refuse_unsupported_callable_markers(&func.type_params, CallableMarkerOwner::Callable);
         let mut active_bounds = self.type_param_bound_details_from_type_params(&func.type_params);
         self.activate_signature_bounds(span, &mut active_bounds);
         self.current_type_param_bound_details.push(active_bounds);
@@ -617,7 +616,7 @@ impl TypeChecker {
             .current_body_identity()
             .and_then(|identity| self.checked_input_contract(identity, slot))
             .cloned();
-        if param.node.is_mut && param.node.kind == ParamKind::Normal {
+        if param.node.is_mut && param.node.kind.is_fixed() {
             if let Some(contract) = &input {
                 self.type_info.declarations.mut_param_markers.insert(
                     (param.span, param.node.name.clone()),
@@ -712,8 +711,9 @@ impl TypeChecker {
                 let annotation = self.parameter_annotation(param, explicit_borrows);
                 let param_ty = self.resolve_type_checked_for_input(&annotation, defer_inputs);
                 let param_ty = self.canonical_borrow_type(param_ty, explicit_borrows);
+                let param_ty = self.callable_value_annotation(param_ty, &annotation.node, param.node.is_mut);
                 self.refuse_trait_type_nested_in_annotation(&param_ty, param.node.ty.span);
-                if param.node.kind != ParamKind::Normal {
+                if !param.node.kind.is_fixed() {
                     return param_ty;
                 }
                 let Some(default) = &param.node.default else {
@@ -731,7 +731,9 @@ impl TypeChecker {
                 };
                 self.check_work.callable_defaults += 1;
                 let default_ty = self.check_expr_with_expected(default, Some(&value_ty));
-                if !self.types_compatible(&default_ty, &value_ty)
+                if !(value_ty.stored_callable_signature().is_some()
+                    && self.check_stored_callable(default, &default_ty, &value_ty, &param.node.name))
+                    && !self.types_compatible(&default_ty, &value_ty)
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &value_ty, default.span)
                 {
                     self.errors.push(errors::type_mismatch(

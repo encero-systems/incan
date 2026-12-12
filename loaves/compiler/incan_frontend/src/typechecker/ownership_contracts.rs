@@ -39,10 +39,19 @@ pub(super) use admission::{direct_function_boundary, method_input_header};
 pub(crate) use builtins::{byte_slice_view, carried_view_binding};
 pub(super) use source::{CallableSource, Unavailable};
 
-use super::{TypeCheckInfo, TypeChecker};
+use super::{ResolvedOperatorKind, TypeCheckInfo, TypeChecker};
 use crate::ast::{AssertKind, Expr, Pattern, PatternArg, Span, Spanned, Statement, Type};
 use crate::diagnostics::CompileError;
 use crate::symbols::ResolvedType;
+
+/// Decouple the receiver access of a checked callable invocation from its ordinary argument slots.
+fn callable_receiver_access(kind: ResolvedOperatorKind) -> Option<flow::Access> {
+    match kind {
+        ResolvedOperatorKind::ConsumingCall => Some(flow::Access::Move),
+        ResolvedOperatorKind::MutableCall => Some(flow::Access::Write),
+        _ => None,
+    }
+}
 
 /// Return an assertion's one observed operand when success introduces no stored binding.
 fn assertion_observation(kind: &AssertKind) -> Option<&Spanned<Expr>> {
@@ -380,10 +389,15 @@ impl TypeChecker {
                     && ((call.kind == InputCallKind::Explicit
                         && !self.refused_ownership_authorities.contains(&call.callee))
                         || (call.kind == InputCallKind::Indirect
-                            && call.parameters.iter().any(|parameter| {
-                                self.function_input_mode(&parameter.ty)
-                                    .is_some_and(|(access, _)| access == incan_semantics_core::IncanInputAccess::Owned)
-                            })))
+                            && (self
+                                .type_info
+                                .resolved_operator_call(call.site)
+                                .is_some_and(|operation| operation.kind == ResolvedOperatorKind::ConsumingCall)
+                                || call.parameters.iter().any(|parameter| {
+                                    self.function_input_mode(&parameter.ty).is_some_and(|(access, _)| {
+                                        access == incan_semantics_core::IncanInputAccess::Owned
+                                    })
+                                }))))
             });
         let may_retain_lazy_result = self.lazy_result_bodies.remove(&identity);
         let may_replace_borrowed_iteration = self.iteration_replacement_bodies.remove(&identity);
@@ -450,7 +464,8 @@ impl TypeChecker {
         self.publish_input_flow(callable, span, identity, output, view_refused);
     }
 
-    /// Publish the existing executable input proof and report its own admission diagnostics.
+    /// Publish the executable input proof and report admission diagnostics when the source has not already
+    /// reported an invalid return.
     fn publish_input_flow(
         &mut self,
         callable: CallableSource<'_>,
@@ -459,6 +474,10 @@ impl TypeChecker {
         output: InputFlow,
         view_refused: bool,
     ) {
+        if view_refused {
+            self.type_info.protocols.explicit_input_flow.insert(identity, output);
+            return;
+        }
         let has_source_conflicts = self.retain_local_input_flow(&identity, output);
         // A validated conflict already produced its operation-owned diagnostic. The executable-body gate must still
         // reject that graph if lowering asks for it, but repeating the rejection here exposes an internal proof
@@ -481,7 +500,7 @@ impl TypeChecker {
             );
             return;
         }
-        self.report_unproved_contract(callable, &identity, span, view_refused);
+        self.report_unproved_contract(callable, &identity, span);
     }
 
     /// Keep a body proof for alias lowering. An unavailable place loan needs a source diagnostic before lowering.
@@ -591,23 +610,14 @@ impl TypeChecker {
         }
     }
 
-    /// Report an owning body whose ownership contract its executable input cannot prove, naming where source analysis
-    /// stopped or the graph fault it found. A refused returned view already named the offending return.
-    fn report_unproved_contract(
-        &mut self,
-        callable: CallableSource<'_>,
-        identity: &CanonicalSymbolId,
-        span: Span,
-        view_refused: bool,
-    ) {
+    /// Report an owning body whose ownership contract its executable input cannot prove, naming where source
+    /// analysis stopped or the graph fault it found.
+    fn report_unproved_contract(&mut self, callable: CallableSource<'_>, identity: &CanonicalSymbolId, span: Span) {
         let admission = match callable {
             CallableSource::Function(function) => self.type_info.executable_function_input(identity, function),
             CallableSource::Method(method) => self.type_info.executable_method_input(identity, method),
         };
-        // A refused returned view already names the offending return; admission would only repeat it.
-        if let Err(reason) = admission
-            && !view_refused
-        {
+        if let Err(reason) = admission {
             let mut error = CompileError::type_error(
             format!("Ownership contract cannot be proved: {reason}"), span,
         ).with_stable_code("INCAN-T0123")
@@ -703,7 +713,7 @@ impl TypeChecker {
                 }
                 self.refuse_unimplemented_ownership_annotation(result);
             }
-            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => {
+            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) | Type::AsyncFunction(inner) => {
                 self.refuse_unimplemented_ownership_annotation(inner);
             }
             _ => {}
@@ -713,6 +723,10 @@ impl TypeChecker {
     /// A callable input owns its mode independently of the holder's type. Its referent and the callable result
     /// still pass through the normal annotation checks.
     pub(super) fn refuse_unsupported_function_input(&mut self, parameter: &Spanned<Type>) {
+        let parameter = match &parameter.node {
+            Type::SignatureParameter(parameter) => &parameter.ty,
+            _ => parameter,
+        };
         if let Type::Generic(name, arguments) = &parameter.node
             && let [value] = arguments.as_slice()
             && self

@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use crate::body_ir::{BodyIrModule, IdentityScope, SharedIdentities};
+use crate::body_ir::{BodyIrModule, IdentityScope, SharedIdentities, StaticInitializer};
 
 /// Visit visible bodies, models, enums, aliases and then decorator originals in graph scope-directory order.
-/// Nested executable bodies keep their own inline scope facts.
+/// The planner and independently published owners use this prefix of the namespace scope directory.
 pub fn executable_owner_scopes(module: &mut BodyIrModule) -> impl Iterator<Item = &mut SharedIdentities> {
     module
         .bodies
@@ -39,20 +39,42 @@ pub fn executable_owner_scopes(module: &mut BodyIrModule) -> impl Iterator<Item 
         )
 }
 
+/// Visit every persisted scope in graph directory order. Embedded bodies follow the independently addressed owners.
+pub fn visit_executable_namespace_scopes(module: &mut BodyIrModule, mut visit: impl FnMut(&mut SharedIdentities)) {
+    executable_owner_scopes(module).for_each(&mut visit);
+    for declaration in &mut module.nominal_declarations {
+        if let Some(body) = &mut declaration.field_default_body {
+            visit(&mut body.named_type_identities);
+        }
+        for partial in &mut declaration.method_partial_defaults {
+            visit(&mut partial.frame.named_type_identities);
+        }
+    }
+    for declaration in &mut module.static_declarations {
+        if let StaticInitializer::Computed(body) = &mut declaration.initial {
+            visit(&mut body.named_type_identities);
+        }
+    }
+    for binding in &mut module.decorated_bindings {
+        if let Some(body) = &mut binding.initializer {
+            visit(&mut body.named_type_identities);
+        }
+    }
+}
+
 /// Collect first-use scope slots and give checked owners the same immutable maps that their namespace publishes.
 /// Equal maps reach the resident cache through one allocation, with unchanged bindings and wire order.
 pub fn executable_scope_directory(module: &mut BodyIrModule) -> (Vec<SharedIdentities>, Vec<usize>) {
     let mut directory = ScopeDirectory::default();
-    let slots = executable_owner_scopes(module)
-        .map(|scope| {
-            let slot = directory.add(Arc::clone(scope));
-            let shared = &directory.maps[slot];
-            if !Arc::ptr_eq(scope, shared) {
-                *scope = Arc::clone(shared);
-            }
-            slot
-        })
-        .collect();
+    let mut slots = Vec::new();
+    visit_executable_namespace_scopes(module, |scope| {
+        let slot = directory.add(Arc::clone(scope));
+        let shared = &directory.maps[slot];
+        if !Arc::ptr_eq(scope, shared) {
+            *scope = Arc::clone(shared);
+        }
+        slots.push(slot);
+    });
     (directory.maps, slots)
 }
 

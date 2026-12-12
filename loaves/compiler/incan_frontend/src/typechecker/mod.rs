@@ -45,9 +45,12 @@
 pub(crate) mod body_check;
 mod body_ir_classes;
 mod borrowed_results;
-mod capturing_callables;
+pub(crate) mod capturing_callables;
 mod check_decl;
 mod check_work;
+mod stored_callable_contracts;
+mod stored_callable_threads;
+mod stored_callables;
 pub(crate) use body_check::BodyIrBaselineInputs;
 #[cfg(test)]
 pub(crate) use body_check::CheckedBodyInputError;
@@ -95,6 +98,7 @@ mod ownership_contracts;
 pub use ownership_contracts::CallableInputCheck;
 pub(crate) use ownership_contracts::lending::{LendingPlaces, LendingSlot};
 pub(crate) use ownership_contracts::{CallInputOverlaps, OverlapRepair, settled_call_access};
+pub use stored_callable_contracts::{StoredCallableContracts, StoredCallableEvidence};
 mod program_check;
 mod rust_metadata;
 mod rust_record_reads;
@@ -122,6 +126,7 @@ mod transitive_layouts;
 pub use transitive_layouts::TransitiveLayout;
 mod type_info;
 pub(crate) use type_info::CheckedCallTarget;
+pub(crate) use type_info::MethodReadDecorator;
 pub(crate) use type_info::{ClassLayoutInfo, RustCheckedCall, rust_field_default_function};
 mod undetermined_type_params;
 mod union_member_identity;
@@ -699,6 +704,10 @@ pub struct TypeChecker {
     comprehension_sources: comprehension_sources::ComprehensionSources,
     /// Closures that capture local values, and the parameters and returns of this module that hold them (#1561).
     capturing_callables: capturing_callables::CapturingCallables,
+    /// A collection literal being checked against an identified storage boundary.
+    stored_collection: Option<stored_callables::StoredCollection>,
+    /// A loop binding is a view of the existing collection slot, with the source place's checked reach.
+    stored_iteration_slots: HashMap<Span, stored_callables::IterationSlot>,
     /// The standard package the program being checked is, when it is one; its `std.*` roots are its own modules.
     own_standard_package: Option<&'static StandardPackageNamespacePolicy>,
     /// Checked span constructors waiting for the enclosing direct assignment to name their only legal owner.
@@ -816,6 +825,8 @@ pub struct TypeChecker {
     /// The checker fills this from the same symbol or module-member resolution that produced the callable type. The
     /// subsequent decorator application consumes it once to retain ordered native instance arguments.
     decorator_callable_type_params: Vec<String>,
+    /// Checked callable result dependency of the named function selected at the active decorator path.
+    decorator_callable_result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
     /// Function symbols collected in the current module pass, keyed by source name.
     ///
     /// The checker imports dependency modules into one ambient symbol table. Same-name overload grouping is
@@ -1029,6 +1040,8 @@ pub struct TypeChecker {
     /// from body proofs; each dependency refresh replaces its own entries and a new import set clears the cache.
     dependency_input_contracts:
         std::collections::BTreeMap<CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract>,
+    /// Checked decorator chains of methods owned by the selected editable dependencies.
+    dependency_method_read_decorators: HashMap<CanonicalSymbolId, Vec<MethodReadDecorator>>,
     /// Module path for the program being checked (if known).
     pub current_module_path: Option<Vec<String>>,
     /// Source import aliases with declaration origins known from the dependency import graph.
@@ -1255,9 +1268,11 @@ pub fn check(program: &Program) -> Result<(), Vec<CompileError>> {
 #[cfg(test)]
 mod appended_value_tests;
 #[cfg(test)]
-mod diagnostic_test_support;
+pub(crate) mod diagnostic_test_support;
 #[cfg(test)]
 pub(crate) mod diagnostic_types_tests;
+#[cfg(test)]
+pub(crate) use diagnostic_types_tests::published_prelude::published_prelude;
 #[cfg(test)]
 mod nominal_scope_tests;
 #[cfg(test)]

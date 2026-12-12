@@ -55,6 +55,7 @@ pub struct SettledCallInputs {
     by_owner: HashMap<CanonicalSymbolId, String>,
     contracts: BTreeMap<String, String>,
     ambiguous: BTreeSet<String>,
+    storage: super::stored_callable_reads::StoredCallableReads,
 }
 
 impl SettledCallInputs {
@@ -147,8 +148,19 @@ impl SettledCallInputs {
             by_owner,
             contracts,
             ambiguous,
+            storage: super::stored_callable_reads::StoredCallableReads::default(),
         })
     }
+    /// Index the settled storage modes in the same graph as ordinary argument contracts.
+    pub fn retain_stored_callable_contracts(
+        &mut self,
+        modules: &[bir::BodyIrModule],
+        contracts: &crate::typechecker::StoredCallableContracts,
+    ) -> Result<(), SettledCallError> {
+        self.storage.index(modules, contracts, &self.by_owner)?;
+        Ok(())
+    }
+
     /// The checked target and its current parameter contract, independent of any caller's stored witness.
     pub fn supplied_by(&self, owner: &CanonicalSymbolId) -> Option<(&str, &str)> {
         let target = self.by_owner.get(owner)?;
@@ -160,12 +172,15 @@ impl SettledCallInputs {
         if self.ambiguous.contains(target) {
             return None;
         }
-        self.contracts.get(target).map(String::as_str)
+        self.contracts
+            .get(target)
+            .map(String::as_str)
+            .or_else(|| self.storage.contract(target))
     }
 
     /// Whether `read` still names an unambiguous target whose current contract digest equals the one it recorded.
     pub fn matches(&self, read: &SettledCallRead) -> bool {
-        !self.ambiguous.contains(&read.target) && self.contracts.get(&read.target) == Some(&read.digest)
+        self.contract(&read.target) == Some(read.digest.as_str())
     }
 
     /// Identify the package origin in a stable declaration rendering or its canonical encoded fallback.
@@ -183,7 +198,24 @@ impl SettledCallInputs {
     /// The settled reads the bodies of `module` make: one per calling body and direct function or method target indexed
     /// here, with that target's contract digest, deduplicated and sorted.
     pub fn reads(&self, module: &mut bir::BodyIrModule) -> Vec<SettledCallRead> {
-        let mut result = BTreeSet::new();
+        self.collect_reads(module, BTreeSet::new())
+    }
+
+    /// Retain the same argument reads plus this module's exact stored callable ABI dependencies.
+    pub fn reads_with_storage(
+        &self,
+        module: &mut bir::BodyIrModule,
+        info: &crate::typechecker::TypeCheckInfo,
+    ) -> Vec<SettledCallRead> {
+        self.collect_reads(module, self.storage.reads(module, info))
+    }
+
+    /// Walk the bodies' direct checked calls and finish the combined witness list in stable order.
+    fn collect_reads(
+        &self,
+        module: &mut bir::BodyIrModule,
+        mut result: BTreeSet<SettledCallRead>,
+    ) -> Vec<SettledCallRead> {
         for body in module.bodies.iter_mut().chain(
             module
                 .decorated_bindings

@@ -148,6 +148,7 @@ fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std:
             registry_package: None,
             library_package: None,
             include_inline_tests: false,
+            stored_callable_contracts: None,
         },
     );
     let inputs = SourceInputs {
@@ -418,9 +419,7 @@ fn assert_callable_environments(plan: &crate::plan::Plan) -> Result<(), Box<dyn 
         .iter()
         .find(|function| function.name == "twice")
         .ok_or("missing call-only helper")?;
-    assert!(
-        matches!(helper.parameters.as_slice(), [parameter] if matches!(parameter.ty, PlanType::ExclusiveClosure(_)))
-    );
+    assert!(matches!(helper.parameters.as_slice(), [parameter] if matches!(parameter.ty, PlanType::LendingClosure(_))));
     for owner in ["read", "forward"] {
         let constructor_prefix = format!("__incan_borrowed_callable_{owner}_");
         let envelope = plan
@@ -441,7 +440,7 @@ fn assert_callable_environments(plan: &crate::plan::Plan) -> Result<(), Box<dyn 
                 format!("missing {owner} lending envelope among {names:?}")
             })?;
         assert!(
-            matches!(envelope.return_type, PlanType::ExclusiveClosure(_)),
+            matches!(envelope.return_type, PlanType::LendingClosure(_)),
             "{} has lending carrier {:?}",
             envelope.name,
             envelope.return_type
