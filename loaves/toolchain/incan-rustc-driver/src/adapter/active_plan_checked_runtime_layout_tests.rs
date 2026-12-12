@@ -235,6 +235,11 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    mut result = \"\"\n    for index in range(passes):\n        if index < text.len():\n",
         "            result += text[index] + text[index:index + 1]\n",
         "    return result\n",
+        "pub def checkpoint_view(parts: List[str], passes: int) -> str:\n",
+        "    text = parts[0]\n    mut result = \"\"\n",
+        "    for index in range(passes):\n        if text[index] == \"-\":\n",
+        "            result = text[:index]\n            break\n",
+        "    return result\n",
         "pub def whitespace_parts(text: str) -> List[str]:\n    return text.split_whitespace()\n",
         "pub model DefaultInventory:\n    pub entries: Dict[str, bool] = {}\n",
         "pub def default_inventory() -> DefaultInventory:\n    return DefaultInventory()\n",
@@ -399,6 +404,24 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     );
     let mut module = check_fixture_for(SOURCE, Some("proof"))?;
     let demands = incan_lowering::namespace_nominal_frames(&module);
+    let checkpoint_view = module
+        .bodies
+        .iter()
+        .find(|body| body.name == "checkpoint_view")
+        .ok_or("missing borrowed text checkpoint fixture")?;
+    let checkpoint_demand = demands
+        .iter()
+        .find(|frame| frame.owner == checkpoint_view.direct_call_id.path())
+        .ok_or("missing borrowed text checkpoint demands")?;
+    assert!(
+        checkpoint_demand
+            .demands
+            .runtime_calls
+            .iter()
+            .any(|call| { call.path == "incan_native_runtime::slice_text_cached" && call.local.is_some() }),
+        "checked frame omitted the borrowed text slice's cache: {}",
+        checkpoint_view.render_snapshot()
+    );
     use incan_frontend::typechecker::executable_frames::nominal_planning::{
         decode_nominal_frames, encode_nominal_frames,
     };

@@ -178,12 +178,15 @@ fn selected_read(body: &Body, operand: &Operand, start: usize, text_input: bool)
         PlaceElem::Slice { .. } => CheckedSequenceRead::Slice,
         _ => return None,
     };
+    // A shared text dereference still reads the root whose loop checkpoints the emitter lends.
+    let fields = if matches!(prefix, [PlaceElem::Deref]) && crate::frame_text_reads::checked_string_root(body, local) {
+        Vec::new()
+    } else {
+        checked_collection_fields_in(prefix)?
+    };
     Some(CollectionCallFacts {
         local,
-        kind: CollectionCallKind::Read {
-            fields: checked_collection_fields_in(prefix)?,
-            operation,
-        },
+        kind: CollectionCallKind::Read { fields, operation },
         text_literal: None,
         start,
     })
