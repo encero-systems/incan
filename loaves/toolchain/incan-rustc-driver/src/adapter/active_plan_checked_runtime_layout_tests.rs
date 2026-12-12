@@ -400,6 +400,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    def from_underlying(name: str) -> Result[Self, ValidationError]:\n",
         "        return Ok(CounterName(name))\n",
         "pub def counter_initial(name: CounterName) -> str:\n    return name.0[0]\n",
+        "pub def literal_text_length() -> int:\n    return len(\"text\")\n",
         "\npub model CounterConfig:\n    pub name: CounterName\n",
         "\npub def configure_counter(name: str) -> CounterConfig:\n    return CounterConfig(name=name)\n",
     );
@@ -422,6 +423,17 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             .any(|call| { call.path == "incan_native_runtime::slice_text_cached" && call.local.is_some() }),
         "checked frame omitted the borrowed text slice's cache: {}",
         checkpoint_view.render_snapshot()
+    );
+    let length = demands
+        .iter()
+        .find(|frame| frame.canonical.declaration_name == "literal_text_length")
+        .ok_or("missing literal text length demands")?;
+    assert!(
+        length
+            .demands
+            .runtime_calls
+            .iter()
+            .any(|call| call.path == "incan_native_runtime::length_text")
     );
     use incan_frontend::typechecker::executable_frames::nominal_planning::{
         decode_nominal_frames, encode_nominal_frames,

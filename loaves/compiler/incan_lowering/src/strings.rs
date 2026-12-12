@@ -1,9 +1,11 @@
 //! Admission table for Body IR's canonical text operations.
 
+use incan_lang::lang::builtins::BuiltinFnId;
 use incan_lang::lang::surface::string_methods::StringMethodId;
 use incan_mir_plan_native::{ExternalFunction, ListLeaf, Operand, Place, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    ArgumentElement, BinOp, BuiltinMethodId, Callee, Constant as SourceConstant, HelperOp, Operand as SourceOperand,
+    ArgumentElement, BinOp, BuiltinMethodId, CallableTarget, Callee, Constant as SourceConstant, HelperOp,
+    Operand as SourceOperand,
 };
 
 use crate::frame::{Builder, external_call, temporary};
@@ -188,6 +190,17 @@ impl CheckedTextHelper {
         let selected = match callee {
             Callee::Helper(HelperOp::StrSplit) => return Self::for_split(arguments),
             Callee::Helper(operation) => Self::for_operation(*operation),
+            Callee::Function(CallableTarget::Named(target))
+                if target.builtin == Some(BuiltinFnId::Len)
+                    && matches!(
+                        arguments.first().and_then(ArgumentElement::as_one),
+                        Some(SourceOperand::Constant(
+                            SourceConstant::Str(_) | SourceConstant::FrozenStr(_)
+                        ))
+                    ) =>
+            {
+                Self::for_operation(HelperOp::StrLen)
+            }
             Callee::Method(target) => match target.builtin_operation()? {
                 BuiltinMethodId::Str(method) | BuiltinMethodId::FrozenStr(method) => {
                     Self::select(CheckedTextOperation::Predicate(method))
