@@ -9,7 +9,7 @@ from std.fs import Path
 from pub::incan_platform.probes import process_table
 from pub::incan_platform.rust_std_dispatch import darwin_std_member
 from release_helpers import command_text, manifest_string, read_json
-from release_support import process_identities
+from release_processes import process_identities
 from release_support import verification_toolchain
 from rust_std_dispatch import require_rust_std_dispatch
 
