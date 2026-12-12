@@ -1,14 +1,152 @@
 """Stage source projection records into one body publication, readable by the receipts it prepares."""
 
 from pub::incan_platform.store import Transaction, stage_put
-from pub::internal_models.records import encode_record_key
+from pub::internal_models import CompiledBodyDependencyRead, CompiledNamespaceValue
+from pub::internal_models.checker_records import decode_owned_namespace_view
+from pub::internal_models.executable_body_wire import ExecutableLayoutReference, ExecutableLayoutReferences
+from pub::internal_models.records import RecordKey, encode_record_key
+from compiler_body_projection import ProjectDeclarationSpans, add_namespace_read, project_declaration_span_records
+from compiler_executable_metadata import executable_view
 from compiler_prepared_records import PreparedBodyRecordSource
 from compiler_source_projection import SourceProjection, SourceProjectionRecord
 from compiler_projection_cache import (
     cached_editable_dependency_header_record,
     cached_editable_dependency_signature_record,
-    cached_editable_dependency_span_record,
+    cached_editable_dependency_span_records,
 )
+
+
+pub class ProjectDeclarationSpanStaging:
+    """Resolve and stage each declaration locator once while its executable readers are collected."""
+
+    pub spans: ProjectDeclarationSpans = ProjectDeclarationSpans()
+    providers: Dict[str, list[RecordKey]] = {}
+
+    pub def read(
+        mut self, mut prepared: Transaction, mut source: PreparedBodyRecordSource,
+        projections: Borrowed[Dict[str, SourceProjection]], project_sources: Borrowed[Dict[str, str]],
+        dependency: CompiledBodyDependencyRead, module: str, owner: Option[str],
+    ) -> Result[None, str]:
+        """Bind one checked dependency to its current span and record the precise executable consumers."""
+        if not uses_declaration_position(dependency):
+            return Ok(None)
+        address = dependency.identity
+        if address not in self.providers:
+            mut keys: list[RecordKey] = []
+            for span in project_declaration_span_records(projections, project_sources, dependency)?:
+                stage_source_record(prepared, source, span)?
+                keys.append(span.key)
+            self.providers[address] = keys
+        for key in self.providers[address]:
+            add_namespace_read(self.spans.modules, module, key)
+            if let Some(identity) = owner:
+                add_namespace_read(self.spans.owners, identity, key)
+        return Ok(None)
+
+    pub def read_layout_references(
+        mut self, mut prepared: Transaction, mut source: PreparedBodyRecordSource,
+        projections: Borrowed[Dict[str, SourceProjection]], project_sources: Borrowed[Dict[str, str]],
+        namespaces: Borrowed[list[CompiledNamespaceValue]],
+    ) -> Result[None, str]:
+        """Bind declared inheritance and trait layouts even when no checked owner reads their members."""
+        if not has_project_layout_target(projections):
+            return Ok(None)
+        reader = ExecutableLayoutReferences.open()?
+        mut locators: Dict[str, list[RecordKey]] = {}
+        for namespace in namespaces:
+            if len(namespace.dependencies) == 0 or not has_nominal_layout(projections[namespace.module]):
+                continue
+            body = match len(namespace.published_record):
+                0 => executable_view(namespace.body_ir)?
+                _ => decode_owned_namespace_view(namespace.published_record).map_err(
+                    (error) => f"published namespace refused: {error:?}",
+                )?.body_ir
+            for target in reader.read(body)?:
+                if target.module not in project_sources or project_sources[target.module] == namespace.module:
+                    continue
+                provider = project_sources[target.module]
+                address = f"{provider}\t{target.kind}\t{target.name}\t{target.start}"
+                if address not in locators:
+                    mut keys: list[RecordKey] = []
+                    for span in layout_target_spans(projections[provider], target):
+                        stage_source_record(prepared, source, span)?
+                        keys.append(span.key)
+                    locators[address] = keys
+                for key in locators[address]:
+                    add_namespace_read(self.spans.modules, namespace.module, key)
+        return Ok(None)
+
+
+def has_project_layout_target(projections: Borrowed[Dict[str, SourceProjection]]) -> bool:
+    """Whether this project has a source class or trait that an imported layout can address."""
+    for module in projections.keys():
+        for owner in projections[module].owners:
+            if owner.key.facet.split(":")[0] in ["class", "trait"]:
+                return true
+    return false
+
+
+def has_nominal_layout(projection: Borrowed[SourceProjection]) -> bool:
+    """Whether the namespace can publish a concrete trait or inheritance layout."""
+    for owner in projection.owners:
+        if owner.key.facet.split(":")[0] in ["model", "class", "newtype", "enum"]:
+            return true
+    return false
+
+
+def layout_target_spans(
+    projection: Borrowed[SourceProjection], target: Borrowed[ExecutableLayoutReference],
+) -> list[SourceProjectionRecord]:
+    """Find a declaration or member in the exact source revision that supplied the layout."""
+    if target.kind in ["class", "trait"]:
+        facet = target.kind + ":" + target.name
+        if facet in projection.spans:
+            return [projection.spans[facet]]
+        return []
+    mut result: list[SourceProjectionRecord] = []
+    for facet in projection.spans.keys():
+        parts = facet.split(":")
+        if len(parts) == 4 and parts[3] == target.name and layout_member_kind(parts[0], target.kind):
+            span = projection.spans[facet]
+            if contains_position(span.text, target.start):
+                result.append(span)
+                result.append(projection.spans[parts[1] + ":" + parts[2]])
+    if len(result) == 0:
+        # Synthesized members can use their owning declaration's locator.
+        for owner in projection.owners:
+            facet = owner.key.facet
+            if (
+                facet.split(":")[0] in ["class", "trait"]
+                and contains_position(projection.spans[facet].text, target.start)
+            ):
+                result.append(projection.spans[facet])
+    return result
+
+
+def layout_member_kind(facet: str, target: str) -> bool:
+    """A virtual method slot can carry a property's accessor."""
+    return facet == target or (target == "method" and facet == "property")
+
+
+def contains_position(text: str, position: int) -> bool:
+    """Test a byte position against the projected extents, including same-named overloads."""
+    for placement in text.split("|"):
+        extent = placement.split("+")
+        start = int(extent[0])
+        if start <= position and position < start + int(extent[1]):
+            return true
+    return false
+
+
+def uses_declaration_position(dependency: Borrowed[CompiledBodyDependencyRead]) -> bool:
+    """Select declaration references that reach executable IR as physical locators."""
+    kind = dependency.identity.split(":")[0]
+    if kind in ["trait", "member/variant", "member/method", "member/property", "member/field", "static"]:
+        return true
+    # A type annotation alone does not carry the locator a constructor uses.
+    if kind in ["model", "class", "enum", "newtype", "partial"]:
+        return dependency.reference_subject.startswith("expr:")
+    return false
 
 
 pub def stage_source_record(
@@ -36,11 +174,10 @@ pub def stage_editable_dependency(
     identity: str,
 ) -> Result[None, str]:
     """
-    Stage one editable-package declaration's signature, its span, as bodies name it by its span, and the header of the
-    module that declares it.
+    Stage an editable package's declaration signature, its executable locators, and the declaring module header.
     """
     signature = cached_editable_dependency_signature_record(projections, package, module, name, identity)?
     stage_source_record(prepared, source, signature)?
-    span = cached_editable_dependency_span_record(projections, package, module, name, identity)?
-    stage_source_record(prepared, source, span)?
+    for span in cached_editable_dependency_span_records(projections, package, module, name, identity)?:
+        stage_source_record(prepared, source, span)?
     return stage_source_record(prepared, source, cached_editable_dependency_header_record(projections, package, module))

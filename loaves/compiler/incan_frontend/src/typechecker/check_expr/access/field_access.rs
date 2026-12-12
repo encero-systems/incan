@@ -6,6 +6,7 @@ use super::{
     TypeInfo, VariantInfo, Visibility, canonical_public_library_type_name, conventions, errors,
     substitute_resolved_type, surface_types, type_param_subst_map,
 };
+use crate::ast::ImportPath;
 use crate::typechecker::ResolvedNamespaceMemberKind;
 use incan_semantics_core::SymbolOrigin;
 
@@ -132,33 +133,40 @@ impl TypeChecker {
         span: Span,
         identity: CanonicalSymbolId,
     ) {
-        if let Some(owner) = self.source_member_owner(type_name, &identity).cloned() {
+        if let Some(owner) = self.source_member_owner(type_name, &identity) {
             self.type_info.record_resolved_member_identity(span, identity, owner);
         } else {
             self.type_info.record_resolved_identity(span, identity);
         }
     }
 
-    /// Find a checked member's enclosing declaration, including a provider's trait used through an adopter without
-    /// a consumer import. The member's admitted package and module select the declaration table.
-    fn source_member_owner<'a>(&'a self, name: &'a str, member: &CanonicalSymbolId) -> Option<&'a CanonicalSymbolId> {
+    /// Find a checked member's enclosing declaration through its nominal binding or through the checked module
+    /// that supplies it. The canonical member must belong to that declaration even when the name is shadowed.
+    fn source_member_owner(&self, name: &str, member: &CanonicalSymbolId) -> Option<CanonicalSymbolId> {
         if let Some((_, owner)) = self.declaring_nominal_member(name, member)
             && encloses_member(owner, member)
         {
-            return Some(owner);
+            return Some(owner.clone());
         }
-        let SymbolOrigin::Package { library, module_path } = &member.origin else {
-            return None;
-        };
-        let declared_name = name.rsplit(['.', ':']).next()?;
-        self.loaves
-            .package_names()
-            .filter(|(_, package)| *package == library)
-            .find_map(|(key, _)| {
-                let key = Self::declaration_type_key(key, module_path, declared_name);
-                let owner = self.public_library_type_identities.get(&key)?.canonical.as_ref()?;
-                encloses_member(owner, member).then_some(owner)
-            })
+        match &member.origin {
+            SymbolOrigin::Module(_) => {
+                let (module, declared_name) = self.resolve_bound_trait_path(name)?;
+                self.dependency_member_identity(&ImportPath::simple(module), &declared_name)
+                    .filter(|owner| encloses_member(owner, member))
+            }
+            SymbolOrigin::Package { library, module_path } => {
+                let declared_name = name.rsplit(['.', ':']).next()?;
+                self.loaves
+                    .package_names()
+                    .filter(|(_, package)| *package == library)
+                    .find_map(|(key, _)| {
+                        let key = Self::declaration_type_key(key, module_path, declared_name);
+                        let owner = self.public_library_type_identities.get(&key)?.canonical.as_ref()?;
+                        encloses_member(owner, member).then(|| owner.clone())
+                    })
+            }
+            _ => None,
+        }
     }
 
     /// Select the visible nominal identity without assuming its source spelling is a qualified carrier.

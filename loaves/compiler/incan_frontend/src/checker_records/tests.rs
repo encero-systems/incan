@@ -258,12 +258,11 @@ fn public_generic_trait_methods_keep_their_declaring_trait() -> Result<(), Box<d
     Ok(())
 }
 
-/// An editable sibling enum variant keeps the provider enum as its stable owner, even when another top-level
-/// declaration has the variant's spelling.
+/// Editable sibling members keep their declaring owner when a local trait or another sibling shares its spelling.
 #[test]
 fn sibling_nominal_member_stable_dependency_identity_keeps_owner() -> Result<(), Box<dyn std::error::Error>> {
     let provider = program(
-        "pub model Cancelled:\n    reason: str\n\npub model First:\n    pub transaction: str\n\npub model Second:\n    pub transaction: str\n\npub enum CompletionStatus:\n    Success\n    Failed\n    Cancelled\n",
+        "pub model Cancelled:\n    reason: str\n\npub model First:\n    pub transaction: str\n\npub model Second:\n    pub transaction: str\n\npub enum CompletionStatus:\n    Success\n    Failed\n    Cancelled\n\npub trait Greeting:\n    def message(self) -> str:\n        return \"provider\"\n",
     )?;
     let module_path = vec!["engine_messages".into()];
     let mut provider_checker = TypeChecker::new();
@@ -283,7 +282,31 @@ fn sibling_nominal_member_stable_dependency_identity_keeps_owner() -> Result<(),
         .ok_or("provider namespace was not publishable")?;
 
     let consumer = program(
-        "from engine_messages import CompletionStatus, First, Second\n\ndef selected() -> CompletionStatus:\n    return CompletionStatus.Failed\n\ndef cancelled() -> CompletionStatus:\n    return CompletionStatus.Cancelled\n\ndef first(value: First) -> str:\n    return value.transaction\n\ndef second(value: Second) -> str:\n    return value.transaction\n",
+        r#"from engine_messages import CompletionStatus, First, Second
+import engine_messages as protocol
+
+trait Greeting:
+    def message(self) -> str:
+        return "local"
+
+model Adopter with protocol.Greeting:
+    amount: int
+
+def selected() -> CompletionStatus:
+    return CompletionStatus.Failed
+
+def cancelled() -> CompletionStatus:
+    return CompletionStatus.Cancelled
+
+def first(value: First) -> str:
+    return value.transaction
+
+def second(value: Second) -> str:
+    return value.transaction
+
+def greeting(value: Adopter) -> str:
+    return value.message()
+"#,
     )?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
@@ -333,6 +356,17 @@ fn sibling_nominal_member_stable_dependency_identity_keeps_owner() -> Result<(),
     );
     let facts = checker.type_info().semantic_fact_store(&["main".into()]);
     let contexts = stable_dependency_contexts(&facts);
+    let (member, context) = contexts
+        .iter()
+        .find(|(identity, _)| identity.declaration_name == "message")
+        .ok_or("missing checked owner for qualified sibling default")?;
+    assert_eq!(
+        checker
+            .stable_dependency_identity_with_context(member, Some(context))
+            .map(|identity| identity.render_compact())
+            .as_deref(),
+        Some("member/method:engine_messages::message#in(trait:engine_messages::Greeting)[0]")
+    );
     let mut field_reads = contexts
         .iter()
         .filter(|(identity, _)| identity.declaration_name == "transaction")

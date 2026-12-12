@@ -14,7 +14,7 @@ from compiler_body_fallbacks import (
 from compiler_body_keys import body_key
 from compiler_body_values import NamespacePlanDemand
 from compiler_executable_scopes import ExecutableScopeInputs
-from compiler_body_projection import dependency_read_keys, dependency_signature_key, dependency_span_key, root
+from compiler_body_projection import dependency_read_keys, dependency_signature_key, dependency_span_keys, root
 from compiler_graph_records import EditCutoff
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_plan_reads import PlanReads
@@ -74,9 +74,7 @@ pub def add_fresh_lowering_witnesses(
             signatures.extend(dependency_read_keys(projections, unit, origin, dependency, editable_packages)?)
             if let Some(key) = dependency_call_shape_key(provider_shapes, origin, dependency)?:
                 signatures.append(key)
-            match dependency_span_key(projections, dependency, editable_packages)?:
-                Some(key) => signatures.append(key)
-                None => pass
+            signatures.extend(dependency_span_keys(projections, dependency, editable_packages)?)
             match dependency_signature_key(projections, project_sources, dependency)?:
                 Some(key) =>
                     signatures.append(key)
@@ -127,7 +125,7 @@ pub def lowering_event_source(
         if identity in namespace_demands:
             demand = namespace_demands[identity]
             reads, order = source.retained_namespace_plan(
-                orders, selected, cutoff, demand.module, demand.key, plan_reads,
+                orders, selected, cutoff, demand.module, demand.key, demand.namespace_digest, plan_reads,
             )?
             return Ok(Some(LoweringEventSource(identity=identity, module=demand.module, order=order, body_reads=reads)))
         match source.retained_member_product(orders, selected, cutoff, unit, origin, event)?:
