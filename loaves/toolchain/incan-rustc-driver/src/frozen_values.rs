@@ -3,6 +3,7 @@
 use crate::error::PlanError;
 use crate::plan::{Constant, FrozenValue, PlanType};
 use crate::types::native_type;
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use rustc_abi::{FieldIdx, Size, TagEncoding, VariantIdx, Variants};
 use rustc_index::IndexVec;
 use rustc_middle::mir::{
@@ -10,6 +11,10 @@ use rustc_middle::mir::{
     interpret::{AllocId, AllocInit, Allocation, Pointer, Scalar, alloc_range},
 };
 use rustc_middle::ty::{self, Ty, TyCtxt};
+
+#[cfg(test)]
+#[path = "frozen_values_tests.rs"]
+mod tests;
 
 /// Name unsupported static layouts before they can produce invalid MIR or uninitialized pointer data.
 fn invalid(reason: impl Into<String>) -> PlanError {
@@ -19,56 +24,119 @@ fn invalid(reason: impl Into<String>) -> PlanError {
     }
 }
 
-/// Build the actual dependency-owned wrapper over a fully initialized immutable static slice.
+/// Build the dependency-owned wrapper over its immutable data and any index field declared by the linked carrier.
 pub fn construct<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: &PlanType,
     values: &[FrozenValue],
 ) -> Result<mir::Rvalue<'tcx>, PlanError> {
     let carrier = native_type(tcx, ty)?;
-    let (definition, args, field, element) = storage(tcx, carrier)?;
-    let (alloc_id, meta) = allocate(tcx, element, collection_width(ty)?, values)?;
-    let literal = mir::Operand::Constant(Box::new(mir::ConstOperand {
-        span: rustc_span::DUMMY_SP,
-        user_ty: None,
-        const_: mir::Const::Val(mir::ConstValue::Slice { alloc_id, meta }, field),
-    }));
+    let storage = storage(tcx, carrier, ty)?;
+    let (id, count) = allocate(tcx, storage.element, collection_width(ty)?, values)?;
+    let mut operands = vec![literal_slice(id, count, storage.data)];
+    if let Some(index) = storage.index {
+        operands.push(literal_slice(empty_index(tcx)?, 0, index));
+    }
     Ok(mir::Rvalue::Aggregate(
         Box::new(mir::AggregateKind::Adt(
-            definition.did(),
+            storage.definition.did(),
             VariantIdx::from_usize(0),
-            args,
+            storage.args,
             None,
             None,
         )),
-        IndexVec::from_raw(vec![literal]),
+        IndexVec::from_raw(operands),
     ))
 }
 
-/// Validate that linked metadata still describes a single static slice field; its element layout is authoritative.
-fn storage<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    carrier: Ty<'tcx>,
-) -> Result<(ty::AdtDef<'tcx>, ty::GenericArgsRef<'tcx>, Ty<'tcx>, Ty<'tcx>), PlanError> {
+/// Form a MIR operand using the linked field type and the allocation's element count.
+fn literal_slice(id: AllocId, count: u64, field: Ty<'_>) -> mir::Operand<'_> {
+    mir::Operand::Constant(Box::new(mir::ConstOperand {
+        span: rustc_span::DUMMY_SP,
+        user_ty: None,
+        const_: mir::Const::Val(
+            mir::ConstValue::Slice {
+                alloc_id: id,
+                meta: count,
+            },
+            field,
+        ),
+    }))
+}
+
+/// The linked ADT and its validated slice fields, in declaration order.
+struct Storage<'tcx> {
+    definition: ty::AdtDef<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+    data: Ty<'tcx>,
+    element: Ty<'tcx>,
+    index: Option<Ty<'tcx>>,
+}
+
+/// Validate the linked data slice and admit a second field only for the indexed set and dictionary layouts.
+fn storage<'tcx>(tcx: TyCtxt<'tcx>, carrier: Ty<'tcx>, plan: &PlanType) -> Result<Storage<'tcx>, PlanError> {
     let ty::Adt(definition, args) = carrier.kind() else {
         return Err(invalid("carrier is not an ADT"));
     };
-    if !definition.is_struct() || definition.non_enum_variant().fields.len() != 1 {
-        return Err(invalid("carrier does not have one field"));
+    if !definition.is_struct() {
+        return Err(invalid("carrier is not a struct"));
     }
-    let field = definition.non_enum_variant().fields[FieldIdx::from_usize(0)]
-        .ty(tcx, *args)
-        .skip_normalization();
+    let fields = &definition.non_enum_variant().fields;
+    let [data, remaining @ ..] = fields.raw.as_slice() else {
+        return Err(invalid("carrier has no data field"));
+    };
+    let data_type = data.ty(tcx, *args).skip_normalization();
+    let element = slice_element(data_type).ok_or_else(|| invalid("data field is not a shared static slice"))?;
+    let index = match remaining {
+        [] => None,
+        [index] if indexed_data_matches(plan, element, args) && data.name.as_str() == "data" => {
+            let index_type = index.ty(tcx, *args).skip_normalization();
+            if index.name.as_str() != "index" || slice_element(index_type) != Some(tcx.types.usize) {
+                return Err(invalid("second field must be `index: &'static [usize]`"));
+            }
+            Some(index_type)
+        }
+        [_] => return Err(invalid("two fields require the indexed set or dictionary data layout")),
+        _ => return Err(invalid("carrier has more than two storage fields")),
+    };
+    Ok(Storage {
+        definition: *definition,
+        args: *args,
+        data: data_type,
+        element,
+        index,
+    })
+}
+
+/// The indexed carrier's data rows must retain the linked set element or linked dictionary key and value types.
+fn indexed_data_matches<'tcx>(plan: &PlanType, element: Ty<'tcx>, args: ty::GenericArgsRef<'tcx>) -> bool {
+    let PlanType::FrozenCollection(name, _) = plan else {
+        return false;
+    };
+    match collections::from_str(name) {
+        Some(CollectionTypeId::FrozenSet) => args.types().eq([element]),
+        Some(CollectionTypeId::FrozenDict) => {
+            matches!(element.kind(), ty::Tuple(fields) if args.types().eq(fields.iter()))
+        }
+        _ => false,
+    }
+}
+
+/// Read the element type only from a shared, program-lifetime slice.
+fn slice_element(field: Ty<'_>) -> Option<Ty<'_>> {
     let ty::Ref(region, pointee, rustc_hir::Mutability::Not) = field.kind() else {
-        return Err(invalid("field is not shared storage"));
+        return None;
     };
-    let ty::Slice(element) = pointee.kind() else {
-        return Err(invalid("field is not a slice"));
-    };
-    if !region.is_static() {
-        return Err(invalid("slice lifetime is not static"));
+    match pointee.kind() {
+        ty::Slice(element) if region.is_static() => Some(*element),
+        _ => None,
     }
-    Ok((*definition, *args, field, *element))
+}
+
+/// Give the next runtime an empty index with the target's usize alignment so it uses ordinary key comparisons.
+fn empty_index(tcx: TyCtxt<'_>) -> Result<AllocId, PlanError> {
+    let (id, _) = allocate(tcx, tcx.types.usize, 1, &[])?;
+    Ok(id)
 }
 
 /// A dictionary row has two logical storage arguments. A list item or set item is one value, even if it is a pair.
@@ -212,11 +280,11 @@ fn write<'tcx>(
             )
         }
         (ty::Adt(..), FrozenValue::Bytes(_)) if native_type(tcx, &PlanType::FrozenBytes)? == ty => {
-            let (_, _, field, element) = storage(tcx, ty)?;
-            if element != tcx.types.u8 {
+            let storage = storage(tcx, ty, &PlanType::FrozenBytes)?;
+            if storage.element != tcx.types.u8 {
                 return Err(invalid("frozen byte wrapper element"));
             }
-            write(tcx, allocation, offset + layout.fields.offset(0), field, value)
+            write(tcx, allocation, offset + layout.fields.offset(0), storage.data, value)
         }
         (ty::Ref(region, inner, rustc_hir::Mutability::Not), FrozenValue::Bytes(values))
             if region.is_static() && matches!(inner.kind(), ty::Slice(element) if *element == tcx.types.u8) =>
@@ -236,9 +304,13 @@ fn write<'tcx>(
             )
         }
         (ty::Adt(..), FrozenValue::Collection(carrier, values)) if native_type(tcx, carrier)? == ty => {
-            let (_, _, _, element) = storage(tcx, ty)?;
-            let (id, count) = allocate(tcx, element, collection_width(carrier)?, values)?;
-            fat_pointer(tcx, allocation, offset + layout.fields.offset(0), id, count)
+            let storage = storage(tcx, ty, carrier)?;
+            let (id, count) = allocate(tcx, storage.element, collection_width(carrier)?, values)?;
+            fat_pointer(tcx, allocation, offset + layout.fields.offset(0), id, count)?;
+            if storage.index.is_some() {
+                fat_pointer(tcx, allocation, offset + layout.fields.offset(1), empty_index(tcx)?, 0)?;
+            }
+            Ok(())
         }
         _ => Err(invalid("literal does not match its checked storage type")),
     }
