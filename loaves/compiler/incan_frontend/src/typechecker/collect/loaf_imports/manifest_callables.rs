@@ -12,6 +12,7 @@ impl TypeChecker {
     /// Convert one manifest function export into semantic function metadata.
     pub(in crate::typechecker::collect) fn function_info_from_manifest(&self, export: &FunctionExport) -> FunctionInfo {
         FunctionInfo {
+            result_dependency: export.result_dependency,
             params: self.params_from_manifest(&export.params),
             return_type: resolved_type_from_manifest_type_ref(&export.return_type),
             is_async: export.is_async,
@@ -40,6 +41,7 @@ impl TypeChecker {
     /// Convert one completed partial export into callable metadata for consumers.
     pub(in crate::typechecker::collect) fn partial_info_from_export(&self, export: &PartialExport) -> FunctionInfo {
         FunctionInfo {
+            result_dependency: Default::default(),
             params: self.params_from_manifest(&export.params),
             return_type: resolved_type_from_manifest_type_ref(&export.return_type),
             is_async: export.is_async,

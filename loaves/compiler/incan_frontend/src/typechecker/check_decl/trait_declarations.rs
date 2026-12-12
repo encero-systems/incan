@@ -106,14 +106,16 @@ impl TypeChecker {
         self.enter_owner_bound_scope(&tr.type_params);
         self.refuse_unsupported_callable_markers(
             &tr.type_params,
-            CallableMarkerOwner::Nominal {
+            CallableMarkerOwner {
                 kind: "trait",
                 name: &tr.name,
             },
         );
         for supertrait in &tr.traits {
-            let name = self.resolve_trait_bound_name(&supertrait.node.name, supertrait.node.name_span);
-            let _ = self.resolve_trait_application_arguments(&name, &supertrait.node, supertrait.span);
+            let bootstrap = self.bootstrap_callable_bound(&supertrait.node);
+            let bound = bootstrap.as_ref().unwrap_or(&supertrait.node);
+            let name = self.resolve_trait_bound_name(&bound.name, bound.name_span);
+            let _ = self.resolve_trait_application_arguments(&name, bound, supertrait.span);
         }
         for decorator in &tr.decorators {
             if resolve_decorator_id(&decorator.node, &self.symbols) != Some(DecoratorId::Requires) {

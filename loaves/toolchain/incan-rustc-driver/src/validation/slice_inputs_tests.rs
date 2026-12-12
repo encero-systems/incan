@@ -154,6 +154,7 @@ fn slice_input_plans_pass_validation() -> Result<(), Box<dyn std::error::Error>>
             registry_package: None,
             library_package: None,
             include_inline_tests: false,
+            stored_callable_contracts: None,
         },
     );
     let inputs = SourceInputs {

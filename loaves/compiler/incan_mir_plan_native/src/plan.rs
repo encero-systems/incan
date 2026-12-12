@@ -271,6 +271,8 @@ pub enum GenericLayoutType {
     FunctionPointer(Vec<GenericLayoutType>),
     /// One shared callable input whose referent still contains the provider's layout binders.
     SharedReference(Box<GenericLayoutType>),
+    /// The standard owning callable view with open layout binders and its checked receiver access.
+    CallableView(Vec<GenericLayoutType>, bool),
 }
 
 /// One source field in a generic ADT, in declaration order and with its checked visibility.
@@ -411,7 +413,7 @@ pub struct ModelDeclaration {
     pub fallible_iterator: Option<FallibleIteratorMethods>,
     /// Ordinary native Iterator needs only the selected poll; its sum default remains SDK-owned.
     pub iterator: Option<IteratorMethods>,
-    /// A checked standard Callable1 member and its ordered owned input/output carriers; empty grants no bridge.
+    /// A checked standard callable member and its ordered input and output carriers. Empty grants no bridge.
     pub callable_method: String,
     pub callable_signature: Vec<PlanType>,
     /// The selected source SDK TryFrom[str] identity authenticates this planned Incan conversion root. Empty paired

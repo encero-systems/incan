@@ -71,6 +71,7 @@ pub fn lower_function(
     intrinsics: &mut Vec<EnumDeclaration>,
     type_arguments: &[IncanType],
     role: DecoratorFrame,
+    callable_defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
 ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
     // 1. Validate the source role and declared ABI before creating executable storage.
     let constructors: &ConstructorIndex = &program.constructors;
@@ -132,6 +133,10 @@ pub fn lower_function(
         type_arguments,
         start,
     )?;
+    builder.forwarded_callable_defaults = callable_defaults
+        .iter()
+        .map(|authority| (body.params[authority.slot].local, authority.source.clone()))
+        .collect();
     if let Some(access) = direct_view_access(body) {
         if body.is_generator() {
             return Err("unsupported Body IR returned view in a generator frame".into());
@@ -139,7 +144,7 @@ pub fn lower_function(
         // A carried view's carrier is an ordinary owned result whose carrying payload already holds the borrow.
         builder.returned_view = access;
     }
-    if let Some(view) = &body.returned_view {
+    if let Some(view) = body.explicit_result_dependency() {
         builder.carries_view =
             view.access != IncanInputAccess::Owned && (view.carried.is_some() || !view.component.is_empty());
     }
@@ -150,6 +155,7 @@ pub fn lower_function(
     intrinsics.extend(builder.intrinsics.drain(intrinsics.len()..));
 
     // 3. Retain the completed frame and any producer or program entry wrappers.
+    crate::callable_optionals::retain_optional_adapters(module, &mut builder)?;
     let mut function = Function::new(
         builder.name.clone(),
         parameters,
@@ -219,8 +225,15 @@ fn attach_signature_loans(
     file: &str,
     type_arguments: &[IncanType],
 ) -> Result<(), crate::method_refusals::FrameRefusal> {
+    if matches!(function.return_type, PlanType::BorrowingClosure(_)) {
+        let source = crate::generic_callables::borrowed_callable_return_slot(body)
+            .ok_or("borrowed callable result has no exact captured parameter")?;
+        function.signature_lifetimes = vec![Vec::new(); function.parameters.len() + 1];
+        function.signature_lifetimes[source].push("callable".into());
+        function.signature_lifetimes[function.parameters.len()].push("callable".into());
+    }
     // A returned view's result shares its source parameter's loan; instances recompute the same relation.
-    if let Some(view) = &body.returned_view
+    if let Some(view) = body.explicit_result_dependency()
         && view.access != IncanInputAccess::Owned
     {
         function.signature_lifetimes = signature_lifetimes(body, type_arguments)?;
@@ -379,6 +392,9 @@ fn body_builder(
         borrowed_items: Vec::new(),
         in_place_items: Vec::new(),
         partial_callables: Vec::new(),
+        item_defaults: std::collections::BTreeMap::new(),
+        forwarded_callable_defaults: Vec::new(),
+        optional_adapters: Vec::new(),
         scalar_closures: Vec::new(),
         unproven_closures: Vec::new(),
         closure_drop: Vec::new(),

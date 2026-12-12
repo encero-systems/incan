@@ -160,10 +160,13 @@ def lint_library(
     mut command = Command.new(clippy.0)
     for argument in arguments:
         command.arg(argument)
-    environment = package_environment(facet.project, declared, declared.crate_name)
+    mut environment = package_environment(facet.project, declared, declared.crate_name)
+    if declared.library_unstable():
+        environment["RUSTC_BOOTSTRAP"] = "1"
     for name in sorted([key for key in environment.keys()]):
         command.env(name, environment[name])
-    command.env_remove("RUSTC_BOOTSTRAP")
+    if not declared.library_unstable():
+        command.env_remove("RUSTC_BOOTSTRAP")
     match capture_rust_compiler(command, clippy.0, arguments, environment, declared.crate_name, request.toolchain):
         Err(error) => return Err(f"cannot run {clippy.0}: {error}")
         Ok(result) =>

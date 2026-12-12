@@ -13,6 +13,8 @@ doubled = map(Ok(2), double)
 ```
 """
 
+from std.traits.callable import Callable
+
 
 pub def map[T, E, U](result: Result[T, E], f: Callable[T, U]) -> Result[U, E]:
     """

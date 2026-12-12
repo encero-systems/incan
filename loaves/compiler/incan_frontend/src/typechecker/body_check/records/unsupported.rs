@@ -57,15 +57,17 @@ fn collect_expression_artifacts(value: &ExpressionArtifacts, refusals: &mut Vec<
         computed_property_accesses,
         ident_kinds: _,
         value_destination_types: _,
+        nominal_callable_projections: _,
         numeric_conversion_destinations,
         read_only_dict_lookups,
         chained_values_written_per_target,
         validated_newtype_coercions,
         source_targets: _,
         local_partial_method_targets,
+        bound_method_values,
     } = value;
     collect_nonempty!(refusals, "ExpressionArtifacts"; vocabulary_helper_tokens);
-    collect_nonempty!(refusals, "ExpressionArtifacts"; body_ir_open_calls, body_ir_open_values, body_ir_open_bindings, body_ir_empty_collection_requirements, body_ir_callable_name_reads, body_ir_nominal_pattern_owners, computed_property_accesses, numeric_conversion_destinations, read_only_dict_lookups, chained_values_written_per_target, validated_newtype_coercions, local_partial_method_targets);
+    collect_nonempty!(refusals, "ExpressionArtifacts"; body_ir_open_calls, body_ir_open_values, body_ir_open_bindings, body_ir_empty_collection_requirements, body_ir_callable_name_reads, body_ir_nominal_pattern_owners, computed_property_accesses, numeric_conversion_destinations, read_only_dict_lookups, chained_values_written_per_target, validated_newtype_coercions, local_partial_method_targets, bound_method_values);
 }
 
 /// Refuse every unrepresented nonempty ReferenceArtifacts field; additions must choose a canonical capability.
@@ -86,6 +88,11 @@ pub(super) fn call_artifacts(value: &CallArtifacts) -> Result<(), NodeBindingErr
         body_ir_constructor_field_requirements: _,
         body_ir_reexport_calls: _,
         body_ir_string_slice_members: _,
+        stored_callable_places: _,
+        stored_callable_producers: _,
+        stored_callable_result_bindings: _,
+        stored_callable_evidence: _,
+        body_ir_stored_callable_fields: _,
         body_ir_self_result_methods: _,
         body_ir_async_call_targets: _,
         body_ir_native_constructor_bindings: _,

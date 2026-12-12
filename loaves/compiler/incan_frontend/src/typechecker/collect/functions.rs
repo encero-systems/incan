@@ -21,6 +21,13 @@ impl TypeChecker {
                 let return_type = checker.resolve_type_checked(&route.result);
                 (bounds, params, return_type)
             });
+        let result_dependency = super::callable_results::callable_result_dependency(func, &params, &return_type);
+        if !result_dependency.is_unknown() {
+            self.type_info
+                .declarations
+                .callable_result_dependencies
+                .insert(span, result_dependency);
+        }
         let binding = FunctionBindingInfo {
             is_async: func.is_async(),
             params: params.clone(),
@@ -33,6 +40,7 @@ impl TypeChecker {
         };
         self.record_caller_visible_mut_params(binding.identity.as_ref(), &func.params, &params);
         let mut info = FunctionInfo {
+            result_dependency,
             params,
             return_type,
             is_async: func.is_async(),
@@ -124,6 +132,7 @@ impl TypeChecker {
                 let ty = self.resolve_type_checked(&annotation);
                 let ty = self.canonical_borrow_type(ty, explicit_borrows);
                 let is_mut = self.def_param_shows_changes_to_caller(&p.node, &ty);
+                let ty = self.callable_value_annotation(ty, &annotation.node, p.node.is_mut);
                 CallableParam::named_with_default(p.node.name.clone(), ty, p.node.kind, p.node.default.is_some())
                     .with_mut(is_mut)
                     .with_surface_type_name(surface_type_name)
@@ -180,7 +189,10 @@ impl TypeChecker {
                     tp.name.clone(),
                     tp.bounds
                         .iter()
-                        .map(|bound| self.resolve_generic_bound_name(&bound.name, Span::default()))
+                        .map(|bound| {
+                            let bootstrap = self.bootstrap_callable_bound(bound);
+                            self.resolve_generic_bound_name(&bootstrap.as_ref().unwrap_or(bound).name, bound.name_span)
+                        })
                         .collect(),
                 )
             })
@@ -192,17 +204,21 @@ impl TypeChecker {
                     tp.name.clone(),
                     tp.bounds
                         .iter()
-                        .map(|bound| TypeBoundInfo {
-                            name: self.resolve_generic_bound_name(&bound.name, Span::default()),
-                            source_name: self.trait_bound_source_name(&bound.name),
-                            type_args: bound
-                                .type_args
-                                .iter()
-                                .map(|type_arg| self.resolve_type_checked(type_arg))
-                                .collect(),
-                            module_path: self.trait_bound_module_path(&bound.name),
-                            implementation_type_params: Vec::new(),
-                            inferred: false,
+                        .map(|bound| {
+                            let bootstrap = self.bootstrap_callable_bound(bound);
+                            let bound = bootstrap.as_ref().unwrap_or(bound);
+                            TypeBoundInfo {
+                                name: self.resolve_generic_bound_name(&bound.name, bound.name_span),
+                                source_name: self.trait_bound_source_name(&bound.name),
+                                type_args: bound
+                                    .type_args
+                                    .iter()
+                                    .map(|type_arg| self.resolve_type_checked(type_arg))
+                                    .collect(),
+                                module_path: self.trait_bound_module_path(&bound.name),
+                                implementation_type_params: Vec::new(),
+                                inferred: false,
+                            }
                         })
                         .collect(),
                 )

@@ -399,6 +399,7 @@ fn install_environment_declaration(
     let symbol_id = checker.symbols.define(Symbol {
         name: name.to_owned(),
         kind: SymbolKind::Function(FunctionInfo {
+            result_dependency: Default::default(),
             params: params.clone(),
             return_type: return_type.clone(),
             is_async,

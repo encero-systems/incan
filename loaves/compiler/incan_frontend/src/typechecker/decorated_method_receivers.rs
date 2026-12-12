@@ -22,7 +22,7 @@ use super::{MethodDecoratorReceiverRole, MethodDecoratorReceiverSlot, TypeChecke
 
 /// Return the receiver parameter of a callable shape: its first parameter, when the shape is a callable type.
 fn callable_receiver_slot(shape: &ResolvedType) -> Option<&CallableParam> {
-    match shape {
+    match shape.stored_callable_signature().unwrap_or(shape) {
         ResolvedType::Function(params, _) => params.first(),
         _ => None,
     }
@@ -127,7 +127,7 @@ impl DecoratedMethodReceiver {
     /// Diagnostics use it to spell the shape the source should have written, keeping the rest of the shape and a type
     /// parameter in the receiver position as they are.
     fn surface_shape(&self, shape: &ResolvedType) -> ResolvedType {
-        let ResolvedType::Function(params, ret) = shape else {
+        let ResolvedType::Function(params, ret) = shape.stored_callable_signature().unwrap_or(shape) else {
             return shape.clone();
         };
         let mut params = params.clone();
@@ -196,12 +196,12 @@ impl TypeChecker {
     pub(super) fn apply_user_defined_method_decorator(
         &mut self,
         decorator: &Spanned<Decorator>,
+        callable_ty: ResolvedType,
         binding_ty: ResolvedType,
         method_name: &str,
         receiver: &DecoratedMethodReceiver,
     ) -> ResolvedType {
         let display = Self::decorator_display(&decorator.node);
-        let callable_ty = self.decorator_callable_type(decorator, &display);
 
         // ---- Context: the receiver as the decorator's declared shapes spell it, through any type alias ----
         let (accepted, returned) = match &callable_ty {
@@ -296,9 +296,14 @@ impl TypeChecker {
         let Some(application) = self.type_info.declarations.body_ir_decorator_applications.get_mut(&key) else {
             return;
         };
-        for binding in application.type_bindings.values_mut() {
+        let passing = receiver.with_passing_receiver(input.clone());
+        for binding in application
+            .type_bindings
+            .values_mut()
+            .chain(application.factory_type_args.iter_mut())
+        {
             if binding == input {
-                *binding = receiver.with_passing_receiver(input.clone());
+                *binding = passing.clone();
             }
         }
     }
@@ -389,6 +394,10 @@ impl TypeChecker {
                     .map(move |decorator| (decorator.span, function.name.as_str()))
             })
             .collect();
+        self.record_decorator_identity_results(
+            functions.values().flat_map(|function| &function.decorators),
+            &functions,
+        );
 
         // ---- Context: the decorator chains of `self` methods ----
         let mut plan = ReceiverPlan::default();
@@ -402,6 +411,7 @@ impl TypeChecker {
                 _ => continue,
             };
             for method in methods {
+                self.record_decorator_identity_results(&method.node.decorators, &functions);
                 if method.node.receiver != Some(Receiver::Immutable) {
                     continue;
                 }
@@ -437,6 +447,97 @@ impl TypeChecker {
                 },
             );
         }
+    }
+
+    /// Prove which erased decorators preserve the input's exact callable value. Their initializer evaluates the
+    /// application with its ordinary effects and can retain the original function item in module storage.
+    fn record_decorator_identity_results<'a>(
+        &mut self,
+        decorators: impl IntoIterator<Item = &'a Spanned<Decorator>>,
+        functions: &HashMap<Span, &FunctionDecl>,
+    ) {
+        for decorator in decorators {
+            let Some(application) = self
+                .type_info
+                .declarations
+                .body_ir_decorator_applications
+                .get(&decorator.span)
+            else {
+                continue;
+            };
+            let callable = application
+                .callable_type
+                .stored_callable_signature()
+                .unwrap_or(&application.callable_type);
+            let ResolvedType::Function(parameters, _) = callable else {
+                continue;
+            };
+            let [accepted] = parameters.as_slice() else {
+                continue;
+            };
+            if !matches!(
+                accepted.ty.stored_callable_signature().unwrap_or(&accepted.ty),
+                ResolvedType::Function(..)
+            ) {
+                continue;
+            }
+            let Some(selected) = self.local_function_declaration_span(decorator.span) else {
+                continue;
+            };
+            let retains_item = if decorator.node.is_call {
+                self.known_callable_return_spans(selected, functions)
+                    .is_some_and(|mut returned| {
+                        returned.all(|span| {
+                            self.local_function_declaration_span(span)
+                                .is_some_and(|span| self.returns_own_callable_input(span, functions))
+                        })
+                    })
+            } else {
+                self.returns_own_callable_input(selected, functions)
+            };
+            if retains_item {
+                self.type_info
+                    .declarations
+                    .body_ir_decorator_identity_results
+                    .insert(decorator.span);
+            }
+        }
+    }
+
+    /// Borrow the checked return spans of a local undecorated declaration, including after checker replay.
+    fn known_callable_return_spans(
+        &self,
+        span: Span,
+        functions: &HashMap<Span, &FunctionDecl>,
+    ) -> Option<impl Iterator<Item = Span>> {
+        let declaration = functions.get(&span)?;
+        if declaration.is_async() || !declaration.decorators.is_empty() {
+            return None;
+        }
+        self.type_info
+            .references
+            .function_return_values
+            .get(&span)
+            .filter(|returned| !returned.is_empty())
+            .map(|returned| returned.keys().copied())
+    }
+
+    /// Require every normal return to read the identical immutable parameter resolved in this declaration.
+    fn returns_own_callable_input(&self, span: Span, functions: &HashMap<Span, &FunctionDecl>) -> bool {
+        let Some([parameter]) = functions.get(&span).map(|declaration| declaration.params.as_slice()) else {
+            return false;
+        };
+        !parameter.node.is_mut
+            && self
+                .known_callable_return_spans(span, functions)
+                .is_some_and(|mut returned| {
+                    returned.all(|span| {
+                        self.type_info.resolved_identity(span).is_some_and(|identity| {
+                            identity.kind == SemanticSourceTargetKind::Parameter
+                                && identity.declaration_span == parameter.span
+                        })
+                    })
+                })
     }
 
     /// Plan one decorator of a `self` method: the decorator or factory itself, the decorators a factory returns, and
@@ -824,7 +925,13 @@ impl TypeChecker {
                 }
                 positions
             }
-            MethodDecoratorReceiverRole::Factory => match (&function.return_type.node, &binding.return_type) {
+            MethodDecoratorReceiverRole::Factory => match (
+                self.written_callable_component(&function.return_type.node),
+                binding
+                    .return_type
+                    .stored_callable_signature()
+                    .unwrap_or(&binding.return_type),
+            ) {
                 (Type::Function(params, ret), ResolvedType::Function(resolved_params, resolved_ret)) => {
                     let mut positions = vec![(&ret.node, &**resolved_ret)];
                     if let (Some(param), Some(resolved)) = (params.first(), resolved_params.first()) {
@@ -843,10 +950,37 @@ impl TypeChecker {
             .peekable();
         if holding.peek().is_none() {
             ReceiverShapeSpelling::Absent
-        } else if holding.all(|annotation| matches!(annotation, Type::Function(..))) {
+        } else if holding.all(|annotation| matches!(self.written_callable_component(annotation), Type::Function(..))) {
             ReceiverShapeSpelling::Written
         } else {
             ReceiverShapeSpelling::ThroughAlias
+        }
+    }
+
+    /// Retain the checked return sites of declarations with the written callable shape the decorator plan consumes.
+    /// The same spelling check applies before checking a body and when planning the receiver on the checked chain.
+    pub(super) fn method_decorator_return_owner(&self, function: &FunctionDecl, span: Span) -> Option<Span> {
+        (matches!(
+            self.written_callable_component(&function.return_type.node),
+            Type::Function(..)
+        ) || function.params.first().is_some_and(|parameter| {
+            matches!(
+                self.written_callable_component(&parameter.node.ty.node),
+                Type::Function(..)
+            )
+        }))
+        .then_some(span)
+    }
+
+    /// Peel a directly written wrapper so receiver planning can distinguish it from a transparent type alias.
+    fn written_callable_component<'a>(&self, annotation: &'a Type) -> &'a Type {
+        let arguments = match annotation {
+            Type::Generic(_, args) | Type::DottedGeneric(_, args) => args.as_slice(),
+            _ => return annotation,
+        };
+        match arguments {
+            [signature] if self.is_callable_view_annotation(annotation) => &signature.node,
+            _ => annotation,
         }
     }
 

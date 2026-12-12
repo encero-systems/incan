@@ -1,6 +1,9 @@
 //! Trait bound names and paths, derive trait adoptions, and imported and hidden trait symbols.
 
+use incan_lang::lang::callables;
 use incan_lang::lang::stdlib::{STDLIB_PRELUDE_SEGMENT, STDLIB_ROOT};
+
+use crate::ast::{Spanned, TraitBound, Type};
 
 use super::{
     CanonicalSymbolId, ImportPath, SemanticSourceTargetKind, Span, Symbol, SymbolKind, TraitInfo, TypeBoundInfo,
@@ -8,6 +11,39 @@ use super::{
 };
 
 impl TypeChecker {
+    /// Normalize a resolved standard fixed-arity bound into the stage's single Callable capability.
+    ///
+    /// The original trait remains importable so aliases and re-exports retain their source identity.
+    /// A same-named local or foreign provider never takes this compatibility path.
+    pub(in crate::typechecker) fn bootstrap_callable_bound(&mut self, bound: &TraitBound) -> Option<TraitBound> {
+        let written = self.resolve_trait_bound_name(&bound.name, bound.name_span);
+        let module = self.trait_bound_module_path(&written)?;
+        if !callables::module_path_matches(&module) {
+            return None;
+        }
+        let source_name = self.trait_bound_source_name(&written).unwrap_or(written);
+        let arity = callables::retired_arity(&source_name)?;
+        let (result, params) = bound.type_args.split_last()?;
+        if params.len() != arity {
+            return None;
+        }
+        let name = format!("{}.{}", module.join("."), callables::NAME);
+        if self.lookup_trait_info(&name).is_none() {
+            let info = self.lookup_imported_module_trait(&module, callables::NAME)?;
+            let identity = self
+                .loaf_member_identity(&module, callables::NAME)
+                .or_else(|| self.dependency_member_identity(&ImportPath::simple(module), callables::NAME))?;
+            self.define_hidden_trait_symbol_with_identity(&name, info, Some(identity), bound.name_span);
+        }
+        let signature = Type::Function(params.to_vec(), Box::new(result.clone()));
+        let span = Span::new(bound.name_span.end, result.span.end);
+        Some(TraitBound {
+            name,
+            name_span: bound.name_span,
+            type_args: vec![Spanned::new(signature, span)],
+        })
+    }
+
     /// Return the source module that owns a trait bound, including direct imports and module-qualified spellings.
     ///
     /// A trait the name reaches through no import is declared in the current module, unless it is a builtin trait: the
@@ -247,8 +283,8 @@ impl TypeChecker {
     }
 
     /// Project a checked trait identity into the source-owner form consumed by existing adoption and native-derive
-    /// relations. Standard namespace ownership is checked against the admitted provider; other packages keep their
-    /// explicit public package root. Equal-spelled user modules cannot acquire standard trait semantics.
+    /// relations. Standard namespace ownership comes from an admitted provider or the compiler's grant for the
+    /// standard package being built. Other packages keep their explicit public package root.
     pub(in crate::typechecker) fn canonical_trait_source_target(
         &self,
         identity: &CanonicalSymbolId,
@@ -257,15 +293,22 @@ impl TypeChecker {
             return None;
         }
         let path = match &identity.origin {
-            incan_semantics_core::SymbolOrigin::Module(path) => path.clone(),
+            incan_semantics_core::SymbolOrigin::Module(path) => self
+                .standard_declaring_module(identity)
+                .filter(|standard| self.owns_standard_module(standard))
+                .unwrap_or_else(|| path.clone()),
             incan_semantics_core::SymbolOrigin::Package { library, module_path } => {
-                let standard = std::iter::once("std".to_owned())
+                let standard = std::iter::once(STDLIB_ROOT.to_owned())
                     .chain(module_path.iter().cloned())
                     .collect::<Vec<_>>();
-                if self
-                    .loaves
-                    .owner_of(&standard)
-                    .is_some_and(|owner| owner.artifact.manifest.name == *library)
+                let local_standard_owner = self
+                    .own_standard_package
+                    .is_some_and(|policy| policy.package_name == library && self.owns_standard_module(&standard));
+                if local_standard_owner
+                    || self
+                        .loaves
+                        .owner_of(&standard)
+                        .is_some_and(|owner| owner.artifact.manifest.name == *library)
                 {
                     standard
                 } else {

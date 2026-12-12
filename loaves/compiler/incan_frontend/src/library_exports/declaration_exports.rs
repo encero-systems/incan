@@ -37,6 +37,7 @@ pub(crate) fn checked_function_export(
                 .decorated_function_bindings_by_span
                 .get(&span)?;
             CheckedFunctionExport {
+                result_dependency: Default::default(),
                 ownership: None,
                 name: function.name.clone(),
                 emitted_name: None,
@@ -75,6 +76,7 @@ pub(crate) fn checked_function_export(
 /// the declaring export attaches its own materializable defaults.
 pub(super) fn checked_function_export_from_info(name: &str, info: &FunctionInfo) -> CheckedFunctionExport {
     CheckedFunctionExport {
+        result_dependency: info.result_dependency,
         ownership: None,
         name: name.to_string(),
         emitted_name: info.emitted_name.clone(),

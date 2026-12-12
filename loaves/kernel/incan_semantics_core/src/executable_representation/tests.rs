@@ -33,6 +33,9 @@ fn namespace_scopes_round_trip_and_restore_shared_bindings() -> Result<(), Box<d
     let native = crate::body_ir::rust_item_identity("std::fs::File").ok_or("missing test carrier")?;
     let mut nominal = crate::body_ir::native_opaque_nominal(&native, 0).ok_or("missing nominal layout")?;
     nominal.named_type_identities = Arc::new(source.bodies[0].named_type_identities.as_ref().clone());
+    let mut defaults = body("defaults", 4);
+    defaults.named_type_identities = Arc::new(source.bodies[0].named_type_identities.as_ref().clone());
+    nominal.field_default_body = Some(Box::new(defaults));
     source.nominal_declarations.push(nominal);
     let mut enumeration =
         crate::body_ir::native_enum_declaration("std::cmp::Ordering", vec![], vec![]).ok_or("missing enum layout")?;
@@ -48,10 +51,13 @@ fn namespace_scopes_round_trip_and_restore_shared_bindings() -> Result<(), Box<d
     let ordinary = encode_module(&source)?;
     let (maps, slots) = super::executable_scope_directory(&mut source);
     assert_eq!(maps.len(), 2);
-    assert_eq!(slots, [0, 0, 1, 0, 0, 0]);
-    for (scope, slot) in super::executable_owner_scopes(&mut source).zip(slots) {
-        assert!(Arc::ptr_eq(scope, &maps[slot]));
-    }
+    assert_eq!(slots, [0, 0, 1, 0, 0, 0, 0]);
+    let mut position = 0;
+    super::visit_executable_namespace_scopes(&mut source, |scope| {
+        assert!(Arc::ptr_eq(scope, &maps[slots[position]]));
+        position += 1;
+    });
+    assert_eq!(position, slots.len());
     assert_eq!(encode_module(&source)?, ordinary);
     assert_eq!(decode_module(&ordinary)?, source);
     Ok(())

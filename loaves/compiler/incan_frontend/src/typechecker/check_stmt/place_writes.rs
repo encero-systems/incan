@@ -237,8 +237,21 @@ impl TypeChecker {
     /// the value's destination type when they are compatible.
     fn check_field_assignment_value(&mut self, field_assign: &FieldAssignmentStmt, expected_ty: ResolvedType) {
         self.record_expr_type(field_assign.target_span, expected_ty.clone());
-        let value_ty = self.check_expr_with_expected(&field_assign.value, Some(&expected_ty));
-        if !self.types_compatible(&value_ty, &expected_ty) {
+        let (value_ty, collection) =
+            self.check_stored_collection_value(&field_assign.value, Some(&expected_ty), |checker| {
+                checker.check_expr_with_expected(&field_assign.value, Some(&expected_ty))
+            });
+        let identity = self.type_info.resolved_identity(field_assign.target_span).cloned();
+        let owner = self
+            .type_info
+            .expr_type(field_assign.object.span)
+            .map(|ty| self.diagnostic_type(ty).to_string());
+        let owner = owner.as_deref().unwrap_or(&field_assign.field);
+        self.attach_stored_collection(collection, identity.as_ref(), owner);
+        let stored_callable = identity.as_ref().is_some_and(|identity| {
+            self.check_stored_callable_field(&field_assign.value, &value_ty, &expected_ty, identity, owner)
+        });
+        if !stored_callable && !self.types_compatible(&value_ty, &expected_ty) {
             self.errors.push(errors::field_type_mismatch(
                 &field_assign.field,
                 &self.diagnostic_type(&expected_ty),
@@ -251,7 +264,9 @@ impl TypeChecker {
 
     /// Return the key and value types a list or dict index assignment writes through: `int` and the element type of a
     /// `list[T]`, the key and value types of a `dict[K, V]`.
-    pub(super) fn index_assignment_slot_types(obj_ty: &ResolvedType) -> Option<(ResolvedType, ResolvedType)> {
+    pub(in crate::typechecker) fn index_assignment_slot_types(
+        obj_ty: &ResolvedType,
+    ) -> Option<(ResolvedType, ResolvedType)> {
         let ResolvedType::Generic(name, args) = obj_ty else {
             return None;
         };
@@ -306,6 +321,13 @@ impl TypeChecker {
                     ));
                 }
                 if let Some(elem_ty) = args.first()
+                    && !self.check_stored_collection_write(
+                        &index_assign.object,
+                        &index_assign.value,
+                        &value_ty,
+                        elem_ty,
+                        "list element",
+                    )
                     && !self.types_compatible(&value_ty, elem_ty)
                 {
                     self.errors.push(errors::index_value_type_mismatch(
@@ -327,6 +349,13 @@ impl TypeChecker {
                     ));
                 }
                 if let Some(val_ty) = args.get(1)
+                    && !self.check_stored_collection_write(
+                        &index_assign.object,
+                        &index_assign.value,
+                        &value_ty,
+                        val_ty,
+                        "dict value",
+                    )
                     && !self.types_compatible(&value_ty, val_ty)
                 {
                     self.errors.push(errors::index_value_type_mismatch(
