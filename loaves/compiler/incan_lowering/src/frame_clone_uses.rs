@@ -30,53 +30,8 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
         }
     }
     let mut visit = |operand: &Operand, kind, moving_loan| {
-        let Operand::Place(read) = operand else { return };
-        if !matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow)
-            && !(moving_loan && read.fact == OwnershipFact::Move)
-        {
-            return;
-        }
-        let Some(local) = read.place.local_id().map(|local| local.index()) else {
-            return;
-        };
-        if read.place.projection.is_empty() && !can_own_nominal(body, local) {
-            return;
-        }
-        let projection = match read.place.projection.as_slice() {
-            [PlaceElem::Deref, referent @ ..] => referent,
-            projection => projection,
-        };
-        let (prefix, tuple_slot) = match projection.split_last() {
-            Some((
-                PlaceElem::Field {
-                    name,
-                    canonical: None,
-                    structural: true,
-                },
-                prefix,
-            )) => {
-                let Ok(slot) = name.parse::<usize>() else { return };
-                (prefix, Some(slot))
-            }
-            Some((PlaceElem::Index(index), []))
-                if matches!(body.locals.get(local).map(|local| &local.ty), Some(IncanType::Tuple(_))) =>
-            {
-                let Operand::Constant(Constant::Int(index)) = index.as_ref() else {
-                    return;
-                };
-                let Ok(slot) = usize::try_from(*index) else { return };
-                (&[][..], Some(slot))
-            }
-            _ => (projection, None),
-        };
-        if let Some(fields) = checked_collection_fields_in(prefix) {
-            retain(OwnedCloneFacts {
-                local,
-                fields,
-                tuple_slot,
-                kind,
-                start,
-            });
+        if let Some(copy) = retain_owned_clone(body, operand, kind, start, moving_loan) {
+            retain(copy);
         }
     };
     match &statement.kind {
@@ -155,6 +110,61 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
         }
         _ => {}
     }
+}
+
+/// Retain the checked copy of an evaluator's implicit owned return in that evaluator's declaration.
+pub(crate) fn closure_result_copy(body: &Body, result: &Operand, start: usize) -> Option<OwnedCloneFacts> {
+    retain_owned_clone(body, result, OwnedCloneKind::Value, start, false)
+}
+
+/// Identify the exact source slot and canonical field path copied at a checked value boundary.
+fn retain_owned_clone(
+    body: &Body,
+    operand: &Operand,
+    kind: OwnedCloneKind,
+    start: usize,
+    moving_loan: bool,
+) -> Option<OwnedCloneFacts> {
+    let Operand::Place(read) = operand else { return None };
+    if !matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow)
+        && !(moving_loan && read.fact == OwnershipFact::Move)
+    {
+        return None;
+    }
+    let local = read.place.local_id()?.index();
+    if read.place.projection.is_empty() && !can_own_nominal(body, local) {
+        return None;
+    }
+    let projection = match read.place.projection.as_slice() {
+        [PlaceElem::Deref, referent @ ..] => referent,
+        projection => projection,
+    };
+    let (prefix, tuple_slot) = match projection.split_last() {
+        Some((
+            PlaceElem::Field {
+                name,
+                canonical: None,
+                structural: true,
+            },
+            prefix,
+        )) => (prefix, Some(name.parse::<usize>().ok()?)),
+        Some((PlaceElem::Index(index), []))
+            if matches!(body.locals.get(local).map(|local| &local.ty), Some(IncanType::Tuple(_))) =>
+        {
+            let Operand::Constant(Constant::Int(index)) = index.as_ref() else {
+                return None;
+            };
+            (&[][..], Some(usize::try_from(*index).ok()?))
+        }
+        _ => (projection, None),
+    };
+    Some(OwnedCloneFacts {
+        local,
+        fields: checked_collection_fields_in(prefix)?,
+        tuple_slot,
+        kind,
+        start,
+    })
 }
 
 /// A checked move out of a whole lent parameter still needs a copy at an owned destination.

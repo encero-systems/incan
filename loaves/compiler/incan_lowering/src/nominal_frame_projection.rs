@@ -3,7 +3,9 @@
 use std::{collections::BTreeMap, convert::Infallible};
 
 use incan_semantics_core::CanonicalSymbolId;
-use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, Rvalue, Statement, StatementKind};
+use incan_semantics_core::body_ir::{
+    Body, BodyIrModule, CallableParamDefault, Operand, Rvalue, Statement, StatementKind,
+};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use internal_models_native::namespace_nominal_records::{
     ClosureBranch, ClosureFrameFacts, ExternalUseOrder, FrameDemandFacts, NominalFrameFacts, RuntimeCallFacts,
@@ -47,7 +49,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             owner.into_owned(),
             body.is_generator(),
             &mut facts,
-            false,
+            None,
         ) {
             facts.push(frame);
         }
@@ -66,7 +68,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                         model_default_owner(body, slot),
                         false,
                         &mut facts,
-                        false,
+                        None,
                     )
                 {
                     facts.push(projected);
@@ -107,7 +109,7 @@ pub(crate) fn project_model_default(
         model_default_owner(body, slot),
         false,
         &mut Vec::new(),
-        false,
+        None,
     )
 }
 
@@ -128,7 +130,7 @@ fn project_frame<'body>(
     owner: String,
     generator: bool,
     evaluators: &mut Vec<NominalFrameFacts>,
-    nested: bool,
+    evaluator_result: Option<(&Operand, usize)>,
 ) -> Option<NominalFrameFacts> {
     let mut generic_calls = Vec::new();
     let mut projection = DemandProjection::default();
@@ -161,7 +163,7 @@ fn project_frame<'body>(
                     ..
                 } = &statement.kind
             {
-                scopes.push((evaluator_owner(&owner, site), closure.stmts.as_slice()));
+                scopes.push((evaluator_owner(&owner, site), closure.as_ref(), site.start));
                 return true;
             }
         }
@@ -176,18 +178,30 @@ fn project_frame<'body>(
         |input, start| projection.observe(body, input, start),
         Some(&mut visit_statement),
     );
-    for (address, statements) in scopes {
-        if let Some(mut evaluator) =
-            project_frame(module, declarations, body, statements, address, false, evaluators, true)
-        {
+    for (address, closure, start) in scopes {
+        if let Some(mut evaluator) = project_frame(
+            module,
+            declarations,
+            body,
+            &closure.stmts,
+            address,
+            false,
+            evaluators,
+            Some((&closure.result, start)),
+        ) {
             generic_calls.append(&mut evaluator.generic_calls);
             projection.facts.members.append(&mut evaluator.demands.members);
             evaluators.push(evaluator);
         }
     }
+    if let Some((result, start)) = evaluator_result
+        && let Some(copy) = crate::frame_clone_uses::closure_result_copy(body, result, start)
+    {
+        projection.observe(body, DeclaredFrameInput::OwnedClone(copy), start);
+    }
     let mut demands = projection.finish();
     demands.generator = generator;
-    if !nested {
+    if evaluator_result.is_none() {
         demands.receiver_aliases = crate::class_inheritance::receiver_alias_edges(body);
         demands.carriers = crate::carrier_reads::record_carrier_reads(body, &storage.taking);
     }

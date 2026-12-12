@@ -63,6 +63,9 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    snapshot.values.reserve(count)\n    snapshot.values.reserve_exact(count)\n",
         "pub def reserve_nested_snapshot_values(mut snapshots: Dict[int, Snapshot], key: int, count: int) -> None:\n",
         "    snapshots[key].values.reserve_exact(count)\n",
+        "@derive(Clone)\npub model SnapshotPacket:\n    pub value: Snapshot\n",
+        "pub def extract_snapshot(wrapped: Result[SnapshotPacket, str]) -> Result[Snapshot, str]:\n",
+        "    return wrapped.map((packet) => packet.value)\n",
         "pub def copy_dictionary_values(value: Snapshot) -> Dict[str, Snapshot]:\n",
         "    return {\"first\": value, \"second\": value}\n",
         "pub def compare_snapshot_loans(left: List[Snapshot], right: List[Snapshot], index: int) -> bool:\n",
@@ -768,8 +771,8 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         .collect::<Vec<_>>();
     assert_eq!(
         helpers.len(),
-        10,
-        "expected five checked evaluator and constructor pairs"
+        11,
+        "expected five checked evaluator and constructor pairs and one capture-free evaluator"
     );
     for helper in helpers {
         assert!(
@@ -792,6 +795,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "missing projected pointer or scoped callback adapters"
     );
     for call in [
+        "return wrapped.map((packet) => packet.value)",
         "own_generic(value)",
         "choose_snapshot(value)",
         "for owned_snapshot in items",
