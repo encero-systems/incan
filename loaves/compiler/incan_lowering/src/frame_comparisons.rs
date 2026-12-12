@@ -84,6 +84,14 @@ pub(crate) fn declare_comparison(
         )?);
         return Ok(());
     }
+    if left == right && matches!(left, PlanType::Enum(..)) {
+        if let Some((declaration, _)) =
+            crate::operators::enum_comparison_declaration(frame.program, intrinsics, &left, operator, span)?
+        {
+            externals.push(declaration);
+        }
+        return Ok(());
+    }
     let (Some(first), Some(second)) = (equality_shape(&left), equality_shape(&right)) else {
         return Ok(());
     };

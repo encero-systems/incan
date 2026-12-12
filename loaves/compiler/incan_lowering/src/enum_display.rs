@@ -70,10 +70,12 @@ pub fn native_enum_owner(builder: &Builder, owner: i64) -> bool {
     let Some(declaration) = builder.enums().get(table_position(owner)) else {
         return false;
     };
-    if library_enum_item(declaration).is_empty() {
-        return false;
-    }
-    matches!(declaration.canonical.origin, SymbolOrigin::RustCrate(_))
+    native_enum_declaration(declaration)
+}
+
+/// Whether retained metadata selects a Rust enum's physical layout and trait implementations.
+pub(crate) fn native_enum_declaration(declaration: &incan_semantics_core::body_ir::EnumDeclaration) -> bool {
+    !library_enum_item(declaration).is_empty() && matches!(declaration.canonical.origin, SymbolOrigin::RustCrate(_))
 }
 
 /// Format an enum through its retained Debug implementation without cloning or consuming its payload.
