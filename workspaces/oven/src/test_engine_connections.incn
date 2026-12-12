@@ -40,6 +40,7 @@ from json_fields import required_int, required_text
 from error_text import json_result
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.probes import process_tree_usage
+from pub::incan_platform.resident_processes import process_rows
 
 # The entry a crash-matrix project builds after its first build, so the build at the boundary compiles and publishes.
 const EDITED_ENTRY: str = "def main() -> None:\n    shown = \"admitted\"\n    println(shown)\n"
@@ -542,9 +543,11 @@ def traced_pid(trace: Path, prefix: str, field: str) -> Result[str, str]:
 
 
 def running(pid: str) -> Result[bool, str]:
-    """Whether a process with id `pid` still exists."""
-    outcome = Command.new("kill").args(["-0", pid]).output().map_err((error) => str(error))?
-    return Ok(outcome.status.success())
+    """Whether `pid` names a process that can still serve, including while its parent is exiting."""
+    for process in process_rows()?:
+        if process.pid == pid:
+            return Ok(true)
+    return Ok(false)
 
 
 def ended_within(pid: str, bound: u64) -> Result[None, str]:
