@@ -4,7 +4,7 @@ use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType,
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, Body, Constant, Operand, OwnershipFact, PlaceElem,
 };
-use incan_semantics_core::{IncanPrimitiveType, IncanType};
+use incan_semantics_core::{IncanInputAccess, IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{
     CheckedOperandAccess, CheckedTextInput, NativeOperandFacts, OwnedCloneKind,
 };
@@ -153,6 +153,39 @@ pub(crate) fn declare_native_operands(
     Ok(())
 }
 
+/// A checked inferred loan can materialize a new carrier before lending it to the callee.
+#[allow(clippy::too_many_arguments)] // The selected parameter and its ordered preparation share both inventories.
+pub(crate) fn declare_parameter_operand(
+    frame: &FrameSelection<'_>,
+    input: &NativeOperandFacts,
+    (expected, access): (&PlanType, IncanInputAccess),
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    if access == IncanInputAccess::InferredShared
+        && matches!(expected, PlanType::EnumRef(..))
+        && input.access == CheckedOperandAccess::Direct
+        && let CheckedTextInput::Local { slot, clone } = input.value
+    {
+        let source = selected_field_type(frame, slot, &input.fields, intrinsics)?;
+        let (referent, _) = crate::explicit_arguments::reference_contract(expected)?;
+        if let Some(layouts) = crate::carrier_operands::carrier_conversion_layouts(&source, &referent, intrinsics) {
+            return declare_carrier_conversion(
+                frame,
+                clone.then_some(source),
+                layouts,
+                intrinsics,
+                span,
+                externals,
+                effects,
+            );
+        }
+    }
+    declare_retained_operand(frame, input, expected, intrinsics, span, externals, effects)
+}
+
 /// Publish preparation for an operand once its exact ABI is available, before the owning call.
 pub(crate) fn declare_retained_operand(
     frame: &FrameSelection<'_>,
@@ -274,10 +307,15 @@ fn declare_direct_operand(
     let payload = boundary_payload_type(&source, expected, intrinsics);
     let expected = payload.as_ref().unwrap_or(expected);
     if let Some(layouts) = crate::carrier_operands::carrier_conversion_layouts(&source, expected, intrinsics) {
-        if clone {
-            declare_owned_boundary_copy(frame, source, span, externals, effects);
-        }
-        return declare_carrier_conversion(frame, layouts, intrinsics, span, externals, effects);
+        return declare_carrier_conversion(
+            frame,
+            clone.then_some(source),
+            layouts,
+            intrinsics,
+            span,
+            externals,
+            effects,
+        );
     }
     if matches!(expected, PlanType::Model(..) | PlanType::Enum(..))
         && ((clone && source == *expected)
@@ -290,14 +328,19 @@ fn declare_direct_operand(
 }
 
 /// Walk the same retained variant payloads that native carrier conversion moves into new storage.
+#[allow(clippy::too_many_arguments)] // The selected carrier and its ordered preparation share both inventories.
 fn declare_carrier_conversion(
     frame: &FrameSelection<'_>,
+    copied_source: Option<PlanType>,
     [source, target]: [&EnumDeclaration; 2],
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
 ) -> Result<(), String> {
+    if let Some(source) = copied_source {
+        declare_owned_boundary_copy(frame, source, span, externals, effects);
+    }
     if source.variants.len() != target.variants.len() {
         return Err("unsupported Body IR carrier conversion variant layout".into());
     }
@@ -309,7 +352,7 @@ fn declare_carrier_conversion(
             let payload = boundary_payload_type(source, target, intrinsics);
             let target = payload.as_ref().unwrap_or(target);
             if let Some(layouts) = crate::carrier_operands::carrier_conversion_layouts(source, target, intrinsics) {
-                declare_carrier_conversion(frame, layouts, intrinsics, span, externals, effects)?;
+                declare_carrier_conversion(frame, None, layouts, intrinsics, span, externals, effects)?;
             } else if matches!(
                 (source, target),
                 (PlanType::ModelRef(source, _), PlanType::Model(target, _))

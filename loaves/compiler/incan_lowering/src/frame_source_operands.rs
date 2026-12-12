@@ -12,7 +12,7 @@ use internal_models_native::namespace_nominal_records::{
 use crate::call_arguments::declare_call_parameter_type;
 use crate::frame_collection_uses::selected_field_type;
 use crate::frame_method_arguments::CheckedCallableRequest;
-use crate::frame_native_operands::{checked_operand, declare_retained_operand};
+use crate::frame_native_operands::{checked_operand, declare_parameter_operand, declare_retained_operand};
 use crate::function_frames::FrameSelection;
 use crate::layout_types::{native_source_type, stored_field_type};
 use crate::nominal_frames::whole_slot;
@@ -404,7 +404,15 @@ pub(crate) fn declare_source_operands(
                 intrinsics,
                 frame.file,
             )?;
-            declare_retained_operand(frame, input, &ty, intrinsics, span, externals, effects)?;
+            declare_parameter_operand(
+                frame,
+                input,
+                (&ty, parameter.input_access),
+                intrinsics,
+                span,
+                externals,
+                effects,
+            )?;
         }
     }
     Ok(true)

@@ -5,7 +5,7 @@ use incan_semantics_core::body_ir::Body;
 use internal_models_native::namespace_nominal_records::NativeOperandFacts;
 
 use crate::call_arguments::declare_instantiated_parameter_type;
-use crate::frame_native_operands::declare_retained_operand;
+use crate::frame_native_operands::declare_parameter_operand;
 use crate::function_frames::FrameSelection;
 use crate::type_parameters::instantiated_signature_result;
 
@@ -40,7 +40,15 @@ pub(crate) fn declare_bound_operands(
             intrinsics,
             frame.file,
         )?;
-        declare_retained_operand(frame, input, &expected, intrinsics, span, externals, effects)?;
+        declare_parameter_operand(
+            frame,
+            input,
+            (&expected, parameter.input_access),
+            intrinsics,
+            span,
+            externals,
+            effects,
+        )?;
     }
     Ok(())
 }

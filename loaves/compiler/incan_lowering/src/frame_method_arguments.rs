@@ -9,7 +9,7 @@ use internal_models_native::namespace_nominal_records::{CheckedOperandAccess, Ch
 use crate::call_arguments::declare_call_parameter_type;
 use crate::frame_call_types::close_arguments;
 use crate::frame_collection_uses::selected_field_type;
-use crate::frame_native_operands::declare_retained_operand;
+use crate::frame_native_operands::declare_parameter_operand;
 use crate::function_frames::FrameSelection;
 use crate::method_calls::selected_method_body;
 use crate::owner_implementations::{SelectedImplementation, owner_implementation};
@@ -143,7 +143,15 @@ pub(crate) fn declare_method_operands(
             intrinsics,
             frame.file,
         )?;
-        declare_retained_operand(frame, input, &expected, intrinsics, span, externals, effects)?;
+        declare_parameter_operand(
+            frame,
+            input,
+            (&expected, parameter.input_access),
+            intrinsics,
+            span,
+            externals,
+            effects,
+        )?;
     }
     Ok(())
 }
