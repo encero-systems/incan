@@ -10,6 +10,7 @@ use super::{
     validate_module_declarations,
 };
 use incan_driver::diagnostics::{capture_warning_output, emit_warning_output};
+use incan_lang::lang::magic_methods::{self, MagicMethodId};
 
 mod attempt;
 pub(super) mod executable_diagnostics;
@@ -25,8 +26,8 @@ pub(super) use source_metadata::{CheckedSourceMetadata, checked_source_metadata}
 /// Recover the declaration that supplies each generated member reachable from the program.
 ///
 /// Checked bodies retain the checker's ownership facts. A whole admitted namespace retains its package roots and
-/// Body IR but drops transient type information. The linked value enum already admitted for one of those roots
-/// supplies the exact owner of its generated `from_value` member.
+/// Body IR but drops transient type information. Its authenticated package roots already supply the nominal
+/// declarations for generated storage shapes and value-enum constructors.
 fn retained_generated_member_owners<'a>(
     modules: &[ParsedModule],
     analysis: &'a CompilationAnalysis,
@@ -41,10 +42,33 @@ fn retained_generated_member_owners<'a>(
             remember_generated_member_owner(&mut owners, member.clone(), owner)?;
         }
     }
-    for declaration in linked.iter().flat_map(|module| &module.value_enum_declarations) {
-        let owner = &declaration.canonical;
-        let member = owner.generated_member("from_value", SemanticSourceTargetKind::Method);
-        remember_generated_member_owner(&mut owners, member, owner)?;
+    let shape = magic_methods::as_str(MagicMethodId::Shape);
+    for module in linked {
+        let stored_owners = module
+            .nominal_declarations
+            .iter()
+            .map(|declaration| &declaration.canonical)
+            .filter(|identity| {
+                matches!(
+                    identity.kind,
+                    SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Newtype
+                )
+            })
+            .chain(
+                module
+                    .enum_declarations
+                    .iter()
+                    .map(|declaration| &declaration.canonical),
+            );
+        for owner in stored_owners {
+            let member = owner.generated_member(shape, SemanticSourceTargetKind::Method);
+            remember_generated_member_owner(&mut owners, member, owner)?;
+        }
+        for declaration in &module.value_enum_declarations {
+            let owner = &declaration.canonical;
+            let member = owner.generated_member("from_value", SemanticSourceTargetKind::Method);
+            remember_generated_member_owner(&mut owners, member, owner)?;
+        }
     }
     Ok(owners)
 }

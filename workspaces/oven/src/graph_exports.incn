@@ -10,21 +10,21 @@ from std.primitives.locking import LockGuard
 from bakery import bakery, claim, find, payload_current, seal, staging
 from bakery_records import Fact
 from files import make_directory
+from graph_bindings import BOUND, graph_directory
 from observation import observe
 from publication import publish
 from unit_publication import record_verified_payload
 from store_path_conversion import payload_path
 from unit_freshness import fingerprint
 
-# The name of a unit's graph inside its export, and of the marker that completes a binding.
+# The name of a unit's graph inside its export.
 const ENTRY: str = "unit.incngraph"
-const BOUND: str = ".bound-with-interface-producer"
 
 
 pub def exported(identity: str) -> Result[Option[Path], str]:
     """The bound graph of a published export; `None` when it was never published."""
     store = bakery()?
-    directory = store.joinpath("graphs").joinpath(identity)
+    directory = graph_directory(store).joinpath(identity)
     if directory.joinpath(BOUND).is_file():
         return Ok(Some(directory.joinpath(ENTRY)))
     match find(store, identity)?:
@@ -67,7 +67,7 @@ def bound(store: Path, fact: Fact) -> Result[Path, str]:
     Bind an export's files to its payloads under one claim, then mark the binding complete; a binder that died first is
     completed by the next one.
     """
-    directory = store.joinpath("graphs").joinpath(fact.identity)
+    directory = graph_directory(store).joinpath(fact.identity)
     marker = directory.joinpath(BOUND)
     if marker.is_file():
         return Ok(directory)

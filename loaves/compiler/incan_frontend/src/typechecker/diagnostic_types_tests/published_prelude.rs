@@ -65,9 +65,12 @@ pub(crate) fn published_prelude(
     )?;
     manifest.contract_metadata.api = Some(api);
     manifest.write_checked_interface(&directory.join(format!("{package}.incnlib")))?;
-    Ok(std::sync::Arc::new(LoafIndex::new([LoafIndex::standard(
-        package, directory,
-    )?])?))
+    Ok(std::sync::Arc::new(LoafIndex::deferred([(
+        package.to_owned(),
+        package.to_owned(),
+        directory.to_owned(),
+        true,
+    )])?))
 }
 
 /// Check a consumer whose generic bounds and adopters come from different source modules.

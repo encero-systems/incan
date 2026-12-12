@@ -122,7 +122,7 @@ impl TypeChecker {
         self.callable_final_record_reuse.insert(owner, fields);
     }
 
-    /// Activate a scalar body's final value and restore its native call signatures before Body IR is reused.
+    /// Activate a scalar body's final value and restore its native dependencies before Body IR is reused.
     pub(in crate::typechecker) fn select_callable_final_record(
         &mut self,
         program: &Program,
@@ -132,7 +132,7 @@ impl TypeChecker {
             .callable_final_record_reuse
             .remove(&owner)
             .ok_or(NodeBindingError::MissingOwner)?;
-        super::rust_artifact_admission::restore_callable_rust_calls(self, program, owner, &fields)?;
+        super::rust_artifact_admission::restore_callable_native_demands(self, program, owner, &fields)?;
         self.selected_final_records.insert(owner, Arc::new(fields));
         Ok(())
     }
