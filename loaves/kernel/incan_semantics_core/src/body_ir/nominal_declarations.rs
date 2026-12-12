@@ -1,9 +1,9 @@
 //! Trait implementations and adoptions, field metadata, nominal declarations, native carriers and held Rust items.
 
 use super::{
-    AggregateKind, Body, BodyIrModule, CanonicalSymbolId, ClassMethodImplementation, CompilerNodeId, Deserialize,
-    EnumDeclaration, IncanType, MethodPartialDefaults, NewtypeDeserialize, NewtypeStringConversion, Rvalue,
-    SemanticSourceTargetKind, Serialize, SharedIdentities, Statement, StatementKind, StaticInitializer,
+    AggregateKind, BinOp, Body, BodyIrModule, CanonicalSymbolId, ClassMethodImplementation, CompilerNodeId, Constant,
+    Deserialize, EnumDeclaration, IncanType, MethodPartialDefaults, NewtypeDeserialize, NewtypeStringConversion,
+    Rvalue, SemanticSourceTargetKind, Serialize, SharedIdentities, Statement, StatementKind, StaticInitializer,
     SymbolNamespace, SymbolOrigin, shared_value,
 };
 use std::fmt::Write as _;
@@ -153,6 +153,17 @@ pub struct ValidatedConstructor {
     pub required_fields: Vec<usize>,
 }
 
+/// One checked primitive comparison over a newtype's underlying value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewtypePredicate {
+    /// Ordered comparison of the restored value to the checked limit.
+    pub operation: BinOp,
+    /// Limit represented in exactly the newtype's checked primitive carrier.
+    pub limit: Constant,
+    /// Source constraint spelling carried by a validation failure.
+    pub description: String,
+}
+
 /// The exact local declaration and canonical field layout for one direct-executable model, class, or raw newtype.
 ///
 /// The record belongs to its declaring module and excludes enums. Nominal owners retain ordered type parameters for
@@ -170,6 +181,12 @@ pub struct NominalDeclaration {
     /// Declared persistent namespace of the source producer; absent for runtime or unscoped declarations.
     #[serde(default)]
     pub record_package_identity: Option<crate::record_identity::RecordPackageIdentity>,
+    /// Why an authored model's current namespace does not provide a persistent identity.
+    #[serde(default)]
+    pub record_identity_absence: Option<crate::record_identity::RecordIdentityAbsence>,
+    /// Checked stored-name continuity of a source model.
+    #[serde(default)]
+    pub renamed_from: Option<crate::record_identity::CheckedRename>,
     /// Checked explicit and derive-expanded adoptions; an absent older fact grants no native trait authority.
     #[serde(default)]
     pub trait_adoptions: Vec<TraitAdoption>,
@@ -218,8 +235,8 @@ pub struct NominalDeclaration {
     /// private fields of a private model remain visible, while type-private fields are excluded.
     #[serde(default)]
     pub reflection_fields: Option<Vec<usize>>,
-    /// Complete immutable records of reflection-visible source fields. None grants no metadata hook; presentation
-    /// values do not change field types or access authority.
+    /// Immutable records of all stored model fields, or of reflection-visible class fields. None grants no
+    /// metadata hook. The reflection slot table independently determines which records public reflection may expose.
     #[serde(default)]
     pub reflection_metadata: Option<Vec<FieldMetadata>>,
     /// Canonical source body selected for a model, class or newtype's standard Eq native equality slot. Carrier
@@ -254,6 +271,10 @@ pub struct NominalDeclaration {
     /// this reference never authorizes a guessed hook, an unchecked payload, or ordinary derive reconstruction.
     #[serde(default)]
     pub newtype_deserialize: NewtypeDeserialize,
+    /// Checked final-state predicates. An empty list authorizes transparent restoration. Absence provides no
+    /// automatic reconstruction authority, including for a newtype whose author wrote an ingress hook.
+    #[serde(default)]
+    pub newtype_predicates: Option<Vec<NewtypePredicate>>,
     /// Direct-only producer attestation for raw closed automatic conversion candidates. The existing canonical
     /// owner/layout remains authoritative; invocation activation and complete chain validation are separate.
     #[serde(default)]
@@ -323,6 +344,8 @@ pub fn native_carrier_nominal(identity: &CanonicalSymbolId) -> Option<NominalDec
     Some(NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item,
         class_inheritance: None,
@@ -346,6 +369,7 @@ pub fn native_carrier_nominal(identity: &CanonicalSymbolId) -> Option<NominalDec
         method_partial_defaults: Vec::new(),
         display_method: None,
         newtype_deserialize: NewtypeDeserialize::Unselected,
+        newtype_predicates: None,
         newtype_string_conversion: NewtypeStringConversion::Unselected,
         derives,
         named_type_identities: Default::default(),
@@ -376,6 +400,8 @@ pub fn native_opaque_nominal(identity: &CanonicalSymbolId, arity: usize) -> Opti
     Some(NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item,
         class_inheritance: None,
@@ -399,6 +425,7 @@ pub fn native_opaque_nominal(identity: &CanonicalSymbolId, arity: usize) -> Opti
         method_partial_defaults: Vec::new(),
         display_method: None,
         newtype_deserialize: NewtypeDeserialize::Unselected,
+        newtype_predicates: None,
         newtype_string_conversion: NewtypeStringConversion::Unselected,
         derives: Vec::new(),
         named_type_identities: Default::default(),

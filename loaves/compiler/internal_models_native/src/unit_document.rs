@@ -180,6 +180,14 @@ const UNIT_DESCRIPTOR_FIELDS: &[UnitField] = &[
         false,
         "omitted",
     ),
+    f(
+        "standalone_script",
+        b"f00042",
+        "boolean",
+        "option<boolean>",
+        false,
+        "omitted",
+    ),
 ];
 
 /// The `unit_loaf` record's fields in selector order.

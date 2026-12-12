@@ -27,6 +27,8 @@ fn source_enum(name: &str, parameters: &[&str], fields: Vec<IncanType>) -> EnumD
     EnumDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         native_item: String::new(),
         direct_declaration_id: CompilerNodeId::declaration_span("app::layouts", 0, 10),
         canonical,
@@ -38,6 +40,7 @@ fn source_enum(name: &str, parameters: &[&str], fields: Vec<IncanType>) -> EnumD
             direct_declaration_id: CompilerNodeId::declaration_span("app::layouts", 11, 20),
             canonical: identity(&format!("{name}Value"), SemanticSourceTargetKind::Variant),
             name: format!("{name}Value"),
+            renamed_from: None,
             fields,
         }],
         derives: Vec::new(),
@@ -50,6 +53,8 @@ fn holder(field: IncanType) -> NominalDeclaration {
     let mut declaration = NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item: String::new(),
         class_inheritance: None,
@@ -66,6 +71,7 @@ fn holder(field: IncanType) -> NominalDeclaration {
         reflection_fields: None,
         display_method: None,
         newtype_deserialize: Default::default(),
+        newtype_predicates: None,
         newtype_string_conversion: Default::default(),
         reflection_metadata: None,
         comparison_equality: None,

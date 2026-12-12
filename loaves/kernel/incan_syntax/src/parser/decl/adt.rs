@@ -8,7 +8,7 @@ impl<'a> Parser<'a> {
     ) -> Result<EnumDecl, CompileError> {
         self.expect_keyword(KeywordId::Enum, "Expected 'enum'")?;
         let name = self.identifier()?;
-        let type_params = self.type_params()?;
+        let (type_params, rename) = self.nominal_rename_header(&name)?;
         let value_type = self.value_enum_type_specifier()?;
         let value_enum_type = value_type.as_ref().map(|ty| ty.node);
         let traits = if self.match_keyword(KeywordId::With) {
@@ -64,6 +64,7 @@ impl<'a> Parser<'a> {
             decorators,
             name,
             type_params,
+            rename,
             value_type,
             traits,
             docstring,
@@ -131,6 +132,7 @@ impl<'a> Parser<'a> {
         let start = self.current_span().start;
         // Allow keywords like "None" as variant names (Rust allows this)
         let name = self.identifier_or_keyword()?;
+        let rename = self.optional_rename_metadata(&name, false)?;
 
         // Detect common mistakes in enum bodies and emit targeted diagnostics.
         if self.check_punct(PunctuationId::FatArrow) {
@@ -177,7 +179,15 @@ impl<'a> Parser<'a> {
         };
 
         let end = self.tokens[self.pos - 1].span.end;
-        Ok(Spanned::new(VariantDecl { name, fields, value }, Span::new(start, end)))
+        Ok(Spanned::new(
+            VariantDecl {
+                name,
+                rename,
+                fields,
+                value,
+            },
+            Span::new(start, end),
+        ))
     }
 
     /// Parse a raw literal for a value enum variant, constrained by the enum backing type.
