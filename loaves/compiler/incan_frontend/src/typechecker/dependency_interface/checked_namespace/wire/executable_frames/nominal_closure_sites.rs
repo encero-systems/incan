@@ -82,7 +82,11 @@ pub(super) fn project_closure(closure: &ClosureFrameFacts, version: NominalFrame
     }
     if version.has_capture_sources() {
         fields.push(Cell::List(
-            closure.capture_sources.iter().map(project_capture_source).collect(),
+            closure
+                .capture_sources
+                .iter()
+                .map(|source| project_capture_source(source, version))
+                .collect(),
         ));
     }
     Cell::Tuple(fields)
@@ -99,7 +103,7 @@ pub(super) fn restore_closure(value: Cell, version: NominalFrameVersion) -> Resu
         };
         sources
             .into_iter()
-            .map(restore_capture_source)
+            .map(|source| restore_capture_source(source, version))
             .collect::<Result<Vec<_>, _>>()?
     } else {
         Vec::new()
@@ -221,7 +225,7 @@ pub(super) fn restore_closure_branch(value: Cell, version: NominalFrameVersion) 
 }
 
 /// Preserve the capture's source and checked access independently of the evaluator's binding.
-fn project_capture_source(source: &ClosureCaptureSource) -> Cell {
+fn project_capture_source(source: &ClosureCaptureSource, version: NominalFrameVersion) -> Cell {
     let access = match source.access {
         ClosureCaptureAccess::Copy => 0usize,
         ClosureCaptureAccess::Move => 1,
@@ -229,17 +233,25 @@ fn project_capture_source(source: &ClosureCaptureSource) -> Cell {
         ClosureCaptureAccess::Shared => 3,
         ClosureCaptureAccess::Exclusive => 4,
     };
-    Cell::Tuple(vec![
-        source.position.project(),
-        source.source.project(),
-        access.project(),
-    ])
+    let mut fields = vec![source.position.project(), source.source.project(), access.project()];
+    if version.has_projected_captures() {
+        fields.push(source.dereference.project());
+        fields.push(collections::project_fields(&source.fields));
+    }
+    Cell::Tuple(fields)
 }
 
 /// Restore a checked capture source before selecting its native storage.
-fn restore_capture_source(value: Cell) -> Result<ClosureCaptureSource, String> {
-    let Cell::Tuple(fields) = value else {
+fn restore_capture_source(value: Cell, version: NominalFrameVersion) -> Result<ClosureCaptureSource, String> {
+    let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace closure capture source".into());
+    };
+    let (dereference, path) = if version.has_projected_captures() {
+        let path = collections::restore_fields(fields.pop().ok_or("missing namespace capture fields")?)?;
+        let dereference = bool::restore(fields.pop().ok_or("missing namespace capture dereference")?)?;
+        (dereference, path)
+    } else {
+        (false, Vec::new())
     };
     let [position, source, access] = fields
         .try_into()
@@ -252,10 +264,17 @@ fn restore_capture_source(value: Cell) -> Result<ClosureCaptureSource, String> {
         4 => ClosureCaptureAccess::Exclusive,
         _ => return Err("invalid namespace closure capture access".into()),
     };
+    if (dereference || !path.is_empty())
+        && !matches!(access, ClosureCaptureAccess::Shared | ClosureCaptureAccess::Exclusive)
+    {
+        return Err("namespace projected capture is not a checked loan".into());
+    }
     Ok(ClosureCaptureSource {
         position: usize::restore(position)?,
         source: usize::restore(source)?,
         access,
+        dereference,
+        fields: path,
     })
 }
 

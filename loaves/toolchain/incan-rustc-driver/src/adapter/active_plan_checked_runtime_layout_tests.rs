@@ -165,6 +165,9 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    if value > 0:\n        return apply_named(source.transform, value)\n    return value\n",
         "pub def forward_scoped(value: int, offset: int) -> int:\n",
         "    if value > 0:\n        return apply_named((item) => item + offset, value)\n    return value\n",
+        "pub def scoped_error_context(labels: List[str], source: Result[int, str]) -> Result[int, str]:\n",
+        "    for label in labels:\n        return source.map_err((reason) => f\"{label}: {reason}\")\n",
+        "    return Ok(0)\n",
         "pub def call_snapshot(callback: (Snapshot) -> int, value: Snapshot) -> int:\n",
         "    result = callback(value)\n    assert len(value.values) >= 0\n    return result\n",
         "pub def append_indexed(mut values: Dict[str, List[int]], key: str) -> None:\n    values[key].append(6)\n",
@@ -671,8 +674,8 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         .collect::<Vec<_>>();
     assert_eq!(
         helpers.len(),
-        8,
-        "expected four checked evaluator and constructor pairs"
+        10,
+        "expected five checked evaluator and constructor pairs"
     );
     for helper in helpers {
         assert!(

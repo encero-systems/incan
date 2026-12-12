@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use incan_mir_plan_native::{Callee, ExternalFunction, PlanType, SourceSpan};
+use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::{IncanType, body_ir::OwnershipFact};
 use internal_models_native::namespace_nominal_records::{ClosureCaptureSource, ClosureFrameFacts, OwnedCloneKind};
 
@@ -56,6 +56,7 @@ fn declare_capture(
     capture: &ClosureCaptureSource,
     checked: &PlanType,
     storage: &PlanType,
+    intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
@@ -65,8 +66,16 @@ fn declare_capture(
         .locals
         .get(capture.source)
         .ok_or("checked capture lost its source slot")?;
-    let reference = matches!(&source.ty, IncanType::Ref(_) | IncanType::RefMut(_));
     let fact = capture.access.ownership();
+    if capture.is_projected() {
+        let projected = if capture.dereference && capture.fields.is_empty() {
+            crate::explicit_arguments::reference_contract(storage)?.0
+        } else {
+            crate::frame_collection_uses::close_field_path(frame, storage.clone(), &capture.fields, intrinsics)?
+        };
+        return Ok(capture_loan(&projected, fact)?.unwrap_or_else(|| checked.clone()));
+    }
+    let reference = matches!(&source.ty, IncanType::Ref(_) | IncanType::RefMut(_));
     if fact == OwnershipFact::Borrow
         && let PlanType::Closure(signature) = storage
     {
@@ -111,6 +120,7 @@ pub(crate) fn declare_capture_storage(
     locals: &[PlanType],
     placed: &BTreeMap<usize, PlanType>,
     site: &ClosureFrameFacts,
+    intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
@@ -126,7 +136,7 @@ pub(crate) fn declare_capture_storage(
                 .get(&(source.source + 1))
                 .or_else(|| locals.get(source.source + 1))
                 .ok_or("checked capture source slot has no carrier")?;
-            declare_capture(frame, source, binding, storage, span, externals, effects)?
+            declare_capture(frame, source, binding, storage, intrinsics, span, externals, effects)?
         } else if site.shared_text.binary_search(&position).is_ok() {
             // Records published before typed capture sources carry the scalar binding and a shared text flag.
             if *binding != PlanType::String {

@@ -167,6 +167,7 @@ impl FrameSelection<'_> {
                     &types,
                     &final_carriers,
                     site,
+                    intrinsics,
                     &span,
                     &mut externals,
                     &mut declaration.native_effects,

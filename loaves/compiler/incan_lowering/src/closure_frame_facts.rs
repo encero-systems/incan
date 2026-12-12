@@ -256,11 +256,24 @@ fn project(
             // A scalar place read carries no native allocation or copy effect.
             continue;
         }
-        let source = whole_slot(&read.place)?;
+        let source = read.place.local_id()?.index();
+        let projection = &read.place.projection;
+        let (dereference, fields) = if projection.is_empty() {
+            (false, Vec::new())
+        } else {
+            if !matches!(access, ClosureCaptureAccess::Shared | ClosureCaptureAccess::Exclusive) {
+                return None;
+            }
+            let referent = projection.strip_prefix(&[PlaceElem::Deref]);
+            let fields = crate::frame_collection_uses::checked_collection_fields_in(referent.unwrap_or(projection))?;
+            (referent.is_some(), fields)
+        };
         capture_sources.push(ClosureCaptureSource {
             position,
             source,
             access,
+            dereference,
+            fields,
         });
     }
     let closure = ClosureFrameFacts {

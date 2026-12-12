@@ -3,7 +3,7 @@
 use incan_semantics_core::body_ir::OwnershipFact;
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
-use super::FrameFormatFacts;
+use super::{FrameFieldRead, FrameFormatFacts};
 
 /// A named function read whose checked destination can require an input forwarder.
 #[derive(Debug, PartialEq)]
@@ -50,7 +50,7 @@ pub enum ClosureRegion {
 }
 
 /// The checked source supplying one capture's storage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct ClosureCaptureSource {
     /// Capture position in the evaluator's argument list.
     pub position: usize,
@@ -58,6 +58,17 @@ pub struct ClosureCaptureSource {
     pub source: usize,
     /// Checked ownership of the captured operand.
     pub access: ClosureCaptureAccess,
+    /// Whether the checked expression explicitly reads the root's referent.
+    pub dereference: bool,
+    /// Fields selected from the checked root in evaluation order.
+    pub fields: Vec<FrameFieldRead>,
+}
+
+impl ClosureCaptureSource {
+    /// Whether this capture is a selected loan of a referent or field.
+    pub fn is_projected(&self) -> bool {
+        self.dereference || !self.fields.is_empty()
+    }
 }
 
 /// The checked ownership operations that can supply a capture.

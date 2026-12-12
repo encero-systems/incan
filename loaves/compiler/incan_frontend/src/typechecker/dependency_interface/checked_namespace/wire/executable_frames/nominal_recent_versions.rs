@@ -12,6 +12,16 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
     if frames.iter().any(|frame| {
         frame
             .demands
+            .closures
+            .iter()
+            .flat_map(|closure| &closure.capture_sources)
+            .any(internal_models_native::namespace_nominal_records::ClosureCaptureSource::is_projected)
+    }) {
+        return Some(NominalFrameVersion::ProjectedCaptures);
+    }
+    if frames.iter().any(|frame| {
+        frame
+            .demands
             .callable_arguments
             .iter()
             .any(CallableArgumentFacts::uses_scoped_argument)

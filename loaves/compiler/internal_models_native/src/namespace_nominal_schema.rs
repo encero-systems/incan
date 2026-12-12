@@ -135,9 +135,14 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     } else {
         "list<tuple<u64,u64,u64,list<tuple<string,string>>>>"
     };
+    let capture_place = if selected.has_projected_captures() {
+        ",boolean,list<tuple<string,string>>"
+    } else {
+        ""
+    };
     let formatted_closure = if selected.has_capture_sources() {
         format!(
-            "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,u64,option<u64>>>,{format_uses},list<tuple<u64,u64,u64>>>>"
+            "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,u64,option<u64>>>,{format_uses},list<tuple<u64,u64,u64{capture_place}>>>>"
         )
     } else {
         format!(
@@ -257,7 +262,8 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::FutureSites
         | NominalFrameVersion::AssociatedApplications
         | NominalFrameVersion::ElementComparisons
-        | NominalFrameVersion::ScopedCallableArguments => (
+        | NominalFrameVersion::ScopedCallableArguments
+        | NominalFrameVersion::ProjectedCaptures => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
@@ -282,6 +288,7 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 NominalFrameVersion::AssociatedApplications => "incan.compiler.namespace-nominal-frames/57",
                 NominalFrameVersion::ElementComparisons => "incan.compiler.namespace-nominal-frames/58",
                 NominalFrameVersion::ScopedCallableArguments => "incan.compiler.namespace-nominal-frames/59",
+                NominalFrameVersion::ProjectedCaptures => "incan.compiler.namespace-nominal-frames/60",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",
