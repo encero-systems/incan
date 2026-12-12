@@ -1,0 +1,33 @@
+# behavior: an unannotated local holds a bound method value and calls it by position or name (#1752, RFC 128)
+# expect-stdout:
+#   7
+#   9
+#   3
+#   6
+#   6
+
+model Invoice:
+    total: int
+
+    def send(self, value: int) -> int:
+        return self.total + value
+
+
+model Counter:
+    value: int
+
+    def bump(mut self, step: int) -> int:
+        self.value = self.value + step
+        return self.value
+
+
+def main() -> None:
+    invoice = Invoice(total=4)
+    send = invoice.send
+    println(send(3))
+    println(send(value=5))
+    mut counter = Counter(value=1)
+    mut bump = counter.bump
+    println(bump(2))
+    println(bump(step=3))
+    println(counter.value)

@@ -211,7 +211,7 @@ def show_typed_factory() -> None:
             assert false
 
 
-def retained_callback() -> () -> str:
+def retained_callback() -> Callable[() -> str]:
     """Return an owned callback whose captured string outlives its creating frame."""
     text = "retained"
     return () => text

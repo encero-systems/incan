@@ -81,7 +81,7 @@ def ignore_success(cursor: Cursor, outcome: Result[int, str]) -> Result[int, str
     return outcome.map_err((error) => f"{error} at {cursor.peek()}")
 
 
-def invoke(callback: (str) -> str) -> str:
+def invoke(callback: Callable[(str) -> str]) -> str:
     """A user function may call its callback repeatedly but cannot retain it."""
     first = callback("invalid")
     assert first == callback("invalid")
@@ -89,7 +89,7 @@ def invoke(callback: (str) -> str) -> str:
 
 
 class Runner:
-    pub def map_err(self, callback: (str) -> str) -> str:
+    pub def map_err(self, callback: Callable[(str) -> str]) -> str:
         """The name grants no built-in behavior; this method has its own checked callback contract."""
         return callback("invalid")
 
@@ -110,13 +110,13 @@ def result_families(field: Field) -> None:
     assert failure.inspect_err((value) => observe(value, field)) == Err(1)
 
 
-def advance(mut cursor: Cursor, callback: () -> int) -> int:
+def advance(mut cursor: Cursor, callback: Callable[() -> int]) -> int:
     """An overlapping exclusive argument prevents capture lending; the callback keeps its original snapshot."""
     cursor.take()
     return callback()
 
 
-def with_value(callback: () -> int, value: int) -> int:
+def with_value(callback: Callable[() -> int], value: int) -> int:
     """Evaluate the callback only after both caller arguments have been evaluated."""
     return callback() + value
 

@@ -166,7 +166,7 @@ def gamma_helper_body() -> str:
     """Keep the helper's semantic body identical when its sibling is removed."""
     return (
         "pub def lone_gamma_two(value: int) -> int:\n"
-        + "    add: (int) -> int = (offset) => value + offset\n"
+        + "    add: Callable[(int) -> int] = (offset) => value + offset\n"
         + '    return add(value + len(" ".join(["a", "b", "c"][:value + 1])))\n'
     )
 

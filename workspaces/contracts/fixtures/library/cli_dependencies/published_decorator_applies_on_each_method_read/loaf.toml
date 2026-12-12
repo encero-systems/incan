@@ -1,0 +1,9 @@
+[project]
+name = "published_decorator_applies_on_each_method_read"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+decorators = { path = "deps/decorators" }

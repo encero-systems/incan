@@ -1,0 +1,31 @@
+# behavior: a callable adopter must accept every promised positional call and return the promised type
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   requires 'ExtraRequired'::__call__ to match its signature
+#   requires 'WrongParameter'::__call__ to match its signature
+#   requires 'WrongResult'::__call__ to match its signature
+#   requires 'MissingMethod'::__call__ to match its signature
+#   Expected: def __call__(self, _: Int) -> Str
+
+from std.traits.callable import Callable
+
+
+model ExtraRequired with Callable[(int) -> str]:
+    def __call__(self, value: int, extra: int) -> str:
+        return f"{value}:{extra}"
+
+
+model WrongParameter with Callable[(int) -> str]:
+    def __call__(self, value: str) -> str:
+        return value
+
+
+model WrongResult with Callable[(int) -> str]:
+    def __call__(self, value: int) -> int:
+        return value
+
+
+model MissingMethod with Callable[(int) -> str]:
+    value: int

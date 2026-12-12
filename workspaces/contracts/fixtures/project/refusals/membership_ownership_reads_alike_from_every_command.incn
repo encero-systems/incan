@@ -36,4 +36,4 @@ def take(value: Reading) -> bool:
 def main() -> None:
     println(Reading(values()) in [Reading(values())])
     println(has(Reading(values()), [Reading(values())]))
-    callback: (Borrowed[Reading]) -> bool = take
+    callback: Callable[(Borrowed[Reading]) -> bool] = take

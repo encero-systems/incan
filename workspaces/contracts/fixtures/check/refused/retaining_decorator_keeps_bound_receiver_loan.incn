@@ -1,0 +1,23 @@
+# behavior: A decorator capturing the bound method keeps the receiver loan until the wrapper's last use.
+# expect-diagnostic: INCAN-T0126
+
+def retain[F with Callable[(value: int) -> int]](callback: F) -> Callable[(value: int) -> int]:
+    return (value) => callback(value) + 1
+
+
+class Counter:
+    pub value: int
+
+    @retain
+    pub def read(self, value: int) -> int:
+        return self.value + value
+
+    pub def bump(mut self) -> None:
+        self.value += 1
+
+
+def main() -> None:
+    mut counter = Counter(value=4)
+    read = counter.read
+    counter.bump()
+    println(read(3))

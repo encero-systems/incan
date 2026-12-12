@@ -6,7 +6,7 @@
 
 from rust::std::process import exit
 
-def build[T](witness: () -> T) -> Option[T]:
+def build[T](witness: Callable[() -> T]) -> Option[T]:
     """Call the witness to produce the specialized payload."""
     return Some(witness())
 

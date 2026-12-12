@@ -501,7 +501,7 @@ def decorated(summary: str) -> str:
     """A module documented by `summary` whose function `doubled` is wrapped by a decorator handing it back."""
     mut source = "\"\"\"" + summary + "\"\"\"\n\n\ndef capture[F](func: F) -> F:\n"
     source = source + "    \"\"\"Hand the function back.\"\"\"\n    return func\n"
-    source = source + "\n\ndef keep[F]() -> ((F) -> F):\n    \"\"\"The decorator.\"\"\"\n"
+    source = source + "\n\ndef keep[F]() -> Callable[(F) -> F]:\n    \"\"\"The decorator.\"\"\"\n"
     source = source + "    return (func) => capture[F](func)\n\n\n@keep()\npub def doubled(value: int) -> int:\n"
     return source + "    \"\"\"Twice the value.\"\"\"\n    return value * 2\n"
 

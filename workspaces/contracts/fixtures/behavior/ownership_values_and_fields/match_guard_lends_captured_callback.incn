@@ -11,13 +11,13 @@ class Cart:
     pub items: list[str]
 
 
-def make_transform() -> (str) -> str:
+def make_transform() -> Callable[(str) -> str]:
     """Return a callable with an owned capture."""
     suffix = 1
     return (item) => f"{item}-{suffix}"
 
 
-def admit(callback: (str) -> None, accept: bool) -> bool:
+def admit(callback: Callable[(str) -> None], accept: bool) -> bool:
     """Invoke the callback even when the guard declines the arm."""
     callback("guard")
     return accept
@@ -28,7 +28,7 @@ def show(matches: bool, accept: bool, checked: Owned[int]) -> None:
     mut cart = Cart(items=[])
     transform = make_transform()
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(transform(item))
+    add: Callable[(str) -> None] = (item) => items.append(transform(item))
     match matches:
         true if admit(add, accept) => println("selected", cart.items)
         _ => println("fallback", cart.items)

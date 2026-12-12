@@ -1,0 +1,8 @@
+# behavior: a callable annotation refuses the retired two-argument shorthand
+# expect-diagnostic: INCAN-T0146
+
+from std.traits.callable import Callable
+
+
+def bad(callback: Callable[int, str]) -> None:
+    pass

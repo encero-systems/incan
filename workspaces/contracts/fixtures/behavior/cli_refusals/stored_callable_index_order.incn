@@ -1,0 +1,19 @@
+# behavior: an out-of-range stored callable lookup fails before evaluating the call's arguments
+# expect-stdout:
+# expect-stderr-contains:
+#   IndexError: index 4 out of range for list of length 1
+# expect-exit: 101
+
+
+def callback(value: int) -> int:
+    return value
+
+
+def argument() -> int:
+    println("argument evaluated")
+    return 7
+
+
+def main() -> None:
+    callbacks: list[Callable[(int) -> int]] = [callback]
+    println(callbacks[4](argument()))

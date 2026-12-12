@@ -7,7 +7,7 @@ def describe(code: int) -> str:
 model Expression:
     seed: int
 
-    def eval(self, render: Callable[int, str]) -> str:
+    def eval(self, render: Callable[(int) -> str]) -> str:
         return render(self.seed)
 
 

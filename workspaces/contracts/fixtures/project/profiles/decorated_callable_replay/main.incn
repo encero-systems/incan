@@ -17,7 +17,7 @@
 static applications: int = 0
 
 
-def keep(callback: (mut Ledger, int) -> int) -> (mut Ledger, int) -> int:
+def keep(callback: Callable[(mut Ledger, int) -> int]) -> Callable[(mut Ledger, int) -> int]:
     """Count initialization and return the method unchanged."""
     applications += 1
     return callback

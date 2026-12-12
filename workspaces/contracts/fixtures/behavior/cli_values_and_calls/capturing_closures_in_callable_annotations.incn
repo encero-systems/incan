@@ -1,0 +1,29 @@
+# behavior: callable annotations hold capturing closures in fields, collections, parameters, and results
+# expect-stdout:
+#   11
+
+model Op:
+    step: Callable[(int) -> int]
+
+
+def keep(f: Callable[(int) -> int]) -> list[Callable[(int) -> int]]:
+    return [f]
+
+
+def apply(f: Callable[(int) -> int], x: int) -> int:
+    return f(x)
+
+
+def pick(n: int, flag: bool) -> Callable[(int) -> int]:
+    if flag:
+        return (x) => x + n
+    return (x) => x - n
+
+
+def main() -> None:
+    n = 10
+    fs: list[Callable[(int) -> int]] = [(x) => x + n]
+    op = Op(step=(x) => x + n)
+    kept = keep((x) => x + n)
+    alias = apply
+    println(alias((x) => x + n, 1))

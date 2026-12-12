@@ -102,7 +102,9 @@ pub def registration_metadata(registration: VocabRegistration) -> JsonValue:
     )
 
 
-pub def run_desugar_worker(desugar: (DesugarRequest) -> Result[DesugarResponse, DesugarError]) -> Result[None, str]:
+pub def run_desugar_worker(
+    desugar: Callable[(DesugarRequest) -> Result[DesugarResponse, DesugarError]],
+) -> Result[None, str]:
     """
     Serve the generated native worker's framed structured protocol until its owner closes input.
 

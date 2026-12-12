@@ -10,7 +10,7 @@ def grow(mut counter: Counter) -> int:
     return counter.value
 
 
-def run(step: (Counter) -> int, counter: Counter) -> int:
+def run(step: Callable[(Counter) -> int], counter: Counter) -> int:
     return step(counter)
 
 

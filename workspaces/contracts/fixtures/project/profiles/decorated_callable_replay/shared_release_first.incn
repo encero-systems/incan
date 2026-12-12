@@ -3,7 +3,7 @@
 static applications: int = 0
 
 
-def keep(callback: (Price, int) -> int) -> (Price, int) -> int:
+def keep(callback: Callable[(Price, int) -> int]) -> Callable[(Price, int) -> int]:
     """Return the input by name in either branch."""
     applications += 1
     if applications == 1:
