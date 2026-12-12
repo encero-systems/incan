@@ -7,10 +7,11 @@ use incan_semantics_core::executable_representation::{
     executable_scope_directory,
 };
 use incan_semantics_core::{CompilerNodeId, encode_incan_symbol_identity};
-use internal_models::NamespaceAtom;
+use internal_models::{NamespaceAtom, PreparedWireReader};
+use internal_models_native::namespace_rows::{decode_prepared_checked_projection, encode_prepared_checked_projection};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 pub mod nominal_planning;
 mod planning_roster;
@@ -18,6 +19,11 @@ mod planning_roster;
 pub use planning_roster::{
     NamespaceDefaultRows, encode_namespace_plan_roster, has_deferred_declaration, open_namespace_plan_roster,
 };
+
+static OWNER_WIRE: LazyLock<Result<PreparedWireReader, String>> =
+    LazyLock::new(internal_models::prepare_executable_owner_reader);
+static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> =
+    LazyLock::new(internal_models::prepare_executable_namespace_reader);
 
 /// Borrowed graph provenance captured from the same activation that built this checked owner.
 pub struct ExecutableOwnerInputs<'a> {
@@ -252,9 +258,10 @@ fn encode_owner_projection(input: ExecutableOwnerInputs<'_>, body: &Body, body_v
         input.scope_digest.map(str::to_owned).project(),
         Cell::Text(input.source.to_owned()),
     ];
-    internal_models::encode_executable_owner_frame(&to_atom(Cell::Record(
-        OWNER_FIELDS.into_iter().zip(values).collect(),
-    )))
+    encode_prepared_checked_projection(
+        OWNER_WIRE.as_ref().map_err(Clone::clone)?,
+        &to_atom(Cell::Record(OWNER_FIELDS.into_iter().zip(values).collect())),
+    )
 }
 
 /// The caller chooses where its checked nominal bindings live before interpreting any owner fields.
@@ -265,18 +272,19 @@ enum OwnerScope {
 
 /// Admit one full checked owner, including its settled call witness, without looking up unselected scope values.
 pub fn open_graph_executable_owner(encoded: &[u8]) -> Result<OpenExecutableOwner, CheckedNamespaceError> {
-    let frame =
-        internal_models::decode_executable_owner_frame(&encoded.to_vec()).map_err(CheckedNamespaceError::Codec)?;
+    let frame = open_owner_projection(encoded).map_err(CheckedNamespaceError::Codec)?;
     decode_owner_projection(frame, OwnerScope::Graph).map_err(CheckedNamespaceError::Restore)
 }
 
 /// Admit the caller's standalone value and refuse graph-only attachments, even for an empty inline scope.
-pub(crate) fn open_inline_executable_owner(encoded: &Vec<u8>) -> Result<EncodedOwnerRepresentation, String> {
-    let opened = decode_owner_projection(
-        internal_models::decode_executable_owner_frame(encoded)?,
-        OwnerScope::Inline,
-    )?;
+pub(crate) fn open_inline_executable_owner(encoded: &[u8]) -> Result<EncodedOwnerRepresentation, String> {
+    let opened = decode_owner_projection(open_owner_projection(encoded)?, OwnerScope::Inline)?;
     Ok(opened.frame)
+}
+
+/// Read standalone and graph owners against the same immutable dictionary used when encoding them.
+fn open_owner_projection(encoded: &[u8]) -> Result<NamespaceAtom, String> {
+    decode_prepared_checked_projection(OWNER_WIRE.as_ref().map_err(Clone::clone)?, encoded)
 }
 
 /// Restore the existing shared provenance and the Body in the scope placement chosen by the caller.
@@ -403,9 +411,13 @@ pub fn encode_graph_executable_namespace(
         usize::project_list(slots),
         Cell::Text(source.to_owned()),
     ];
-    internal_models::encode_executable_namespace_frame(&to_atom(Cell::Record(
-        NAMESPACE_FIELDS.into_iter().zip(values).collect(),
-    )))
+    let wire = NAMESPACE_WIRE
+        .as_ref()
+        .map_err(|error| CheckedNamespaceError::Codec(error.clone()))?;
+    encode_prepared_checked_projection(
+        wire,
+        &to_atom(Cell::Record(NAMESPACE_FIELDS.into_iter().zip(values).collect())),
+    )
     .map_err(CheckedNamespaceError::Codec)
 }
 
