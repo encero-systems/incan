@@ -108,7 +108,7 @@ pub(crate) fn checked_collection_call<'a>(
             )
         }
         StatementKind::Call {
-            callee: Callee::Helper(HelperOp::ListRepeat),
+            callee: Callee::Helper(HelperOp::ListRepeat | HelperOp::RangeListFill),
             args,
             destination: Some(destination),
             ..

@@ -277,6 +277,9 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 }
             }
             if let Some(statics) = statics {
+                crate::frame_static_access::visit_scalar_accesses(statement, statics, |path| {
+                    visit(DeclaredFrameInput::Runtime(path), start);
+                });
                 crate::frame_static_access::visit_checked_accesses(statement, statics, |access| {
                     visit(DeclaredFrameInput::StaticAccess(access), start);
                 });

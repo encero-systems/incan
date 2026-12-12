@@ -838,6 +838,39 @@ impl<'a> ScalarCellOperation<'a> {
         Ok(Self { entry, carrier, store })
     }
 
+    /// Lend the linkage name that identifies the retained scalar storage operation.
+    pub(crate) fn path(&self) -> &'static str {
+        self.entry
+    }
+
+    /// Reopen a checked scalar cell's signature using the same carrier and operation registry.
+    pub(crate) fn for_path(path: &str) -> Option<ScalarCellOperation<'static>> {
+        use incan_mir_plan_native::ListLeaf;
+
+        const CARRIERS: &[PlanType] = &[
+            PlanType::Bool,
+            PlanType::Float,
+            PlanType::Int,
+            PlanType::Set(ListLeaf::Int),
+            PlanType::String,
+        ];
+        if !path.starts_with("incan_native_runtime::read_static_")
+            && !path.starts_with("incan_native_runtime::write_static_")
+        {
+            return None;
+        }
+        CARRIERS.iter().find_map(|carrier| {
+            let (read, write) = static_accessors(carrier).ok()?;
+            if path == read {
+                ScalarCellOperation::select(carrier, false).ok()
+            } else if path == write {
+                ScalarCellOperation::select(carrier, true).ok()
+            } else {
+                None
+            }
+        })
+    }
+
     /// Issue the native declaration shared by scalar emission and declaration preflight.
     pub(crate) fn declare(self, span: &SourceSpan) -> ExternalFunction {
         let return_type = if self.store {

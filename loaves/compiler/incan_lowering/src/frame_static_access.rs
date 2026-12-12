@@ -2,8 +2,8 @@
 
 use incan_mir_plan_native::CalleeKind;
 use incan_semantics_core::body_ir::{
-    ArgumentElement, CallableTarget, Callee, GlobalPlace, Operand, OwnershipFact, Rvalue, Statement, StatementKind,
-    StaticDeclaration,
+    ArgumentElement, CallableTarget, Callee, FormatPart, GlobalPlace, Operand, OwnershipFact, Place, Rvalue, Statement,
+    StatementKind, StaticDeclaration,
 };
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::StaticAccessFacts;
@@ -12,6 +12,74 @@ use crate::computed_statics::has_native_static_cell;
 use crate::decls::static_slot_for;
 use crate::function_frames::FrameSelection;
 use crate::static_storage::local_cell_snapshot;
+
+/// Record runtime-backed scalar reads in operand order and the destination store after its input.
+pub(crate) fn visit_scalar_accesses(
+    statement: &Statement,
+    statics: &[StaticDeclaration],
+    mut retain: impl FnMut(&'static str),
+) {
+    let mut read = |operand: &Operand| {
+        if let Operand::Place(operand) = operand
+            && let Some(path) = scalar_cell_path(&operand.place, statics, false)
+        {
+            retain(path);
+        }
+    };
+    match &statement.kind {
+        StatementKind::Assign { place, rvalue } => {
+            match rvalue {
+                Rvalue::Use(input) | Rvalue::UnaryOp(_, input) => read(input),
+                Rvalue::BinaryOp(_, left, right) => {
+                    read(left);
+                    read(right);
+                }
+                Rvalue::Format(parts) => {
+                    for part in parts {
+                        if let FormatPart::Expr { operand, .. } = part {
+                            read(operand);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(path) = scalar_cell_path(place, statics, true) {
+                retain(path);
+            }
+        }
+        StatementKind::Call { args, .. } => args.iter().filter_map(ArgumentElement::as_one).for_each(read),
+        StatementKind::Return { value: Some(value) } => read(value),
+        StatementKind::If { cond, .. }
+        | StatementKind::Assert {
+            kind: incan_semantics_core::body_ir::AssertionKind::Condition { cond },
+            ..
+        } => read(cond),
+        _ => {}
+    }
+}
+
+/// Select only the local runtime cell whose checked scalar type determines an exact ABI.
+fn scalar_cell_path(place: &Place, statics: &[StaticDeclaration], store: bool) -> Option<&'static str> {
+    if !place.projection.is_empty() {
+        return None;
+    }
+    let storage = place.global()?;
+    let slot = crate::decls::static_slot(statics, storage).ok()?;
+    let declaration = &statics[slot];
+    if storage.identity.kind != SemanticSourceTargetKind::Static
+        || has_native_static_cell(declaration)
+        || crate::computed_statics::linked_static(declaration).is_some()
+    {
+        return None;
+    }
+    let incan_semantics_core::IncanType::Primitive(carrier) = &storage.ty else {
+        return None;
+    };
+    let carrier = crate::types::primitive_type(carrier).ok()?;
+    crate::decls::ScalarCellOperation::select(&carrier, store)
+        .ok()
+        .map(|operation| operation.path())
+}
 
 /// Retain direct snapshots selected by an assignment, result, or explicitly written source call operand.
 pub(crate) fn visit_checked_accesses(
