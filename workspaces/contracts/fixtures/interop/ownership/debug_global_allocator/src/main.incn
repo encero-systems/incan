@@ -1,11 +1,21 @@
-# behavior: A Rust Loaf's global allocator counts the bytes held by a debug program's live Incan list (#4052)
+# behavior: Count live list bytes and verify that frozen probes and scalar iteration allocate nothing (#4052, #2944)
 # expect-stdout:
 #   true
+#   0
+#   0
+#   0
 
-from rust::counting_allocator import live_bytes
+from rust::counting_allocator import allocation_calls, live_bytes
+
+const CONTROLS: FrozenSet[str] = {"a", "b", "c", "d", "e", "f", "g", "h", "i"}
+const CONTROL_LIST: FrozenList[str] = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+const CONTROL_CODES: FrozenDict[str, int] = {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6, "g": 7, "h": 8, "i": 9}
+const NUMBERS: FrozenList[int] = [3, 5, 7]
+const IDS: FrozenSet[int] = {3, 5, 7}
+const CODES: FrozenDict[int, int] = {3: 9, 5: 1, 7: 2}
 
 
-def main() -> None:
+def check_live_list() -> None:
     """Observe the list's storage while its elements are still live."""
     before = live_bytes()
     mut values: list[int] = []
@@ -13,3 +23,53 @@ def main() -> None:
         values.append(value)
     held = live_bytes() - before
     println(held >= len(values) * 8)
+
+
+def measure_scan() -> None:
+    """Measure membership within the original scan, after the current character has been produced."""
+    text = "".join(list.repeat("xyz", 333333)) + "a"
+    mut found = 0
+    mut allocated = 0
+    for character in text:
+        before = allocation_calls()
+        if character in CONTROLS:
+            found += 1
+        if character in CONTROL_LIST:
+            found += 1
+        if character in CONTROL_CODES:
+            found += 1
+        allocated += allocation_calls() - before
+    assert found == 3
+    println(allocated)
+
+
+def measure_scalar_iteration() -> None:
+    """Read scalar elements and dictionary keys from baked storage."""
+    before = allocation_calls()
+    mut sum = 0
+    for number in NUMBERS:
+        sum += number
+    for number in IDS:
+        sum += number
+    for number in CODES:
+        sum += CODES[number]
+    allocated = allocation_calls() - before
+    assert sum == 42
+    println(allocated)
+
+
+def measure_text_prefix() -> None:
+    """Compare the allocation cost of reading one visited key with preparing the loop."""
+    before = allocation_calls()
+    for key in CONTROL_CODES:
+        assert len(key) == 1
+        break
+    loop_allocations = allocation_calls() - before
+    println(loop_allocations - 1)
+
+
+def main() -> None:
+    check_live_list()
+    measure_scan()
+    measure_scalar_iteration()
+    measure_text_prefix()

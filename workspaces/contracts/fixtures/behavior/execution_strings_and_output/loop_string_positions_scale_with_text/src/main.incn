@@ -1,0 +1,64 @@
+# behavior: Repeated scalar indexing and slicing reuse a bounded Unicode offset table (#3070)
+# expect-stdout:
+#   6000
+#   6000
+#   😀éea
+#   aaaa
+#   64 scalars, 1 offset-table allocation
+#   128 scalars, 1 offset-table allocation
+
+from rust::counting_allocator import large_allocation_calls, largest_allocation, offset_word_bytes
+from rust::counting_allocator import sample_large_allocations
+
+def count_positions(text: str) -> int:
+    """Check that the scalar at each signed index equals its one-scalar slice."""
+    size = len(text)
+    mut count = 0
+    mut index = 0
+    while index < size:
+        scalar = text[index - size]
+        assert scalar == text[index:index + 1]
+        count += len(scalar)
+        index += 1
+    return count
+
+def changing_text() -> str:
+    mut text = "aé😀"
+    mut result = ""
+    for index in range(4):
+        result += text[index]
+        text = "a" + text
+    return result
+
+def indexed_work(text: str, size: int) -> int:
+    """Visit each position and compare its indexed scalar and slice against the expected value."""
+    mut visited = 0
+    while visited < size:
+        assert text[visited] == "😀"
+        assert text[visited:visited + 1] == "😀"
+        visited += 1
+    return visited
+
+def check_indexed_work(size: int) -> None:
+    """Measure the compiled loop after constructing its text, so input allocation is outside the sample."""
+    text = "".join(list.repeat("😀", size))
+    minimum = (size + 1) * offset_word_bytes()
+    sample_large_allocations(minimum)
+    visited = indexed_work(text, size)
+    allocations = large_allocation_calls()
+    table_bytes = largest_allocation()
+    if allocations > 0:
+        assert table_bytes >= minimum and table_bytes <= 2 * minimum, f"offset table bytes: {table_bytes}"
+    println(f"{visited} scalars, {allocations} offset-table allocation")
+
+def main() -> None:
+    for unit in ["abc", "aé😀"]:
+        text = "".join(list.repeat(unit, 2000))
+        println(count_positions(text))
+    text = "aeé😀"
+    assert text[-1] == "😀"
+    assert text[1:-1] == "eé"
+    println(text[::-1])
+    println(changing_text())
+    for size in [64, 128]:
+        check_indexed_work(size)
