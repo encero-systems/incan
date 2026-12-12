@@ -399,6 +399,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "\n@derive(Clone)\npub type CounterName = newtype str:\n",
         "    def from_underlying(name: str) -> Result[Self, ValidationError]:\n",
         "        return Ok(CounterName(name))\n",
+        "pub def counter_initial(name: CounterName) -> str:\n    return name.0[0]\n",
         "\npub model CounterConfig:\n    pub name: CounterName\n",
         "\npub def configure_counter(name: str) -> CounterConfig:\n    return CounterConfig(name=name)\n",
     );
@@ -468,7 +469,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         decode_nominal_frames(&encoded).map_err(|why| format!("decode nominal frames: {why}"))?,
         demands
     );
-    compare_record_constructor_facts(demands)?;
+    compare_isolated_declaration_facts(demands)?;
 
     let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
     let file = directory.join("lease.incn");
@@ -1026,20 +1027,51 @@ fn checked_spool_retains_its_source_on_staging_failure() -> Result<(), Box<dyn s
     );
     Ok(())
 }
-/// A native record selects its fields through the checked declaration and has no value receiver.
-fn compare_record_constructor_facts(
+/// Round-trip a checked collection loan and a native record constructor with isolated declaration facts.
+fn compare_isolated_declaration_facts(
     frames: Vec<internal_models_native::namespace_nominal_records::NominalFrameFacts>,
 ) -> Result<(), String> {
     use incan_frontend::typechecker::executable_frames::nominal_planning::{
         decode_nominal_frames, encode_nominal_frames,
     };
     use internal_models_native::namespace_nominal_records::{
-        CheckedTextInput, ExternalUseOrder, FrameDemandFacts, NativeCallFacts, NativeOperandFacts,
+        CheckedCollectionMethod, CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
+        CollectionMethodFacts, ExternalUseOrder, FrameDemandFacts, NativeCallFacts, NativeOperandFacts,
     };
     let mut frame = frames
         .into_iter()
         .find(|frame| frame.local_count != 0)
         .ok_or("checked fixture has no declared local")?;
+    // The projected operand adds the storage identity of a checked dereference.
+    frame.demands = FrameDemandFacts::default();
+    frame.demands.collection_calls.push(CollectionCallFacts {
+        kind: CollectionCallKind::Method(CollectionMethodFacts {
+            fields: Vec::new(),
+            receiver_index: None,
+            receiver_path: None,
+            method: CheckedCollectionMethod::List(incan_lang::lang::surface::list_methods::ListMethodId::Append),
+            inputs: vec![CheckedTextInput::Other],
+            projected_inputs: vec![NativeOperandFacts {
+                parameter: 0,
+                value: CheckedTextInput::Local { slot: 0, clone: true },
+                fields: Vec::new(),
+                access: CheckedOperandAccess::Direct,
+                indexed_field: Vec::new(),
+                payload_steps: Vec::new(),
+            }],
+            result: None,
+        }),
+        local: 0,
+        start: 0,
+        text_literal: None,
+    });
+    frame.demands.external_order.push(ExternalUseOrder::Collection);
+    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert_eq!(
+        decode_nominal_frames(&encoded)?.as_slice(),
+        std::slice::from_ref(&frame)
+    );
+
     let target = incan_semantics_core::body_ir::rust_item_identity("fixture::CheckedRecord")
         .ok_or("checked fixture lacks a Rust record identity")?;
     // Keep the frame's checked local roster and select the constructor wire version with its sole demand.

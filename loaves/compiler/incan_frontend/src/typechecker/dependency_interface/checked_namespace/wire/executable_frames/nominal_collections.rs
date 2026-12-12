@@ -1,8 +1,9 @@
 //! Encode checked collection declaration facts beside a namespace's executable owners.
 
+use incan_lang::lang::conventions::NEWTYPE_TUPLE_FIELD;
 use incan_lang::lang::surface::{dict_methods, list_methods, set_methods};
 use incan_semantics_core::body_ir::FormatStyle;
-use incan_semantics_core::encode_incan_symbol_identity;
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
     CarrierReadFacts, CarrierWriteVariant, CheckedCollectionMethod, CheckedComparison, CheckedOperandAccess,
     CheckedSequenceBuiltin, CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
@@ -862,8 +863,11 @@ fn restore_collection_method(
     } else {
         None
     };
+    // A direct checked dereference can retain a local where the written argument had no direct slot.
     if projected_inputs.iter().any(|input| {
-        input.parameter >= inputs.len() || input.access == CheckedOperandAccess::Direct && input.fields.is_empty()
+        inputs.get(input.parameter).is_none_or(|written| {
+            input.access == CheckedOperandAccess::Direct && input.fields.is_empty() && input.value == *written
+        })
     }) || projected_inputs
         .windows(2)
         .any(|pair| pair[0].parameter >= pair[1].parameter)
@@ -1070,7 +1074,7 @@ pub(super) fn restore_fields(value: Cell) -> Result<Vec<FrameFieldRead>, String>
     selectors.into_iter().map(restore_list_field).collect()
 }
 
-/// Restore one exact nonstructural field selector without admitting an unproven source spelling.
+/// Restore an exact named field or the checked newtype owner's sole underlying slot.
 fn restore_list_field(value: Cell) -> Result<FrameFieldRead, String> {
     let Cell::Tuple(fields) = value else {
         return Err("invalid namespace list field".into());
@@ -1078,7 +1082,11 @@ fn restore_list_field(value: Cell) -> Result<FrameFieldRead, String> {
     let [name, identity] = fields.try_into().map_err(|_| "invalid namespace list field tuple")?;
     let name = String::restore(name)?;
     let identity = restore_identity(&String::restore(identity)?)?;
-    if name.is_empty() || identity.kind != incan_semantics_core::SemanticSourceTargetKind::Field {
+    let named_field = !name.is_empty() && identity.kind == SemanticSourceTargetKind::Field;
+    let newtype_slot = name == NEWTYPE_TUPLE_FIELD
+        && identity.kind == SemanticSourceTargetKind::Newtype
+        && identity.namespace == SymbolNamespace::OrdinaryLexical;
+    if !named_field && !newtype_slot {
         return Err("invalid namespace list field authority".into());
     }
     Ok(FrameFieldRead { name, identity })
