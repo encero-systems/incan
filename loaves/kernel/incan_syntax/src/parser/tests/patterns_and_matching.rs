@@ -351,6 +351,34 @@ def f(opt: Option[int]) -> int:
         },
     },
     ParseCase {
+        name: "test_parse_if_let_elif_chain",
+        source: r#"
+def choose(option: Option[int], other: Result[int, int]) -> int:
+  if let Some(value) = option:
+    return value
+  elif false:
+    return 0
+  elif let Ok(value) | Err(value) = other:
+    return value
+  else:
+    return -1
+"#,
+        check: |_source, program| {
+            let func = require_function_decl(&program.declarations[0])?;
+            let Statement::If(chain) = &func.body[0].node else {
+                return Err(test_failure("Expected an if statement"));
+            };
+            assert!(matches!(chain.condition, Condition::Let { .. }));
+            assert!(matches!(
+                chain.elif_branches.as_slice(),
+                [(Condition::Expr(_), _), (Condition::Let { pattern, .. }, _)]
+                    if matches!(pattern.node, Pattern::Or(_))
+            ));
+            assert!(chain.else_body.is_some());
+            Ok(())
+        },
+    },
+    ParseCase {
         name: "test_parse_if_let_pattern_alternation",
         source: r#"
 def f(result: Result[int, int]) -> int:
@@ -613,20 +641,21 @@ def drain(current: Result[int, int]) -> int:
         },
     },
     RefusalCase {
-        name: "test_parse_if_let_rejects_else_branch",
+        name: "test_parse_elif_let_rejects_guard",
         source: r#"
 def f(opt: Option[int]) -> int:
-  if let Some(value) = opt:
+  if false:
+    pass
+  elif let Some(value) = opt if value > 0:
     return value
-  else:
-    return 0
+  return 0
 "#,
         check: |_source, errors| {
             assert!(
                 errors
                     .iter()
-                    .any(|err| err.message.contains("`if let` does not support `else` branches")),
-                "expected `if let` else rejection, got: {errors:?}"
+                    .any(|err| err.message.contains("`let` must be the whole condition of a branch")),
+                "expected `elif let` guard rejection, got: {errors:?}"
             );
         },
     },
