@@ -833,6 +833,11 @@ impl FrameSelection<'_> {
         if let Some((policy, source)) = call.numeric_resize() {
             return crate::frame_resize::declare_resize(self, call, policy, source, intrinsics, &span).map(Some);
         }
+        if let Some(declaration) =
+            crate::frozen_key_probes::declare_checked_frozen_text_probe(self, call, intrinsics, &span)?
+        {
+            return Ok(Some(declaration));
+        }
         if let SymbolOrigin::RustCrate(path) = &call.target.origin
             && path
                 .iter()

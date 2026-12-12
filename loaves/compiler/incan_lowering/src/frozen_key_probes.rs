@@ -2,10 +2,14 @@
 
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
-    Constant, Function, Local, Operand, OperandKind, Parameter, Place, PlanType, RvalueKind, SourceSpan,
-    TerminatorKind, UnaryOp, assign as plan_assign, place as plan_place,
+    Constant, EnumDeclaration, ExternalFunction, Function, Local, Operand, OperandKind, Parameter, Place, PlanType,
+    RvalueKind, SourceSpan, TerminatorKind, UnaryOp, assign as plan_assign, place as plan_place,
 };
-use incan_semantics_core::body_ir::{ArgumentElement, Operand as SourceOperand, Place as SourcePlace};
+use incan_semantics_core::body_ir::{
+    ArgumentElement, Body, Callee, Constant as SourceConstant, HelperOp, Operand as SourceOperand, Place as SourcePlace,
+};
+use incan_semantics_core::{IncanType, SymbolOrigin};
+use internal_models_native::namespace_nominal_records::NativeCallFacts;
 
 use crate::calls::instantiated_external_call;
 use crate::carrier_operands::boundary_operand;
@@ -13,6 +17,7 @@ use crate::checked_values::scalar_place;
 use crate::element_places::is_element_place;
 use crate::frame::{Builder, dereferenced_place, literal, place_type, read_place, temporary, value_type};
 use crate::frozen_plan::frozen_read_type;
+use crate::function_frames::FrameSelection;
 use crate::generator_expressions::step_pointer;
 use crate::layout_types::shared_receiver_type;
 use crate::list_methods::{argument_value, call_destination};
@@ -23,6 +28,123 @@ use crate::statements::finish_return;
 use crate::static_observations::borrow_observed_place;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::tuples::tuple_fields;
+
+/// Select the canonical borrowed text lookup for a baked sequence or set.
+fn frozen_text_probe_path(kind: CollectionTypeId) -> Option<&'static str> {
+    match kind {
+        CollectionTypeId::FrozenList => Some("incan_std_primitives::frozen::frozen_list_contains_text"),
+        CollectionTypeId::FrozenSet => Some("incan_std_primitives::frozen::frozen_set_contains_text"),
+        _ => None,
+    }
+}
+
+/// Retain a baked container's checked carrier and needle before opening its executable value.
+pub(crate) fn checked_frozen_text_probe(
+    body: &Body,
+    callee: &Callee,
+    args: &[ArgumentElement],
+    start: usize,
+) -> Option<NativeCallFacts> {
+    use incan_lang::lang::surface::{list_methods::ListMethodId, set_methods::SetMethodId};
+
+    match callee {
+        Callee::Helper(
+            HelperOp::ListContains | HelperOp::ListNotContains | HelperOp::SetContains | HelperOp::SetNotContains,
+        ) => {}
+        Callee::Method(target)
+            if target.builtin_list() == Some(ListMethodId::Contains)
+                || target.builtin_set() == Some(SetMethodId::Contains) => {}
+        _ => return None,
+    }
+    let [container, needle] = args else { return None };
+    let carrier = match container.as_one()? {
+        SourceOperand::Constant(SourceConstant::FrozenAggregate(ty, ..)) => ty,
+        SourceOperand::Place(read) if read.place.projection.is_empty() => {
+            if let Some(global) = read.place.global() {
+                &global.ty
+            } else {
+                &body.locals.get(read.place.local_id()?.index())?.ty
+            }
+        }
+        _ => return None,
+    };
+    let source = match carrier {
+        IncanType::Ref(inner) => inner.as_ref(),
+        carrier => carrier,
+    };
+    let IncanType::Generic { base, .. } = source else {
+        return None;
+    };
+    let kind = collections::from_str(base.strip_prefix('$').unwrap_or(base.as_str()))?;
+    let path = frozen_text_probe_path(kind)?;
+    Some(NativeCallFacts {
+        target: incan_semantics_core::body_ir::rust_item_identity(path)?,
+        arguments: vec![source.clone()],
+        receiver: None,
+        result: None,
+        operands: crate::frame_native_operands::checked_operand(1, needle.as_one()?)
+            .into_iter()
+            .collect(),
+        defaults: Vec::new(),
+        start,
+    })
+}
+
+/// Close the retained baked carrier before declaring the same native search used by emission.
+pub(crate) fn declare_checked_frozen_text_probe(
+    frame: &FrameSelection<'_>,
+    call: &NativeCallFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+) -> Result<Option<ExternalFunction>, String> {
+    let (SymbolOrigin::RustCrate(path), [source @ IncanType::Generic { base, .. }]) =
+        (&call.target.origin, call.arguments.as_slice())
+    else {
+        return Ok(None);
+    };
+    let Some(kind) = collections::from_str(base.strip_prefix('$').unwrap_or(base.as_str())) else {
+        return Ok(None);
+    };
+    let Some(probe) = frozen_text_probe_path(kind) else {
+        return Ok(None);
+    };
+    if !path.iter().map(String::as_str).eq(probe.split("::")) {
+        return Ok(None);
+    }
+    let source = crate::type_parameters::substitute(source, &frame.body.type_parameters, frame.type_arguments)?;
+    let carrier = crate::layout_types::native_source_type(
+        &frame.program.constructors,
+        &frame.module.nominal_declarations,
+        &frame.module.enum_declarations,
+        frame.unions,
+        &source,
+        intrinsics,
+        frame.file,
+    )?;
+    let PlanType::FrozenCollection(name, fields) = carrier else {
+        return Ok(None);
+    };
+    Ok(frozen_text_probe_declaration(kind, name, &fields, span))
+}
+
+/// Lend the actual frozen payload to the borrowed-string search without allocating a list or set.
+fn frozen_text_probe_declaration(
+    kind: CollectionTypeId,
+    name: String,
+    fields: &[PlanType],
+    span: &SourceSpan,
+) -> Option<ExternalFunction> {
+    if !matches!(fields, [PlanType::StaticText | PlanType::FrozenStr]) {
+        return None;
+    }
+    Some(ExternalFunction {
+        path: frozen_text_probe_path(kind)?.into(),
+        type_arguments: fields.to_vec(),
+        parameters: vec![PlanType::FrozenCollection(name, fields.to_vec()), PlanType::StringRef],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    })
+}
 
 /// Whole text keys use the runtime's borrowed text lookup. Other differing layouts need a typed predicate.
 pub(crate) fn needs_key_predicate(storage: &PlanType) -> bool {
@@ -90,14 +212,15 @@ pub(crate) fn frozen_sequence_contains(
     else {
         return Ok(false);
     };
-    let (text, exact, different) = match collections::from_str(&name) {
-        Some(CollectionTypeId::FrozenList) => (
-            "incan_std_primitives::frozen::frozen_list_contains_text",
+    let Some(kind) = collections::from_str(&name) else {
+        return Ok(false);
+    };
+    let (exact, different) = match kind {
+        CollectionTypeId::FrozenList => (
             "incan_native_runtime::frozen_list_contains",
             "incan_native_runtime::frozen_list_contains_by",
         ),
-        Some(CollectionTypeId::FrozenSet) => (
-            "incan_std_primitives::frozen::frozen_set_contains_text",
+        CollectionTypeId::FrozenSet => (
             "incan_native_runtime::frozen_set_contains",
             "incan_native_runtime::frozen_set_contains_by",
         ),
@@ -111,22 +234,14 @@ pub(crate) fn frozen_sequence_contains(
         return Err("invalid frozen membership receiver storage".into());
     };
     let output = call_destination(builder, destination, PlanType::Bool, span)?;
-    if matches!(storage, PlanType::StaticText | PlanType::FrozenStr) {
+    if let Some(declaration) = frozen_text_probe_declaration(kind, name, &fields, span) {
         let receiver = collection_read_storage(builder, receiver, span)?;
         let probe = borrow_text_operand(builder, source, span)?;
-        let parameters = vec![
-            PlanType::FrozenCollection(name, vec![storage.clone()]),
-            PlanType::StringRef,
-        ];
-        instantiated_external_call(
+        crate::calls::emit_instantiated_external(
             builder,
-            text,
-            fields,
-            parameters,
-            PlanType::Bool,
+            declaration,
             vec![read_place(receiver, false, span), probe],
             output.clone(),
-            span,
         )?;
     } else {
         let receiver = borrow_frozen_receiver(builder, receiver, span)?;

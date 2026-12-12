@@ -499,6 +499,9 @@ pub(crate) fn native_call(
     destination: Option<&Place>,
     start: usize,
 ) -> Option<NativeCallFacts> {
+    if let Some(probe) = crate::frozen_key_probes::checked_frozen_text_probe(body, callee, args, start) {
+        return Some(probe);
+    }
     if matches!(
         callee,
         Callee::Helper(incan_semantics_core::body_ir::HelperOp::RaiseValueError)
