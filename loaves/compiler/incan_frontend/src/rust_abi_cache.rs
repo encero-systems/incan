@@ -668,6 +668,14 @@ impl RustAbiCache {
         &self,
         path: &str,
     ) -> Result<Option<Option<(String, LibraryDeclarationKey)>>, RustAbiCacheError> {
+        if let Some(reader) = self.published_facts() {
+            return reader
+                .declaration_identity(path)
+                .map_err(|error| RustAbiCacheError::Item {
+                    path: path.to_owned(),
+                    source: Box::new(RustAbiCacheError::Record(error.to_string())),
+                });
+        }
         let Some(&location) = self.index.get(path).filter(|_| !declaration::is_record_address(path)) else {
             return Ok(None);
         };
