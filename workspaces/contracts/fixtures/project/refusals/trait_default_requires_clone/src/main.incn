@@ -1,0 +1,36 @@
+# behavior: An adopter of a compiled trait discharges an enclosing Clone requirement only for defaults it uses (#3920).
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-once:
+#   Default method 'Source.made' requires Clone
+# expect-stderr-contains:
+#   to copy a value
+#   Mutex
+
+from pub::source import Source
+from rust::std::sync import Mutex
+
+
+model Override with Source[Mutex[int]]:
+    value: int
+
+    def make(self) -> Mutex[int]:
+        """Return a new mutex."""
+        return Mutex.new(self.value)
+
+    def made(self) -> list[Mutex[int]]:
+        """Build two independent mutexes."""
+        return [self.make(), self.make()]
+
+
+model ReliesOnDefault with Source[Mutex[int]]:
+    value: int
+
+    def make(self) -> Mutex[int]:
+        """Return a new mutex."""
+        return Mutex.new(self.value)
+
+
+def main() -> None:
+    pass
