@@ -5,7 +5,7 @@ use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{BinOp, Body, Operand, Place, PlaceElem, Rvalue, Statement, StatementKind};
 use internal_models_native::namespace_nominal_records::{
     CheckedComparison, CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind, FrameFieldRead,
-    NativeOperandFacts,
+    NativeCallFacts, NativeOperandFacts,
 };
 
 use crate::equality::{collection_equality_declaration, equality_shape};
@@ -136,7 +136,7 @@ pub(crate) fn checked_indexed_comparison(statement: &Statement) -> Option<Collec
 /// Declare each indexed read and close the comparison against the same materialized carriers.
 pub(crate) fn declare_indexed_comparison(
     frame: &FrameSelection<'_>,
-    operands: &[NativeOperandFacts; 2],
+    (operands, borrow_operands): ([&NativeOperandFacts; 2], bool),
     operator: BinOp,
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
@@ -145,8 +145,14 @@ pub(crate) fn declare_indexed_comparison(
 ) -> Result<(), String> {
     let mut carriers = Vec::with_capacity(2);
     for operand in operands {
-        let CheckedTextInput::Local { slot, .. } = operand.value else {
-            return Err("checked indexed comparison lost its operand slot".into());
+        let slot = match operand.value {
+            CheckedTextInput::Local { slot, .. } => slot,
+            CheckedTextInput::Literal | CheckedTextInput::Frozen if borrow_operands => {
+                externals.push(FrameRuntimeCall::ConcatText.declare(span));
+                carriers.push(PlanType::String);
+                continue;
+            }
+            _ => return Err("checked indexed comparison lost its operand slot".into()),
         };
         let ty = if let CheckedOperandAccess::IndexedField { borrowed } = operand.access {
             let Some(ty) = crate::frame_indexed_fields::declare_indexed_field(
@@ -154,7 +160,7 @@ pub(crate) fn declare_indexed_comparison(
                 slot,
                 operand,
                 &PlanType::StringRef,
-                borrowed,
+                borrowed || borrow_operands,
                 intrinsics,
                 span,
                 externals,
@@ -164,13 +170,15 @@ pub(crate) fn declare_indexed_comparison(
                 return Ok(());
             };
             ty
+        } else if operand.access == CheckedOperandAccess::Payload {
+            crate::frame_payload_reads::selected_payload_type(frame, slot, operand, intrinsics)?
         } else {
             let storage = selected_field_type(frame, slot, &operand.fields, intrinsics)?;
             if let CheckedOperandAccess::Index { key, borrowed } = operand.access {
                 let Some(element) = crate::frame_indexed_fields::indexed_element_type(&storage) else {
                     return Ok(());
                 };
-                if borrowed
+                if (borrowed || borrow_operands)
                     && (equality_shape(&element).is_some() || matches!(element, PlanType::String | PlanType::Enum(..)))
                 {
                     crate::frame_projected_aliases::declare_shared_index(
@@ -188,6 +196,44 @@ pub(crate) fn declare_indexed_comparison(
         .try_into()
         .map_err(|_| "checked indexed comparison arity changed")?;
     declare_closed_comparison(frame, inputs, operator, intrinsics, span, externals)
+}
+
+/// Prepare the two loans a checked standard comparison method selects after its receiver closes to text.
+#[allow(clippy::too_many_arguments)] // The retained call names both ordered effect inventories.
+pub(crate) fn declare_text_dunder(
+    frame: &FrameSelection<'_>,
+    call: &NativeCallFacts,
+    receiver: usize,
+    operator: BinOp,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    let [right] = call.ordinary_operands() else {
+        return Ok(());
+    };
+    let whole = NativeOperandFacts {
+        parameter: 0,
+        value: CheckedTextInput::Local {
+            slot: receiver,
+            clone: false,
+        },
+        fields: Vec::new(),
+        access: CheckedOperandAccess::Direct,
+        indexed_field: Vec::new(),
+        payload_steps: Vec::new(),
+    };
+    let left = call.receiver_operand().unwrap_or(&whole);
+    declare_indexed_comparison(
+        frame,
+        ([left, right], true),
+        operator,
+        intrinsics,
+        span,
+        externals,
+        effects,
+    )
 }
 
 /// Close the shared structural operator contract after its operand storage is settled.

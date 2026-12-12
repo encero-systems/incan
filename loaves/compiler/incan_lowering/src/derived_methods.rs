@@ -1,6 +1,7 @@
 //! Standard derive methods: Clone of any admitted carrier, Display and comparison dunders.
 
 use incan_lang::lang::derives::DeriveId;
+use incan_lang::lang::magic_methods::{ComparisonDunderId, comparison_from_str};
 use incan_mir_plan_native::{
     CalleeKind, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
 };
@@ -16,7 +17,7 @@ use crate::decls::{has_derive, library_enum_item};
 use crate::element_places::is_element_place;
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, track_rvalue_moves};
 use crate::list_methods::materialized_receiver;
-use crate::method_calls::is_std_primitives_method;
+use crate::method_calls::{is_std_primitives_identity, is_std_primitives_method};
 use crate::numerics::numeric_carrier;
 use crate::operators::{binary_operator, scalar_operator_operand};
 use crate::options::{carrier_payload_value, clone_tuple_operand};
@@ -290,17 +291,24 @@ fn is_std_derive_method(target: &MethodTarget, module: &str, name: &str) -> bool
 
 /// Select the operator a dunder of the standard library's Eq or Ord names, never a same-name method.
 pub fn comparison_dunder(target: &MethodTarget) -> Option<BinOp> {
-    [
-        ("__eq__", BinOp::Eq),
-        ("__ne__", BinOp::Ne),
-        ("__lt__", BinOp::Lt),
-        ("__le__", BinOp::Le),
-        ("__gt__", BinOp::Gt),
-        ("__ge__", BinOp::Ge),
-    ]
-    .into_iter()
-    .find(|(name, _)| is_std_derive_method(target, "comparison", name))
-    .map(|(_, operator)| operator)
+    comparison_dunder_identity(target.canonical.as_ref()?)
+}
+
+/// Share standard comparison identity selection between demand preparation and method emission.
+pub(crate) fn comparison_dunder_identity(identity: &CanonicalSymbolId) -> Option<BinOp> {
+    let name = &identity.declaration_name;
+    let slot = comparison_from_str(name)?;
+    if !is_std_primitives_identity(identity, "derives", "comparison", name) {
+        return None;
+    }
+    Some(match slot {
+        ComparisonDunderId::Eq => BinOp::Eq,
+        ComparisonDunderId::Ne => BinOp::Ne,
+        ComparisonDunderId::Lt => BinOp::Lt,
+        ComparisonDunderId::Le => BinOp::Le,
+        ComparisonDunderId::Gt => BinOp::Gt,
+        ComparisonDunderId::Ge => BinOp::Ge,
+    })
 }
 
 /// Lower an explicit standard comparison dunder as the operator it names, through that operator's own lowering.

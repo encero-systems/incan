@@ -154,6 +154,20 @@ impl FrameSelection<'_> {
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         let observed = crate::frame_method_arguments::selected_method_receiver(self, call, receiver, intrinsics)?;
+        if crate::operators::is_text_comparison_type(&observed)
+            && let Some(operator) = crate::derived_methods::comparison_dunder_identity(&call.target)
+        {
+            return crate::frame_comparisons::declare_text_dunder(
+                self,
+                call,
+                receiver,
+                operator,
+                intrinsics,
+                &span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            );
+        }
         let Some(owner) = crate::method_calls::nominal_owner(self.module, &observed) else {
             return Ok(());
         };

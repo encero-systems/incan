@@ -329,7 +329,7 @@ impl FrameDeclaration {
             .map_or(self.selected_name.as_str(), |producer| &producer.name)
     }
 
-    /// Transfer the exact closed methods selected by this frame's declarations to the unit roster.
+    /// Transfer the exact callable applications selected by this frame's declarations to the unit roster.
     pub(crate) fn take_required_callables(&mut self) -> Vec<crate::frame_method_arguments::CheckedCallableRequest> {
         std::mem::take(&mut self.required_callables)
     }

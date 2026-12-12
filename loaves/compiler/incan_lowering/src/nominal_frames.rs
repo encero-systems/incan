@@ -621,6 +621,12 @@ pub(crate) fn native_call(
                 })
                 .collect()
         }
+        Callee::Method(call) if crate::derived_methods::comparison_dunder(call).is_some() && args.len() == 2 => {
+            // The standard comparison consumes its one positional operand even in an older checked Loaf.
+            crate::frame_native_operands::checked_operand(1, args[1].as_one()?)
+                .into_iter()
+                .collect()
+        }
         Callee::Method(call) if checked_source_method_operands(call, args) => {
             crate::frame_native_operands::checked_native_operands(body, &call.binding, &args[1..])
                 .into_iter()

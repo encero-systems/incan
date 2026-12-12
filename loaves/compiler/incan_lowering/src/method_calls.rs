@@ -22,7 +22,7 @@ use crate::classes::{frame_type, function_name, receiver_mode};
 use crate::comparison_methods::standard_comparison_slot;
 use crate::decls::{library_enum_item, library_item};
 use crate::defaults::{DefaultCall, default_arguments};
-use crate::derived_methods::is_derived_display;
+use crate::derived_methods::{comparison_dunder, is_derived_display};
 use crate::element_borrows::{element_method_owner, element_method_receiver};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::explicit_arguments::parameter_accesses;
@@ -302,16 +302,24 @@ fn standard_slot(target: &MethodTarget) -> bool {
     let json = is_json_serialize_method(target);
     json || is_std_primitives_method(target, "derives", "copying", "clone")
         || is_std_primitives_method(target, "derives", "string", "__str__")
-        || ["__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"]
-            .iter()
-            .any(|name| is_std_primitives_method(target, "derives", "comparison", name))
+        || comparison_dunder(target).is_some()
 }
 
 /// Whether the checker selected `name` of `std.<section>.<module>`, in source or compiled SDK identities.
 pub fn is_std_primitives_method(target: &MethodTarget, section: &str, module: &str, name: &str) -> bool {
-    let Some(identity) = &target.canonical else {
-        return false;
-    };
+    target
+        .canonical
+        .as_ref()
+        .is_some_and(|identity| is_std_primitives_identity(identity, section, module, name))
+}
+
+/// Authenticate the standard slot from its retained checked declaration identity.
+pub(crate) fn is_std_primitives_identity(
+    identity: &CanonicalSymbolId,
+    section: &str,
+    module: &str,
+    name: &str,
+) -> bool {
     if identity.kind != SemanticSourceTargetKind::Method || identity.declaration_name != name {
         return false;
     }

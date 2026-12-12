@@ -535,9 +535,10 @@ pub(crate) fn declare_collection_call(
             return Ok(());
         }
         CollectionCallKind::IndexedCompare { comparison, operands } => {
+            let [left, right] = operands;
             return crate::frame_comparisons::declare_indexed_comparison(
                 frame,
-                operands,
+                ([left, right], false),
                 comparison.operator(),
                 intrinsics,
                 span,
