@@ -33,7 +33,11 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
         if read.place.projection.is_empty() && !can_own_nominal(body, local) {
             return;
         }
-        let (prefix, tuple_slot) = match read.place.projection.split_last() {
+        let projection = match read.place.projection.as_slice() {
+            [PlaceElem::Deref, referent @ ..] => referent,
+            projection => projection,
+        };
+        let (prefix, tuple_slot) = match projection.split_last() {
             Some((
                 PlaceElem::Field {
                     name,
@@ -45,7 +49,7 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
                 let Ok(slot) = name.parse::<usize>() else { return };
                 (prefix, Some(slot))
             }
-            _ => (read.place.projection.as_slice(), None),
+            _ => (projection, None),
         };
         if let Some(fields) = checked_collection_fields_in(prefix) {
             retain(OwnedCloneFacts {
