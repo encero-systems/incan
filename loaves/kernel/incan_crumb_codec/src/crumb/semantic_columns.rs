@@ -13,13 +13,13 @@ use super::hash::{self, Projection, Value};
 use crate::crumb::{recorded_length, wide_count};
 
 /// One typed refusal category, spelled as the corpus and the Incan reader spell it.
-pub(super) type Refused = &'static str;
+pub type Refused = &'static str;
 
 const DEFAULT_BYTES: u64 = 67_108_864;
 const DEFAULT_ELEMENTS: u64 = 4_194_304;
 
 /// The decoder's byte and element allowance; exhausting either is `limit_exceeded`.
-pub(super) struct Budget {
+pub struct Budget {
     bytes: u64,
     elements: u64,
     depth: u64,
@@ -28,7 +28,7 @@ pub(super) struct Budget {
 
 impl Budget {
     /// A budget of exactly these bytes, elements and nesting depth.
-    pub(super) fn new(bytes: u64, elements: u64, depth: u64) -> Self {
+    pub fn new(bytes: u64, elements: u64, depth: u64) -> Self {
         Self {
             bytes,
             elements,
@@ -38,7 +38,7 @@ impl Budget {
     }
 
     /// Enter one nested level; exhausting the depth allowance is `limit_exceeded`.
-    pub(super) fn enter(&mut self) -> Result<(), Refused> {
+    pub fn enter(&mut self) -> Result<(), Refused> {
         let Some(depth) = self.depth.checked_sub(1) else {
             self.cause = Some("depth");
             return Err("limit_exceeded");
@@ -48,7 +48,7 @@ impl Budget {
     }
 
     /// Leave one nested level.
-    pub(super) fn leave(&mut self) {
+    pub fn leave(&mut self) {
         self.depth += 1;
     }
 
@@ -56,7 +56,7 @@ impl Budget {
     ///
     /// `count` is a charge in `u64` or the length of an in-memory value; a count no `u64` holds overspends every
     /// allowance.
-    pub(super) fn bytes(&mut self, count: impl TryInto<u64>) -> Result<(), Refused> {
+    pub fn bytes(&mut self, count: impl TryInto<u64>) -> Result<(), Refused> {
         let Some(bytes) = count.try_into().ok().and_then(|count| self.bytes.checked_sub(count)) else {
             self.cause = Some("bytes");
             return Err("limit_exceeded");
@@ -69,7 +69,7 @@ impl Budget {
     ///
     /// `count` is a charge in `u64` or the length of an in-memory value; a count no `u64` holds overspends every
     /// allowance.
-    pub(super) fn elements(&mut self, count: impl TryInto<u64>) -> Result<(), Refused> {
+    pub fn elements(&mut self, count: impl TryInto<u64>) -> Result<(), Refused> {
         let Some(elements) = count.try_into().ok().and_then(|count| self.elements.checked_sub(count)) else {
             self.cause = Some("elements");
             return Err("limit_exceeded");
@@ -79,39 +79,43 @@ impl Budget {
     }
 
     /// The remaining nesting depth at the current cursor boundary.
-    pub(super) fn depth(&self) -> u64 {
+    pub fn depth(&self) -> u64 {
         self.depth
     }
 
     /// The bytes and elements still allowed.
-    pub(super) fn left(&self) -> (u64, u64) {
+    pub fn left(&self) -> (u64, u64) {
         (self.bytes, self.elements)
     }
 
     /// The caller-owned resource whose charge failed, when this budget produced the refusal.
-    pub(super) fn cause(&self) -> Option<&'static str> {
+    pub fn cause(&self) -> Option<&'static str> {
         self.cause
     }
 }
 
 /// The declared key type of one dictionary.
 #[derive(Clone, Copy)]
-pub(super) enum KeyType {
+pub enum KeyType {
+    /// An integer's signedness and bit width.
     Integer(bool, usize),
+    /// The precision and scale of a fixed-point key.
     Decimal(i64, i64),
+    /// A Unicode string key.
     Text,
+    /// A byte string key.
     Binary,
 }
 
 /// A checked cursor over one frame of the input.
-pub(super) struct Cursor<'a> {
+pub struct Cursor<'a> {
     data: &'a [u8],
     position: usize,
 }
 
 impl<'a> Cursor<'a> {
     /// A cursor at the start of `data`.
-    pub(super) fn new(data: &'a [u8]) -> Self {
+    pub fn new(data: &'a [u8]) -> Self {
         Self { data, position: 0 }
     }
 
@@ -150,7 +154,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Read a shortest unsigned 64-bit length.
-    pub(super) fn length(&mut self, budget: &mut Budget) -> Result<usize, Refused> {
+    pub fn length(&mut self, budget: &mut Budget) -> Result<usize, Refused> {
         let mut value = 0u64;
         for index in 0..10 {
             budget.elements(1)?;
@@ -207,7 +211,7 @@ impl<'a> Cursor<'a> {
 }
 
 /// Decode a column dictionary case: one status and keys preimage or refusal per decoder execution.
-pub(super) fn decode(document: &Json) -> Option<Vec<u8>> {
+pub fn decode(document: &Json) -> Option<Vec<u8>> {
     match document.get("operation")?.as_str()? {
         "column_dictionary" => {}
         "column_block" => return super::blocks::decode(document),
@@ -243,7 +247,7 @@ pub(super) fn decode(document: &Json) -> Option<Vec<u8>> {
 }
 
 /// Encode a column dictionary case's independently authored keys; a case without keys writes nothing.
-pub(super) fn encode(document: &Json) -> Option<Vec<u8>> {
+pub fn encode(document: &Json) -> Option<Vec<u8>> {
     match document.get("operation")?.as_str()? {
         "column_dictionary" => {}
         "column_block" => return super::blocks::encode(document),
@@ -294,7 +298,7 @@ pub(super) fn case_budget(document: &Json) -> Option<Budget> {
 }
 
 /// Parse the dictionary key types; floats and other types are not dictionary types.
-pub(super) fn key_type(name: &str) -> Option<KeyType> {
+pub fn key_type(name: &str) -> Option<KeyType> {
     if let Some(inner) = name.strip_prefix("decimal<").and_then(|rest| rest.strip_suffix('>')) {
         let (precision, scale) = inner.split_once(',')?;
         return Some(KeyType::Decimal(
@@ -717,7 +721,7 @@ fn difference_bytes(before: &Value, value: &Value) -> Option<Vec<u8>> {
 }
 
 /// Decode strict hexadecimal octets.
-pub(super) fn hex(value: &str) -> Option<Vec<u8>> {
+pub fn hex(value: &str) -> Option<Vec<u8>> {
     if !value.len().is_multiple_of(2) {
         return None;
     }

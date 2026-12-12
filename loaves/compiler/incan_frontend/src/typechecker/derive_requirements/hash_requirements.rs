@@ -189,7 +189,13 @@ impl TypeChecker {
             && let Some(symbol) = self.lookup_symbol(name)
             && let SymbolKind::RustItem(info) = &symbol.kind
         {
-            return (RustCollectionFamily::for_canonical_path(Self::normalize_rust_namespace_path(&info.path))
+            let selected = info
+                .metadata
+                .clone()
+                .or_else(|| self.rust_item_metadata_for_path(&info.path));
+            return (selected
+                .as_deref()
+                .and_then(incan_lang::interop::RustItemMetadata::collection_family)
                 == Some(RustCollectionFamily::HashMap))
             .then_some(HashedCollectionRole::DictKey);
         }

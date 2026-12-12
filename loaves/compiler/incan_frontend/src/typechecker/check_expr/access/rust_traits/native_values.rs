@@ -18,12 +18,10 @@ impl TypeChecker {
         let display = Self::compact_rust_display(&display);
         let referent = Self::rust_display_borrow_kind(&display).map_or(display.as_str(), |(_, inner)| inner);
         let base = Self::rust_generic_base_and_args(referent).map_or(referent, |(base, _)| base);
-        let native = incan_lang::interop::ancestral_rust_path(base);
-        let path = if native.contains("::") {
-            native
-        } else {
-            self.unique_imported_rust_item_path_for_display_tail(base)?
-        };
+        let path = incan_lang::interop::ancestral_rust_path(base);
+        if !path.contains("::") {
+            return None;
+        }
         let metadata = self.rust_item_metadata_for_path(&path)?;
         matches!(metadata.kind, RustItemKind::Type(_)).then(|| metadata.canonical_path.clone())
     }

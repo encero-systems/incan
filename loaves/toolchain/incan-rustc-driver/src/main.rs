@@ -6,17 +6,21 @@ extern crate rustc_ast;
 extern crate rustc_codegen_ssa;
 extern crate rustc_data_structures;
 extern crate rustc_driver;
+extern crate rustc_expand;
 extern crate rustc_feature;
 extern crate rustc_hir;
 extern crate rustc_index;
 extern crate rustc_infer;
 extern crate rustc_interface;
+extern crate rustc_lexer;
 extern crate rustc_metadata;
 extern crate rustc_middle;
+extern crate rustc_parse;
 extern crate rustc_serialize;
 extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_symbol_mangling;
+extern crate rustc_target;
 extern crate rustc_trait_selection;
 extern crate thin_vec;
 
@@ -61,6 +65,7 @@ mod model_emit;
 mod native_attributes;
 mod native_crates;
 mod native_loans;
+mod native_macro_reach;
 mod native_plan_report;
 mod native_search;
 mod native_shared;
@@ -76,6 +81,8 @@ mod rust_graph_bodies;
 mod rust_graph_records;
 mod rust_imports;
 mod rust_record_export;
+mod rust_source_reach;
+mod rust_source_scope;
 mod rustc_process;
 mod shape_metadata;
 mod shared_callables;
@@ -186,6 +193,11 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--resident") => worker::serve(&args[1..]),
         Some("--unit") => frontend::compile(&args[1..]),
         Some("--rustc-handoff") => rustc_process::serve(&args[1..]),
+        Some("--select-native-carriers") => native_shared::governed::select(&args[1..]),
+        Some("--produce-native-carrier") => native_shared::governed::carrier(&args[1..], false),
+        Some("--publish-native-carrier") => native_shared::governed::carrier(&args[1..], true),
+        #[cfg(unix)]
+        Some("--rustc-handoff-worker") => rustc_process::serve_worker(&args[1..]),
         Some("--source-interface") => frontend::source_interface(&args[1..]),
         Some("--dependencies") => frontend::dependency_report(&args[1..]),
         Some("--compiler-records") => compiler_records::export(&args[1..]),
@@ -202,6 +214,7 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--reencode-codegraph") => codegraph::reencode(&args[1..]),
         Some("--rust-codegraph") => rust_codegraph::export(&args[1..]),
         Some("--rust-compile-codegraph") => rust_codegraph::compile(&args[1..]),
+        Some("--rust-scoped") => rust_codegraph::compile_scoped(&args[1..]),
         Some("--rust-abi") => rust_facts_output(&args[1..], RustFactsOutput::Cache),
         Some("--rust-library-records") => rust_facts_output(&args[1..], RustFactsOutput::LibraryRecords),
         Some("--rust-imports") => rust_imports::export(&args[1..]),

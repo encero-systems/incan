@@ -250,8 +250,7 @@ impl TypeChecker {
             })
             .collect();
         // Option and Result keep their intrinsic constructor identities and storage.
-        let ancestral = incan_lang::interop::ancestral_rust_path(&path);
-        if matches!(ancestral.as_str(), "core::option::Option" | "core::result::Result") {
+        if self.rust_enum_has_builtin_tags(&path, &metadata) {
             let constructor = constructors::from_str(variant)?;
             self.type_info.record_resolved_identity(
                 span,

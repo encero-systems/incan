@@ -17,6 +17,7 @@ mod inheritance;
 mod library_sources;
 mod resident_layouts;
 mod source_metadata;
+pub(super) use attempt::CollectedAttempt;
 use attempt::{AttemptRequest, CheckedAttempt, checked_attempt};
 use resident_layouts::{AuthoredRustLayouts, ReturnedRustLayouts, take_rust_layouts};
 pub(super) use source_metadata::{CheckedSourceMetadata, checked_source_metadata};
@@ -302,10 +303,60 @@ pub(super) fn checked_modules(
     rust: &RustFactsSetup,
     resident: bool,
     receipt: &RefusalReceipt,
+    graph_body_records: incan_frontend::checker_records::GraphBodyRecords,
+    graph_body_output: Option<PathBuf>,
+    collect_codegraph: bool,
+    inspection: bool,
+) -> Result<CheckedProgram, String> {
+    check_collected_modules(
+        unit,
+        rust,
+        resident,
+        receipt,
+        graph_body_records,
+        graph_body_output,
+        collect_codegraph,
+        inspection,
+        None,
+    )
+}
+
+/// Open the ordinary compilation's authored modules before Rust expansion. The resulting session keeps the
+/// parsed modules, source captures, and admitted dependencies for the body checker.
+pub(super) fn collect_mixed_sources(
+    unit: &UnitDescription,
+    rust: &RustFactsSetup,
+    resident: bool,
+    receipt: &RefusalReceipt,
+    graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
+) -> Result<CollectedAttempt, String> {
+    attempt::collect_mixed_sources(
+        &AttemptRequest {
+            unit,
+            rust,
+            resident,
+            receipt,
+            graph_body_output: None,
+            collect_codegraph: false,
+            inspection: false,
+            checked_metadata: false,
+        },
+        graph_body_records,
+    )
+}
+
+/// Check retained source modules against the same dependency inputs as ordinary compilation. If checked records
+/// reopen a module, the next attempt keeps the same resolved Rust header set.
+pub(super) fn check_collected_modules(
+    unit: &UnitDescription,
+    rust: &RustFactsSetup,
+    resident: bool,
+    receipt: &RefusalReceipt,
     mut graph_body_records: incan_frontend::checker_records::GraphBodyRecords,
     graph_body_output: Option<PathBuf>,
     collect_codegraph: bool,
     inspection: bool,
+    collected: Option<CollectedAttempt>,
 ) -> Result<CheckedProgram, String> {
     let request = AttemptRequest {
         unit,
@@ -318,8 +369,10 @@ pub(super) fn checked_modules(
         checked_metadata: false,
     };
     let mut prior_body_evaluations = 0usize;
+    let mut collected = collected.map(|sources| sources.bind_local_headers(rust));
     loop {
-        let (attempt, warnings) = capture_warning_output(|| checked_attempt(&request, &graph_body_records));
+        let (attempt, warnings) =
+            capture_warning_output(|| checked_attempt(&request, &graph_body_records, collected.take()));
         if !matches!(&attempt, Ok(CheckedAttempt::Reopen(..))) {
             for warning in warnings {
                 emit_warning_output(warning);

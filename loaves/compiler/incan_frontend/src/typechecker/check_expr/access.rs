@@ -32,8 +32,8 @@ use crate::typechecker::type_info::{
 };
 use crate::typechecker::{IdentKind, MemberBindingSurface, canonical_public_library_type_name};
 use incan_lang::interop::{
-    RustCollectionFamily, RustFieldInfo, RustFunctionSig, RustItemKind, RustItemMetadata, RustTraitAssoc,
-    RustTraitInfo, RustTypeInfo, RustVisibility,
+    RustFieldInfo, RustFunctionSig, RustItemKind, RustItemMetadata, RustTraitAssoc, RustTraitInfo, RustTypeInfo,
+    RustVisibility,
 };
 use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_lang::lang::derives::DeriveId;
@@ -170,7 +170,6 @@ struct RustTraitMethodCall<'a> {
     type_args: &'a [Spanned<Type>],
     args: &'a [CallArg],
     arg_types: &'a [ResolvedType],
-    preserves_lookup_arg_shape: bool,
     span: Span,
 }
 

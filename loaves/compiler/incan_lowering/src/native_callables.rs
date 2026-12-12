@@ -44,17 +44,20 @@ pub fn native_callable_storage(
     Ok((inputs, generics))
 }
 
-/// Select owned environments, leaving copied function items and function pointers to ordinary coercion.
+/// Select boxed environments, leaving copied function items and function pointers to ordinary coercion.
 fn owns_callback(ty: &PlanType) -> bool {
-    matches!(ty, PlanType::Closure(_) | PlanType::NativeClosure(..))
+    matches!(
+        ty,
+        PlanType::Closure(_) | PlanType::NativeClosure(..) | PlanType::BorrowingClosure(_)
+    )
 }
 
 /// Read the unchanged call signature from a checked owned environment.
 fn pointer_signature(ty: &PlanType) -> Result<PlanType, String> {
     match ty {
-        PlanType::Closure(signature) | PlanType::NativeClosure(signature, ..) => {
-            Ok(PlanType::FunctionPointer(signature.clone()))
-        }
+        PlanType::Closure(signature)
+        | PlanType::NativeClosure(signature, ..)
+        | PlanType::BorrowingClosure(signature) => Ok(PlanType::FunctionPointer(signature.clone())),
         _ => Err("invalid Body IR native callback without owned storage".into()),
     }
 }

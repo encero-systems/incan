@@ -48,6 +48,7 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         .and_then(|session| {
             session.with_rust_facts(&RustFactsSetup {
                 caches: dependencies.rust_abi.clone(),
+                local_headers: None,
             })
         })
         .map_err(|error| error.message)?;
