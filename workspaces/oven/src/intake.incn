@@ -20,7 +20,7 @@ from loaf_sources import source_root_for
 from observation import ObservationClock, observe
 from rust::std::rc import Rc
 from rust::std::cell import RefCell
-from rust::std::ops import DerefMut
+from rust::std::ops import Deref, DerefMut
 from manifest_intent import (
     LocalDependency,
     ManifestEvidence,
@@ -35,7 +35,7 @@ from manifest_intent import (
 from manifest_tolerance import library_scripts, without_scripts
 from rust_activation import ActivationPurpose
 from error_text import intake_result
-from workspace_inheritance import WorkspaceMembers, root_members
+from overlay_location import OverlayLocation
 
 
 pub model LocalProject:
@@ -83,8 +83,6 @@ model ManifestStore:
     pub resolved_locks: Dict[str, str] = {}
     # The commit each Git dependency's revision is pinned to, and the trees this preparation handed out.
     pub git: GitPins = GitPins()
-    # The workspace the preparation's root belongs to; a path dependency that is none of its members is admitted.
-    pub workspace: Option[WorkspaceMembers] = None
     # The preparation's root, which is read in place and never admitted, even when a path edge names it.
     pub root: str = ""
 
@@ -137,9 +135,8 @@ model ManifestStore:
         # The first project a preparation reads is its root; a path edge to a local Loaf is admitted where it resolves.
         if self.git.adopts():
             self.root = root.0
+            self.git.select_workspace(root)?
             self.adopt_root_lock(root)
-            self.workspace = root_members(root)?
-            self.git.within(self.workspace)
         mut intent = intent_from_snapshot(snapshot, issued)?
         intent = self.git_edges(root, intent, snapshot.evidence)?
         # A script that names the conventional library is ignored; the library is built as one (`manifest_tolerance`).
@@ -421,6 +418,12 @@ pub def admission_lines(reader: ManifestReader) -> list[str]:
     """One line for each local Loaf this preparation admitted from its directory, for the command to print."""
     mut held = reader.state.as_ref().borrow_mut()
     return held.deref_mut().git.admitted_lines()
+
+
+pub def editor_placement(reader: ManifestReader) -> Option[OverlayLocation]:
+    """The overlay placement the preparation used to resolve this project's dependencies."""
+    held = reader.state.as_ref().borrow()
+    return held.deref().git.editor_placement()
 
 
 pub def read_project(root: Path, reader: ManifestReader = ManifestReader()) -> Result[LocalProject, IntakeError]:

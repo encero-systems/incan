@@ -109,7 +109,7 @@ pub def test_a_hover_answers_an_imported_signature_from_the_editor_views_records
 
 
 pub def test_a_hover_reads_a_callable_from_a_compiled_path_dependency() -> Result[None, str]:
-    """Check a member through the workspace server and hover on a published dependency signature (#4296)."""
+    """Check workspace members through the server and hover on a published dependency signature (#4296)."""
     scratch = scratch_directory()?
     root = scratch.path()
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
@@ -146,6 +146,7 @@ pub def test_a_hover_reads_a_callable_from_a_compiled_path_dependency() -> Resul
     ran = records_run(binary, source, store, profile="release")
     hovered = overlay_with(binary, source, source, store, ["--profile", "release", "--hover", "4:18"])
     served = workspace_overlay(binary, root, plain_source, store)
+    dependency_served = workspace_overlay(binary, root, source, store)
     if store.exists():
         stop_engine(binary, store)?
     _, stdout = ran?
@@ -153,12 +154,12 @@ pub def test_a_hover_reads_a_callable_from_a_compiled_path_dependency() -> Resul
     answer = hovered?
     signature = required_text(answer, "hover")?
     assert signature == "pub def read[T](value: T) -> T:", signature
-    member = served?
-    member_text = json_text(member)?
-    assert required_flag(member, "ok").map_err((error) => f"{error}: {member_text}")?, member_text
-    assert required_int(member, "version")? == 7, member_text
-    document = member.require("document").map_err((error) => error.message())?
-    assert required_text(document, "state")? == "checked"
+    for member in [served?, dependency_served?]:
+        member_text = json_text(member)?
+        assert required_flag(member, "ok").map_err((error) => f"{error}: {member_text}")?, member_text
+        assert required_int(member, "version")? == 7, member_text
+        document = member.require("document").map_err((error) => error.message())?
+        assert required_text(document, "state")? == "checked"
     return Ok(None)
 
 

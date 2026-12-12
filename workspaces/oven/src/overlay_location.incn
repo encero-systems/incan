@@ -1,0 +1,66 @@
+"""The original placement of a project mirrored for an editor request."""
+
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from home_paths import bakery
+
+pub const EDITOR_VIEW_PREFIX: str = "editor-"
+const EDITOR_DIRECTORY: str = "editor"
+const ORIGIN: str = ".project-origin"
+
+
+pub model OverlayLocation:
+    """The editor view's physical tree and the original directory whose relative paths it preserves."""
+
+    pub root: Path
+    pub original: Path
+
+    pub def original_path(self, path: Path) -> Path:
+        """Return the original placement of a mirrored path."""
+        if path.0 == self.root.0:
+            return self.original
+        if path.0.startswith(self.root.0 + "/"):
+            return self.original.joinpath(path.0[len(self.root.0) + 1:])
+        return path
+
+    pub def mirrored_path(self, path: Path) -> Path:
+        """Read an original dependency in the editor tree when that tree mirrors its directory."""
+        if path.0 == self.original.0:
+            return self.root
+        if path.0.startswith(self.original.0 + "/"):
+            relative = path.0[len(self.original.0) + 1:]
+            for name in relative.split("/"):
+                if not mirrors_entry(name):
+                    return path
+            return self.root.joinpath(relative)
+        return path
+
+
+pub def mirrors_entry(name: str) -> bool:
+    """The editor tree mirrors project entries outside hidden directories and build output."""
+    return not name.startswith(".") and name != "target"
+
+
+pub def editor_directory(store: Path) -> Path:
+    """The editor trees beside this work Bakery, outside the store's captured payloads."""
+    return store.parent().joinpath(EDITOR_DIRECTORY)
+
+
+pub def origin_record(root: Path) -> Path:
+    """The mirror's placement record, outside the project entries the editor mirrors."""
+    return root.joinpath(ORIGIN)
+
+
+pub def overlay_location(project: Path) -> Result[Option[OverlayLocation], str]:
+    """Read placement only for a project in this Bakery's editor trees."""
+    if f"/{EDITOR_DIRECTORY}/{EDITOR_VIEW_PREFIX}" not in project.0:
+        return Ok(None)
+    prefix = editor_directory(bakery()?).0 + "/"
+    if not project.0.startswith(prefix + EDITOR_VIEW_PREFIX):
+        return Ok(None)
+    layer = project.0[len(prefix):].split("/")[0]
+    root = Path(prefix + layer)
+    original = io_result(origin_record(root).read_text("utf-8", "strict"))?
+    if not original.startswith("/") or original == root.0:
+        return Err(f"invalid project origin for {root.0}: {original}")
+    return Ok(Some(OverlayLocation(root=root, original=Path(original))))

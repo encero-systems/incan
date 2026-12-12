@@ -49,7 +49,6 @@ from toolchain import Toolchain, installation, toolchain_file
 from installation_page import admitted_identity
 from unit import manifest_candidates
 from unit_sources import SourceGraph, recorded_linked_reach
-from workspace_inheritance import root_members
 from error_text import intake_result
 from rust_freshness import refresh_environment
 from compiler_facts import rust_fact_files
@@ -721,7 +720,7 @@ model Capture:
         self.git_adopted = true
         if self.git_root == "":
             return Ok(None)
-        self.git.within(intake_result(root_members(Path(self.git_root)))?)
+        intake_result(self.git.select_workspace(Path(self.git_root)))?
         lock = Path(self.git_root).joinpath("oven.lock")
         if not lock.is_file():
             return Ok(None)

@@ -12,6 +12,7 @@ from intake import (
     ManifestReader,
     admission_lines,
     admitted_source,
+    editor_placement,
     git_source_of,
     read_digests,
     read_manifest_snapshot,
@@ -573,6 +574,10 @@ def resolved_lock(
     reader: ManifestReader,
 ) -> Result[OvenLock, str]:
     """Project the selected local and compiled registry graph into format 1, then seal its semantic identity."""
+    placement = editor_placement(reader)
+    original = match placement:
+        Some(overlay) => overlay.original_path(root)
+        None => root
     mut loaves: list[LockLoaf] = []
     for facet in facets:
         mut entry = local_entry(root, facet, facets, registry, target)?
@@ -582,9 +587,13 @@ def resolved_lock(
             match git_source_of(reader, facet.project):
                 Some(source) => entry = git_entry(entry, source)
                 None =>
+                    mut selected = Path(facet.project)
                     if let Some(pin) = admitted_source(reader, facet.project):
-                        entry.path = relative_path(root, Path(pin.directory))
+                        selected = Path(pin.directory)
                         entry.checksum = pin.digest
+                    if let Some(overlay) = placement:
+                        selected = overlay.original_path(selected)
+                    entry.path = relative_path(original, selected)
         loaves.append(entry)
     refuse_two_commits(loaves)?
     for unit in registry.units:
@@ -607,7 +616,7 @@ def local_entry(
     registry: RegistryUnits,
     target: str,
 ) -> Result[LockLoaf, str]:
-    """Record one root or path facet with every active local and registry edge."""
+    """Record one root or path facet and its active edges before the caller places its source."""
     mut dependencies: list[LockDependency] = []
     for edge in facet.local:
         child = facet_for(edge.project, edge.domain, facets)?
@@ -630,16 +639,13 @@ def local_entry(
             ),
         )
     mut origin = "path"
-    mut path = relative_path(root, Path(facet.project))
     if facet.project == root.0:
         origin = "root"
-        path = ""
     return Ok(
         LockLoaf(
             name=facet.package,
             version=facet.version,
             origin=origin,
-            path=path,
             dependencies=dependencies,
             features=[
                 LockFeatures(
