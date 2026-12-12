@@ -110,6 +110,11 @@ pub(crate) fn visit_checked_accesses(
                     args.get(1..).unwrap_or_default()
                 }
                 Callee::Function(CallableTarget::Named(target))
+                    if target.builtin == Some(incan_lang::lang::builtins::BuiltinFnId::Len) =>
+                {
+                    args.as_slice()
+                }
+                Callee::Function(CallableTarget::Named(target))
                     if target.builtin.is_none()
                         && target.canonical.as_ref().is_some_and(|identity| {
                             matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })

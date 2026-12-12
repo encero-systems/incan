@@ -499,57 +499,70 @@ fn read_guarded_dictionary_entry(
     owner: &PlanType,
     span: &SourceSpan,
 ) -> Result<Option<Place>, String> {
-    if !matches!(owner, PlanType::Dict(..)) {
-        return Ok(None);
-    }
-    let types = collection_arguments(owner);
-    if types.len() != 2 {
-        return Ok(None);
-    }
-    if types[0] != PlanType::String && types[0] != PlanType::Bool && !numeric_carrier(&types[0]) {
-        return Ok(None);
-    }
     let Some(PlaceElem::Index(index)) = value.projection.first() else {
         return Ok(None);
+    };
+    let Some(declaration) = guarded_entry_declaration(owner, span)? else {
+        return Ok(None);
+    };
+    let [reference, key_type] = declaration.parameters.as_slice() else {
+        return Err("guarded dictionary entry has no key ABI".into());
     };
     if is_computed_static(&builder.program.statics[slot]) {
         let owner_module = static_owner(&builder.program.statics[slot]);
         initialize_module_statics(builder, &owner_module, span);
     }
     let key = value_operand(builder, index, span)?;
-    let Some(admitted) = owned_runtime_operand(builder, key, &types[0], span)? else {
+    let Some(admitted) = owned_runtime_operand(builder, key, key_type, span)? else {
         return Err("unsupported Body IR collection runtime argument coercion".into());
     };
-    let reference = collection_reference(owner, false);
-    let path = format!("incan_native_runtime::{}", collection_name(owner, "get")?);
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: types.clone(),
-        parameters: vec![reference.clone(), types[0].clone()],
-        return_type: types[1].clone(),
-        span: span.clone(),
-    });
-    let name = format!(
-        "{}__incan_static_entry{}",
-        builder.name,
-        builder.static_helper_suffix(slot)
+    let name = crate::static_guards::GuardedReadSignature::dictionary_entry_name(
+        &builder.name,
+        &builder.static_helper_suffix(slot),
     );
+    let result = declaration.return_type.clone();
     let reader = StaticReader {
         name: name.clone(),
-        receiver: reference,
-        result: types[1].clone(),
-        callee: CalleeKind::Instantiated(path, types.clone()),
+        receiver: reference.clone(),
+        result: result.clone(),
+        callee: CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone()),
     };
-    synthesize(builder, static_entry_reader(reader, &types[0], span));
-    let output = temporary(builder, types[1].clone(), span);
+    let reader = static_entry_reader(reader, key_type, span);
+    builder.externals.push(declaration);
+    synthesize(builder, reader);
+    let output = temporary(builder, result.clone(), span);
     let callee = guarded_static_call(builder, slot, name, false)?;
     terminate_call(builder, callee, vec![admitted], output.clone(), span);
     // The cloned value is a new owner, as the value a snapshot's lookup clones is.
-    let entry = &types[1];
+    let entry = &result;
     if *entry == PlanType::String || is_owned_collection(entry) || is_nominal_type(entry) || is_owned_list(entry) {
         builder.owned.push(output.local);
     }
     Ok(Some(output))
+}
+
+/// Declare the existing copy-under-guard ABI for a dictionary whose key the runtime can observe.
+pub(crate) fn guarded_entry_declaration(
+    owner: &PlanType,
+    span: &SourceSpan,
+) -> Result<Option<ExternalFunction>, String> {
+    if !matches!(owner, PlanType::Dict(..)) {
+        return Ok(None);
+    }
+    let types = collection_arguments(owner);
+    let [key, value] = types.as_slice() else {
+        return Ok(None);
+    };
+    if !matches!(key, PlanType::String | PlanType::Bool) && !numeric_carrier(key) {
+        return Ok(None);
+    }
+    Ok(Some(ExternalFunction {
+        path: format!("incan_native_runtime::{}", collection_name(owner, "get")?),
+        parameters: vec![collection_reference(owner, false), key.clone()],
+        return_type: value.clone(),
+        type_arguments: types,
+        span: span.clone(),
+    }))
 }
 
 /// Look one key up in the borrowed dictionary while the enclosing StaticMethod accessor keeps its guard alive.

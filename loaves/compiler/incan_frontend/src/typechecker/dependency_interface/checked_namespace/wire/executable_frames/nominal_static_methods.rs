@@ -188,6 +188,7 @@ pub(super) fn restore_static_write(value: Cell, version: NominalFrameVersion) ->
 pub(super) fn project_static_collection_read(read: &StaticCollectionReadFacts, version: NominalFrameVersion) -> Cell {
     let (method, comparison) = match read.operation {
         StaticCollectionOperation::Membership => (None, None),
+        StaticCollectionOperation::DictionaryEntry => (None, Some(11)),
         StaticCollectionOperation::Dictionary(method) => (
             Some(incan_lang::lang::surface::dict_methods::as_str(method).to_owned()),
             None,
@@ -252,6 +253,7 @@ pub(super) fn restore_static_collection_read(
     let operation = match (method, comparison) {
         (None, None) => StaticCollectionOperation::Membership,
         (None, Some(6)) => StaticCollectionOperation::FieldCopy,
+        (None, Some(11)) if version.has_guarded_entries() => StaticCollectionOperation::DictionaryEntry,
         (None, Some(7)) => StaticCollectionOperation::Format(incan_semantics_core::body_ir::FormatStyle::Display),
         (None, Some(8)) => StaticCollectionOperation::Format(incan_semantics_core::body_ir::FormatStyle::Debug),
         (None, Some(9)) => {
@@ -284,6 +286,7 @@ pub(super) fn restore_static_collection_read(
             StaticCollectionOperation::FieldCopy
                 | StaticCollectionOperation::Format(_)
                 | StaticCollectionOperation::DictionaryWrite(_)
+                | StaticCollectionOperation::DictionaryEntry
         ) && result.is_some()
         || operands.iter().any(|operand| operand.parameter >= arity)
         || operands.windows(2).any(|pair| pair[0].parameter >= pair[1].parameter)

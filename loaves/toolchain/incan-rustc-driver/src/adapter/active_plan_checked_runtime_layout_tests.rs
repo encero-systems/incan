@@ -259,6 +259,9 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "pub def guarded_inventory(key: str) -> int:\n",
         "    if key in GUARD_INVENTORY.entries:\n        return GUARD_INVENTORY.entries.get(key, 0)\n",
         "    return GUARD_INVENTORY.entries.get(key).unwrap_or(0)\n",
+        "static GUARD_VALUES: Dict[str, int] = {\"abc\": 4}\n",
+        "pub def guarded_entry(key: str) -> Option[int]:\n    return Some(GUARD_VALUES[key])\n",
+        "pub def guarded_value_count() -> int:\n    return len(GUARD_VALUES)\n",
         "\nclass Slot[T]:\n    pub value: T\n\n",
         "    pub def current(self) -> T:\n        return self.value\n\n",
         "static SLOT: Slot[int] = Slot(value=7)\n",
@@ -591,7 +594,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         .collect();
     assert_eq!(
         guards.len(),
-        11,
+        12,
         "fixture did not lower its direct, projected, exclusive, collection, and observation static guards"
     );
     let signatures = (0..checked.owners().len())

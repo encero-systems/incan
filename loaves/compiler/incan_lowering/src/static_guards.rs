@@ -385,6 +385,32 @@ impl GuardedReadSignature {
         }
     }
 
+    /// Declare an owned entry read through the checked dictionary's shared guard.
+    pub(crate) fn dictionary_entry(
+        owner: &str,
+        suffix: &str,
+        root: &PlanType,
+        key: &PlanType,
+        result: PlanType,
+        span: &SourceSpan,
+    ) -> Self {
+        Self {
+            name: Self::dictionary_entry_name(owner, suffix),
+            parameters: vec![
+                parameter("__incan_receiver", root, span),
+                parameter("__incan_key", key, span),
+            ],
+            result,
+            span: span.clone(),
+            native_effects: Vec::new(),
+        }
+    }
+
+    /// Identify the keyed helper at the storage binding's exact lexical site.
+    pub(crate) fn dictionary_entry_name(owner: &str, suffix: &str) -> String {
+        format!("{owner}__incan_static_entry{suffix}")
+    }
+
     /// Name the guarded observer and declare its root loan followed by its already evaluated inputs.
     pub(crate) fn observation(
         owner: &str,

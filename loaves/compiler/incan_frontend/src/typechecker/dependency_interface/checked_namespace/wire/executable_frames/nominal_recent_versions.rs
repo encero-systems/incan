@@ -12,6 +12,15 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
     if frames.iter().any(|frame| {
         frame
             .demands
+            .static_collections
+            .iter()
+            .any(|read| read.operation == StaticCollectionOperation::DictionaryEntry)
+    }) {
+        return Some(NominalFrameVersion::GuardedEntries);
+    }
+    if frames.iter().any(|frame| {
+        frame
+            .demands
             .collection_calls
             .iter()
             .any(|call| matches!(&call.kind, CollectionCallKind::IndexedMatch(_)))

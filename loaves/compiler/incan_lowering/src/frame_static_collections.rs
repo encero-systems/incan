@@ -92,7 +92,7 @@ pub(crate) fn visit_value_reads(
     branches: &[ClosureBranch],
     mut retain: impl FnMut(StaticCollectionReadFacts),
 ) {
-    let mut observe = |operand: &Operand, operation| {
+    let mut observe = |operand: &Operand, operation: Option<StaticCollectionOperation>| {
         let Operand::Place(read) = operand else { return };
         let Some(global) = read.place.global() else { return };
         if global.identity.kind != SemanticSourceTargetKind::Static {
@@ -104,12 +104,19 @@ pub(crate) fn visit_value_reads(
         if !has_native_static_cell(&statics[slot]) {
             return;
         }
-        let Some(fields) = checked_collection_fields(&read.place) else {
-            return;
+        let (operation, fields, arity, operands) = if let Some(PlaceElem::Index(key)) = read.place.projection.first() {
+            let Some(key) = checked_operand(0, key) else { return };
+            (StaticCollectionOperation::DictionaryEntry, Vec::new(), 1, vec![key])
+        } else {
+            let Some(operation) = operation else { return };
+            let Some(fields) = checked_collection_fields(&read.place) else {
+                return;
+            };
+            if fields.is_empty() && operation == StaticCollectionOperation::FieldCopy {
+                return;
+            }
+            (operation, fields, 0, Vec::new())
         };
-        if fields.is_empty() && operation == StaticCollectionOperation::FieldCopy {
-            return;
-        }
         retain(StaticCollectionReadFacts {
             storage: StaticAccessFacts {
                 storage: global.identity.clone(),
@@ -122,15 +129,15 @@ pub(crate) fn visit_value_reads(
                 branches: branches.to_vec(),
             },
             operation,
-            arity: 0,
+            arity,
             result: None,
-            operands: Vec::new(),
+            operands,
         });
     };
     crate::frame_format_uses::visit_format_operands(body, source, |operand, style| {
-        observe(operand, StaticCollectionOperation::Format(style));
+        observe(operand, Some(StaticCollectionOperation::Format(style)));
     });
-    let field_copy = StaticCollectionOperation::FieldCopy;
+    let field_copy = Some(StaticCollectionOperation::FieldCopy);
     match &source.kind {
         StatementKind::Assign {
             place,
@@ -140,7 +147,7 @@ pub(crate) fn visit_value_reads(
                 .and_then(|slot| body.locals.get(slot))
                 .is_some_and(|local| local.ty == IncanType::Primitive(IncanPrimitiveType::Str))
             {
-                StaticCollectionOperation::Format(FormatStyle::Display)
+                Some(StaticCollectionOperation::Format(FormatStyle::Display))
             } else {
                 field_copy
             };
@@ -164,15 +171,24 @@ pub(crate) fn visit_value_reads(
                 observe(input, field_copy);
             }
         }
+        StatementKind::Assign {
+            rvalue: Rvalue::Aggregate(_, inputs),
+            ..
+        }
+        | StatementKind::Call { args: inputs, .. } => {
+            for input in inputs.iter().filter_map(ArgumentElement::as_one) {
+                observe(input, None);
+            }
+        }
         StatementKind::If { cond, .. }
         | StatementKind::Assert {
             kind: incan_semantics_core::body_ir::AssertionKind::Condition { cond },
             ..
         } => observe(cond, field_copy),
-        StatementKind::Return { value: Some(value) }
-            if body.returned_view.is_none() && body.return_type != IncanType::Primitive(IncanPrimitiveType::Str) =>
-        {
-            observe(value, field_copy);
+        StatementKind::Return { value: Some(value) } if body.returned_view.is_none() => {
+            let operation = (body.return_type != IncanType::Primitive(IncanPrimitiveType::Str))
+                .then_some(StaticCollectionOperation::FieldCopy);
+            observe(value, operation);
         }
         _ => {}
     }
@@ -344,6 +360,40 @@ pub(crate) fn declare_read(
     let binding = static_binding_suffix(storage, &frame.program.decorated_bindings);
     let lexical = HelperSite::closure_suffix(&read.receiver.branches, read.receiver.statement);
     let suffix = format!("{binding}{lexical}");
+    if read.operation == StaticCollectionOperation::DictionaryEntry {
+        let Some(declaration) = crate::static_storage::guarded_entry_declaration(&root, span)? else {
+            if let Some(kind) = crate::frame_static_access::declare_access(frame, &read.storage)? {
+                effects.push(NativeCallee {
+                    kind,
+                    span: span.clone(),
+                });
+            }
+            return Ok(None);
+        };
+        let [reference, key] = declaration.parameters.as_slice() else {
+            return Err("guarded dictionary entry has no key ABI".into());
+        };
+        declare_native_operands(
+            frame,
+            &read.operands,
+            std::slice::from_ref(key),
+            intrinsics,
+            span,
+            externals,
+            effects,
+        )?;
+        let signature = GuardedReadSignature::dictionary_entry(
+            native_owner,
+            &suffix,
+            reference,
+            key,
+            declaration.return_type.clone(),
+            span,
+        );
+        externals.push(declaration);
+        let guard = declared_static_guard(storage, slot, signature.name.clone(), false)?;
+        return Ok(Some((signature, guard)));
+    }
     if let StaticCollectionOperation::DictionaryWrite(operation) = read.operation {
         if !matches!(root, PlanType::Dict(..)) || !fields.is_empty() {
             return Ok(None);
@@ -565,6 +615,7 @@ fn read_signature(
             dictionary_method_signature(collection, method, crate::plan_indices::plan_index(read.arity + 1))
         }
         StaticCollectionOperation::TextComparison(_)
+        | StaticCollectionOperation::DictionaryEntry
         | StaticCollectionOperation::FieldCopy
         | StaticCollectionOperation::Format(_)
         | StaticCollectionOperation::DictionaryWrite(_) => Err("expected a guarded collection operation".into()),

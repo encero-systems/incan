@@ -63,6 +63,8 @@ pub enum StaticCollectionOperation {
     Membership,
     /// Dictionary lookup, key listing or value listing.
     Dictionary(incan_lang::lang::surface::dict_methods::DictMethodId),
+    /// An indexed dictionary entry copied under the cell's shared guard.
+    DictionaryEntry,
     /// Comparison of guarded text against an already evaluated text operand.
     TextComparison(CheckedComparison),
     /// A selected field copied under the guard for an owned boundary.
@@ -78,7 +80,7 @@ impl StaticCollectionOperation {
     pub fn accepts_arity(self, arity: usize) -> bool {
         use incan_lang::lang::surface::dict_methods::DictMethodId;
         match self {
-            Self::Membership | Self::TextComparison(_) => arity == 1,
+            Self::Membership | Self::TextComparison(_) | Self::DictionaryEntry => arity == 1,
             Self::Dictionary(DictMethodId::Get) => (1..=2).contains(&arity),
             Self::DictionaryWrite(DictMethodId::Insert) => arity == 2,
             Self::DictionaryWrite(DictMethodId::Clear) => arity == 0,

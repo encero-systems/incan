@@ -11,6 +11,7 @@ use crate::plan_wire_rows::PreparedWireReader;
 mod schema;
 use schema::descriptions;
 
+const GUARDED_ENTRY_FRAME_VERSION: &[u8] = b"NSNT\x3e";
 const INDEXED_MATCH_FRAME_VERSION: &[u8] = b"NSNT\x3d";
 const PROJECTED_CAPTURE_FRAME_VERSION: &[u8] = b"NSNT\x3c";
 const SCOPED_CALLABLE_ARGUMENT_FRAME_VERSION: &[u8] = b"NSNT\x3b";
@@ -191,6 +192,8 @@ pub enum NominalFrameVersion {
     ProjectedCaptures,
     /// An indexed match keeps the scrutinee's place and checked copy authority.
     IndexedMatches,
+    /// A keyed static dictionary lookup retains the exact guard helper and input.
+    GuardedEntries,
 }
 
 impl NominalFrameVersion {
@@ -482,6 +485,11 @@ impl NominalFrameVersion {
         self >= Self::IndexedMatches
     }
 
+    /// Whether a checked static read can identify an owned dictionary entry.
+    pub fn has_guarded_entries(self) -> bool {
+        self >= Self::GuardedEntries
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -616,6 +624,9 @@ impl NominalFrameVersion {
                     ConstructorDefaults,
                     "namespace nominal frames with constructor defaults"
                 )
+            }
+            Self::GuardedEntries => {
+                prepared_schema!(GuardedEntries, "namespace nominal frames with keyed static entries")
             }
             Self::IndexedMatches => prepared_schema!(IndexedMatches, "namespace nominal frames with indexed matches"),
             Self::ProjectedCaptures => prepared_schema!(
@@ -769,6 +780,7 @@ impl NominalFrameVersion {
             Self::ScopedCallableArguments => SCOPED_CALLABLE_ARGUMENT_FRAME_VERSION,
             Self::ProjectedCaptures => PROJECTED_CAPTURE_FRAME_VERSION,
             Self::IndexedMatches => INDEXED_MATCH_FRAME_VERSION,
+            Self::GuardedEntries => GUARDED_ENTRY_FRAME_VERSION,
         }
     }
 }
@@ -789,7 +801,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(INDEXED_MATCH_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(GUARDED_ENTRY_FRAME_VERSION) {
+        (NominalFrameVersion::GuardedEntries, row)
+    } else if let Some(row) = encoded.strip_prefix(INDEXED_MATCH_FRAME_VERSION) {
         (NominalFrameVersion::IndexedMatches, row)
     } else if let Some(row) = encoded.strip_prefix(PROJECTED_CAPTURE_FRAME_VERSION) {
         (NominalFrameVersion::ProjectedCaptures, row)
