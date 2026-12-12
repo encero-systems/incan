@@ -428,6 +428,24 @@ def verify_toolchain_access() -> Result[None, IntakeError]:
     return Ok(None)
 
 
+pub def test_declared_incan_and_rust_sources_cannot_overlap() -> Result[None, str]:
+    """Admit separate roots and refuse a Rust root nested in the declared Incan root."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    make_directory(root.joinpath("incan/rust"))?
+    make_directory(root.joinpath("native"))?
+    incan = "[incan.source]\nroot='incan'\n[rust.source]\n"
+    manifest = root.joinpath("loaf.toml")
+    write(manifest, project_manifest(incan + "root='native'\n"))?
+    selected = intake_result(read_project(root))?
+    assert selected.intent.source_root == Some("incan")
+    write(manifest, project_manifest(incan + "root='incan/rust'\n"))?
+    match read_project(root):
+        Ok(_) => return Err("intake accepted nested source roots")
+        Err(reason) => assert "source roots overlap" in reason.message(), reason.message()
+    return Ok(None)
+
+
 pub def test_amended_loaf_dependency_entries() -> Result[None, IntakeError]:
     """Retain scoped aliases, identity spellings, feature policy and every target alternative in authored intent."""
     source = "\n[project]\nname = \"app\"\nversion = \"0.1.0\"\nlicense = \"Apache-2.0\"\nprivate = true\n[rust]\nname = \"app_lib\"\ntype = \"lib\"\nedition = \"2024\"\n[rust.source]\nroot = \"rust\"\n[dependencies]\nsearch = { loaf = \"crates-io/regex\", version = \"1\", features = [\"std\"], default-features = false, optional = true }\nlibc = [\n  { loaf = \"crates-io/libc\", version = \"0.2\", target = \"aarch64-apple-darwin\" },\n  { loaf = \"crates-io/libc\", version = \"0.2\", target = 'cfg(all(unix, not(target_os = \"macos\")))' }\n]\n"

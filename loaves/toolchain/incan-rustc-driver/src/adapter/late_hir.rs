@@ -404,18 +404,18 @@ pub(super) fn lower_to_hir<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> hir::May
 /// while the planned function's executable body still comes from the existing MIR provider.
 fn function_owner<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, generated: &Generated) -> hir::MaybeOwner<'tcx> {
     let plan = super::active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
-    let function = generated.function.then(|| match plan.function(&generated.name) {
-        Ok(Some(function)) => function,
-        Ok(None) => tcx
-            .dcx()
-            .fatal("the generated Incan function is absent from the checked plan"),
-        Err(error) => tcx.dcx().fatal(error.to_string()),
+    let function = generated.function.then(|| {
+        plan.function(&generated.name)
+            .unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()))
+            .unwrap_or_else(|| {
+                tcx.dcx()
+                    .fatal("the generated Incan function is absent from the checked plan")
+            })
     });
-    let function = function.as_deref();
     let span = tcx.def_span(def);
     let owner = hir::OwnerId { def_id: def };
     let mut body = OwnerBuilder::new(tcx, owner, span);
-    let signature = function.map_or_else(
+    let signature = function.as_deref().map_or_else(
         || hir::FnDecl::dummy(span),
         |function| {
             let result = if generated.callback.is_some() || owned_nominal(&function.return_type) {
@@ -436,8 +436,10 @@ fn function_owner<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, generated: &Generate
             )
         },
     );
-    let params = function.map_or(&[][..], |function| body.parameters(function, false));
-    let entry = if let (Some(callback), Some(function)) = (generated.callback, function) {
+    let params = function
+        .as_deref()
+        .map_or(&[][..], |function| body.parameters(function, false));
+    let entry = if let (Some(callback), Some(function)) = (generated.callback, function.as_deref()) {
         super::late_closure::construct(&mut body, callback, function, params)
     } else {
         body.diverge(hir::ItemLocalId::ZERO)

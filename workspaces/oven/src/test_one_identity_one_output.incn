@@ -12,11 +12,14 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from bakery import claim, fact_file, find, lookup, seal, staging
+from bakery_records import decode_unit_variants, macro_invocation_receipt, record_key
 from files import make_directory, write
 from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
-from pub::incan_platform.error_text import io_result
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import get
+from store_path_conversion import payload_path, snapshot
 
 
 pub def test_trees_with_equal_project_names_build_their_own_sources() -> Result[None, str]:
@@ -74,7 +77,24 @@ pub def test_a_run_that_meets_two_outputs_under_its_unit_builds_its_own() -> Res
     second = equal_names_tree(root.joinpath("second"), false)?
     assert run(second, store, "run")?.strip() == "example", "a run over two outputs did not print its own"
     assert run(first, store, "run")?.strip() == "example", "the first placement lost the executable it pinned"
+    retained = store_result(get(store_result(snapshot(store))?, record_key(identity)))?
+    match retained:
+        None => return Err("the program's variants disappeared")
+        Some(value) => verify_variant_receipts(store, value)?
     return stop_example_engine(binary(), store)
+
+
+def verify_variant_receipts(store: Path, value: bytes) -> Result[None, str]:
+    """Keep both executables and the distinct macro receipts of the byte-identical builds."""
+    variants = decode_unit_variants(value)?
+    assert len(variants) == 2, "an invocation receipt changed the set of executable variants"
+    if len([row for row in variants if macro_invocation_receipt(row.fact) is not None]) > 0:
+        mut archived: list[str] = []
+        for row in variants:
+            archived.extend(row.receipts)
+        assert len(archived) == 1, "the second invocation's receipt was lost"
+        assert payload_path(store, archived[0]).is_file(), "the retained receipt has no payload"
+    return Ok(None)
 
 
 def second_variant(store: Path, identity: str) -> Result[None, str]:

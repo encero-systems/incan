@@ -43,6 +43,7 @@ from native_references import (
     native_anchors,
 )
 from rust_registry import read_registry_units
+from rust_macro_files import macro_receipt_name, macro_sdk_receipt, verify_macro_sdk
 from target_selection import cross_target
 from toolchain_target_pack import target_installation
 from rust_target import decoded
@@ -375,11 +376,10 @@ pub class ToolchainStage:
 
     pub def standard_loaves(mut self, source: Path) -> Result[None, str]:
         """
-        Ship compiled standard Loaves and their portable native closures, excluding unit descriptions and build logs.
+        Ship compiled standard Loaves and their portable native closures.
 
-        Only the `debug` and `release` profiles travel; a builder's other directories, such as a replaced profile kept
-        while its successor was built, are never part of the toolchain. Build logs remain with the builder because
-        diagnostics may contain its private source paths; they are not inputs to an installed compilation.
+        Only the `debug` and `release` profiles travel. Unit descriptions, build logs, and native macro process receipts
+        stay with the builder because they describe its invocation and physical paths.
         """
         if not source.is_dir():
             return Err(f"no standard Loaves at {source.0}")
@@ -844,6 +844,7 @@ def standard_archive_member(artifact: Path) -> bool:
     name = artifact.name()
     return (
         artifact.is_file() and name != "build.log" and ".unit.json" not in name and ".unit.crumb" not in name
+        and name != macro_receipt_name() and name != macro_sdk_receipt(Path(macro_receipt_name())).name()
         and not name.endswith(RESTATED_RECORD_SUFFIX) and not name.endswith(FILE_VIEW_SUFFIX)
     )
 
@@ -1058,6 +1059,10 @@ def install_staged(
     )?
     if io_result(sysroot_link.resolve())?.0 != sysroot.root():
         return Err(f"{sysroot_link.0}: staged loader alias differs from the verified Rust runtime")
+    native = stage.joinpath("native")
+    if native.is_dir():
+        for receipt in io_result(native.rglob(macro_receipt_name()))?:
+            verify_macro_sdk(receipt, sysroot.root())?
     plan_selection_driver = probe_driver_capability(toolchain.driver, toolchain.sysroot)?
     # A sealed set the archive ships is verified in place; only an archive without one has its records converted.
     pin = installed_records(toolchain.driver, stage, shipped_pin(document)?, toolchain.compiler_record_export_crumb)?

@@ -36,12 +36,15 @@ from std.primitives.text import copy_frozen_bytes
 from driver_command import driver_command
 from codegen import compiled_arguments
 from c_interop import archive_arguments
+from mixed_rust_inputs import mixed_rust_arguments, verify_mixed_rust
 from darwin_executable import normalize_release_executable
 from bakery import bakery
 from compiler_refusals import PreparedWarnings, check_for_warnings, compile_or_replay_status, replay_checked_warnings
 from compiler_rust_records import bind_request_rust_records, rust_record_digest, supports_rust_records
-from compiler_worker import compile_resident, served_resident
+from compiler_worker import compile_resident, macro_handoff_status, served_resident
+from native_macro_handoff import submitted_handoff
 from compiler_body_rows import PROJECT_SOURCE_MODULES_MARKER
+pub from compiler_plan_frames import FRAME_LIST
 from core_process import wait_for_command
 from engine_lowering_evidence import EvaluatedLoweringRefusal, PlanRefusalReport
 from files import discard_file, json_text, open_stream, read, read_bytes
@@ -61,7 +64,7 @@ from unit_transport import captured_source_arguments, descriptor_path, publish_u
 from unit import UnitDescription, dependency_source_roots
 from unit_freshness import Key, artifact_identity, fingerprint, unit_key
 from compiler_body_values import SelectedBodyPage
-from compiler_plan_values import canonical_digest
+from compiler_plan_frames import canonical_digest
 from error_text import json_result
 from json_fields import required_int, required_text
 from pub::incan_platform.error_text import io_result
@@ -101,9 +104,6 @@ pub model CompletedPlanEvents:
 const CHECKED_BODIES_SCHEMA: str = "incan.checked-bodies/1"
 # The companion naming a staged page by the digest of its bytes, beside the page the compiler reads.
 pub const DIGEST_COMPANION: str = ".digest"
-# The file naming every page offered by its store frame instead of a copy, one line per page: its name, the segment,
-# the value's offset and length, and its digest, separated by tabs. A request stages it once.
-pub const FRAME_LIST: str = "frames.list"
 
 
 pub def compile_prepared_unit(
@@ -188,6 +188,7 @@ pub def compile_prepared_unit_completion(
         toolchain,
         development,
     )? + archive_arguments(unit.c_archives)
+    native.extend(mixed_rust_arguments(unit, output)?)
     if toolchain.codegraph_on_request:
         native.append("--no-codegraph")
     if let Some(digest) = plan_selection_digest:
@@ -230,6 +231,7 @@ pub def compile_prepared_unit_completion(
     )?
     if outcome.code != 0:
         return Ok(PreparedUnitCompletion(code=outcome.code, rejection=outcome.rejection))
+    verify_mixed_rust(unit, toolchain, output)?
     if executable:
         normalize_release_executable(output, unit.profile)?
     if get_or("INCAN_ENGINE_TRACE", "") != "":
@@ -723,6 +725,10 @@ pub def run_compiler(toolchain: Toolchain, arguments: list[str]) -> Result[i32, 
         command.stderr(Stdio.from(open_stream(f"{toolchain.console}.err")?))
     # 3. Signal termination remains a failure, like any other compiler exit.
     status = wait_for_command(command, toolchain.driver)?
+    if status.success():
+        if let Some(packet) = submitted_handoff(arguments):
+            if let Some(code) = macro_handoff_status(toolchain, packet)?:
+                return Ok(code)
     match status.code():
         Some(code) => return Ok(code)
         None => return Ok(1)

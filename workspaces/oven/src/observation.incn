@@ -277,6 +277,10 @@ pub model ObservationClock:
             return time.follows(input)
         return false
 
+    pub def witness(self, input: FileMetadata) -> Option[FilesystemTime]:
+        """Return the captured tick without sampling a new clock after an input could have changed."""
+        return self.times.get(input.filesystem())
+
     def keep(mut self, witness: Option[FilesystemTime]) -> None:
         """Retain the first sample on a filesystem for the lifetime of this observation pass."""
         if let Some(time) = witness:
@@ -369,6 +373,12 @@ pub model Observation:
     pub def is_frozen(self) -> bool:
         """Whether admission supplies the input's identity."""
         return self.metadata is None
+
+    pub def physical_key(self) -> str:
+        """Name the object a native grant binds, reusing an admitted identity for a frozen path."""
+        if let Some(info) = self.metadata:
+            return f"{info.device}:{info.inode}"
+        return self.stamp
 
     pub def retained(self, mut clock: BorrowedMut[ObservationClock]) -> str:
         """Keep an admitted identity or prove an editable stamp before reading its input."""
@@ -678,6 +688,10 @@ pub model Ledger:
                 for name in entry.directories:
                     pending.append(directory.joinpath(name))
         return Ok(sorted(found))
+
+    pub def source_directories(self) -> list[str]:
+        """Return the directory listings already selected while reconciling source membership."""
+        return sorted([path for path in self.directories.keys()])
 
     def listing(mut self, directory: Path) -> Result[DirectoryEntry, str]:
         """

@@ -1,0 +1,20 @@
+# behavior: Generic and qualified calls refuse a missing closed trait impl from an ordinary Rust dependency (#4177).
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-once:
+#   Call to 'bound' violates generic bound
+#   Call to 'proof_generic::Select::accepts' violates generic bound
+
+from rust::proof_generic import Select
+
+
+def bound[T with Select[int]](value: T) -> bool:
+    """Require the ordinary dependency's closed trait instance."""
+    return true
+
+
+def main() -> None:
+    """Call both boundaries with a receiver that has no implementation."""
+    println(bound(false))
+    println(Select.accepts(false, 7))

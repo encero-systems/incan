@@ -466,7 +466,8 @@ pub def test_collection_preserves_published_units_for_cold_and_warm_readers() ->
     prove_superseded_payloads_are_collected(store, scratch.path())?
     active = prove_active_staging_survives(store)?
     reclaimed = collect(store, -1)?
-    assert reclaimed.staging_cleared > 0 and not active.exists(), "abandoned staging was retained"
+    assert reclaimed.staging_cleared == 1 and not active.exists(), "abandoned staging was retained"
+    assert reclaimed.staging_bytes == len("active producer")
     return Ok(None)
 
 

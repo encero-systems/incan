@@ -9,7 +9,7 @@ use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::definitions::PerParentDisambiguatorState;
 use rustc_middle::ty::TyCtxt;
-use rustc_span::{Ident, Span, Symbol};
+use rustc_span::{Ident, Symbol};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -306,12 +306,10 @@ impl Method {
         let span = owner.span;
         let root = hir::ItemLocalId::ZERO;
         let plan = super::active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
-        let function = match plan.function(&self.function) {
-            Ok(Some(function)) => function,
-            Ok(None) => tcx.dcx().fatal("the Rust trait slot has no checked Incan body"),
-            Err(error) => tcx.dcx().fatal(error.to_string()),
-        };
-        let function = &*function;
+        let function = plan
+            .function(&self.function)
+            .unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()))
+            .unwrap_or_else(|| tcx.dcx().fatal("the Rust trait slot has no checked Incan body"));
         let receiver = self.receiver(&mut owner, implementation);
         let generics = receiver_generics(&mut owner, self.lifetime);
         let inputs = tcx.arena.alloc_from_iter(
@@ -346,7 +344,7 @@ impl Method {
             header: super::late_hir::safe_fn_header(),
             span,
         };
-        let params = owner.parameters(function, true);
+        let params = owner.parameters(&function, true);
         let value = owner.diverge(root);
         let body = tcx.arena.alloc(hir::Body { params, value });
         owner.bodies.insert(value.hir_id.local_id, body);
@@ -365,7 +363,10 @@ impl Method {
         let fingerprint = plan
             .function_input(&function.name)
             .map(|input| input.fingerprint().to_owned())
-            .map_or_else(|| incan_semantics_core::semantic_digest::semantic_digest(function), Ok)
+            .map_or_else(
+                || incan_semantics_core::semantic_digest::semantic_digest(&*function),
+                Ok,
+            )
             .unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
         owner.finish_tracked(fingerprint.as_str())
     }
