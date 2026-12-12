@@ -6,6 +6,27 @@ use std::sync::atomic::{AtomicI64, Ordering};
 /// Live allocation bytes. Each requested layout size is bounded by `isize::MAX`.
 static HELD: AtomicI64 = AtomicI64::new(0);
 
+/// Successful allocation and reallocation calls, including allocations already freed.
+static CALLS: AtomicI64 = AtomicI64::new(0);
+
+/// Minimum requested layout that belongs to the current large-allocation sample.
+static LARGE_MINIMUM: AtomicI64 = AtomicI64::new(i64::MAX);
+
+/// Successful requests that reached the sample's minimum.
+static LARGE_CALLS: AtomicI64 = AtomicI64::new(0);
+
+/// Largest layout counted in the current sample.
+static LARGEST: AtomicI64 = AtomicI64::new(0);
+
+/// Observe a successful allocation or resize without allocating.
+fn observe_request(size: usize) {
+    let size = i64::try_from(size).unwrap_or(i64::MAX);
+    if size >= LARGE_MINIMUM.load(Ordering::Relaxed) {
+        LARGE_CALLS.fetch_add(1, Ordering::Relaxed);
+        LARGEST.fetch_max(size, Ordering::Relaxed);
+    }
+}
+
 /// The system allocator, counting the bytes each allocation holds until it is freed.
 struct Counting;
 
@@ -19,7 +40,9 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: the caller upholds `alloc`'s contract, which the system allocator shares.
         let allocated = unsafe { System.alloc(layout) };
         if !allocated.is_null() {
+            CALLS.fetch_add(1, Ordering::Relaxed);
             HELD.fetch_add(layout.size() as i64, Ordering::Relaxed);
+            observe_request(layout.size());
         }
         allocated
     }
@@ -29,7 +52,9 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: as for `alloc`.
         let allocated = unsafe { System.alloc_zeroed(layout) };
         if !allocated.is_null() {
+            CALLS.fetch_add(1, Ordering::Relaxed);
             HELD.fetch_add(layout.size() as i64, Ordering::Relaxed);
+            observe_request(layout.size());
         }
         allocated
     }
@@ -46,7 +71,9 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: `allocated` came from this allocator with `layout`, as `realloc` requires.
         let moved = unsafe { System.realloc(allocated, layout, size) };
         if !moved.is_null() {
+            CALLS.fetch_add(1, Ordering::Relaxed);
             HELD.fetch_add(size as i64 - layout.size() as i64, Ordering::Relaxed);
+            observe_request(size);
         }
         moved
     }
@@ -55,4 +82,31 @@ unsafe impl GlobalAlloc for Counting {
 /// Bytes the program's Rust allocations hold right now.
 pub fn live_bytes() -> i64 {
     HELD.load(Ordering::Relaxed)
+}
+
+/// Count successful allocation calls so a temporary allocation counts even when it has already been freed.
+pub fn allocation_calls() -> i64 {
+    CALLS.load(Ordering::Relaxed)
+}
+
+/// Sample large allocation requests made by the next single-threaded fixture operation.
+pub fn sample_large_allocations(minimum: i64) {
+    LARGE_CALLS.store(0, Ordering::Relaxed);
+    LARGEST.store(0, Ordering::Relaxed);
+    LARGE_MINIMUM.store(minimum, Ordering::Relaxed);
+}
+
+/// Return how many sampled requests reached the minimum.
+pub fn large_allocation_calls() -> i64 {
+    LARGE_CALLS.load(Ordering::Relaxed)
+}
+
+/// Return the largest requested layout in the sample.
+pub fn largest_allocation() -> i64 {
+    LARGEST.load(Ordering::Relaxed)
+}
+
+/// Size of the runtime's scalar offset word on the current target.
+pub fn offset_word_bytes() -> i64 {
+    i64::try_from(std::mem::size_of::<usize>()).unwrap_or(i64::MAX)
 }
