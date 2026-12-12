@@ -11,10 +11,12 @@ from git_sources import GitRequest, GitRevisionKind
 from git_store import GitPin, GitStore
 from home_paths import installed
 from lock_format import LockLoaf, OvenLock
+from manifest_errors import IntakeError
 from manifest_models import LocalDependency
 from observation import ObservationClock
+from overlay_location import OverlayLocation
 from semver_req import parse_requirement, parse_version, requirement_matches
-from workspace_inheritance import WorkspaceMembers
+from workspace_inheritance import WorkspaceMembers, project_placement, root_members
 from error_text import toml_result
 from pub::incan_platform.path_components import names_current_directory
 from pub::incan_platform.error_text import io_result
@@ -76,10 +78,19 @@ pub class GitPins:
     copies: Dict[str, str] = {}
     # The root's workspace, whose members are read in place: a member is never admitted, nor read from a copy.
     members: Option[WorkspaceMembers] = None
+    # The editor view's source placement, shared across every path edge in this request.
+    overlay: Option[OverlayLocation] = None
 
-    pub def within(mut self, members: Option[WorkspaceMembers]) -> None:
-        """Read the members of the root's workspace in place."""
-        self.members = members
+    pub def select_workspace(mut self, root: Path) -> Result[None, IntakeError]:
+        """Read the root's workspace members in place, with the editor tree supplying its own project sources."""
+        original, overlay = project_placement(root)?
+        self.members = root_members(original)?
+        self.overlay = overlay
+        return Ok(None)
+
+    pub def editor_placement(self) -> Option[OverlayLocation]:
+        """Return the editor placement selected for this preparation."""
+        return self.overlay
 
     pub def adopts(mut self) -> bool:
         """Whether the root's lock is still to be adopted; true once, for the first project the preparation reads."""
@@ -99,14 +110,19 @@ pub class GitPins:
         preparation already holds and leaving out what `oven update` moves. A local Loaf's pin is keyed by its
         directory, which the lock records relative to `root`.
         """
+        placement = match self.overlay:
+            Some(overlay) => overlay.original_path(root)
+            None => root
         for entry in lock.loaves:
             if let Some(pin) = locked_pin(entry):
                 if pin.key() not in self.pins and pin.key() not in self.moving:
                     self.pins[pin.key()] = pin
             if entry.origin == "path" and entry.checksum != "" and not self.moves(entry.name):
-                directory = lexical(root, entry.path)
-                if directory not in self.locals:
-                    self.locals[directory] = LocalPin(name=entry.name, directory=directory, digest=entry.checksum)
+                mut directory = Path(lexical(placement, entry.path))
+                if let Some(overlay) = self.overlay:
+                    directory = overlay.mirrored_path(directory)
+                if directory.0 not in self.locals:
+                    self.locals[directory.0] = LocalPin(name=entry.name, directory=directory.0, digest=entry.checksum)
 
     pub def runs_locked(self) -> bool:
         """Whether this preparation refuses to admit or resolve anything the root's lock does not pin."""
@@ -215,15 +231,20 @@ pub class GitPins:
             if let Some(store) = GitStore.existing()?:
                 if let Some(original) = store.copy_origin(root.0)?:
                     self.copies[root.0] = original
-        base = self.placed(root)
+        mut base = self.placed(root)
+        if let Some(overlay) = self.overlay:
+            base = overlay.original_path(base)
         declared = base.joinpath(path)
-        directory = match declared.resolve():
+        original = match declared.resolve():
             Ok(found) => found
             # A directory that is gone is answered by its admission alone, spelled as its lock spells it.
             Err(_) => Path(lexical(Path("/"), declared.0))
+        directory = match self.overlay:
+            Some(overlay) => overlay.mirrored_path(original)
+            None => original
         mut in_place = self.tree_of(directory.0) is not None or installed(directory)
         if let Some(members) = self.members:
-            in_place = in_place or members.holds(directory)
+            in_place = in_place or members.holds(original)
         if not in_place:
             if let Some(copy) = self.admitted_copy(directory)?:
                 return Ok(DependencySource(directory=copy, relocated=true))

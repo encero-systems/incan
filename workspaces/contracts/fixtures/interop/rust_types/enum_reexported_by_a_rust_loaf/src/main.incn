@@ -1,0 +1,24 @@
+# behavior: A Rust enum re-export and its declaration have one identity in fields, comparisons, and calls (#4332).
+# expect-stdout:
+#   Ok(true)
+#   Ok(false)
+#   Ok(false)
+
+from rust::incan_semantics_core import SymbolNamespace, decode_incan_symbol_identity, is_member_namespace
+
+
+def is_member(value: str) -> Result[bool, str]:
+    """Use the facade's enum as the field's type and compare its member variant."""
+    match decode_incan_symbol_identity(value).map_err((error) => str(error))?:
+        Some(selected) =>
+            namespace: SymbolNamespace = selected.namespace
+            same = selected.namespace == SymbolNamespace.Member
+            return Ok(same and is_member_namespace(namespace))
+        None => return Ok(false)
+
+
+def main() -> None:
+    """Exercise both enum values and the absent branch."""
+    println(is_member("member"))
+    println(is_member("module"))
+    println(is_member("missing"))

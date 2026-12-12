@@ -6,6 +6,7 @@ use crate::rust_abi_cache::{
     select_rust_type, type_paths,
 };
 use incan_lang::interop::{RustItemKind, RustItemMetadata, rust_thread_safety_key};
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -47,6 +48,7 @@ impl BoundRustAbi {
 pub(super) struct ResolvedRustFact {
     pub(super) item: Arc<RustItemMetadata>,
     declaration: Option<Arc<NativeDeclaration>>,
+    public_type: Option<String>,
 }
 
 /// Decoded items shared by every checker in this compilation and released together after checking.
@@ -187,6 +189,11 @@ impl LoafIndex {
         projected_rust_type(path, identity, self.rust_public_roots())
     }
 
+    /// Keep a witnessed defining name when this unit binds it, or select its public re-export.
+    pub(super) fn preferred_rust_type<'a>(&self, path: &'a str, identity: RustTypeIdentity) -> Option<Cow<'a, str>> {
+        select_rust_type(path, identity, self.rust_public_roots())
+    }
+
     /// An already projected default can enter explicit storage only through roots this unit can link.
     pub(crate) fn rust_default_roots_bound(&self, display: &str) -> bool {
         type_paths(display).all(|(_, path)| {
@@ -232,7 +239,7 @@ impl LoafIndex {
                         path,
                         |name, id| {
                             let roots = roots.get_or_init(|| self.rust_public_roots().collect::<Vec<_>>());
-                            projected_rust_type(name, id, roots.iter().copied())
+                            select_rust_type(name, id, roots.iter().copied())
                         },
                         true,
                     )
@@ -271,6 +278,11 @@ impl LoafIndex {
         std::ptr::eq(selected.item.as_ref(), item).then(|| selected.declaration.clone())?
     }
 
+    /// Read the already witnessed carrier of a selected native type without another ABI lookup.
+    pub(crate) fn projected_rust_type_name(&self, path: &str) -> Option<String> {
+        self.resolved_rust_items.lock().ok()?.get(path)?.public_type.clone()
+    }
+
     /// Keep a found declaration and metadata together, rather than trying to infer the source of a memo hit.
     fn rust_abi_fact<T>(&self, path: &str, project: impl FnOnce(&ResolvedRustFact) -> T) -> Option<T> {
         if let Some(resolved) = self.resolved_rust_items.lock().ok()?.projected.get(path) {
@@ -279,11 +291,12 @@ impl LoafIndex {
         let lookup = self.resolve_rust_fact(
             path,
             |item| NativeLookup::from(item.clone()),
-            |cache, path| cache.get_with_type_projection(path, |path, id| self.select_rust_type(path, id), false),
+            |cache, path| cache.get_with_type_projection(path, |path, id| self.preferred_rust_type(path, id), false),
         )?;
         let resolved = ResolvedRustFact {
             item: Arc::new(lookup.item),
             declaration: lookup.declaration.map(Arc::new),
+            public_type: lookup.public_type,
         };
         let result = project(&resolved);
         if let Ok(mut items) = self.resolved_rust_items.lock() {
