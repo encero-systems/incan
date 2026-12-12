@@ -1,0 +1,206 @@
+"""Re-encode authenticated Rust graph companions in a private toolchain archive stage."""
+
+from rust::std::fs import File
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.toolchain_location import selected_generation
+from bakery_views import forget_view
+from driver_command import driver_command
+from error_text import json_result
+from files import json_text, read, read_json, write
+from graph_cache import GraphUnit, output_text, read_origins_of
+from json_fields import required_text
+from observation import file_digest, observe
+from toolchain import Toolchain, described_toolchain
+from unit_publication import PUBLICATION_SCHEMA, record_path
+
+
+pub class ArchiveGraphRefresh:
+    """Keep the archive's native selections and the lazily opened seed reader for each staged batch."""
+
+    pub stage: Path
+    pub candidate: Toolchain
+    pub seed_home: Path
+    pub support: list[JsonValue]
+    seed: Option[Toolchain] = None
+    externs: Option[JsonValue] = None
+    pub replaced: int = 0
+
+    pub def qualify(mut self, batch: list[GraphUnit]) -> Result[None, str]:
+        """Check the batch with the candidate, then re-encode and recheck incompatible Rust companions."""
+        if len(batch) == 0:
+            return Ok(None)
+        reported = incompatible_graphs(self.candidate, batch)?
+        stale = [unit for unit in batch if unit.path.0 in reported]
+        if len(stale) == 0:
+            return Ok(None)
+        seed, externs = self.inputs()?
+        for unit in stale:
+            binding = self.native_binding(unit.path, externs)?
+            refresh_graph(self.candidate, seed, self.stage, binding, unit.path)?
+        checked = read_origins_of(stale, self.candidate)?
+        for unit in stale:
+            if unit.path.0 not in checked:
+                return Err(f"the shipped reader did not qualify {unit.path.0}")
+        self.replaced += len(stale)
+        return Ok(None)
+
+    def native_binding(self, graph: Path, externs: JsonValue) -> Result[GraphBinding, str]:
+        """Join a registry entry or installed support companion to the native producer selected for packing."""
+        directory = graph.parent().parent()
+        if directory.parent().0 == self.stage.joinpath("registry/entries").0 and directory.name().startswith("sha256-"):
+            identity = "sha256:" + directory.name()[7:]
+            native = json_result(externs.require(identity))?
+            path = self.stage.joinpath("registry").joinpath(required_text(native, "path")?)
+            return Ok(GraphBinding(
+                artifact=path, identity=identity, digest=required_text(native, "payload_digest")?,
+            ))
+        if directory.0 != self.stage.joinpath("native").0:
+            return Err(f"{graph.0}: an incompatible graph has no staged Rust producer")
+        mut bindings: list[GraphBinding] = []
+        for native in self.support:
+            path = self.stage.joinpath(required_text(native, "path")?)
+            if required_text(native, "name")? == graph.stem() and path.parent().0 == graph.parent().0:
+                bindings.append(GraphBinding(
+                    artifact=path, identity=required_text(native, "unit_identity")?,
+                    digest=required_text(native, "payload_digest")?, require_record=true,
+                ))
+        if len(bindings) != 1:
+            return Err(f"{graph.0}: the graph must belong to exactly one staged Rust support producer")
+        return Ok(bindings[0])
+
+    def inputs(mut self) -> Result[tuple[Toolchain, JsonValue], str]:
+        """Reopen the release's admitted seed and selected staged externs on the first encoding change."""
+        if let Some(seed) = self.seed:
+            if let Some(externs) = self.externs:
+                return Ok((seed, externs))
+        generation = selected_generation(self.seed_home.0, "")?
+        directory = io_result(self.seed_home.joinpath(generation).resolve())?
+        seed = described_toolchain(read_json(directory.joinpath("toolchain.json"))?, directory)?
+        closure = read_json(self.stage.joinpath("registry/closure.json"))?
+        externs = json_result(closure.require("externs"))?
+        self.seed = Some(seed)
+        self.externs = Some(externs)
+        return Ok((seed, externs))
+
+
+model GraphBinding:
+    """The unchanged native artifact to which the staged graph's portable proof must belong."""
+
+    artifact: Path
+    identity: str
+    digest: str
+    require_record: bool = false
+
+
+def incompatible_graphs(candidate: Toolchain, batch: list[GraphUnit]) -> Result[set[str], str]:
+    """Only a reported layout version can authorize refresh. A damaged or unreported graph refuses packing."""
+    mut reader = driver_command(candidate)?
+    reader.args(["--read-codegraph-origins", "--report-incompatible"] + [unit.path.0 for unit in batch])
+    output = reader.output().map_err((error) => str(error))?
+    if not output.status.success():
+        return Err(output_text(output.stderr)?)
+    mut seen: set[str] = set()
+    mut stale: set[str] = set()
+    for line in output_text(output.stdout)?.split("\n"):
+        if line == "":
+            continue
+        answer = json_result(JsonValue.parse(line))?
+        path = required_text(answer, "graph")?
+        if path in seen:
+            return Err(f"the shipped reader answered twice for {path}")
+        seen.add(path)
+        if answer.get("incompatible_version") is not None:
+            stale.add(path)
+    if seen != set([unit.path.0 for unit in batch]):
+        return Err("the shipped reader did not qualify every staged graph in its batch")
+    return Ok(stale)
+
+
+def refresh_graph(
+    candidate: Toolchain, seed: Toolchain, stage: Path, binding: GraphBinding, graph: Path,
+) -> Result[None, str]:
+    """
+    Preserve the old checked records and the exact native payload when only the graph encoding changed.
+
+    1. Authenticate the old companion through the admitted native record and portable seal.
+    2. Transfer the seed reader's portable records into the candidate's codec.
+    3. Replace only the staged graph link and its seal after checking the original inputs still hold.
+    """
+    # 1. The native entry, graph and proof must agree before the old reader opens anything.
+    before = observe(graph)?.stamp
+    proof = graph.parent().joinpath("library.portable-inputs")
+    proof_before = observe(proof)?.stamp
+    original_digest = file_digest(graph)?
+    mut lines, slot = portable_graph_proof(binding, graph, proof, original_digest)?
+
+    # 2. Keep the JSONL stream on disk and transfer one graph at a time.
+    scratch = io_result(TemporaryDirectory.try_new_with(".graph-", "", Some(stage)))?
+    records = scratch.path().joinpath("records.jsonl")
+    encoded = scratch.path().joinpath(graph.name())
+    mut reader = driver_command(seed)?
+    reader.args(["--read-codegraph", graph.0, "", ""])
+    reader.stdout(File.create(records.0).map_err((error) => str(error))?)
+    output = reader.output().map_err((error) => str(error))?
+    if not output.status.success():
+        return Err(f"{graph.0}: {output_text(output.stderr)?}")
+    mut writer = driver_command(candidate)?
+    writer.args(["--reencode-codegraph", records.0, encoded.0])
+    written = writer.output().map_err((error) => str(error))?
+    if not written.status.success():
+        return Err(f"{graph.0}: {output_text(written.stderr)?}")
+
+    # 3. The archive is private. A failure at either replacement leaves no published archive.
+    if observe(graph)?.stamp != before or observe(proof)?.stamp != proof_before:
+        return Err(f"{graph.0}: the original graph publication changed during re-encoding")
+    digest = file_digest(encoded)?
+    receipt = updated_graph_receipt(binding, graph, original_digest, digest)?
+    lines[slot] = f"{graph.name()} {digest}"
+    seal = scratch.path().joinpath(proof.name())
+    write(seal, "\n".join(lines))?
+    _ = io_result(encoded.replace(graph))?
+    _ = io_result(seal.replace(proof))?
+    if let Some(updated) = receipt:
+        write(record_path(graph), updated)?
+    # This transported directory now has a portable publication, independent of the seed's Bakery layout.
+    forget_view(graph.parent())?
+    return Ok(None)
+
+
+def portable_graph_proof(
+    binding: GraphBinding, graph: Path, proof: Path, digest: str,
+) -> Result[tuple[list[str], int], str]:
+    """Join the graph digest to the staged producer's exact native identity and payload."""
+    if binding.artifact.parent().0 != graph.parent().0 or not proof.is_file():
+        return Err(f"{graph.0}: the staged graph has no portable producer proof")
+    parts = read(proof)?.split("\n")
+    if len(parts) == 0 or parts[0] != binding.identity:
+        return Err(f"{graph.0}: the portable proof names a different native producer")
+    library = f"{binding.artifact.name()} {binding.digest}"
+    if len([line for line in parts if line == library]) != 1:
+        return Err(f"{graph.0}: the portable proof names a different native payload")
+    slots = [index for index in range(len(parts)) if parts[index].startswith(graph.name() + " ")]
+    if len(slots) != 1 or parts[slots[0]] != f"{graph.name()} {digest}":
+        return Err(f"{graph.0}: the portable proof names a different checked graph")
+    return Ok((parts, slots[0]))
+
+
+def updated_graph_receipt(
+    binding: GraphBinding, graph: Path, original_digest: str, digest: str,
+) -> Result[Option[str], str]:
+    """Verify a transported graph receipt and prepare its new payload digest before changing the stage."""
+    path = record_path(graph)
+    if not binding.require_record and not path.is_file():
+        return Ok(None)
+    mut receipt = read_json(path)?
+    if (
+        required_text(receipt, "schema")? != PUBLICATION_SCHEMA
+        or required_text(receipt, "unit")? != binding.identity
+        or required_text(receipt, "payload")? != original_digest
+        or required_text(receipt, "refusal")? != ""
+    ):
+        return Err(f"{graph.0}: the staged graph receipt disagrees with its native publication")
+    json_result(receipt.set("payload", JsonValue.string(digest)))?
+    return Ok(Some(json_text(receipt)?))

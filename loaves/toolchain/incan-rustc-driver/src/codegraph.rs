@@ -1,9 +1,11 @@
 //! Graph export entry for an Oven-described Incan unit. Extraction remains in the shared compiler exporter.
 
 use std::collections::BTreeMap;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
 use incan_codegraph::CodegraphRecord;
+use incan_codegraph::artifact::{GraphArtifactError, reencode_graph};
 use incan_driver::inspect::codegraph::collect_codegraph_with_interface;
 use incan_driver::unit::UnitDescription;
 
@@ -87,18 +89,43 @@ fn unchecked_note(records: &[CodegraphRecord], project_root: &Path) -> Option<St
 /// Read the origins section of each graph given, in one process: one JSON line per graph, naming it and listing its
 /// origin records, so a request that follows many graphs' origins starts one reader instead of one per graph.
 pub fn read_origins(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    if arguments.is_empty() {
+    let report_incompatible = arguments
+        .first()
+        .is_some_and(|argument| argument == "--report-incompatible");
+    let paths = if report_incompatible {
+        &arguments[1..]
+    } else {
+        arguments
+    };
+    if paths.is_empty() {
         return Err("usage: --read-codegraph-origins GRAPH...".into());
     }
-    use std::io::Write;
-    let mut output = std::io::BufWriter::new(std::io::stdout().lock());
-    for path in arguments {
-        let origins = incan_codegraph::artifact::read_origins(Path::new(path))
-            .map_err(|error| format!("cannot read codegraph origins of {path}: {error}"))?;
-        serde_json::to_writer(&mut output, &serde_json::json!({ "graph": path, "origins": origins }))?;
+    let mut output = BufWriter::new(std::io::stdout().lock());
+    for path in paths {
+        let answer = match incan_codegraph::artifact::read_origins(Path::new(path)) {
+            Ok(origins) => serde_json::json!({ "graph": path, "origins": origins }),
+            Err(GraphArtifactError::Version(version)) if report_incompatible => {
+                serde_json::json!({ "graph": path, "incompatible_version": version })
+            }
+            Err(error) => return Err(format!("cannot read codegraph origins of {path}: {error}").into()),
+        };
+        serde_json::to_writer(&mut output, &answer)?;
         writeln!(output)?;
     }
     output.flush()?;
+    Ok(())
+}
+
+/// Write a new-format graph from an authenticated seed reader's portable records.
+/// The caller owns the temporary file and publishes it only after this command succeeds.
+pub fn reencode(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [input, output] = arguments else {
+        return Err("usage: --reencode-codegraph RECORDS OUTPUT".into());
+    };
+    let records = BufReader::new(std::fs::File::open(input)?);
+    let mut graph = BufWriter::new(std::fs::File::create_new(output)?);
+    reencode_graph(records, &mut graph)?;
+    graph.flush()?;
     Ok(())
 }
 
@@ -124,8 +151,7 @@ pub fn read(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|graph| graph.projected_records(Path::new(root), group, &fields))
     }
     .map_err(|error| format!("cannot read codegraph {path}: {error}"))?;
-    use std::io::Write;
-    let mut output = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut output = BufWriter::new(std::io::stdout().lock());
     for record in records {
         serde_json::to_writer(&mut output, &record)?;
         writeln!(output)?;
