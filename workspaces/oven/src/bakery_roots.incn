@@ -17,12 +17,10 @@ from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure
 from store_path_conversion import collect_records, snapshot, store_path
 from storage_admission import Collectable, read_reservations, release, tree_bytes
-from std.encoding.hex import hexlify
-from std.fs.locking import FileLock
-from publication import publish
-from pub::incan_platform.ipc import session_id
-from pub::incan_platform.process_lease import ProcessLease, held, hold
-from unit_freshness import fingerprint
+from bakery_registration import (
+    canonical_digest, registration_lock, registered, registered_lines,
+)
+pub from bakery_registration import lease_unit, register_root, leased_units
 
 
 pub model Collected:
@@ -36,81 +34,6 @@ pub model Collected:
     pub bytes_reclaimed: int = 0
     pub payloads_removed: int = 0
     pub payload_bytes_reclaimed: int = 0
-
-
-pub def register_root(store: Path, project: str, registration: str, identities: list[str]) -> Result[None, str]:
-    """
-    Record the units the latest successful result of `registration` in `project` uses, replacing its earlier result.
-
-    The project file names the project directory, whose removal orphans its registrations. Replace the marker
-    atomically so collection always sees a complete result.
-    """
-    guard = registration_lock(store)?
-    directory = store.joinpath("roots").joinpath(fingerprint([project])?[:32])
-    make_directory(directory)?
-    owner = directory.joinpath("project")
-    if not owner.is_file():
-        publish(owner, project)?
-    marker = directory.joinpath(fingerprint([registration])?[:32])
-    return publish(marker, "".join([line + "\n" for line in [registration] + identities]))
-
-
-def registration_lock(store: Path) -> Result[FileLock, str]:
-    """Order registrations and lease enrollment against the unit sweep."""
-    directory = store.joinpath("roots")
-    make_directory(directory)?
-    return io_result(directory.joinpath("registrations").lock_exclusive())
-
-
-def registered(marker: Path) -> Result[list[str], str]:
-    """The identities one registration names, after the line that names the registration."""
-    lines = registered_lines(marker)?
-    if len(lines) == 0:
-        return Ok([])
-    return Ok([line for line in lines[1:] if unit_identity_line(line)])
-
-
-def unit_identity_line(line: str) -> bool:
-    """Whether a registration line names a unit identity: a full SHA-256 name, with or without its `sha256:` prefix."""
-    if line.startswith("sha256:"):
-        return canonical_digest(line[7:])
-    return canonical_digest(line)
-
-
-def registered_lines(path: Path) -> Result[list[str], str]:
-    """The nonempty lines of a registration or the superseded log; a missing file has none."""
-    if not path.is_file():
-        return Ok([])
-    text = read(path)?
-    return Ok([line for line in text.split("\n") if line != ""])
-
-
-pub def lease_unit(store: Path, identity: str) -> Result[ProcessLease, str]:
-    """
-    Lease the unit a run starts, under `unit-leases/` in the bakery. The program the run becomes or starts keeps the
-    lease until it and every program it started have exited, whatever happens to the owner that made it; collection
-    keeps a leased unit and what it reaches.
-    """
-    guard = registration_lock(store)?
-    directory = store.joinpath("unit-leases")
-    make_directory(directory)?
-    return hold(directory.0, f"{identity}.{hexlify(session_id()?)}")
-
-
-pub def leased_units(store: Path, reap: bool = true) -> Result[list[str], str]:
-    """The identities of the units a running program holds a lease on; a lease no process holds is removed."""
-    directory = store.joinpath("unit-leases")
-    mut leased: list[str] = []
-    if not directory.is_dir():
-        return Ok(leased)
-    for entry in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
-        name = entry.name()
-        if name.startswith(".") or not held(entry.0, reap)?:
-            continue
-        identity = name.split(".")[0]
-        if unit_identity_line(identity) and identity not in leased:
-            leased.append(identity)
-    return Ok(leased)
 
 
 pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Result[Collected, str]:
@@ -373,7 +296,8 @@ pub def project_roots(store: Path) -> Result[list[ProjectRoots], str]:
             lines = registered_lines(marker)?
             if len(lines) > 0:
                 registrations[lines[0]] = registered(marker)?
-        projects.append(ProjectRoots(project=project, orphaned=orphaned, registrations=registrations))
+        if len(registrations) > 0:
+            projects.append(ProjectRoots(project=project, orphaned=orphaned, registrations=registrations))
     return Ok(projects)
 
 
@@ -516,13 +440,3 @@ def claim_free(lock: Path) -> Result[bool, str]:
         return Ok(true)
     free = lock.try_lock_exclusive().map_err((error) => f"cannot {error.message()}")?
     return Ok(free is not None)
-
-
-def canonical_digest(value: str) -> bool:
-    """Whether a unit staging prefix is a full lowercase SHA-256 name."""
-    if len(value) != 64:
-        return false
-    for character in value:
-        if character not in "0123456789abcdef":
-            return false
-    return true
