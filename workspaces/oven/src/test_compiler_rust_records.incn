@@ -5,8 +5,13 @@ from std.fs import Path
 from std.json import JsonValue
 from std.testing import fixture
 from compiler_rust_records import own_rust_slot
+from compiler_rust_witnesses import rust_slot_key
+from pub::incan_platform.store import begin, commit, get, stage_delete, stage_put
+from pub::incan_platform.error_text import store_result
+from pub::internal_models.records import encode_record_key
+from store_path_conversion import snapshot
 from features import FeatureRequest
-from files import make_directory, parse_json, read, write
+from files import make_directory, parse_json, write
 from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
 from rust_library_item_paths import linked_record_path
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
@@ -34,11 +39,9 @@ pub def test_a_program_description_selects_shipped_rust_imports_from_sibling_mod
     first = describe_native(entry, "release", FeatureRequest())?
     assert first.rust_crates == []
     assert first.graph_rust_cache != "", "the descriptor has no selected Rust facts"
-    slots = read(Path(first.graph_rust_slots))?
-    assert "incan_std_primitives::num::require_finite_f32" in slots, slots
     repeated = describe_native(entry, "release", FeatureRequest())?
     assert repeated.graph_rust_cache == first.graph_rust_cache
-    assert repeated.graph_rust_slots == first.graph_rust_slots
+    assert repeated.graph_rust_selection == first.graph_rust_selection
     return Ok(None)
 
 
@@ -59,14 +62,13 @@ pub def test_a_standalone_program_description_binds_installed_rust_support() -> 
     assert len(installed) == 1
     assert bound == installed
     assert described.rust_crates == []
-    assert described.graph_rust_slots != ""
-    slots = read(Path(described.graph_rust_slots))?
-    assert "incan_std_primitives::num::require_finite_f32" in slots, slots
+    assert Path(described.graph_rust_cache).is_file()
+    assert described.graph_rust_replay is None
     return Ok(None)
 
 
 pub def test_rust_edits_reach_only_the_owners_that_read_the_items() -> Result[None, str]:
-    """Build fresh hybrid source and measure three Rust edits and one Incan body edit through the engine report."""
+    """Only readers admit mutable selectors and Rust edits reach only the Incan owners that read them."""
     scratch = scratch_directory()?
     project = scratch.path().joinpath("item-readers")
     store = scratch.path().joinpath("bakery")
@@ -75,26 +77,61 @@ pub def test_rust_edits_reach_only_the_owners_that_read_the_items() -> Result[No
     native = project.joinpath("rust/src/lib.rs")
     borrowed = "pub fn selected(text: &str) -> i64 { text.len() as i64 + 270 }\n"
     other = "pub fn independent() -> i64 { 97 }\n"
-    write(native, borrowed + other)?
+    unused_i64 = "pub fn unused() -> i64 { 13 }\n"
+    write(native, borrowed + other + unused_i64)?
     _ = lowering_example_run(binary, source, store, "273\n97")?
+    assert staged_selector(store, "selected")?
+    assert staged_selector(store, "independent")?
+    assert not staged_selector(store, "unused")?
+    seed_legacy_catalog(store)?
+    unused = "pub fn unused() -> i32 { 13 }\n"
+    write(native, borrowed + other + unused)?
+    unrelated = lowering_example_run(binary, source, store, "273\n97")?
+    assert proof_count(unrelated, "body_evaluations")? == 0, f"{unrelated:?}"
+    assert proof_count(unrelated, "body_ir_evaluations")? == 0, f"{unrelated:?}"
+    assert not staged_selector(store, "unused")?
     edited = borrowed.replace("+ 270", "+ 279")
-    write(native, edited + other)?
+    write(native, edited + other + unused)?
     body = lowering_example_run(binary, source, store, "282\n97")?
     assert proof_count(body, "body_evaluations")? == 0, f"{body:?}"
     assert proof_count(body, "body_ir_evaluations")? == 0, f"{body:?}"
     assert proof_count(body, "rust_unit_builds")? == 1, f"{body:?}"
     assert proof_count(body, "native_bakes")? == 1, f"{body:?}"
     changed = edited.replace("-> i64", "-> i32").replace("as i64", "as i32")
-    write(native, changed + other)?
+    write(native, changed + other + unused)?
     signature = lowering_example_run(binary, source, store, "282\n97")?
     assert proof_count(signature, "body_evaluations")? == 1, f"{signature:?}"
-    write(native, changed.replace("&str", "String") + other)?
+    write(native, changed.replace("&str", "String") + other + unused)?
     borrow_shape = lowering_example_run(binary, source, store, "282\n97")?
     assert proof_count(borrow_shape, "body_evaluations")? == 1, f"{borrow_shape:?}"
     write(source, project_source().replace("println(independent())", "println(independent() + 11)"))?
     incan_edit = lowering_example_run(binary, source, store, "282\n108")?
     assert proof_count(incan_edit, "rust_unit_builds")? == 0, f"{incan_edit:?}"
+    write(source, project_source().replace("println(independent())", "println(unused())"))?
+    first_read = lowering_example_run(binary, source, store, "282\n13")?
+    assert proof_count(first_read, "body_evaluations")? == 1, f"{first_read:?}"
+    assert staged_selector(store, "unused")?
+    assert not staged_selector(store, "independent")?
     return stop_example_engine(binary, store)
+
+
+def staged_selector(store: Path, item: str) -> Result[bool, str]:
+    """Observe the committed selector at the fixture's graph address."""
+    graph = store_result(snapshot(store))?
+    selector = rust_slot_key("item_readers", "item_readers_native::" + item)
+    return Ok(store_result(get(graph, encode_record_key(selector)?))? is not None)
+
+
+def seed_legacy_catalog(store: Path) -> Result[None, str]:
+    """Restore the previous schema's eager lookup for an import no owner reads."""
+    graph = store_result(snapshot(store))?
+    mut legacy = begin(graph)
+    stage_delete(legacy, "incan.engine.rust-record-selection/4\titem_readers")
+    stage_put(legacy, "incan.engine.rust-record-selection/3\titem_readers", b"base authority")
+    unused = rust_slot_key("item_readers", "item_readers_native::unused")
+    stage_put(legacy, encode_record_key(unused)?, b"eager lookup")
+    _ = store_result(commit(legacy))?
+    return Ok(None)
 
 
 pub def test_only_the_winning_own_rust_definition_authorizes_facet_reuse() -> Result[None, str]:
@@ -204,7 +241,7 @@ def hybrid_source(root: Path) -> Result[Path, str]:
 
 def project_source() -> str:
     """Only the first callable reads the native item whose signature the fixture changes."""
-    imports = "from rust::item_readers_native import selected, independent\n\n"
+    imports = "from rust::item_readers_native import selected, independent, unused\n\n"
     first = "def first() -> None:\n    println(selected(\"ink\"))\n\n"
     second = "def second() -> None:\n    println(independent())\n\n"
     return imports + first + second + "def main() -> None:\n    first()\n    second()\n"
