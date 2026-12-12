@@ -543,13 +543,14 @@ pub def test_a_sealed_set_installs_all_its_new_objects_behind_one_drive_flush() 
     """
     Every object a set brings is synced and renamed into place, and its directories ordered, before one drive flush
     covers them all; the commit that selects the set adds its own. The stored bytes are the transported bytes.
+    The collector's publication lock protects the batch without opening a preparation lease for every digest.
     """
     scratch = scratch_directory()?
     base = scratch.path()
     profile = Profile(identity="test/1", schema="bytes/1", codec="raw/1")
     source = base.joinpath("source")
     mut payloads: list[str] = []
-    for index in range(6):
+    for index in range(257):
         file = base.joinpath(f"native-{index}")
         io_result(file.write_bytes(f"native file {index}".encode("utf-8")))?
         payloads.append(store_result(put_payload(source, file))?.digest)
@@ -562,6 +563,7 @@ pub def test_a_sealed_set_installs_all_its_new_objects_behind_one_drive_flush() 
     _ = store_result(admit(home, exported, root, profile))?
     made = durable_syncs() - flushes
     assert made <= 2, f"admitting {len(payloads) + 1} objects flushed the drive {made} times"
+    assert not home.joinpath("payload-leases").exists(), "sealed admission opened per-digest preparation leases"
     for digest in payloads:
         stored = payload_path(home, digest)
         assert hexlify(hash_result(file_digest(stored, "sha256"))?) == digest

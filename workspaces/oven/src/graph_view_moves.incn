@@ -66,14 +66,20 @@ pub def settle_on_moved_view(
     reconciled transaction to the same revision the publisher holds.
     """
     written = set([write.as_ref().key for write in transaction.writes])
-    fresh = fresh_evaluations(transaction)?
     sources = compare_sources(base, current, transaction)?
     mut stale = sources.conflicts.clone()
-    for evaluation in fresh:
-        if not holds(current, evaluation, written)?:
-            stale.append(evaluation.value_key)
+    mut validated = 0
+    # Full publication already has the index writes. Inspect each receipt once and release it before the next.
+    for staged in transaction.writes:
+        let write: Borrowed[Write] = staged.as_ref()
+        if let Some(receipt) = staged_receipt(write)?:
+            key = encode_record_key(receipt.preparation.output)?
+            root = write.key[len(RECEIPT_PREFIX):]
+            if not holds(current, root, receipt, written)?:
+                stale.append(key)
+            validated += 1
     if len(stale) > 0:
-        return Ok(MovedView(validated=len(fresh), stale=stale))
+        return Ok(MovedView(validated=validated, stale=stale))
     mut effective: list[RecordKey] = []
     for key in changed:
         if encode_record_key(key)? not in sources.already_current:
@@ -83,7 +89,7 @@ pub def settle_on_moved_view(
     unkept: set[str] = set()
     retired = retire_stale_readers(current, transaction, unseen, unkept, sources.already_current)?
     transaction.compared = Some(current.index)
-    return Ok(MovedView(validated=len(fresh), retired=retired))
+    return Ok(MovedView(validated=validated, retired=retired))
 
 
 pub def holding_evaluations(current: Snapshot, transaction: Borrowed[Transaction]) -> Result[Option[Transaction], str]:
@@ -107,7 +113,7 @@ pub def holding_evaluations(current: Snapshot, transaction: Borrowed[Transaction
         supplied = set([evaluation.value_key for evaluation in held] + [key for key in captured])
         mut failed: set[str] = set()
         for evaluation in held:
-            if not holds(current, evaluation, supplied)?:
+            if not holds(current, evaluation.root, evaluation.receipt, supplied)?:
                 failed.add(evaluation.owner)
         changing = len(failed) > 0
         held = [evaluation for evaluation in held if evaluation.owner not in failed]
@@ -190,39 +196,46 @@ def holding_keys(evaluation: Borrowed[FreshEvaluation], captured: Borrowed[set[s
     return Ok(keys)
 
 
+def staged_receipt(write: Borrowed[Write]) -> Result[Option[ReadReceipt], str]:
+    """Decode only newly staged receipts, which already own their complete publication writes."""
+    if write.kind != KIND_VALUE or not write.key.startswith(RECEIPT_PREFIX):
+        return Ok(None)
+    return Ok(Some(decode_read_receipt(write.value)?))
+
+
 def fresh_evaluations(transaction: Borrowed[Transaction]) -> Result[list[FreshEvaluation], str]:
     """Each evaluation `transaction` stages, read from its receipt."""
     mut fresh: list[FreshEvaluation] = []
     for staged in transaction.writes:
         let write: Borrowed[Write] = staged.as_ref()
-        if write.kind != KIND_VALUE or not write.key.startswith(RECEIPT_PREFIX):
-            continue
-        receipt = decode_read_receipt(write.value)?
-        output = receipt.preparation.output
-        value_key = encode_record_key(output)?
-        # An owner's outputs follow from one check; any other evaluation stands alone.
-        mut owner = value_key.clone()
-        if output.family in OWNER_FAMILIES:
-            owner = f"{output.origin}\t{output.identity}"
-        keys = evaluation_keys(write.key, receipt)?
-        fresh.append(
-            FreshEvaluation(
-                receipt=receipt, root=write.key[len(RECEIPT_PREFIX):], value_key=value_key, owner=owner, keys=keys,
-            ),
-        )
+        if let Some(receipt) = staged_receipt(write)?:
+            output = receipt.preparation.output
+            value_key = encode_record_key(output)?
+            # An owner's outputs follow from one check; any other evaluation stands alone.
+            mut owner = value_key.clone()
+            if output.family in OWNER_FAMILIES:
+                owner = f"{output.origin}\t{output.identity}"
+            keys = evaluation_keys(write.key, receipt)?
+            fresh.append(
+                FreshEvaluation(
+                    receipt=receipt, root=write.key[len(RECEIPT_PREFIX):], value_key=value_key, owner=owner, keys=keys,
+                ),
+            )
     return Ok(fresh)
 
 
-def holds(current: Snapshot, evaluation: Borrowed[FreshEvaluation], written: Borrowed[set[str]]) -> Result[bool, str]:
+def holds(
+    current: Snapshot, root: str, receipt: Borrowed[ReadReceipt], written: Borrowed[set[str]],
+) -> Result[bool, str]:
     """
     Whether every read of `evaluation` of a record outside `written` still holds in `current`: the record witnesses the
     same meaning, and an output read is still its slot's current output, so a retired evaluation's output is never
     used without that evaluation being asked again.
     """
     mut verified: Dict[str, tuple[RecordRequest, str]] = {}
-    if not witnesses_validate(current, evaluation.root, evaluation.receipt, verified, written)?:
+    if not witnesses_validate(current, root, receipt, verified, written)?:
         return Ok(false)
-    for witness in evaluation.receipt.witnesses:
+    for witness in receipt.witnesses:
         if let ReadWitness.Found(_, _) = witness:
             key = encode_record_key(witness_request(witness).key)?
             if key not in written and not output_current(current, key)?:
