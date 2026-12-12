@@ -367,7 +367,8 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
 }
 
 /// A mixed Loaf resolves re-exports and exact implementation spellings from its own records, without sibling
-/// publications. Two checked views of a template keep one implementation row and one spelling alias.
+/// publications. Two checked views of a template keep one implementation row and one spelling alias. Both
+/// views keep their own spellings after the reader has memoized the selected rows.
 #[test]
 fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String> {
     use crate::library_manifest::{LibraryManifest, LibraryRustAbi, RUST_ABI_SCHEMA_VERSION, fact_set};
@@ -458,7 +459,8 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
     std::fs::write(&publication, header).map_err(|error| error.to_string())?;
     let library = RustAbiCache::open_mixed(&publication, &revision)?;
     assert!(library.get(alias)?.is_some());
-    for (spelling, expected) in [(path, "std::os::fd::AsFd"), (carrier_path, "rustix::fd::AsFd")] {
+    let spellings = [(path, "std::os::fd::AsFd"), (carrier_path, "rustix::fd::AsFd")];
+    for (spelling, expected) in spellings.into_iter().chain(spellings) {
         let item = library.get(spelling)?.ok_or("missing checked type")?;
         let RustItemKind::Type(info) = item.kind else {
             return Err("expected a checked type".into());

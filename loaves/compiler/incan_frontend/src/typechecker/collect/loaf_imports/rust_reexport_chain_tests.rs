@@ -418,7 +418,7 @@ fn a_rust_item_a_library_reexports_through_a_second_module_keeps_its_identity() 
 }
 
 /// Asking whether a package's `rust::` re-export names a nominal type copies none of the Rust metadata the package
-/// ships for it: the item is no nominal type, and only binding it builds the Rust item.
+/// ships for it. Binding the indexed export shares its decoded item within the selected Loaf and request.
 #[test]
 fn a_shipped_rust_reexport_is_classified_without_building_its_rust_item() -> TestResult {
     let target = vec!["rust".to_owned(), "native".to_owned(), "RecordKey".to_owned()];
@@ -443,5 +443,45 @@ fn a_shipped_rust_reexport_is_classified_without_building_its_rust_item() -> Tes
         matches!(&bound, Some(crate::symbols::SymbolKind::RustItem(item)) if item.metadata.is_some()),
         "binding the re-export builds the shipped item: {bound:?}"
     );
+
+    let root = tempfile::tempdir()?;
+    let publish = |name| -> TestResult<LoafEntry> {
+        let manifest = published_module(
+            name,
+            "keys",
+            "pub from rust::native import RecordKey\n",
+            native_facts(),
+            native_items(),
+        )?;
+        installed_with_rust_abi(root.path(), manifest)
+    };
+    let original = publish("rusty")?;
+    let another = publish("another")?;
+    let index = LoafIndex::deferred([original, another].into_iter().map(|entry| {
+        (
+            entry.key,
+            entry.artifact.manifest.name.clone(),
+            entry.artifact.dir,
+            false,
+        )
+    }))?;
+    let path = "native::RecordKey";
+    let first = index
+        .indexed_rust_reexport("rusty", path)
+        .ok_or("missing first re-export")?;
+    let again = index
+        .indexed_rust_reexport("rusty", path)
+        .ok_or("missing reused re-export")?;
+    assert!(Arc::ptr_eq(&first, &again));
+    let other = index
+        .indexed_rust_reexport("another", path)
+        .ok_or("missing other Loaf's re-export")?;
+    assert!(!Arc::ptr_eq(&first, &other));
+    index.release_resolved_rust_items();
+    let restored = index
+        .indexed_rust_reexport("rusty", path)
+        .ok_or("missing released re-export")?;
+    assert!(!Arc::ptr_eq(&first, &restored));
+    index.validate_demands()?;
     Ok(())
 }

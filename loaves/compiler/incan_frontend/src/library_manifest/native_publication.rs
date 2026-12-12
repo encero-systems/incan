@@ -78,6 +78,12 @@ struct NativeAliasBinding {
     definition_path: Option<String>,
 }
 
+/// One verified spelling alias, before applying the consuming unit's public names.
+struct NativeImplementationAlias {
+    target: LibraryDeclarationKey,
+    spellings: Substitutions,
+}
+
 /// Shared path index for source-visible declarations and compiler-only namespace metadata.
 #[derive(Debug, Deserialize, Serialize)]
 struct NativePathIndex<P, M, T = NativeTypeIndex> {
@@ -747,6 +753,7 @@ pub(crate) struct NativeLibraryReader {
     dependencies: Mutex<BTreeMap<String, PublishedFactSet>>,
     names: OnceLock<Result<Option<Arc<RustTypeNames>>, String>>,
     implementations: ImplementationRows<Metadata>,
+    implementation_aliases: ImplementationRows<NativeImplementationAlias>,
 }
 
 type RetainedTypeNames = Mutex<BTreeMap<String, Weak<RustTypeNames>>>;
@@ -785,6 +792,7 @@ impl NativeLibraryReader {
             dependencies: Mutex::default(),
             names: OnceLock::new(),
             implementations: ImplementationRows::default(),
+            implementation_aliases: ImplementationRows::default(),
         })
     }
 
@@ -946,17 +954,10 @@ impl NativeLibraryReader {
         key: &LibraryDeclarationKey,
         project: &dyn Fn(&str) -> Option<String>,
     ) -> Result<RustImplementedTrait, LibraryManifestError> {
-        let target;
-        let spellings;
-        let key = if implementation_spellings::is_alias(key) {
-            let row = self.read_definition(defining_library(key)?, key)?;
-            target = alias_target(row.references)?;
-            spellings = Some(fact_value::decode_embedded::<Substitutions>(row.signature)?);
-            &target
-        } else {
-            spellings = None;
-            key
-        };
+        let alias = implementation_spellings::is_alias(key)
+            .then(|| self.implementation_alias(key))
+            .transpose()?;
+        let key = alias.as_ref().map_or(key, |alias| &alias.target);
         if key.kind != LibraryDeclarationKind::TraitImplementation {
             return Err(invalid("native signature selected a non-implementation record"));
         }
@@ -971,11 +972,29 @@ impl NativeLibraryReader {
         )?;
         // The name projection owns its copy. The memo retains the authenticated names for other consumers.
         let mut metadata = Arc::unwrap_or_clone(retained);
-        if let Some(spellings) = spellings {
-            implementation_spellings::restore(&mut metadata, &spellings)?;
+        if let Some(alias) = alias.as_ref() {
+            implementation_spellings::restore(&mut metadata, &alias.spellings)?;
         }
         let template = restore_projected(metadata, &project).map_err(invalid)?;
         Ok(address_implementation(template, key))
+    }
+
+    /// Keep a spelling alias's exact target and text substitutions without using the definition memo's capacity.
+    fn implementation_alias(
+        &self,
+        key: &LibraryDeclarationKey,
+    ) -> Result<Arc<NativeImplementationAlias>, LibraryManifestError> {
+        self.implementation_aliases.retain(
+            key,
+            || invalid("implementation spelling store is unavailable"),
+            || {
+                let row = self.read_definition(defining_library(key)?, key)?;
+                let target = alias_target(row.references)?;
+                let source_bytes = row.signature.len().saturating_add(target.identity.len());
+                let spellings = fact_value::decode_embedded(row.signature)?;
+                Ok((NativeImplementationAlias { target, spellings }, source_bytes))
+            },
+        )
     }
 
     /// Verify the selected range against the native index authenticated by the mixed Loaf's metadata.
