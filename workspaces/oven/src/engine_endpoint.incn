@@ -29,6 +29,8 @@ const STARTUP_SECONDS: int = 15
 const DIAL_RETRY_MS: u64 = 25
 # The coordinator gives an anonymous incoming connection this long to identify itself with Hello.
 pub const HANDSHAKE_SECONDS: u64 = 5
+# The time an engine may spend settling work it had already started when it accepted Stop.
+const STOP_SECONDS: u64 = 600
 # Each running engine's identity record: `identity-` and its endpoint's short name.
 const IDENTITY_RECORD: str = "identity-"
 # The line of an identity record that holds each field, in the order `record_identity` writes them.
@@ -49,6 +51,14 @@ pub model ServiceEndpoint:
     pub startup_lock: str
     pub record: str
     pub identity_record: str
+
+    pub def wait_for_exit(self, deadline: Instant) -> Result[None, Refusal]:
+        """Require the acknowledged engine to relinquish its lifetime lock by the caller's deadline."""
+        while not service_available(self.lock)?:
+            if Instant.now() >= deadline:
+                return Err(transport(f"an engine asked to stop still holds {self.lock} after the stop deadline"))
+            sleep(Duration.from_millis(20))
+        return Ok(None)
 
 
 model EngineStart:
@@ -450,7 +460,10 @@ pub def stop_engines(root: Path) -> Result[int, Refusal]:
             )
         ask_to_stop(selected, identity)?
         # 3. It has stopped once its lifetime lock is free.
-        await_exit(lifetime)?
+        deadline = Instant.now().checked_add(Duration.from_secs(STOP_SECONDS)).ok_or(
+            transport("cannot represent the engine stop deadline"),
+        )?
+        selected.wait_for_exit(deadline)?
         stopped += 1
     return Ok(stopped)
 
@@ -488,10 +501,3 @@ def ask_to_stop(selected: ServiceEndpoint, identity: Identity) -> Result[None, R
                 return Ok(None)
             return Err(transport(f"the engine answered stop with {event.status}"))
         _ => return Err(transport("the engine did not answer stop"))
-
-
-def await_exit(lifetime: str) -> Result[None, Refusal]:
-    """Wait for the stopping engine to relinquish its kernel lifetime lock."""
-    while not service_available(lifetime)?:
-        sleep(Duration.from_millis(20))
-    return Ok(None)
