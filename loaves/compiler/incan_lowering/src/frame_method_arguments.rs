@@ -1,8 +1,10 @@
 //! Declare ordinary operands using the same concrete source method as native emission.
 
+use std::collections::BTreeMap;
+
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
-use incan_semantics_core::IncanType;
-use internal_models_native::namespace_nominal_records::NativeCallFacts;
+use incan_semantics_core::{IncanType, body_ir::LocalOrigin};
+use internal_models_native::namespace_nominal_records::{CheckedOperandAccess, CheckedTextInput, NativeCallFacts};
 
 use crate::call_arguments::declare_call_parameter_type;
 use crate::frame_call_types::close_arguments;
@@ -42,6 +44,21 @@ pub(crate) struct CheckedMethodRequest {
     pub(crate) owned_callable_slots: Vec<i64>,
 }
 
+/// A generic method receiving a checked callable temporary needs the carrier fixed by its lifted declaration.
+pub(crate) fn uses_lifted_argument(frame: &FrameSelection<'_>, call: &NativeCallFacts) -> bool {
+    !call.arguments.is_empty()
+        && call.ordinary_operands().iter().any(|operand| {
+            let CheckedTextInput::Local { slot, .. } = operand.value else {
+                return false;
+            };
+            operand.access == CheckedOperandAccess::Direct
+                && operand.fields.is_empty()
+                && frame.body.locals.get(slot).is_some_and(|local| {
+                    local.origin == LocalOrigin::Temporary && matches!(local.ty, IncanType::Function { .. })
+                })
+        })
+}
+
 /// Identify the selected retained declaration and close its remaining method arguments in the caller's scope.
 pub(crate) fn selected_method_request(
     frame: &FrameSelection<'_>,
@@ -49,6 +66,7 @@ pub(crate) fn selected_method_request(
     owner: &PlanType,
     selected: &SelectedImplementation,
     intrinsics: &[EnumDeclaration],
+    carriers: Option<&BTreeMap<usize, PlanType>>,
 ) -> Result<Option<CheckedMethodRequest>, String> {
     let Some(position) = selected_method_body(frame.module, frame.program, selected, owner, intrinsics)? else {
         return Ok(None);
@@ -67,6 +85,7 @@ pub(crate) fn selected_method_request(
             &arguments,
             call.ordinary_operands(),
             intrinsics,
+            carriers,
         )?
     };
     Ok(Some(CheckedMethodRequest {

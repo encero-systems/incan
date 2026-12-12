@@ -32,9 +32,15 @@ use crate::strings::CheckedTextHelper;
 use crate::type_metadata::{require_field_table, type_metadata_owner};
 use crate::type_parameters::substitute;
 
+#[path = "frame_native_method_uses.rs"]
+mod methods;
+use methods::{DeferredMethod, NativeCallInput};
+
 /// Native call and linkage declarations emitted from the same checked owner.
 #[derive(Default)]
 struct FrameDependencies {
+    deferred_methods: Option<Vec<DeferredMethod>>,
+    defer_external_sort: bool,
     calls: Vec<Callee>,
     externals: Vec<ExternalFunction>,
     rust_items: Vec<String>,
@@ -89,6 +95,9 @@ impl FrameSelection<'_> {
                 declaration.native_owner(),
             )
             .map_err(|why| format!("{why} while declaring native inputs for {}", self.body.name))?;
+        let deferred_methods = native.deferred_methods.unwrap_or_default();
+        let method_helper_start = declaration.helpers.len();
+        let sort_externals = native.defer_external_sort.then_some(native.externals.len());
         declaration.native_effects = native.calls;
         declaration.rust_items = native.rust_items;
         declaration.required_methods = native.required_methods;
@@ -103,11 +112,17 @@ impl FrameSelection<'_> {
         let items = demands.map_or(native.authored_callables.items.as_slice(), |facts| {
             facts.callable_items.as_slice()
         });
-        if demands.is_none() && sites.is_empty() && callable_arguments.is_empty() && items.is_empty() {
+        if demands.is_none()
+            && sites.is_empty()
+            && callable_arguments.is_empty()
+            && items.is_empty()
+            && deferred_methods.is_empty()
+        {
             declaration.authored_storage = authored_storage;
             return Ok(externals);
         }
-        if let Ok(types) = frame_local_storage(
+        let mut final_carriers = BTreeMap::new();
+        let local_types = frame_local_storage(
             &self.program.constructors,
             self.module,
             self.body,
@@ -117,7 +132,9 @@ impl FrameSelection<'_> {
             generator,
             storage,
             |ty, _| ty,
-        ) {
+        )
+        .ok();
+        if let Some(types) = &local_types {
             for item in items {
                 let target = types
                     .get(item.destination + 1)
@@ -139,7 +156,6 @@ impl FrameSelection<'_> {
                     declaration.helpers.push(LiftedDeclaration::ItemAdapter(adapter));
                 }
             }
-            let mut final_carriers = BTreeMap::new();
             let mut arguments = callable_arguments.iter().peekable();
             let pointer_storage = if sites.is_empty() {
                 Vec::new()
@@ -164,7 +180,7 @@ impl FrameSelection<'_> {
                 );
                 let captures = crate::frame_capture_inputs::declare_capture_storage(
                     self,
-                    &types,
+                    types,
                     &final_carriers,
                     site,
                     intrinsics,
@@ -198,6 +214,18 @@ impl FrameSelection<'_> {
             for argument in arguments {
                 self.declare_selected_callable_argument(declaration, argument, sites, &final_carriers, intrinsics)?;
             }
+        }
+        self.finish_deferred_methods(
+            deferred_methods,
+            demands,
+            intrinsics,
+            &final_carriers,
+            declaration,
+            method_helper_start,
+            sort_externals,
+            &mut externals,
+        )?;
+        if let Some(types) = local_types {
             declaration.locals = Some(CheckedFrameLocals {
                 types,
                 final_carriers,
@@ -352,7 +380,10 @@ impl FrameSelection<'_> {
         generator: bool,
         native_owner: &str,
     ) -> Result<FrameDependencies, String> {
-        let mut dependencies = FrameDependencies::default();
+        let mut dependencies = FrameDependencies {
+            deferred_methods: Some(Vec::new()),
+            ..FrameDependencies::default()
+        };
         let location = |start| indexed_location(line_starts, &HirSourceSpan::new(start, start), self.file);
         let retain = |effect: FrameNativeUse<'_>, start: usize, dependencies: &mut FrameDependencies| {
             let span = location(start);
@@ -422,7 +453,7 @@ impl FrameSelection<'_> {
                             retain(FrameNativeUse::OwnedClone(&clone), clone.start, &mut dependencies)
                         }
                         DeclaredFrameInput::SelectedCall(call) => self.declare_native_call(
-                            &call,
+                            NativeCallInput::Authored(call),
                             intrinsics,
                             location(start),
                             native_owner,
@@ -467,7 +498,7 @@ impl FrameSelection<'_> {
                                 retain(effect, start, &mut dependencies)
                             } else if let Some(call) = native_call(self.body, callee, arguments, destination, start) {
                                 self.declare_native_call(
-                                    &call,
+                                    NativeCallInput::Authored(call),
                                     intrinsics,
                                     location(start),
                                     native_owner,
@@ -547,7 +578,7 @@ impl FrameSelection<'_> {
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         let mut runtime = facts.runtime_calls.iter();
-        let mut native = facts.native_calls.iter();
+        let mut native = facts.native_calls.iter().enumerate();
         let mut list = facts.collection_calls.iter();
         let mut clones = facts.owned_clones.iter();
         let mut writes = facts.static_writes.iter();
@@ -567,9 +598,9 @@ impl FrameSelection<'_> {
             for call in runtime {
                 self.declare_recorded_runtime(call, intrinsics, &location(call.start), &mut dependencies.externals)?;
             }
-            for call in native {
+            for (position, call) in native {
                 self.declare_native_call(
-                    call,
+                    NativeCallInput::Retained(position, call),
                     intrinsics,
                     location(call.start),
                     native_owner,
@@ -577,9 +608,17 @@ impl FrameSelection<'_> {
                     dependencies,
                 )?;
             }
-            dependencies
-                .externals
-                .sort_by_key(|external| (external.span.line, external.span.column));
+            if dependencies
+                .deferred_methods
+                .as_ref()
+                .is_some_and(|methods| !methods.is_empty())
+            {
+                dependencies.defer_external_sort = true;
+            } else {
+                dependencies
+                    .externals
+                    .sort_by_key(|external| (external.span.line, external.span.column));
+            }
             return Ok(());
         }
         let mismatch = "namespace external effect order differs from its declared uses";
@@ -595,9 +634,9 @@ impl FrameSelection<'_> {
                     )?;
                 }
                 ExternalUseOrder::Native => {
-                    let call = native.next().ok_or(mismatch)?;
+                    let (position, call) = native.next().ok_or(mismatch)?;
                     self.declare_native_call(
-                        call,
+                        NativeCallInput::Retained(position, call),
                         intrinsics,
                         location(call.start),
                         native_owner,
@@ -750,13 +789,21 @@ impl FrameSelection<'_> {
     /// Close the call's checked ABI before declaring the effects of preparing each operand.
     fn declare_native_call(
         &self,
-        call: &NativeCallFacts,
+        input: NativeCallInput<'_>,
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
         native_owner: &str,
         facts: Option<&FrameDemandFacts>,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
+        let call = input.facts();
+        if let Some(receiver) = call.receiver
+            && dependencies.deferred_methods.is_some()
+            && crate::frame_method_arguments::uses_lifted_argument(self, call)
+        {
+            dependencies.defer_method(input, receiver, span);
+            return Ok(());
+        }
         if call.uses_callable_parameter() {
             return crate::frame_source_operands::declare_callable_input(
                 self,
@@ -792,15 +839,7 @@ impl FrameSelection<'_> {
             return Ok(());
         }
         if let Some(receiver) = call.receiver {
-            return self
-                .declare_method_call(call, receiver, intrinsics, span, native_owner, dependencies)
-                .map_err(|why| {
-                    format!(
-                        "{why} while declaring {} in {}",
-                        call.target.render_compact(),
-                        self.body.name
-                    )
-                });
+            return self.declare_method_call(call, receiver, intrinsics, span, native_owner, None, dependencies);
         }
         if call.future_site.is_some()
             && let Some(target) = self.program.body_indices.unique(&call.target)
@@ -827,66 +866,6 @@ impl FrameSelection<'_> {
             return Ok(());
         };
         self.declare_external_operands(call, intrinsics, declaration, native_owner, dependencies)
-    }
-
-    /// Resolve the receiver's implementation once before publishing its linked entry or retained executable.
-    fn declare_method_call(
-        &self,
-        call: &NativeCallFacts,
-        receiver: usize,
-        intrinsics: &[EnumDeclaration],
-        span: SourceSpan,
-        native_owner: &str,
-        dependencies: &mut FrameDependencies,
-    ) -> Result<(), String> {
-        let observed = crate::frame_method_arguments::selected_method_receiver(self, call, receiver, intrinsics)?;
-        let Some(owner) = crate::method_calls::nominal_owner(self.module, &observed) else {
-            return Ok(());
-        };
-        let selected = crate::frame_method_arguments::selected_implementation(self, call, &owner)?;
-        if matches!(selected.identity.origin, SymbolOrigin::Package { .. })
-            && let Some(declaration) = self.compiled_call(&selected.identity, Some(&owner), intrinsics, span.clone())?
-        {
-            crate::frame_method_arguments::declare_indexed_receiver(
-                self,
-                call,
-                &owner,
-                intrinsics,
-                &span,
-                &mut dependencies.externals,
-                &mut dependencies.calls,
-            )?;
-            return self.declare_external_operands(call, intrinsics, declaration, native_owner, dependencies);
-        }
-        if let Some(method) =
-            crate::frame_method_arguments::selected_method_request(self, call, &owner, &selected, intrinsics)?
-        {
-            crate::frame_method_arguments::declare_method_operands(
-                self,
-                call,
-                (&owner, &method),
-                intrinsics,
-                &span,
-                &mut dependencies.externals,
-                &mut dependencies.calls,
-            )?;
-            let frame = &self.module.bodies[method.position];
-            if frame.is_async && call.future_site.is_some() {
-                let constructor = self.declare_source_future(
-                    call,
-                    method.position,
-                    (&method.arguments, &method.owned_callable_slots),
-                    intrinsics,
-                    native_owner,
-                    &span,
-                )?;
-                dependencies.guarded_helpers.extend(constructor);
-            }
-            if !method.arguments.is_empty() || crate::traits::is_lazy_method_body(self.module, frame) {
-                dependencies.required_methods.push(method);
-            }
-        }
-        Ok(())
     }
 
     /// Retain the checked storage preparation before publishing one compiled call's linkage.

@@ -1,5 +1,8 @@
 //! Owned callable storage at generic value parameters.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
 use crate::function_frames::FrameSelection;
 use incan_mir_plan_native::EnumDeclaration;
 use incan_mir_plan_native::PlanType;
@@ -87,6 +90,7 @@ pub(crate) fn declared_owned_callable_slots(
     arguments: &[IncanType],
     inputs: &[NativeOperandFacts],
     intrinsics: &[EnumDeclaration],
+    carriers: Option<&BTreeMap<usize, PlanType>>,
 ) -> Result<Vec<i64>, String> {
     let mut owned = Vec::new();
     for input in inputs {
@@ -103,7 +107,15 @@ pub(crate) fn declared_owned_callable_slots(
         let CheckedTextInput::Local { slot, .. } = input.value else {
             continue;
         };
-        let observed = crate::frame_collection_uses::selected_field_type(frame, slot, &[], intrinsics)?;
+        let observed = match carriers.and_then(|selected| selected.get(&(slot + 1))) {
+            Some(carrier) => Cow::Borrowed(carrier),
+            None => Cow::Owned(crate::frame_collection_uses::selected_field_type(
+                frame,
+                slot,
+                &[],
+                intrinsics,
+            )?),
+        };
         if owns_callable_value(parameter, Some(&observed), || {
             let typed = crate::type_parameters::instantiate_declaration_parameter(method, parameter, arguments)?;
             native_source_type(
