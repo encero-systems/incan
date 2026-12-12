@@ -60,6 +60,7 @@ from observation import trace, trace_launch
 from project_library import library_loaf, library_output, shared_library
 from provider_body_work import ProviderBodyWork
 from scratch import scratch_directory
+from verification_execution_layout import require_short_test_path, selected_test_directory, verification_execution_root
 from toolchain import Toolchain
 from unit import UnitDescription
 from unit_compiler import (
@@ -405,6 +406,10 @@ pub def obtain_executable(
 
 def private_executable_directory(output: Path) -> Result[TemporaryDirectory, str]:
     """Keep an unbaked executable in a unique directory on the project's execution filesystem."""
+    if let Some(root) = verification_execution_root()?:
+        scratch = io_result(TemporaryDirectory.try_new_with("x", "", Some(root)))?
+        _ = require_short_test_path(scratch.path().joinpath(output.name()))?
+        return Ok(scratch)
     make_directory(output.parent())?
     return io_result(TemporaryDirectory.try_new_with(".execution-", "", Some(output.parent())))
 
@@ -635,10 +640,13 @@ pub def test_report(binary: Path) -> Path:
     return Path(f"{binary.0}.tests.json")
 
 
-pub def execution_file(output: Path, identity: str, digest: str) -> Path:
-    """Name an entry's exact payload inside the project, even when two entries link the same bytes."""
+pub def execution_file(output: Path, identity: str, digest: str) -> Result[Path, str]:
+    """Name an entry's exact payload, even when two entries link the same bytes."""
+    if let Some(root) = verification_execution_root()?:
+        selected = selected_test_directory(root, [output.0, identity, digest])?
+        return require_short_test_path(selected.joinpath(output.name()))
     selected = output.parent().joinpath(".selected").joinpath(identity).joinpath(digest)
-    return selected.joinpath(output.name())
+    return Ok(selected.joinpath(output.name()))
 
 
 pub def place_executable(
@@ -652,7 +660,7 @@ pub def place_executable(
             None => return Err(f"the selected unit has no executable named {output.name()}")
         if not member.program:
             return Err(f"the selected unit member {output.name()} is not executable")
-        destination = execution_file(output, fact.identity, member.digest)
+        destination = execution_file(output, fact.identity, member.digest)?
     view_executable(store, fact, destination, kind, shared)?
     if execution:
         publish_execution_aliases(output, destination, fact, kind, shared)?
@@ -661,14 +669,16 @@ pub def place_executable(
 
 def publish_execution_aliases(output: Path, selected: Path, fact: Fact, kind: str, shared: bool) -> Result[None, str]:
     """Keep the ordinary output names for inspection, with one materialized copy of each selected member."""
-    relative = Path(".selected").joinpath(fact.identity).joinpath(selected.parent().name())
+    mut targets = Path(".selected").joinpath(fact.identity).joinpath(selected.parent().name())
+    if verification_execution_root()? is not None:
+        targets = selected.parent()
     # Only the aliases can be replaced by another entry. The launcher already knows the payload-specific view.
     placement = write_view_lock(output)?
     for path in executable_outputs(kind, output, shared):
-        publish_execution_alias(path, relative.joinpath(path.name()), false)?
+        publish_execution_alias(path, targets.joinpath(path.name()), false)?
     bundle = debug_bundle(output)
     if has_files_under(fact, bundle.name()):
-        publish_execution_alias(bundle, relative.joinpath(bundle.name()), true)?
+        publish_execution_alias(bundle, targets.joinpath(bundle.name()), true)?
     return Ok(None)
 
 
@@ -735,7 +745,7 @@ pub class ProgramLaunch:
         """Publish the execution pin for the baked unit and its dependencies while the selection is still held."""
         preparing = begin_work()
         lease = lease_unit(store, identity)?
-        program = execution_file(binary, identity, digest).0
+        program = execution_file(binary, identity, digest)?.0
         record_work(Operation.ProgramPrepare, program, preparing)
         return Ok(ProgramLaunch(program=program, logical=binary.0, lease=Some(lease)))
 

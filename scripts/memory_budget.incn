@@ -26,7 +26,7 @@ from check_support import (
     json_result,
     make_directory,
     read,
-    repository_root,
+    repository_from_working_directory,
     required_text,
     write,
     write_stderr,
@@ -189,7 +189,7 @@ pub def measure(options: Options) -> Result[str, str]:
     3. Reuse the candidate Oven observation when supplied, without repeating that build.
     4. Write the stable TSV and human table with informational budget outcomes after every run succeeds.
     """
-    root = repository_root()?
+    root = repository_from_working_directory()?
     source = committed_source(root)?
     make_directory(options.output)?
     mut results: list[Measurement] = []

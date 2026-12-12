@@ -15,6 +15,7 @@ from files import remove
 from loaf_local_graph import LocalFacet
 from observation import trace, trace_boundary
 from publication import place
+from verification_execution_layout import require_short_test_path, selected_test_directory, verification_execution_root
 from unit_freshness import Key, fingerprint
 from rust_freshness import compilation_observations, dependency_arguments, inputs_unchanged, library_key
 from rust_freshness import relocate_dependencies
@@ -84,7 +85,7 @@ pub def compile_binary(
     environment, libraries = binary_environment(
         request.rustc, request.toolchain, facet.project, declared, selected_binary, crate_id,
     )?
-    directory = binary_directory(output, libraries)?
+    directory = binary_directory(output, libraries, testing and execute)?
     binary = directory.joinpath(output_name)
     unstable = selected_binary.unstable()
     if let Some(selected) = libraries:
@@ -159,6 +160,8 @@ pub def compile_binary(
     if current.refusal != "":
         if execute:
             local = io_result(NamedTemporaryFile.try_new_with(".harness-", "", Some(directory)))?
+            if verification_execution_root()? is not None:
+                _ = require_short_test_path(local.path())?
             place_unbaked_binary(staged_binary, staged_dependencies, local.path(), dependencies)?
             return Ok(BuiltBinary(view=binary.0, launch=local.path().0, temporary=Some(local)))
         place_unbaked_binary(staged_binary, staged_dependencies, binary, dependencies)?
@@ -219,6 +222,8 @@ def view_binary(
             Some(file) => file
             None => return Err(f"the selected Rust test has no executable named {output}")
         launch = directory.joinpath(f".harness-{executable.digest}")
+        if verification_execution_root()? is not None:
+            _ = require_short_test_path(launch)?
     view(store, fact, output, launch, Some(origins))?
     dependencies = f"{output}.d"
     view(store, fact, dependencies, directory.joinpath(dependencies), Some(origins))?
@@ -263,15 +268,26 @@ pub def binary_arguments(
     )
 
 
-def binary_directory(output: Path, libraries: Option[ToolchainLibraries]) -> Result[Path, str]:
-    """Choose the ordinary profile bin or a physical view of one admitted Rust runtime."""
+def binary_directory(output: Path, libraries: Option[ToolchainLibraries], testing: bool) -> Result[Path, str]:
+    """Choose the output view and bind its relative runtime paths before a Rust harness is launched."""
+    mut short: Option[Path] = None
+    if testing:
+        short = verification_execution_root()?
     mut root = output.clone()
+    mut runtime_root = ""
+    mut placement = ""
     if let Some(selected) = libraries:
         if let Some(runtime) = selected.admitted_runtime:
             placement = fingerprint([runtime.digest, runtime.root, runtime.install_scope, selected.runtime_stamp])?
-            root = output.joinpath("runtime-views").joinpath(placement)
-            io_result(root.mkdir(true, true))?
-            bind_binary_sysroot(root, runtime.root)?
+            runtime_root = runtime.root
+    match short:
+        Some(directory) => root = selected_test_directory(directory, ["rust-harness", output.0, placement])?
+        None =>
+            if placement != "":
+                root = output.joinpath("runtime-views").joinpath(placement)
+    if runtime_root != "":
+        io_result(root.mkdir(true, true))?
+        bind_binary_sysroot(root, runtime_root)?
     directory = root.joinpath("bin")
     io_result(directory.mkdir(true, true))?
     return Ok(directory)

@@ -211,6 +211,9 @@ class RunFixture:
         assert first_report[1] != second_report[1], f"both entries launched the same executable: {first_report[1]}"
         for path in [first_report[1], second_report[1]]:
             assert "/.selected/" in path and Path(path).is_file(), path
+            test_root = get_or("OVEN_TEST_EXECUTION_ROOT", "")
+            if test_root != "":
+                assert path.startswith(test_root + "/.selected/") and len(path.encode()) <= 255, path
         write(self.release, "go")?
         return self.wait_for_callers()
 

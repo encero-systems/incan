@@ -9,6 +9,7 @@ from compiler_environment_inputs import COMPILER_REQUEST_INPUTS, RUSTC_INPUTS
 
 # The request's scratch directory selection, separate from the resident's own storage.
 pub const STEP_SCRATCH: str = "OVEN_TEST_SCRATCH"
+pub const TEST_EXECUTION_ROOT: str = "OVEN_TEST_EXECUTION_ROOT"
 
 # Git's configuration selection belongs to the calling invocation.
 pub const GIT_CONFIG_INPUTS = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
@@ -19,7 +20,8 @@ const EXECUTABLE_SEARCH_PATH: str = "PATH"
 # Values Oven itself reads while settling an Incan request. Native Rust preparation additionally gets the byte
 # environment exchange because code and procedural macros can read arbitrary names.
 const OVEN_INPUTS = [
-    STEP_SCRATCH, "TMPDIR", "TMP", "TEMP", EXECUTABLE_SEARCH_PATH, "HOME", "INCAN_JOBS", "INCAN_STDLIB",
+    STEP_SCRATCH, TEST_EXECUTION_ROOT, "TMPDIR", "TMP", "TEMP", EXECUTABLE_SEARCH_PATH, "HOME",
+    "INCAN_JOBS", "INCAN_STDLIB",
     "INCAN_TARGET", "INCAN_TOOLCHAIN_HOST",
     "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
     "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET",
