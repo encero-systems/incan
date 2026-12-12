@@ -3,13 +3,20 @@ Encode a record whose content grows with the program or with what the store hold
 build is refused for the size of what it records.
 """
 
+from std.io import BytesIO
+from std.primitives.crumb.budget import Budget as CrumbFrameBudget
 from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.framing import Reader as CrumbFrameReader
 from std.primitives.crumb.values import Value, ValueField
-from pub::internal_models.crumb_rows import required_value
-from pub::internal_models.graph_crumb_fields import encode_graph_row, integer as signed
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import (
+    decode_graph_field, decode_graph_row, encode_graph_row, integer as signed, items, number,
+)
 
 # The most rows a page holds; a page whose encoding exceeds the record limit holds half as many.
 pub const PAGE_ROWS: int = 128
+const CRUMB_FRAME_HEADER_BYTES: int = 7
+const PAGE_ENVELOPE: bytes = b"pgroot\x00"
 
 
 pub model PageLane:
@@ -61,3 +68,115 @@ pub def size_limit(reason: str) -> bool:
         or "Crumb request limit exceeded: elements" in reason
         or "encoded Crumb rows need " in reason
     )
+
+
+pub def join_pages(header: bytes, pages: list[bytes]) -> Result[bytes, str]:
+    """Keep the header and its pages as consecutive independently bounded Crumb frames."""
+    output = BytesIO()
+    _ = output.write_bytes(header).map_err((error) => error.message())?
+    for page in pages:
+        _ = output.write_bytes(page).map_err((error) => error.message())?
+    return Ok(output.getvalue())
+
+
+pub model PageEnvelope:
+    """The range of the typed header and the inventory count when the record is paged."""
+
+    pub start: int
+    pub end: int
+    pub count: Option[int]
+
+
+pub def write_paged_record(header: bytes, pages: list[bytes]) -> Result[bytes, str]:
+    """Add the expected page count before the header so a truncated inventory cannot appear complete."""
+    inventory = encode_graph_row(PAGE_ENVELOPE, envelope_description(), [
+        required_value(b"count_", signed(len(pages))),
+    ])?
+    return join_pages(inventory, [header] + pages)
+
+
+pub def read_page_envelope(data: Borrowed[bytes]) -> Result[PageEnvelope, str]:
+    """Find a paged header, or admit the extent of the legacy record without copying its payload."""
+    first_end = frame_end(data, 0)?
+    if first_end <= 1024:
+        first: bytes = [data[index].saturating_resize[u8]() for index in range(first_end)]
+        if let Ok(fields) = decode_graph_row(first, PAGE_ENVELOPE, envelope_description(), 1):
+            count = number(fields[0].value)?
+            if count < 0:
+                return Err("invalid Crumb page inventory count")
+            return Ok(PageEnvelope(start=first_end, end=frame_end(data, first_end)?, count=Some(count)))
+    if first_end != len(data):
+        return Err("missing Crumb page inventory")
+    return Ok(PageEnvelope(start=0, end=first_end, count=None))
+
+
+def envelope_description() -> Description:
+    """Authenticate the inventory length independently from the following record's domain schema."""
+    return model_description(PAGE_ENVELOPE, "incan.oven.record-pages/1", [
+        ModelField(identity=b"count_", name="page_count", storage="i64"),
+    ])
+
+
+pub def frame_end(data: Borrowed[bytes], offset: int) -> Result[int, str]:
+    """Select one complete standard Crumb envelope without copying the rest of the record."""
+    start = offset + CRUMB_FRAME_HEADER_BYTES
+    if offset < 0 or start > len(data):
+        return Err("invalid Crumb page frame header")
+    header: bytes = [data[index].saturating_resize[u8]() for index in range(offset, start)]
+    if header != b"CRMB\x01\x01\x00":
+        return Err("invalid Crumb page frame header")
+    length_bytes: bytes = [
+        data[index].saturating_resize[u8]() for index in range(start, min([start + 10, len(data)]))
+    ]
+    mut reader = CrumbFrameReader.from_bytes(length_bytes)
+    mut budget = CrumbFrameBudget.create(10, 10, 1).map_err((error) => error.message())?
+    length = reader.read_length(budget).map_err((error) => error.message())?
+    amount: int = match length.try_resize[int]():
+        Some(size) => size
+        None => return Err("invalid Crumb page frame length")
+    body = start + reader.position()
+    if amount > len(data) - body:
+        return Err("truncated Crumb page frame")
+    return Ok(body + amount)
+
+
+pub def read_page_lanes(
+    encoded: bytes, envelope: PageEnvelope, selector: bytes, description: Description, identities: list[bytes],
+    projected: bool = false,
+) -> Result[dict[str, list[Value]], str]:
+    """Read consecutive numbered frames, restoring each ordered lane once."""
+    mut lanes: dict[str, list[Value]] = {}
+    for identity in identities:
+        rows: list[Value] = []
+        lanes[lane_name(identity)?] = rows
+    mut cursor = envelope.clone()
+    fields_per_page = (len(identities) + 1).saturating_resize[usize]()
+    for ordinal in range(envelope.count.unwrap_or(0)):
+        end = frame_end(encoded, cursor.end)?
+        frame = encoded[cursor.end:end]
+        fields = match projected:
+            true => [
+                required_value(identity, decode_graph_field(frame, description, identity)?)
+                for identity in identities + [b"number"]
+            ]
+            false => decode_graph_row(frame, selector, description, fields_per_page)?
+        mut width = 0
+        for field in fields:
+            if field.identity == b"number":
+                if number(field.value)? != ordinal:
+                    return Err("Crumb record pages are out of order")
+            else:
+                page = items(field.value)?
+                width = max([width, len(page)])
+                lanes[lane_name(field.identity)?].extend(page)
+        if width == 0 or width > PAGE_ROWS:
+            return Err("invalid Crumb record page width")
+        cursor.end = end
+    if cursor.end != len(encoded):
+        return Err("wrong number of Crumb record pages")
+    return Ok(lanes)
+
+
+pub def lane_name(identity: bytes) -> Result[str, str]:
+    """Use the declared UTF-8 field identity as a lane name in the reconstructed inventory."""
+    return identity.decode("utf-8", "strict").map_err((_) => "invalid UTF-8 Crumb page lane identity")

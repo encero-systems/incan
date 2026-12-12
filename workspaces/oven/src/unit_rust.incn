@@ -147,9 +147,8 @@ pub def compile_incan_library(
     unit.search = search
     ready = prepare_linked(unit, toolchain)?
     # 3. The ordinary library stamp preserves a current artifact for either language's consumer.
-    return compile_retained_library(
-        with_callable_products(ready, toolchain), toolchain, Path(output), compiler, provider_counts,
-    )
+    prepared = with_callable_products(ready, toolchain)
+    return compile_retained_library(prepared, toolchain, Path(output), compiler, provider_counts, project_view=false)
 
 
 def rebase_loaves(declared: list[UnitLoaf], providers: list[Tuple[str, str]]) -> list[UnitLoaf]:
@@ -201,6 +200,7 @@ def compile_retained_library(
     output: Path,
     compiler: str,
     provider_counts: Option[bool],
+    project_view: bool = true,
 ) -> Result[PreparedUnitCompletion, str]:
     """
     Obtain a prepared library from the home bakery; its artifact directory becomes a disposable view of the fact.
@@ -232,10 +232,11 @@ def compile_retained_library(
     # Drop this request's input holds and producer claim before waiting on the output view.
     drop(library)
     if let Some(fact) = completed.library_fact:
-        if verification_library_view(directory)?:
-            _ = view_test_dependencies(store, fact, directory)?
-        else:
-            _ = view_directory(store, fact, directory)?
+        if project_view:
+            if verification_library_view(directory)?:
+                _ = view_test_dependencies(store, fact, directory)?
+            else:
+                _ = view_directory(store, fact, directory)?
         registration.commit(retained)?
     return Ok(completed)
 
