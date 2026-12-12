@@ -118,6 +118,9 @@ pub struct CompiledProviderMetadata {
     /// consumers project it through their checked provider plan rather than matching a provider or operation spelling.
     #[serde(default)]
     pub operation_descriptors: Vec<ProviderOperationMetadata>,
+    /// Checked capability declarations available to selections of this artifact's provider operations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_declarations: Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>,
 }
 
 impl Default for CompiledProviderMetadata {
@@ -132,6 +135,7 @@ impl Default for CompiledProviderMetadata {
             fact_requirements: Vec::new(),
             required_sdk_components: BTreeSet::new(),
             operation_descriptors: Vec::new(),
+            capability_declarations: Vec::new(),
         }
     }
 }
@@ -147,6 +151,7 @@ impl CompiledProviderMetadata {
             && self.fact_requirements.is_empty()
             && self.required_sdk_components.is_empty()
             && self.operation_descriptors.is_empty()
+            && self.capability_declarations.is_empty()
     }
 }
 

@@ -8,6 +8,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod program;
+
+pub use program::{ProgramContainment, contained_program};
 
 /// Start one foreground compiler under an immutable filesystem grant. Its only inherited channels are the
 /// null input and captured output streams. Linux reports pre-exec setup failures through the spawn error pipe.
@@ -54,7 +57,7 @@ fn spawn_contained_compiler(
     }
     #[cfg(target_os = "macos")]
     {
-        spawn_piped(&mut macos::prepare(command, &grant)?)
+        spawn_piped(&mut macos::prepare_compiler(command, &grant)?)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

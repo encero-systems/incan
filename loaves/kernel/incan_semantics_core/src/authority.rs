@@ -1,177 +1,15 @@
-//! The compiler-to-runtime seam for RFC 104 authority decisions.
-//!
-//! The `facts` module defines what an authority decision *is*. This module defines how a consumer *obtains* one, and it
-//! exists so that no consumer has to define grant semantics of its own. A provider-operation plan, a runtime
-//! entrypoint, and a test harness all ask the same question through [`AuthorityDecisionSource`] and all receive the
-//! same [`AuthorityDecision`].
-//!
-//! The seam is deliberately narrow. A consumer supplies an [`AuthorityRequest`] — which capability, which operation
-//! asked, where it asked, and with what scope — and receives a decision. It never inspects a grant set, never
-//! intersects a ceiling, and never decides what a mode means; those belong to whoever implements this trait.
+//! Shared runtime authority decisions and grant matching.
 
-use std::collections::BTreeSet;
-
-use crate::facts::{
-    AuthorityDecision, AuthorityDenialReason, AuthorityGrantContext, AuthorityMode, AuthorityProvenance,
-    CanonicalSymbolId,
-};
-
-/// One operation's request for a capability's authority.
-///
-/// The requesting operation is identified canonically rather than by name so a decision stays reportable without a
-/// consumer re-reading source, and so the same request shape works for a stdlib call, a package-defined domain
-/// operation, and a provider operation alike.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AuthorityRequest {
-    /// The capability whose authority is being requested.
-    pub capability: CanonicalSymbolId,
-    /// The operation making the request.
-    pub operation: CanonicalSymbolId,
-    /// The use site, which is where a denial is reported.
-    pub request_span: crate::HirSourceSpan,
-    /// Scope dimensions the operation is requesting, as `(dimension, value)`.
-    pub requested_scope: Vec<(String, String)>,
-    /// The grant spelling to suggest if this request is denied, such as `host.http.request`.
-    pub suggested_grant: String,
-}
-
-impl AuthorityRequest {
-    /// Build the provenance a decision about this request carries.
-    fn provenance(&self) -> AuthorityProvenance {
-        AuthorityProvenance {
-            operation: self.operation.clone(),
-            request_span: self.request_span,
-            suggested_grant: self.suggested_grant.clone(),
-        }
-    }
-
-    /// Build the grant context a decision about this request carries.
-    fn grant_context(
-        &self,
-        effective_grants: Vec<CanonicalSymbolId>,
-        ceiling: Option<Vec<CanonicalSymbolId>>,
-    ) -> AuthorityGrantContext {
-        AuthorityGrantContext {
-            requested_scope: self.requested_scope.clone(),
-            effective_grants,
-            ceiling,
-        }
-    }
-}
-
-/// Whatever decides RFC 104 authority for a run.
-///
-/// This is the one seam between the compiler's canonical facts and a runtime's policy. Implementors own mode
-/// semantics, grant resolution, and ceiling intersection; consumers own none of it. Keeping the trait object-safe is
-/// deliberate: a consumer holds `&dyn AuthorityDecisionSource` so a governed host, a permissive local run, and a test
-/// double are interchangeable without the consumer knowing which it has.
-pub trait AuthorityDecisionSource {
-    /// Decide whether one operation may exercise one capability's authority.
-    fn decide(&self, request: &AuthorityRequest) -> AuthorityDecision;
-}
-
-/// An authority source backed by a fixed grant set and an optional host ceiling.
-///
-/// This is the reference implementation of RFC 104's resolution rules, and the one a test or a simple local run uses.
-/// It is not a policy engine: it holds no budgets and no scope matchers, so it denies for the two reasons a grant set
-/// alone can establish.
-#[derive(Debug, Clone)]
-pub struct StaticAuthority {
-    mode: AuthorityMode,
-    granted: BTreeSet<CanonicalSymbolId>,
-    ceiling: Option<BTreeSet<CanonicalSymbolId>>,
-}
-
-impl StaticAuthority {
-    /// Build an authority source for `mode` granting exactly these canonical capability identities, with no host
-    /// ceiling.
-    ///
-    /// A grant is the compiler-resolved capability identity, never its rendered diagnostic spelling. That keeps a
-    /// request for one package or module capability from acquiring authority through another capability that happens
-    /// to render to the same text.
-    pub fn new(mode: AuthorityMode, granted: impl IntoIterator<Item = CanonicalSymbolId>) -> Self {
-        Self {
-            mode,
-            granted: granted.into_iter().collect(),
-            ceiling: None,
-        }
-    }
-
-    /// Bound this source by a host-supplied ceiling.
-    ///
-    /// RFC 104 makes the ceiling a grant source distinct from the invocation's own request, combined by
-    /// **intersection and never union**: an invocation can only ever receive less than its ceiling allows, however
-    /// much it asks for. A grant outside the ceiling is therefore denied even though it was requested.
-    pub fn with_ceiling(mut self, ceiling: impl IntoIterator<Item = CanonicalSymbolId>) -> Self {
-        self.ceiling = Some(ceiling.into_iter().collect());
-        self
-    }
-
-    /// The effective project grant set bounded by the host ceiling, when one is supplied.
-    pub fn effective_grants(&self) -> BTreeSet<CanonicalSymbolId> {
-        match &self.ceiling {
-            Some(ceiling) => self.granted.intersection(ceiling).cloned().collect(),
-            None => self.granted.clone(),
-        }
-    }
-}
-
-impl Default for StaticAuthority {
-    /// Build the default observe-mode authority source with no explicit grants or ceiling.
-    fn default() -> Self {
-        Self::new(AuthorityMode::default(), Vec::new())
-    }
-}
-
-impl AuthorityDecisionSource for StaticAuthority {
-    fn decide(&self, request: &AuthorityRequest) -> AuthorityDecision {
-        let effective_grants = self.effective_grants();
-        let grant = request.grant_context(
-            effective_grants
-                .iter()
-                .filter(|grant| *grant == &request.capability)
-                .cloned()
-                .collect(),
-            self.ceiling.as_ref().map(|values| values.iter().cloned().collect()),
-        );
-        let provenance = request.provenance();
-
-        // Permissive and observe runs never deny; the difference between them is whether receipts are emitted, which
-        // is a reporting concern rather than an authority one.
-        if !matches!(self.mode, AuthorityMode::Governed) {
-            return AuthorityDecision::allowed(request.capability.clone(), self.mode, grant, provenance);
-        }
-
-        let outside_ceiling = self
-            .ceiling
-            .as_ref()
-            .is_some_and(|ceiling| !ceiling.contains(&request.capability));
-
-        // Report the ceiling first: an invocation that asked for authority its host never permitted is a different
-        // failure from one that simply never asked, and only the former tells the caller their request was capped.
-        let reason = if outside_ceiling {
-            Some(AuthorityDenialReason::OutsideCeiling)
-        } else if !self.granted.contains(&request.capability) {
-            Some(AuthorityDenialReason::NotGranted)
-        } else {
-            None
-        };
-
-        match reason {
-            Some(reason) => AuthorityDecision::denied(request.capability.clone(), self.mode, reason, grant, provenance),
-            None => AuthorityDecision::allowed(request.capability.clone(), self.mode, grant, provenance),
-        }
-    }
-}
+pub use incan_authority::authority::*;
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthorityDecisionSource, AuthorityDenialReason, AuthorityMode, AuthorityRequest, CanonicalSymbolId,
+        AuthorityDecisionSource, AuthorityRequest, AuthorityRestrictions, ScopeConstraint, ScopeMatch, ScopedGrant,
         StaticAuthority,
     };
-    use crate::facts::SemanticSourceTargetKind;
     use crate::test_rows::{MutRow, run_mut_rows};
+    use crate::{AuthorityDenialReason, AuthorityMode, CanonicalSymbolId, SemanticSourceTargetKind};
 
     /// Build a request for `host.http.request` made by `app.billing.charge`.
     fn request() -> AuthorityRequest {
@@ -253,6 +91,59 @@ mod tests {
     #[test]
     fn authority_request_cases() {
         run_mut_rows(AUTHORITY_REQUEST_CASES, request);
+    }
+
+    /// Resolve a test grant against the request's declared `host` dimension.
+    fn host_grant(request: &AuthorityRequest, host: &str) -> ScopedGrant {
+        ScopedGrant {
+            capability: request.capability.clone(),
+            scope: vec![ScopeConstraint {
+                dimension: "host".into(),
+                matcher: ScopeMatch::Exact(host.into()),
+            }],
+        }
+    }
+
+    /// A ceiling constrains the actual attribute even when the invocation grants the whole capability.
+    #[test]
+    fn scoped_authority_intersects_the_host_ceiling() {
+        let mut operation = request();
+        let authority = StaticAuthority::new(AuthorityMode::Governed, [operation.capability.clone()])
+            .with_scoped_ceiling([host_grant(&operation, "api.example.com")].into_iter().collect());
+        assert!(authority.decide(&operation).is_allowed());
+        assert_eq!(
+            authority.effective_scoped_grants().collect::<Vec<_>>(),
+            [host_grant(&operation, "api.example.com")],
+        );
+
+        operation.requested_scope.clear();
+        assert_eq!(
+            authority.decide(&operation).denial_reason(),
+            Some(AuthorityDenialReason::OutsideCeiling)
+        );
+    }
+
+    /// A nested scope cannot recover authority its parent excluded, including in relaxed modes.
+    #[test]
+    fn scoped_authority_restrictions_intersect_in_every_mode() {
+        let operation = request();
+        let parent = AuthorityRestrictions::default()
+            .restrict([host_grant(&operation, "other.example.com")].into_iter().collect());
+        let child = parent.restrict([host_grant(&operation, "api.example.com")].into_iter().collect());
+        drop(parent);
+
+        for mode in [
+            AuthorityMode::Observe,
+            AuthorityMode::Permissive,
+            AuthorityMode::Governed,
+        ] {
+            let authority = StaticAuthority::new(mode, [operation.capability.clone()]);
+            assert!(authority.decide(&operation).is_allowed());
+            assert_eq!(
+                authority.within(&child).decide(&operation).denial_reason(),
+                Some(AuthorityDenialReason::OutsideRestriction)
+            );
+        }
     }
 
     const AUTHORITY_REQUEST_CASES: &[MutRow<AuthorityRequest, String>] = &[
