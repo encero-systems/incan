@@ -388,7 +388,7 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
         body_digest: None,
     };
     let exported = NativeDeclaration {
-        exporting_library: Some("facade".into()),
+        exporting_library: Some("facade_native".into()),
         alias: Some(LibraryDeclarationKey {
             kind: LibraryDeclarationKind::Alias,
             identity: alias.to_owned(),
@@ -459,6 +459,16 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
     std::fs::write(&publication, header).map_err(|error| error.to_string())?;
     let library = RustAbiCache::open_mixed(&publication, &revision)?;
     assert!(library.get(alias)?.is_some());
+    let expected_authority = Some(Some((
+        "demo".to_owned(),
+        LibraryDeclarationKey {
+            kind: LibraryDeclarationKind::Class,
+            identity: path.to_owned(),
+        },
+    )));
+    assert_eq!(library.declaration_identity(path)?, expected_authority);
+    assert_eq!(library.declaration_identity(alias)?, expected_authority);
+    assert_eq!(library.declaration_identity("demo::Missing")?, None);
     let spellings = [(path, "std::os::fd::AsFd"), (carrier_path, "rustix::fd::AsFd")];
     for (spelling, expected) in spellings.into_iter().chain(spellings) {
         let item = library.get(spelling)?.ok_or("missing checked type")?;
