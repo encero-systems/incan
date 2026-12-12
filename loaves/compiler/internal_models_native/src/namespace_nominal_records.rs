@@ -247,7 +247,7 @@ pub enum CollectionCallKind {
     /// Construct a list and append its plain elements.
     Elements,
     /// Borrow a list as a slice and test a shared element.
-    Contains,
+    Contains(Vec<FrameFieldRead>),
     /// Move an owned Vector into its concrete native iterator.
     IteratorStart,
     /// Advance the concrete owned iterator and select its checked Option output layout.

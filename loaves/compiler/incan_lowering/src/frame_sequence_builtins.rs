@@ -3,11 +3,12 @@
 use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_mir_plan_native::{Callee as NativeCallee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    Body, BuiltinFnId, CallableTarget, Callee, Operand, Rvalue, Statement, StatementKind,
+    ArgumentElement, Body, BuiltinFnId, CallableTarget, Callee, Constant, Operand, Place, Rvalue, Statement,
+    StatementKind,
 };
 use internal_models_native::namespace_nominal_records::{
     CheckedOperandAccess, CheckedSequenceBuiltin, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
-    FrameFieldRead, NativeOperandFacts,
+    FrameFieldRead, NativeCallFacts, NativeOperandFacts,
 };
 
 use crate::enumeration::Enumeration;
@@ -19,6 +20,63 @@ use crate::list_iteration::frozen_list_snapshot_declaration;
 use crate::nominal_frames::whole_slot;
 use crate::plan_indices::plan_index;
 use crate::slice_inputs::{slice_copy_declaration, slice_element, viewed_list_shape};
+
+/// Keep a frozen constant's checked carrier when a length observation has no local slot.
+pub(crate) fn checked_frozen_length(
+    callee: &Callee,
+    arguments: &[ArgumentElement],
+    destination: Option<&Place>,
+    start: usize,
+) -> Option<NativeCallFacts> {
+    let (Callee::Function(CallableTarget::Named(target)), [argument]) = (callee, arguments) else {
+        return None;
+    };
+    if target.builtin != Some(BuiltinFnId::Len) {
+        return None;
+    }
+    let source = match argument.as_one()? {
+        Operand::Place(read) if read.place.projection.is_empty() => &read.place.global()?.ty,
+        Operand::Constant(Constant::FrozenAggregate(ty, _)) => ty,
+        _ => return None,
+    };
+    let facts = NativeCallFacts {
+        target: target.canonical.as_ref()?.clone(),
+        arguments: vec![source.clone()],
+        receiver: None,
+        trait_arguments: None,
+        future_site: None,
+        result: destination.and_then(whole_slot),
+        operands: Vec::new(),
+        defaults: Vec::new(),
+        start,
+    };
+    facts.frozen_length_source()?;
+    Some(facts)
+}
+
+/// Declare the selected length without opening or materializing the frozen constant's contents.
+pub(crate) fn declare_frozen_length(
+    frame: &FrameSelection<'_>,
+    source: &incan_semantics_core::IncanType,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let source = crate::frame_call_types::close_arguments(frame, std::slice::from_ref(source))?;
+    let [source] = source.as_slice() else {
+        return Err("checked frozen length lost its carrier".into());
+    };
+    let native = crate::layout_types::native_source_type(
+        &frame.program.constructors,
+        &frame.program.nominals,
+        &frame.program.enums,
+        frame.unions,
+        source,
+        intrinsics,
+        frame.file,
+    )?;
+    crate::list_methods::frozen_length_declaration(&native, span)?
+        .ok_or_else(|| "checked frozen length has no immutable carrier".into())
+}
 
 /// Retain sorting, reduction or an extremum on a checked sequence.
 pub(crate) fn checked_sequence_builtin(statement: &Statement) -> Option<CollectionCallFacts> {

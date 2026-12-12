@@ -31,7 +31,9 @@ use crate::nominal_frames::whole_slot;
 use crate::operand_borrows::list_slice_declaration;
 use crate::owned_lists::{list_iterator_next, list_iterator_start};
 use crate::plan_indices::plan_index;
-use crate::slice_inputs::{slice_copy_declaration, slice_element, slice_element_declaration, slice_length_declaration};
+use crate::slice_inputs::{
+    slice_copy_declaration, slice_element, slice_element_declaration, slice_length_declaration, viewed_list_shape,
+};
 use crate::type_parameters::substitute;
 
 /// Retain the checked storage slot and canonical fields that determine the native collection operation.
@@ -111,8 +113,8 @@ pub(crate) fn checked_collection_call<'a>(
                 return None;
             };
             (
-                whole_slot(&read.place)?,
-                CollectionCallKind::Contains,
+                read.place.local_id()?.index(),
+                CollectionCallKind::Contains(checked_collection_fields(&read.place)?),
                 literal.then_some(1),
             )
         }
@@ -165,15 +167,23 @@ pub(crate) fn checked_collection_call<'a>(
                 ty = inner;
             }
             if read.place.projection.is_empty()
-                && ![CollectionTypeId::List, CollectionTypeId::Dict, CollectionTypeId::Set]
-                    .into_iter()
-                    .any(|kind| ty.collection_arguments(kind).is_some())
+                && ![
+                    CollectionTypeId::List,
+                    CollectionTypeId::Dict,
+                    CollectionTypeId::Set,
+                    CollectionTypeId::FrozenList,
+                    CollectionTypeId::FrozenDict,
+                    CollectionTypeId::FrozenSet,
+                ]
+                .into_iter()
+                .any(|kind| ty.collection_arguments(kind).is_some())
                 && !matches!(
                     ty,
                     incan_semantics_core::IncanType::Primitive(
                         incan_semantics_core::IncanPrimitiveType::Str
                             | incan_semantics_core::IncanPrimitiveType::FrozenStr
                             | incan_semantics_core::IncanPrimitiveType::Bytes
+                            | incan_semantics_core::IncanPrimitiveType::FrozenBytes
                     )
                 )
             {
@@ -620,6 +630,7 @@ pub(crate) fn declare_collection_call(
         return declare_borrowed_cursor(frame, storage, item, intrinsics, span, externals, effects);
     }
     if let CollectionCallKind::Length(fields)
+    | CollectionCallKind::Contains(fields)
     | CollectionCallKind::DictionaryDefault(fields)
     | CollectionCallKind::ClonePlace(fields)
     | CollectionCallKind::HashLiteral { fields, .. }
@@ -629,7 +640,7 @@ pub(crate) fn declare_collection_call(
         let native = if fields.is_empty()
             && matches!(
                 call.kind,
-                CollectionCallKind::Length(_) | CollectionCallKind::StoreField { .. }
+                CollectionCallKind::Length(_) | CollectionCallKind::Contains(_) | CollectionCallKind::StoreField { .. }
             ) {
             selected_storage_type(frame, call.local, native)?
         } else {
@@ -654,21 +665,6 @@ pub(crate) fn declare_collection_call(
     }
     let element = list_element(leaf, *depth);
     let literal = call.text_literal.filter(|_| element == PlanType::String);
-    if matches!(call.kind, CollectionCallKind::Contains) {
-        if literal.is_some() {
-            externals.push(FrameRuntimeCall::ConcatText.declare(span));
-        }
-        if slice_element(&selected_storage_type(frame, call.local, native.clone())?).is_none() {
-            externals.push(list_slice_declaration(
-                PlanType::ListRef(leaf.clone(), *depth),
-                std::slice::from_ref(&element),
-                false,
-                span,
-            )?);
-        }
-        externals.push(list_contains_declaration(element, span)?);
-        return Ok(());
-    }
     externals.push(list_declaration(
         EMPTY_LIST,
         element.clone(),
@@ -891,8 +887,28 @@ fn declare_collection_access(
 ) -> Result<(), String> {
     let elements = collection_arguments(&selected);
     match &call.kind {
+        CollectionCallKind::Contains(_) => {
+            let Some((leaf, depth)) = viewed_list_shape(&selected) else {
+                return Ok(());
+            };
+            let element = list_element(&leaf, depth);
+            if call.text_literal.is_some() && element == PlanType::String {
+                externals.push(FrameRuntimeCall::ConcatText.declare(span));
+            }
+            if slice_element(&selected).is_none() {
+                externals.push(list_slice_declaration(
+                    PlanType::ListRef(leaf, depth),
+                    std::slice::from_ref(&element),
+                    false,
+                    span,
+                )?);
+            }
+            externals.push(list_contains_declaration(element, span)?);
+        }
         CollectionCallKind::Length(_) => {
-            if let Some(element) = slice_element(&selected) {
+            if let Some(declaration) = crate::list_methods::frozen_length_declaration(&selected, span)? {
+                externals.push(declaration);
+            } else if let Some(element) = slice_element(&selected) {
                 externals.push(slice_length_declaration(&element, span));
             } else if let Some((leaf, depth)) = list_shape(&selected) {
                 externals.push(list_length_declaration(leaf, depth, span));

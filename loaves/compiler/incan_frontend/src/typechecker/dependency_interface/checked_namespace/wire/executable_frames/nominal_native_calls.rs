@@ -149,6 +149,9 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
     if version.has_scalar_selections() && call.numeric_resize().is_some() {
         return Ok(call);
     }
+    if version.has_sequence_observations() && call.frozen_length_source().is_some() {
+        return Ok(call);
+    }
     if call.uses_method_arguments() {
         let invalid_receiver = call.receiver_operand().is_some_and(|operand| {
             if !matches!(operand.value, CheckedTextInput::Local { slot, .. } if Some(slot) == call.receiver) {

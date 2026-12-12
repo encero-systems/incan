@@ -449,6 +449,9 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                     visit(DeclaredFrameInput::TypedRuntime(kind.path(), local), start);
                 }
                 if let Some(call) = crate::frame_resize::checked_resize(body, callee, args, destination.as_ref(), start)
+                    .or_else(|| {
+                        crate::frame_sequence_builtins::checked_frozen_length(callee, args, destination.as_ref(), start)
+                    })
                 {
                     visit(DeclaredFrameInput::SelectedCall(call), start);
                 }

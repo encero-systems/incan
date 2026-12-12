@@ -982,6 +982,9 @@ impl FrameSelection<'_> {
         if let Some((policy, source)) = call.numeric_resize() {
             return crate::frame_resize::declare_resize(self, call, policy, source, intrinsics, &span).map(Some);
         }
+        if let Some(source) = call.frozen_length_source() {
+            return crate::frame_sequence_builtins::declare_frozen_length(self, source, intrinsics, &span).map(Some);
+        }
         if let Some(declaration) =
             crate::frozen_key_probes::declare_checked_frozen_text_probe(self, call, intrinsics, &span)?
         {

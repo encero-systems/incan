@@ -38,6 +38,40 @@ pub struct CheckedFutureSite {
 }
 
 impl NativeCallFacts {
+    /// Validate a length observation on a checked immutable constant with no local storage slot.
+    pub fn frozen_length_source(&self) -> Option<&IncanType> {
+        use incan_lang::lang::builtins::{BuiltinFnId, as_str};
+        use incan_lang::lang::types::collections::CollectionTypeId;
+        use incan_semantics_core::{HirSourceSpan, IncanPrimitiveType, SymbolNamespace};
+
+        if self.target.origin != SymbolOrigin::Builtin
+            || self.target.namespace != SymbolNamespace::OrdinaryLexical
+            || self.target.kind != SemanticSourceTargetKind::Builtin
+            || self.target.scope_discriminant.is_some()
+            || self.target.declaration_span != HirSourceSpan::new(0, 0)
+            || self.target.declaration_name != as_str(BuiltinFnId::Len)
+            || self.receiver.is_some()
+            || self.trait_arguments.is_some()
+            || self.future_site.is_some()
+            || !self.operands.is_empty()
+            || !self.defaults.is_empty()
+        {
+            return None;
+        }
+        let [source] = self.arguments.as_slice() else {
+            return None;
+        };
+        (matches!(source, IncanType::Primitive(IncanPrimitiveType::FrozenBytes))
+            || [
+                CollectionTypeId::FrozenList,
+                CollectionTypeId::FrozenDict,
+                CollectionTypeId::FrozenSet,
+            ]
+            .into_iter()
+            .any(|collection| source.collection_arguments(collection).is_some()))
+        .then_some(source)
+    }
+
     /// Whether the call selects omissions on a bound model or class constructor.
     pub fn uses_constructor_defaults(&self) -> bool {
         !self.defaults.is_empty()

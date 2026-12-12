@@ -45,7 +45,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
     let tag = match call.kind {
         CollectionCallKind::Empty => 0usize,
         CollectionCallKind::Elements => 1,
-        CollectionCallKind::Contains => 2,
+        CollectionCallKind::Contains(_) => 2,
         CollectionCallKind::IteratorStart => 3,
         CollectionCallKind::IteratorNext => 4,
         CollectionCallKind::Length(_) => 5,
@@ -121,6 +121,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
     if version.has_collection_fields() {
         let fields = match &call.kind {
             CollectionCallKind::Length(fields)
+            | CollectionCallKind::Contains(fields)
             | CollectionCallKind::DictionaryDefault(fields)
             | CollectionCallKind::ClonePlace(fields)
             | CollectionCallKind::HashLiteral { fields, .. }
@@ -363,7 +364,9 @@ pub(super) fn restore_collection_call(
     let kind = match tag {
         0 => CollectionCallKind::Empty,
         1 => CollectionCallKind::Elements,
-        2 => CollectionCallKind::Contains,
+        2 if selectors.is_empty() || version.has_sequence_observations() => {
+            CollectionCallKind::Contains(std::mem::take(&mut selectors))
+        }
         3 if version.has_list_iterators() => CollectionCallKind::IteratorStart,
         4 if version.has_list_iterators() => CollectionCallKind::IteratorNext,
         5 if version.has_collection_fields() && (!selectors.is_empty() || version.has_collection_access()) => {

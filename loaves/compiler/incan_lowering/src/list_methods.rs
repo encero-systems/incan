@@ -620,21 +620,29 @@ fn frozen_length(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let output = call_destination(builder, destination, PlanType::Int, span)?;
+    let declaration = frozen_collection_length_declaration(name, elements, reference, span);
+    crate::calls::emit_instantiated_external(builder, declaration, vec![value], output)
+}
+
+/// The length ABI uses the immutable collection's element types and its exact shared storage.
+fn frozen_collection_length_declaration(
+    name: &str,
+    elements: Vec<PlanType>,
+    reference: PlanType,
+    span: &SourceSpan,
+) -> ExternalFunction {
     let path = match name {
         "FrozenSet" => "incan_native_runtime::frozen_set_length_ref",
         "FrozenDict" => "incan_native_runtime::frozen_dict_length_ref",
         _ => "incan_native_runtime::frozen_list_length_ref",
     };
-    instantiated_external_call(
-        builder,
-        path,
-        elements,
-        vec![reference],
-        PlanType::Int,
-        vec![value],
-        output,
-        span,
-    )
+    ExternalFunction {
+        path: path.into(),
+        type_arguments: elements,
+        parameters: vec![reference],
+        return_type: PlanType::Int,
+        span: span.clone(),
+    }
 }
 
 /// Read string, list, and hashed-collection lengths through the legacy runtime contracts, and a lent slice's through
@@ -719,16 +727,45 @@ fn frozen_bytes_length(
     if let Some(place) = destination {
         output = scalar_place(builder, place, span)?;
     }
-    external_call(
+    crate::frame::emit_declared_external(
         builder,
-        "incan_native_runtime::length_frozen_bytes",
-        vec![PlanType::FrozenBytes],
-        PlanType::Int,
+        frozen_bytes_length_declaration(span),
         vec![operand],
         output,
         span,
     );
     Ok(())
+}
+
+/// Measure an immutable byte constant without allocating a vector.
+fn frozen_bytes_length_declaration(span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "incan_native_runtime::length_frozen_bytes".into(),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::FrozenBytes],
+        return_type: PlanType::Int,
+        span: span.clone(),
+    }
+}
+
+/// Close the already checked immutable carrier against its native length observation.
+pub(crate) fn frozen_length_declaration(ty: &PlanType, span: &SourceSpan) -> Result<Option<ExternalFunction>, String> {
+    match ty {
+        PlanType::FrozenBytes => Ok(Some(frozen_bytes_length_declaration(span))),
+        PlanType::FrozenCollection(name, elements) => Ok(Some(frozen_collection_length_declaration(
+            name,
+            elements.clone(),
+            frozen_reference_type(ty)?,
+            span,
+        ))),
+        PlanType::FrozenCollectionRef(name, elements) => Ok(Some(frozen_collection_length_declaration(
+            name,
+            elements.clone(),
+            ty.clone(),
+            span,
+        ))),
+        _ => Ok(None),
+    }
 }
 
 /// Recognize one index into a local list of lists, such as `rows[1]`.

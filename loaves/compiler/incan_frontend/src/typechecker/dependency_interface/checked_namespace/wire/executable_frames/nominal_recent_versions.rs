@@ -12,6 +12,20 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
     if frames.iter().any(|frame| {
         frame
             .demands
+            .collection_calls
+            .iter()
+            .any(|call| matches!(&call.kind, CollectionCallKind::Contains(fields) if !fields.is_empty()))
+            || frame
+                .demands
+                .native_calls
+                .iter()
+                .any(|call| call.frozen_length_source().is_some())
+    }) {
+        return Some(NominalFrameVersion::SequenceObservations);
+    }
+    if frames.iter().any(|frame| {
+        frame
+            .demands
             .static_collections
             .iter()
             .any(|read| read.operation == StaticCollectionOperation::DictionaryEntry)
