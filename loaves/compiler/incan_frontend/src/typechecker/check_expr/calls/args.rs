@@ -8,6 +8,7 @@ use crate::typechecker::FixedUnpackPlan;
 use crate::typechecker::helpers::{collection_type_id, dict_ty, list_ty};
 use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_lang::lang::types::numerics::{self, NumericFamily};
+use incan_semantics_core::CanonicalSymbolId;
 
 /// Select the narrow numeric bridge accepted while validating one call surface.
 ///
@@ -26,6 +27,7 @@ enum CallArgumentCompatibility {
 /// validator's argument list as new checked call surfaces are added.
 struct CallArgumentValidationContext<'a> {
     callee: &'a str,
+    declaration: Option<&'a CanonicalSymbolId>,
     call_span: Span,
     compatibility: CallArgumentCompatibility,
 }
@@ -60,12 +62,14 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
         let normal_params: Vec<_> = params
             .iter()
             .enumerate()
-            .filter(|(_, param)| param.kind == ParamKind::Normal)
+            .filter(|(_, param)| param.kind.is_fixed())
             .collect();
         let positional_param_indices = normal_params
             .iter()
             .enumerate()
-            .filter_map(|(normal_idx, (_, param))| (!param.is_partial_preset).then_some(normal_idx))
+            .filter_map(|(normal_idx, (_, param))| {
+                (param.kind.accepts_position() && !param.is_partial_preset).then_some(normal_idx)
+            })
             .collect();
         let normal_bound_spans = vec![None; normal_params.len()];
         Self {
@@ -89,11 +93,30 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
     fn validate_parameter(
         &mut self,
         checker: &mut TypeChecker,
+        index: usize,
         param: &CallableParam,
         actual: &ResolvedType,
         span: Span,
+        expression: Option<&Spanned<Expr>>,
     ) {
         checker.infer_call_argument_type_param_bindings(&param.ty, actual, span, self.type_bindings);
+        if let Some(expression) = expression
+            && param.ty.stored_callable_signature().is_some()
+        {
+            let slot = param.name().unwrap_or("argument");
+            let lends = self
+                .context
+                .declaration
+                .is_some_and(|identity| checker.closure_parameter_only_called(identity, index));
+            let admitted = if lends {
+                checker.check_stored_callable_loan(expression, actual, &param.ty, slot)
+            } else {
+                checker.check_stored_callable(expression, actual, &param.ty, slot)
+            };
+            if admitted {
+                return;
+            }
+        }
         let lends = checker.emit_arg_type_mismatch_if_needed(
             self.context.callee,
             param.name(),
@@ -113,14 +136,20 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
 
     /// Bind one positional value to the next non-preset slot or positional rest parameter. Rest values do not
     /// advance the fixed-slot cursor; surplus values are counted for the call-wide arity diagnostic.
-    fn bind_positional(&mut self, checker: &mut TypeChecker, actual: &ResolvedType, span: Span) {
+    fn bind_positional(
+        &mut self,
+        checker: &mut TypeChecker,
+        actual: &ResolvedType,
+        span: Span,
+        expression: Option<&Spanned<Expr>>,
+    ) {
         if let Some(&normal_idx) = self.positional_param_indices.get(self.positional_index) {
-            let (_, param) = self.normal_params[normal_idx];
+            let (index, param) = self.normal_params[normal_idx];
             self.normal_bound_spans[normal_idx] = Some(span);
-            self.validate_parameter(checker, param, actual, span);
+            self.validate_parameter(checker, index, param, actual, span, expression);
             self.positional_index += 1;
         } else if let Some(param) = self.rest_positional {
-            self.validate_parameter(checker, param, actual, span);
+            self.validate_parameter(checker, usize::MAX, param, actual, span, expression);
         } else {
             self.unexpected_positional += 1;
         }
@@ -134,7 +163,7 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
         name: &'args str,
         name_span: Span,
         actual: &ResolvedType,
-        value_span: Span,
+        value: &Spanned<Expr>,
     ) {
         if let Some(first_span) = self.named_seen.insert(name, name_span) {
             checker.errors.push(errors::duplicate_call_argument(
@@ -144,11 +173,11 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
                 name_span,
             ));
         }
-        if let Some((normal_idx, (_, param))) = self
+        if let Some((normal_idx, (index, param))) = self
             .normal_params
             .iter()
             .enumerate()
-            .find(|(_, (_, param))| param.name() == Some(name))
+            .find(|(_, (_, param))| param.kind.accepts_keyword() && param.name() == Some(name))
         {
             if let Some(first_span) = self.normal_bound_spans[normal_idx] {
                 checker.errors.push(errors::duplicate_call_argument(
@@ -160,10 +189,10 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
                 return;
             }
             let param = *param;
-            self.normal_bound_spans[normal_idx] = Some(value_span);
-            self.validate_parameter(checker, param, actual, value_span);
+            self.normal_bound_spans[normal_idx] = Some(value.span);
+            self.validate_parameter(checker, *index, param, actual, value.span, Some(value));
         } else if let Some(param) = self.rest_keyword {
-            self.validate_parameter(checker, param, actual, value_span);
+            self.validate_parameter(checker, usize::MAX, param, actual, value.span, Some(value));
         } else {
             checker
                 .errors
@@ -185,12 +214,12 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
             };
             checker.record_fixed_unpack_plan(expr.span, FixedUnpackPlan::Positional(item_types.to_vec()));
             for (item, item_ty) in items.iter().zip(item_types.iter()) {
-                self.bind_positional(checker, item_ty, item.span);
+                self.bind_positional(checker, item_ty, item.span, Some(item));
             }
         } else if let Some(item_types) = TypeChecker::shaped_positional_unpack_types(actual) {
             checker.record_fixed_unpack_plan(expr.span, FixedUnpackPlan::Positional(item_types.to_vec()));
             for item_ty in item_types {
-                self.bind_positional(checker, item_ty, expr.span);
+                self.bind_positional(checker, item_ty, expr.span, None);
             }
         } else if let Some(param) = self.rest_positional {
             let expected = list_ty(param.ty.clone());
@@ -243,9 +272,9 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
             );
             for ((key, value), value_ty) in entries.iter().zip(value_types.iter()) {
                 if let Some(name) = TypeChecker::static_string_key(key) {
-                    self.bind_named(checker, name, key.span, value_ty, value.span);
+                    self.bind_named(checker, name, key.span, value_ty, value);
                 } else if let Some(param) = self.rest_keyword {
-                    self.validate_parameter(checker, param, value_ty, value.span);
+                    self.validate_parameter(checker, usize::MAX, param, value_ty, value.span, Some(value));
                 } else {
                     checker
                         .errors
@@ -287,10 +316,15 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
             ));
         }
         for (idx, (_, param)) in self.normal_params.iter().enumerate() {
-            if self.normal_bound_spans[idx].is_none()
-                && !param.has_default
-                && let Some(name) = param.name()
-            {
+            if self.normal_bound_spans[idx].is_none() && !param.has_default {
+                let position;
+                let name = match param.name() {
+                    Some(name) => name,
+                    None => {
+                        position = (idx + 1).to_string();
+                        &position
+                    }
+                };
                 checker.errors.push(errors::missing_required_argument(
                     self.context.callee,
                     name,
@@ -348,7 +382,15 @@ impl TypeChecker {
             self.infer_type_param_bindings(expected_element, actual_element, bindings);
             return;
         }
-        self.infer_type_param_bindings(expected, actual, bindings);
+        if let Some(signature) = expected.stored_callable_signature() {
+            self.infer_type_param_bindings(
+                signature,
+                actual.stored_callable_signature().unwrap_or(actual),
+                bindings,
+            );
+        } else {
+            self.infer_type_param_bindings(expected, actual, bindings);
+        }
     }
 
     /// Return the expression carried by a call argument.
@@ -500,12 +542,11 @@ impl TypeChecker {
     /// Return the parameter type each positional or named argument binds to, as
     /// [`Self::check_call_arg_types_for_params`] binds them, or `None` when an argument is unpacked.
     fn call_arg_parameter_slots(args: &[CallArg], params: &[CallableParam]) -> Option<Vec<Option<ResolvedType>>> {
-        let normal_params: Vec<&CallableParam> =
-            params.iter().filter(|param| param.kind == ParamKind::Normal).collect();
+        let normal_params: Vec<&CallableParam> = params.iter().filter(|param| param.kind.is_fixed()).collect();
         let positional_params: Vec<&CallableParam> = normal_params
             .iter()
             .copied()
-            .filter(|param| !param.is_partial_preset)
+            .filter(|param| param.kind.accepts_position() && !param.is_partial_preset)
             .collect();
         let rest_positional = params.iter().find(|param| param.kind == ParamKind::RestPositional);
         let rest_keyword = params.iter().find(|param| param.kind == ParamKind::RestKeyword);
@@ -523,7 +564,7 @@ impl TypeChecker {
                 CallArg::Named(name, _) => Some(
                     normal_params
                         .iter()
-                        .find(|param| param.name() == Some(name.node.as_str()))
+                        .find(|param| param.kind.accepts_keyword() && param.name() == Some(name.node.as_str()))
                         .map(|param| param.ty.clone())
                         .or_else(|| rest_keyword.map(|param| param.ty.clone())),
                 ),
@@ -558,12 +599,11 @@ impl TypeChecker {
         args: &[CallArg],
         params: &[CallableParam],
     ) -> Vec<ResolvedType> {
-        let normal_params: Vec<&CallableParam> =
-            params.iter().filter(|param| param.kind == ParamKind::Normal).collect();
+        let normal_params: Vec<&CallableParam> = params.iter().filter(|param| param.kind.is_fixed()).collect();
         let positional_params: Vec<&CallableParam> = normal_params
             .iter()
             .copied()
-            .filter(|param| !param.is_partial_preset)
+            .filter(|param| param.kind.accepts_position() && !param.is_partial_preset)
             .collect();
         let rest_positional = params.iter().find(|param| param.kind == ParamKind::RestPositional);
         let rest_keyword = params.iter().find(|param| param.kind == ParamKind::RestKeyword);
@@ -585,7 +625,7 @@ impl TypeChecker {
                 CallArg::Named(name, expr) => {
                     let expected = normal_params
                         .iter()
-                        .find(|param| param.name() == Some(name.node.as_str()))
+                        .find(|param| param.kind.accepts_keyword() && param.name() == Some(name.node.as_str()))
                         .map(|param| param.ty.clone())
                         .or_else(|| rest_keyword.map(|param| param.ty.clone()));
                     self.call_argument_depth += 1;
@@ -634,7 +674,7 @@ impl TypeChecker {
                                 .and_then(|name| {
                                     normal_params
                                         .iter()
-                                        .find(|param| param.name() == Some(name))
+                                        .find(|param| param.kind.accepts_keyword() && param.name() == Some(name))
                                         .map(|param| param.ty.clone())
                                 })
                                 .or_else(|| rest_keyword.map(|param| param.ty.clone()));
@@ -676,6 +716,19 @@ impl TypeChecker {
         type_bindings: &mut std::collections::HashMap<String, ResolvedType>,
         call_span: Span,
     ) {
+        self.validate_declared_callable_arg_bindings((callee, None), params, args, arg_types, type_bindings, call_span);
+    }
+
+    /// Validate argument storage with the exact selected declaration's call-only parameter evidence.
+    pub(in crate::typechecker) fn validate_declared_callable_arg_bindings(
+        &mut self,
+        (callee, declaration): (&str, Option<&CanonicalSymbolId>),
+        params: &[CallableParam],
+        args: &[CallArg],
+        arg_types: &[ResolvedType],
+        type_bindings: &mut std::collections::HashMap<String, ResolvedType>,
+        call_span: Span,
+    ) {
         self.validate_callable_arg_bindings_with_compatibility(
             params,
             args,
@@ -683,6 +736,7 @@ impl TypeChecker {
             type_bindings,
             CallArgumentValidationContext {
                 callee,
+                declaration,
                 call_span,
                 compatibility: CallArgumentCompatibility::Ordinary,
             },
@@ -706,6 +760,7 @@ impl TypeChecker {
             type_bindings,
             CallArgumentValidationContext {
                 callee,
+                declaration: None,
                 call_span,
                 compatibility: CallArgumentCompatibility::CheckedCIntegerBridge,
             },
@@ -724,14 +779,13 @@ impl TypeChecker {
         let context_callee = context.callee;
         let mut bindings = CallArgumentBindings::new(params, type_bindings, context);
         for (arg, arg_ty) in args.iter().zip(arg_types.iter()) {
-            let arg_span = Self::call_arg_expr(arg).span;
             match arg {
-                CallArg::Positional(_) => bindings.bind_positional(self, arg_ty, arg_span),
+                CallArg::Positional(value) => bindings.bind_positional(self, arg_ty, value.span, Some(value)),
                 CallArg::PositionalUnpack(_) => {
                     bindings.validate_positional_unpack(self, Self::call_arg_expr(arg), arg_ty);
                 }
-                CallArg::Named(name, _) => {
-                    bindings.bind_named(self, name.node.as_str(), name.span, arg_ty, arg_span);
+                CallArg::Named(name, value) => {
+                    bindings.bind_named(self, name.node.as_str(), name.span, arg_ty, value);
                 }
                 CallArg::KeywordUnpack(_) => {
                     bindings.validate_keyword_unpack(self, Self::call_arg_expr(arg), arg_ty);

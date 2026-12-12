@@ -1,21 +1,25 @@
-//! Native cloning for erased captured environments, preserving the checked `Fn` input and output ABI.
-//!
-//! Each exact signature has a compiler-owned object-safe clone operation. The blanket implementation clones the
-//! concrete environment, and `Box` implements `Clone` by dispatching through its pointee, so SDK `Clone + Callable1`
-//! bounds retain their ordinary native meaning. AST construction is structural; no Rust source is generated or parsed.
+//! Structural aliases for the standard library's erased callable ABI.
 
-use crate::ast_build::{RUST_CLONE_SYMBOL, ident};
+use crate::ast_build::{global_path, ident};
 use crate::error::PlanError;
 use crate::plan::{Plan, PlanType};
 use crate::{callees, closures, declarations, types};
+use incan_lang::lang::stdlib::facets::PRIMITIVES;
 use rustc_ast as ast;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
-use rustc_span::{Ident, Span, kw, respan};
+use rustc_span::Span;
 use thin_vec::{ThinVec, thin_vec};
 
-/// The object-safe slot shared by the clone trait and both declaration adapters.
-pub(crate) const CLONE_ENVIRONMENT: &str = "__incan_clone_environment";
+#[cfg(test)]
+mod tests;
+
+const NATIVE_MODULE: &str = "callable";
+
+/// Name one definition in the native facet of the standard callable Loaf.
+fn sdk_name(name: &str) -> String {
+    format!("{PRIMITIVES}::{NATIVE_MODULE}::{name}")
+}
 
 /// Encode the entire typed signature injectively as an identifier, never as native type-selection authority.
 pub fn alias_name(signature: &[PlanType]) -> String {
@@ -25,11 +29,6 @@ pub fn alias_name(signature: &[PlanType]) -> String {
         let _ = write!(name, "{byte:02x}");
     }
     name
-}
-
-/// Keep the trait and alias namespaces distinct for the same exact signature.
-pub(crate) fn trait_name(signature: &[PlanType]) -> String {
-    format!("{}_trait", alias_name(signature))
 }
 
 /// Collect every environment signature from typed declaration storage, including nested callable inputs.
@@ -53,6 +52,9 @@ pub(crate) fn signatures(plan: &Plan) -> Vec<Vec<PlanType>> {
         }
     }
     for value in &plan.enums {
+        for argument in &value.library_type_arguments {
+            collect(argument, &mut result);
+        }
         for variant in &value.variants {
             for field in &variant.fields {
                 collect(field, &mut result);
@@ -72,7 +74,8 @@ pub(crate) fn signatures(plan: &Plan) -> Vec<Vec<PlanType>> {
     result
 }
 
-/// Recurse through the plan's typed composite layouts rather than inspecting serialized names or payloads.
+/// Follow native type construction through each structural carrier. A loan or nested callable can name an erased
+/// object alias even when the unit never declares an owned value of that callable type.
 fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
     match ty {
         PlanType::Closure(signature) | PlanType::ClosureRef(signature) => {
@@ -85,14 +88,38 @@ fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
         }
         PlanType::FunctionPointer(signature)
         | PlanType::FunctionItem(_, signature)
-        | PlanType::CallableArguments(signature) => {
+        | PlanType::CallableArguments(signature)
+        | PlanType::NativeClosure(signature, ..)
+        | PlanType::SharedCallable(signature)
+        | PlanType::ClosureOnce(signature)
+        | PlanType::BorrowingClosure(signature)
+        | PlanType::BorrowingClosureRef(signature)
+        | PlanType::ExclusiveClosure(signature)
+        | PlanType::ExclusiveClosureRef(signature)
+        | PlanType::LendingClosure(signature)
+        | PlanType::LendingClosureRef(signature)
+        | PlanType::ScalarRef(signature)
+        | PlanType::ScalarMutRef(signature)
+        | PlanType::FrozenCollection(_, signature)
+        | PlanType::FrozenCollectionRef(_, signature)
+        | PlanType::TypeToken(signature)
+        | PlanType::Future(signature)
+        | PlanType::NativeSlice(signature)
+        | PlanType::SliceRef(signature)
+        | PlanType::SliceMutRef(signature)
+        | PlanType::NativeArray(signature, _)
+        | PlanType::NativeArrayRef(signature, _)
+        | PlanType::NativeArrayMutRef(signature, _)
+        | PlanType::RawPointer(_, signature)
+        | PlanType::Boxed(signature)
+        | PlanType::HashedIterator(signature) => {
             for ty in signature {
                 collect(ty, signatures);
             }
         }
-        PlanType::Tuple(elements) => {
+        PlanType::Tuple(elements) | PlanType::TupleRef(elements) | PlanType::TupleMutRef(elements) => {
             for element in elements {
-                collect(&crate::plan::tuple_element_type(&element), signatures);
+                collect(&crate::plan::tuple_element_type(element), signatures);
             }
         }
         PlanType::ZipIterator(left, right)
@@ -104,6 +131,8 @@ fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
         PlanType::List(leaf, _)
         | PlanType::ListRef(leaf, _)
         | PlanType::ListMutRef(leaf, _)
+        | PlanType::ListIntoIter(leaf, _)
+        | PlanType::ListIntoIterMutRef(leaf, _)
         | PlanType::Set(leaf)
         | PlanType::SetRef(leaf)
         | PlanType::SetMutRef(leaf)
@@ -121,32 +150,25 @@ fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
     }
 }
 
-/// Reject source collisions before adding the private ABI declarations to rustc's type namespace.
+/// Declare aliases for rustc's higher-ranked signature lowering. The principal belongs to the standard library.
 pub fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut items = Vec::new();
     for signature in signatures(plan) {
         let alias = alias_name(&signature);
-        let name = trait_name(&signature);
-        let occupied = |candidate: &str| {
-            plan.models.iter().any(|value| value.name == candidate)
-                || plan.enums.iter().any(|value| value.name == candidate)
-                || plan.functions.iter().any(|value| value.name == candidate)
-                || plan
-                    .externals
-                    .iter()
-                    .any(|value| value.path.split("::").next() == Some(candidate))
-        };
-        if occupied(&alias) || occupied(&name) {
+        let occupied = plan.models.iter().any(|value| value.name == alias)
+            || plan.enums.iter().any(|value| value.name == alias)
+            || plan.functions.iter().any(|value| value.name == alias)
+            || plan
+                .externals
+                .iter()
+                .any(|value| value.path.split("::").next() == Some(alias.as_str()));
+        if occupied {
             return Err(PlanError::Unsupported {
                 function: alias,
-                reason: "private callable ABI declaration collides with a source declaration".into(),
+                reason: "private callable ABI alias collides with a source declaration".into(),
             });
         }
-        if let Some(owner) = imported_owner(plan, &signature)? {
-            items.push(object_alias(&alias, &owner, span));
-        } else {
-            items.extend(signature_items(&signature, span));
-        }
+        items.push(object_alias(&alias, object_ty(&signature, false, span), span));
     }
     for declaration in &plan.enums {
         if !declaration.library_item.is_empty() {
@@ -160,7 +182,7 @@ pub fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> 
                         function: declaration.name.clone(),
                         reason: "union callable payload has no published object alias".into(),
                     })?;
-                    items.push(object_alias(name, &alias_name(signature), span));
+                    items.push(object_alias(name, object_ty(signature, false, span), span));
                 }
             }
         }
@@ -168,149 +190,56 @@ pub fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> 
     Ok(items)
 }
 
-/// Select a producer's exact callable object alias from retained union payload metadata, refusing distinct owners.
-fn imported_owner(plan: &Plan, signature: &[PlanType]) -> Result<Option<String>, PlanError> {
-    let mut selected = None;
-    for declaration in &plan.enums {
-        if declaration.library_item.is_empty() {
-            continue;
-        }
-        let mut aliases = declaration.closure_items.iter();
-        for variant in &declaration.variants {
-            for field in &variant.fields {
-                let PlanType::Closure(held) = field else { continue };
-                let alias = aliases.next().ok_or_else(|| PlanError::Unsupported {
-                    function: declaration.name.clone(),
-                    reason: "imported union callable payload has no published object alias".into(),
-                })?;
-                if held != signature {
-                    continue;
-                }
-                if selected.as_deref().is_some_and(|owner: &str| {
-                    owner != alias.as_str() && owner.split("::").next() != alias.split("::").next()
-                }) {
-                    return Err(PlanError::Unsupported {
-                        function: declaration.name.clone(),
-                        reason: "callable signature has conflicting published object owners".into(),
-                    });
-                }
-                selected = Some(alias.clone());
-            }
-        }
-    }
-    Ok(selected)
-}
-
-/// Reuse a retained object type through a public alias; the producer's trait supplies invocation and cloning.
-fn object_alias(name: &str, owner: &str, span: Span) -> Box<ast::Item> {
-    item(
+/// Keep the ABI alias transparent, so equal signatures from different Loaves have the same object type.
+fn object_alias(name: &str, ty: Box<ast::Ty>, span: Span) -> Box<ast::Item> {
+    declarations::item(
         ast::ItemKind::TyAlias(Box::new(ast::TyAlias {
             defaultness: ast::Defaultness::Implicit,
             ident: ident(name, span),
             generics: ast::Generics::default(),
             after_where_clause: ast::WhereClause::default(),
             bounds: Vec::new(),
-            ty: Some(path_ty(path(&owner.split("::").collect::<Vec<_>>(), span), span)),
+            ty: Some(ty),
         })),
         span,
     )
 }
 
-/// Declare the object-safe clone trait, its dyn alias, concrete blanket implementation, and boxed Clone implementation.
-fn signature_items(signature: &[PlanType], span: Span) -> Vec<Box<ast::Item>> {
-    let trait_path = path(&[&trait_name(signature)], span);
-    let object = object_ty(signature, span);
-    let boxed = boxed(object.clone(), span);
-    let mut bounds = vec![
-        fn_bound(signature, span),
-        bound(path(&["std", "clone", RUST_CLONE_SYMBOL], span), span),
-    ];
-    bounds.push(ast::GenericBound::Outlives(ast::Lifetime {
-        id: ast::DUMMY_NODE_ID,
-        ident: Ident::new(kw::StaticLifetime, span),
-    }));
-    let generics = ast::Generics {
-        params: thin_vec![ast::GenericParam {
-            id: ast::DUMMY_NODE_ID,
-            ident: ident("F", span),
-            attrs: ThinVec::new(),
-            bounds,
-            is_placeholder: false,
-            kind: ast::GenericParamKind::Type { default: None },
-            colon_span: Some(span),
-        }],
-        ..ast::Generics::default()
-    };
-    let cloned = method_call(local("self", span), "clone", span);
-    let new = call(path(&["std", "boxed", "Box", "new"], span), thin_vec![cloned], span);
-    let pointee = method_call(local("self", span), "as_ref", span);
-    let dispatched = method_call(pointee, CLONE_ENVIRONMENT, span);
-    vec![
-        item(
-            ast::ItemKind::Trait(Box::new(ast::Trait {
-                impl_restriction: ast::ImplRestriction {
-                    kind: ast::RestrictionKind::Unrestricted,
-                    span,
-                    tokens: None,
-                },
-                constness: ast::Const::No,
-                safety: ast::Safety::Default,
-                is_auto: ast::IsAuto::No,
-                ident: ident(&trait_name(signature), span),
-                generics: ast::Generics::default(),
-                bounds: vec![fn_bound(signature, span)],
-                items: thin_vec![method(CLONE_ENVIRONMENT, boxed.clone(), None, span)],
-            })),
-            span,
-        ),
-        item(
-            ast::ItemKind::TyAlias(Box::new(ast::TyAlias {
-                defaultness: ast::Defaultness::Implicit,
-                ident: ident(&alias_name(signature), span),
-                generics: ast::Generics::default(),
-                after_where_clause: ast::WhereClause::default(),
-                bounds: Vec::new(),
-                ty: Some(object),
-            })),
-            span,
-        ),
-        implementation(
-            trait_path,
-            path_ty(path(&["F"], span), span),
-            generics,
-            method(CLONE_ENVIRONMENT, boxed.clone(), Some(new), span),
-            span,
-        ),
-        implementation(
-            path(&["std", "clone", RUST_CLONE_SYMBOL], span),
-            boxed.clone(),
-            ast::Generics::default(),
-            method("clone", boxed, Some(dispatched), span),
-            span,
-        ),
-    ]
+/// Resolve callable ABI paths from the standard primitives facet, never the consuming crate.
+pub(crate) fn sdk_path(name: &str, span: Span) -> ast::Path {
+    global_path(&[PRIMITIVES, NATIVE_MODULE, name], span)
 }
 
-/// Build the exact checked `Fn(A, ...) -> R` supertrait, retaining borrowed-input lifetime elision for rustc.
-fn fn_bound(signature: &[PlanType], span: Span) -> ast::GenericBound {
-    let mut path = path(&["std", "ops", "Fn"], span);
-    if let (Some(segment), Some((result, inputs))) = (path.segments.last_mut(), signature.split_last()) {
+/// Retain the checked signature and receiver in the standard trait, with Rust's input lifetime elision.
+pub(crate) fn object_ty(signature: &[PlanType], exclusive: bool, span: Span) -> Box<ast::Ty> {
+    let arguments = signature.split_last().map(|(result, inputs)| {
+        (
+            inputs.iter().map(|ty| declarations::ty(ty, span)).collect(),
+            declarations::ty(result, span),
+        )
+    });
+    object_ty_from_arguments(arguments, exclusive, span)
+}
+
+/// Build the same standard callable object for concrete signatures and signatures with open ADT field binders.
+pub(crate) fn object_ty_from_arguments(
+    arguments: Option<(ThinVec<Box<ast::Ty>>, Box<ast::Ty>)>,
+    exclusive: bool,
+    span: Span,
+) -> Box<ast::Ty> {
+    let mut path = sdk_path(if exclusive { "Mutable" } else { "Shared" }, span);
+    if let (Some(segment), Some((inputs, result))) = (path.segments.last_mut(), arguments) {
         segment.args = Some(Box::new(ast::GenericArgs::Parenthesized(ast::ParenthesizedArgs {
             span,
-            inputs: inputs.iter().map(|ty| declarations::ty(ty, span)).collect(),
+            inputs,
             inputs_span: span,
-            output: ast::FnRetTy::Ty(declarations::ty(result, span)),
+            output: ast::FnRetTy::Ty(result),
         })));
     }
-    bound(path, span)
-}
-
-/// Represent the private object type without exposing its generated name to source selection.
-fn object_ty(signature: &[PlanType], span: Span) -> Box<ast::Ty> {
     Box::new(ast::Ty {
         id: ast::DUMMY_NODE_ID,
         kind: ast::TyKind::TraitObject(
-            vec![bound(path(&[&trait_name(signature)], span), span)],
+            vec![crate::ast_build::trait_bound(path, span)],
             ast::TraitObjectSyntax::Dyn,
         ),
         span,
@@ -318,51 +247,70 @@ fn object_ty(signature: &[PlanType], span: Span) -> Box<ast::Ty> {
     })
 }
 
-/// Retain an ordinary trait bound without manufacturing any resolution or inferred type arguments.
-fn bound(path: ast::Path, span: Span) -> ast::GenericBound {
-    ast::GenericBound::Trait(ast::PolyTraitRef::new(
-        ThinVec::new(),
-        path,
-        ast::TraitBoundModifiers::NONE,
-        span,
-        ast::Parens::No,
+/// Declare the standard view as an owning wrapper around its exact erased object.
+pub(crate) fn view_ast(object: Box<ast::Ty>, span: Span) -> ast::TyKind {
+    let mut path = sdk_path("View", span);
+    crate::shared_callables::type_arguments(&mut path, thin_vec![object], span);
+    ast::TyKind::Path(None, path)
+}
+
+/// Resolve the shared callable principal from its owning standard facet.
+pub(crate) fn shared_trait(tcx: TyCtxt<'_>) -> Result<DefId, PlanError> {
+    callees::library_item(tcx, &sdk_name("Shared"), rustc_hir::def::DefKind::Trait)
+}
+
+/// Resolve the tuple constructor of the selected standard callable view.
+pub(crate) fn view_constructor(tcx: TyCtxt<'_>) -> Result<DefId, PlanError> {
+    let definition = callees::library_item(tcx, &sdk_name("View"), rustc_hir::def::DefKind::Struct)?;
+    tcx.adt_def(definition)
+        .non_enum_variant()
+        .ctor_def_id()
+        .ok_or_else(|| PlanError::UnknownCallee(sdk_name("View")))
+}
+
+/// Recover the canonical trait supplying exclusive invocation from the installed primitive facet.
+pub(crate) fn mutable_trait(tcx: TyCtxt<'_>) -> Result<DefId, PlanError> {
+    callees::native_type_item(tcx, &sdk_name("Mutable"))
+}
+
+/// Resolve the exact SDK view for an already checked dynamic callable type.
+pub(crate) fn native_view<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    object: rustc_middle::ty::Ty<'tcx>,
+) -> Result<rustc_middle::ty::Ty<'tcx>, PlanError> {
+    let definition = callees::library_item(tcx, &sdk_name("View"), rustc_hir::def::DefKind::Struct)?;
+    Ok(rustc_middle::ty::Ty::new_adt(
+        tcx,
+        tcx.adt_def(definition),
+        tcx.mk_args(&[object.into()]),
     ))
 }
 
-/// Resolve only the injected trait's object-safe clone slot, independently of source methods with the same spelling.
-pub fn clone_method(tcx: TyCtxt<'_>, signature: &[PlanType]) -> Result<DefId, PlanError> {
-    let object = types::callable_object_type(tcx, signature)?;
-    let rustc_middle::ty::Dynamic(predicates, _) = object.kind() else {
-        return Err(PlanError::UnknownCallee("callable object principal".into()));
-    };
-    let owner = predicates
-        .principal()
-        .ok_or_else(|| PlanError::UnknownCallee("callable object principal".into()))?
-        .skip_binder()
-        .def_id;
-    tcx.associated_item_def_ids(owner)
-        .iter()
-        .copied()
-        .find(|def| tcx.item_name(*def).as_str() == CLONE_ENVIRONMENT)
-        .ok_or_else(|| PlanError::UnknownCallee("private callable clone slot".into()))
+/// Resolve the SDK operation which preserves the erased environment's canonical object type.
+pub(crate) fn clone_method(tcx: TyCtxt<'_>) -> Result<DefId, PlanError> {
+    callees::external(tcx, &sdk_name("clone_view"))
 }
 
 /// Check Clone for erased environments and for reusable callbacks that clone an owned capture on each call.
 pub(crate) fn verify_captures(
     tcx: TyCtxt<'_>,
-    plan: &Plan,
+    plan: &crate::adapter::PlanReader,
     verification: &mut crate::adapter::VerifiedExternals,
 ) -> Result<(), PlanError> {
     let clone = callees::clone_method(tcx)?;
     for function in &plan.functions {
-        if closures::constructor(function).is_none() {
+        let Some((lifted, _)) = closures::constructor(function) else {
             continue;
-        }
+        };
+        let lifted = plan.function(lifted).map_err(|error| PlanError::Invalid {
+            function: function.name.clone(),
+            reason: error.to_string(),
+        })?;
         let erased = matches!(function.return_type, PlanType::Closure(_));
-        for capture in &function.parameters {
+        for (slot, capture) in function.parameters.iter().enumerate() {
             if !(erased
                 || matches!(
-                    closures::capture_transfer(function, &capture.ty),
+                    closures::capture_transfer(function, lifted.as_deref(), slot),
                     closures::CaptureTransfer::Clone
                 ))
             {
@@ -378,182 +326,4 @@ pub(crate) fn verify_captures(
         }
     }
     Ok(())
-}
-
-/// Build one object-safe `fn method(&self) -> Box<dyn Trait>`, optionally with its structural native glue body.
-fn method(name: &str, output: Box<ast::Ty>, body: Option<Box<ast::Expr>>, span: Span) -> Box<ast::AssocItem> {
-    let receiver = ast::Param::from_self(
-        ThinVec::new(),
-        respan(span, ast::SelfKind::Region(None, ast::Mutability::Not)),
-        Ident::new(kw::SelfLower, span),
-    );
-    Box::new(ast::AssocItem {
-        attrs: ThinVec::new(),
-        id: ast::DUMMY_NODE_ID,
-        span,
-        vis: inherited(span),
-        tokens: None,
-        kind: ast::AssocItemKind::Fn(Box::new(ast::Fn {
-            defaultness: ast::Defaultness::Implicit,
-            ident: ident(name, span),
-            generics: ast::Generics::default(),
-            sig: ast::FnSig {
-                header: ast::FnHeader::default(),
-                decl: Box::new(ast::FnDecl {
-                    inputs: thin_vec![receiver],
-                    output: ast::FnRetTy::Ty(output),
-                }),
-                span,
-            },
-            contract: None,
-            define_opaque: None,
-            eii_impls: ThinVec::new(),
-            body: body.map(|body| {
-                Box::new(ast::Block {
-                    stmts: thin_vec![ast::Stmt {
-                        id: ast::DUMMY_NODE_ID,
-                        kind: ast::StmtKind::Expr(body),
-                        span
-                    }],
-                    id: ast::DUMMY_NODE_ID,
-                    rules: ast::BlockCheckMode::Default,
-                    span,
-                    tokens: None,
-                })
-            }),
-        })),
-    })
-}
-
-/// Add a trait implementation with exactly its one generated ABI method.
-fn implementation(
-    path: ast::Path,
-    self_ty: Box<ast::Ty>,
-    generics: ast::Generics,
-    method: Box<ast::AssocItem>,
-    span: Span,
-) -> Box<ast::Item> {
-    item(
-        ast::ItemKind::Impl(ast::Impl {
-            generics,
-            constness: ast::Const::No,
-            of_trait: Some(Box::new(ast::TraitImplHeader {
-                defaultness: ast::Defaultness::Implicit,
-                safety: ast::Safety::Default,
-                polarity: ast::ImplPolarity::Positive,
-                trait_ref: ast::TraitRef {
-                    path,
-                    ref_id: ast::DUMMY_NODE_ID,
-                },
-            })),
-            self_ty,
-            items: thin_vec![method],
-        }),
-        span,
-    )
-}
-
-/// Publish callable ABI types while leaving implementation items under ordinary inherited visibility.
-fn item(kind: ast::ItemKind, span: Span) -> Box<ast::Item> {
-    let visibility = if matches!(kind, ast::ItemKind::Trait(_) | ast::ItemKind::TyAlias(_)) {
-        ast::Visibility {
-            kind: ast::VisibilityKind::Public,
-            span,
-            tokens: None,
-        }
-    } else {
-        inherited(span)
-    };
-    Box::new(ast::Item {
-        attrs: ThinVec::new(),
-        id: ast::DUMMY_NODE_ID,
-        span,
-        vis: visibility,
-        kind,
-        tokens: None,
-    })
-}
-
-/// Use inherited visibility for private ABI declarations and trait implementation slots.
-fn inherited(span: Span) -> ast::Visibility {
-    ast::Visibility {
-        kind: ast::VisibilityKind::Inherited,
-        span,
-        tokens: None,
-    }
-}
-
-/// Root standard names absolutely; private ABI and generic names stay in the generated crate's namespace.
-fn path(names: &[&str], span: Span) -> ast::Path {
-    let mut segments = ThinVec::new();
-    if names.first() == Some(&"std") {
-        segments.push(ast::PathSegment::path_root(span));
-    }
-    for name in names {
-        segments.push(ast::PathSegment::from_ident(ident(name, span)));
-    }
-    ast::Path {
-        span,
-        segments,
-        tokens: None,
-    }
-}
-
-/// Name a native type structurally without parsing source.
-fn path_ty(path: ast::Path, span: Span) -> Box<ast::Ty> {
-    Box::new(ast::Ty {
-        id: ast::DUMMY_NODE_ID,
-        kind: ast::TyKind::Path(None, path),
-        span,
-        tokens: None,
-    })
-}
-
-/// Wrap the object in the standard owned box, keeping MIR's builtin dereference representation.
-fn boxed(ty: Box<ast::Ty>, span: Span) -> Box<ast::Ty> {
-    let mut path = declarations::boxed_path(span);
-    if let Some(segment) = path.segments.last_mut() {
-        segment.args = Some(Box::new(ast::GenericArgs::AngleBracketed(ast::AngleBracketedArgs {
-            span,
-            args: thin_vec![ast::AngleBracketedArg::Arg(ast::GenericArg::Type(ty))],
-        })));
-    }
-    path_ty(path, span)
-}
-
-/// Allocate an AST expression for native cloning glue.
-fn expression(kind: ast::ExprKind, span: Span) -> Box<ast::Expr> {
-    Box::new(ast::Expr {
-        id: ast::DUMMY_NODE_ID,
-        kind,
-        span,
-        attrs: ThinVec::new(),
-        tokens: None,
-    })
-}
-
-/// Read the private glue method's receiver.
-fn local(name: &str, span: Span) -> Box<ast::Expr> {
-    expression(ast::ExprKind::Path(None, path(&[name], span)), span)
-}
-
-/// Invoke a concrete or dyn receiver method through rustc's ordinary resolution.
-fn method_call(receiver: Box<ast::Expr>, name: &str, span: Span) -> Box<ast::Expr> {
-    expression(
-        ast::ExprKind::MethodCall(Box::new(ast::MethodCall {
-            seg: ast::PathSegment::from_ident(ident(name, span)),
-            receiver,
-            args: ThinVec::new(),
-            span,
-        })),
-        span,
-    )
-}
-
-/// Construct the standard box constructor call with one cloned concrete environment.
-fn call(path: ast::Path, args: ThinVec<Box<ast::Expr>>, span: Span) -> Box<ast::Expr> {
-    expression(
-        ast::ExprKind::Call(expression(ast::ExprKind::Path(None, path), span), args),
-        span,
-    )
 }

@@ -116,9 +116,9 @@ pub const static_storage_references: FrozenList[CapabilityReference] = [
     CapabilityReference(label="Release 0.2", path="../../release_notes/0_2.md"),
 ]
 pub const first_class_functions_forms: FrozenList[str] = [
-    "handler: Callable[int, str] = label",
+    "handler: Callable[(int) -> str] = label",
     "callbacks = [on_success, on_error]",
-    "Mapper with Callable1[int, str]",
+    "Mapper with Callable[(int) -> str]",
 ]
 pub const first_class_functions_references: FrozenList[CapabilityReference] = [
     CapabilityReference(label="Functions and calls", path="functions.md"),

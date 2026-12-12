@@ -7,7 +7,7 @@
 //! marked, and a function type cannot mark one. A parameter of an imported Rust type is handed over whole and is not
 //! marked either.
 
-use crate::ast::{Param, ParamKind, Span, Spanned, Type};
+use crate::ast::{Param, Span, Spanned, Type};
 use crate::diagnostics::errors;
 use crate::symbols::{ResolvedType, SymbolKind};
 
@@ -27,7 +27,7 @@ fn is_copied_scalar(ty: &ResolvedType) -> bool {
 /// [`TypeChecker::def_param_shows_changes_to_caller`] adds the Rust-import check.
 pub(crate) fn def_param_is_marked(param: &Param, resolved: &ResolvedType) -> bool {
     param.is_mut
-        && param.kind == ParamKind::Normal
+        && param.kind.is_fixed()
         && !is_copied_scalar(resolved)
         && !matches!(resolved, ResolvedType::RustPath(_))
 }
@@ -42,7 +42,7 @@ impl TypeChecker {
     pub(super) fn def_param_shows_changes_to_caller(&self, param: &Param, resolved: &ResolvedType) -> bool {
         if let Some(contract) = self.explicit_input_contract(&param.ty.node, resolved) {
             return param.is_mut
-                && param.kind == ParamKind::Normal
+                && param.kind.is_fixed()
                 && contract.mode == incan_lang::lang::types::ownership::OwnershipMode::BorrowedMut;
         }
         // A shared borrow never shows changes to its caller, in either spelling: it is read-only in the body.
@@ -70,7 +70,7 @@ impl TypeChecker {
     /// is keyed by the parameter's span and name, because a check also records the parameters of the imported source
     /// modules it collects, whose spans number from the start of their own files.
     pub(super) fn record_mut_param_marker(&mut self, param: &Param, span: Span, resolved: &ResolvedType) {
-        if param.is_mut && param.kind == ParamKind::Normal {
+        if param.is_mut && param.kind.is_fixed() {
             let marked = self.def_param_shows_changes_to_caller(param, resolved);
             self.type_info
                 .declarations
@@ -88,7 +88,12 @@ impl TypeChecker {
         match &ty.node {
             Type::Function(params, ret) => {
                 for param in params {
-                    if let Type::MutParam(inner) = &param.node {
+                    let marked_type = match &param.node {
+                        Type::MutParam(inner) => Some(inner.as_ref()),
+                        Type::SignatureParameter(parameter) if parameter.is_mut => Some(&parameter.ty),
+                        _ => None,
+                    };
+                    if let Some(inner) = marked_type {
                         let resolved =
                             self.expand_type_aliases(crate::symbols::resolve_type(&inner.node, &self.symbols));
                         if is_copied_scalar(&resolved)
@@ -102,12 +107,15 @@ impl TypeChecker {
                 }
                 self.refuse_marked_copied_scalars(ret);
             }
+            Type::SignatureParameter(parameter) => self.refuse_marked_copied_scalars(&parameter.ty),
             Type::Generic(_, args) | Type::DottedGeneric(_, args) | Type::Tuple(args) => {
                 for arg in args {
                     self.refuse_marked_copied_scalars(arg);
                 }
             }
-            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => self.refuse_marked_copied_scalars(inner),
+            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) | Type::AsyncFunction(inner) => {
+                self.refuse_marked_copied_scalars(inner)
+            }
             _ => {}
         }
     }

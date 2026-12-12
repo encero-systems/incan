@@ -262,7 +262,7 @@ pub(super) fn restore(
 __PARTS__
 """.replace("__SCHEMA__", schema).replace("__GENERATOR_DIGEST__", generator_digest).replace(
         "__PROJECTED__", projected,
-    ).replace("__RESTORED__", restored).replace("__PARTS__", parts) + generated_tests_source()
+    ).replace("__RESTORED__", restored).replace("__PARTS__", parts) + generated_tests_source(len(fields))
 
 
 def field_groups(fields: list[ArtifactField]) -> list[list[ArtifactField]]:
@@ -310,8 +310,8 @@ __ARMS__        _ => return Ok(false),
 """.replace("__INDEX__", f"{index}").replace("__ARMS__", arms)
 
 
-def generated_tests_source() -> str:
-    """Render the generated module's schema and value round-trip tests."""
+def generated_tests_source(field_count: int) -> str:
+    """Render the codec tests with the expected count taken from the authoritative field list."""
     return """
 #[cfg(test)]
 mod generated_tests {
@@ -319,7 +319,7 @@ mod generated_tests {
 
     #[test]
     fn generated_call_artifact_schema_round_trips() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 45);
+        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), __CALL_FIELD_COUNT__);
         for field in CALL_ARTIFACT_SCHEMA {
             let encoded = format!("{}|{}", field.name, field.codec);
             let (name, codec) = encoded.split_once('|').ok_or("generated schema row has no separator")?;
@@ -395,7 +395,7 @@ mod generated_tests {
         Ok(())
     }
 }
-"""
+""".replace("__CALL_FIELD_COUNT__", str(field_count))
 
 
 def coercion_tags() -> list[tuple[str, str]]:

@@ -6,8 +6,10 @@ use incan_lang::lang::surface::{dict_methods::DictMethodId, list_methods::ListMe
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::SymbolOrigin;
 
+use super::retained_results::RetainedResult;
 use super::{
-    Access, Builder, Event, Expr, Path, ResolvedType, Root, SemanticSourceTargetKind, Span, Spanned, Unavailable,
+    Access, Builder, Event, Expr, LoanId, Path, ResolvedType, Root, SemanticSourceTargetKind, Span, Spanned,
+    Unavailable,
 };
 use crate::ast::{CallArg, DictEntry, ListEntry};
 
@@ -196,8 +198,8 @@ impl Builder<'_> {
         match &value.node {
             Expr::Paren(inner) => self.stored_value(inner, destination, incoming),
             Expr::Tuple(items) => self.stored_tuple(items, ty, value.span, incoming),
-            Expr::List(entries) => self.stored_list(entries, ty, value.span, incoming),
-            Expr::Dict(entries) => self.stored_dictionary(entries, ty, value.span, incoming),
+            Expr::List(entries) => self.stored_list(entries, ty, value.span, incoming, None),
+            Expr::Dict(entries) => self.stored_dictionary(entries, ty, value.span, incoming, None),
             Expr::Set(items) => {
                 let [element] = collection_arguments(ty, CollectionTypeId::Set, value.span)? else {
                     return Err(missing_components(value.span));
@@ -208,6 +210,47 @@ impl Builder<'_> {
             }
             _ => self.access_stored_value(value, ty, incoming),
         }
+    }
+
+    /// Retain the loans of closure literals supplied to a checked collection slot on a fresh local.
+    pub(super) fn stored_callable_collection(
+        &mut self,
+        value: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<RetainedResult, Unavailable> {
+        let ty = self
+            .checker
+            .type_info
+            .expr_type(value.span)
+            .ok_or_else(|| missing_components(value.span))?;
+        let mut loans = Vec::new();
+        let incoming = match &value.node {
+            Expr::List(entries) => self.stored_list(entries, ty, value.span, incoming, Some(&mut loans))?,
+            Expr::Dict(entries) => self.stored_dictionary(entries, ty, value.span, incoming, Some(&mut loans))?,
+            _ => return Err(missing_components(value.span)),
+        };
+        Ok(RetainedResult { incoming, loans })
+    }
+
+    /// Evaluate one slot in order. A checked collection owner gets the literal's capture dependencies alongside its
+    /// value.
+    fn stored_collection_element(
+        &mut self,
+        value: &Spanned<Expr>,
+        element: &ResolvedType,
+        incoming: Vec<usize>,
+        loans: Option<&mut Vec<LoanId>>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let literal = super::super::builtins::view_call(value);
+        if let Some(loans) = loans
+            && element.stored_callable_signature().is_some()
+            && matches!(literal.node, Expr::Closure(..))
+        {
+            let captured = self.inline_closure_input(literal, incoming)?;
+            loans.extend(captured.loans);
+            return Ok(captured.incoming);
+        }
+        self.stored_value(value, element, incoming)
     }
 
     /// A compiler-selected Option or Result constructor stores the value in its selected payload slot.
@@ -317,13 +360,16 @@ impl Builder<'_> {
         ty: &ResolvedType,
         span: Span,
         mut incoming: Vec<usize>,
+        mut loans: Option<&mut Vec<LoanId>>,
     ) -> Result<Vec<usize>, Unavailable> {
         let [element] = collection_arguments(ty, CollectionTypeId::List, span)? else {
             return Err(missing_components(span));
         };
         for entry in entries {
             incoming = match entry {
-                ListEntry::Element(value) => self.stored_value(value, element, incoming)?,
+                ListEntry::Element(value) => {
+                    self.stored_collection_element(value, element, incoming, loans.as_deref_mut())?
+                }
                 ListEntry::Spread(value) => self.expression(value, incoming, false)?,
             };
         }
@@ -337,6 +383,7 @@ impl Builder<'_> {
         ty: &ResolvedType,
         span: Span,
         mut incoming: Vec<usize>,
+        mut loans: Option<&mut Vec<LoanId>>,
     ) -> Result<Vec<usize>, Unavailable> {
         let [key, value] = collection_arguments(ty, CollectionTypeId::Dict, span)? else {
             return Err(missing_components(span));
@@ -345,7 +392,7 @@ impl Builder<'_> {
             incoming = match entry {
                 DictEntry::Pair(key_expr, value_expr) => {
                     let incoming = self.stored_value(key_expr, key, incoming)?;
-                    self.stored_value(value_expr, value, incoming)?
+                    self.stored_collection_element(value_expr, value, incoming, loans.as_deref_mut())?
                 }
                 DictEntry::Spread(other) => self.expression(other, incoming, false)?,
             };

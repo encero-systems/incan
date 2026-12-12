@@ -345,6 +345,7 @@ mod tests {
             module: "domain".into(),
             interface: bytes.to_vec(),
             identity_proof: Vec::new(),
+            stored_callable_evidence: Vec::new(),
             body_ir: vec![0],
             lowering_inputs: Vec::new(),
             package_roots: Vec::new(),

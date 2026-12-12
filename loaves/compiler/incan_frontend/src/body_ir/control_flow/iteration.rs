@@ -427,6 +427,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 .first()
                 .and_then(bir::ArgumentElement::as_one)
                 .is_some_and(|receiver| self.method_changes_item(receiver, statement.span, item)),
+            bir::StatementKind::Call {
+                callee: bir::Callee::Function(bir::CallableTarget::Local(target)),
+                ..
+            } => target.operand.place.local_id() == Some(item) && target.operand.fact == bir::OwnershipFact::MutBorrow,
             bir::StatementKind::Assign { place, rvalue } => {
                 (!place.projection.is_empty() && place.local_id() == Some(item))
                     || self.rvalue_changes_item_in_place(rvalue, item)

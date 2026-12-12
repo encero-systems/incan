@@ -177,12 +177,16 @@ enum Scalar {
     BorrowingClosureRef(Vec<Scalar>),
     ExclusiveClosure(Vec<Scalar>),
     ExclusiveClosureRef(Vec<Scalar>),
+    LendingClosure(Vec<Scalar>),
+    LendingClosureRef(Vec<Scalar>),
     Future(Vec<Scalar>),
 }
 
 /// Comparison mirror of scalar and tuple leaves; the public plan remains Incan-authored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Leaf {
+    Closure(Vec<Scalar>),
+    ExclusiveClosure(Vec<Scalar>),
     /// One exact shared-reference carrier, never an owned copy of its referent.
     Reference(Vec<Scalar>),
     FunctionPointer(Vec<Scalar>),
@@ -243,6 +247,8 @@ impl Leaf {
                 Leaf::FrozenCollection(name.clone(), elements.iter().map(scalar).collect())
             }
             ListLeaf::FunctionPointer(signature) => Leaf::FunctionPointer(signature.iter().map(scalar).collect()),
+            ListLeaf::Closure(signature) => Leaf::Closure(signature.iter().map(scalar).collect()),
+            ListLeaf::ExclusiveClosure(signature) => Leaf::ExclusiveClosure(signature.iter().map(scalar).collect()),
             ListLeaf::TypeToken(represented) => Leaf::TypeToken(represented.iter().map(scalar).collect()),
             ListLeaf::List(elements, depth) => Leaf::List(elements.iter().map(Leaf::of).collect(), *depth),
             ListLeaf::Dict(elements) => Leaf::Dict(elements.iter().map(Leaf::of).collect()),
@@ -366,6 +372,8 @@ fn scalar(ty: &PlanType) -> Scalar {
         PlanType::BorrowingClosureRef(signature) => Scalar::BorrowingClosureRef(signature.iter().map(scalar).collect()),
         PlanType::ExclusiveClosure(signature) => Scalar::ExclusiveClosure(signature.iter().map(scalar).collect()),
         PlanType::ExclusiveClosureRef(signature) => Scalar::ExclusiveClosureRef(signature.iter().map(scalar).collect()),
+        PlanType::LendingClosure(signature) => Scalar::LendingClosure(signature.iter().map(scalar).collect()),
+        PlanType::LendingClosureRef(signature) => Scalar::LendingClosureRef(signature.iter().map(scalar).collect()),
         PlanType::FunctionItem(name, signature) => {
             Scalar::FunctionItem(name.clone(), signature.iter().map(scalar).collect())
         }

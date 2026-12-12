@@ -372,6 +372,11 @@ impl PlanReader {
         Ok(inputs)
     }
 
+    /// The active plan, for the decisions that must be made before the session's first query.
+    pub(super) fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
     /// Return the unconsumed Plan when macro selection defers compilation before expansion.
     pub(super) fn into_plan(self) -> Plan {
         self.plan
@@ -390,7 +395,7 @@ impl PlanReader {
     }
 
     /// Borrow the active signature while keeping executable lifetime independent of its metadata.
-    pub(super) fn function(&self, name: &str) -> Result<Option<FunctionSlot>, DriverError> {
+    pub(crate) fn function(&self, name: &str) -> Result<Option<FunctionSlot>, DriverError> {
         let Some(&position) = self.by_name.get(name) else {
             return Ok(None);
         };

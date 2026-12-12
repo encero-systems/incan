@@ -241,7 +241,16 @@ pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal
         Some(MirKind::GeneratorConstructor) => crate::captured_generators::constructor(tcx, def, function),
         Some(MirKind::Coroutine) => crate::coroutines::body(tcx, def, function),
         Some(MirKind::GeneratorCallback) => crate::captured_generators::callback(tcx, def, function),
-        Some(MirKind::ClosureCallback) => crate::closures::callback(tcx, def, function),
+        Some(MirKind::ClosureCallback) => {
+            let lifted = match crate::closures::constructor(function)
+                .map(|(name, _)| plan.function(name))
+                .transpose()
+            {
+                Ok(lifted) => lifted.flatten(),
+                Err(error) => tcx.dcx().fatal(error.to_string()),
+            };
+            crate::closures::callback(tcx, def, function, lifted.as_deref())
+        }
         None => {
             drop(read);
             return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);

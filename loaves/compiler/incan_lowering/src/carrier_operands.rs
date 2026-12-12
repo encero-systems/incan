@@ -187,6 +187,9 @@ pub fn boundary_plan_operand(
     }
     match target {
         PlanType::Closure(signature) => return owned_callable_value(builder, value, signature, span),
+        PlanType::ExclusiveClosure(signature) => {
+            return crate::callable_values::callable_view_value(builder, value, signature, true, span);
+        }
         PlanType::FunctionPointer(_) => {
             // An item whose frame lends slices reaches a vector-lending pointer through its forwarder.
             let value = vector_input_item(builder, value, target, span)?;
