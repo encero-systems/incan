@@ -92,9 +92,15 @@ pub(super) fn lower_provider_call(
     // ---- Native call and typed denial ----
     builder.select(invoke);
     drop_owned(builder, reason.local, span);
+    // The checked provider identity selects the same body as the retained local source call.
+    let direct_call_id = builder
+        .program
+        .body_indices
+        .unique(&plan.operation)
+        .map(|index| module.bodies[index].direct_call_id.clone());
     let target = NamedCallableTarget {
         name: plan.operation.declaration_name.clone(),
-        direct_call_id: None,
+        direct_call_id,
         builtin: None,
         type_args: Vec::new(),
         binding: ArgumentBinding::resolved_positional(arguments.len()),
