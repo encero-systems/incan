@@ -48,7 +48,7 @@ pub fn declared_nominal_names(program: &Program) -> HashSet<String> {
 }
 
 /// Return the nominal name and type arguments of a named or applied non-union type.
-fn nominal_parts(ty: &ResolvedType) -> Option<(&str, &[ResolvedType])> {
+pub(super) fn nominal_parts(ty: &ResolvedType) -> Option<(&str, &[ResolvedType])> {
     match ty {
         ResolvedType::Named(name) => Some((name.as_str(), &[])),
         ResolvedType::Generic(name, args) if name != UNION_TYPE_NAME => Some((name.as_str(), args.as_slice())),
