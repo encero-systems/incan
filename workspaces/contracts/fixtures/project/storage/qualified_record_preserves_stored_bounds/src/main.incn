@@ -1,0 +1,17 @@
+# behavior: A qualified database Record derive inherits the stored bounds needed by describe_record
+# cli-commands:
+#   run src/main.incn --profile release
+# expect-stdout:
+#   described
+
+from std import db
+from std.primitives.crumb import Budget, CrumbError
+
+@derive(db.Record)
+pub model Row:
+    pub value: int
+
+def main() -> Result[None, CrumbError]:
+    _ = db.describe_record[Row](Budget.create(1024, 1024, 8)?)?
+    println("described")
+    return Ok(None)
