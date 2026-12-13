@@ -127,6 +127,7 @@ pub(crate) fn mixed_dependency_declarations(
     .map_err(|error| error.render_human())?;
     let written = mixed_declarations(
         &modules,
+        session.loaves(),
         name,
         (unit.kind == incan_driver::unit::UnitKind::Library).then_some(unit.package.as_str()),
     )?;
@@ -141,6 +142,7 @@ pub(crate) fn mixed_dependency_declarations(
 /// emitter consumes this plan header before Rust expansion, and native compilation binds the full plan to it.
 pub(crate) fn mixed_declarations(
     modules: &[ParsedModule],
+    loaves: &std::sync::Arc<incan_frontend::loaf_index::LoafIndex>,
     rust_crate: &str,
     package: Option<&str>,
 ) -> Result<MixedWrittenDeclarations, String> {
@@ -156,6 +158,7 @@ pub(crate) fn mixed_declarations(
     let mut unsettled = Vec::new();
     for module in modules {
         let mut checker = TypeChecker::new();
+        checker.set_loaves(std::sync::Arc::clone(loaves));
         checker.set_current_module_path(Some(module.path_segments.clone()));
         checker.set_current_package_identity(package.map(str::to_owned));
         checker.collect_written_declarations(&module.ast);
@@ -204,7 +207,7 @@ pub(crate) fn mixed_declarations(
                     path: format!("crate::{}", function.name),
                 });
             }
-            let dependency = inferred_callback_dependency(module, function, rust_crate);
+            let dependency = inferred_callback_dependency(module, function, &header.return_type, rust_crate);
             functions.push(mixed_function(
                 module,
                 function,
@@ -319,12 +322,14 @@ fn mixed_source_span(
 fn inferred_callback_dependency(
     module: &ParsedModule,
     function: &incan_frontend::ast::FunctionDecl,
+    result: &incan_frontend::symbols::ResolvedType,
     rust_crate: &str,
 ) -> Option<String> {
-    use incan_frontend::ast::{Expr, Type};
+    use incan_frontend::ast::Expr;
     use incan_frontend::ast_walk::any_expr_in_body;
+    use incan_frontend::symbols::ResolvedType;
 
-    if !matches!(function.return_type.node, Type::Function(..))
+    if !(matches!(result, ResolvedType::Function(..)) || result.stored_callable_signature().is_some())
         || !any_expr_in_body(&function.body, |expression| matches!(expression, Expr::Closure(..)))
     {
         return None;

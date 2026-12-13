@@ -441,6 +441,11 @@ impl CollectedAttempt {
         &self.modules
     }
 
+    /// Lend the admitted Loaves that own the written signatures' imported types.
+    pub(in crate::frontend) fn loaves(&self) -> &std::sync::Arc<incan_frontend::loaf_index::LoafIndex> {
+        self.session.loaves()
+    }
+
     /// Admit the local crate's now resolved native declarations before the first body is checked.
     pub(in crate::frontend) fn bind_local_headers(mut self, rust: &RustFactsSetup) -> Self {
         if let Some(headers) = &rust.local_headers {
