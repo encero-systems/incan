@@ -287,6 +287,8 @@ impl TypeChecker {
                 .module_declaration_identity(&func.name, SemanticSourceTargetKind::Function, decl_span);
         let body_return_type = self.returned_value_type(&function_identity, &return_type);
         self.symbols.set_return_type(body_return_type.clone());
+        self.symbols
+            .set_return_display(self.alias_surface_type_name(&func.return_type.node));
 
         // Set error type for ? checking: the value type, so a view carried in the error compares as its value.
         self.current_return_error_type = body_return_type.result_err_type().cloned();
@@ -351,6 +353,8 @@ impl TypeChecker {
             |identity| self.returned_value_type(identity, &binding.return_type),
         );
         self.symbols.set_return_type(body_return_type.clone());
+        self.symbols
+            .set_return_display(self.alias_surface_type_name(&func.return_type.node));
         self.current_return_error_type = body_return_type.result_err_type().cloned();
         let previous_c_abi_raw_call_owner =
             self.current_c_abi_raw_call_owner

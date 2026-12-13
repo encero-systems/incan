@@ -604,9 +604,12 @@ impl TypeChecker {
                 && !self.types_compatible(&value_ty, &ann_ty)
                 && !self.record_validated_newtype_coercion_if_possible(&value_ty, &ann_ty, assign.value.span)
             {
+                let expected_display = self
+                    .alias_surface_type_name(&ty_ann.node)
+                    .unwrap_or_else(|| self.diagnostic_type(&ann_ty));
                 self.errors.push(errors::assignment_type_mismatch(
                     &assign.name,
-                    &self.diagnostic_type(&ann_ty),
+                    &expected_display,
                     &self.diagnostic_type(&value_ty),
                     assign.value.span,
                 ));

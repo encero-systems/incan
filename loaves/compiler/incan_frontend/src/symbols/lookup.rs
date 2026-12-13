@@ -523,4 +523,21 @@ impl SymbolTable {
     pub fn set_return_type(&mut self, ty: ResolvedType) {
         self.scopes[self.current_scope].return_type = Some(ty);
     }
+
+    /// Keep the current function scope's authored alias spelling of its return type for diagnostics.
+    pub fn set_return_display(&mut self, display: Option<String>) {
+        self.scopes[self.current_scope].return_display = display;
+    }
+
+    /// The authored alias spelling of the return type that [`Self::current_return_type`] reads, if it has one.
+    pub fn current_return_display(&self) -> Option<&str> {
+        let mut scope_idx = self.current_scope;
+        loop {
+            let scope = &self.scopes[scope_idx];
+            if matches!(scope.kind, ScopeKind::Function | ScopeKind::Method { .. }) {
+                return scope.return_display.as_deref();
+            }
+            scope_idx = scope.parent?;
+        }
+    }
 }
