@@ -464,6 +464,8 @@ impl TypeChecker {
             YieldContext::Disallowed
         };
         self.symbols.set_return_type(effective_return_type);
+        self.symbols
+            .set_return_display(self.alias_surface_type_name(&method.return_type.node));
         yield_context
     }
 }
