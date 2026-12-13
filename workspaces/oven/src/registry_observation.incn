@@ -1,12 +1,18 @@
 """Home-owned monotonic observation of authenticated RFC 125 registry audit logs."""
 
 from std.fs import Path
-from pub::incan_platform.store import Snapshot, begin, commit, get, put
+from pub::incan_platform.store import PublicationOrder, Snapshot, SnapshotAdmission, begin, get, put
+from bakery import evict_artifact_members
+from files import read
 from home_paths import installation_catalog
+from lock_format import OvenLock
+from registry_audit_selection import LockedRegistryAudit, audit_locked_registries
 from registry_audit_wire import VerifiedAudit, verify_audit_document
 from registry_checkpoint import Checkpoint, DEFAULT_MAX_AGE_SECONDS
+from registry_configuration import RegistryConfiguration
+from registry_revocation import revoked_asset_units
 from registry_trust import Root
-from store_path_conversion import claim, snapshot
+from store_path_conversion import claim, snapshot, store_path
 from pub::incan_platform.error_text import store_result
 
 const AUDIT_OBSERVATION: str = "incan.oven.registry-audit-observation/1"
@@ -27,33 +33,51 @@ pub def retain_audit(
     root: Root,
     text: str,
     now: int,
-    max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
+    max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS, online: bool = true,
 ) -> Result[VerifiedAudit, str]:
     """
-    Admit one online read and advance the home observation.
+    Admit one signed read and advance the home observation.
 
     1. Claim the pinned identity and open its latest durable snapshot inside that claim.
     2. Verify the observed and proposed snapshots before comparing their lengths, timestamps and prefix.
-    3. Save the exact verified response in one Bakery transaction while still holding the claim.
+    3. Save the exact verified response and evict newly revoked units in the same Bakery transaction.
     """
     # 1. Another reader may have advanced the observation while this reader fetched its response.
     key = observation_key(root)
     held = store_result(claim(store, key))?
-    view = store_result(snapshot(store))?
+    mut admission = SnapshotAdmission.for_store(store_path(store))
+    view = store_result(admission.open())?
 
     # 2. A cached response must authenticate. An absent record is the only first observation.
     previous = observed_text(view, key)?
     mut checkpoint: Option[Checkpoint] = None
     if let Some(saved) = previous:
         if saved == text:
-            return verify_audit_document(root, text, None, now, max_age_seconds=max_age_seconds)
+            return verify_audit_document(root, text, None, now, online=online, max_age_seconds=max_age_seconds)
         verified = verify_audit_document(root, saved, None, now, online=false)?
         checkpoint = Some(verified.checkpoint)
-    checked = verify_audit_document(root, text, checkpoint, now, max_age_seconds=max_age_seconds)?
+    checked = verify_audit_document(root, text, checkpoint, now, online=online, max_age_seconds=max_age_seconds)?
 
-    # 3. Publication sees the same snapshot that supplied the rollback and prefix facts.
-    store_result(commit(put(begin(view), key, text.encode("utf-8"))))?
+    # 3. Keep the claim while publication orders the accepted head and its evictions against unit publication.
+    after = match checkpoint:
+        Some(saved) => saved.length
+        None => 0
+    units = revoked_asset_units(checked.assets, checked.revocations, after)
+    mut order = store_result(PublicationOrder.acquire(admission))?
+    current = store_result(order.home())?
+    mut transaction = put(begin(current), key, text.encode("utf-8"))
+    for unit in sorted(units.keys()):
+        transaction = evict_artifact_members(current, transaction, unit, units[unit])?
+    _ = store_result(order.commit([transaction]))?
     return Ok(checked)
+
+
+pub def observe_mirror(
+    store: Path, registry: RegistryConfiguration, root: Path, now: int,
+) -> Result[VerifiedAudit, str]:
+    """Admit an operator-selected offline feed with the same rollback rule as online observations."""
+    text = read(root.joinpath("audit/v1.json"))?
+    return retain_audit(store, registry.root, text, now, max_age_seconds=registry.max_age_seconds, online=false)
 
 
 pub def offline_registry_audit(root: Root, now: int) -> Result[VerifiedAudit, str]:
@@ -63,10 +87,42 @@ pub def offline_registry_audit(root: Root, now: int) -> Result[VerifiedAudit, st
 
 pub def retained_audit(store: Path, root: Root, now: int) -> Result[VerifiedAudit, str]:
     """Read one immutable Bakery snapshot and reverify its signed response and log."""
-    view = store_result(snapshot(store))?
+    return audit_from_snapshot(store_result(snapshot(store))?, root, now)
+
+
+def audit_from_snapshot(view: Snapshot, root: Root, now: int) -> Result[VerifiedAudit, str]:
+    """Reverify one cached feed under its operator-pinned root from a selected snapshot."""
     match observed_text(view, observation_key(root))?:
         Some(text) => return verify_audit_document(root, text, None, now, online=false)
         None => return Err("no authenticated audit document has been observed for this registry")
+
+
+pub def audit_observed_lock(
+    store: Path, lock: OvenLock, registries: list[RegistryConfiguration], now: int,
+) -> Result[LockedRegistryAudit, str]:
+    """
+    Check the exact package registry identities recorded in a lock against the home's retained feeds.
+
+    1. Select the operator's root for each recorded registry.
+    2. Reverify those observations and apply them to the lock once.
+    """
+    # 1. Registry aliases and endpoint locations do not change the recorded authority.
+    roots = {f"sha256:{entry.root.registry}": entry for entry in registries}
+    identities = set([entry.registry for entry in lock.loaves if entry.origin == "registry"])
+
+    # 2. Use one snapshot for the lock's full set of registry observations.
+    mut feeds: list[VerifiedAudit] = []
+    if len(identities) > 0:
+        view = store_result(snapshot(store))?
+        for identity in sorted([name for name in identities]):
+            match roots.get(identity):
+                None => return Err(f"no configured root for locked registry {identity}")
+                Some(registry) =>
+                    observed = match registry.mirror:
+                        Some(root) => observe_mirror(store, registry, root, now)
+                        None => audit_from_snapshot(view, registry.root, now)
+                    feeds.append(observed.map_err((reason) => f"{identity}: {reason}")?)
+    return audit_locked_registries(lock, feeds)
 
 
 def observed_text(view: Snapshot, key: str) -> Result[Option[str], str]:

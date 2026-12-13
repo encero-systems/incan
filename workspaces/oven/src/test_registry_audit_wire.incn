@@ -1,18 +1,27 @@
 """Signed RFC 125 audit documents from independent fixture keys."""
 
 from std.encoding.base64 import b64decode, b64encode
-from std.encoding.hex import unhexlify
+from std.encoding.hex import hexlify, unhexlify
+from std.hash import sha256
+from rust::std::process import Command
+from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
-from files import json_text, parse_json, read, write
+from bakery import claim, find, lookup, seal, staging
+from dependency_commands import DependencyRequest, DependencyVerb, plan_registry_change
+from dependency_plans import ManifestChange
+from files import json_text, parse_json, read, read_bytes, write
 from json_fields import required_items, required_text
 from lock_format import LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity, read_lock, write_lock
 from registry_advisory import audit_advisories
 from registry_audit_selection import LockedRegistryAudit, NO_REGISTRY_ORIGIN, audit_json, audit_locked_registries, audit_text
 from registry_audit_wire import VerifiedAudit, verify_audit_document
-from registry_configuration import read_registries
-from registry_observation import retain_audit, retained_audit
-from registry_trust import Key, KeyKind, Root, pin
+from registry_configuration import RegistryConfiguration, read_registries
+from registry_dependency_selection import RegistryDependencySelection
+from registry_index import mirror_index_rows, published_index_versions
+from registry_observation import audit_observed_lock, retain_audit, retained_audit
+from registry_units import RegistryUnit
+from registry_trust import Key, KeyKind, Root, Signature, StatementKind, delegation_payload, pin, statement_payload
 from scratch import scratch_directory
 from trust_policy import PUBLISHER, read_policy
 from error_text import encoding_result, json_result
@@ -25,6 +34,9 @@ const STALE_NOW: int = 1795996951
 const BASE: str = "https://audit-fixture.invalid"
 const PRODUCER_REGISTRY: str = "d8bf0d2a919381bc2b2cffc2cac9df0b0c611c794f798f80e582bef9c116a88e"
 const PRODUCER_NOW: int = 1795417576
+# Producer commit bd0722c2cbc9daea0dd5b26b3d63c3adb253004b, tests/fixtures/signed-feed.
+const PRODUCER_INDEX_SHA256: str = "8db5152c7e1a8c725deaa6ab720f73b96efa410fafd2e1c10744f44c30ca14ab"
+const PRODUCER_STATEMENT_SHA256: str = "1e4c4e022284895c89eea00d6cd915315dc68e1aae598ea2c9dd2a61704e0ea4"
 
 
 pub def test_the_complete_signed_log_controls_a_locked_version() -> Result[None, str]:
@@ -250,6 +262,8 @@ pub def test_producer_signed_feed_retains_only_authenticated_advances() -> Resul
     assert audit_advisories("crates-io/widget", "1.0.1", advanced.advisories).is_ok()
     assert audit_advisories("crates-io/gadget", "2.0.1", advanced.advisories).is_ok()
 
+    prove_producer_index(advanced, earlier)?
+
     # 3. The changed-head fixture retains the original signature, so signature verification refuses it.
     for response, expected in [
         ("earlier/v1", "rolls back the observed log length"),
@@ -264,6 +278,31 @@ pub def test_producer_signed_feed_retains_only_authenticated_advances() -> Resul
         assert retained.checkpoint.head == advanced.checkpoint.head, response
         assert retained.checkpoint.length == advanced.checkpoint.length, response
         assert retained.checkpoint.timestamp == advanced.checkpoint.timestamp, response
+    return Ok(None)
+
+
+def prove_producer_index(advanced: VerifiedAudit, earlier: VerifiedAudit) -> Result[None, str]:
+    """Pass the producer's exact signed bytes to the add and update planner below the provider read."""
+    place = Path("tests/fixtures/registry-audit/loaves-pub/index/crates-io")
+    index = read_bytes(place.joinpath("widget"))?
+    statement = read(place.joinpath("widget.statement"))?
+    assert digest(index) == PRODUCER_INDEX_SHA256
+    assert digest(statement.encode("utf-8")) == PRODUCER_STATEMENT_SHA256
+    versions = published_index_versions(advanced, "crates-io/widget", index, statement)?
+    assert [entry.version for entry in versions] == ["1.0.0"]
+    assert published_index_versions(earlier, "crates-io/widget", index, statement).is_err()
+    assert published_index_versions(advanced, "crates-io/gadget", index, statement).is_err()
+    assert published_index_versions(advanced, "crates-io/widget", b"changed index", statement).is_err()
+
+    original = "[project]\nname = \"consumer\"\nversion = \"0.1.0\"\n"
+    add = DependencyRequest(verb=DependencyVerb.Add, name="crates-io/widget")
+    added = plan_registry_change(add, original, "loaf.toml", versions)?
+    assert added.report == ["added crates-io/widget, version = \"1.0.0\""]
+    previous = added.text.replace("version = \"1.0.0\"", "version = \">=0.9.0\"")
+    update = DependencyRequest(verb=DependencyVerb.Update, name="crates-io/widget")
+    updated = plan_registry_change(update, previous, "loaf.toml", versions)?
+    assert updated.text == added.text.replace("version = \"1.0.0\"", "version = \">=1.0.0\"")
+    assert updated.report == ["crates-io/widget >=0.9.0 → >=1.0.0"]
     return Ok(None)
 
 
@@ -302,6 +341,17 @@ pub def test_lock_projection_uses_the_recorded_registry_and_discloses_uncovered_
     assert len(report.advisories) == 1
     assert report.advisories[0].identifier == "INCAN-2026-0010"
 
+    store = directory.joinpath("bakery")
+    registrations = [
+        RegistryConfiguration(alias="fixture", root=root, audit_urls=[], max_age_seconds=0, source="fixture"),
+    ]
+    one_registry = fixture_lock(include_other_registry=false)?
+    assert audit_observed_lock(store, one_registry, registrations, STALE_NOW).is_err()
+    _ = retain_audit(store, root, fixture("published")?, FIXTURE_NOW)?
+    offline = audit_observed_lock(store, one_registry, registrations, STALE_NOW)?
+    assert [finding.identifier for finding in offline.advisories] == ["INCAN-2026-0010"]
+    assert audit_observed_lock(store, lock, registrations, STALE_NOW).is_err()
+
     # 2. Only the signed withdrawal clears the matching version.
     cleared = verify_audit_document(root, fixture("withdrawn")?, Some(blocked.checkpoint), FIXTURE_NOW)?
     after = audit_locked_registries(lock, [cleared])?
@@ -335,15 +385,19 @@ pub def test_two_observations_for_the_same_registry_cannot_mix() -> Result[None,
     return Ok(None)
 
 
-def fixture_lock() -> Result[OvenLock, str]:
-    """Build a graph-sealed lock with the same version under four distinct source identities."""
-    leaves = [
+def fixture_lock(include_other_registry: bool = true) -> Result[OvenLock, str]:
+    """Build a graph-sealed lock with a repeated Loaf version across independent origins."""
+    available = [
         LockLoaf(name="example/loaf", version="1.2.3", origin="registry", registry=f"sha256:{REGISTRY}",
             protocol="https", entry="registry-fixture"),
         LockLoaf(name="example/loaf", version="1.2.3", origin="registry",
             registry="sha256:0073f8c44b82ef7f3f0fd95558bfe9261e8500a2de9e214bc1983cad43c57a67", entry="registry-other"),
         LockLoaf(name="example/loaf", version="1.2.3", origin="toolchain", entry="compiled-toolchain"),
         LockLoaf(name="example/loaf", version="1.2.3", origin="path", path="deps/loaf", entry="path-fixture"),
+    ]
+    leaves = [
+        entry for entry in available
+        if include_other_registry or entry.origin != "registry" or entry.registry == f"sha256:{REGISTRY}"
     ]
     root = LockLoaf(
         name="app", version="1.0.0", origin="root",
@@ -355,3 +409,251 @@ def fixture_lock() -> Result[OvenLock, str]:
     )
     lock.graph = graph_identity(lock)?
     return Ok(lock)
+
+
+pub def test_a_signed_artifact_revocation_evicts_its_bakery_unit() -> Result[None, str]:
+    """
+    1. Bake a unit and a control with the same payload.
+    2. Accept a signed asset declaration and an exact revocation of its archive.
+    3. Remove the selected unit and its name binding while retaining the other unit.
+    """
+    # 1. Distinct unit identities may safely share one payload.
+    temporary = scratch_directory()?
+    directory = temporary.path()
+    store = directory.joinpath("bakery")
+    unit = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    control = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    payload = bake_audit_unit(store, unit, "revoked")?
+    _ = bake_audit_unit(store, control, "retained")?
+
+    # 2. An asset archive names a unit and payload in the same authenticated log that revokes it.
+    archive = "sha256:" + digest(b"registry asset archive")
+    asset = json_text(JsonValue.object({
+        "schema": JsonValue.string("loaves.pub/event/1"),
+        "kind": JsonValue.string("asset"),
+        "asset": JsonValue.object({
+            "archive": JsonValue.string(archive),
+            "unit_identity": JsonValue.string(unit),
+            "payload": JsonValue.string("sha256:" + payload),
+        }),
+    }))?
+    revocation = "incan-registry-revocation-v1\nkind=artifact\ntarget=" + archive + "\nreason=retired asset\n"
+    signed = signed_audit(directory, [asset, revocation])?
+    _ = retain_audit(store, signed[0], signed[1], FIXTURE_NOW)?
+
+    # 3. Only the exact revoked unit is removed from current selection.
+    assert find(store, unit)?.is_none(), "the revoked unit remained in the Bakery"
+    assert lookup(store, "revoked")?.is_none(), "the revoked unit still had a name binding"
+    assert find(store, control)?.is_some(), "a shared payload was removed with the revoked unit"
+    assert lookup(store, "retained")? == Some(control)
+    return Ok(None)
+
+
+def bake_audit_unit(store: Path, identity: str, name: str) -> Result[str, str]:
+    """Seal the fixture through Bakery publication and return its member digest."""
+    held = claim(store, identity)?
+    staged = staging(store, identity)?
+    write(staged.joinpath("payload"), "shared unit bytes")?
+    fact = seal(store, identity, staged, "library", name, [], "registry audit fixture")?
+    return Ok(fact.files[0].digest)
+
+
+def signed_audit(directory: Path, payloads: list[str]) -> Result[tuple[Root, str], str]:
+    """Make an independently signed feed from newly generated root and online test keys."""
+    root_key = generated_key(directory, "root")?
+    signer = generated_key(directory, "signer")?
+    root = pin(digest(root_key.material), root_key)?
+    signer_id = digest(signer.material)
+    delegation = delegation_payload(root.registry, signer)
+    mut events: list[JsonValue] = [JsonValue.object({
+        "sequence": JsonValue.int(1),
+        "kind": JsonValue.string("delegate"),
+        "key_kind": JsonValue.string("ed25519"),
+        "key": JsonValue.string(hexlify(signer.material)),
+        "signature": signed_bytes(directory, "root", delegation)?,
+    })]
+    initial = "0000000000000000000000000000000000000000000000000000000000000000"
+    mut head = signed_head(initial, 1, delegation)
+    for payload in payloads:
+        sequence = len(events) + 1
+        raw = payload.encode("utf-8")
+        envelope = statement_payload(root.registry, signer_id, StatementKind.Event, sequence, digest(raw))
+        events.append(JsonValue.object({
+            "sequence": JsonValue.int(sequence),
+            "kind": JsonValue.string("statement"),
+            "key": JsonValue.string(signer_id),
+            "payload": JsonValue.string(b64encode(raw)),
+            "signature": signed_bytes(directory, "signer", envelope)?,
+        }))
+        head = signed_head(head, sequence, envelope)
+    size = len(events)
+    checkpoint = f"incan-registry-checkpoint-v1\nhead={head}\nlength={size}\ntimestamp={FIXTURE_NOW}\n"
+    envelope = statement_payload(
+        root.registry, signer_id, StatementKind.Checkpoint, size, digest(checkpoint.encode("utf-8")),
+    )
+    document = JsonValue.object({
+        "schema": JsonValue.string("loaves.pub/audit/1"),
+        "registry": JsonValue.string(root.registry),
+        "events": JsonValue.array(events),
+        "checkpoint": JsonValue.object({
+            "head": JsonValue.string(head),
+            "length": JsonValue.int(size),
+            "timestamp": JsonValue.int(FIXTURE_NOW),
+            "key": JsonValue.string(signer_id),
+            "signature": signed_bytes(directory, "signer", envelope)?,
+        }),
+    })
+    return Ok((root, json_text(document)?))
+
+
+def signed_head(previous: str, sequence: int, envelope: bytes) -> str:
+    """Commit the exact signed envelope to the fixture checkpoint."""
+    seal = digest(envelope)
+    text = f"incan-registry-log-v1\nsequence={sequence}\nprevious={previous}\nsigned-sha256={seal}\n"
+    return digest(text.encode("utf-8"))
+
+
+def digest(raw: bytes) -> str:
+    """Render a wire SHA-256 without its type prefix."""
+    return hexlify(sha256.digest(raw))
+
+
+def generated_key(directory: Path, name: str) -> Result[Key, str]:
+    """Use OpenSSL's Ed25519 signer as an independent producer of test keys."""
+    key = directory.joinpath(name + ".pem")
+    public = directory.joinpath(name + ".der")
+    openssl(["genpkey", "-algorithm", "Ed25519", "-out", key.0])?
+    openssl(["pkey", "-in", key.0, "-pubout", "-outform", "DER", "-out", public.0])?
+    der = read_bytes(public)?
+    assert hexlify(der[:12]) == "302a300506032b6570032100", "the fixture key is not Ed25519"
+    return Ok(Key(kind=KeyKind.Ed25519, material=der[12:]))
+
+
+def signed_bytes(directory: Path, name: str, raw: bytes) -> Result[JsonValue, str]:
+    """Sign the fixture's exact bytes with the selected test-owned key."""
+    raw_signature = sign(directory, name, raw)?
+    return Ok(JsonValue.object({
+        "raw": JsonValue.string(hexlify(raw_signature.raw)),
+        "r": JsonValue.string(""),
+        "s": JsonValue.string(""),
+    }))
+
+
+def sign(directory: Path, name: str, raw: bytes) -> Result[Signature, str]:
+    """Sign explicit bytes with a generated Ed25519 key from private scratch."""
+    key = directory.joinpath(name + ".pem")
+    message = directory.joinpath("signing-input")
+    output = directory.joinpath("signature")
+    io_result(message.write_bytes(raw))?
+    openssl(["pkeyutl", "-sign", "-rawin", "-inkey", key.0, "-in", message.0, "-out", output.0])?
+    return Ok(Signature(raw=read_bytes(output)?, r=b"", s=b""))
+
+
+def openssl(arguments: list[str]) -> Result[None, str]:
+    """Run the test-only signer and surface its complete diagnostic when it refuses."""
+    mut command = Command.new("openssl")
+    for argument in arguments:
+        _ = command.arg(argument)
+    result = command.output().map_err((error) => f"failed to run OpenSSL 3 fixture signer: {error}")?
+    if not result.status.success():
+        diagnostic = str(RustString.from_utf8_lossy(result.stderr))
+        return Err(f"OpenSSL 3 fixture signer {arguments}: {diagnostic}")
+    return Ok(None)
+
+
+
+pub def test_signed_dependency_changes_require_a_trusted_publisher_and_exact_unit() -> Result[None, str]:
+    """
+    1. Apply a newer signed source with an admitted compiled unit in the consumer profile.
+    2. Refuse an untrusted publisher, a missing profile and a mirror that changes signed facts.
+    3. Remove the dependency after its signed yank when no usable later version remains.
+    """
+    temporary = scratch_directory()?
+    directory = temporary.path()
+    loaf = "example/loaf"
+    first = "sha256:" + digest(b"first source")
+    next = "sha256:" + digest(b"next source")
+    identity = "sha256:" + digest(b"release unit")
+    published = [
+        version_event("publish", "1.0.0", first)?,
+        version_event("publish", "1.1.0", next)?,
+    ]
+    feed = signed_audit(directory, published)?
+    audit = verify_audit_document(feed[0], feed[1], None, FIXTURE_NOW)?
+    registry = f"sha256:{audit.registry}"
+    index = index_version("1.0.0", first, false)? + index_version("1.1.0", next, false)?
+    rows = mirror_index_rows(audit, loaf, index.encode())?
+    locked = LockLoaf(name=loaf, version="1.0.0", origin="registry", registry=registry, checksum=first)
+    original = "[project]\nname = \"receiver\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
+    manifest = original + 'loaf = { loaf = "example/loaf", version = "^1.0.0" }\n'
+    successor = RegistryUnit(
+        loaf=loaf, version="1.1.0", registry=registry, source_digest=next,
+        domain="target", directory="release", profile="release", entry=identity,
+    )
+    mut selection = RegistryDependencySelection(
+        audit=audit, profile="release", units=[successor], publishers=["example"],
+    )
+
+    # 1. The source change is an authenticated new version, and the producer matches its exact source.
+    raised = selection.update(locked, rows, manifest, "loaf.toml")?
+    assert raised.text == manifest.replace('"^1.0.0"', '"^1.1.0"')
+    assert raised.report == ["example/loaf ^1.0.0 → ^1.1.0"]
+
+    # 2. Local possession of an asset grants neither publisher authority nor another profile.
+    selection.publishers = []
+    offer_refused(
+        selection.update(locked, rows, manifest, "loaf.toml"), "example/loaf 1.1.0: publisher example is not trusted",
+    )?
+    selection.publishers = ["example"]
+    selection.profile = "debug"
+    offer_refused(
+        selection.update(locked, rows, manifest, "loaf.toml"),
+        "example/loaf 1.1.0: no unit with the required RFC 124 identity for debug",
+    )?
+    assert mirror_index_rows(audit, loaf, index.replace(next, first).encode()).is_err()
+
+    # 3. A signed yank of the exact locked source permits removal while preserving the original manifest spelling.
+    withdrawn_root = directory.joinpath("withdrawn")
+    io_result(withdrawn_root.mkdir(false, false))?
+    withdrawn = signed_audit(withdrawn_root, [
+        published[0], version_event("yank", "1.0.0", first)?,
+    ])?
+    yank_audit = verify_audit_document(withdrawn[0], withdrawn[1], None, FIXTURE_NOW)?
+    yank_rows = mirror_index_rows(yank_audit, loaf, index_version("1.0.0", first, true)?.encode())?
+    yank_pin = LockLoaf(
+        name=loaf, version="1.0.0", origin="registry", registry=f"sha256:{yank_audit.registry}", checksum=first,
+    )
+    selection.audit = yank_audit
+    removed = selection.update(yank_pin, yank_rows, manifest, "loaf.toml")?
+    assert removed.text == original
+    return Ok(None)
+
+
+def version_event(kind: str, version: str, checksum: str) -> Result[str, str]:
+    """Build the canonical body signed by the registry's delegated key."""
+    return json_text(JsonValue.object({
+        "schema": JsonValue.string("loaves.pub/event/1"), "kind": JsonValue.string(kind),
+        "actor": JsonValue.string("example"), "archive": JsonValue.string(checksum),
+        "subject": JsonValue.object({
+            "scope": JsonValue.string("example"), "name": JsonValue.string("loaf"),
+            "version": JsonValue.string(version),
+        }),
+    }))
+
+
+def index_version(version: str, checksum: str, yanked: bool) -> Result[str, str]:
+    """Supply the exact sparse index row projected from the signed events."""
+    row = json_text(JsonValue.object({
+        "name": JsonValue.string("example/loaf"), "vers": JsonValue.string(version),
+        "publisher": JsonValue.string("example"), "cksum": JsonValue.string(checksum),
+        "yanked": JsonValue.bool(yanked),
+    }))?
+    return Ok(row.strip() + "\n")
+
+
+def offer_refused(result: Result[ManifestChange, str], expected: str) -> Result[None, str]:
+    """Require one refusal that names the exact offer and its cause."""
+    match result:
+        Ok(_) => return Err("an invalid offer was applied")
+        Err(reason) => assert reason == expected, reason
+    return Ok(None)

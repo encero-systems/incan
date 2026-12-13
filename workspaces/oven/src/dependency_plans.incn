@@ -1,13 +1,12 @@
 """
 Plan the `loaf.toml` changes of the dependency commands from the manifest's text and the published registry
-units, without writing a file (RFC 118, RFC 125). An entry is added, changed or removed, nothing else changes, and a
+versions, without writing a file (RFC 118, RFC 125). An entry is added, changed or removed, nothing else changes, and a
 planned text must read back as planned.
 """
 
 from std.toml import TomlValue
 from git_sources import REVISION_KEYS
 from loaf_identity import crate_name, refuse_capitals, validate_loaf_identity
-from registry_units import RegistryUnit
 from semver_req import (
     Comparator,
     Operator,
@@ -39,6 +38,13 @@ pub model RegistryDependency:
     pub requirement: str
 
 
+pub model PublishedVersion:
+    """One available package version, independent of how its sources or compiled assets are delivered."""
+
+    pub loaf: str
+    pub version: str
+
+
 model Raise:
     """One requirement's planned raise: its new text, or why it stays; both empty when it is already current."""
 
@@ -52,7 +58,7 @@ pub def plan_add(
     key: str,
     text: str,
     manifest: str,
-    units: list[RegistryUnit],
+    versions: list[PublishedVersion],
 ) -> Result[ManifestChange, str]:
     """
     Add one registry dependency to the manifest's `[dependencies]` (RFC 125).
@@ -63,11 +69,11 @@ pub def plan_add(
     4. One line is written after the table's last entry, or the table is appended, and it must read back.
     """
     # 1. Oven never guesses a full name.
-    loaf = full_name(name, [unit.loaf for unit in units if unit.refusal == ""], "published Loaf")?
+    loaf = full_name(name, [entry.loaf for entry in versions], "published Loaf")?
     # 2. A new dependency starts at the newest published version.
     mut requirement = version.clone()
     if requirement == "":
-        match newest_published(units, loaf, "")?:
+        match newest_published(versions, loaf, "")?:
             None => return Err(f"{loaf} is not published in the toolchain's registry")
             Some(newest) => requirement = version_text(newest)
     else:
@@ -88,7 +94,9 @@ pub def plan_add(
     return Ok(ManifestChange(text=changed, report=[f"added {loaf}, version = \"{requirement}\""]))
 
 
-pub def plan_update(name: str, text: str, manifest: str, units: list[RegistryUnit]) -> Result[ManifestChange, str]:
+pub def plan_update(
+    name: str, text: str, manifest: str, versions: list[PublishedVersion],
+) -> Result[ManifestChange, str]:
     """
     Raise the manifest's registry requirements on request (RFC 125).
 
@@ -109,7 +117,7 @@ pub def plan_update(name: str, text: str, manifest: str, units: list[RegistryUni
     mut changed = text.clone()
     mut report: list[str] = []
     for dependency in selected:
-        planned = raised(dependency, units)?
+        planned = raised(dependency, versions)?
         if planned.reason != "":
             report.append(f"{dependency.loaf} {dependency.requirement}: kept, {planned.reason}")
         elif planned.requirement != "":
@@ -171,25 +179,33 @@ pub def chosen_name(answer: str, matches: list[str]) -> Result[str, str]:
     return Err(f"`{chosen}` is not one of the listed Loaves; name one of: {listed}")
 
 
-pub def newest_published(units: list[RegistryUnit], loaf: str, requirement: str) -> Result[Option[Version], str]:
+pub def newest_published(versions: list[PublishedVersion], loaf: str, requirement: str) -> Result[Option[Version], str]:
     """The newest published, unrefused version of `loaf` that `requirement` admits; any version when it is empty."""
+    if let Some(selected) = published_version(versions, loaf, requirement, newest=true)?:
+        return Ok(Some(selected[0]))
+    return Ok(None)
+
+
+pub def published_version(
+    versions: list[PublishedVersion], loaf: str, requirement: str, newest: bool,
+) -> Result[Option[tuple[Version, PublishedVersion]], str]:
+    """Choose the version by precedence and retain the exact index spelling for the source lookup."""
     mut wanted: list[VersionReq] = []
     if requirement != "":
         wanted.append(parse_requirement(requirement)?)
-    mut newest: list[Version] = []
-    for unit in units:
-        if unit.loaf != loaf or unit.refusal != "":
+    mut selected: Option[tuple[Version, PublishedVersion]] = None
+    for entry in versions:
+        if entry.loaf != loaf:
             continue
-        version = parse_version(unit.version)?
+        version = parse_version(entry.version)?
         if len(wanted) > 0 and not requirement_matches(wanted[0], version):
             continue
-        if len(newest) == 0:
-            newest.append(version)
-        elif compare_versions(version, newest[0]) > 0:
-            newest[0] = version
-    if len(newest) == 0:
-        return Ok(None)
-    return Ok(Some(newest[0]))
+        if let Some(before) = selected:
+            order = compare_versions(version, before[0])
+            if (newest and order <= 0) or (not newest and order >= 0):
+                continue
+        selected = Some((version, PublishedVersion(loaf=loaf, version=entry.version)))
+    return Ok(selected)
 
 
 pub def registry_dependencies(text: str, manifest: str) -> Result[list[RegistryDependency], str]:
@@ -206,6 +222,21 @@ pub def registry_dependencies(text: str, manifest: str) -> Result[list[RegistryD
             .map_err((_) => f"{manifest}: `dependencies.{key}.version` must be a string")?
         found.append(RegistryDependency(key=key, loaf=loaf, requirement=requirement))
     return Ok(found)
+
+
+pub def require_offer_dependency(text: str, manifest: str, loaf: str) -> Result[str, str]:
+    """Return one unambiguous direct registry dependency's authored requirement."""
+    entries = dependency_tables(text, manifest)?
+    keys = [
+        key for key in entries.keys()
+        if "loaf" in entries[key] and entries[key]["loaf"].as_str().unwrap_or("") == loaf
+    ]
+    if len(keys) != 1:
+        return Err("offer needs one unambiguous direct dependency")
+    entry = entries[keys[0]]
+    if "version" not in entry or "path" in entry or "git" in entry or "provider" in entry:
+        return Err("offer needs a direct registry dependency")
+    return entry["version"].as_str().map_err((error) => f"{manifest}: {error.message()}")
 
 
 def declared_keys(text: str, manifest: str) -> Result[Dict[str, str], str]:
@@ -290,7 +321,7 @@ def section_of(line: str) -> str:
     return header
 
 
-def raised(dependency: RegistryDependency, units: list[RegistryUnit]) -> Result[Raise, str]:
+def raised(dependency: RegistryDependency, versions: list[PublishedVersion]) -> Result[Raise, str]:
     """The requirement `dependency` is raised to, keeping its operator and upper bound, or why it is kept."""
     wanted = parse_requirement(dependency.requirement).map_err(
         (reason) => f"{dependency.loaf} `{dependency.requirement}`: {reason}",
@@ -307,7 +338,7 @@ def raised(dependency: RegistryDependency, units: list[RegistryUnit]) -> Result[
     comparator = wanted.comparators[bounds[0]]
     if len(comparator.prerelease) > 0:
         return Ok(Raise(reason="its bound names a pre-release"))
-    match newest_published(units, dependency.loaf, dependency.requirement)?:
+    match newest_published(versions, dependency.loaf, dependency.requirement)?:
         None => return Ok(Raise(reason="no published version satisfies it"))
         Some(newest) =>
             if compare_versions(newest, named_version(comparator)) <= 0:

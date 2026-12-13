@@ -30,6 +30,31 @@ pub model VerifiedRevocation:
     pub sequence: int
 
 
+pub model AuditedAsset:
+    """An authenticated asset event joining one archive with its exact Bakery unit and payload."""
+
+    pub archive: str
+    pub unit: str
+    pub payload: str
+    pub sequence: int
+
+
+pub def revoked_asset_units(
+    assets: Borrowed[Dict[str, AuditedAsset]], revocations: Borrowed[list[VerifiedRevocation]], after: int,
+) -> Dict[str, set[str]]:
+    """Select exact unit members newly covered by artifact revocations in the same authenticated log."""
+    mut units: Dict[str, set[str]] = {}
+    for event in revocations:
+        if event.kind != RevocationKind.Artifact:
+            continue
+        if let Some(asset) = assets.get(event.target):
+            if event.sequence > after or asset.sequence > after:
+                mut members = units.get(asset.unit).unwrap_or(set([]))
+                members.add(asset.payload)
+                units[asset.unit] = members
+    return units
+
+
 pub def verify_key_revocation(
     root: Root,
     trust: Trust,

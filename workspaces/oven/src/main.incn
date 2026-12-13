@@ -39,6 +39,7 @@ from rust_activation import ActivationPurpose
 from rust_manifest import rust_facet
 from rust_testing import build_rust_test_units
 from project_lock import ensure_project_lock_with_admission, locked_report, parse_lock_command
+from registry_audit_command import audit_command, parse_audit
 from dependency_commands import dependency_command, parse_dependency_command
 from closure_compile import closure_options
 from closure_launcher_binding import lock_project, run_compile_closure
@@ -112,6 +113,7 @@ const INSTALLATION_COMMANDS: FrozenList[str] = [
     "add",
     "dependency",
     "update",
+    "audit",
     "trust",
 ]
 # Where each operand of an internal Rust unit request sits: its facet, inputs and output, followed by its options.
@@ -364,6 +366,11 @@ def dispatch_tool_command(command: str, rest: list[str]) -> bool:
         return true
     if command == "explain":
         explain(rest)
+        return true
+    if command == "audit":
+        match parse_audit(rest):
+            Err(reason) => syntax_error(command, reason)
+            Ok(request) => finish(command, audit_command(request), request.format)
         return true
     if command in ["lock", "add", "dependency", "update"]:
         lock(command, rest)

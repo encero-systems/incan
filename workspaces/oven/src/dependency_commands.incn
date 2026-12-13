@@ -6,30 +6,43 @@ The dependency commands (RFC 118, RFC 125): `oven dependency add|list|remove`, w
 
 from rust::std::io import IsTerminal, Write, stderr, stdin
 from rust::std::string import String as RustString
+from rust::std::time import SystemTime, UNIX_EPOCH
 from std.fs import Path
 from cli_help import refused_option
+from closure_launcher_binding import lock_project
 from error_text import intake_result
 from dependency_plans import (
     ManifestChange,
+    PublishedVersion,
     chosen_name,
+    full_name,
     listed_dependencies,
     name_question,
     plan_add,
     plan_remove,
     plan_update,
+    published_version,
+    registry_dependencies,
     short_name_matches,
 )
-from files import read, write
+from files import read, read_bytes, write
+from home_paths import installation_catalog
 from git_pins import EVERY_LOCAL, local_key
 from git_sources import GitRequest
 from intake import ManifestReader
-from lock_format import lock_path, read_lock_text
+from lock_format import OvenLock, lock_path, read_lock, read_lock_text
 from workspace_inheritance import root_members
 from pub::incan_platform.error_text import io_result
 from manifest_intent import parse_document
-from project_lock import LockCommand, lock_project, locked_report, root_project
+from project_lock import LockCommand, locked_report, root_project, selected_mode
+from registry_configuration import RegistryConfiguration, configured_registries
+from registry_dependency_selection import RegistryDependencySelection
+from registry_index import IndexVersion, mirror_index_rows
+from registry_observation import observe_mirror
+from registry_units import RegistryUnit
 from rust_registry import read_registry_units
 from toolchain import load_toolchain
+from trust_policy import PUBLISHER, load as load_trust
 
 
 pub enum DependencyVerb(str):
@@ -236,15 +249,119 @@ def git_revisions(original: str, manifest: str) -> Result[Dict[str, GitRequest],
 
 
 def planned_change(request: DependencyRequest, original: str, manifest: str) -> Result[ManifestChange, str]:
-    """The manifest text `request` asks for, planned against the toolchain's published registry units."""
+    """Plan a manifest edit against the selected registry and its compiled units."""
     if request.verb == DependencyVerb.Remove:
         return plan_remove(request.name, original, manifest)
     toolchain = load_toolchain()?
     units = read_registry_units(Path(toolchain.registry_units), "", ManifestReader(), false)?.units
+    versions = [PublishedVersion(loaf=unit.loaf, version=unit.version) for unit in units if unit.refusal == ""]
+    root = Path(manifest).parent()
+    mirrors = [entry for entry in configured_registries(root)? if entry.mirror is not None]
+    if len(mirrors) > 0:
+        return plan_mirror_change(request, original, manifest, units, versions, mirrors)
+    return plan_registry_change(request, original, manifest, versions)
+
+
+def plan_mirror_change(
+    request: DependencyRequest, original: str, manifest: str, units: list[RegistryUnit],
+    versions: list[PublishedVersion], mirrors: list[RegistryConfiguration],
+) -> Result[ManifestChange, str]:
+    """Check the authenticated projection for every dependency served by an operator-configured mirror."""
+    root = Path(manifest).parent()
     if request.verb == DependencyVerb.Add:
-        name = asked_name(request.name, [unit.loaf for unit in units if unit.refusal == ""])?
-        return plan_add(name, request.version, request.key, original, manifest, units)
-    return plan_update(request.name, original, manifest, units)
+        name = asked_name(request.name, [entry.loaf for entry in versions])?
+        loaf = full_name(name, [entry.loaf for entry in versions], "published Loaf")?
+        if let Some(registry) = package_mirror(loaf, mirrors)?:
+            selection, rows = selected_mirror(root, loaf, registry, units)?
+            candidates = [PublishedVersion(loaf=loaf, version=row.version) for row in rows if not row.yanked]
+            mut existing: Option[OvenLock] = None
+            path = lock_path(root)
+            if path.is_file():
+                existing = Some(read_lock(path)?)
+            newest = request.version == "" or selected_mode(existing, "") == "newest"
+            if let Some(selected) = published_version(candidates, loaf, request.version, newest)?:
+                version = selected[1].version
+                row = [item for item in rows if item.version == version][0]
+                available = selection.available(row)?
+                requirement = match request.version:
+                    "" => version
+                    supplied => supplied
+                return plan_add(loaf, requirement, request.key, original, manifest, [available])
+            return Err(f"{loaf}: no signed version satisfies `{request.version}`")
+        return Err(f"{loaf}: no configured registry mirror contains this package")
+
+    dependencies = registry_dependencies(original, manifest)?
+    mut names = sorted(list(set([entry.loaf for entry in dependencies])))
+    if request.name != "":
+        names = [full_name(request.name, names, "registry dependency")?]
+    mut combined = ManifestChange(text=original, report=[])
+    for loaf in names:
+        change = match package_mirror(loaf, mirrors)?:
+            Some(registry) => plan_mirrored_update(root, registry, loaf, combined.text, manifest, units)?
+            None => return Err(f"{loaf}: no configured registry mirror contains this package")
+        combined.text = change.text
+        combined.report.extend(change.report)
+    if len(combined.report) == 0:
+        combined.report.append("nothing to raise")
+    return Ok(combined)
+
+
+def package_mirror(loaf: str, mirrors: list[RegistryConfiguration]) -> Result[Option[RegistryConfiguration], str]:
+    """Select one configured authority for the full sparse-index name."""
+    mut selected: Option[RegistryConfiguration] = None
+    for registry in mirrors:
+        if let Some(root) = registry.mirror:
+            if root.joinpath(f"index/{loaf}").is_file():
+                if selected is not None:
+                    return Err(f"{loaf}: multiple configured registry mirrors contain this package")
+                selected = Some(registry)
+    return Ok(selected)
+
+
+def selected_mirror(
+    project: Path, loaf: str, registry: RegistryConfiguration, units: list[RegistryUnit],
+) -> Result[tuple[RegistryDependencySelection, list[IndexVersion]], str]:
+    """Open and verify the operator-owned mirror and the source facts consumed by dependency planning."""
+    match registry.mirror:
+        None => return Err(f"{registry.alias}: no configured registry mirror")
+        Some(root) =>
+            clock = SystemTime.now().duration_since(UNIX_EPOCH).map_err(
+                (error) => f"cannot read the audit clock: {error}",
+            )?
+            audit = observe_mirror(installation_catalog()?, registry, root, int(clock.as_secs()))?
+            rows = mirror_index_rows(audit, loaf, read_bytes(root.joinpath(f"index/{loaf}"))?)?
+            publishers = load_trust(Some(project))?.values(PUBLISHER)
+            selection = RegistryDependencySelection(audit=audit, profile="debug", units=units, publishers=publishers)
+            return Ok((selection, rows))
+
+
+def plan_mirrored_update(
+    root: Path, registry: RegistryConfiguration, loaf: str, original: str, manifest: str, units: list[RegistryUnit],
+) -> Result[ManifestChange, str]:
+    """Join the existing direct pin to its own registry observation before proposing a change."""
+    lock = read_lock(lock_path(root))?
+    mut direct: set[tuple[str, str, str]] = set([])
+    for entry in lock.loaves:
+        if entry.origin == "root":
+            for edge in entry.dependencies:
+                direct.add((edge.loaf, edge.version, edge.entry))
+    pins = [entry for entry in lock.loaves if entry.name == loaf and (entry.name, entry.version, entry.entry) in direct]
+    if len(pins) != 1:
+        return Err(f"{loaf}: the lock must select one direct registry pin")
+    selection, rows = selected_mirror(root, loaf, registry, units)?
+    return selection.update(pins[0], rows, original, manifest)
+
+
+pub def plan_registry_change(
+    request: DependencyRequest, original: str, manifest: str, versions: list[PublishedVersion],
+) -> Result[ManifestChange, str]:
+    """Plan a dependency command against the available versions admitted by the selected provider."""
+    match request.verb:
+        DependencyVerb.Add =>
+            name = asked_name(request.name, [entry.loaf for entry in versions])?
+            return plan_add(name, request.version, request.key, original, manifest, versions)
+        DependencyVerb.Update => return plan_update(request.name, original, manifest, versions)
+        _ => return Err(f"`{request.verb.value()}` does not use a registry version selection")
 
 
 def asked_name(name: str, published: list[str]) -> Result[str, str]:

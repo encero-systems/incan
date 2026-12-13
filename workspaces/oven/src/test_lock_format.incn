@@ -10,6 +10,7 @@ from std.json import JsonValue
 from c_interop import CArtifactKind, CArtifactOrigin, CInteropArtifact, CInteropTarget, target_triple
 from dependency_commands import DependencyVerb, parse_dependency_command
 from dependency_plans import (
+    PublishedVersion,
     chosen_name,
     listed_dependencies,
     name_question,
@@ -632,7 +633,7 @@ pub def test_oven_add_records_the_newest_published_version_and_never_guesses_a_s
     2. A short name lists every published full name it ends; a capital is refused.
     3. The line goes after the table's last entry; a taken key is refused, naming `oven update` or `--key`.
     """
-    units = published_units()
+    units = [PublishedVersion(loaf=unit.loaf, version=unit.version) for unit in published_units()]
     project = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n"
     # 1. The newest published version, spelled in full.
     added = plan_add("crates-io/getrandom", "", "", project, "loaf.toml", units)?
@@ -677,7 +678,7 @@ pub def test_oven_update_raises_a_requirement_within_its_bounds_and_changes_noth
     2. Without a name, every registry requirement is raised or reported as kept.
     3. A raised manifest has nothing more to raise; a short name lists the dependencies it ends.
     """
-    units = published_units()
+    units = [PublishedVersion(loaf=unit.loaf, version=unit.version) for unit in published_units()]
     head = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
     random = "getrandom = { loaf = \"crates-io/getrandom\", version = \"0.2\" }\n"
     serde = "serde = { loaf = \"crates-io/serde\", version = \"1.0.228\", features = [\"derive\"] }\n"

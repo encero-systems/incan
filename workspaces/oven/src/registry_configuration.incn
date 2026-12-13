@@ -9,6 +9,7 @@ from files import read
 from registry_checkpoint import DEFAULT_MAX_AGE_SECONDS
 from registry_trust import Key, KeyKind, Root, pin
 from storage_policy import parse_duration
+from authority_config import authority_location
 from trust_policy import organization_config, refuse_project_config, user_config
 from x509 import expect as der_expect, public_key as ec_public_key
 from error_text import encoding_result
@@ -24,6 +25,7 @@ pub model RegistryConfiguration:
     pub audit_urls: list[str]
     pub max_age_seconds: int
     pub source: str
+    pub mirror: Option[Path] = None
 
 
 pub def configured_registries(project_root: Path) -> Result[list[RegistryConfiguration], str]:
@@ -60,6 +62,10 @@ pub def read_registries(
                 for url in entry.audit_urls:
                     if url not in merged.audit_urls:
                         merged.audit_urls.append(url)
+                if let Some(local) = entry.mirror:
+                    if previous.mirror is not None and previous.mirror != entry.mirror:
+                        return Err(f"{entry.source}: registry {entry.alias} conflicts with the configured mirror")
+                    merged.mirror = Some(local)
                 selected[entry.alias] = merged
             None => selected[entry.alias] = entry
     return Ok([selected[alias] for alias in sorted(selected.keys())])
@@ -77,7 +83,7 @@ def registry_file(file: Path, project_root: Path) -> Result[list[RegistryConfigu
     registries = document["registries"].as_table().map_err((_) => f"{file.0}: `registries` must be a table")?
     mut result: list[RegistryConfiguration] = []
     for alias in sorted(registries.keys()):
-        entry = read_registration(alias, registries[alias], file.0).map_err(
+        entry = read_registration(alias, registries[alias], file, project_root).map_err(
             (reason) => f"{file.0}: registries.{alias}: {reason}",
         )?
         if let Some(registry) = entry:
@@ -85,7 +91,9 @@ def registry_file(file: Path, project_root: Path) -> Result[list[RegistryConfigu
     return Ok(result)
 
 
-def read_registration(alias: str, value: TomlValue, file: str) -> Result[Option[RegistryConfiguration], str]:
+def read_registration(
+    alias: str, value: TomlValue, file: Path, project_root: Path,
+) -> Result[Option[RegistryConfiguration], str]:
     """Admit reloadable RFC 125 Loaf registry configuration without consulting the consuming project."""
     table = value.as_table().map_err((_) => "registration must be a table")?
     if text_field(table, "kind")? != "loaf":
@@ -105,11 +113,20 @@ def read_registration(alias: str, value: TomlValue, file: str) -> Result[Option[
         url = audit_url(endpoint)?
         if url not in urls:
             urls.append(url)
-    return Ok(
-        Some(
-            RegistryConfiguration(alias=alias, root=root, audit_urls=urls, max_age_seconds=max_age(table)?, source=file),
-        ),
-    )
+    mut mirror: Option[Path] = None
+    if "mirror" in table:
+        spelling = text_field(table, "mirror")?
+        if spelling == "":
+            return Err("the registry mirror path is empty")
+        path = match spelling.startswith("/"):
+            true => Path(spelling)
+            false => file.parent().joinpath(spelling)
+        selected = authority_location(path)?
+        refuse_project_config(selected, Some(project_root))?
+        mirror = Some(selected)
+    return Ok(Some(RegistryConfiguration(
+        alias=alias, root=root, audit_urls=urls, max_age_seconds=max_age(table)?, source=file.0, mirror=mirror,
+    )))
 
 
 pub def configured_root(identifier: str, encoded: str) -> Result[Root, str]:

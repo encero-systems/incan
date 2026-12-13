@@ -1,0 +1,77 @@
+"""Check an Oven lock against the home's authenticated registry observations."""
+
+from rust::std::time import SystemTime, UNIX_EPOCH
+from std.fs import Path
+from cli_help import refused_option
+from lock_format import lock_path, read_lock
+from project_lock import root_project
+from registry_audit_selection import audit_json, audit_text
+from registry_observation import audit_observed_lock
+from registry_configuration import configured_registries
+from home_paths import installation_catalog
+
+
+pub model AuditRequest:
+    """The project, report format and observation source selected for a package audit."""
+
+    pub project: str = "."
+    pub format: str = "text"
+    pub offline: bool = false
+
+
+pub def parse_audit(arguments: list[str]) -> Result[AuditRequest, str]:
+    """Parse an explicit package audit with text or JSON output."""
+    mut request = AuditRequest()
+    mut index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--offline":
+            request.offline = true
+            index += 1
+            continue
+        if argument not in ["--project", "--format"]:
+            return Err(refused_option(argument))
+        if index + 1 == len(arguments):
+            return Err(f"`{argument}` needs a value")
+        value = arguments[index + 1]
+        if argument == "--project":
+            request.project = value
+        elif value in ["text", "json"]:
+            request.format = value
+        else:
+            return Err(f"`--format` must be text or json, got `{value}`")
+        index += 2
+    return Ok(request)
+
+
+pub def audit_command(request: AuditRequest) -> Result[i32, str]:
+    """
+    Run an explicit audit and print its coverage and active advisory findings.
+
+    1. Read the selected project's existing lock and the operator's registry pins.
+    2. Authenticate one observation per recorded registry, then render the package findings.
+    """
+    # 1. A package audit describes the resolved graph without changing it.
+    if not request.offline:
+        return Err(
+            "HTTPS registry audit is unavailable in this toolchain. " +
+            "Use --offline to check an authenticated observation.",
+        )
+    match root_project(Path(request.project))?:
+        None => return Err(f"{request.project}: no loaf.toml in this directory or above it")
+        Some(root) =>
+            lock = read_lock(lock_path(root))?
+            registries = configured_registries(root)?
+            now = SystemTime.now().duration_since(UNIX_EPOCH).map_err(
+                (error) => f"cannot read the audit clock: {error}",
+            )?
+
+            # 2. Missing observations refuse instead of turning incomplete coverage into a clean result.
+            report = audit_observed_lock(installation_catalog()?, lock, registries, int(now.as_secs()))?
+            if request.format == "json":
+                println(audit_json(report)?)
+            else:
+                println(audit_text(report))
+            if len(report.advisories) > 0:
+                return Ok(1)
+            return Ok(0)

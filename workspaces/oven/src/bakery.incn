@@ -47,6 +47,7 @@ from pub::incan_platform.store import (
     Transaction,
     begin,
     commit,
+    delete,
     get,
     keys,
     lookup as store_lookup,
@@ -608,6 +609,43 @@ pub def lookup(store: Path, name: str) -> Result[Option[str], str]:
                 (detail) => failure(StoreFailure.Integrity, key, detail).message(),
             )?
             return Ok(Some(identity))
+
+
+pub def evict_artifact_members(
+    current: Snapshot, transaction: Transaction, identity: str, digests: set[str],
+) -> Result[Transaction, str]:
+    """
+    Remove the variants that carry a revoked member in the caller's ordered publication.
+
+    1. Find the exact unit and remove only variants with a named payload digest.
+    2. Remove the name binding only if it still selects the retired identity.
+    """
+    # 1. A distinct variant or a new identity for the same name remains reusable.
+    key = record_key(identity)
+    if let Some(value) = get(current, key).map_err(store_failure)?:
+        variants = checked_rows(identity, value)?
+        kept = [row for row in variants if not has_revoked_member(row.fact, digests)]
+        if len(kept) == len(variants):
+            return Ok(transaction)
+        if len(kept) > 0:
+            return Ok(put(transaction, key, encode_unit_variants(kept)?))
+
+        # 2. Payload files are reclaimed by collection once current and leased snapshots release them.
+        mut retired = delete(transaction, key)
+        name = name_key(variants[0].fact.name)
+        if let Some(binding) = get(current, name).map_err(store_failure)?:
+            if read_binding(name, binding)? == identity:
+                retired = delete(retired, name)
+        return Ok(retired)
+    return Ok(transaction)
+
+
+def has_revoked_member(fact: Fact, digests: set[str]) -> bool:
+    """Recognize the revoked payload within this exact compiled unit variant."""
+    for member in fact.files:
+        if member.digest in digests:
+            return true
+    return false
 
 
 # ---- Views ----

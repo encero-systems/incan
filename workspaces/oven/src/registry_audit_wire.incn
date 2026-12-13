@@ -8,7 +8,7 @@ from json_fields import required_items, required_text
 from loaf_identity import validate_loaf_identity
 from registry_advisory import AdvisoryAction, VerifiedAdvisory
 from registry_checkpoint import Checkpoint, DEFAULT_MAX_AGE_SECONDS, verify_checkpoint
-from registry_revocation import RevocationKind, VerifiedRevocation
+from registry_revocation import AuditedAsset, RevocationKind, VerifiedRevocation
 from registry_trust import (
     Key,
     KeyKind,
@@ -24,12 +24,30 @@ from registry_trust import (
     verify_root_revocation,
     verify_statement,
 )
+from rust_fact_values import fact_digest
 from semver_req import parse_version
 from error_text import encoding_result, json_result
 from files import json_text, parse_json
 
 const AUDIT_SCHEMA: str = "loaves.pub/audit/1"
 const INITIAL_HEAD: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+
+pub model AuditedSigner:
+    """A delegated key and its interval in the authenticated log."""
+
+    pub trust: Trust
+    pub since: int
+    pub revoked_at: int = 0
+
+
+pub model VersionAuthority:
+    """The source and publisher last authenticated for one registry package version."""
+
+    pub checksum: str
+    pub publisher: str
+    pub yanked: bool
+    pub adopted: bool
 
 
 pub model VerifiedAudit:
@@ -39,15 +57,22 @@ pub model VerifiedAudit:
     pub checkpoint: Checkpoint
     pub advisories: list[VerifiedAdvisory]
     pub revocations: list[VerifiedRevocation]
+    pub signers: Dict[str, AuditedSigner]
+    pub assets: Dict[str, AuditedAsset]
+    pub version_changes: Dict[str, int]
+    pub versions: Dict[str, VersionAuthority] = {}
 
 
 model AuditLog:
     """Authorities active at the current position and authenticated findings accumulated so far."""
 
-    pub signers: Dict[str, Trust]
+    pub signers: Dict[str, AuditedSigner]
     pub revoked: Dict[str, str]
     pub advisories: list[VerifiedAdvisory]
     pub revocations: list[VerifiedRevocation]
+    pub assets: Dict[str, AuditedAsset] = {}
+    pub version_changes: Dict[str, int] = {}
+    pub versions: Dict[str, VersionAuthority] = {}
 
 
 pub def verify_audit_document(
@@ -105,7 +130,10 @@ pub def verify_audit_document(
     if let Some(previous) = observed:
         if prefix != previous.head:
             return Err("the registry checkpoint conflicts with the observed log prefix")
-    return Ok(VerifiedAudit(registry=root.registry, checkpoint=verified, advisories=log.advisories, revocations=log.revocations))
+    return Ok(VerifiedAudit(
+        registry=root.registry, checkpoint=verified, advisories=log.advisories, revocations=log.revocations,
+        signers=log.signers, assets=log.assets, version_changes=log.version_changes, versions=log.versions,
+    ))
 
 
 def admit_event(root: Root, event: JsonValue, sequence: int, mut log: BorrowedMut[AuditLog]) -> Result[bytes, str]:
@@ -125,7 +153,7 @@ def admit_event(root: Root, event: JsonValue, sequence: int, mut log: BorrowedMu
                 return Err(f"registry signing key {signer.key_id} is permanently revoked")
             if log.signers.get(signer.key_id).is_some():
                 return Err(f"duplicate delegation for registry signing key {signer.key_id}")
-            log.signers[signer.key_id] = signer
+            log.signers[signer.key_id] = AuditedSigner(trust=signer, since=sequence)
             return Ok(delegation_payload(root.registry, key))
         "revoke-key" =>
             require_fields(event, ["sequence", "kind", "key", "reason", "signature"], "key revocation")?
@@ -134,6 +162,7 @@ def admit_event(root: Root, event: JsonValue, sequence: int, mut log: BorrowedMu
             reason = required_text(event, "reason")?
             verify_root_revocation(root, identity, sequence, reason, signature)?
             log.revoked[identity] = reason
+            log.signers[identity].revoked_at = sequence
             return Ok(root_revocation_payload(root.registry, identity, sequence, reason))
         "statement" =>
             require_fields(event, ["sequence", "kind", "key", "payload", "signature"], "statement")?
@@ -150,7 +179,7 @@ def active_signer(log: Borrowed[AuditLog], identity: str, role: str) -> Result[T
     if let Some(reason) = log.revoked.get(identity):
         return Err(f"the registry {role} signing key is revoked: {reason}")
     match log.signers.get(identity):
-        Some(signer) => return Ok(signer)
+        Some(signer) => return Ok(signer.trust)
         None => return Err(f"the registry {role} signing key has no active root delegation")
 
 
@@ -174,7 +203,47 @@ def project_event(mut log: BorrowedMut[AuditLog], statement: VerifiedStatement, 
     elif text.startswith("incan-registry-revocation-v1\n"):
         log.revocations.append(revocation_event(statement, text)?)
     else:
-        require_ordinary_event(text)?
+        event = ordinary_event(text)?
+        kind = required_text(event, "kind")?
+        if kind == "asset":
+            asset = asset_event(event, statement.sequence)?
+            match log.assets.get(asset.archive):
+                Some(before) =>
+                    if before.unit != asset.unit or before.payload != asset.payload:
+                        return Err(f"registry archive {asset.archive} names conflicting units or payloads")
+                None => log.assets[asset.archive] = asset
+        elif kind in ["publish", "adopt", "supersede", "yank", "unyank"]:
+            subject = json_result(event.require("subject"))?
+            package = required_text(subject, "scope")? + "/" + required_text(subject, "name")?
+            validate_loaf_identity(package)?
+            log.version_changes[package] = statement.sequence
+            record_version_event(log, package, subject, kind, event)?
+    return Ok(None)
+
+
+def record_version_event(
+    mut log: BorrowedMut[AuditLog], package: str, subject: JsonValue, kind: str, event: JsonValue,
+) -> Result[None, str]:
+    """Track only source archives and yank state authenticated by the registry log."""
+    # Historical metadata-only publication events have no archive and cannot authorize an index row.
+    if kind in ["publish", "adopt", "supersede"] and event.get("archive").is_none():
+        return Ok(None)
+    version = required_text(subject, "version")?
+    _ = parse_version(version)?
+    key = f"{package}@{version}"
+    if kind in ["yank", "unyank"]:
+        if let Some(mut found) = log.versions.get(key):
+            found.yanked = kind == "yank"
+            log.versions[key] = found
+        return Ok(None)
+    checksum = required_text(event, "archive")?
+    if not fact_digest(checksum):
+        return Err(f"{key}: the signed version event has no canonical source digest")
+    publisher = required_text(event, "actor")?
+    adopted = kind == "adopt" and event.get("adopted").is_some()
+    log.versions[key] = VersionAuthority(
+        checksum=checksum, publisher=publisher, yanked=false, adopted=adopted,
+    )
     return Ok(None)
 
 
@@ -221,7 +290,7 @@ def line_fields(text: str, fields: list[str]) -> Result[Dict[str, str], str]:
     return Ok(values)
 
 
-def require_ordinary_event(text: str) -> Result[None, str]:
+def ordinary_event(text: str) -> Result[JsonValue, str]:
     """Admit the signed ordinary event body without allowing a second spelling of security events."""
     event = parse(text).map_err((_) => "unsupported registry audit statement payload")?
     schema = required_text(event, "schema")?
@@ -237,17 +306,28 @@ def require_ordinary_event(text: str) -> Result[None, str]:
         return Err("the signed registry JSON event must be its body without id or signature")
     if json_text(event)? != text:
         return Err("the signed registry JSON event body is not canonical")
-    return Ok(None)
+    return Ok(event)
 
 
-def require_fields(value: JsonValue, names: list[str], label: str) -> Result[None, str]:
+def asset_event(event: JsonValue, sequence: int) -> Result[AuditedAsset, str]:
+    """Recover the relationship signed by the registry between an asset archive and its compiled bytes."""
+    asset = json_result(event.require("asset"))?
+    archive = required_text(asset, "archive")?
+    unit = required_text(asset, "unit_identity")?
+    payload = required_text(asset, "payload")?
+    if not fact_digest(archive) or not fact_digest(unit) or not fact_digest(payload):
+        return Err("registry asset event needs exact archive, unit and payload digests")
+    return Ok(AuditedAsset(archive=archive, unit=unit, payload=payload[7:], sequence=sequence))
+
+
+pub def require_fields(value: JsonValue, names: list[str], label: str) -> Result[None, str]:
     """Reject fields outside the selected registry wire record shape."""
     if sorted(value.keys()) != sorted(names):
         return Err(f"the registry {label} has unexpected or missing fields")
     return Ok(None)
 
 
-def integer_field(value: JsonValue, name: str) -> Result[int, str]:
+pub def integer_field(value: JsonValue, name: str) -> Result[int, str]:
     """Read a nonnegative integral wire number without coercion."""
     field = json_result(value.require(name))?
     number = json_result(field.expect_int())?
@@ -265,7 +345,7 @@ def key_kind(value: str) -> Result[KeyKind, str]:
         _ => return Err(f"unsupported registry key kind {value}")
 
 
-def signature_field(value: JsonValue) -> Result[Signature, str]:
+pub def signature_field(value: JsonValue) -> Result[Signature, str]:
     """Read the canonical raw or ECDSA signature fields without changing their signed representation."""
     signature = json_result(value.require("signature"))?
     require_fields(signature, ["raw", "r", "s"], "signature")?

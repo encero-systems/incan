@@ -89,12 +89,13 @@ pub def verify_statement(
     sequence: int,
     payload: bytes,
     signature: Signature,
+    path: str = "",
 ) -> Result[VerifiedStatement, str]:
     """Verify an event, index, manifest or checkpoint under a root-delegated registry key."""
     if sequence < 0:
         return Err("a registry statement has a negative sequence")
     digest = hexlify(sha256.digest(payload))
-    signed = statement_payload(trust.registry, trust.key_id, kind, sequence, digest)
+    signed = statement_payload(trust.registry, trust.key_id, kind, sequence, digest, path=path)
     if not verifies(trust.key, signed, signature):
         return Err("the registry statement signature does not verify")
     return Ok(
@@ -146,13 +147,19 @@ pub def delegation_payload(registry: str, key: Key) -> bytes:
     return text.encode("utf-8")
 
 
-pub def statement_payload(registry: str, key_id: str, kind: StatementKind, sequence: int, digest: str) -> bytes:
-    """Canonical signed envelope for one registry statement payload."""
+pub def statement_payload(
+    registry: str, key_id: str, kind: StatementKind, sequence: int, digest: str, path: str = "",
+) -> bytes:
+    """Canonical signed envelope, including the served object path for a detached statement."""
+    location = match path:
+        "" => ""
+        _ => f"path={path}\n"
     text = (
         "incan-registry-statement-v1\n" +
         f"registry={registry}\n" +
         f"key={key_id}\n" +
         f"kind={kind.value()}\n" +
+        location +
         f"sequence={sequence}\n" +
         f"payload-sha256={digest}\n"
     )

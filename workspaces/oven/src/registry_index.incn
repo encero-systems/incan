@@ -1,0 +1,117 @@
+"""Authenticate exact sparse-index bytes before making versions visible to dependency commands."""
+
+from dependency_plans import PublishedVersion
+from files import parse_json
+from json_fields import required_flag, required_text, string_value
+from loaf_identity import validate_loaf_identity
+from registry_audit_wire import VerifiedAudit, integer_field, require_fields, signature_field
+from registry_trust import StatementKind, verify_statement
+from rust_fact_values import fact_digest
+from semver_req import parse_version
+
+
+pub model IndexVersion:
+    """One immutable published source and its availability in the selected registry index."""
+
+    pub loaf: str
+    pub version: str
+    pub checksum: str
+    pub publisher: str
+    pub yanked: bool
+    pub adopted: bool = false
+
+
+pub def published_index_versions(
+    audit: VerifiedAudit, loaf: str, index: bytes, statement: str,
+) -> Result[list[PublishedVersion], str]:
+    """Return available versions from the verified index, including its current yank decisions."""
+    rows = signed_index_rows(audit, loaf, index, statement)?
+    return Ok([PublishedVersion(loaf=row.loaf, version=row.version) for row in rows if not row.yanked])
+
+
+pub def signed_index_rows(
+    audit: VerifiedAudit, loaf: str, index: bytes, statement: str,
+) -> Result[list[IndexVersion], str]:
+    """Bind the entire sparse-index payload to an authenticated checkpoint before reading its rows."""
+    validate_loaf_identity(loaf)?
+    verify_index(audit, loaf, index, statement)?
+    return index_rows(loaf, index)
+
+
+pub def mirror_index_rows(audit: VerifiedAudit, loaf: str, index: bytes) -> Result[list[IndexVersion], str]:
+    """Admit a mirror projection only where the signed log binds its source, publisher and yank state."""
+    validate_loaf_identity(loaf)?
+    mut verified: list[IndexVersion] = []
+    for row in index_rows(loaf, index)?:
+        key = f"{row.loaf}@{row.version}"
+        match audit.versions.get(key):
+            None => return Err(f"{key}: no signed source publication covers the mirror index row")
+            Some(source) =>
+                if source.checksum != row.checksum or source.publisher != row.publisher or source.yanked != row.yanked:
+                    return Err(f"{key}: mirror index row differs from the signed source publication")
+                verified.append(IndexVersion(
+                    loaf=loaf, version=row.version, checksum=source.checksum, publisher=source.publisher,
+                    yanked=source.yanked, adopted=source.adopted,
+                ))
+    if len(verified) != len([key for key in audit.versions.keys() if key.startswith(loaf + "@")]):
+        return Err(f"{loaf}: mirror index is missing versions covered by the signed log")
+    return Ok(verified)
+
+
+def index_rows(loaf: str, index: bytes) -> Result[list[IndexVersion], str]:
+    """Read each unique source version, including withdrawn rows needed to explain an existing pin."""
+    text = index.decode("utf-8", "strict").map_err((_) => f"{loaf}: registry index is not UTF-8")?
+    mut versions: list[IndexVersion] = []
+    mut seen: set[str] = set()
+    for line in text.split("\n"):
+        if line == "":
+            continue
+        row = parse_json(line)?
+        if required_text(row, "name")? != loaf:
+            return Err(f"{loaf}: registry index contains another Loaf")
+        version = required_text(row, "vers")?
+        _ = parse_version(version)?
+        if version in seen:
+            return Err(f"{loaf}: registry index repeats version {version}")
+        seen.add(version)
+        checksum = required_text(row, "cksum")?
+        if not fact_digest(checksum):
+            return Err(f"{loaf} {version}: registry index source digest is malformed")
+        publisher = match row.get("publisher"):
+            Some(value) => string_value(value)?
+            None => ""
+        versions.append(IndexVersion(
+            loaf=loaf, version=version, checksum=checksum, publisher=publisher, yanked=required_flag(row, "yanked")?,
+        ))
+    return Ok(versions)
+
+
+def verify_index(audit: VerifiedAudit, loaf: str, index: bytes, statement: str) -> Result[None, str]:
+    """Require the registry's detached index statement under the key active at its signed position."""
+    document = parse_json(statement)?
+    require_fields(
+        document, ["schema", "kind", "registry", "sequence", "key", "payload-sha256", "signature"], "index statement",
+    )?
+    if (
+        required_text(document, "schema")? != "loaves.pub/statement/1" or
+        required_text(document, "kind")? != "index" or
+        required_text(document, "registry")? != audit.registry
+    ):
+        return Err(f"{loaf}: registry index statement has another schema, kind or registry")
+    sequence = integer_field(document, "sequence")?
+    if sequence < 1 or sequence > audit.checkpoint.length:
+        return Err(f"{loaf}: registry index statement is outside the authenticated checkpoint")
+    if sequence < audit.version_changes.get(loaf).unwrap_or(0):
+        return Err(f"{loaf}: registry index statement precedes a recorded version change")
+    identity = required_text(document, "key")?
+    match audit.signers.get(identity):
+        None => return Err(f"{loaf}: registry index signer has no root delegation")
+        Some(signer) =>
+            if sequence < signer.since or (signer.revoked_at > 0 and sequence >= signer.revoked_at):
+                return Err(f"{loaf}: registry index signer was not active at {sequence}")
+            verified = verify_statement(
+                signer.trust, StatementKind.Index, sequence, index, signature_field(document)?, path=f"index/{loaf}",
+            ).map_err((reason) => f"{loaf}: {reason}")?
+            if required_text(document, "payload-sha256")? != verified.payload_digest:
+                return Err(f"{loaf}: registry index bytes do not match the signed digest")
+            return Ok(None)

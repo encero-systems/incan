@@ -1,0 +1,87 @@
+"""Resolve a dependency edit from authenticated registry state and locally admitted units."""
+
+from dependency_plans import (
+    ManifestChange, PublishedVersion, plan_remove, plan_update, published_version, require_offer_dependency,
+)
+from loaf_identity import is_adopted_scope
+from lock_format import LockLoaf
+from registry_advisory import audit_advisories
+from registry_audit_wire import VerifiedAudit
+from registry_index import IndexVersion
+from registry_revocation import RevocationKind, require_not_revoked
+from registry_units import RegistryUnit
+from rust_fact_values import fact_digest
+from semver_req import compare_versions, parse_requirement, parse_version, requirement_matches
+
+
+pub model RegistryDependencySelection:
+    """One authenticated index's candidates and the installed profile that will consume them."""
+
+    pub audit: VerifiedAudit
+    pub profile: str
+    pub units: list[RegistryUnit]
+    pub publishers: list[str]
+
+    pub def available(self, row: IndexVersion) -> Result[PublishedVersion, str]:
+        """Require current publisher authority and an exact source and profile binding."""
+        label = f"{row.loaf} {row.version}"
+        scope = row.loaf.split("/")[0]
+        if not (row.adopted and is_adopted_scope(scope)) and row.publisher not in self.publishers:
+            return Err(f"{label}: publisher {row.publisher} is not trusted")
+        require_not_revoked(RevocationKind.Publisher, row.publisher, self.audit.revocations)?
+        if row.yanked:
+            return Err(f"{label}: the signed index has yanked this version")
+        audit_advisories(row.loaf, row.version, self.audit.advisories)?
+        registry = f"sha256:{self.audit.registry}"
+        for unit in self.units:
+            if (
+                unit.loaf == row.loaf and unit.version == row.version and unit.registry == registry
+                and unit.profile == self.profile and unit.source_digest == row.checksum
+                and unit.recorded and unit.refusal == "" and fact_digest(unit.entry)
+            ):
+                return Ok(PublishedVersion(loaf=row.loaf, version=row.version))
+        return Err(f"{label}: no unit with the required RFC 124 identity for {self.profile}")
+
+    pub def update(
+        self, locked: LockLoaf, rows: list[IndexVersion], original: str, manifest: str,
+    ) -> Result[ManifestChange, str]:
+        """
+        1. Check that the signed state describes the exact locked source.
+        2. Prefer a newer eligible version. Remove a direct dependency only after an authenticated withdrawal.
+        """
+        # 1. An observation for one registry never edits a pin from another registry.
+        if locked.origin != "registry" or locked.registry != f"sha256:{self.audit.registry}":
+            return Err(f"{locked.name}: the index does not describe the locked registry")
+        requirement = require_offer_dependency(original, manifest, locked.name)?
+        wanted = parse_requirement(requirement)?
+        pinned = [row for row in rows if row.loaf == locked.name and row.version == locked.version]
+        if len(pinned) != 1 or pinned[0].checksum != locked.checksum:
+            return Err(f"{locked.name} {locked.version}: the signed index does not match the locked source")
+        before = pinned[0]
+        blocked = before.yanked or audit_advisories(before.loaf, before.version, self.audit.advisories).is_err()
+
+        # 2. A newer index row defines the upgrade. A signed withdrawal permits an explicit removal if none remains.
+        current = parse_version(locked.version)?
+        mut candidates: list[PublishedVersion] = []
+        for candidate in rows:
+            if candidate.loaf != locked.name or candidate.yanked:
+                continue
+            version = parse_version(candidate.version)?
+            if compare_versions(version, current) <= 0 or not requirement_matches(wanted, version):
+                continue
+            if audit_advisories(candidate.loaf, candidate.version, self.audit.advisories).is_err():
+                continue
+            candidates.append(PublishedVersion(loaf=locked.name, version=candidate.version))
+        if len(candidates) == 0 and blocked:
+            return plan_remove(locked.name, original, manifest)
+        mut available: list[PublishedVersion] = []
+        if let Some(newest) = published_version(candidates, locked.name, requirement, newest=true)?:
+            selected = newest[1].version
+            row = [
+                candidate for candidate in rows if candidate.loaf == locked.name and candidate.version == selected
+            ][0]
+            available.append(self.available(row)?)
+        change = plan_update(locked.name, original, manifest, available)?
+        if blocked and change.text == original:
+            return Err(f"{locked.name} {locked.version}: the requirement blocks recovery from signed registry state")
+        return Ok(change)
