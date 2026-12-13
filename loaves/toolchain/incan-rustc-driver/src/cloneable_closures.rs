@@ -11,6 +11,9 @@ use rustc_middle::ty::TyCtxt;
 use rustc_span::Span;
 use thin_vec::{ThinVec, thin_vec};
 
+#[cfg(test)]
+mod tests;
+
 const NATIVE_MODULE: &str = "callable";
 
 /// Name one definition in the native facet of the standard callable Loaf.
@@ -49,6 +52,9 @@ pub(crate) fn signatures(plan: &Plan) -> Vec<Vec<PlanType>> {
         }
     }
     for value in &plan.enums {
+        for argument in &value.library_type_arguments {
+            collect(argument, &mut result);
+        }
         for variant in &value.variants {
             for field in &variant.fields {
                 collect(field, &mut result);
@@ -68,7 +74,8 @@ pub(crate) fn signatures(plan: &Plan) -> Vec<Vec<PlanType>> {
     result
 }
 
-/// Recurse through the plan's typed composite layouts rather than inspecting serialized names or payloads.
+/// Follow native type construction through each structural carrier. A loan or nested callable can name an erased
+/// object alias even when the unit never declares an owned value of that callable type.
 fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
     match ty {
         PlanType::Closure(signature) | PlanType::ClosureRef(signature) => {
@@ -81,14 +88,38 @@ fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
         }
         PlanType::FunctionPointer(signature)
         | PlanType::FunctionItem(_, signature)
-        | PlanType::CallableArguments(signature) => {
+        | PlanType::CallableArguments(signature)
+        | PlanType::NativeClosure(signature, ..)
+        | PlanType::SharedCallable(signature)
+        | PlanType::ClosureOnce(signature)
+        | PlanType::BorrowingClosure(signature)
+        | PlanType::BorrowingClosureRef(signature)
+        | PlanType::ExclusiveClosure(signature)
+        | PlanType::ExclusiveClosureRef(signature)
+        | PlanType::LendingClosure(signature)
+        | PlanType::LendingClosureRef(signature)
+        | PlanType::ScalarRef(signature)
+        | PlanType::ScalarMutRef(signature)
+        | PlanType::FrozenCollection(_, signature)
+        | PlanType::FrozenCollectionRef(_, signature)
+        | PlanType::TypeToken(signature)
+        | PlanType::Future(signature)
+        | PlanType::NativeSlice(signature)
+        | PlanType::SliceRef(signature)
+        | PlanType::SliceMutRef(signature)
+        | PlanType::NativeArray(signature, _)
+        | PlanType::NativeArrayRef(signature, _)
+        | PlanType::NativeArrayMutRef(signature, _)
+        | PlanType::RawPointer(_, signature)
+        | PlanType::Boxed(signature)
+        | PlanType::HashedIterator(signature) => {
             for ty in signature {
                 collect(ty, signatures);
             }
         }
-        PlanType::Tuple(elements) => {
+        PlanType::Tuple(elements) | PlanType::TupleRef(elements) | PlanType::TupleMutRef(elements) => {
             for element in elements {
-                collect(&crate::plan::tuple_element_type(&element), signatures);
+                collect(&crate::plan::tuple_element_type(element), signatures);
             }
         }
         PlanType::ZipIterator(left, right)
@@ -100,6 +131,8 @@ fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
         PlanType::List(leaf, _)
         | PlanType::ListRef(leaf, _)
         | PlanType::ListMutRef(leaf, _)
+        | PlanType::ListIntoIter(leaf, _)
+        | PlanType::ListIntoIterMutRef(leaf, _)
         | PlanType::Set(leaf)
         | PlanType::SetRef(leaf)
         | PlanType::SetMutRef(leaf)
