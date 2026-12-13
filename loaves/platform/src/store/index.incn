@@ -799,13 +799,14 @@ pub def insert(root: Path, top: str, writer: PageWriter, additions: list[Entry])
     """
     The root of the index that holds `top`'s entries with `additions` replacing or adding entries by key.
 
+    A new entry without a location removes its key without writing a tombstone.
     The additions are merged in one pass: each changed page is read once and placed once in `writer`'s pack, and every
     other page is shared. Every page placed is reachable from the returned root, a reference inside that pack until
     `install_pack` names it (`installed_reference`).
     """
     ordered = sorted_entries(additions)
     if top == "":
-        return build(writer, ordered)
+        return build(writer, [entry for entry in ordered if entry.location is not None])
     if len(ordered) == 0:
         return Ok(top)
     page = read_page(root, top)?
@@ -814,6 +815,8 @@ pub def insert(root: Path, top: str, writer: PageWriter, additions: list[Entry])
     while len(parts) > 1:
         parts = written_chunks(writer, level, parts)?
         level += 1
+    if len(parts) == 0:
+        return Ok("")
     return Ok(parts[0].child)
 
 
@@ -852,7 +855,7 @@ def merged_leaves(entries: list[Entry], additions: list[Entry]) -> list[Entry]:
         else:
             result.append(entry)
     result.extend(additions[taken:])
-    return result
+    return [entry for entry in result if entry.location is not None]
 
 
 def written_chunks(writer: PageWriter, level: int, entries: list[Entry]) -> Result[list[Entry], IndexError]:

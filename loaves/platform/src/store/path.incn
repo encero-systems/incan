@@ -139,6 +139,7 @@ pub model StorePath:
     pub placement: str
     operations: StorePathOps
     context: StoreContextRef
+    pub managed_layouts: bool = false
 
     @staticmethod
     pub def create(value: str, placement: str, operations: StorePathOps, context: StoreContextRef) -> StorePath:
@@ -166,7 +167,17 @@ pub model StorePath:
 
     pub def at(self, value: str) -> StorePath:
         """Return another logical object in the same placement."""
-        return StorePath.create(value, self.placement, self.operations, self.context.clone())
+        return StorePath(
+            value=value, placement=self.placement, operations=self.operations,
+            context=self.context.clone(), managed_layouts=self.managed_layouts,
+        )
+
+    pub def managed(self) -> StorePath:
+        """Carry the admitted database layout policy through this placement's paths."""
+        return StorePath(
+            value=self.value, placement=self.placement, operations=self.operations,
+            context=self.context.clone(), managed_layouts=true,
+        )
 
     pub def joinpath(self, segment: str) -> StorePath:
         """Return a lexical child without querying the placement."""

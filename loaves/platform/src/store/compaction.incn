@@ -10,6 +10,7 @@ from crate.store.files import StoreError, ensure_directory, failure, index_failu
 from crate.store.failure_kind import StoreFailure
 from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, frame_identity, leaf_entries
 from crate.store.path import StorePath as Path
+from crate.store.releases import recover_releases
 from crate.store.segment_reads import begin_segment_reads, end_segment_reads
 
 
@@ -137,6 +138,7 @@ pub def compact_bounded(root: Path, working_bytes: int) -> Result[RewriteReport,
     ensure_directory(locks)?
     held = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
     latest = snapshot(root)?
+    recover_releases(latest)?
     staged = root.joinpath("staging").joinpath(f"compact-{id()}")
     ensure_directory(page_directory(root))?
     frame_limit = working_bytes // 2

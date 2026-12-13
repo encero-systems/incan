@@ -16,6 +16,8 @@ const ENTRY_BYTES: int = 88
 const HEADER_BYTES: int = 16
 pub const KIND_VALUE: int = 0
 pub const KIND_TOMBSTONE: int = 1
+# Internal index maintenance removes a binding without serializing a frame.
+pub const KIND_REMOVE: int = 2
 # Preconditions carried by a staged write.
 pub const EXPECT_ANY: int = 0
 pub const EXPECT_ABSENT: int = 1
@@ -64,6 +66,8 @@ pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[Segmen
     mut entries: Dict[str, SegmentEntry] = {}
     for position in range(len(writes)):
         let write: Borrowed[Write] = writes[position].as_ref()
+        if write.kind != KIND_VALUE and write.kind != KIND_TOMBSTONE:
+            return Err(failure(StoreFailure.Format, write.key, "index removal cannot be encoded as a frame"))
         key = write.key.encode("utf-8")
         prefix = frame_prefix(key)?
         digest = frame_digest(prefix, write)

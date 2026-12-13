@@ -1,0 +1,257 @@
+"""Track exact managed layout reachability and reclaim released objects in bounded increments."""
+
+from rust::std::mem import drop
+from crate.store import Snapshot, ViewRoot, lease_coordinates, lease_token, read_manifest, snapshot, sync_durable
+from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure
+from crate.store.files import publication_boundary, read_text
+from crate.store.failure_kind import StoreFailure
+from crate.store.index import REFERENCE_PACK_PART, read_page
+from crate.store.path import StorePath as Path
+from crate.store.release_state import Reference, ReleaseState, load_reference, release_directory, settle, tracked
+from crate.store.view_layers import inherited_index
+
+# A step handles one view, page, or physical file. A page's own fan-out bounds its dependency changes.
+pub const RELEASE_STEPS: int = 128
+static last_steps: int = 0
+
+
+pub def manage_layouts(
+    root: Path, live: Callable[(Path) -> Result[list[Snapshot], StoreError]],
+) -> Result[None, StoreError]:
+    """Admit the starting graph once, preserving selections already leased by earlier installations."""
+    if tracked(root):
+        return Ok(None)
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    writer = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    if tracked(root):
+        return Ok(None)
+    latest = snapshot(root)?
+    gate = locks.joinpath("lifecycle").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    selected = coordinate(latest)
+    settle(root, selected)?
+    if tracked(root):
+        return Ok(None)
+    mut graph = ReleaseState.open(root)?
+    graph.initialize = true
+    roots = retained(latest)
+    for token in roots.keys():
+        add_selection(graph, roots[token].load(latest)?)?
+    for view in live(root)?:
+        key = selection_key(view)
+        if key not in roots:
+            add_selection(graph, view)?
+            release(graph, key)?
+    graph.prepare(selected)?
+    return settle(root, selected)
+
+
+pub def prepare_publication(latest: Snapshot, following: Snapshot) -> Result[None, StoreError]:
+    """Order the next layout evidence before CURRENT can choose the next generation."""
+    if not latest.root.managed_layouts:
+        return Ok(None)
+    recover_releases(latest)?
+    mut graph = ReleaseState.open(latest.root)?
+    previous = retained(latest)
+    next = retained(following)
+    for name in next.keys():
+        if name not in previous:
+            add_selection(graph, next[name].load(following)?)?
+    for name in previous.keys():
+        if name not in next:
+            release(graph, name)?
+    return graph.prepare(coordinate(following))
+
+
+pub def finish_publication(current: Snapshot) -> Result[None, StoreError]:
+    """Install the selected graph evidence after CURRENT is durable."""
+    if not current.root.managed_layouts:
+        return Ok(None)
+    return settle(current.root, coordinate(current))
+
+
+pub def check_selection(view: Snapshot) -> Result[None, StoreError]:
+    """Refuse registration after the lifecycle gate revoked an exact managed selection."""
+    if not view.root.managed_layouts or view.generation == 0 or view.index == "":
+        return Ok(None)
+    directory = release_directory(view.root)
+    if load_reference(directory, selection_key(view))? is not None:
+        return Ok(None)
+    # A writer may have selected this manifest before applying its redo. It cannot queue it for release yet.
+    current = view.root.joinpath("CURRENT")
+    if current.is_file() and read_text(current)?.strip() == coordinate(view):
+        return Ok(None)
+    return Err(failure(StoreFailure.Expired, lease_token(view), "managed snapshot layout was released"))
+
+
+pub def release_steps() -> int:
+    """Return the number of queue entries examined in this process's most recent managed write."""
+    return last_steps
+
+
+pub def recover_releases(latest: Snapshot) -> Result[None, StoreError]:
+    """Settle an interrupted switch before any new reference changes or deletion."""
+    current = latest.root.joinpath("CURRENT")
+    if not latest.root.managed_layouts or not release_directory(latest.root).joinpath("pending").is_file():
+        return Ok(None)
+    locks = latest.root.joinpath("locks")
+    gate = locks.joinpath("lifecycle").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    if current.is_file():
+        sync_durable(current)?
+    return settle(latest.root, coordinate(latest))
+
+
+pub def advance_releases(current: Snapshot) -> Result[None, StoreError]:
+    """Advance the FIFO from its saved position while registration is excluded."""
+    if not current.root.managed_layouts:
+        return Ok(None)
+    last_steps = 0
+    mut graph = ReleaseState.open(current.root)?
+    count = min([RELEASE_STEPS, graph.positions.tail - graph.positions.head])
+    if count == 0:
+        return Ok(None)
+    locks = current.root.joinpath("locks")
+    gate = locks.joinpath("lifecycle").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    for _step in range(count):
+        key = graph.dequeue()?
+        reclaim_one(current.root, graph, key)?
+        last_steps += 1
+    graph.prepare(coordinate(current))?
+    publication_boundary("release-queue-prepared")
+    return settle(current.root, coordinate(current))
+
+
+def reclaim_one(root: Path, mut graph: ReleaseState, key: str) -> Result[None, StoreError]:
+    """Remove a dead node once its last lease ends and propagate release to its direct dependencies."""
+    item = match graph.reference(key)?:
+        None => return Ok(None)
+        Some(found) => found
+    if item.count != 0:
+        return Ok(None)
+    if key.startswith("v:"):
+        lease = root.joinpath("leases").joinpath(key[2:])
+        if lease.parent().joinpath(f".{key[2:]}.incan.lock").is_file():
+            match lease.store_try_lock_exclusive().map_err((error) => io_failure(lease, error))?:
+                None =>
+                    graph.enqueue(key)
+                    return Ok(None)
+                Some(free) => drop(free)
+    graph.set_reference(key, None)
+    if not key.startswith("p:"):
+        graph.retire_file(key)
+    for edge in item.edges:
+        release(graph, edge)?
+    return Ok(None)
+
+
+model Selection:
+    """The root coordinates in one authenticated manifest, opened only when first retained."""
+
+    name: str
+    generation: int
+    digest: str
+    current: Option[Snapshot] = None
+
+    def load(self, selected: Snapshot) -> Result[Snapshot, StoreError]:
+        """Reuse the next manifest's roots or authenticate one preexisting historical selection."""
+        if let Some(view) = self.current:
+            return Ok(view)
+        return read_manifest(selected.root, self.generation, self.digest, self.name)
+
+
+def retained(selected: Snapshot) -> dict[str, Selection]:
+    """Identify current and historical roots without opening the historical manifests."""
+    mut result: dict[str, Selection] = {}
+    if selected.generation == 0:
+        return result
+    for entry in selected.views.as_ref():
+        view = selection(selected, entry)
+        result[selection_key(view)] = Selection(
+            name=view.view, generation=view.generation, digest=view.digest, current=Some(view),
+        )
+    for name in selected.histories.as_ref().keys():
+        for revision in selected.histories.as_ref()[name].previous:
+            key = "v:" + lease_coordinates(revision.generation, revision.digest, name)
+            result[key] = Selection(name=name, generation=revision.generation, digest=revision.digest)
+    return result
+
+
+def selection(manifest: Snapshot, entry: ViewRoot) -> Snapshot:
+    """Share the checked next manifest's inventory without registering a reader."""
+    return Snapshot(
+        root=manifest.root, generation=manifest.generation, digest=manifest.digest, view=entry.view,
+        index=entry.root, views=manifest.views, histories=manifest.histories,
+    )
+
+
+def selection_key(view: Snapshot) -> str:
+    """Name one manifest's scoped view independently of its physical page identity."""
+    return "v:" + lease_token(view)
+
+
+def coordinate(view: Snapshot) -> str:
+    """Encode the exact CURRENT selection that selects a redo record."""
+    return f"{view.generation} {view.digest}".strip()
+
+
+def add_selection(mut graph: ReleaseState, view: Snapshot) -> Result[None, StoreError]:
+    """Add the selected manifest and index, traversing only previously untracked pages."""
+    key = selection_key(view)
+    if let Some(item) = graph.reference(key)?:
+        graph.set_reference(key, Some(Reference(count=item.count + 1, edges=item.edges)))
+        return Ok(None)
+    mut edges = [f"m:{view.generation}.{view.digest[:16]}"]
+    if view.index != "":
+        edges.append("p:" + view.index)
+    parent = inherited_index(view)
+    if parent != "":
+        edges.append("p:" + parent)
+    for edge in edges:
+        retain(view.root, graph, edge)?
+    graph.set_reference(key, Some(Reference(count=1, edges=edges)))
+    return Ok(None)
+
+
+def retain(root: Path, mut graph: ReleaseState, key: str) -> Result[None, StoreError]:
+    """Account for one incoming edge, discovering direct edges once per authenticated page."""
+    if let Some(item) = graph.reference(key)?:
+        graph.set_reference(key, Some(Reference(count=item.count + 1, edges=item.edges)))
+        return Ok(None)
+    mut edges: list[str] = []
+    if key.startswith("p:"):
+        edges = page_edges(root, key[2:])?
+    graph.set_reference(key, Some(Reference(count=1, edges=edges)))
+    for edge in edges:
+        retain(root, graph, edge)?
+    return Ok(None)
+
+
+def release(mut graph: ReleaseState, key: str) -> Result[None, StoreError]:
+    """Queue an object when its last counted use disappears; defer traversing its edges."""
+    if let Some(item) = graph.reference(key)?:
+        if item.count > 0:
+            remaining = item.count - 1
+            graph.set_reference(key, Some(Reference(count=remaining, edges=item.edges)))
+            if remaining == 0:
+                graph.enqueue(key)
+            return Ok(None)
+    return Err(failure(StoreFailure.Integrity, key, "unbalanced layout release"))
+
+
+def page_edges(root: Path, reference: str) -> Result[list[str], StoreError]:
+    """Derive the pack or file and direct page or segment dependencies from authenticated contents."""
+    page = read_page(root, reference).map_err(index_failure)?
+    mut edges: set[str] = set()
+    parts = reference.split(":")
+    if len(parts) > 1:
+        edges.add("i:" + parts[REFERENCE_PACK_PART])
+    else:
+        edges.add("f:" + reference)
+    for entry in page.entries:
+        if page.level > 0:
+            edges.add("p:" + entry.child)
+        else:
+            match entry.location:
+                Some(location) => edges.add("s:" + location.segment)
+                None => return Err(failure(StoreFailure.Integrity, reference, "index leaf has no location"))
+    return Ok(sorted([edge for edge in edges]))

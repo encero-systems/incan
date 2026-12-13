@@ -18,6 +18,7 @@ from std.primitives.crumb.typed_schema import RowCompatibility
 from std.primitives.crumb.typed_value import decode_view
 from std.primitives.reflection import Reconstruct, Walk
 from crate.projections import BinarySelector, ProjectedBytes
+from crate.retention import expired
 
 
 pub def scan[T with (Reconstruct, Walk)](
@@ -278,13 +279,17 @@ pub class ChangeState[T with (Reconstruct, Walk)] with RecordSource[ChangeEvent[
         _ = self.difference.take_pair()?
         change = self.change(pair)?
         last = self.difference.peek()?.is_none()
-        revision = current_revision(self.difference.selected()?)
+        selected = self.difference.selected()?
+        revision = current_revision(selected)
+        mut expiry = false
+        if pair.after is None:
+            expiry = expired(selected, pair.key).map_err(store_error)?
         position = match last:
             true => self.table.position(revision, revision, 0)
             false => self.table.position(revision, self.difference.base, self.difference.consumed)
         event = ChangeEvent(
             change=change, position=position, transaction=Some(TransactionId(f"{self.table.source}:{revision}")),
-            ends_transaction=last,
+            ends_transaction=last, expired=expiry,
         )
         self.position = position
         if last:
