@@ -7,6 +7,7 @@ pub struct ReadyUnit {
     constructors: Arc<ConstructorIndex>,
     retained_constructors: Arc<ConstructorIndex>,
     body_indices: BodyIndex,
+    runtime: Arc<RuntimeDeclarations>,
     recorded: Arc<crate::RecordedLayouts>,
     publication: Option<LibrarySource>,
     entry_owner: String,
@@ -29,7 +30,7 @@ struct LibrarySource {
 }
 
 /// Drain every frame the checked unit demands. A ready unit will neither read checked modules nor demand runtime again.
-fn close_unit_frames(finishing: Finishing, kind: &str, trace: bool) -> Result<UnitAttempt, crate::LoweringError> {
+fn close_unit_frames(finishing: Finishing<'_>, kind: &str, trace: bool) -> Result<UnitAttempt, crate::LoweringError> {
     let original_nominal_count = finishing.context.nominal_declarations.len();
     trace_lowering(trace, "generic instances");
     let instance_work = planning_stage("settle_governed_instances");
@@ -65,6 +66,7 @@ fn close_unit_frames(finishing: Finishing, kind: &str, trace: bool) -> Result<Un
     drop(signatures);
     let retained_constructors = retained_program.constructors.clone();
     let body_indices = retained_program.body_indices.clone();
+    let runtime = Arc::clone(&retained_program.runtime);
     let recorded = Arc::clone(&retained_program.recorded);
     let publication = (kind == "library").then_some(LibrarySource {
         template_constructors,
@@ -82,6 +84,7 @@ fn close_unit_frames(finishing: Finishing, kind: &str, trace: bool) -> Result<Un
         constructors,
         retained_constructors,
         body_indices,
+        runtime,
         recorded,
         publication,
         entry_owner,
@@ -142,6 +145,7 @@ impl ReadyUnit {
             constructors,
             retained_constructors,
             body_indices,
+            runtime,
             recorded,
             publication,
             entry_owner,
@@ -168,25 +172,9 @@ impl ReadyUnit {
                 &facts,
             )?;
         }
-        if inventories.externals.iter().any(|external| {
-            external.path == "std::boxed::Box::new"
-                && matches!(
-                    external.type_arguments.as_slice(),
-                    [incan_mir_plan_native::PlanType::Model(..)]
-                )
-        }) {
-            let unions = collect_unions(&context);
-            crate::callable_methods::retain_stored_adopter_bridges(
-                &retained_constructors,
-                &context,
-                &intrinsics,
-                &unions,
-                &inventories.functions,
-                &mut inventories.models,
-            )?;
-        }
-        let zip_carriers = runtime_zip_carriers(&retained_constructors, &context, &intrinsics)?;
-        drop(retained_constructors);
+        let zip_carriers =
+            runtime_zip_carriers(&retained_constructors, &context, &body_indices, &runtime, &intrinsics)?;
+        drop((retained_constructors, runtime));
         // Closed frames keep their native layouts. Source readers use the original declaration inventory.
         Arc::make_mut(&mut context)
             .nominal_declarations
@@ -248,7 +236,7 @@ impl ReadyUnit {
     }
 }
 
-impl Finishing {
+impl Finishing<'_> {
     /// Lower the generic instances the preserved ordinary frames demand. When they need runtime declarations, return
     /// the attempt as a continuation with its state from before them restored.
     fn lower_generic_instances(
@@ -306,6 +294,51 @@ struct LibraryPublication<'a> {
     linked_static_exports: &'a BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
 }
 
+/// Checked source and closed layout inputs needed to declare a library's native templates and public names.
+struct LibraryDeclarationInputs<'a> {
+    constructors: &'a ConstructorIndex,
+    source: &'a BodyIrModule,
+    closed: &'a BodyIrModule,
+    references: &'a [String],
+    instances: &'a [NominalInstance],
+    open_native_callables: bool,
+    bodies: &'a [usize],
+    intrinsics: &'a [EnumDeclaration],
+    file: &'a str,
+}
+
+/// Native library items declared without opening the checked statements they may implement.
+#[derive(Default)]
+struct LibraryDeclarations {
+    exports: Vec<PlanExport>,
+    models: Vec<GenericModelDeclaration>,
+    enums: Vec<GenericEnumDeclaration>,
+}
+
+impl LibraryDeclarationInputs<'_> {
+    /// Resolve generic layouts and canonical public names while preserving the source-produced layout order.
+    fn declare(self, layouts: &mut [EnumDeclaration]) -> Result<LibraryDeclarations, String> {
+        let models = generic_models(
+            self.constructors,
+            self.source,
+            self.references,
+            self.instances,
+            self.open_native_callables,
+            self.file,
+        )?;
+        let enums = generic_enums(
+            self.constructors,
+            self.source,
+            self.closed,
+            layouts,
+            self.intrinsics,
+            self.file,
+        )?;
+        let exports = loaf_exports(self.closed, self.bodies, self.source, &models, &enums);
+        Ok(LibraryDeclarations { exports, models, enums })
+    }
+}
+
 impl LibraryPublication<'_> {
     /// The library's exports with its static accessors, and its generic model and enum templates; its native
     /// unions go to `published`.
@@ -321,33 +354,30 @@ impl LibraryPublication<'_> {
         ),
         String,
     > {
-        let templates = generic_models(
-            &self.template_constructors,
-            &self.source_context,
-            &self.template_references,
-            &self.retained_nominals,
-            self.open_native_callables,
-            self.entry_file,
-        )?;
-        drop((self.template_references, self.retained_nominals));
-        let enum_templates = generic_enums(
-            &self.template_constructors,
-            &self.source_context,
-            &self.context,
-            &mut inventories.enums,
-            &self.intrinsics,
-            self.entry_file,
-        )?;
-        drop(self.template_constructors);
-        let mut exports = loaf_exports(
-            &self.context,
-            &self.body_positions,
-            &self.source_context,
-            &templates,
-            &enum_templates,
-        );
+        let LibraryDeclarations {
+            mut exports,
+            models,
+            enums,
+        } = LibraryDeclarationInputs {
+            constructors: &self.template_constructors,
+            source: &self.source_context,
+            closed: &self.context,
+            references: &self.template_references,
+            instances: &self.retained_nominals,
+            open_native_callables: self.open_native_callables,
+            bodies: &self.body_positions,
+            intrinsics: self.intrinsics,
+            file: self.entry_file,
+        }
+        .declare(&mut inventories.enums)?;
         exports.append(&mut inventories.open_exports);
-        drop((self.body_positions, self.source_context));
+        drop((
+            self.template_references,
+            self.retained_nominals,
+            self.template_constructors,
+            self.body_positions,
+            self.source_context,
+        ));
         publish_static_accessors(
             &self.retained_program,
             self.linked_static_exports,
@@ -357,6 +387,6 @@ impl LibraryPublication<'_> {
         )?;
         drop(self.retained_program);
         publish_unions(&self.constructors, &self.context, &self.intrinsics, published)?;
-        Ok((exports, templates, enum_templates))
+        Ok((exports, models, enums))
     }
 }

@@ -330,7 +330,7 @@ pub fn restore_requests(
                 fresh_indices = crate::body_index::body_index(context);
                 &fresh_indices
             };
-            if !current_default_requests(context, indices, body, &defaults) {
+            if !current_default_requests(context, indices, program, body, &defaults) {
                 return None;
             }
         }

@@ -74,7 +74,12 @@ pub fn argument_access(accesses: &[IncanInputAccess], count: usize, slot: usize)
 }
 
 /// Authenticate source-authored input modes; compiler-inferred shared access needs no source permission.
-pub fn validate_source_input_call(module: &BodyIrModule, builder: &Builder, callee: &Body) -> Result<(), String> {
+pub(crate) fn validate_source_input_call(
+    module: &BodyIrModule,
+    builder: &Builder,
+    frame: crate::call_arguments::CallFrame<'_>,
+) -> Result<(), String> {
+    let callee = frame.signature;
     // A returned view obliges its caller to alias the substituted place under a checked profile.
     let explicit = callee.explicit_result_dependency().is_some()
         || callee.params.iter().any(|parameter| {
@@ -96,7 +101,8 @@ pub fn validate_source_input_call(module: &BodyIrModule, builder: &Builder, call
     if caller.canonical.as_ref() != Some(identity) {
         return Err("unsupported Body IR explicit source caller identity mismatch".into());
     }
-    match caller.input_call_profile_gap(callee) {
+    let generator = frame.is_generator(&builder.program.recorded)?;
+    match caller.input_call_profile_gap_for_frame(callee, generator) {
         Some(reason) => Err(format!("unsupported Body IR {reason}")),
         None => Ok(()),
     }

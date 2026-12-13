@@ -1,12 +1,14 @@
 //! Shared native frame storage, ownership transfers, and unwinding calls.
 
+use std::collections::BTreeSet;
+
 use incan_mir_plan_native::{
     BasicBlock, Callee, CalleeKind, Constant, EnumDeclaration, ExternalFunction, FieldProjection, Function, Local,
     Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan, Statement, Terminator, TerminatorKind,
     Unwind, assign as plan_assign, block as plan_block, place as plan_place, tuple_element_type,
 };
 use incan_semantics_core::body_ir::{
-    DecoratedBinding, EnumDeclaration as SourceEnumDeclaration, LocalId, NominalDeclaration, TraitDefaultInstantiation,
+    EnumDeclaration as SourceEnumDeclaration, LocalId, NominalDeclaration, TraitDefaultInstantiation,
     ValueEnumDeclaration,
 };
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
@@ -59,10 +61,9 @@ pub struct Builder {
     pub parameter_count: i64,
     pub blocks: Vec<BasicBlock>,
     pub current: usize,
-    pub source: String,
     pub file: String,
-    /// Each line's starting byte offset in `source`, read once per frame so each span maps by binary search.
-    pub line_starts: Vec<i64>,
+    /// The checked source's line offsets, shared by the authored frame and its lifted helpers.
+    pub line_starts: Option<std::sync::Arc<[i64]>>,
     /// The innermost refusing statement, in checked source coordinates rather than native plan positions.
     pub refusal_span: Option<HirSourceSpan>,
     pub module_identity: String,
@@ -71,6 +72,9 @@ pub struct Builder {
     pub loop_owners: Vec<LoopOwners>,
     /// String slots and their loop-owned scalar checkpoints, scoped through nested loop lowering.
     pub text_positions: Vec<(i64, i64)>,
+    /// Checked declarations shared with the source frame's loop checkpoint allocation.
+    pub(crate) checked_text_loops:
+        Option<std::sync::Arc<[internal_models_native::namespace_nominal_records::TextLoopFacts]>>,
     /// An enclosing unsafe region can mutate storage without a checked exclusive lend.
     pub in_unsafe_region: bool,
     pub externals: Vec<ExternalFunction>,
@@ -108,6 +112,10 @@ pub struct Builder {
     pub function_pointer_locals: Vec<i64>,
     pub name: String,
     pub synthesized: Vec<Function>,
+    /// Current path of checked positions inside this frame, used to identify its generated declarations.
+    pub(crate) helper_sites: Vec<crate::helper_sites::HelperSite>,
+    /// Methods selected from checked static storage and its guard policy in this frame and lifted children.
+    pub(crate) guarded_methods: BTreeSet<String>,
     pub materialized_closures: Vec<i64>,
     pub step_element: Option<PlanType>,
     pub anchor: Option<SourceSpan>,
@@ -152,11 +160,6 @@ impl Builder {
     /// The checked value enum declarations, shared with the program context.
     pub fn value_enums(&self) -> &[ValueEnumDeclaration] {
         &self.program.value_enums
-    }
-
-    /// The checked decorated bindings, shared with the program context.
-    pub fn decorated_bindings(&self) -> &[DecoratedBinding] {
-        &self.program.decorated_bindings
     }
 
     /// The declaration tables a checked place projects through.
@@ -626,23 +629,30 @@ pub fn external_call(
     destination: Place,
     span: &SourceSpan,
 ) {
-    builder.externals.push(ExternalFunction {
+    let declaration = ExternalFunction {
         path: name.to_owned(),
         type_arguments: Vec::new(),
         parameters,
-        return_type: result.clone(),
+        return_type: result,
         span: span.clone(),
-    });
+    };
+    emit_declared_external(builder, declaration, arguments, destination, span);
+}
+
+/// Emit a monomorphic call with its already declared ABI and retain any returned text in the drop ledger.
+pub(crate) fn emit_declared_external(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    arguments: Vec<Operand>,
+    destination: Place,
+    span: &SourceSpan,
+) {
+    let owned = declaration.return_type == PlanType::String;
+    let callee = CalleeKind::External(declaration.path.clone());
     let local = destination.local;
-    terminate_call(
-        builder,
-        CalleeKind::External(name.to_owned()),
-        arguments,
-        destination,
-        span,
-    );
-    // A returned String is a new owner: it is dropped at scope exit or on unwind like any other.
-    if result == PlanType::String {
+    builder.externals.push(declaration);
+    terminate_call(builder, callee, arguments, destination, span);
+    if owned {
         builder.owned.push(local);
     }
 }

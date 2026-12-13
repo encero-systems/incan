@@ -6,7 +6,9 @@ use std::sync::Arc;
 use incan_mir_plan_native::{
     NominalKind, NominalReference, decode_instance_request, describe_nominals, encode_instance_request,
 };
-use incan_semantics_core::body_ir::{BodyIrModule, CallableParam, CallableParamDefault, LocalId};
+use incan_semantics_core::body_ir::{
+    BodyIrModule, CallableParam, CallableParamDefault, LocalId, Statement, StatementKind,
+};
 use incan_semantics_core::{
     CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType,
     IncanType, SemanticSourceTargetKind, SymbolOrigin,
@@ -21,7 +23,7 @@ use crate::nominal_instances::retain_frame_nominals;
 use crate::nominal_records::{PlanDependencySource, product_nominal_table, sync_product_models, unit_product_nominals};
 use crate::program_context::{retain_nominal_tables, synthetic_program_context};
 use crate::symbols::model_symbol;
-use crate::type_parameters::Instance;
+use crate::type_parameters::{Instance, instantiate, instantiate_declaration, merge_instance_requests};
 
 fn function_identity(name: &str, start: usize, end: usize) -> CanonicalSymbolId {
     CanonicalSymbolId::module_declaration(
@@ -40,6 +42,26 @@ fn instance(body: incan_semantics_core::body_ir::Body) -> Instance {
         original_callable: false,
         callable_defaults: Vec::new(),
     }
+}
+
+/// Moving requests between frame producers preserves the selected body allocation and first occurrence order.
+#[test]
+fn merging_instance_requests_transfers_the_checked_template() {
+    let mut body = empty_body("compute");
+    body.canonical = Some(function_identity("compute", 1, 21));
+    std::sync::Arc::make_mut(&mut body.block).stmts.push(Statement {
+        kind: StatementKind::Return { value: None },
+        span: HirSourceSpan::new(12, 21),
+    });
+    let mut omitted = empty_body("other");
+    omitted.canonical = Some(function_identity("other", 22, 43));
+    let first = instance(body.clone());
+    let original = first.body.block.stmts.as_ptr();
+    let mut instances = Vec::new();
+    merge_instance_requests(&mut instances, vec![first, instance(body), instance(omitted)]);
+    assert_eq!(instances.len(), 2);
+    assert_eq!(instances[0].body.block.stmts.as_ptr(), original);
+    assert_eq!(instances[1].body.name, "other");
 }
 
 /// A TOML decoder product can name a document slot that only its closed instance adds to the unit.
@@ -145,6 +167,16 @@ fn generic_instance_requests_select_the_exact_overload() -> Result<(), String> {
     let mut one = empty_body("pick");
     one.canonical = Some(function_identity("pick", 0, 10));
     one.type_parameters = vec!["T".into()];
+    std::sync::Arc::make_mut(&mut one.block).stmts.push(Statement {
+        kind: StatementKind::Return { value: None },
+        span: one.span,
+    });
+    let concrete = [IncanType::Primitive(IncanPrimitiveType::Int)];
+    let executable = instantiate(&one, &concrete, &[])?;
+    let declaration = instantiate_declaration(&one, &concrete, &[])?;
+    assert!(!executable.block.stmts.is_empty());
+    assert!(declaration.block.stmts.is_empty());
+    assert_eq!(declaration, executable.declaration_view());
     let mut two = empty_body("pick");
     two.canonical = Some(function_identity("pick", 12, 28));
     two.span = HirSourceSpan::new(12, 28);

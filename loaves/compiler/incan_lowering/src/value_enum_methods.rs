@@ -23,7 +23,7 @@ use crate::list_methods::{argument_place, argument_value, call_destination};
 use crate::list_values::value_operand;
 use crate::options::{assign_carrier, carrier_layout};
 use crate::plan_indices::{plan_index, table_position};
-use crate::strings::emit_text_helper;
+use crate::strings::CheckedTextHelper;
 use crate::text_plan::owned_literal;
 use crate::value_enums::validate_layout;
 
@@ -361,8 +361,9 @@ fn raw_value_matches(
     let right = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(right.clone(), RvalueKind::Borrow(text.clone()), span));
     let operands = vec![read_place(left, false, span), read_place(right, false, span)];
-    let parameters = vec![PlanType::StringRef, PlanType::StringRef];
-    let result = emit_text_helper(builder, "equal_text", PlanType::Bool, parameters, operands, span);
+    let helper = CheckedTextHelper::for_operation(incan_semantics_core::body_ir::HelperOp::StrEq)
+        .ok_or("checked text equality has no native declaration")?;
+    let result = helper.emit(builder, operands, span);
     drop_owned(builder, text.local, span);
     Ok(read_place(result, false, span))
 }

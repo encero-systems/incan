@@ -1,17 +1,20 @@
 //! Lower sequence builtins: sorting, repetition, concatenation, truth, powers, and text splitting and joining.
 
 use incan_lang::lang::derives::DeriveId;
+use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_mir_plan_native::{
-    BinaryOp, Constant, ListLeaf, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
-    tuple_element_type,
+    BinaryOp, Constant, ExternalFunction, ListLeaf, Operand, Place, PlanType, RvalueKind, SourceSpan,
+    assign as plan_assign, tuple_element_type,
 };
-use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
-    ArgumentElement, BuiltinFnId, Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace,
+    ArgumentElement, Body, BuiltinFnId, Callee, Constant as SourceConstant, HelperOp, Operand as SourceOperand,
+    Place as SourcePlace, PlaceElem,
 };
+use incan_semantics_core::{IncanInputAccess, IncanPrimitiveType, IncanType};
 
+use crate::arithmetic_abi::ArithmeticCall;
 use crate::builtin_calls::{coerce_numeric_operand, validate_exact_float};
-use crate::builtins::{emit_power_operator, list_call, scalar_builtin};
+use crate::builtins::{ScalarBuiltin, emit_list_declaration, emit_power_operator, list_call, list_declaration};
 use crate::call_arguments::call_argument_operand;
 use crate::calls::instantiated_external_call;
 use crate::checked_values::scalar_place;
@@ -19,14 +22,16 @@ use crate::collections::{borrow_collection, collection_call, collection_referenc
 use crate::computed_statics::has_native_static_cell;
 use crate::decls::{has_derive, static_slot};
 use crate::element_places::{element_place_type, is_element_place};
-use crate::frame::{Builder, external_call, literal, place_type, read_place, temporary, value_type};
+use crate::frame::{
+    Builder, emit_declared_external, external_call, literal, place_type, read_place, temporary, value_type,
+};
 use crate::layout_types::native_source_type;
 use crate::list_iteration::shared_sequence_receiver;
 use crate::list_methods::{argument_value, borrowed_list_argument, call_destination, shared_receiver_place};
 use crate::list_values::{list_borrow, value_operand};
 use crate::lists::{is_list, list_element, require_list_shape};
 use crate::models::model_type;
-use crate::numerics::{integer_carrier, numeric_carrier, numeric_name};
+use crate::numerics::{integer_carrier, numeric_carrier};
 use crate::operand_borrows::borrow_text_operand;
 use crate::operators::scalar_operator_operand;
 use crate::plan_indices::table_position;
@@ -108,59 +113,91 @@ pub fn lower_sequence_builtin(
         &place_type(&builder.locals, &receiver),
         "unsupported Body IR sequence builtin type",
     )?;
-    if depth != 1 && builtin == BuiltinFnId::Sum {
-        return Err("unsupported Body IR nested sequence builtin".into());
-    }
     if builtin == BuiltinFnId::Sorted && (leaf != ListLeaf::Float || depth != 1) {
         require_sort_order(builder, &list_element(&leaf, depth))?;
     }
     let reference = list_borrow(builder, receiver, false, span)?;
-    let borrowed = PlanType::ListRef(leaf.clone(), depth);
-    if builtin == BuiltinFnId::Sum {
-        let name = match leaf {
-            ListLeaf::Bool => "sum_bool",
-            ListLeaf::Int => "sum_int",
-            _ => return Err("unsupported Body IR builtin Sum element".into()),
-        };
-        let output = call_destination(builder, destination, PlanType::Int, span)?;
-        external_call(
-            builder,
-            &format!("incan_native_runtime::{name}"),
-            vec![borrowed],
-            PlanType::Int,
-            vec![reference],
-            output,
-            span,
-        );
-        return Ok(());
-    }
-    let result = PlanType::List(leaf.clone(), depth);
-    let output = call_destination(builder, destination, result.clone(), span)?;
-    if leaf == ListLeaf::Float && depth == 1 {
+    let declaration = sequence_builtin_declaration(builtin, leaf, depth, span)?;
+    let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
+    if declaration.type_arguments.is_empty() {
         let local = output.local;
-        external_call(
-            builder,
-            "incan_native_runtime::sorted_float",
-            vec![borrowed],
-            result,
-            vec![reference],
-            output,
-            span,
-        );
-        builder.owned.push(local);
+        emit_declared_external(builder, declaration, vec![reference], output, span);
+        if builtin == BuiltinFnId::Sorted {
+            builder.owned.push(local);
+        }
     } else {
-        list_call(
-            builder,
-            "sorted_list",
-            list_element(&leaf, depth),
-            vec![borrowed],
-            result,
-            vec![reference],
-            output,
-            span,
-        );
+        emit_list_declaration(builder, declaration, vec![reference], output, span);
     }
     Ok(())
+}
+
+/// Select the sequence builtin's exact monomorphic or generic vector ABI.
+pub(crate) fn sequence_builtin_declaration(
+    builtin: BuiltinFnId,
+    leaf: ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    if matches!(builtin, BuiltinFnId::Min | BuiltinFnId::Max) {
+        return extrema_declaration(builtin, leaf, depth, span);
+    }
+    let borrowed = PlanType::ListRef(leaf.clone(), depth);
+    let result = PlanType::List(leaf.clone(), depth);
+    let (path, return_type) = match (builtin, &leaf, depth) {
+        (BuiltinFnId::Sum, ListLeaf::Bool, 1) => ("incan_native_runtime::sum_bool", PlanType::Int),
+        (BuiltinFnId::Sum, ListLeaf::Int, 1) => ("incan_native_runtime::sum_int", PlanType::Int),
+        (BuiltinFnId::Sum, _, 1) => return Err("unsupported Body IR builtin Sum element".into()),
+        (BuiltinFnId::Sum, _, _) => return Err("unsupported Body IR nested sequence builtin".into()),
+        (BuiltinFnId::Sorted, ListLeaf::Float, 1) => ("incan_native_runtime::sorted_float", result),
+        (BuiltinFnId::Sorted, _, _) => {
+            return Ok(list_declaration(
+                "sorted_list",
+                list_element(&leaf, depth),
+                vec![borrowed],
+                result,
+                span,
+            ));
+        }
+        _ => return Err("unsupported Body IR sequence builtin".into()),
+    };
+    Ok(ExternalFunction {
+        path: path.into(),
+        type_arguments: Vec::new(),
+        parameters: vec![borrowed],
+        return_type,
+        span: span.clone(),
+    })
+}
+
+/// Classify a supported scalar sequence and its exact vector borrowing ABI.
+fn extrema_declaration(
+    builtin: BuiltinFnId,
+    leaf: ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    if depth != 1 {
+        return Err("unsupported Body IR nested extrema list".into());
+    }
+    let (suffix, return_type) = match leaf {
+        ListLeaf::Int => ("int", PlanType::Int),
+        ListLeaf::Float => ("float", PlanType::Float),
+        ListLeaf::Bool => ("bool", PlanType::Bool),
+        ListLeaf::Str => ("text", PlanType::String),
+        _ => return Err("unsupported Body IR extrema list element".into()),
+    };
+    let name = if builtin == BuiltinFnId::Max {
+        "maximum"
+    } else {
+        "minimum"
+    };
+    Ok(ExternalFunction {
+        path: format!("incan_native_runtime::{name}_{suffix}"),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::ListRef(leaf, depth)],
+        return_type,
+        span: span.clone(),
+    })
 }
 
 /// Require retained native ordering for new model and compound sorting shapes.
@@ -216,10 +253,10 @@ pub fn lower_list_repeat(
         &place_type(&builder.locals, &output),
         "unsupported Body IR list_repeat type",
     )?;
-    let element = list_element(&leaf, depth);
-    let types = [element.clone(), PlanType::Int];
+    let declaration = list_repeat_declaration(leaf, depth, span);
+    let types = &declaration.parameters;
     let mut operands = Vec::with_capacity(2);
-    for (argument, ty) in arguments.iter().zip(&types) {
+    for (argument, ty) in arguments.iter().zip(types) {
         match argument.as_one() {
             Some(value) => operands.push(call_argument_operand(
                 builder,
@@ -232,17 +269,20 @@ pub fn lower_list_repeat(
             None => return Err("unsupported Body IR list_repeat spread".into()),
         }
     }
-    list_call(
-        builder,
+    crate::builtins::emit_list_declaration(builder, declaration, operands, output, span);
+    Ok(())
+}
+
+/// Declare the selected owned item and the vector it repeats into.
+pub(crate) fn list_repeat_declaration(leaf: ListLeaf, depth: i64, span: &SourceSpan) -> ExternalFunction {
+    let element = list_element(&leaf, depth);
+    list_declaration(
         "repeat_list",
         element.clone(),
         vec![element, PlanType::Int],
         PlanType::List(leaf, depth),
-        operands,
-        output,
         span,
-    );
-    Ok(())
+    )
 }
 
 /// Classify both input carriers without reading them, then borrow each value once for concatenation. A lent slice is
@@ -267,20 +307,22 @@ pub fn lower_list_concat(
         borrowed_list_argument(builder, arguments, 0, false, span)?,
         borrowed_list_argument(builder, arguments, 1, false, span)?,
     ];
-    let result = PlanType::List(leaf.clone(), depth);
-    let output = call_destination(builder, destination, result.clone(), span)?;
+    let declaration = list_concat_declaration(leaf, depth, span);
+    let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
+    crate::builtins::emit_list_declaration(builder, declaration, operands, output, span);
+    Ok(())
+}
+
+/// Declare the vector concatenation ABI shared by the checked operands and native emission.
+pub(crate) fn list_concat_declaration(leaf: ListLeaf, depth: i64, span: &SourceSpan) -> ExternalFunction {
     let borrowed = PlanType::ListRef(leaf.clone(), depth);
-    list_call(
-        builder,
+    crate::builtins::list_declaration(
         "concat_list",
         list_element(&leaf, depth),
         vec![borrowed.clone(), borrowed],
-        result,
-        operands,
-        output,
+        PlanType::List(leaf, depth),
         span,
-    );
-    Ok(())
+    )
 }
 
 /// Preserve builtin truthiness for admitted scalars, lists, and hashed collections.
@@ -303,14 +345,13 @@ pub fn lower_truth_builtin(
         return Err("unsupported Body IR Bool arity".into());
     }
     let ty = argument_type(builder, arguments, 0, span)?;
-    if let Some((name, result)) = scalar_builtin(BuiltinFnId::Bool, &ty) {
-        let operand = argument_value(builder, arguments, 0, span)?;
-        let path = format!("incan_native_runtime::{name}");
-        external_call(builder, &path, vec![ty], result, vec![operand], output, span);
-        return Ok(());
-    }
     if matches!(ty, PlanType::String | PlanType::StringRef | PlanType::FrozenStr) {
         return text_truth(builder, &arguments[0], output, span);
+    }
+    if let Some(scalar) = ScalarBuiltin::select(BuiltinFnId::Bool, &ty) {
+        let operand = argument_value(builder, arguments, 0, span)?;
+        crate::frame::emit_declared_external(builder, scalar.declare(span), vec![operand], output, span);
+        return Ok(());
     }
     if is_collection(&ty) {
         let receiver = shared_receiver_place(builder, arguments, 0, span)?;
@@ -388,15 +429,9 @@ fn text_truth(
     let incoming = builder.owned.clone();
     let reference = borrow_text_operand(builder, value, span)?;
     let result = output.local;
-    external_call(
-        builder,
-        "incan_native_runtime::truth_text",
-        vec![PlanType::StringRef],
-        PlanType::Bool,
-        vec![reference],
-        output,
-        span,
-    );
+    let scalar = ScalarBuiltin::select(BuiltinFnId::Bool, &PlanType::StringRef)
+        .ok_or("checked text truth has no native operation")?;
+    crate::frame::emit_declared_external(builder, scalar.declare(span), vec![reference], output, span);
     drop_borrowed_text_temporaries(builder, &incoming, result, span);
     Ok(())
 }
@@ -452,15 +487,10 @@ fn lower_exact_integer_power(
         return Err("unsupported Body IR mixed Pow operands".into());
     }
     let exponent = coerce_numeric_operand(builder, exponent, &PlanType::Int, span)?;
-    external_call(
-        builder,
-        &format!("incan_native_runtime::power_{}", numeric_name(target)),
-        vec![target.clone(), PlanType::Int],
-        target.clone(),
-        vec![base, exponent],
-        destination,
-        span,
-    );
+    let declaration = ArithmeticCall::Power
+        .declare(target.clone(), span)
+        .ok_or("unsupported Body IR sized integer power")?;
+    crate::frame::emit_declared_external(builder, declaration, vec![base, exponent], destination, span);
     Ok(())
 }
 
@@ -490,33 +520,101 @@ pub fn lower_split_helper(
     if arguments.is_empty() || arguments.len() > 2 {
         return Err("invalid Body IR str_split arity".into());
     }
-    let omitted = arguments.len() == 1
-        || matches!(
-            arguments[1].as_one(),
-            Some(SourceOperand::Constant(SourceConstant::None))
-        );
-    let mut name = "split_default_text";
-    let mut parameters = vec![PlanType::StringRef];
-    let mut operands = vec![text_argument(builder, arguments, 0, span)?];
-    if !omitted {
-        name = "split_text";
-        parameters.push(PlanType::StringRef);
-        operands.push(text_argument(builder, arguments, 1, span)?);
-    }
-    let result = PlanType::List(ListLeaf::Str, 1);
-    let output = call_destination(builder, destination, result.clone(), span)?;
+    let selected =
+        crate::strings::CheckedTextHelper::for_split(arguments).ok_or("unsupported Body IR text argument spread")?;
+    let operands = (0..selected.arity())
+        .map(|index| text_argument(builder, arguments, index, span))
+        .collect::<Result<Vec<_>, _>>()?;
+    let output = call_destination(builder, destination, selected.result().clone(), span)?;
     let local = output.local;
-    external_call(
-        builder,
-        &format!("incan_native_runtime::{name}"),
-        parameters,
-        result,
-        operands,
-        output,
-        span,
-    );
+    emit_declared_external(builder, selected.declare(span), operands, output, span);
     builder.owned.push(local);
     Ok(())
+}
+
+/// The two native signatures for joining owned strings, selected by the checked list input's carrier.
+#[derive(Clone, Copy)]
+pub(crate) enum TextJoinInput {
+    /// A synchronous read-only input lends a flat string slice.
+    Slice,
+    /// An admitted vector is lent intact.
+    List,
+}
+
+impl TextJoinInput {
+    /// Determine the linkage from the checked string list. Only a whole local can lend the native slice.
+    pub(crate) fn for_checked_call(
+        body: &Body,
+        callee: &Callee,
+        arguments: &[ArgumentElement],
+        generator: impl FnOnce() -> bool,
+    ) -> Option<Self> {
+        let (Callee::Helper(HelperOp::StrJoin), [separator, values]) = (callee, arguments) else {
+            return None;
+        };
+        separator.as_one()?;
+        let SourceOperand::Place(read) = values.as_one()? else {
+            return None;
+        };
+        if !read.place.projection.is_empty() {
+            return Some(Self::List);
+        }
+        let local = read.place.local_id().map(|local| local.index());
+        let storage = match read.place.global() {
+            Some(global) => &global.ty,
+            None => &body.locals.get(local?)?.ty,
+        };
+        if storage.collection_arguments(CollectionTypeId::List)? != [IncanType::Primitive(IncanPrimitiveType::Str)] {
+            return None;
+        }
+        let Some(parameter) = body
+            .params
+            .iter()
+            .find(|parameter| Some(parameter.local.index()) == local)
+        else {
+            return Some(Self::List);
+        };
+        let native = crate::call_arguments::stored_parameter_type_for_frame(
+            body,
+            parameter,
+            PlanType::List(ListLeaf::Str, 1),
+            generator(),
+        )
+        .ok()?;
+        match native {
+            PlanType::SliceRef(_) => Some(Self::Slice),
+            PlanType::List(..) | PlanType::ListRef(..) | PlanType::ListMutRef(..) => Some(Self::List),
+            _ => None,
+        }
+    }
+
+    /// Select the canonical runtime path matching the executable's representation.
+    pub(crate) fn path(self) -> &'static str {
+        match self {
+            Self::Slice => "incan_std_primitives::strings::str_join",
+            Self::List => "incan_native_runtime::join_text",
+        }
+    }
+
+    /// Recover the same concrete contract from an ordered checked runtime row.
+    pub(crate) fn for_path(path: &str) -> Option<Self> {
+        [Self::Slice, Self::List].into_iter().find(|input| input.path() == path)
+    }
+
+    /// Declare the exact vector or instantiated slice call at the checked join site.
+    pub(crate) fn declare(self, span: &SourceSpan) -> ExternalFunction {
+        let (input, type_arguments) = match self {
+            Self::Slice => (PlanType::SliceRef(vec![PlanType::String]), vec![PlanType::StringRef]),
+            Self::List => (PlanType::ListRef(ListLeaf::Str, 1), Vec::new()),
+        };
+        ExternalFunction {
+            path: self.path().into(),
+            parameters: vec![PlanType::StringRef, input],
+            return_type: PlanType::String,
+            type_arguments,
+            span: span.clone(),
+        }
+    }
 }
 
 /// Join an admitted flat string list, materializing a projected element or slice once before borrowing it. A lent
@@ -538,12 +636,13 @@ pub fn lower_join_helper(
         }
         let operands = vec![text_argument(builder, arguments, 0, span)?, view];
         let output = call_destination(builder, destination, PlanType::String, span)?;
+        let join = TextJoinInput::Slice.declare(span);
         return instantiated_external_call(
             builder,
-            "incan_std_primitives::strings::str_join",
-            vec![PlanType::StringRef],
-            vec![PlanType::StringRef, PlanType::SliceRef(vec![PlanType::String])],
-            PlanType::String,
+            &join.path,
+            join.type_arguments,
+            join.parameters,
+            join.return_type,
             operands,
             output,
             span,
@@ -562,14 +661,6 @@ pub fn lower_join_helper(
         list_borrow(builder, values, false, span)?,
     ];
     let output = call_destination(builder, destination, PlanType::String, span)?;
-    external_call(
-        builder,
-        "incan_native_runtime::join_text",
-        vec![PlanType::StringRef, PlanType::ListRef(ListLeaf::Str, 1)],
-        PlanType::String,
-        operands,
-        output,
-        span,
-    );
+    emit_declared_external(builder, TextJoinInput::List.declare(span), operands, output, span);
     Ok(())
 }

@@ -9,7 +9,7 @@ use incan_mir_plan_native::{
     decode_plan_function_record, encode_lowering_refusal, product_nominals, read_module_admission, source_span,
 };
 
-use crate::async_::integer_entry;
+use crate::entry_frames::IntegerEntry;
 use crate::file_access;
 use crate::native_interface::{publish_whole_plan_record, read_report_plan};
 use crate::plan_modules::{AdmittedProduct, PlanAdmissions, report_admitted};
@@ -404,7 +404,7 @@ fn keyed_plan_with_a_returning_main_refuses_the_entry_event() -> Result<(), Stri
     );
     let request = Request::new("returning-main-wrapper")?;
     main.name = "authored_main".into();
-    let wrapper = integer_entry(&main, "main".into());
+    let wrapper = IntegerEntry::new("main".into(), main.name.clone(), main.span.clone()).lower();
     let inputs = inputs(&main);
     let references = product_nominals(&main, &[], std::slice::from_ref(&wrapper))?;
     retain_scalar(
@@ -644,6 +644,19 @@ fn complete_admitted_interface_matches_the_whole_plan_bytes() -> Result<(), Stri
     let whole = plan(vec![function], &[]);
     publish_plan_records(&whole, &request.products, &request.report, &request.admissions)?;
     assert_interface_plan_matches(&request, &whole)?;
+    let interface = file_access::read_file(request.report(INTERFACE_REPORT))?;
+    let mut tables = whole.clone();
+    tables.functions.clear();
+    crate::publish_plan_records_from(
+        &tables,
+        &whole.functions[..],
+        &request.products,
+        &request.report,
+        &request.admissions,
+    )
+    .map_err(String::from)?;
+    assert_eq!(file_access::read_file(request.report(INTERFACE_REPORT))?, interface);
+    assert_interface_plan_matches(&request, &whole)?;
     file_access::remove_file(request.entry_event()?.ok_or("missing selected entry event")?)?;
 
     evidence.digest = format!("sha256:{}", "ef".repeat(32));
@@ -673,3 +686,52 @@ pub(super) fn assert_interface_plan_matches(request: &Request, unit: &Plan) -> R
     assert_eq!(native, expected);
     Ok(())
 }
+
+/// One independently selected exact positioned page.
+fn positioned_selection(digest: &str, output: &str, pin: [u8; 32]) -> PlanModuleSelection {
+    use incan_mir_plan_native::{PlanModuleSelectionRecord, PlanSelectedModule, PlanSelectionScope};
+
+    PlanModuleSelection::test_selection(
+        PlanModuleSelectionRecord {
+            scope: PlanSelectionScope {
+                store_root: String::new(),
+                placement: "memory:1".into(),
+                manifest: "ab".repeat(32),
+                generation: 4,
+                view: "home".into(),
+                index: "index".into(),
+                origin: "probe".into(),
+                profile: "incan.lowering-records/12".into(),
+            },
+            modules: vec![PlanSelectedModule {
+                module: "m".into(),
+                output: output.into(),
+                digest: digest.into(),
+                count: 1,
+                positioned: true,
+                rank: 1,
+                certificate: "probe-order".into(),
+            }],
+        },
+        pin,
+    )
+}
+
+/// Reopen a whole module carrying an external constant without reading its executable or per-frame declarations.
+/// Report actual emitted scalar definitions, omitting the ordinary pseudo-entry binding.
+fn ordinary_events(request: &Request) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for path in file_access::read_dir(&request.report)? {
+        if path.extension().is_some_and(|suffix| suffix == "event") {
+            let event = decode_lowering_event(&file_access::read_file(&path)?)?;
+            if event.role != "entry" {
+                names.push(event.function);
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+#[path = "record_plan_positioned_reopen.rs"]
+mod positioned_reopen;

@@ -1,11 +1,13 @@
 //! Frozen equality borrows the actual static wrappers and delegates to their PartialEq contract.
 
-use incan_mir_plan_native::{Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
+use incan_mir_plan_native::{
+    ExternalFunction, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+};
 use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace,
 };
 
-use crate::calls::instantiated_external_call;
+use crate::calls::emit_instantiated_external;
 use crate::checked_values::scalar_place;
 use crate::element_places::{element_place_type, is_element_place};
 use crate::frame::{Builder, place_type, read_place, temporary};
@@ -130,25 +132,32 @@ pub fn compare_frozen(
                 borrow_frozen(builder, first_place, span)?,
                 borrow_frozen(builder, second_place, span)?,
             ];
-            let path = if *operator == BinOp::Ne {
-                "incan_native_runtime::unequal_model"
-            } else {
-                "incan_native_runtime::equal_model"
-            };
             let output = temporary(builder, PlanType::Bool, span);
-            let parameters = vec![frozen_reference_type(&ty)?, frozen_reference_type(&ty)?];
-            instantiated_external_call(
-                builder,
-                path,
-                vec![ty],
-                parameters,
-                PlanType::Bool,
-                references,
-                output.clone(),
-                span,
-            )?;
+            let declaration = frozen_comparison_declaration(&ty, *operator == BinOp::Ne, span)?;
+            emit_instantiated_external(builder, declaration, references, output.clone())?;
             Ok(Some(read_place(output, false, span)))
         }
         _ => Err("unsupported Body IR mixed frozen equality".into()),
     }
+}
+
+/// Bind PartialEq to the exact frozen wrapper and the shared views both operands lend.
+pub(crate) fn frozen_comparison_declaration(
+    ty: &PlanType,
+    unequal: bool,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let path = if unequal {
+        "incan_native_runtime::unequal_model"
+    } else {
+        "incan_native_runtime::equal_model"
+    };
+    let reference = frozen_reference_type(ty)?;
+    Ok(ExternalFunction {
+        path: path.to_owned(),
+        type_arguments: vec![ty.clone()],
+        parameters: vec![reference.clone(), reference],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    })
 }

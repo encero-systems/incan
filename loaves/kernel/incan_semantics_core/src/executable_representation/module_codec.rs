@@ -6,6 +6,18 @@ use super::{
     NominalDeclaration, Serialize, TraitFieldBindings, malformed,
 };
 
+/// Encode a checked declaration in a request-private native receipt. Named fields preserve optional Body IR facts.
+pub fn encode_native_declaration<T: ?Sized + Serialize>(value: &T) -> Result<Vec<u8>, ExecutableRepresentationError> {
+    crumb_projection::write(Kind::NativeDeclarations, value)
+}
+
+/// Restore that declaration with the published checked types and their field defaults.
+pub fn decode_native_declaration<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, ExecutableRepresentationError> {
+    crumb_projection::read(Kind::NativeDeclarations, bytes)
+}
+
 /// Encode an entire checked module for internal round-trip diagnostics through the same Crumb codec as Loaf facts.
 pub fn encode_module(module: &BodyIrModule) -> Result<Vec<u8>, ExecutableRepresentationError> {
     let fields = trait_fields(&module.nominal_declarations);

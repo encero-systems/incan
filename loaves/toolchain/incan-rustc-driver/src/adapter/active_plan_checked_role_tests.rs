@@ -1,0 +1,249 @@
+//! Demand checked initializer and decorator roles independently.
+
+use super::{check_fixture, eager_fixture_plan, issue_fixture, prepare_frames};
+use crate::adapter::active_plan::NativeBodySource;
+use incan_frontend::typechecker::executable_frames::ExecutableScopeRecords;
+use incan_lowering::{NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, namespace_nominal_frames};
+use incan_mir_plan_native::fold_native_frame;
+use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::executable_representation::CheckedBodyRole;
+
+/// Publish a fixture's checked namespace with separately addressable executable fields.
+fn graph_fixture_body_view(
+    file: &str,
+    module: &mut BodyIrModule,
+) -> Result<(internal_models::MappedView, ExecutableScopeRecords), Box<dyn std::error::Error>> {
+    use incan_frontend::typechecker::executable_frames::encode_graph_executable_namespace;
+    use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
+
+    let scopes = ExecutableScopeRecords::pack(file, module)?;
+    let bytes = encode_graph_executable_namespace(file, module, &scopes.digests, &scopes.slots)?;
+    let graph = internal_models::GraphNamespaceValue {
+        module: file.into(),
+        interface: vec![1],
+        body_ir: bytes,
+        lowering_inputs: Vec::new(),
+        package_roots: Vec::new(),
+        call_reads: Vec::new(),
+        call_reads_known: true,
+        identity_proof: Vec::new(),
+        stored_callable_evidence: Vec::new(),
+    };
+    let encoded = encode_graph_namespace_value(&graph).map_err(|why| format!("{why:?}"))?;
+    let backing = decode_owned_namespace_view(&encoded).map_err(|why| format!("{why:?}"))?;
+    Ok((backing.body_ir, scopes))
+}
+
+/// The selected planning roster leaves computed statics in the indexed executable value.
+#[test]
+fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::typechecker::executable_frames::{
+        GraphExecutableBodyRows, encode_namespace_plan_roster, open_namespace_plan_roster,
+    };
+    use incan_semantics_core::body_ir::StaticInitializer;
+
+    let source = "class Counter:\n    pub value: int\n\nstatic FIRST: Counter = Counter(value=2)\n\nstatic SECOND: Counter = Counter(value=3)\n\ndef total() -> int:\n    return FIRST.value + SECOND.value\n";
+    let file = "lease.incn";
+    let mut module = check_fixture(source)?;
+    let (body_view, scopes) = graph_fixture_body_view(file, &mut module)?;
+    let facts = namespace_nominal_frames(&module);
+    let planning = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
+    let mut layouts = RecordedLayouts::default();
+    layouts.record_plan_frames("lease", Vec::new(), facts, "test".into())?;
+    let mut spool = Vec::new();
+    let leased = layouts
+        .spool_selected_modules(&mut spool, [&module])?
+        .ok_or("missing checked static lease")?;
+    let spool = leased.install(&mut layouts, std::io::Cursor::new(spool))?;
+    let declarations = open_namespace_plan_roster(&planning, file, None, |_, _, _| {
+        Err("static placement opened an ordinary declaration scope".into())
+    })?;
+    let reader = internal_models::prepare_executable_namespace_reader()?;
+    let rows = GraphExecutableBodyRows::open(
+        &reader,
+        &body_view,
+        file,
+        &module.module_id,
+        module.bodies.len(),
+        scopes.slots.len(),
+    )?;
+    assert_eq!(declarations.static_declarations.len(), 2);
+    for position in [1, 0] {
+        let StaticInitializer::Computed(declaration) = &declarations.static_declarations[position].initial else {
+            return Err("missing computed initializer declaration".into());
+        };
+        let StaticInitializer::Computed(executable) = &module.static_declarations[position].initial else {
+            return Err("missing computed initializer body".into());
+        };
+        assert!(declaration.block.stmts.is_empty() && declaration.scopes.is_empty());
+        assert!(!executable.block.stmts.is_empty());
+        assert_eq!(rows.static_initializer(position, declaration)?, **executable);
+        assert_eq!(
+            incan_lowering::NamespaceExecutableSource::demand(
+                &*spool,
+                declaration,
+                NamespaceBodyDemand::StaticInitializer
+            )?,
+            **executable
+        );
+        assert!(rows.static_initializer(1 - position, declaration).is_err());
+    }
+    Ok(())
+}
+
+/// The two checked consumers can separately restore the original and the generic decorator computation.
+#[test]
+fn checked_graph_and_spool_restore_independent_decorator_roles() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::typechecker::executable_frames::{
+        GraphExecutableBodyRows, encode_namespace_plan_roster, open_namespace_plan_roster,
+    };
+
+    let source =
+        "def decorate[F](func: F) -> F:\n    return func\n\n@decorate\ndef echo[T](value: T) -> T:\n    return value\n";
+    let file = "lease.incn";
+    let mut module = check_fixture(source)?;
+    let (body_view, scopes) = graph_fixture_body_view(file, &mut module)?;
+    let facts = namespace_nominal_frames(&module);
+    let planning = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
+    let mut layouts = RecordedLayouts::default();
+    layouts.record_plan_frames("lease", Vec::new(), facts, "test".into())?;
+    let mut archive = Vec::new();
+    let lease = layouts
+        .spool_selected_modules(&mut archive, [&module])?
+        .ok_or("missing checked decorator lease")?;
+    let spool = lease.install(&mut layouts, std::io::Cursor::new(archive))?;
+    let declarations = open_namespace_plan_roster(&planning, file, None, |_, _, _| {
+        Err("decorator placement opened an ordinary declaration scope".into())
+    })?;
+    let reader = internal_models::prepare_executable_namespace_reader()?;
+    let rows = GraphExecutableBodyRows::open(
+        &reader,
+        &body_view,
+        file,
+        &module.module_id,
+        module.bodies.len(),
+        scopes.slots.len(),
+    )?;
+    let [retained] = module.decorated_bindings.as_slice() else {
+        return Err("missing checked decorator fixture".into());
+    };
+    let [declared] = declarations.decorated_bindings.as_slice() else {
+        return Err("missing checked decorator declarations".into());
+    };
+    let original = &declared.original_body;
+    let initializer = declared
+        .initializer
+        .as_deref()
+        .ok_or("missing checked decorator initializer")?;
+    let expected_initializer = retained
+        .initializer
+        .as_deref()
+        .ok_or("missing executable decorator initializer")?;
+    assert!(initializer.block.stmts.is_empty() && original.block.stmts.is_empty());
+    assert_eq!(rows.decorator_initializer(0, initializer)?, *expected_initializer);
+    assert_eq!(rows.decorator_original(0, original)?, retained.original_body);
+    assert_eq!(
+        spool.demand(initializer, NamespaceBodyDemand::DecoratorInitializer)?,
+        *expected_initializer
+    );
+    assert_eq!(
+        spool.demand(original, NamespaceBodyDemand::DecoratorOriginal)?,
+        retained.original_body
+    );
+    assert_eq!(
+        spool.demand(initializer, NamespaceBodyDemand::DecoratorInitializer)?,
+        *expected_initializer
+    );
+    Ok(())
+}
+
+/// Demand a decorated overload's initializer and original without opening either visible wrapper.
+#[test]
+fn module_decorator_declares_distinct_checked_frames_before_demand() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "def pass_int(func: Callable[(int) -> int]) -> Callable[(int) -> int]:\n    return func\n\n",
+        "def pass_bool(func: Callable[(bool) -> bool]) -> Callable[(bool) -> bool]:\n    return func\n\n",
+        "@pass_int\ndef echo(value: int) -> int:\n    return value\n\n",
+        "@pass_bool\ndef echo(value: bool) -> bool:\n    return value\n",
+    );
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    issue_fixture(directory, source)?;
+    let (tables, headers, checked) = prepare_frames(directory, "library", &[])?;
+    let eager = eager_fixture_plan(directory, source, "library", &[])?;
+    assert_eq!(tables.statics, eager.statics);
+    let selected = headers
+        .iter()
+        .enumerate()
+        .filter(|(_, header)| {
+            header.name.ends_with("__incan_original") || header.name.starts_with("__incan_static_init_")
+        })
+        .map(|(position, _)| position)
+        .rev()
+        .collect::<Vec<_>>();
+    assert_eq!(selected.len(), 4);
+    for (count, position) in selected.into_iter().enumerate() {
+        assert!(checked.checked_input(position)?.is_some());
+        let header = &headers[position];
+        let mut pending = checked.native.pending.lock().map_err(|why| why.to_string())?;
+        let (mut function, _, _, _) = pending.lower(
+            position,
+            NamespaceBodyDemand::OrdinaryFrame {
+                page_miss: "checked fixture",
+            },
+        )?;
+        fold_native_frame(&mut function, checked.native.source_enums)?;
+        assert!(header.matches(&function));
+        let eager = eager
+            .functions
+            .iter()
+            .find(|frame| frame.name == header.name)
+            .ok_or("missing eager decorator frame")?;
+        assert_eq!(postcard::to_allocvec(&function)?, postcard::to_allocvec(&**eager)?);
+        let scopes = checked.spool.scopes.lock().map_err(|why| why.to_string())?;
+        assert_eq!(scopes.len(), count + 1);
+        assert!(scopes.values().all(|scope| scope.upgrade().is_none()));
+    }
+    Ok(())
+}
+
+/// Literal cells, the computed runner, and a checked runtime call declare their inputs before executable demand.
+#[test]
+fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "def seed() -> int:\n    print()\n    return 17\n\nstatic VALUE: int = seed()\n",
+        "static ITEMS: list[int] = [1, 2]\n",
+        "static COUNTS: dict[str, int] = {\"row\": 2}\n",
+    );
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    issue_fixture(directory, source)?;
+    let (tables, headers, checked) = prepare_frames(directory, "library", &[])?;
+    let eager = eager_fixture_plan(directory, source, "library", &[])?;
+    assert_eq!(tables.statics, eager.statics);
+    assert_eq!(tables.externals, eager.externals);
+    assert_eq!(headers.len(), 5);
+    assert!(
+        headers
+            .iter()
+            .map(|header| header.name.as_str())
+            .eq(eager.functions.iter().map(|frame| frame.name.as_str()))
+    );
+    for (position, count) in [(4, 0), (3, 0), (1, 0), (2, 1), (0, 2)] {
+        assert!(checked.checked_input(position)?.is_some());
+        let function = checked.claim_from(position, &tables)?;
+        assert!(headers[position].matches(&function));
+        assert_eq!(
+            postcard::to_allocvec(&**function)?,
+            postcard::to_allocvec(&*eager.functions[position])?
+        );
+        let scopes = checked.spool.scopes.lock().map_err(|why| why.to_string())?;
+        assert_eq!(scopes.len(), count);
+        assert!(scopes.values().all(|scope| scope.upgrade().is_none()));
+    }
+    assert_eq!(
+        &*checked.requested.lock().map_err(|why| why.to_string())?,
+        &[4, 3, 1, 2, 0]
+    );
+    Ok(())
+}

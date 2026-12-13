@@ -6,40 +6,40 @@ use incan_mir_plan_native::{
     describe_nominals, encode_checked_layout, product_nominals, unit_nominals,
 };
 use incan_semantics_core::body_ir::{
-    EnumDeclaration as SourceEnum, LinkedLayoutWitness, NominalDeclaration, StaticDeclaration,
+    BodyIrModule, EnumDeclaration as SourceEnum, LinkedLayoutWitness, NominalDeclaration, StaticDeclaration,
+    StaticInitializer,
 };
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness, semantic_digest};
 use incan_semantics_core::stable_identity::StableDeclarationId;
-use incan_semantics_core::{
-    CanonicalSymbolId, CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
-};
+use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, SymbolOrigin};
 use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 use internal_models_native::namespace_nominal_records::NominalFrameFacts;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
 
 use crate::classes::body_module_identity;
 use crate::program_context::ProgramContext;
-use crate::scalar_store::retain_scalar;
 use crate::symbols::model_symbol;
 
 /// The described rows of a program's model, enum, static and carrier tables, each at its declaration's position.
 ///
 /// Source tables grow within one planning. Intrinsic carriers also grow, but a suspended attempt can withdraw its
 /// speculative suffix. Reusing those rows checks the current carrier meaning before keeping a description.
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DescribedNominals {
     models: Vec<(ProductNominal, String)>,
     enums: Vec<(ProductNominal, String)>,
     statics: Vec<ProductNominal>,
+    #[serde(with = "crate::receipt_fields")]
     carriers: Arc<Vec<DescribedCarrier>>,
 }
 
 /// The exact checked inputs to one carrier description. Its current native name belongs to the unit's slot.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct DescribedCarrier {
     key: Option<CheckedType>,
     variants: Vec<(String, usize)>,
@@ -80,8 +80,18 @@ pub struct RecordedLayouts {
     models: HashMap<CanonicalSymbolId, (String, String)>,
     enums: HashMap<CanonicalSymbolId, (String, String)>,
     frames: HashMap<String, Arc<RecordedPlanFrames>>,
-    pub(crate) executables: HashMap<String, Arc<dyn crate::NamespaceExecutableSource>>,
+    authored_products: Arc<AuthoredProductInputs>,
+    dependency_frames: HashMap<String, Arc<RecordedPlanFrames>>,
+    pub(crate) executables: HashMap<String, crate::namespace_executable::NamespaceExecutableSources>,
+    pub(crate) spool_installed: bool,
     dependencies: Option<Arc<dyn PlanDependencySource>>,
+}
+
+/// Product key inputs captured while the native unit still owns its authored checked executable fields.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct AuthoredProductInputs {
+    positions: BTreeMap<String, Vec<PlanFrameWitness>>,
+    scalars: BTreeMap<CompilerNodeId, crate::plan_product_inputs::AuthoredScalarInput>,
 }
 
 /// Authenticated provider generations selected by the current compilation's dependency bindings.
@@ -113,7 +123,7 @@ enum RecordedPlanFrames {
     Produced {
         frames: Vec<PlanFrameWitness>,
         nominals: Vec<NominalFrameFacts>,
-        revision: String,
+        revision: Option<String>,
     },
     Selected {
         source: Arc<dyn PlanFrameSource>,
@@ -144,7 +154,11 @@ impl RecordedPlanFrames {
     }
 
     /// Locate an exact authored frame's layout and member facts without loading its checked statements.
-    fn nominal(&self, body: &incan_semantics_core::body_ir::Body) -> Result<Option<RecordedNominalFrame<'_>>, String> {
+    fn nominal(
+        &self,
+        body: &incan_semantics_core::body_ir::Body,
+        owner: &str,
+    ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
         let (rows, rebound_calls): (&[NominalFrameFacts], _) = match self {
             Self::Produced { nominals, .. } => (nominals, None),
             Self::Selected {
@@ -157,10 +171,10 @@ impl RecordedPlanFrames {
                     .get_or_init(|| source.read_nominal_frames())
                     .as_ref()
                     .map_err(Clone::clone)?,
-                Some(rebound_calls.as_ref()),
+                (!rebound_calls.is_empty()).then_some(rebound_calls.as_ref()),
             ),
         };
-        let index = rows.binary_search_by(|row| row.owner.as_str().cmp(body.direct_call_id.path()));
+        let index = rows.binary_search_by(|row| row.owner.as_str().cmp(owner));
         let available = index
             .ok()
             .map(|position| &rows[position])
@@ -173,6 +187,43 @@ impl RecordedPlanFrames {
 }
 
 impl RecordedLayouts {
+    /// Encode already admitted layout witnesses and authored product inputs for a deferred native session.
+    pub fn native_layout_witnesses(&self) -> Result<Vec<u8>, String> {
+        postcard::to_allocvec(&(&self.models, &self.enums, self.authored_products.as_ref()))
+            .map_err(|why| why.to_string())
+    }
+
+    /// Restore the admitted layout facts without repeating layout validation against source declarations.
+    pub fn from_native_layout_witnesses(bytes: &[u8]) -> Result<Self, String> {
+        let (models, enums, inputs) = postcard::from_bytes(bytes).map_err(|why| why.to_string())?;
+        Ok(Self {
+            models,
+            enums,
+            authored_products: Arc::new(inputs),
+            ..Self::default()
+        })
+    }
+
+    /// Lend the local nominal tapes that have no independently selected graph companion.
+    pub fn native_authored_nominals(&self) -> impl Iterator<Item = (&str, &[NominalFrameFacts])> {
+        self.frames.iter().filter_map(|(owner, frame)| match frame.as_ref() {
+            RecordedPlanFrames::Produced {
+                nominals,
+                revision: None,
+                ..
+            } => Some((owner.as_str(), nominals.as_slice())),
+            _ => None,
+        })
+    }
+
+    /// Lend the already admitted nominal tape for a dependency executable.
+    pub fn native_dependency_nominals(&self, owner: &str) -> Option<&[NominalFrameFacts]> {
+        match self.dependency_frames.get(owner)?.as_ref() {
+            RecordedPlanFrames::Produced { nominals, .. } => Some(nominals),
+            RecordedPlanFrames::Selected { .. } => None,
+        }
+    }
+
     /// Bind Plan products to the same admitted declarations and provider generations the checker used.
     pub fn select_dependencies(&mut self, source: Arc<dyn PlanDependencySource>) {
         self.dependencies = Some(source);
@@ -186,6 +237,130 @@ impl RecordedLayouts {
     /// Identify editable source namespaces that have an exact produced or selected placement roster.
     pub(crate) fn has_source_roster(&self, module: &str) -> bool {
         self.frames.contains_key(module)
+    }
+
+    /// Admit the declaration facts for a fresh authored module that has no graph companion.
+    /// When a graph reader already admitted the module, its declaration authority stays selected.
+    pub fn admit_authored_frames(&mut self, module: &BodyIrModule) {
+        let owner = module.module_id.path();
+        if !self.has_source_roster(owner) {
+            self.frames.insert(
+                owner.to_owned(),
+                Arc::new(RecordedPlanFrames::Produced {
+                    frames: Vec::new(),
+                    nominals: crate::namespace_nominal_frames(module),
+                    revision: None,
+                }),
+            );
+        }
+    }
+
+    /// Keep a spooled body's existing product lookup inputs while its authored statements are still present.
+    /// Graph witnesses keep precedence. Only bodies with a checked lowering witness need an independent input.
+    pub fn admit_authored_products(
+        &mut self,
+        module: &BodyIrModule,
+        source: &str,
+        admitted: &std::collections::BTreeSet<&CompilerNodeId>,
+        positioned: bool,
+    ) -> Result<(), String> {
+        if positioned {
+            let owner = module.module_id.path();
+            let graph_frames = self.selected_plan_frames(owner)?;
+            let needed = module
+                .bodies
+                .iter()
+                .map(|body| &body.direct_call_id)
+                .filter(|id| admitted.contains(id) && plan_frame_witness(graph_frames, id).is_none())
+                .collect();
+            let frames = crate::namespace_plan_frames(module, source, &needed);
+            if !frames.is_empty() {
+                Arc::make_mut(&mut self.authored_products)
+                    .positions
+                    .insert(owner.to_owned(), frames);
+            }
+        } else {
+            let mut lines = None;
+            for body in &module.bodies {
+                if admitted.contains(&body.direct_call_id) {
+                    let starts = lines.get_or_insert_with(|| crate::checked_values::line_starts(source));
+                    if let Some(input) = crate::plan_product_inputs::AuthoredScalarInput::capture(body, starts) {
+                        Arc::make_mut(&mut self.authored_products)
+                            .scalars
+                            .insert(body.direct_call_id.clone(), input);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Lend the original scalar digest's preimage coordinates and exact checked-body hash.
+    pub(crate) fn authored_scalar(
+        &self,
+        id: &CompilerNodeId,
+    ) -> Option<&crate::plan_product_inputs::AuthoredScalarInput> {
+        self.authored_products.scalars.get(id)
+    }
+
+    /// Move the invocation's captured product inputs into the checked handoff before the compiler worker retires.
+    pub fn take_authored_products(&mut self) -> Result<AuthoredProductInputs, String> {
+        Arc::try_unwrap(std::mem::take(&mut self.authored_products))
+            .map_err(|_| "checked handoff product inputs still have another reader".into())
+    }
+
+    /// Attach the same product inputs in the rustc process without reopening the checked executable.
+    pub fn install_authored_products(&mut self, inputs: AuthoredProductInputs) {
+        self.authored_products = Arc::new(inputs);
+    }
+
+    /// Lend the exact declaration facts already produced for a module that has no selected graph companion.
+    pub fn authored_nominals(&self, module: &str) -> Option<&[NominalFrameFacts]> {
+        match self.frames.get(module)?.as_ref() {
+            RecordedPlanFrames::Produced {
+                nominals,
+                revision: None,
+                ..
+            } => Some(nominals),
+            _ => None,
+        }
+    }
+
+    /// Restore a source declaration's nominal facts after its executable moved to an independent archive.
+    pub fn install_authored_nominals(&mut self, module: &str, nominals: Vec<NominalFrameFacts>) -> Result<(), String> {
+        self.add_plan_frames(
+            module,
+            RecordedPlanFrames::Produced {
+                frames: Vec::new(),
+                nominals,
+                revision: None,
+            },
+        )
+    }
+
+    /// Install transferred Loaf declaration facts without assigning authored graph or instance-product identity.
+    pub fn install_dependency_frames(
+        &mut self,
+        module: &str,
+        nominals: Vec<NominalFrameFacts>,
+        executable: Arc<dyn crate::namespace_executable::NamespaceExecutableSource>,
+    ) -> Result<(), String> {
+        if self.frames.contains_key(module)
+            || self.dependency_frames.contains_key(module)
+            || self.executables.contains_key(module)
+        {
+            return Err("multiple executable authorities for one selected Loaf module".into());
+        }
+        self.dependency_frames.insert(
+            module.to_owned(),
+            Arc::new(RecordedPlanFrames::Produced {
+                frames: Vec::new(),
+                nominals,
+                revision: None,
+            }),
+        );
+        self.executables.entry(module.to_owned()).or_default().published = Some(executable);
+        Ok(())
     }
 
     /// Record the layout witness, its specialization and version digests, of the model declared at `canonical`.
@@ -214,7 +389,7 @@ impl RecordedLayouts {
             RecordedPlanFrames::Produced {
                 frames,
                 nominals,
-                revision,
+                revision: Some(revision),
             },
         )
     }
@@ -243,27 +418,48 @@ impl RecordedLayouts {
         module: String,
         source: Arc<dyn crate::NamespaceExecutableSource>,
     ) -> Result<(), String> {
-        if !self.frames.contains_key(&module) || self.executables.insert(module, source).is_some() {
+        if !self.frames.contains_key(&module) {
             return Err("namespace executable has no unique selected planning roster".into());
         }
+        let sources = self.executables.entry(module).or_default();
+        if sources.published.is_some() {
+            return Err("namespace executable has no unique selected planning roster".into());
+        }
+        sources.published = Some(source);
         Ok(())
     }
 
-    /// A module gets exactly one producer roster in this request, including an explicitly empty roster.
+    /// Admit a module's single producer roster, including an empty roster, before replacing any existing authority.
     fn add_plan_frames(&mut self, module: &str, frames: RecordedPlanFrames) -> Result<(), String> {
-        if self.frames.insert(module.to_owned(), Arc::new(frames)).is_some() {
-            return Err("multiple namespace Plan witness rosters for one selected module".into());
+        match self.frames.entry(module.to_owned()) {
+            Entry::Vacant(slot) => {
+                slot.insert(Arc::new(frames));
+                Ok(())
+            }
+            Entry::Occupied(_) => Err("multiple namespace Plan witness rosters for one selected module".into()),
         }
-        Ok(())
     }
 
     /// Borrow the already authenticated input of one declaration in the selected source graph.
     pub(crate) fn plan_frame(&self, module: &str, id: &CompilerNodeId) -> Result<Option<&PlanFrameWitness>, String> {
-        Ok(plan_frame_witness(self.plan_frames(module)?, id))
+        Ok(plan_frame_witness(self.selected_plan_frames(module)?, id))
     }
 
-    /// Lend the positioned roster once for all of a module's product lookups.
-    pub(crate) fn plan_frames(&self, module: &str) -> Result<&[PlanFrameWitness], String> {
+    /// Lend the positioned inputs used by ordinary lookups and page replay for every body in the module.
+    pub(crate) fn positioned_plan_frames(&self, module: &str) -> Result<PositionedPlanFrames<'_>, String> {
+        Ok(PositionedPlanFrames {
+            selected: self.selected_plan_frames(module)?,
+            authored: self
+                .authored_products
+                .positions
+                .get(module)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Lend the graph's positioned roster. Its rows establish authority for named generic templates.
+    fn selected_plan_frames(&self, module: &str) -> Result<&[PlanFrameWitness], String> {
         match self.frames.get(module) {
             Some(frames) => frames.frames(),
             None => Ok(&[]),
@@ -276,7 +472,7 @@ impl RecordedLayouts {
         module: &str,
     ) -> Option<(&str, Option<&BTreeMap<CanonicalSymbolId, CanonicalSymbolId>>)> {
         match self.frames.get(module)?.as_ref() {
-            RecordedPlanFrames::Produced { revision, .. } => Some((revision, None)),
+            RecordedPlanFrames::Produced { revision, .. } => Some((revision.as_deref()?, None)),
             RecordedPlanFrames::Selected {
                 source, rebound_calls, ..
             } => Some((
@@ -291,15 +487,8 @@ impl RecordedLayouts {
         &self,
         body: &incan_semantics_core::body_ir::Body,
     ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
-        if self.frames.is_empty() || body.canonical.is_none() {
-            return Ok(None);
-        }
-        let owner = body_module_identity(body)?;
-        let frame = match self.frames.get(&owner) {
-            Some(frames) => frames.nominal(body),
-            None => Ok(None),
-        }?;
-        if frame.is_none() && self.executables.contains_key(&owner) {
+        let frame = self.namespace_role(body, CheckedBodyRole::Callable)?;
+        if frame.is_none() && self.is_deferred(body)? {
             return Err(format!(
                 "namespace planning omits selected frame {}",
                 body.direct_call_id
@@ -308,14 +497,69 @@ impl RecordedLayouts {
         Ok(frame)
     }
 
+    /// Read the exact layout facts for a selected role. Earlier records keep static facts with their live bodies.
+    pub(crate) fn namespace_role(
+        &self,
+        body: &incan_semantics_core::body_ir::Body,
+        role: CheckedBodyRole,
+    ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
+        self.nominal_record(body, &role.record_owner(&body.direct_call_id))
+    }
+
+    /// Borrow the declaration-side demands of the exact selected model field default.
+    pub(crate) fn namespace_model_default(
+        &self,
+        body: &incan_semantics_core::body_ir::Body,
+        slot: usize,
+    ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
+        self.nominal_record(body, &crate::nominal_frames::model_default_owner(body, slot))
+    }
+
+    /// Select a lifted evaluator's demands from the same authenticated namespace as its parent.
+    pub(crate) fn namespace_evaluator(
+        &self,
+        body: &incan_semantics_core::body_ir::Body,
+        address: &str,
+    ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
+        self.nominal_record(body, address)
+    }
+
+    /// Resolve a checked record from its module and exact address within the shared planning rows.
+    fn nominal_record(
+        &self,
+        body: &incan_semantics_core::body_ir::Body,
+        record: &str,
+    ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
+        if (self.frames.is_empty() && self.dependency_frames.is_empty()) || body.canonical.is_none() {
+            return Ok(None);
+        }
+        let owner = body_module_identity(body)?;
+        match self.frames.get(&owner).or_else(|| self.dependency_frames.get(&owner)) {
+            Some(frames) => frames.nominal(body, record),
+            None => Ok(None),
+        }
+    }
+
     /// Whether this frame owns a yield, from its original statements or their independently checked demand.
     pub(crate) fn is_generator(&self, body: &incan_semantics_core::body_ir::Body) -> Result<bool, String> {
+        self.is_generator_for_role(body, CheckedBodyRole::Callable)
+    }
+
+    /// Resolve the selected role's generator shape from its live body or authenticated layout projection.
+    pub(crate) fn is_generator_for_role(
+        &self,
+        body: &incan_semantics_core::body_ir::Body,
+        role: CheckedBodyRole,
+    ) -> Result<bool, String> {
         if !body.block.stmts.is_empty() {
             return Ok(body.is_generator());
         }
-        Ok(self
-            .namespace_frame(body)?
-            .map_or_else(|| body.is_generator(), |frame| frame.facts.demands.generator))
+        let frame = if role == CheckedBodyRole::Callable {
+            self.namespace_frame(body)?
+        } else {
+            self.namespace_role(body, role)?
+        };
+        Ok(frame.map_or_else(|| body.is_generator(), |frame| frame.facts.demands.generator))
     }
 
     /// The witness recorded for a source model, which carries no type arguments.
@@ -332,6 +576,20 @@ impl RecordedLayouts {
             return None;
         }
         self.enums.get(&declaration.canonical).cloned()
+    }
+}
+
+/// Borrow one module's positioned inputs without copying or joining its sorted witness rows.
+#[derive(Default)]
+pub(crate) struct PositionedPlanFrames<'a> {
+    selected: &'a [PlanFrameWitness],
+    authored: &'a [PlanFrameWitness],
+}
+
+impl<'a> PositionedPlanFrames<'a> {
+    /// Prefer the graph's admitted frame, then use the exact authored inputs captured before spooling.
+    pub(crate) fn get(&self, id: &CompilerNodeId) -> Option<&'a PlanFrameWitness> {
+        plan_frame_witness(self.selected, id).or_else(|| plan_frame_witness(self.authored, id))
     }
 }
 
@@ -530,11 +788,19 @@ fn linked_layout(
     record.map(|witness| witness.as_ref().clone())
 }
 
-/// Describe one static cell by its stable declaration identity and the digest of its whole checked declaration: its
-/// type and its initializer decide how a reader loads it and whether the reader first initializes its module.
+/// Describe the static storage a consumer reads, including the representation and initialization policy.
 fn static_nominal(declaration: &StaticDeclaration) -> ProductNominal {
     let identity = StableDeclarationId::from_canonical(&declaration.canonical, None, None);
-    match (identity, semantic_digest(declaration)) {
+    let meaning = match &declaration.initial {
+        // A consumer calls the independently declared cell. The initializer's body keys its own executable.
+        StaticInitializer::Computed(_) => semantic_digest(&(
+            "incan.static-computed-storage/1",
+            &declaration.canonical,
+            &declaration.ty,
+        )),
+        _ => semantic_digest(declaration),
+    };
+    match (identity, meaning) {
         (Some(stable), Ok(digest)) => ProductNominal {
             kind: NominalKind::Static,
             identity: format!("static:{}", stable.render_compact()),
@@ -569,12 +835,26 @@ pub fn retain_named_scalar(
     frames: &[Function],
     requests: &[Vec<u8>],
 ) -> Result<Vec<NominalReference>, String> {
+    let (references, encoded) = encode_named_scalar(function, runtime, unit, inputs, positions, frames, requests)?;
+    crate::scalar_store::publish_record(directory, inputs, &encoded)?;
+    Ok(references)
+}
+
+/// Encode a function and its named declarations without assuming its selected input directory is writable.
+pub(crate) fn encode_named_scalar(
+    function: &Function,
+    runtime: &[ExternalFunction],
+    unit: &UnitNominals,
+    inputs: &[String],
+    positions: &[(i64, i64)],
+    frames: &[Function],
+    requests: &[Vec<u8>],
+) -> Result<(Vec<NominalReference>, Vec<u8>), String> {
     let references = product_nominals(function, runtime, frames)?;
     let nominals = describe_nominals(&references, unit)?;
-    retain_scalar(
-        directory, inputs, function, runtime, &nominals, positions, frames, requests,
-    )?;
-    Ok(references)
+    let encoded =
+        crate::scalar_store::encoded_record(inputs, function, runtime, &nominals, positions, frames.iter(), requests)?;
+    Ok((references, encoded))
 }
 
 /// Combine an admitted declaration identity with its closed specialization and complete checked version.

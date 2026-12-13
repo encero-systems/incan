@@ -6,9 +6,8 @@ use std::path::PathBuf;
 use crate::ast_build::{binding, ident};
 use crate::declarations::{item, ty};
 use crate::error::PlanError;
-use crate::plan::{
-    AttributeArgument, AttributeValue, CalleeKind, ForeignFunction, NativeAttribute, Plan, TerminatorKind,
-};
+use crate::native_requirements::ForeignUse;
+use crate::plan::{AttributeArgument, AttributeValue, ForeignFunction, NativeAttribute};
 use rustc_ast as ast;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
@@ -17,27 +16,19 @@ use thin_vec::{ThinVec, thin_vec};
 
 /// Declare each selected foreign symbol once, refusing conflicting signatures under one retained declaration key.
 pub(crate) fn items(
-    plan: &Plan,
+    uses: &[ForeignUse],
     generator: &ast::attr::AttrIdGenerator,
     span: Span,
 ) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut selected = BTreeMap::new();
-    for function in &plan.functions {
-        for block in &function.blocks {
-            let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
-                continue;
-            };
-            let CalleeKind::Foreign(declaration) = &callee.kind else {
-                continue;
-            };
-            if let Some(previous) = selected.insert(&declaration.name, declaration)
-                && previous != declaration
-            {
-                return Err(PlanError::Invalid {
-                    function: function.name.clone(),
-                    reason: "conflicting verified foreign declaration".into(),
-                });
-            }
+    for ForeignUse { owner, declaration } in uses {
+        if let Some(previous) = selected.insert(&declaration.name, declaration)
+            && previous != declaration
+        {
+            return Err(PlanError::Invalid {
+                function: owner.clone(),
+                reason: "conflicting verified foreign declaration".into(),
+            });
         }
     }
     Ok(selected
@@ -49,17 +40,15 @@ pub(crate) fn items(
 /// The static archives the native link line names, each where the linker finds it. A Clove names its library through
 /// the plan's foreign calls and a declared C artifact through `-l static=`; both are searched in the `-L` native
 /// directories in order, so the governed compiler can be granted exactly these files and nothing beside them.
-pub(crate) fn linked_archives(plan: &Plan, rustc_args: &[String]) -> Vec<PathBuf> {
-    let mut names: Vec<String> = Vec::new();
-    for function in &plan.functions {
-        for block in &function.blocks {
-            if let TerminatorKind::Call(callee, ..) = &block.terminator.kind
-                && let CalleeKind::Foreign(declaration) = &callee.kind
-                && !declaration.clove.is_empty()
-                && !names.contains(&declaration.library)
-            {
-                names.push(declaration.library.clone());
-            }
+pub(crate) fn linked_archives(
+    foreign: &[crate::native_requirements::ForeignUse],
+    rustc_args: &[String],
+) -> Vec<PathBuf> {
+    let mut names = Vec::new();
+    for used in foreign {
+        let declaration = &used.declaration;
+        if !declaration.clove.is_empty() && !names.contains(&declaration.library) {
+            names.push(declaration.library.clone());
         }
     }
     static_archives(&names, rustc_args)
@@ -108,65 +97,57 @@ fn static_archives(names: &[String], rustc_args: &[String]) -> Vec<PathBuf> {
 /// Each call names its Clove and configuration; the unit description names the archive Oven compiled for it. A plan
 /// that links two configurations of one Clove is refused, because both archives define the same symbols.
 pub(crate) fn clove_link_arguments(
-    plan: &Plan,
+    uses: &[ForeignUse],
     cloves: &[incan_driver::unit::UnitClove],
 ) -> Result<Vec<String>, PlanError> {
     let mut selected: BTreeMap<&str, &str> = BTreeMap::new();
     let mut arguments: Vec<String> = Vec::new();
-    for function in &plan.functions {
-        for block in &function.blocks {
-            let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
-                continue;
-            };
-            let CalleeKind::Foreign(declaration) = &callee.kind else {
-                continue;
-            };
-            if declaration.clove.is_empty() {
-                continue;
-            }
-            let invalid = |reason: String| PlanError::Invalid {
-                function: function.name.clone(),
-                reason,
-            };
-            if let Some(previous) = selected.insert(&declaration.clove, &declaration.configuration)
-                && previous != declaration.configuration
-            {
-                return Err(invalid(format!(
-                    "Clove `{}` is linked in configurations `{previous}` and `{}` in one link closure",
+    for ForeignUse { owner, declaration } in uses {
+        if declaration.clove.is_empty() {
+            continue;
+        }
+        let invalid = |reason: String| PlanError::Invalid {
+            function: owner.clone(),
+            reason,
+        };
+        if let Some(previous) = selected.insert(&declaration.clove, &declaration.configuration)
+            && previous != declaration.configuration
+        {
+            return Err(invalid(format!(
+                "Clove `{}` is linked in configurations `{previous}` and `{}` in one link closure",
+                declaration.clove, declaration.configuration
+            )));
+        }
+        let clove = cloves
+            .iter()
+            .find(|clove| clove.name == declaration.clove)
+            .ok_or_else(|| invalid(format!("the unit describes no Clove `{}`", declaration.clove)))?;
+        let configuration = clove
+            .configurations
+            .iter()
+            .find(|configuration| configuration.name == declaration.configuration)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "Clove `{}` has no compiled configuration `{}`",
                     declaration.clove, declaration.configuration
-                )));
-            }
-            let clove = cloves
-                .iter()
-                .find(|clove| clove.name == declaration.clove)
-                .ok_or_else(|| invalid(format!("the unit describes no Clove `{}`", declaration.clove)))?;
-            let configuration = clove
-                .configurations
-                .iter()
-                .find(|configuration| configuration.name == declaration.configuration)
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "Clove `{}` has no compiled configuration `{}`",
-                        declaration.clove, declaration.configuration
-                    ))
-                })?;
-            let directory = configuration
-                .archive
-                .parent()
-                .ok_or_else(|| invalid("a Clove archive has no directory".into()))?;
-            let search = format!("-Lnative={}", directory.display());
-            if !arguments.contains(&search) {
-                arguments.push(search);
-            }
-            if clove.cplusplus {
-                let runtime = if cfg!(target_os = "macos") {
-                    "-ldylib=c++"
-                } else {
-                    "-ldylib=stdc++"
-                };
-                if !arguments.iter().any(|argument| argument == runtime) {
-                    arguments.push(runtime.to_owned());
-                }
+                ))
+            })?;
+        let directory = configuration
+            .archive
+            .parent()
+            .ok_or_else(|| invalid("a Clove archive has no directory".into()))?;
+        let search = format!("-Lnative={}", directory.display());
+        if !arguments.contains(&search) {
+            arguments.push(search);
+        }
+        if clove.cplusplus {
+            let runtime = if cfg!(target_os = "macos") {
+                "-ldylib=c++"
+            } else {
+                "-ldylib=stdc++"
+            };
+            if !arguments.iter().any(|argument| argument == runtime) {
+                arguments.push(runtime.to_owned());
             }
         }
     }

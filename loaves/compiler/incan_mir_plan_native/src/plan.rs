@@ -2,11 +2,13 @@
 
 use std::fmt;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use incan_semantics_core::wire_digest::WireDigest;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::body::{BasicBlock, Callee, FieldMetadata, Local, Parameter};
+use crate::body_uses::{NativeBodyUse, NativeBodyUseIndex};
 use crate::record_types::CheckedType;
 use crate::types::{PlanType, SourceSpan, TupleElement};
 
@@ -150,11 +152,66 @@ impl Function {
 // E2-finalized-plan-slot-interop: the authored PlacedRecord result cannot lend a finalized native Function.
 #[derive(Clone)]
 pub struct FunctionSlot {
-    function: Arc<Function>,
+    function: Arc<PositionedFunction>,
     placement_independent: bool,
 }
 
+/// One shared native function allocation with a fingerprint of its exact positioned wire bytes.
+#[derive(Clone)]
+pub struct PositionedFunction {
+    body: Function,
+    digest: OnceLock<Result<[u8; 32], String>>,
+    uses: OnceLock<NativeBodyUseIndex>,
+}
+
+impl Deref for PositionedFunction {
+    type Target = Function;
+
+    /// Lend the immutable positioned function to its native body consumer.
+    fn deref(&self) -> &Function {
+        &self.body
+    }
+}
+
+impl PositionedFunction {
+    /// Lend the effects indexed during placement. A wire product builds its process-local index on first use.
+    pub fn native_uses(&self) -> impl Iterator<Item = NativeBodyUse<'_>> {
+        self.uses
+            .get_or_init(|| NativeBodyUseIndex::for_body(&self.body))
+            .uses(&self.body)
+    }
+}
+
 impl FunctionSlot {
+    /// Share the immutable function with a downstream reader that has no use for its mutable placement slot.
+    pub fn share_body(&self) -> Arc<PositionedFunction> {
+        Arc::clone(&self.function)
+    }
+
+    /// Authenticate this placement once while all requests share this immutable function allocation.
+    pub fn positioned_digest(&self) -> Result<&[u8; 32], &str> {
+        self.function
+            .digest
+            .get_or_init(|| {
+                postcard::to_io(&self.function.body, WireDigest::new(std::io::sink()))
+                    .map(|writer| writer.finish().1)
+                    .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
+    /// Lend only the declaration effects indexed under this exact placement. An independently restored wire
+    /// product establishes the same process-local index once, because it carries no in-memory placement facts.
+    pub fn native_uses(&self) -> impl Iterator<Item = NativeBodyUse<'_>> {
+        self.function.native_uses()
+    }
+
+    /// Attach the declaration index computed while folding this immutable native product.
+    pub(crate) fn attach_native_uses(&self, uses: NativeBodyUseIndex) {
+        let _ = self.function.uses.set(uses);
+    }
+
     /// Mark a checked function whose product has no enum positions to change during the carrier fold.
     pub(crate) fn keep_placement(&mut self) {
         self.placement_independent = true;
@@ -166,15 +223,16 @@ impl FunctionSlot {
     }
 
     /// Give back executable storage while keeping the signature and source span available to later queries.
-    /// A frame shared with a reusable plan product keeps that product intact.
     pub fn release_executable(&mut self) {
-        if let Some(function) = Arc::get_mut(&mut self.function) {
-            function.locals = Vec::new();
-            function.blocks = Vec::new();
+        if let Some(positioned) = Arc::get_mut(&mut self.function) {
+            positioned.body.locals = Vec::new();
+            positioned.body.blocks = Vec::new();
+            positioned.digest = OnceLock::new();
+            positioned.uses = OnceLock::new();
             return;
         }
-        let source = &self.function;
-        self.function = Arc::new(Function {
+        let source = &self.function.body;
+        *self = Self::from(Function {
             name: source.name.clone(),
             parameters: source.parameters.clone(),
             return_type: source.return_type.clone(),
@@ -193,14 +251,21 @@ impl FunctionSlot {
     /// Change this request's function without changing a previously retained value.
     pub fn make_mut(&mut self) -> &mut Function {
         self.placement_independent = false;
-        Arc::make_mut(&mut self.function)
+        let function = Arc::make_mut(&mut self.function);
+        drop(function.digest.take());
+        drop(function.uses.take());
+        &mut function.body
     }
 }
 
 impl From<Function> for FunctionSlot {
     fn from(function: Function) -> Self {
         Self {
-            function: Arc::new(function),
+            function: Arc::new(PositionedFunction {
+                body: function,
+                digest: OnceLock::new(),
+                uses: OnceLock::new(),
+            }),
             placement_independent: false,
         }
     }
@@ -210,25 +275,25 @@ impl Deref for FunctionSlot {
     type Target = Function;
 
     fn deref(&self) -> &Function {
-        &self.function
+        &self.function.body
     }
 }
 
 impl PartialEq for FunctionSlot {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.function, &other.function) || self.function == other.function
+        Arc::ptr_eq(&self.function, &other.function) || self.function.body == other.function.body
     }
 }
 
 impl fmt::Debug for FunctionSlot {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.function.as_ref().fmt(formatter)
+        self.function.body.fmt(formatter)
     }
 }
 
 impl Serialize for FunctionSlot {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.function.as_ref().serialize(serializer)
+        self.function.body.serialize(serializer)
     }
 }
 
@@ -244,11 +309,11 @@ impl<'de> Deserialize<'de> for FunctionSlot {
 ///
 /// External declarations give validation a signature and explicit type arguments before rustc runs. The adapter
 /// verifies those signatures against the loaded dependency metadata.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct Plan<Frames = Vec<FunctionSlot>> {
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct Plan {
     pub enums: Vec<EnumDeclaration>,
     pub models: Vec<ModelDeclaration>,
-    pub functions: Frames,
+    pub functions: Vec<FunctionSlot>,
     pub externals: Vec<ExternalFunction>,
     pub span: SourceSpan,
     /// Computed static storage the adapter declares, each initialized by its planned initializer function.
@@ -268,27 +333,52 @@ pub struct Plan<Frames = Vec<FunctionSlot>> {
     pub open_traits: Vec<OpenTrait>,
 }
 
-impl<Frames> Plan<Frames> {
-    /// Transfer the frame sequence to a reader or writer while preserving the ordered Plan fields.
-    pub fn map_functions<Output>(self, map: impl FnOnce(Frames) -> Output) -> Plan<Output> {
-        Plan {
-            enums: self.enums,
-            models: self.models,
-            functions: map(self.functions),
-            externals: self.externals,
-            span: self.span,
-            statics: self.statics,
-            exports: self.exports,
-            tests: self.tests,
-            zip_carriers: self.zip_carriers,
-            programs: self.programs,
-            generic_models: self.generic_models,
-            generic_enums: self.generic_enums,
-        }
+/// The native wire order is shared by the owned Plan and a report that lends separately held body products.
+#[derive(Serialize)]
+#[serde(rename = "Plan")]
+struct PlanSerialization<'a, Bodies: ?Sized> {
+    enums: &'a [EnumDeclaration],
+    models: &'a [ModelDeclaration],
+    functions: &'a Bodies,
+    externals: &'a [ExternalFunction],
+    span: &'a SourceSpan,
+    statics: &'a [StaticCell],
+    exports: &'a [PlanExport],
+    tests: &'a [String],
+    zip_carriers: &'a [ZipCarrier],
+    programs: &'a [String],
+    generic_models: &'a [GenericModelDeclaration],
+    generic_enums: &'a [GenericEnumDeclaration],
+    open_traits: &'a [OpenTrait],
+}
+
+impl Serialize for Plan {
+    /// Write the canonical wire order from one owned plan.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serializable_with_functions(&self.functions).serialize(serializer)
     }
 }
 
 impl Plan {
+    /// Lend the plan tables and an independently owned body sequence in the existing wire order.
+    pub fn serializable_with_functions<'a>(&'a self, functions: &'a (impl Serialize + ?Sized)) -> impl Serialize + 'a {
+        PlanSerialization {
+            enums: &self.enums,
+            models: &self.models,
+            functions,
+            externals: &self.externals,
+            span: &self.span,
+            statics: &self.statics,
+            exports: &self.exports,
+            tests: &self.tests,
+            zip_carriers: &self.zip_carriers,
+            programs: &self.programs,
+            generic_models: &self.generic_models,
+            generic_enums: &self.generic_enums,
+            open_traits: &self.open_traits,
+        }
+    }
+
     /// A plan with no statics, exports, tests, zip carriers, programs or generic templates.
     pub fn new(
         enums: Vec<EnumDeclaration>,

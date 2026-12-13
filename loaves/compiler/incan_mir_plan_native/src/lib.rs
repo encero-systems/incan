@@ -7,6 +7,7 @@
 // construct and match directly.
 #![allow(clippy::large_enum_variant)]
 
+mod body_uses;
 mod debug;
 
 pub mod body;
@@ -29,7 +30,11 @@ pub use body::{
     ForeignFunction, FrozenValue, Local, Operand, OperandKind, Parameter, Place, Projection, Rvalue, RvalueKind,
     Statement, StatementKind, Terminator, TerminatorKind, UnaryOp, Unwind, assign, block, copy, integer, place,
 };
-pub use carriers::{fold_carrier_positions, fold_function_slots, fold_inventories};
+pub use body_uses::NativeBodyUse;
+pub use carriers::{
+    fold_carrier_positions, fold_function_slots, fold_inventories, fold_native_callee, fold_native_frame,
+    fold_native_product, fold_native_type,
+};
 pub use nominal::{
     CARRIER_BASE, NominalKind, NominalReference, NominalRemap, ProductNominal, UnitNominals, carrier_index,
     carrier_position, describe_nominals, is_carrier_index, resolve_nominals, unit_nominals, unresolved_nominal,
@@ -39,19 +44,22 @@ pub use plan::{
     FallibleIteratorMethods, Function, FunctionSlot, GenericEnumDeclaration, GenericEnumVariant, GenericLayoutField,
     GenericLayoutType, GenericLoan, GenericModelDeclaration, IteratorMethods, ModelDeclaration, NativeAttribute,
     NativeTraitAdoption, NativeTraitMethod, OpenBound, OpenOwner, OpenParameter, OpenTrait, OpenTraitField,
-    OpenTraitImplementation, OpenTraitMethod, Plan, PlanExport, StaticCell, ZipCarrier, semantic_type_matches,
+    OpenTraitImplementation, OpenTraitMethod, Plan, PlanExport, PositionedFunction, StaticCell, ZipCarrier,
+    semantic_type_matches,
 };
 pub use positions::{PositionChange, WirePositions};
 pub use records::codec::{decode_record_plan, encode_entry_binding, encode_record_plan, restore_record_plan};
 pub use records::function::{
-    NamedProduct, PlacedRecord, ProductParts, RestoreApplicability, RestoredSlot, decode_frames, decode_product,
-    decode_product_parts, decode_runtime, decode_scalar, encode_product, encode_runtime, encode_scalar, native_crate,
-    place_mapped_product_record, place_product_record, product_frame_names, product_identities, product_nominals,
-    restore_named_product, transform_product_positions, valid_ordinal_product,
+    NamedProduct, PlacedRecord, ProductParts, RestoreApplicability, RestoredSlot, borrowed_product_nominals,
+    decode_frames, decode_product, decode_product_parts, decode_runtime, decode_scalar, encode_borrowed_product,
+    encode_product, encode_runtime, encode_scalar, native_crate, place_mapped_product_record, place_product_record,
+    product_frame_names, product_identities, product_nominals, restore_named_product, transform_product_positions,
+    valid_ordinal_product,
 };
 pub use records::interface_parts::{
     INTERFACE_PART_SUFFIX, INTERFACE_PARTS, InterfaceParts, decode_interface_module, encode_interface_module,
-    interface_module_id, interface_modules, valid_interface_digest,
+    encode_interface_module_from, interface_module_id, interface_module_positions, interface_modules,
+    valid_interface_digest,
 };
 pub use records::layout::{
     CallableDefaultInstanceRecord, CallableDefaultSourceRecord, decode_callable_default_instance, decode_enums,
@@ -66,7 +74,7 @@ pub use records::lowering_events::{
     decode_request_module_note, encode_admitted_definitions, encode_evaluated_lowering_refusal, encode_lowering_event,
     encode_lowering_refusal, encode_module_note, encode_native_interface, lowering_refusal_evidence,
     native_interface_filename, open_lowering_event, open_positioned_event, place_admitted_event, placed_admission,
-    read_module_admission, write_module_placement,
+    projected_definition, read_module_admission, write_module_placement,
 };
 pub use records::plan_function::{
     CHECKED_MEMBER_INSTANCE, LoweringDemands, PlanFunctionRecord, decode_plan_function_record, encode_entry_record,
@@ -85,7 +93,7 @@ pub use records::plan_module::{
 pub use records::plan_module_reuse::{PlanModuleReference, PlanModuleReuse, PlanModuleReuseMember};
 pub use records::unit_interface::UnitTable;
 pub use shape_metadata::{ShapeDeclaration, ShapeVariant, SharedShape, StoredShape};
-pub use span_file::{SpanFile, with_logical_span_paths};
+pub use span_file::{SpanFile, logical_span_path, with_logical_span_paths};
 pub use types::{
     ListLeaf, OPEN_CARRIER_PREFIX, PlanType, SharedPlanValue, SizedNumeric, SourceSpan, TupleElement, ZipElement,
     list_leaf_type, range_field_types, sized_plan_type, source_span, tuple_element_type,

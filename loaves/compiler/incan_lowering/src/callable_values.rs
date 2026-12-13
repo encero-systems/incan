@@ -1,7 +1,7 @@
 //! Calls through a held function item, pointer or closure, directly or through a standard callable bound.
 
 use incan_mir_plan_native::{
-    CalleeKind, Constant, Function, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind,
+    CalleeKind, Constant, ExternalFunction, Function, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind,
     assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
@@ -12,16 +12,15 @@ use incan_semantics_core::body_ir::{
 use crate::call_arguments::{SlotPolicy, has_defaulted_slots, ordered_slot_operands};
 use crate::callable_calls::lower_callable_result;
 use crate::checked_values::{partial_flags, place_read, scalar_place};
+use crate::closure_evaluator::{BorrowedArgumentFrame, PointerCallableFrame};
 use crate::closure_lifting::synthesize;
-use crate::closures::{
-    borrowed_callable_forwarder, callable_copy_type, callable_signature, closure_arguments, closure_constructor,
-    pointer_forwarder,
-};
+use crate::closures::{callable_copy_type, callable_signature, closure_arguments};
 use crate::computed_statics::unit_operand;
 use crate::frame::{
-    Builder, drop_owned, external_call, forget_owned, literal, place_type, read_place, retain_invocation_loan,
-    temporary, terminate_call, track_rvalue_moves, value_type,
+    Builder, drop_owned, forget_owned, literal, place_type, read_place, retain_invocation_loan, temporary,
+    terminate_call, track_rvalue_moves, value_type,
 };
+use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_items::item_default_arguments;
 use crate::list_methods::call_destination;
 use crate::list_values::value_operand;
@@ -34,6 +33,48 @@ use sha2::{Digest, Sha256};
 // The unit-keyed static cells that record a function name registration; the native adapter supplies the unit.
 const READ_REGISTRATION: &str = "incan_native_runtime::read_static_bool_in_unit";
 const WRITE_REGISTRATION: &str = "incan_native_runtime::write_static_bool_in_unit";
+
+const REGISTER_CALLABLE_NAME: &str = "incan_native_runtime::register_callable_name";
+
+/// The fixed runtime declarations used to register an authenticated name in evaluation order.
+pub(crate) fn callable_registration_paths() -> [&'static str; 5] {
+    [
+        READ_REGISTRATION,
+        FrameRuntimeCall::ConcatText.path(),
+        FrameRuntimeCall::ConcatText.path(),
+        REGISTER_CALLABLE_NAME,
+        WRITE_REGISTRATION,
+    ]
+}
+
+/// Lend the same unit-keyed cell ABI and named registration used by the callable read.
+pub(crate) fn callable_registration_declaration(path: &str, span: &SourceSpan) -> Option<ExternalFunction> {
+    let (entry, parameters, return_type) = match path {
+        READ_REGISTRATION => (
+            READ_REGISTRATION,
+            vec![PlanType::U64, PlanType::Int, PlanType::Bool],
+            PlanType::Bool,
+        ),
+        WRITE_REGISTRATION => (
+            WRITE_REGISTRATION,
+            vec![PlanType::U64, PlanType::Int, PlanType::Bool],
+            PlanType::Unit,
+        ),
+        REGISTER_CALLABLE_NAME => (
+            REGISTER_CALLABLE_NAME,
+            vec![PlanType::String, PlanType::USize, PlanType::String],
+            PlanType::Unit,
+        ),
+        _ => return None,
+    };
+    Some(ExternalFunction {
+        path: entry.to_owned(),
+        type_arguments: Vec::new(),
+        parameters,
+        return_type,
+        span: span.clone(),
+    })
+}
 
 /// Call an admitted function item or pointer; closure environments retain a distinct named refusal.
 pub fn lower_callable_value(
@@ -320,6 +361,62 @@ fn packed_arguments(
     Ok(packed)
 }
 
+/// The exact native view selected from the checked callable's storage.
+pub(crate) enum CallableView {
+    /// An already available view retains its checked receiver access.
+    Existing(PlanType),
+    /// An owned callable lends a view with its declared receiver access.
+    Borrow(PlanType),
+}
+
+impl CallableView {
+    /// Determine the capture ABI before allocating the view or reading its operand.
+    pub(crate) fn declare(storage: PlanType, signature: &[PlanType]) -> Result<Self, String> {
+        match storage {
+            held @ (PlanType::ClosureRef(_)
+            | PlanType::BorrowingClosureRef(_)
+            | PlanType::ExclusiveClosureRef(_)
+            | PlanType::LendingClosureRef(_)) => Ok(Self::Existing(held)),
+            PlanType::Closure(_) => Ok(Self::Borrow(PlanType::ClosureRef(signature.to_vec()))),
+            PlanType::BorrowingClosure(_) => Ok(Self::Borrow(PlanType::BorrowingClosureRef(signature.to_vec()))),
+            PlanType::ExclusiveClosure(_) => Ok(Self::Borrow(PlanType::ExclusiveClosureRef(signature.to_vec()))),
+            PlanType::LendingClosure(_) => Ok(Self::Borrow(PlanType::LendingClosureRef(signature.to_vec()))),
+            _ => Err(format!(
+                "unsupported Body IR callable without an object representation ({storage:?})"
+            )),
+        }
+    }
+
+    /// Lend the view type a forwarding frame's capture declaration must retain.
+    pub(crate) fn carrier(&self) -> &PlanType {
+        match self {
+            Self::Existing(carrier) | Self::Borrow(carrier) => carrier,
+        }
+    }
+
+    /// Materialize the selected callable view from its original storage in source evaluation order.
+    pub(crate) fn emit(self, builder: &mut Builder, callable: Place, span: &SourceSpan) -> Operand {
+        match self {
+            Self::Existing(carrier) => {
+                let exclusive = matches!(
+                    &carrier,
+                    PlanType::ExclusiveClosureRef(_) | PlanType::LendingClosureRef(_)
+                );
+                read_place(callable, exclusive, span)
+            }
+            Self::Borrow(carrier) => {
+                let exclusive = matches!(
+                    &carrier,
+                    PlanType::ExclusiveClosureRef(_) | PlanType::LendingClosureRef(_)
+                );
+                let view = temporary(builder, carrier, span);
+                builder.emit(plan_assign(view.clone(), RvalueKind::ClosureObject(callable), span));
+                read_place(view, exclusive, span)
+            }
+        }
+    }
+}
+
 /// Borrow an owned closure with its access, or copy a received shared callable view.
 pub fn callable_object(
     builder: &mut Builder,
@@ -327,24 +424,8 @@ pub fn callable_object(
     signature: &[PlanType],
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let view_type = match place_type(&builder.locals, &callable) {
-        PlanType::ClosureRef(_) | PlanType::BorrowingClosureRef(_) => return Ok(read_place(callable, false, span)),
-        PlanType::ExclusiveClosureRef(_) | PlanType::LendingClosureRef(_) => {
-            return Ok(read_place(callable, true, span));
-        }
-        PlanType::Closure(_) => PlanType::ClosureRef(signature.to_vec()),
-        PlanType::BorrowingClosure(_) => PlanType::BorrowingClosureRef(signature.to_vec()),
-        PlanType::ExclusiveClosure(_) => PlanType::ExclusiveClosureRef(signature.to_vec()),
-        PlanType::LendingClosure(_) => PlanType::LendingClosureRef(signature.to_vec()),
-        _ => return Err("unsupported Body IR callable without an object representation".into()),
-    };
-    let exclusive = matches!(
-        &view_type,
-        PlanType::ExclusiveClosureRef(_) | PlanType::LendingClosureRef(_)
-    );
-    let view = temporary(builder, view_type, span);
-    builder.emit(plan_assign(view.clone(), RvalueKind::ClosureObject(callable), span));
-    Ok(read_place(view, exclusive, span))
+    let view = CallableView::declare(place_type(&builder.locals, &callable), signature)?;
+    Ok(view.emit(builder, callable, span))
 }
 
 /// Register an authenticated named read before a decorator or ordinary argument can observe its name, once per
@@ -359,11 +440,11 @@ pub fn register_callable_item(
 ) -> Result<(), String> {
     let slot = registration_slot(&builder.module_identity, item);
     let registered = temporary(builder, PlanType::Bool, span);
-    external_call(
+    let declaration = callable_registration_declaration(READ_REGISTRATION, span)
+        .ok_or("missing native callable registration read")?;
+    crate::frame::emit_declared_external(
         builder,
-        READ_REGISTRATION,
-        vec![PlanType::U64, PlanType::Int, PlanType::Bool],
-        PlanType::Bool,
+        declaration,
         vec![
             unit_operand(span),
             literal(Constant::Int(slot), span),
@@ -381,11 +462,11 @@ pub fn register_callable_item(
     builder.select(register);
     register_callable_name(builder, value, name, span)?;
     let marked = temporary(builder, PlanType::Unit, span);
-    external_call(
+    let declaration = callable_registration_declaration(WRITE_REGISTRATION, span)
+        .ok_or("missing native callable registration write")?;
+    crate::frame::emit_declared_external(
         builder,
-        WRITE_REGISTRATION,
-        vec![PlanType::U64, PlanType::Int, PlanType::Bool],
-        PlanType::Unit,
+        declaration,
         vec![
             unit_operand(span),
             literal(Constant::Int(slot), span),
@@ -422,11 +503,11 @@ fn register_callable_name(builder: &mut Builder, value: Operand, name: &str, spa
     forget_owned(builder, module.local);
     forget_owned(builder, label.local);
     let output = temporary(builder, PlanType::Unit, span);
-    external_call(
+    let declaration = callable_registration_declaration(REGISTER_CALLABLE_NAME, span)
+        .ok_or("missing native callable name registration")?;
+    crate::frame::emit_declared_external(
         builder,
-        "incan_native_runtime::register_callable_name",
-        vec![PlanType::String, PlanType::USize, PlanType::String],
-        PlanType::Unit,
+        declaration,
         vec![read_place(module, true, span), address, read_place(label, true, span)],
         output,
         span,
@@ -456,15 +537,7 @@ pub fn lower_callable_name(
     let module = owned_literal(builder, &module_identity, span);
     forget_owned(builder, module.local);
     let output = call_destination(builder, destination, PlanType::String, span)?;
-    external_call(
-        builder,
-        "incan_native_runtime::callable_name",
-        vec![PlanType::String, PlanType::USize],
-        PlanType::String,
-        vec![read_place(module, true, span), address],
-        output,
-        span,
-    );
+    FrameRuntimeCall::CallableName.emit(builder, vec![read_place(module, true, span), address], output, span);
     Ok(())
 }
 
@@ -570,26 +643,13 @@ fn pointer_callable_owner(
     exclusive: bool,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    closure_arguments(signature)?;
-    let name = format!("__incan_pointer_closure_{}_{}", builder.name, builder.synthesized.len());
-    synthesize(builder, pointer_forwarder(&name, signature, span));
-    let constructor = format!("{name}_new");
-    let captures = [PlanType::FunctionPointer(signature.to_vec())];
-    synthesize(
-        builder,
-        closure_constructor(
-            &constructor,
-            &name,
-            &captures,
-            signature,
-            false,
-            span,
-            false,
-            false,
-            exclusive,
-        ),
-    );
-    let boxed = temporary(builder, callable_storage(signature, exclusive), span);
+    let frame =
+        PointerCallableFrame::declare(&builder.name, &builder.helper_site_suffix(), signature, exclusive, span)?;
+    synthesize(builder, frame.evaluator.lower());
+    let environment = frame.constructor.lower();
+    let constructor = environment.name.clone();
+    let boxed = temporary(builder, environment.return_type.clone(), span);
+    synthesize(builder, environment);
     terminate_call(
         builder,
         CalleeKind::Planned(constructor),
@@ -611,30 +671,17 @@ fn borrowed_callable_argument(
 ) -> Result<Operand, String> {
     let source = callable_object(builder, callable, signature, span)?;
     let capture = value_type(builder, &source)?;
-    let name = format!(
-        "__incan_borrowed_callable_{}_{}",
-        builder.name,
-        builder.synthesized.len()
-    );
-    synthesize(
-        builder,
-        borrowed_callable_forwarder(&name, signature, capture.clone(), span)?,
-    );
-    let constructor = format!("{name}_new");
-    let mut environment = closure_constructor(
-        &constructor,
-        &name,
-        &[capture],
+    let frame = BorrowedArgumentFrame::declare(
+        &builder.name,
+        &builder.helper_site_suffix(),
+        capture,
         signature,
-        false,
         span,
-        false,
-        false,
-        true,
-    );
-    if mode == CallableArgumentMode::Lending {
-        use_lending_storage(&mut environment, signature);
-    }
+        mode,
+    )?;
+    synthesize(builder, frame.evaluator.lower());
+    let environment = frame.constructor.lower();
+    let constructor = environment.name.clone();
     let boxed = temporary(builder, environment.return_type.clone(), span);
     synthesize(builder, environment);
     terminate_call(
@@ -706,11 +753,15 @@ pub fn callable_view_value(
         && inputs_and_result == signature
         && !builder.externals.iter().any(|declaration| declaration.path == *name)
     {
-        let constructor = format!("__incan_item_closure_{}_{}", builder.name, builder.synthesized.len());
-        synthesize(
-            builder,
-            closure_constructor(&constructor, name, &[], signature, false, span, false, false, exclusive),
+        let frame = crate::closure_constructor::ClosureConstructor::for_named_item(
+            &builder.name,
+            name,
+            signature,
+            exclusive,
+            span,
         );
+        let constructor = frame.signature().name.to_owned();
+        synthesize(builder, frame.lower());
         let boxed = temporary(builder, target, span);
         terminate_call(
             builder,

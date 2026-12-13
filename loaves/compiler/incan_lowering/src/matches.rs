@@ -14,7 +14,7 @@ use crate::carrier_operands::{bind_enum_fields, bind_payload_in_place, boundary_
 use crate::checked_values::{clone_nominal_operand, scalar_operand, scalar_place};
 use crate::closures::callable_copy_type;
 use crate::collections::{is_collection, is_owned_collection};
-use crate::decorator_caches::{binding_accessor_name, builder_signature, validate_instance_binding};
+use crate::decorator_caches::{binding_accessor_name, builder_signature};
 use crate::element_borrows::shared_iteration_place;
 use crate::element_places::{element_place_type, is_element_place};
 use crate::frame::{
@@ -22,6 +22,7 @@ use crate::frame::{
     terminate_call, track_rvalue_moves,
 };
 use crate::hashed_collections::cloned_collection;
+use crate::helper_sites::HelperSite;
 use crate::layout_types::shared_receiver_type;
 use crate::list_values::{list_base_place, list_borrow, list_index_operand, value_operand};
 use crate::lists::{is_list, list_element, require_list_shape};
@@ -106,9 +107,8 @@ pub fn lower_enum_match(
     if builder.owned.contains(&target.local) {
         return Err("unsupported Body IR initialized owned match destination".into());
     }
-    if let SourceOperand::Place(read) = scrutinee
-        && arms.iter().all(|arm| arm.guard.is_none())
-        && let Some(observation) = StaticObservation::for_place(builder, &read.place, span)?
+    if let Some(place) = crate::static_matches::guarded_scrutinee(scrutinee, arms)
+        && let Some(observation) = StaticObservation::for_place(builder, place, span)?
     {
         let selected = StaticMatch::select(builder, observation, arms, span)?;
         return lower_selected_static_match(module, builder, target, arms, &selected, span);
@@ -123,7 +123,7 @@ pub fn lower_enum_match(
     let mark = builder.released.len();
     let mut arm_ends: Vec<i64> = Vec::new();
     let mut arm_owners: Vec<Vec<i64>> = Vec::new();
-    for arm in arms {
+    for (index, arm) in arms.iter().enumerate() {
         let selected = builder.new_block(span);
         let missed = builder.new_block(span);
         let next_arm = builder.new_block(span);
@@ -143,7 +143,9 @@ pub fn lower_enum_match(
             owners: &owners,
             mark,
         };
-        let consumed = lower_matched_arm(module, builder, arm, &arm_target, source.local, next_arm, span)?;
+        let consumed = builder.at_helper_site(HelperSite::MatchArm(index), |builder| {
+            lower_matched_arm(module, builder, arm, &arm_target, source.local, next_arm, span)
+        })?;
         if let Some(owned) = consumed.ended {
             arm_ends.push(plan_index(builder.current));
             arm_owners.push(owned);
@@ -195,7 +197,9 @@ fn lower_selected_static_match(
             owners: &incoming,
             mark,
         };
-        let outcome = lower_matched_arm(module, builder, arm, &arm_target, selected.scratch(), missed, span)?;
+        let outcome = builder.at_helper_site(HelperSite::MatchArm(index), |builder| {
+            lower_matched_arm(module, builder, arm, &arm_target, selected.scratch(), missed, span)
+        })?;
         if let Some(owners) = outcome.ended {
             arm_ends.push(plan_index(builder.current));
             arm_owners.push(owners);
@@ -240,7 +244,9 @@ fn lower_matched_arm(
     next_arm: i64,
     span: &SourceSpan,
 ) -> Result<ArmOutcome, String> {
-    let guard = lower_arm_guard(module, builder, arm, destination.owners, scrutinee, next_arm, span)?;
+    let guard = builder.at_helper_site(HelperSite::MatchGuard, |builder| {
+        lower_arm_guard(module, builder, arm, destination.owners, scrutinee, next_arm, span)
+    })?;
     lower_enum_arm_body(module, builder, arm)?;
     if builder.closed[builder.current] {
         return Ok(ArmOutcome { guard, ended: None });
@@ -602,7 +608,7 @@ fn lower_structural_match(
     let mark = builder.released.len();
     let mut arm_ends: Vec<i64> = Vec::new();
     let mut arm_owners: Vec<Vec<i64>> = Vec::new();
-    for arm in arms {
+    for (index, arm) in arms.iter().enumerate() {
         let selected = builder.new_block(span);
         let missed = builder.new_block(span);
         let next_arm = builder.new_block(span);
@@ -620,7 +626,9 @@ fn lower_structural_match(
             owners: &owners,
             mark,
         };
-        let consumed = lower_matched_arm(module, builder, arm, &arm_target, source.local, next_arm, span)?;
+        let consumed = builder.at_helper_site(HelperSite::MatchArm(index), |builder| {
+            lower_matched_arm(module, builder, arm, &arm_target, source.local, next_arm, span)
+        })?;
         if let Some(owned) = consumed.ended {
             arm_ends.push(plan_index(builder.current));
             arm_owners.push(owned);
@@ -660,8 +668,8 @@ fn lower_arm_guard(
     let Some(guard) = &arm.guard else {
         return Ok(consumed);
     };
-    for statement in &arm.guard_stmts {
-        lower_statement(module, builder, statement)?;
+    for (index, statement) in arm.guard_stmts.iter().enumerate() {
+        lower_statement(module, builder, statement, index)?;
         if builder.closed[builder.current] {
             return Err("unsupported Body IR diverging match guard".into());
         }
@@ -918,8 +926,8 @@ fn structural_binding_carrier(ty: &PlanType) -> bool {
 
 /// Borrow the retained arm's statements and stop once its control flow terminates.
 fn lower_enum_arm_body(module: &BodyIrModule, builder: &mut Builder, arm: &MatchArm) -> Result<(), String> {
-    for statement in &arm.body_stmts {
-        lower_statement(module, builder, statement)?;
+    for (index, statement) in arm.body_stmts.iter().enumerate() {
+        lower_statement(module, builder, statement, index)?;
         if builder.closed[builder.current] {
             return Ok(());
         }
@@ -1039,16 +1047,16 @@ pub fn read_generic_decorator(
     if slot < 0 {
         return Ok(None);
     }
-    let Some(binding) = builder.decorated_bindings().get(table_position(slot)) else {
+    let Some(binding) = builder.program.decorated_bindings.get(table_position(slot)) else {
         return Err("invalid Body IR generic decorator frame slot".into());
     };
-    if binding.original_body.canonical.as_ref() != Some(&global.identity) {
+    if binding.canonical.as_ref() != Some(&global.identity) {
         return Ok(None);
     }
-    if builder.body_identity != binding.original_body.canonical || !value.projection.is_empty() {
+    if builder.body_identity != binding.canonical || !value.projection.is_empty() {
         return Err("unsupported Body IR generic decorator read outside its whole checked wrapper binding".into());
     }
-    validate_instance_binding(binding)?;
+    binding.validate_instance()?;
     // The wrapper shares the original's closed signature, which the accessor returns as a reified pointer.
     let output = temporary(builder, PlanType::FunctionPointer(builder_signature(builder)), span);
     terminate_call(

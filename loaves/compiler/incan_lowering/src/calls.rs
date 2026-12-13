@@ -10,7 +10,7 @@ use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolOrigin};
 use crate::async_::construct_boxed_future;
 use crate::builtin_calls::lower_runtime_helper;
 use crate::c_bridges::lower_checked_bridge;
-use crate::call_arguments::{SlotPolicy, call_parameter_type, has_defaulted_slots, ordered_slot_operands};
+use crate::call_arguments::{CallFrame, SlotPolicy, call_parameter_type, has_defaulted_slots, ordered_slot_operands};
 use crate::callable_calls::{checked_type_arguments, lower_callable_result, lower_named_target};
 use crate::callable_values::lower_callable_value;
 use crate::closures::return_representation;
@@ -230,22 +230,28 @@ fn lower_delegated_call(
             &builder.file,
         )
     };
-    let mut parameters = Vec::with_capacity(delegation.parameters.len());
-    for parameter in &delegation.parameters {
-        let instantiated = substitute(parameter, &signature_names, &signature_arguments)?;
-        require_native_union_signature(&instantiated, &builder.intrinsics, checked_rust)?;
-        parameters.push(resolve(builder, &instantiated)?);
-    }
+    let declared_type = |ty: &IncanType| {
+        delegated_type(
+            ty,
+            (&signature_names, &signature_arguments),
+            &builder.intrinsics,
+            checked_rust,
+            |ty| resolve(builder, ty),
+        )
+    };
+    let mut parameters = delegation
+        .parameters
+        .iter()
+        .map(declared_type)
+        .collect::<Result<Vec<_>, _>>()?;
     if let Some(frame) = delegation.declaration_frame() {
-        validate_source_input_call(module, builder, frame)?;
+        validate_source_input_call(module, builder, frame.into())?;
         parameters = Vec::with_capacity(frame.params.len());
         for parameter in &frame.params {
-            parameters.push(call_parameter_type(builder, frame, parameter)?);
+            parameters.push(call_parameter_type(builder, frame.into(), parameter)?);
         }
     }
-    let returned = substitute(&delegation.return_type, &signature_names, &signature_arguments)?;
-    require_native_union_signature(&returned, &builder.intrinsics, checked_rust)?;
-    let mut result = resolve(builder, &returned)?;
+    let mut result = declared_type(&delegation.return_type)?;
     if let Some(frame) = delegation.declaration_frame() {
         result = return_representation(frame, result)?;
     }
@@ -304,6 +310,19 @@ fn lower_delegated_call(
         output,
         span,
     )
+}
+
+/// Close a delegated ABI type under the selected native or source frame before resolving its carrier.
+pub(crate) fn delegated_type(
+    ty: &IncanType,
+    binders: (&[String], &[IncanType]),
+    intrinsics: &[incan_mir_plan_native::EnumDeclaration],
+    checked_rust: bool,
+    resolve: impl FnOnce(&IncanType) -> Result<PlanType, String>,
+) -> Result<PlanType, String> {
+    let instantiated = substitute(ty, binders.0, binders.1)?;
+    require_native_union_signature(&instantiated, intrinsics, checked_rust)?;
+    resolve(&instantiated)
 }
 
 /// Distinguish metadata-selected Rust items from compiled source Loaf signatures before admitting local carriers.
@@ -406,33 +425,46 @@ pub fn instantiated_external_call(
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    builder.externals.push(ExternalFunction {
+    let declaration = ExternalFunction {
         path: path.to_string(),
-        type_arguments: type_arguments.clone(),
+        type_arguments,
         parameters,
-        return_type: result.clone(),
+        return_type: result,
         span: span.clone(),
-    });
-    let callee = if type_arguments.is_empty() {
-        CalleeKind::External(path.to_string())
-    } else {
-        CalleeKind::Instantiated(path.to_string(), type_arguments)
     };
-    lower_callable_result(builder, callee, operands, output, result, span)
+    emit_instantiated_external(builder, declaration, operands, output)
+}
+
+/// Emit a prepared external ABI without reselecting its type arguments or result ownership.
+pub(crate) fn emit_instantiated_external(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    operands: Vec<Operand>,
+    output: Place,
+) -> Result<(), String> {
+    let callee = if declaration.type_arguments.is_empty() {
+        CalleeKind::External(declaration.path.clone())
+    } else {
+        CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone())
+    };
+    let span = declaration.span.clone();
+    let result = declaration.return_type.clone();
+    builder.externals.push(declaration);
+    lower_callable_result(builder, callee, operands, output, result, &span)
 }
 
 /// Use the body's parameter types when materializing arguments in source order.
-pub fn ordered_arguments(
+pub(crate) fn ordered_arguments(
     module: &BodyIrModule,
     builder: &mut Builder,
     binding: &ArgumentBinding,
     elements: &[ArgumentElement],
-    body: &Body,
+    frame: CallFrame<'_>,
     span: &SourceSpan,
 ) -> Result<Vec<Operand>, String> {
-    let _ = module;
+    let body = frame.signature;
     // Legacy evaluates permuted generator calls in declaration order, after Body IR has evaluated written order.
-    if builder.program.recorded.is_generator(body)?
+    if frame.is_generator(&builder.program.recorded)?
         && let ArgumentBinding::Resolved { arguments, .. } = binding
         && arguments.iter().any(|bound| bound.slot != bound.written_position)
     {
@@ -440,7 +472,7 @@ pub fn ordered_arguments(
     }
     let mut types = Vec::with_capacity(body.params.len());
     for parameter in &body.params {
-        types.push(call_parameter_type(builder, body, parameter)?);
+        types.push(call_parameter_type(builder, frame, parameter)?);
     }
     if has_defaulted_slots(binding) {
         let call = DefaultCall {
