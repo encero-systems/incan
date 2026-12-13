@@ -7,6 +7,17 @@ use crate::diagnostics::CompileError;
 
 use super::TypeChecker;
 
+/// Give a standalone fixture the standard declaration that the installed prelude uses for callable values.
+pub(crate) fn callable_prelude(
+    directory: &std::path::Path,
+) -> Result<std::sync::Arc<crate::loaf_index::LoafIndex>, Box<dyn std::error::Error>> {
+    super::diagnostic_types_tests::published_prelude::published_prelude(
+        "pub trait Callable[Signature]:\n    pass\n",
+        &incan_lang::lang::callables::MODULE_PATH[1..].join("."),
+        directory,
+    )
+}
+
 /// Check every compiler-owned text field, including structured values used by tooling and secondary labels.
 #[track_caller]
 fn assert_diagnostic_text_is_source_spelled(diagnostic: &CompileError) {

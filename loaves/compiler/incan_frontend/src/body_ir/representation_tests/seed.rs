@@ -8,6 +8,16 @@ pub(super) fn checked_seed(source: &str) -> Result<CheckedSeed, Box<dyn std::err
     seed_with(source, TypeChecker::new())
 }
 
+/// Check a standalone seed whose callable annotations use the SDK prelude.
+pub(super) fn checked_callable_seed(source: &str) -> Result<CheckedSeed, Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(crate::typechecker::diagnostic_test_support::callable_prelude(
+        directory.path(),
+    )?);
+    seed_with(source, checker)
+}
+
 /// Prepare the same seed against a standard Loaf that publishes `declarations` in the standard `module`, such as
 /// `derives.copying`, and through the prelude, as the installed SDK does.
 pub(super) fn checked_seed_with_standard(
