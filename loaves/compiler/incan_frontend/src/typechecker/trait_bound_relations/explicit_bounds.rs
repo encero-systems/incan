@@ -9,6 +9,7 @@ use super::{
 use crate::typechecker::hash_key_inference::inferred_operator;
 use crate::{numeric_adapters::numeric_op_from_ast, typechecker::numeric_type_id_for_compat};
 use incan_lang::interop::capabilities::{CallableReceiver, callable_receiver};
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 
 impl TypeChecker {
     /// Render a type-parameter bound with call-site substitutions applied.
@@ -128,6 +129,40 @@ impl TypeChecker {
         self.types_compatible(actual, expected) && self.types_compatible(expected, actual)
     }
 
+    /// Whether `ty` is the nominal type a bound names, compared by declaration rather than by spelling, so an import
+    /// rename or another Loaf's facade satisfies it. The bound is read where it was declared: a package path names a
+    /// published declaration, and a module path with a source name names a project declaration. This only admits:
+    /// any other type, and every trait bound, keeps the ordinary relation.
+    fn type_is_declared_type_bound(&self, ty: &ResolvedType, bound: &TypeBoundInfo) -> bool {
+        let ResolvedType::Named(name) = self.expand_type_aliases(ty.clone()) else {
+            return false;
+        };
+        let Some(actual) = self.named_type_reference_identity(&name) else {
+            return false;
+        };
+        if !matches!(
+            actual.kind,
+            SemanticSourceTargetKind::Model
+                | SemanticSourceTargetKind::Class
+                | SemanticSourceTargetKind::Enum
+                | SemanticSourceTargetKind::Newtype
+        ) {
+            return false;
+        }
+        if bound.name.starts_with("pub::") {
+            return self
+                .resolve_bound_trait_path(&bound.name)
+                .and_then(|(path, member)| self.package_declaration(&path, &member))
+                .is_some_and(|declared| declared == actual);
+        }
+        let (Some(module_path), Some(source_name)) = (bound.module_path.as_deref(), bound.source_name.as_deref())
+        else {
+            return false;
+        };
+        actual.declaration_name == source_name
+            && matches!(&actual.origin, SymbolOrigin::Module(path) if path.as_slice() == module_path)
+    }
+
     /// Check a boundary that requires declaration authority for body-supplied capabilities.
     pub(in crate::typechecker) fn type_argument_satisfies_declared_bound_info(
         &self,
@@ -227,6 +262,9 @@ impl TypeChecker {
             return satisfies;
         }
         if bound.type_args.is_empty() {
+            if self.type_is_declared_type_bound(ty, bound) {
+                return true;
+            }
             if let Some(published) = self.published_nominal_bound_name(bound) {
                 // This identity already proves a source trait. Do not require its canonical provider path to be a
                 // visible consumer binding before comparing the nominal's checked adoptions.
