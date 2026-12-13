@@ -1,0 +1,55 @@
+"""Resolve commit outcomes using only a selected publication and its authenticated ancestry."""
+
+from pub::incan_platform.store import snapshot
+from pub::incan_platform.store.files import StoreError, ensure_directory, io_failure
+from pub::incan_platform.store.manifest import publication_link
+from pub::incan_platform.store.path import StorePath
+
+
+pub model CommitTicket:
+    """Store-scoped transaction identity and the generation it began from."""
+
+    pub store: str
+    pub transaction: str
+    pub base_generation: int
+
+
+pub enum CommitOutcome:
+    """The publication facts still established by this store's retained manifests."""
+
+    Committed(int)
+    NotCommitted
+    Unknown
+
+
+pub enum ReadTrace:
+    """Evidence about one exact record binding at the snapshot's selected index."""
+
+    Present(str, str, str)
+    Deleted(str)
+    Absent(str)
+
+
+pub def resolve(root: StorePath, ticket: CommitTicket) -> Result[CommitOutcome, StoreError]:
+    """
+    1. Stabilize the selected publication and history under the writer lock.
+    2. Follow authenticated parents down to the ticket's base, stopping at a collection gap.
+    """
+    # 1. Compaction and publication use the same lock as outcome resolution.
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    held = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    selected = snapshot(root)?
+
+    # 2. An unreachable staged manifest cannot provide a committed outcome.
+    mut generation = selected.generation.clone()
+    mut digest = selected.digest.clone()
+    while generation > ticket.base_generation:
+        match publication_link(root, generation, digest)?:
+            None => return Ok(CommitOutcome.Unknown)
+            Some(link) =>
+                if link.transaction == ticket.transaction:
+                    return Ok(CommitOutcome.Committed(generation))
+                generation = link.parent_generation
+                digest = link.parent_digest
+    return Ok(CommitOutcome.NotCommitted)
