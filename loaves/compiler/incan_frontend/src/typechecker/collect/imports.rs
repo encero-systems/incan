@@ -695,7 +695,7 @@ impl TypeChecker {
             return refused;
         };
         let exported_names = exported_symbol_names(&exports);
-        let written = incan_module_spelling(module);
+        let written = module.to_incan_path();
         for item_name in &item_names {
             if exported_names.contains(item_name) || self.source_submodule_path(module, item_name).is_some() {
                 continue;
@@ -703,12 +703,8 @@ impl TypeChecker {
             let exporters = self.dependency_modules_exporting(item_name, &exports);
             if exporters.is_empty() {
                 let exported_list: Vec<String> = exported_names.iter().cloned().collect();
-                self.errors.push(errors::import_not_exported(
-                    item_name,
-                    &module.to_rust_path(),
-                    &exported_list,
-                    span,
-                ));
+                self.errors
+                    .push(errors::import_not_exported(item_name, &written, &exported_list, span));
                 refused.insert(item_name.clone(), None);
                 continue;
             }
@@ -844,15 +840,4 @@ fn exported_symbol_names(exports: &[ExportedSymbol]) -> HashSet<String> {
             ExportedSymbol::Variant { variant_name, .. } => variant_name.clone(),
         })
         .collect()
-}
-
-/// An import's module path as Incan source spells it: `std.fs`, `crate.config`, `super.common`.
-fn incan_module_spelling(module: &ImportPath) -> String {
-    let mut parts = Vec::new();
-    if module.is_absolute {
-        parts.push("crate".to_owned());
-    }
-    parts.extend(std::iter::repeat_n("super".to_owned(), module.parent_levels));
-    parts.extend(module.segments.iter().cloned());
-    parts.join(".")
 }
