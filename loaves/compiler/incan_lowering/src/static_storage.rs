@@ -122,7 +122,7 @@ pub fn lower_computed_statics(
                 )?;
                 cells.push(cell);
             }
-            StaticInitializer::List(_) | StaticInitializer::Dict(_) => {
+            StaticInitializer::List(_) | StaticInitializer::Dict(_) | StaticInitializer::Set(_) => {
                 let owner = static_owner(declaration);
                 let mut file = "";
                 for (index, candidate) in owners.iter().enumerate() {
@@ -517,7 +517,7 @@ fn read_guarded_dictionary_entry(
     }
     let key = value_operand(builder, index, span)?;
     let output = temporary(builder, result.clone(), span);
-    let receiver = GuardedCollection::dictionary(slot, owner.clone());
+    let receiver = GuardedCollection::at_root(slot, owner.clone());
     let nominal = is_nominal_type(&result);
     let request = GuardedOperation {
         operation: "get",
@@ -1098,7 +1098,7 @@ fn write_static_entry(
     let key = element_operand(builder, index, &types[0], span)?;
     // A dictionary static's own cell takes the one entry under its exclusive guard, so nothing else is copied.
     if let Some((slot, ty)) = guarded_dictionary_static(builder, global)? {
-        return guarded_insert(builder, slot, &ty, key, argument, span);
+        return guarded_insert(builder, slot, &ty, vec![key, argument], span);
     }
     let receiver = list_base_place(builder, destination, span)?;
     insert_collection(builder, &receiver, vec![key, argument], span)?;
