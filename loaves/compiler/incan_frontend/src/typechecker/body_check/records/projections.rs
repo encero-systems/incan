@@ -266,6 +266,16 @@ pub(super) fn project_expressions(
     fields: &mut Fields,
 ) -> Result<(), NodeBindingError> {
     let expressions = &local.expressions;
+    for (span, signature) in &expressions.signature_reflections {
+        let value =
+            serde_json::to_string(signature).map_err(|error| NodeBindingError::InvalidField(error.to_string()))?;
+        fields.push(vec![
+            "signature-reflection".into(),
+            positions.nodes.anchor(*span)?.path,
+            "checked".into(),
+            value,
+        ]);
+    }
     if expressions
         .namespace_name_spans
         .iter()

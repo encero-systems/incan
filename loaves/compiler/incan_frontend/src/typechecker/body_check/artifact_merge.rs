@@ -49,6 +49,7 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
         local_partial_method_targets,
         restriction_declarations,
         bound_method_values,
+        signature_reflections,
     } = local;
     target.vocabulary_helper_tokens.extend(vocabulary_helper_tokens);
     target.body_ir_open_calls.extend(body_ir_open_calls);
@@ -87,6 +88,7 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
     target.local_partial_method_targets.extend(local_partial_method_targets);
     target.restriction_declarations.extend(restriction_declarations);
     target.bound_method_values.extend(bound_method_values);
+    target.signature_reflections.extend(signature_reflections);
 }
 
 /// Consume all references fields into the compatibility view; field additions require an explicit ownership choice.

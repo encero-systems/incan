@@ -74,6 +74,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        if let Some(value) = self.lower_signature_reflection(span, scope, out) {
+            return value;
+        }
         let call = CallLoweringSite {
             type_args,
             args,

@@ -250,12 +250,9 @@ def describe_newtype_string_conversion() -> Description:
 def describe_newtype_predicate() -> Description:
     """Describe one checked comparison with the underlying stored carrier."""
     return model_description(b"\x77\xc7\x4e\x63\x71\xe6\x00", "incan.graph.executable/1/NewtypePredicate", [
-        ModelField(identity=b"\x9b\xf5\xa2\x4e\x4a\xa7", name="operation",
-                   storage="enum@6724671cda69", canonical=true),
-        ModelField(identity=b"\x55\xea\x09\xe5\x71\x5d", name="limit",
-                   storage="enum@50678bb85abb", canonical=true),
-        ModelField(identity=b"\xc9\x04\x6f\x7a\x37\xad", name="description",
-                   storage="string", canonical=true),
+        ModelField(identity=b"\x9b\xf5\xa2\x4e\x4a\xa7", name="operation", storage="enum@6724671cda69", canonical=true),
+        ModelField(identity=b"\x55\xea\x09\xe5\x71\x5d", name="limit", storage="enum@50678bb85abb", canonical=true),
+        ModelField(identity=b"\xc9\x04\x6f\x7a\x37\xad", name="description", storage="string", canonical=true),
     ])
 
 def describe_nominal_declaration() -> Description:

@@ -14,6 +14,9 @@ impl TypeChecker {
     /// identities; a matched form completes checking here rather than being checked again by the general path.
     pub(super) fn check_compiler_known_method_call(&mut self, call: &MethodCallSite<'_>) -> Option<ResolvedType> {
         let (base, method, type_args, args, span) = (call.base, call.method, call.type_args, call.args, call.span);
+        if magic_methods::from_str(method) == Some(magic_methods::MagicMethodId::Signature) {
+            return Some(self.check_signature_reflection(call));
+        }
         if let Some(result) = self.check_c_abi_c_string_constructor(base, method, type_args, args, span) {
             return Some(result);
         }

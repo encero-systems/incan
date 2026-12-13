@@ -119,6 +119,7 @@ mod record_identities;
 mod rename_history;
 pub use rename_history::declaration_rename_conflicts;
 mod reserved_names;
+pub(crate) mod signature_reflection;
 mod source_signatures;
 pub use declaration_views::{CheckEnvironmentView, CheckedBindingView, DeclarationView, VisibilityPoint};
 mod trait_bound_relations;
@@ -772,6 +773,8 @@ pub struct TypeChecker {
     /// The path span currently being checked as a user-defined decorator value. A generic function is a value only at
     /// this boundary, where the decorated callable supplies the function's type arguments (RFC 036).
     pub(in crate::typechecker) decorator_callable_span: Option<crate::ast::Span>,
+    /// A declaration read for signature reflection, without constructing a callable value.
+    signature_query_receiver: Option<crate::ast::Span>,
     /// The generic function a local partial's target named at [`Self::generic_partial_target_span`], taken by the
     /// partial expression check to instantiate it.
     pub(in crate::typechecker) generic_partial_target: Option<check_expr::GenericPartialTarget>,

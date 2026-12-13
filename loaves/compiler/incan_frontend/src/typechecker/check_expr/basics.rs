@@ -220,9 +220,11 @@ impl TypeChecker {
                     self.decorator_callable_result_dependency = info.result_dependency;
                 }
                 if !info.type_params.is_empty() {
-                    // A local partial instantiates the generic function it names (RFC 084); anywhere else a generic
-                    // function is not a value.
-                    if !self.is_generic_partial_target_span(span) && self.decorator_callable_span != Some(span) {
+                    // A partial instantiates the function, and reflection can describe its still-open declaration.
+                    if !self.is_generic_partial_target_span(span)
+                        && self.decorator_callable_span != Some(span)
+                        && self.signature_query_receiver != Some(span)
+                    {
                         self.errors.push(errors::generic_function_reference(name, span));
                         return ResolvedType::Unknown;
                     }
