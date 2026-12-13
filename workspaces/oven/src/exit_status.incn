@@ -1,0 +1,64 @@
+"""
+The exit status a command reports for a child it waited for: the child's own exit status, or the shell's status for a
+child that a signal ended, with one line on stderr that names the signal.
+"""
+
+from rust::std::io import Write, stderr
+from rust::std::process import ExitStatus
+from rust::std::string import String as RustString
+from pub::incan_platform.children import ChildTerminal, signal_name, terminal_from_status
+from surfaces import invoked
+
+# The shell's convention: a process that a signal ended reports 128 plus the signal's number.
+const SIGNALED_BASE: int = 128
+
+
+pub model WaitedStatus:
+    """A waited child's result as its command reports it: the exit status, and the stderr line a signal needs."""
+
+    pub code: i32
+    pub report: Option[str] = None
+
+
+pub def waited_status(status: ExitStatus, command: str, subject: str) -> i32:
+    """
+    The exit status of `command`, which ran `subject` and waited for it, after writing the line `settled_status` gives
+    for a child that a signal ended.
+    """
+    settled = settled_status(status, command, subject)
+    if let Some(line) = settled.report:
+        mut err = stderr()
+        # A closed standard error cannot be told about, so a failed write is ignored.
+        _ = err.write_all(RustString.from(f"{line}\n").into_bytes())
+    return settled.code
+
+
+pub def settled_status(status: ExitStatus, command: str, subject: str) -> WaitedStatus:
+    """
+    The child's own exit status, or, when a signal ended the child, 128 plus the signal's number with the line
+    `SURFACE COMMAND: SUBJECT was ended by signal N (NAME)`.
+    """
+    match terminal_from_status(status):
+        ChildTerminal.Exited(code) => return WaitedStatus(code=status_code(code))
+        ChildTerminal.Signaled(signal) =>
+            line = f"{invoked()} {command}: {subject} was ended by {signal_text(signal)}"
+            return WaitedStatus(code=status_code(SIGNALED_BASE + signal), report=Some(line))
+        # Only an owner's kill settles a child as cancelled or limited, and a status alone never does.
+        _ => return WaitedStatus(code=1)
+
+
+pub def signal_text(signal: int) -> str:
+    """A signal as reports name it: `signal 11 (SIGSEGV)`, or `signal 40` for a number this host does not name."""
+    match signal_name(signal):
+        Some(name) => return f"signal {signal} ({name})"
+        None => return f"signal {signal}"
+
+
+pub def status_code(code: int) -> i32:
+    """An exit status as the process type. Incan has no conversion from `int` to `i32`; statuses are 0 to 255."""
+    if code < 0 or code > 255:
+        return 1
+    mut status: i32 = 0
+    for step in range(code):
+        status += 1
+    return status
