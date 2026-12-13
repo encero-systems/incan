@@ -1,0 +1,119 @@
+"""Emit one foreground authority report after the selected program or test session returns."""
+
+from rust::incan_authority::receipt_channel import ReportStdout
+from rust::incan_authority::receipt_journal import read_run_evidence
+from rust::std::mem import take
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import NamedTemporaryFile
+from command_options import ReportRequest
+from error_text import json_result
+from files import write
+from home_paths import TOOLCHAIN
+from unit_options import Options
+
+
+pub class RunReport:
+    """The command's private receipt journal and the destination of its JSON document."""
+
+    output: Option[str]
+    journal: Option[NamedTemporaryFile] = None
+    redirect: Option[ReportStdout] = None
+
+    @staticmethod
+    pub def start(request: ReportRequest, mode: str) -> Result[Option[RunReport], str]:
+        """Reserve stdout for JSON when needed and own the file shared by selected child launches."""
+        if request.format is None:
+            return Ok(None)
+        mut report = RunReport(output=request.output)
+        if mode != "permissive":
+            report.journal = Some(NamedTemporaryFile.try_new().map_err((error) => error.message())?)
+        if request.output is None:
+            report.redirect = Some(ReportStdout.to_stderr().map_err((error) => str(error))?)
+        return Ok(Some(report))
+
+    pub def channel(self) -> Option[str]:
+        """Supply the private journal path to Oven, which passes only its descriptor to the child."""
+        if let Some(journal) = self.journal:
+            return Some(journal.path().0)
+        return None
+
+    pub def settle(
+        mut self, command: str, entrypoint: str, mode: str, result: Result[i32, str],
+    ) -> Result[i32, str]:
+        """
+        1. Read the authority evidence and summarize command diagnostics without embedding child output.
+        2. Release the private journal and restore stdout, then write one JSON document.
+        3. Preserve the command's ordinary result.
+        """
+        # 1. The program and test console are independent from the evidence channel.
+        code = match result:
+            Ok(value) => value
+            Err(_) => 1i32
+        document = self.document(command, entrypoint, mode, code)
+        # 2. The CLI exits explicitly, so release owned resources before returning to it.
+        self.journal = None
+        if let Some(redirect) = self.redirect:
+            redirect.restore().map_err((error) => str(error))?
+        self.redirect = None
+        text = json_result(document?.to_pretty_json())?
+        match self.output:
+            Some(path) => write(Path(path), text + "\n")?
+            None => println(text)
+        # 3. A handled denial does not change the process's ordinary status.
+        return result
+
+    def document(self, command: str, entrypoint: str, mode: str, code: i32) -> Result[JsonValue, str]:
+        """Combine the versioned report envelope with validated authority facts."""
+        mut diagnostics: list[JsonValue] = []
+        if code != 0:
+            diagnostics.append(diagnostic("COMMAND_FAILED", "the command returned a failure status"))
+        mut report = JsonValue.object(
+            {
+                "schema_version": JsonValue.int(1),
+                "toolchain_version": JsonValue.str(str(TOOLCHAIN)),
+                "command": JsonValue.str(command),
+                "entrypoint": JsonValue.str(entrypoint),
+                "mode": JsonValue.str(mode),
+                "exit_code": JsonValue.int(int(code)),
+            },
+        )
+        if mode == "permissive":
+            json_result(report.set("authority_reporting", JsonValue.str("disabled")))?
+        elif let Some(path) = self.channel():
+            evidence = json_result(JsonValue.parse(read_run_evidence(path)?))?
+            json_result(report.merge(evidence))?
+            if let Some(modes) = report.get("observed_modes"):
+                if modes.len() > 1:
+                    json_result(report.set("mode", JsonValue.str("mixed")))?
+                elif let Some(only) = modes.at(0):
+                    json_result(report.set("mode", only))?
+                elif code != 0:
+                    json_result(report.set("complete", JsonValue.bool(false)))?
+            if let Some(complete) = report.get("complete"):
+                if complete.as_bool() == Some(false):
+                    diagnostics.append(diagnostic("RECEIPTS_INCOMPLETE", "receipt evidence is incomplete"))
+            json_result(report.set("authority_reporting", JsonValue.str("enabled")))?
+        json_result(report.set("diagnostics", JsonValue.array(diagnostics)))?
+        return Ok(report)
+
+
+pub def report_options(mut options: Options, report: Borrowed[Option[RunReport]]) -> Options:
+    """Carry the selected report channel with launch policy without putting it into the unit's build identity."""
+    if let Some(active) = report:
+        options.receipt_output = active.channel()
+    return options
+
+
+pub def settle_report(
+    mut report: Option[RunReport], command: str, entrypoint: str, mode: str, result: Result[i32, str],
+) -> Result[i32, str]:
+    """Report a selected command without changing the path taken when no report was requested."""
+    if let Some(mut active) = take(report):
+        return active.settle(command, entrypoint, mode, result)
+    return result
+
+
+def diagnostic(code: str, message: str) -> JsonValue:
+    """Return a stable diagnostic category without copying arbitrary console text."""
+    return JsonValue.object({"code": JsonValue.str(code), "message": JsonValue.str(message)})

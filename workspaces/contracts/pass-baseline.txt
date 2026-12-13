@@ -956,3 +956,5 @@ check/refused/retaining_decorator_keeps_bound_receiver_loan
 check/refused/unknown_decorator_keeps_bound_receiver_loan
 project/storage/durable_db_publication
 project/cli/oven_yank_renders_request
+project/cli/report_json_lists_requested_granted_denied
+project/cli/env_secret_redacted_in_receipt_and_report

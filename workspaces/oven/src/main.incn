@@ -25,7 +25,7 @@ from files import json_text, read
 from manifest_tolerance import tolerated_warnings
 from unit import describe, project_root_of, retired_refusal, with_c_abi_target
 from unit_rust import compile_incan_library, describe_native, prepare_native, toolchain_for
-from incan_units import Made, ProgramLaunch, make_unit, program_binary, report_dependencies
+from incan_units import Made, program_binary, report_dependencies
 from unit_compiler import crate_name, run_compiler
 from rust_units import build_rust, scheduled_unit
 from rust_caller_standard import install_standard_caller
@@ -61,8 +61,9 @@ from testing import (
 )
 from runner_options import RUNNER_VALUE_OPTIONS, RunnerOptions, split_runner_options
 from test_batches import batch_groups, batch_of, module_of
-from project_library import planned_program, with_testing_features
+from project_library import with_testing_features
 from inline_source import inline, inline_arguments
+from direct_run import run_direct
 from resident_stop import stop_residents
 from resident_join import join as join_residents
 from pub::incan_platform.resident_processes import OWNER_JOIN, OWNER_SCOPE
@@ -79,7 +80,7 @@ from graph_mcp import serve_graph, options as mcp_options
 from toolchain_archive import toolchain_command, parse_arguments as archive_options
 from cli_help import help_hint, unknown_option
 from command_help import UNIT_VALUE_OPTIONS, command_help, usage, version_text
-from command_options import require_command_options
+from command_options import ReportRequest, parse_report, require_command_options
 from unit_options import Options, parse_options, program_arguments
 from program_authority import ProgramPolicy, program_policy
 from surfaces import INSPECT_OVEN_MOVED, INTEROP_BAKE_MOVED, OVEN, invoked, misplaced
@@ -92,7 +93,8 @@ from explanations import explained_json, parse_explain
 from doctor import doctor, parse_tools
 from feature_inspection import inspect_features, parse_features
 from checked_metadata import checked_metadata, inspect_caller, parse_metadata, parse_registry
-from build_report import parse_report, reported_build
+from build_report import reported_build
+from run_report import RunReport, report_options, settle_report
 from project_source_identity import ProjectSourceIdentity, project_source_identity
 from source_identity_inputs import SOURCE_OPTION, SOURCE_UNAVAILABLE
 from pub::incan_platform.trace import WorkObserver
@@ -164,7 +166,7 @@ def command_line() -> None:
     if len(arguments) < 2:
         fail(f"{surface}: a command is required", 2)
     command = arguments[1]
-    rest = arguments[2:]
+    mut rest = arguments[2:]
     if command == "__rust-unit":
         scheduled_unit_command(rest)
         return
@@ -201,8 +203,9 @@ def targeted_run(request: TargetRequest) -> Result[i32, str]:
     return run_for_target(request)
 
 
-def dispatch(command: str, rest: list[str]) -> None:
+def dispatch(command: str, mut rest: list[str]) -> None:
     """Execute one command, preserving syntax status two separately from runtime failures."""
+    mut report_request = ReportRequest()
     if command == "build" and SOURCE_OPTION in rest:
         describe_build_sources(rest)
         return
@@ -233,6 +236,12 @@ def dispatch(command: str, rest: list[str]) -> None:
             Ok(report) =>
                 if report.format is not None:
                     finish(command, reported_build(invoked(), report, expected_artifacts(report.remaining)))
+    if command in ["run", "test"] and ("--report" in rest or "--report-output" in rest):
+        match parse_report(rest):
+            Err(reason) => syntax_error(command, reason)
+            Ok(parsed) =>
+                rest = parsed.remaining
+                report_request = parsed
     if command == "env":
         match parse_env(rest):
             Err(reason) => syntax_error(command, reason)
@@ -264,12 +273,12 @@ def dispatch(command: str, rest: list[str]) -> None:
     if command == "run":
         own, _passed = program_arguments(rest)
         if inline(own):
-            run(rest)
+            run(rest, report_request)
             return
         match parse_options(own):
             Ok(options) =>
                 if options.direct:
-                    run(rest)
+                    run(rest, report_request)
                     return
             # Options that do not parse are reported by the records route below, which parses them again.
             Err(_) => pass
@@ -279,7 +288,7 @@ def dispatch(command: str, rest: list[str]) -> None:
             Ok(report) => println(report)
         return
     if records_route(command, rest):
-        records_command(command, rest)
+        records_command(command, rest, report_request)
         return
     if command == "lint":
         lint(rest)
@@ -622,7 +631,7 @@ def fail(message: str, code: i32) -> None:
     exit(code)
 
 
-def records_command(command: str, arguments: list[str]) -> None:
+def records_command(command: str, arguments: list[str], report_request: ReportRequest) -> None:
     """Dispatch a project command to the engine; a Rust project without an Incan entry builds here."""
     if (
         command == "inspect" and len(arguments) == 3 and arguments[0] == "run"
@@ -633,7 +642,7 @@ def records_command(command: str, arguments: list[str]) -> None:
             Err(reason) => fail(f"oven inspect: {reason}", 1)
         return
     if command == "test":
-        test(arguments)
+        test(arguments, report_request)
         return
     if command == "describe-unit":
         describe_unit(arguments)
@@ -688,6 +697,10 @@ def records_command(command: str, arguments: list[str]) -> None:
                 match program_policy(options, source, command):
                     Ok(policy) => authority = policy
                     Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
+            mode = authority.mode.clone()
+            mut report = requested_run_report(command, report_request, mode)
+            if let Some(active) = report:
+                authority.receipt_output = active.channel()
             built = execute_records(
                 command,
                 source,
@@ -702,7 +715,8 @@ def records_command(command: str, arguments: list[str]) -> None:
                 view_source,
                 authority,
             )
-            finish(command, records_library_graph(command, options, source, built), format)
+            result = records_library_graph(command, options, source, built)
+            finish(command, settle_report(report, command, source.0, mode, result), format)
 
 
 def describe_build_sources(arguments: list[str]) -> None:
@@ -771,7 +785,7 @@ def records_check_arguments(arguments: list[str]) -> Result[tuple[list[str], str
     return Ok((own, format))
 
 
-def run(arguments: list[str]) -> None:
+def run(arguments: list[str], report_request: ReportRequest) -> None:
     """
     Compile the program whose entry source is PATH and run it with the arguments after `--`. Without PATH, or with a
     directory, the program is the enclosing Loaf's; `-c CODE` runs CODE as a direct source module.
@@ -790,7 +804,15 @@ def run(arguments: list[str]) -> None:
                 Ok(Some(source)) => selected.path = source.0
                 Ok(None) => pass
             prepared_lock("run", selected)
-            finish("run", ran(selected, passed))
+            match program_policy(selected, Path(selected.path), "run"):
+                Err(reason) => finish("run", Err(reason))
+                Ok(mut policy) =>
+                    mode = policy.mode.clone()
+                    mut report = requested_run_report("run", report_request, mode)
+                    if let Some(active) = report:
+                        policy.receipt_output = active.channel()
+                    result = run_direct(selected, passed, policy, report is not None)
+                    finish("run", settle_report(report, "run", selected.path, mode, result))
 
 
 def located(command: str, options: Options) -> Options:
@@ -886,42 +908,7 @@ def warn_tolerated_entries(command: str, path: Path) -> None:
                         _ = err.write_all(RustString.from(text).into_bytes())
 
 
-def ran(options: Options, passed: list[str]) -> Result[i32, str]:
-    """
-    Make a direct or inline source's executable in this process and become it; a refused compile is the run's result.
-
-    1. Describe the unit, compile it here and keep the stored executable while its inputs are unchanged.
-    2. Become the program.
-    """
-    # 1. This process describes and compiles the unit, keeping the stored executable while its inputs hold.
-    preparing = begin_work()
-    mut unit = describe(
-        Path(options.path),
-        options.profile,
-        options.request,
-        options.manifests,
-        None,
-        [],
-        options.direct,
-    )?
-    unit = with_c_abi_target(unit, options.interop_target)?
-    unit.program_entries = options.program_entries
-    toolchain = toolchain_for(unit)?
-    binary = program_binary(unit)
-    made = make_unit(planned_program(unit, options.direct)?, toolchain, binary, true, for_execution=true)?
-    record_work(Operation.DirectPrepare, options.path, preparing)
-    if made.code != 0:
-        return Ok(made.code)
-    # 2. The process becomes the program, so its exit status is the run's; it keeps the view's name as its own.
-    mut argv0 = binary.0.clone()
-    if let Some(selected) = options.argv0:
-        argv0 = selected
-    mut launch = ProgramLaunch.from_compilation(made, binary)?
-    launch.select_authority(program_policy(options, Path(options.path), "run")?)?
-    return launch.run(passed, Some(argv0), false)
-
-
-def test(arguments: list[str]) -> None:
+def test(arguments: list[str], report_request: ReportRequest) -> None:
     """
     Compile the collected test units of a file, a directory or, with no PATH, the current one, then select, run and
     report their tests under the invocation's runner options.
@@ -940,7 +927,27 @@ def test(arguments: list[str]) -> None:
                             Ok(absolute) => selected.path = absolute.0
                             Err(error) => fail(f"{invoked()} test: cannot {error.message()}", 1)
                     prepared_lock("test", selected)
-                    finish("test", tested(selected, runner))
+                    mode = test_report_mode(selected, report_request.format is not None)
+                    mut report = requested_run_report("test", report_request, mode)
+                    result = tested(report_options(selected, report), runner)
+                    finish("test", settle_report(report, "test", selected.path, mode, result))
+
+
+def requested_run_report(command: str, request: ReportRequest, mode: str) -> Option[RunReport]:
+    """Reserve the run report's channel after command validation and before any executable is launched."""
+    match RunReport.start(request, mode):
+        Ok(report) => return report
+        Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
+    return None
+
+
+def test_report_mode(options: Options, requested: bool) -> str:
+    """Choose the root test mode when no child has published its own selected mode yet."""
+    if requested:
+        match program_policy(options, Path(options.path), "test"):
+            Ok(policy) => return policy.mode
+            Err(_) => pass
+    return options.authority_mode.unwrap_or("governed")
 
 
 model Collected:

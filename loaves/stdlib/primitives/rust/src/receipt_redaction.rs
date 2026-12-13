@@ -5,11 +5,9 @@ use std::random::{Rng, SystemRng};
 use std::sync::OnceLock;
 
 use hmac::{Hmac, Mac};
+use incan_authority::receipt_channel::RECEIPT_AUDIT_KEY;
 use incan_authority::receipts::{AttributeSensitivity, ReceiptAttribute, RedactionCommitment};
 use sha2::Sha256;
-
-/// Launcher-provided hexadecimal audit key. This reserved environment value always stays out of receipts.
-pub const RECEIPT_AUDIT_KEY: &str = "INCAN_RECEIPT_AUDIT_KEY";
 
 static AUDIT: OnceLock<AuditKey> = OnceLock::new();
 

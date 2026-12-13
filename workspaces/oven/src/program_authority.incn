@@ -4,6 +4,7 @@ from rust::incan_authority::authority import (
     AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, INVOCATION_AUTHORITY_CHANNEL,
     LaunchAuthority, prepare_launch_authority,
 )
+from rust::incan_authority::receipt_channel import RECEIPT_AUDIT_KEY, RECEIPT_DESCRIPTOR
 from rust::std::env import vars_os
 from rust::std::ffi import OsString
 from rust::std::process import Child, Command, Stdio
@@ -27,6 +28,7 @@ pub model ProgramPolicy:
     pub mode: str = "observe"
     pub sources: list[tuple[str, list[str]]] = []
     pub ceiling: Option[tuple[str, list[str]]] = None
+    pub receipt_output: Option[str] = None
 
     pub def requested(self) -> bool:
         """Whether the executable needs an explicit policy transported to its runtime."""
@@ -64,6 +66,8 @@ pub def program_policy(options: Options, source: Path, command: str) -> Result[P
         path = Path(file).resolve().map_err((error) => error.message())?
         grants = [line.strip() for line in read(path)?.split("\n") if line.strip() != ""]
         policy.ceiling = Some((path.parent().0, grants))
+    if policy.mode != "permissive":
+        policy.receipt_output = options.receipt_output
     return Ok(policy)
 
 
@@ -98,6 +102,7 @@ pub def start_governed(
     program: str, mut command: BorrowedMut[Command], authority: Borrowed[LaunchAuthority],
     loader_files: list[str], stdin: Stdio, stdout: Stdio, stderr: Stdio, cases: Option[str] = None,
     temporary: Option[str] = None,
+    receipt_output: Option[str] = None,
 ) -> Result[Child, str]:
     """
     Apply the selected policy through the shared native platform before any authored code can run. A test launch's
@@ -123,7 +128,7 @@ pub def start_governed(
         private = [directory]
     return start_contained_program(
         command, program, authority.read + loader_files, authority.write + private, authority.execute,
-        environment, stdin, stdout, stderr,
+        environment, stdin, stdout, stderr, receipt_output,
     ).map_err(
         (error) => f"cannot launch governed program: {error}",
     )
@@ -133,7 +138,11 @@ def admitted_key(key: Borrowed[OsString], keys: Option[list[str]]) -> bool:
     """Match granted Unicode names exactly and preserve native bytes under an unscoped environment grant."""
     if let Some(text) = key.to_str():
         name = str(text)
-        if name in [str(INVOCATION_AUTHORITY_CHANNEL), str(AUTHORITY_CEILING_FILE), "INCAN_TEST_CASES"]:
+        if name == str(RECEIPT_AUDIT_KEY):
+            return true
+        if name in [
+            str(INVOCATION_AUTHORITY_CHANNEL), str(AUTHORITY_CEILING_FILE), str(RECEIPT_DESCRIPTOR), "INCAN_TEST_CASES",
+        ]:
             return false
         if let Some(selected) = keys:
             return name in selected

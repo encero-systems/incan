@@ -2,6 +2,7 @@
 
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile
+from std.toml import TomlValue
 from bootstrap_io import io_result, make_directory, read, write
 from options import RelinkLocation
 from release_git import command_text
@@ -22,12 +23,7 @@ pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -
     project = root.joinpath("workspaces/oven")
     archive_support(location.repo, root, seed)?
     # 2. All relative platform edges in the projected workspace select this installed source view.
-    platform_view = root.joinpath("loaves/platform")
-    if platform_view.is_symlink():
-        io_result(platform_view.unlink())?
-    elif platform_view.exists():
-        io_result(platform_view.remove_tree())?
-    io_result(platform_view.symlink_to(platform))?
+    bind_platform_sources(root.joinpath("loaves"), platform)?
     sources = project.joinpath("src")
     stage_scripts(location.repo.joinpath("scripts"), sources)?
     # 3. The native helper's argument handling and release build plan stay intact.
@@ -39,6 +35,65 @@ pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -
     entry = location.repo.joinpath("scripts/relink_bootstrap/main.incn.in")
     write(sources.joinpath("main.incn"), read(entry)?)?
     return Ok(project)
+
+
+def bind_platform_sources(projection: Path, platform: Path) -> Result[None, str]:
+    """
+    Bind the platform sources carried by the installation at the same relative paths in the bootstrap.
+    Resolve the complete set of physical paths before creating any links.
+    """
+    installed = io_result(platform.parent().resolve())?
+    prefix = installed.0 + "/"
+    mut pending = [io_result(platform.resolve())?]
+    mut sources: dict[str, Path] = {}
+    while len(pending) > 0:
+        source = pending.pop()
+        if not source.0.startswith(prefix):
+            return Err(f"{source.0}: installed platform source escapes its generation")
+        relative = source.0[len(prefix):]
+        if relative in sources:
+            continue
+        sources[relative] = source
+        for dependency in source_dependencies(source.joinpath("loaf.toml"))?:
+            candidate = source.joinpath(dependency)
+            if candidate.is_dir():
+                pending.append(io_result(candidate.resolve())?)
+    for relative in sorted(list(sources.keys())):
+        bind_source(projection.joinpath(relative), sources[relative])?
+    return Ok(None)
+
+
+def source_dependencies(manifest: Path) -> Result[list[str], str]:
+    """Read the local source edges the installed provider declares."""
+    parsed = TomlValue.parse(read(manifest)?).map_err((error) => error.message())?
+    document = parsed.as_table().map_err((error) => error.message())?
+    mut paths: list[str] = []
+    for section in ["dependencies", "rust-dependencies"]:
+        if let Some(value) = document.get(section):
+            dependencies = value.as_table().map_err((error) => error.message())?
+            for entry in dependencies.values():
+                if let Ok(fields) = entry.as_table():
+                    if let Some(raw) = fields.get("path"):
+                        path = raw.as_str().map_err((error) => error.message())?
+                        if path.startswith("/"):
+                            return Err(f"{manifest.0}: platform source dependency must be relative: {path}")
+                        paths.append(path)
+    return Ok(paths)
+
+
+def bind_source(projected: Path, installed: Path) -> Result[None, str]:
+    """Expose one installed package without following projected links during replacement."""
+    if projected.is_symlink():
+        io_result(projected.unlink())?
+    elif projected.exists():
+        physical = io_result(projected.resolve())?
+        if physical.0 == installed.0:
+            return Ok(None)
+        if physical.0 != projected.0:
+            return Err(f"{projected.0}: an unexpected link selects {physical.0}")
+        io_result(projected.remove_tree())?
+    make_directory(projected.parent())?
+    return io_result(projected.symlink_to(installed))
 
 
 def archive_support(repo: Path, root: Path, seed: str) -> Result[None, str]:

@@ -317,6 +317,8 @@ def unit_help(surface: str, command: str) -> str:
                 "  --program-entry PATH  Add a program entry; repeatable.",
                 "  --engine-report       Retain and print unit counters.",
                 "  --locked              Refuse a missing or stale oven.lock.",
+                "  --report json         Print a JSON authority report.",
+                "  --report-output PATH  Write the authority report to PATH instead of stdout.",
                 "  --                    Pass remaining arguments to the program.",
             ],
             f"{surface} run src/main.incn -- hello",
@@ -336,6 +338,8 @@ def unit_help(surface: str, command: str) -> str:
                 "  --mode MODE           Select observe, permissive, or governed (default governed).",
                 "  --allow GRANTS        Request checked capability grants. Repeatable.",
                 "  --locked              Refuse a missing or stale oven.lock.",
+                "  --report json         Print a JSON authority report.",
+                "  --report-output PATH  Write the authority report to PATH instead of stdout.",
             ] + runner_help_lines(),
             f"{surface} test tests/test_example.incn",
         )

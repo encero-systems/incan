@@ -2,6 +2,7 @@
 
 from std.fs import Path
 from std.json import parse
+from authority_report_contract import authority_report_failures
 from compare import compare
 from header import Header
 from run import Outcome, invoke, surface, trace_file, trace_lines, traced_setting
@@ -9,13 +10,13 @@ from workers import Invocation, invoke_many
 from files import io_result, make_directory, string_of
 
 
-pub def compare_cli(incan: str, project: Path, header: Header, launch: list[str] = []) -> Result[list[str], str]:
+pub def compare_cli(incan: str, project: Path, header: Header, case_name: str, launch: list[str]) -> Result[list[str], str]:
     """
     Return the expectations broken by each command, identifying the invocation beside every failure.
 
     1. Run each whitespace-separated command in the fixture project with the case's declared settings; under
        `trace-invariant:` run it traced first, and require the same bytes and status and a trace of every category.
-    2. Compare each command's streams and status independently.
+    2. Compare each command's streams, status and structured case assertions independently.
     3. Require each declared trace substring in the Oven trace that command added.
     4. Launch the `cli-concurrent:` commands together, comparing each the same way.
     5. Require each `expect-trace-at-most-once:` substring at most once in everything the case traced.
@@ -43,7 +44,9 @@ pub def compare_cli(incan: str, project: Path, header: Header, launch: list[str]
             for failure in trace_invariance(seen, outcome, channel)?:
                 failures.append(f"{shown(command)}: {failure}")
         # 2. A successful sibling cannot hide another command's failure.
-        for failure in compare("cli", header, outcome, project):
+        for failure in compare("cli", header, outcome, project) + authority_report_failures(
+            case_name, arguments, outcome, project,
+        ):
             failures.append(f"{shown(command)}: {failure}")
         # 3. Only the lines this command traced can satisfy its trace expectations.
         added = since(before, trace_lines(trace_file(project)))

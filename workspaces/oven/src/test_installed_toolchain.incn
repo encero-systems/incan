@@ -19,7 +19,9 @@ from observation import file_digest, observe, observed_metadata
 from rust_library_artifacts import native_static_links
 from rust_target import decoded
 from scratch import scratch_directory
-from toolchain_archive import ToolchainStage, archive, install_toolchain, require_readable_packed_graphs, run_command
+from toolchain_archive import (
+    ToolchainStage, archive, install_toolchain, require_readable_packed_graphs, run_command, stage_platform_sources,
+)
 from toolchain import load_toolchain, load_toolchain_at, prepare_installation
 from unit_publication import record_path, record_payload
 from pub::incan_platform.error_text import io_result
@@ -132,8 +134,16 @@ pub def test_a_pack_publishes_its_archive_whole_or_not_at_all() -> Result[None, 
         Err(reason) => assert "dependency.incngraph: graph artifact version 4" in reason, reason
     io_result(legacy.unlink())?
     require_readable_packed_graphs(toolchain, stage)?
+    platform = staged_platform_fixture(scratch.path().joinpath("source"))?
+    stage_platform_sources(platform, stage)?
     output = scratch.path().joinpath("archives/toolchain.tar.zst")
     contents.write_archive(output)?
+    unpacked = scratch.path().joinpath("packed-platform")
+    make_directory(unpacked)?
+    run_command("tar", ["-xf", output.0, "-C", unpacked.0])?
+    assert unpacked.joinpath("platform/loaf.toml").is_file()
+    assert unpacked.joinpath("kernel/authority/loaf.toml").is_file()
+    assert read(unpacked.joinpath("kernel/vocabulary/source.txt"))? == "selected vocabulary"
     assert output.is_file()
     assert [entry.name() for entry in io_result(output.parent().iterdir())?] == ["toolchain.tar.zst"]
     broken = scratch.path().joinpath("broken")
@@ -151,6 +161,24 @@ pub def test_a_pack_publishes_its_archive_whole_or_not_at_all() -> Result[None, 
     assert not failed.exists()
     assert [entry.name() for entry in io_result(failed.parent().iterdir())?] == []
     return Ok(None)
+
+
+def staged_platform_fixture(source: Path) -> Result[Path, str]:
+    """Declare one Rust path edge and its transitive local edge, with the original relative layout."""
+    platform = source.joinpath("platform")
+    write(
+        platform.joinpath("loaf.toml"),
+        '[project]\nname = "platform"\nversion = "1.0.0"\n[dependencies]\n'
+        + 'authority = { loaf = "authority", path = "../kernel/authority" }\n',
+    )?
+    write(
+        source.joinpath("kernel/authority/loaf.toml"),
+        '[project]\nname = "authority"\nversion = "1.0.0"\n[dependencies]\n'
+        + 'vocabulary = { path = "../vocabulary" }\n',
+    )?
+    write(source.joinpath("kernel/vocabulary/loaf.toml"), '[project]\nname = "vocabulary"\nversion = "1.0.0"\n')?
+    write(source.joinpath("kernel/vocabulary/source.txt"), "selected vocabulary")?
+    return Ok(platform)
 
 
 pub def test_a_pack_shares_equal_published_payloads_without_replacing_producer_files() -> Result[None, str]:

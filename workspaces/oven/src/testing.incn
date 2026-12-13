@@ -497,7 +497,7 @@ def listed_rust_cases(binary: Path, project: Path, selected: ProgramLaunch, rust
     """Ask the selected harness for the exact tests it compiled."""
     mut command = test_command(selected.program, binary.0, Some(rustc))
     command.arg("--list").arg("--format").arg("terse").current_dir(project.0)
-    child = selected.start(command, Stdio.null(), Stdio.piped(), Stdio.piped())?
+    child = selected.start(command, Stdio.null(), Stdio.piped(), Stdio.piped(), evidence=false)?
     output = child.wait_with_output().map_err((error) => f"cannot list {binary.0}: {error}")?
     if not output.status.success():
         return Err(f"cannot list {binary.0}: {decoded(output.stderr)}")

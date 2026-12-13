@@ -12,6 +12,7 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import file_digest
 from std.json import JsonValue
+from command_options import ReportRequest
 from files import write
 from rust::std::io import Write, stderr
 from rust::std::string import String as RustString
@@ -19,44 +20,6 @@ from home_paths import TOOLCHAIN
 from error_text import hash_result, json_result
 from pub::incan_platform.error_text import io_result
 from exit_status import waited_status
-
-
-pub model ReportRequest:
-    """The report options of one build and the build arguments left once they are removed."""
-
-    pub format: Option[str] = None
-    pub output: Option[str] = None
-    pub remaining: list[str] = []
-
-
-pub def parse_report(arguments: list[str]) -> Result[ReportRequest, str]:
-    """Remove `--report FORMAT` and `--report-output PATH`; JSON is the one report format."""
-    mut request = ReportRequest()
-    mut index = 0
-    while index < len(arguments):
-        argument = arguments[index]
-        if argument == "--":
-            request.remaining = request.remaining + arguments[index:]
-            break
-        if argument in ["--report", "--report-output"]:
-            if index + 1 >= len(arguments):
-                return Err(f"`{argument}` needs a value")
-            if argument == "--report":
-                request.format = Some(arguments[index + 1])
-            else:
-                request.output = Some(arguments[index + 1])
-            index += 2
-            continue
-        request.remaining.append(argument)
-        index += 1
-    match request.format:
-        Some(format) =>
-            if format != "json":
-                return Err(f"`--report` is json, got `{format}`")
-        None =>
-            if request.output is not None:
-                return Err("--report-output requires --report json")
-    return Ok(request)
 
 
 pub def reported_build(surface: str, request: ReportRequest, expected: list[str]) -> Result[i32, str]:

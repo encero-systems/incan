@@ -14,11 +14,12 @@ retryable.
 
 from graph_interop import record_program_origin
 from rust::incan_loaf_names import native_crate_name
+from rust::incan_authority::receipt_channel import bind_receipt_output
 from rust::std::fs import read_link
 from rust::std::env::consts import OS
 from rust::std::os::unix::process import CommandExt
 from trace_adapter import flush as flush_trace
-from rust::std::process import Child, Command, Stdio
+from rust::std::process import Child, Command, ExitStatus, Stdio
 from rust::incan_authority::authority import LaunchAuthority
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -768,6 +769,7 @@ pub class ProgramLaunch:
     baked: Option[tuple[Path, str]] = None
     authority: Option[Rc[LaunchAuthority]] = None
     loader_files: list[str] = []
+    receipt_output: Option[str] = None
 
     @staticmethod
     pub def rust_harness(program: str, logical: str, temporary: Option[NamedTemporaryFile]) -> ProgramLaunch:
@@ -799,6 +801,7 @@ pub class ProgramLaunch:
 
     pub def select_authority(mut self, policy: ProgramPolicy, rust_catalog: Option[str] = None) -> Result[None, str]:
         """Resolve launch-only policy against the selected executable's catalog under its retained lease."""
+        self.receipt_output = policy.receipt_output
         if not policy.requested():
             return Ok(None)
         if self.digest == "":
@@ -839,23 +842,28 @@ pub class ProgramLaunch:
 
     pub def start(
         self, mut command: BorrowedMut[Command], stdin: Stdio, stdout: Stdio, stderr: Stdio,
-        cases: Option[str] = None, temporary: Option[str] = None,
+        cases: Option[str] = None, temporary: Option[str] = None, evidence: bool = true,
     ) -> Result[Child, str]:
         """
         Start the selected program under the same request for CLI runs and both kinds of test harness. A contained
         test's private `temporary` directory is the one place it may write besides its policy's grants.
         """
+        mut receipt_output: Option[str] = None
+        if evidence:
+            receipt_output = self.receipt_output
         match self.authority:
             Some(selected) =>
                 if selected.contained:
                     physical = Path(self.program).resolve().map_err((error) => error.message())?
                     return start_governed(
                         physical.0, command, selected, self.loader_files, stdin, stdout, stderr, cases, temporary,
+                        receipt_output,
                     )
                 transport_policy(command, Some(selected.policy))
             None => transport_policy(command, None)
         if let Some(group) = cases:
             command.env("INCAN_TEST_CASES", group)
+        bind_receipt_output(command, receipt_output).map_err((error) => str(error))?
         command.stdin(stdin).stdout(stdout).stderr(stderr)
         return spawn_unmasked(command).map_err((error) => f"cannot start {self.logical}: {error}")
 
@@ -879,20 +887,27 @@ pub class ProgramLaunch:
                     if OS == "macos" and argv0 is not None and argv0 != Some(self.logical):
                         return Err("governed launch cannot set a custom --argv0 on macOS")
                     trace(f"program authority {selected.decision} for {self.digest}")
-                    mut child = self.start(command, Stdio.inherit(), Stdio.inherit(), Stdio.inherit())?
-                    terminal = child.wait().map_err((error) => str(error))
+                    terminal = self.wait_inherited(command)
                     self.release_pin()
                     return Ok(waited_status(terminal?, "run", "the program"))
                 transport_policy(command, Some(selected.policy))
             None => transport_policy(command, None)
         # 2. A waiting launcher ends its hold only after the child has exited.
-        if wait or trace_failed or self.scratch is not None:
-            finished = wait_for_command(command, self.logical)
+        if wait or trace_failed or self.scratch is not None or self.receipt_output is not None:
+            finished = match self.receipt_output:
+                Some(_) => self.wait_inherited(command)
+                None => wait_for_command(command, self.logical)
             self.release_pin()
             return Ok(waited_status(finished?, "run", "the program"))
+        bind_receipt_output(command, None).map_err((error) => str(error))?
         failure = command.exec()
         self.release_pin()
         return Err(f"cannot run {self.logical}: {failure}")
+
+    def wait_inherited(self, mut command: BorrowedMut[Command]) -> Result[ExitStatus, str]:
+        """Retain the selected child through exit, keeping receipt transport independent of its console."""
+        mut child = self.start(command, Stdio.inherit(), Stdio.inherit(), Stdio.inherit())?
+        return child.wait().map_err((error) => str(error))
 
     def release_pin(mut self) -> None:
         """Drop this launcher's hold and remove the pin if no descendant still holds it."""

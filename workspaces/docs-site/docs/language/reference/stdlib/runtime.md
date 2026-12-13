@@ -41,3 +41,15 @@ invoke(self, name: str, input: str) -> Result[str, Union[ProviderError, Capabili
 ```
 
 Registration installs or replaces the callback for `name`. Invocation checks `host.model.invoke` for a model or `host.tool.invoke` for a tool against that name. After admission, it looks up the callback and passes it `input`. `ProviderError` reports a missing registration or propagates a callback's error. It exposes `detail: str` and `message() -> str`.
+
+
+## `std.runtime.receipts`
+
+| Function | Contract |
+| --- | --- |
+| `active() -> bool` | True while the innermost checked provider operation is recording a receipt. |
+| `public_text(key: str, value: str) -> None` | Record an attribute whose value the publisher designates public. |
+| `secret_text(key: str, value: str) -> None` | Record the attribute name, secret sensitivity and keyed commitment to its text. |
+| `secret_bytes(key: str, value: bytes) -> None` | Record the attribute name, secret sensitivity and keyed commitment to its bytes. |
+
+Attribute functions act on the innermost reporting-mode `@provider_operation` invocation and do nothing without one. A publisher may update an attribute before its operation returns. An attempt to replace a withheld value with public text fails. The runtime records the checked decision and the operation's `Result` outcome when the invocation settles.

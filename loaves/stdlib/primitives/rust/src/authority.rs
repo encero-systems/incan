@@ -20,7 +20,7 @@ static INVOCATION: OnceLock<StaticAuthority> = OnceLock::new();
 
 /// Bind the launcher policy once, before the executable enters authored code.
 pub fn initialize_invocation() {
-    invocation();
+    crate::receipts::initialize(invocation().mode());
 }
 
 /// Read the launcher's immutable authority source, or use ordinary observe mode for a standalone executable.

@@ -1,0 +1,31 @@
+"""Use an environment value as a protected result, a denied scope, and a failed provider's input."""
+
+from std.environ import get, get_secret
+from std.runtime import CapabilityDenied
+from std.runtime.providers import ProviderError, ToolProviders
+
+
+def fail_tool(input: str) -> Result[str, ProviderError]:
+    """Return a structured failure after the publisher has received the protected input."""
+    if input != "fixture-protected-token-5d1a":
+        return Ok("unexpected input")
+    return Err(ProviderError(detail="fixture provider failed"))
+
+
+pub def exercise() -> Result[None, str]:
+    """Read both environment values and require the expected typed operation outcomes."""
+    secret = get_secret("REPORT_SECRET").map_err((_) => "the marked environment read failed")?
+    if secret != "fixture-protected-token-5d1a":
+        return Err("the fixture did not receive the marked environment value")
+    match get("REPORT_PUBLIC"):
+        Ok(value) => assert value == "fixture-unmarked-value-0b42"
+        Err(_) => return Err("the unmarked environment read failed")
+    mut tools = ToolProviders()
+    tools.register("failing", fail_tool)
+    match tools.invoke(secret, ""):
+        Err(CapabilityDenied(_)) => pass
+        _ => return Err("the protected tool name did not produce the expected refusal")
+    match tools.invoke("failing", secret):
+        Err(ProviderError(error)) => assert error.detail == "fixture provider failed"
+        _ => return Err("the protected tool input did not reach the failing callback")
+    return Ok(None)

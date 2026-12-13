@@ -302,6 +302,25 @@ Checks the Rust libraries of the Loaf at `PATH`, or of the Loaf at or above the 
 | `INCAN-T0147` | A callable value annotation uses a bare arrow signature. |
 | `INCAN-T0148` | A closure that captures a value that is not `Send` (or `Sync` for a shared view) is stored as a callable. |
 
+### Run and test authority reports
+
+`incan run PATH --report json` and `incan test PATH --report json` write one JSON document to stdout. While stdout holds the report, ordinary command and child output goes to stderr. `--report-output PATH` writes the JSON to that path and keeps the ordinary console streams. A format other than `json`, duplicate report options, or an output path without `--report json` exits `2`. Otherwise the command retains its run or test status unless the report cannot be written.
+
+Every document includes `schema_version` (`1`), `toolchain_version`, `command`, `entrypoint`, `mode`, `exit_code`, `authority_reporting` and `diagnostics`. Run defaults to `observe` and test defaults to `governed`. In `permissive` mode `authority_reporting` is `disabled`. A reporting-mode document also includes these fields.
+
+| Field | Contract |
+| --- | --- |
+| `complete` | False when an attempted operation has no completed receipt or a journal frame fails validation. |
+| `requested_capabilities` | Sorted unique checked capabilities requested by the reported operations. |
+| `granted_capabilities` | Sorted unique checked capabilities granted for the reported operations. |
+| `denied_capabilities` | One entry per denied operation with its capability, refusal reason and receipt id. |
+| `receipts` | Ordered operation receipts with canonical capability and operation identities, sequence, authority decision, outcome, attributes and local execution attestation. |
+| `receipt_set_commitment` and `report_anchor` | The ordered set commitment and the local anchor whose coverage lists each receipt id and execution-evidence commitment. |
+| `redaction_summary` | Counts of withheld attributes by sensitivity. |
+| `observed_modes` | The reporting modes seen in the selected processes. The top-level mode is `mixed` if there is more than one. |
+
+Diagnostics contain stable `code` and `message` fields. A denied operation retains its refusal even if the program handles it. An attribute withheld by its publisher carries its sensitivity and keyed commitment. Set `INCAN_RECEIPT_AUDIT_KEY` to a 32-byte hexadecimal key to retain the ability to verify a protected-value commitment. When the variable is absent, the runtime selects a process-local key.
+
 ## `oven test`
 
 `PATH` names a source file containing test functions, a Loaf directory or another directory; without `PATH` it is the current directory. For a Loaf directory, the command runs the Loaf's Rust facet tests when it declares a Rust facet, then every test module below its source root and its `tests` directory; a Loaf with neither is refused. For another directory, it runs every test module below it and prints `No tests collected` when there is none. A test module is a `test_*.incn` or `*_test.incn` file; hidden directories, `target` directories and nested Loaves are not searched. The command compiles the collected tests and executes each in its own process on every invocation; the tests of a file that uses a module- or session-scoped fixture run in one process for that file. The compiled tests of a source file reside under `target/incan/<profile>/tests/<STEM>/<crate>`, where `STEM` is the file's name without `.incn`, so invocations for different files of one project can run at once. Each test prints one line: `FILE::TEST` followed by `PASSED`, `FAILED`, `SKIPPED (REASON)`, `XFAIL (REASON)` or `XPASS (REASON)`, where `FILE` is the source file's name. A test that a signal ended is `FAILED (ended by signal N (NAME))`. A failed test's output follows on stderr. A compilation error, a failing test, a test that exceeds `--timeout` or an `XPASS` returns nonzero. Every module is compiled before any test runs.

@@ -5,6 +5,8 @@ use std::io;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
+use incan_authority::receipt_channel::bind_receipt_output;
+
 use super::{Grant, canonical_paths};
 use crate::process_boundary::spawn_unmasked;
 
@@ -18,6 +20,8 @@ pub struct ProgramContainment {
     pub execute: Vec<String>,
     /// The complete environment carried into the child.
     pub environment: Vec<(OsString, OsString)>,
+    /// A launcher-owned receipt journal, kept apart from the program's filesystem grant.
+    pub receipt_output: Option<String>,
 }
 
 /// Start one governed program with an explicit environment and three caller-owned streams.
@@ -67,6 +71,7 @@ pub fn contained_program(
     #[cfg(target_os = "linux")]
     {
         super::linux::prepare_program(command, &program, &grant, may_spawn)?;
+        bind_receipt_output(command, rights.receipt_output)?;
         command.stdin(stdin).stdout(stdout).stderr(stderr);
         spawn_unmasked(command)
             .map_err(|error| io::Error::new(error.kind(), format!("governed program start: {error}")))
@@ -74,6 +79,7 @@ pub fn contained_program(
     #[cfg(target_os = "macos")]
     {
         let mut wrapped = super::macos::prepare_program(command, &grant, may_spawn)?;
+        bind_receipt_output(&mut wrapped, rights.receipt_output)?;
         wrapped.stdin(stdin).stdout(stdout).stderr(stderr);
         spawn_unmasked(&mut wrapped)
     }

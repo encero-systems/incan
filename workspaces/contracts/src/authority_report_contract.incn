@@ -1,0 +1,209 @@
+"""Compare the receipt probes' public CLI reports with their exact attempted operations."""
+
+from std.fs import Path
+from std.json import JsonValue
+from files import items, json_result, parse_json, read, required, required_text, string_of
+from processes import Outcome
+
+
+const CAPABILITY_CASE: str = "project/cli/report_json_lists_requested_granted_denied"
+const REDACTION_CASE: str = "project/cli/env_secret_redacted_in_receipt_and_report"
+const TEST_LIBRARY: str = "report_json_lists_requested_granted_denied_project_library."
+const SECRET: str = "fixture-protected-token-5d1a"
+const PUBLIC: str = "fixture-unmarked-value-0b42"
+const ENV_GET: str = "std/system.environ.get"
+
+
+pub def authority_report_failures(
+    case_name: str, arguments: list[str], outcome: Outcome, project: Path,
+) -> list[str]:
+    """Apply structured assertions to the two authority cases after the ordinary stream and exit checks."""
+    if case_name != CAPABILITY_CASE and case_name != REDACTION_CASE:
+        return []
+    match compare_report(case_name, arguments, outcome, project):
+        Ok(None) => return []
+        Err(reason) => return [reason]
+
+
+def compare_report(case_name: str, arguments: list[str], outcome: Outcome, project: Path) -> Result[None, str]:
+    """Read the selected JSON destination and check the command's report without printing its payload."""
+    if case_name == REDACTION_CASE and (SECRET in outcome.stdout or SECRET in outcome.stderr):
+        return Err("the marked environment value appeared in a console stream")
+    text = match "--report-output" in arguments:
+        true => read(project.joinpath("target/authority-report.json"))?
+        false => outcome.stdout
+    if case_name == REDACTION_CASE and SECRET in text:
+        return Err("the marked environment value appeared in the report")
+    if arguments[0] == "run" and "receipt operations settled" not in outcome.stderr:
+        return Err("the probe's ordinary stdout did not reach stderr while stdout held the report")
+    report = parse_json(text).map_err((_) => "expected one JSON authority report")?
+    if required_text(report, "command")? != arguments[0] or required(report, "exit_code")?.as_int() != Some(0):
+        return Err("the authority report does not describe the successful command")
+    if case_name == REDACTION_CASE:
+        return compare_redaction(report)
+    mut mode = "governed"
+    if "observe" in arguments or ("--mode" not in arguments and arguments[0] == "run"):
+        mode = "observe"
+    elif "permissive" in arguments:
+        mode = "permissive"
+    return compare_capabilities(report, mode, arguments[0])
+
+
+def compare_capabilities(report: JsonValue, mode: str, command: str) -> Result[None, str]:
+    """Check exact capability projections and the ordered identities of the probe's receipt records."""
+    if required_text(report, "mode")? != mode:
+        return Err("the report names a different authority mode")
+    if mode == "permissive":
+        return compare_permissive(report)
+    receipts = covered_receipts(report, 3)?
+    env = "host.env.read"
+    # The test harness checks the shared probe under the synthetic project library's package identity.
+    mut provider_module = "probe"
+    if command == "test":
+        provider_module = TEST_LIBRARY + provider_module
+    local = provider_module + ".receipt_fixture"
+    if texts(report, "requested_capabilities")? != [env, local]:
+        return Err("requested capabilities differ from the probe's two checked capabilities")
+    mut expected_grants: list[str] = []
+    mut first_status = "observed"
+    mut sibling_status = "observed"
+    if mode == "governed":
+        expected_grants.append(env)
+        first_status = "allowed"
+        sibling_status = "denied"
+    if texts(report, "granted_capabilities")? != expected_grants:
+        return Err("granted capabilities differ from the probe's effective grants")
+    check_operation(receipts[0], ENV_GET, first_status, 1)?
+    check_operation(receipts[1], ENV_GET, sibling_status, 2)?
+    check_operation(receipts[2], provider_module + ".local_operation", sibling_status, 3)?
+    check_public(receipts[0], "scope.key", "REPORT_ALLOWED")?
+    check_public(receipts[1], "scope.key", "REPORT_REFUSED")?
+    denials = items(required(report, "denied_capabilities")?)?
+    if mode == "governed":
+        if len(denials) != 2:
+            return Err("the two governed denials must each have one linked receipt")
+        check_denial(denials[0], receipts[1], env, "out_of_scope")?
+        check_denial(denials[1], receipts[2], local, "not_granted")?
+    elif len(denials) != 0:
+        return Err("an observe command reported a denial")
+    return Ok(None)
+
+
+def compare_permissive(report: JsonValue) -> Result[None, str]:
+    """Require the permissive report to carry only its disabled reporting classification."""
+    if required_text(report, "authority_reporting")? != "disabled":
+        return Err("permissive authority reporting was enabled")
+    for field in [
+        "complete", "observed_modes", "requested_capabilities", "granted_capabilities", "denied_capabilities",
+        "receipts", "receipt_set_commitment", "report_anchor", "redaction_summary",
+    ]:
+        if report.get(field) is not None:
+            return Err(f"the permissive report includes authority evidence in {field}")
+    return Ok(None)
+
+
+def covered_receipts(report: JsonValue, count: int) -> Result[list[JsonValue], str]:
+    """Match the anchor's ordered coverage to every record, with a unique, nonempty identity for each attempt."""
+    if required_text(report, "authority_reporting")? != "enabled":
+        return Err("the report did not enable authority reporting")
+    if required(report, "complete")?.as_bool() != Some(true):
+        return Err("the receipt journal did not settle every attempted operation")
+    receipts = items(required(report, "receipts")?)?
+    anchor = required(report, "report_anchor")?
+    coverage = items(required(anchor, "coverage")?)?
+    if len(receipts) != count or len(coverage) != count:
+        return Err(f"expected {count} receipts and covered identities, got {len(receipts)} and {len(coverage)}")
+    commitment = required_text(report, "receipt_set_commitment")?
+    if commitment == "" or commitment != required_text(anchor, "receipt_set_commitment")?:
+        return Err("the reported and anchored receipt-set commitments differ")
+    mut seen: set[str] = set()
+    for index in range(count):
+        receipt_id = required_text(receipts[index], "receipt_id")?
+        covered = coverage[index]
+        if receipt_id == "" or receipt_id in seen or receipt_id != required_text(covered, "receipt_id")?:
+            return Err(f"receipt {index + 1} has a missing, repeated or differently ordered anchor identity")
+        if required_text(covered, "execution_evidence")? == "":
+            return Err(f"receipt {index + 1} has no execution evidence in the anchor")
+        seen.add(receipt_id)
+    return Ok(receipts)
+
+
+def check_operation(receipt: JsonValue, kind: str, status: str, sequence: int) -> Result[None, str]:
+    """Bind each receipt position to the checked operation and its observed outcome."""
+    if required(receipt, "sequence_id")?.as_int() != Some(sequence):
+        return Err(f"receipt at position {sequence} has a different operation sequence")
+    if required_text(receipt, "operation_kind")? != kind or required_text(receipt, "status")? != status:
+        return Err(f"receipt {sequence} did not record {kind} as {status}")
+    execution = required(receipt, "execution_attestation")?
+    if required(execution, "invoked")?.as_bool() != Some(status != "denied"):
+        return Err(f"receipt {sequence} disagrees with whether the operation ran")
+    return Ok(None)
+
+
+def check_denial(denial: JsonValue, receipt: JsonValue, capability: str, reason: str) -> Result[None, str]:
+    """Require the reported refusal to retain its exact capability, reason and receipt identity."""
+    if required_text(denial, "capability")? != capability or required_text(denial, "reason")? != reason:
+        return Err(f"expected {capability} denial with reason {reason}")
+    if required_text(denial, "receipt_id")? != required_text(receipt, "receipt_id")?:
+        return Err(f"the {capability} denial points to a different receipt")
+    return Ok(None)
+
+
+def compare_redaction(report: JsonValue) -> Result[None, str]:
+    """Check the marked result, denied scope, and failed input while retaining the ordinary environment result."""
+    receipts = covered_receipts(report, 4)?
+    for receipt in receipts:
+        if SECRET in json_result(receipt.to_json())?:
+            return Err("the marked environment value appeared in a recorded receipt")
+    check_operation(receipts[0], "std/system.environ.get_secret", "allowed", 1)?
+    check_operation(receipts[1], ENV_GET, "allowed", 2)?
+    check_operation(receipts[2], "std/primitives.runtime.providers._invoke_tool", "denied", 3)?
+    check_operation(receipts[3], "std/primitives.runtime.providers._invoke_tool", "failed", 4)?
+    check_withheld(receipts[0], "result.value", "secret")?
+    check_public(receipts[1], "result.value", PUBLIC)?
+    check_withheld(receipts[2], "scope.name", "internal")?
+    check_withheld(receipts[3], "input.value", "secret")?
+    summary = required(report, "redaction_summary")?
+    if required(summary, "secret")?.as_int() != Some(2):
+        return Err("the redaction summary does not count both secret attributes")
+    return Ok(None)
+
+
+def check_withheld(receipt: JsonValue, key: str, sensitivity: str) -> Result[None, str]:
+    """Require an attribute name and sensitivity, a withheld value and a keyed commitment."""
+    value = attribute(receipt, key)?
+    if required_text(value, "sensitivity")? != sensitivity or not required(value, "value")?.is_null():
+        return Err(f"{key} was not withheld with {sensitivity} sensitivity")
+    commitment = required(value, "commitment")?
+    if required_text(commitment, "algorithm")? != "hmac-sha256/receipt-attribute-v1":
+        return Err(f"{key} does not carry a keyed receipt commitment")
+    if required_text(commitment, "key_id")? == "" or required_text(commitment, "tag")? == "":
+        return Err(f"{key} commitment is missing its key identity or tag")
+    return Ok(None)
+
+
+def check_public(receipt: JsonValue, key: str, expected: str) -> Result[None, str]:
+    """Require ordinary public text to remain visible under its published attribute name."""
+    value = attribute(receipt, key)?
+    if required_text(value, "sensitivity")? != "public" or required_text(value, "value")? != expected:
+        return Err(f"{key} did not preserve its public text")
+    return Ok(None)
+
+
+def attribute(receipt: JsonValue, key: str) -> Result[JsonValue, str]:
+    """Find the publisher's one attribute with this key."""
+    mut found: list[JsonValue] = []
+    for value in items(required(receipt, "attributes")?)?:
+        if required_text(value, "key")? == key:
+            found.append(value)
+    if len(found) != 1:
+        return Err(f"expected exactly one receipt attribute named {key}")
+    return Ok(found[0])
+
+
+def texts(report: JsonValue, key: str) -> Result[list[str], str]:
+    """Read a report field as an array of strings without losing ordering or duplicates."""
+    mut result: list[str] = []
+    for value in items(required(report, key)?)?:
+        result.append(string_of(value)?)
+    return Ok(result)

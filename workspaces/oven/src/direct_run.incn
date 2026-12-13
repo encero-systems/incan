@@ -1,0 +1,46 @@
+"""Build and launch a direct or inline program using the current Oven process."""
+
+from std.fs import Path
+from incan_units import ProgramLaunch, make_unit, program_binary
+from jec import begin as begin_work, record as record_work
+from program_authority import ProgramPolicy
+from project_library import planned_program
+from pub::incan_platform.trace import Operation
+from unit import describe, with_c_abi_target
+from unit_options import Options
+from unit_rust import toolchain_for
+
+
+pub def run_direct(options: Options, passed: list[str], policy: ProgramPolicy, reported: bool) -> Result[i32, str]:
+    """
+    Build and launch a direct or inline source, preserving the compiler or program's exit status.
+
+    1. Describe the unit, compile it here and keep the stored executable while its inputs are unchanged.
+    2. Launch under the selected authority, waiting when a report needs its receipt journal.
+    """
+    # 1. This process describes and compiles the unit, keeping the stored executable while its inputs hold.
+    preparing = begin_work()
+    mut unit = describe(
+        Path(options.path),
+        options.profile,
+        options.request,
+        options.manifests,
+        None,
+        [],
+        options.direct,
+    )?
+    unit = with_c_abi_target(unit, options.interop_target)?
+    unit.program_entries = options.program_entries
+    toolchain = toolchain_for(unit)?
+    binary = program_binary(unit)
+    made = make_unit(planned_program(unit, options.direct)?, toolchain, binary, true, for_execution=true)?
+    record_work(Operation.DirectPrepare, options.path, preparing)
+    if made.code != 0:
+        return Ok(made.code)
+    # 2. The executable keeps the view's name and supplies the run's exit status.
+    mut argv0 = binary.0.clone()
+    if let Some(selected) = options.argv0:
+        argv0 = selected
+    mut launch = ProgramLaunch.from_compilation(made, binary)?
+    launch.select_authority(policy)?
+    return launch.run(passed, Some(argv0), reported)

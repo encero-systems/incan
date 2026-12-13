@@ -16,6 +16,8 @@ from std.json import JsonValue
 from std.hash import sha256
 from std.encoding.hex import hexlify
 from files import json_text, make_directory, read, read_json, remove, write
+from git_pins import lexical
+from manifest_intent import parse_document
 from store_path_conversion import store_path
 from home import TOOLCHAIN, home, standard_library_dir, standard_packages
 from home_paths import qualify_generation
@@ -857,10 +859,41 @@ def stage_standard_sources(stage: Path) -> Result[None, str]:
         stage_source_tree(Path(package.root), stage.joinpath("stdlib").joinpath(Path(package.root).name()))?
         if package.name == "std/db":
             dependency = Path(package.root).parent().parent().joinpath("platform")
-            stage_source_tree(dependency, stage.joinpath("platform"))?
+            stage_platform_sources(dependency, stage)?
     macros = standard_library_dir()?.joinpath("derive")
     if macros.is_dir():
         stage_source_tree(macros, stage.joinpath("stdlib").joinpath("derive"))?
+    return Ok(None)
+
+
+pub def stage_platform_sources(platform: Path, stage: Path) -> Result[None, str]:
+    """Stage platform and its local build dependencies in the layout their manifests name."""
+    root = io_result(platform.parent().resolve())?
+    prefix = root.0 + "/"
+    mut pending = [platform.name()]
+    mut selected: set[str] = set()
+    while len(pending) > 0:
+        relative = pending.pop()
+        if relative in selected:
+            continue
+        selected.add(relative)
+        source = root.joinpath(relative)
+        physical = io_result(source.resolve())?
+        if physical.0 != source.0:
+            return Err(f"{source.0}: a shipped platform source must have a regular path")
+        manifest = source.joinpath("loaf.toml")
+        bytes = io_result(manifest.read_bytes())?
+        document = parse_document(bytes, manifest.0).map_err((error) => error.message())?
+        mut dependencies = [edge.path for edge in document.intent.dependencies if edge.path != ""]
+        for request in document.intent.rust_inputs:
+            if let Some(path) = request.path:
+                dependencies.append(path)
+        for dependency in dependencies:
+            path = lexical(source, dependency)
+            if dependency.startswith("/") or not path.startswith(prefix):
+                return Err(f"{manifest.0}: local support dependency `{dependency}` cannot be placed in the toolchain")
+            pending.append(path[len(prefix):])
+        stage_source_tree(source, stage.joinpath(relative))?
     return Ok(None)
 
 

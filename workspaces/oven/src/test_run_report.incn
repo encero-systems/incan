@@ -1,0 +1,118 @@
+"""Check the foreground report against the exact records written by its runtime publisher."""
+
+from rust::incan_authority::receipt_channel import bind_receipt_output
+from rust::std::process import Command
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from command_options import ReportRequest
+from error_text import json_result
+from files import read, write
+from home_paths import home
+from program_authority import transport_policy
+from run_report import RunReport
+from scratch import scratch_directory
+
+const SECRET: str = "fixture-journal-secret-b2a7"
+const PUBLIC: str = "ordinary-journal-fixture"
+const SOURCE: str = """from std.environ import get, get_secret
+
+def main() -> None:
+    _ = get_secret("REPORT_SECRET")
+    _ = get("REPORT_PUBLIC")
+"""
+
+
+pub def test_report_contains_exact_runtime_receipt_identities() -> Result[None, str]:
+    """
+    1. Run a compiled program with the report's journal as its receipt destination.
+    2. Derive receipt identities from the actual journal bytes before the report closes it.
+    3. Require both the finished report and its anchor to carry precisely those ordered identities.
+    """
+    # 1. The runtime writes to the same journal the report will consume.
+    scratch = scratch_directory()?
+    root = scratch.path()
+    program = build_probe(root)?
+    output = root.joinpath("report.json")
+    request = ReportRequest(format=Some("json"), output=Some(output.0))
+    if let Some(mut report) = RunReport.start(request, "observe")?:
+        if let Some(journal) = report.channel():
+            run_probe(program, journal)?
+            # 2. Read the actual input, independently of the final report's projection.
+            raw = read(Path(journal))?
+            if SECRET in raw:
+                return Err("the marked environment value reached the receipt journal")
+            if "\"sensitivity\":\"secret\"" not in raw or PUBLIC not in raw:
+                return Err("the journal did not retain both marked and unmarked receipt attributes")
+            expected = journal_identities(raw)?
+            # 3. The projection and its anchor account for all recorded identities.
+            _ = report.settle("run", program.0, "observe", Ok(0i32))?
+            return check_identities(output, expected)
+    return Err("the observe report did not create its journal")
+
+
+def build_probe(root: Path) -> Result[Path, str]:
+    """Build the authored probe with the installed compiler using its normal entry point."""
+    source = root.joinpath("journal_probe.incn")
+    output = root.joinpath("bin")
+    write(source, SOURCE)?
+    incan = home()?.joinpath("bin/incan")
+    mut command = Command.new(incan.0)
+    command.args(["build", source.0, output.0, "--profile", "release"])
+    command.current_dir(root.0).env("OVEN_OWNER", "off")
+    result = command.output().map_err((error) => str(error))?
+    if not result.status.success():
+        return Err(result.stderr.decode().unwrap_or("the receipt journal probe did not build"))
+    return Ok(output.joinpath("journal_probe"))
+
+
+def run_probe(program: Path, journal: str) -> Result[None, str]:
+    """Launch the probe on the runtime's real journal transport and inspect both console streams."""
+    mut command = Command.new(program.0)
+    command.env("REPORT_SECRET", SECRET).env("REPORT_PUBLIC", PUBLIC)
+    transport_policy(command, None)
+    bind_receipt_output(command, Some(journal)).map_err((error) => str(error))?
+    result = command.output().map_err((error) => str(error))?
+    if not result.status.success() or len(result.stdout) != 0 or len(result.stderr) != 0:
+        return Err("the receipt journal probe did not exit quietly")
+    return Ok(None)
+
+
+def journal_identities(raw: str) -> Result[list[str], str]:
+    """Calculate the versioned identities from the runtime's untouched typed receipt JSON."""
+    mut ids: list[str] = []
+    for line in raw.split("\n"):
+        if line == "":
+            continue
+        frame = json_result(JsonValue.parse(line))?
+        if json_result(json_result(frame.require("record"))?.expect_str())? != "receipt":
+            continue
+        process = json_result(json_result(frame.require("process"))?.to_json())?
+        parts = line.split(",\"receipt\":")
+        if len(parts) != 2 or not parts[1].endswith("}"):
+            return Err("the journal receipt did not have an intact serialized body")
+        body = parts[1][:-1]
+        input = "[" + process + "," + body + "]"
+        mut digest = sha256.new()
+        digest.update(b"incan-operation-receipt-v1\x00")
+        digest.update(input.encode("utf-8"))
+        ids.append(hexlify(digest.finalize_bytes()))
+    if len(ids) != 2 or ids[0] == ids[1]:
+        return Err("the probe must record two distinct receipts")
+    return Ok(ids)
+
+
+def check_identities(output: Path, expected: list[str]) -> Result[None, str]:
+    """Match the report records and anchor coverage to the raw receipt-derived list."""
+    report = json_result(JsonValue.parse(read(output)?))?
+    if json_result(report.require("complete"))?.as_bool() != Some(true):
+        return Err("the report did not settle the journal it covered")
+    anchor = json_result(report.require("report_anchor"))?
+    for records in [json_result(report.require("receipts"))?, json_result(anchor.require("coverage"))?]:
+        mut actual: list[str] = []
+        for record in json_result(records.expect_array())?:
+            actual.append(json_result(json_result(record.require("receipt_id"))?.expect_str())?)
+        if actual != expected:
+            return Err("the report's receipt identities differ from the journal's ordered receipt identities")
+    return Ok(None)

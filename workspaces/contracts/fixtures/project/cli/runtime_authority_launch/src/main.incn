@@ -14,7 +14,7 @@
 
 from rust::std::fs import read_to_string
 from std.datetime.runtime import SystemTime
-from std.environ import args, get
+from std.environ import args, get, get_secret
 from std.fs import Path, read_file, write_file
 from std.io import IoError
 from std.runtime import CapabilityDenied
@@ -24,6 +24,8 @@ from std.uuid import UUID
 def main() -> Result[None, str]:
     """Check real environment and filesystem providers and an owned native read."""
     arguments = args().map_err((error) => error.message())?
+    if arguments[1] == "receipt-probe":
+        return receipt_probe()
     match get("INCAN_AUTHORITY_FIXTURE"):
         Ok(value) => assert value == "owned-fixture"
         Err(_) => return Err("the selected environment grant did not apply")
@@ -56,4 +58,24 @@ def main() -> Result[None, str]:
             Err(CapabilityDenied(_)) => pass
             _ => return Err("an ungranted environment read did not return CapabilityDenied")
     println("authority held")
+    return Ok(None)
+
+
+capability receipt_fixture:
+    description = "Publish a local receipt fixture"
+
+
+@provider_operation(receipt_fixture)
+def local_operation() -> Result[int, CapabilityDenied]:
+    """Exercise a package-defined provider with the same receipt path as host providers."""
+    return Ok(1)
+
+
+def receipt_probe() -> Result[None, str]:
+    """Exercise repeated requests, explicit secret handling, and a package operation."""
+    _ = get("INCAN_AUTHORITY_FIXTURE")
+    _ = get_secret("INCAN_AUTHORITY_SECRET")
+    _ = get("INCAN_AUTHORITY_REFUSED")
+    _ = local_operation()
+    println("receipt operations settled")
     return Ok(None)

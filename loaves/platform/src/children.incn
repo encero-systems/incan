@@ -274,9 +274,12 @@ pub def capture_contained(
 pub def start_contained_program(
     mut command: BorrowedMut[Command], program: str, read: list[str], write: list[str], execute: list[str],
     environment: list[tuple[OsString, OsString]], stdin: Stdio, stdout: Stdio, stderr: Stdio,
+    receipt_output: Option[str] = None,
 ) -> Result[Child, Error]:
     """Start the selected program with its projected physical grant and caller-owned streams."""
-    rights = ProgramContainment(read=read, write=write, execute=execute, environment=environment)
+    rights = ProgramContainment(
+        read=read, write=write, execute=execute, environment=environment, receipt_output=receipt_output,
+    )
     return contained_program(command, program, rights, stdin, stdout, stderr)
 
 
