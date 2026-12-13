@@ -1,5 +1,4 @@
 # behavior: Nested typed database fields retain an exact revision and payload through historical release and collection
-# pending: issue-stored-reference-selector.md, issue-nested-reference-reconstruct.md, issue-reference-set-leaf.md
 # fresh-project:
 # cli-commands:
 #   run src/main.incn

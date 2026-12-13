@@ -5,7 +5,9 @@ from rust::std::rc import Rc
 from crate.primitives.crumb.budget import Budget
 from crate.primitives.crumb.errors import CrumbError
 from crate.primitives.crumb.identity import closed_selector
+from crate.primitives.crumb.spelling import selector_spelling
 from crate.primitives.crumb.types import NominalKind, ScalarKind, TypeNode
+from crate.primitives.text import encode_utf8
 
 
 pub enum ReferenceKind(str):
@@ -35,8 +37,9 @@ pub model ReferenceField:
                         selector = closed_selector(referent, budget)?
                         return Ok(ReferenceField(kind=kind, selector=selector, declaration=identity))
                     (ReferenceKind.Payload, TypeNode.Scalar(ScalarKind.Binary)) =>
-                        selector = closed_selector(referent, budget)?
-                        return Ok(ReferenceField(kind=kind, selector=selector, declaration=b""))
+                        spelling = selector_spelling(referent, budget)?
+                        budget.charge_bytes(len(spelling))?
+                        return Ok(ReferenceField(kind=kind, selector=encode_utf8(spelling), declaration=b""))
                     _ => return Err(CrumbError.invalid_input("incompatible reference field target"))
             _ => return Err(CrumbError.invalid_input("field has no checked reference selector"))
 
