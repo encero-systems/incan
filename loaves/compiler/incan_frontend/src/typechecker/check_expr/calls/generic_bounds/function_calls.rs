@@ -341,6 +341,9 @@ impl TypeChecker {
                     .iter()
                     .map(|ty| self.resolve_type_checked(ty))
                     .collect();
+                for (written, resolved) in explicit_type_args.iter().zip(&resolved) {
+                    self.refuse_trait_type_argument(written, resolved);
+                }
                 bindings = type_param_subst_map_call_site(&info.type_params, &resolved);
             }
         }
@@ -348,6 +351,25 @@ impl TypeChecker {
             self.infer_type_param_bindings(&info.return_type, expected, &mut bindings);
         }
         bindings
+    }
+
+    /// Refuse a trait written as an explicit type argument. A type parameter stands for one type, so `f[Trait]()` has
+    /// no instantiation; the trait's value form is its `Type[Trait]` token.
+    fn refuse_trait_type_argument(&mut self, written: &Spanned<Type>, resolved: &ResolvedType) {
+        let trait_name = match resolved {
+            ResolvedType::Trait(identity) => Some(identity.declaration_name.to_string()),
+            ResolvedType::Named(name)
+                if self.lookup_semantic_trait_info(name).is_some()
+                    && self.lookup_semantic_type_info(name).is_none() =>
+            {
+                Some(self.diagnostic_nominal_name(name).to_owned())
+            }
+            _ => None,
+        };
+        if let Some(trait_name) = trait_name {
+            self.errors
+                .push(errors::trait_used_as_type_argument(&trait_name, written.span));
+        }
     }
 
     /// Publish a checked function call's parameter, bound, constructor and result facts in their established order.
