@@ -1,0 +1,22 @@
+# behavior: `T.__class_name__()` in a generic body reports the source spelling of each primitive type argument, as it does for a model (#1033; RFC 107)
+# expect-stdout:
+#   int
+#   float
+#   str
+#   bool
+#   Schema
+
+model Schema:
+    name: str
+
+
+def class_name[T]() -> str:
+    return T.__class_name__()
+
+
+def main() -> None:
+    println(class_name[int]())
+    println(class_name[float]())
+    println(class_name[str]())
+    println(class_name[bool]())
+    println(class_name[Schema]())
