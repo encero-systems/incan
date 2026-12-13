@@ -154,14 +154,13 @@ pub def remap_arguments(
 
 pub def macro_link_arguments(kind: str, stem: str, linked: list[str]) -> list[str]:
     """
-    Link a procedural macro library so that nothing in it names where it was linked. Apple's linker writes two
-    paths into a shared library, and its UUID and signature follow from them: the path the library is linked at, as
-    its install name, and the path of every archive it took objects from, the toolchain's standard library inside a
-    home, as its debug map. rustc loads a macro by the path it is given and nothing links against one, so the install
-    name is never followed and is given as `@rpath/<file name>`; a macro is never debugged from that map, so the
-    linker writes none (`-S`).
+    Give an Apple shared library an install name a consumer can resolve after it moves.
+
+    Apple's linker otherwise records the physical output path as the install name. For a procedural macro, it also
+    records archive paths in the debug map. rustc loads a macro by path and does not use this map, so its linker omits
+    the map to keep its UUID and signature independent of the build location.
     """
-    if kind != "proc-macro":
+    if kind not in ["proc-macro", "dylib", "cdylib"]:
         return []
     mut triple = build_host()
     for index in range(0, len(linked) - 1):
@@ -169,7 +168,10 @@ pub def macro_link_arguments(kind: str, stem: str, linked: list[str]) -> list[st
             triple = linked[index + 1]
     if "-apple-" not in triple:
         return []
-    return ["-C", f"link-arg=-Wl,-install_name,@rpath/{stem}.dylib", "-C", "link-arg=-Wl,-S"]
+    arguments = ["-C", f"link-arg=-Wl,-install_name,@rpath/{stem}.dylib"]
+    if kind == "proc-macro":
+        return arguments + ["-C", "link-arg=-Wl,-S"]
+    return arguments
 
 
 pub def compiled_arguments(

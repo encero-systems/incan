@@ -13,6 +13,9 @@ pub def test_a_procedural_macro_is_named_by_its_file_name_and_keeps_no_debug_map
     named = macro_link_arguments("proc-macro", "libmacros-0123456789abcdef", ["--target", "aarch64-apple-darwin"])
     expected = ["-C", "link-arg=-Wl,-install_name,@rpath/libmacros-0123456789abcdef.dylib", "-C", "link-arg=-Wl,-S"]
     assert named == expected, f"named {named}"
+    for kind in ["dylib", "cdylib"]:
+        linked = macro_link_arguments(kind, "libfixture-0123456789abcdef", ["--target", "aarch64-apple-darwin"])
+        assert linked == ["-C", "link-arg=-Wl,-install_name,@rpath/libfixture-0123456789abcdef.dylib"]
     return Ok(None)
 
 
