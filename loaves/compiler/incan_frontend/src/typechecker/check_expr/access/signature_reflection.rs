@@ -171,8 +171,8 @@ impl TypeChecker {
         Option<SignatureDocumentationRead>,
     ) {
         let stable = self.type_info.declarations.source_identities.get(identity);
-        if let SymbolOrigin::Package { library, module_path } = &identity.origin
-            && let Some(entry) = self.loaves.entry(library)
+        if let SymbolOrigin::Package { module_path, .. } = &identity.origin
+            && let Some(entry) = self.loaves.declaring_loaf(identity)
         {
             let metadata = &entry.artifact.manifest.contract_metadata;
             let signature = metadata
