@@ -88,6 +88,9 @@ pub(crate) struct RustcHandoff {
     /// Checked capture texts moved into an in-process native session. A fresh process uses the leased directory.
     #[serde(skip)]
     pub(crate) captured_texts: BTreeMap<String, String>,
+    /// Ordered documentation spans checked by the frontend and projected in either native worker.
+    #[serde(with = "shared_value")]
+    pub(crate) native_documentation: Arc<crate::spans::NativeDocumentation>,
     /// Fingerprints already settled by lowering. A fresh process authenticates the staged notes instead.
     #[serde(skip)]
     pub(crate) compact_definitions: Option<Vec<incan_mir_plan_native::AdmittedDefinition>>,
@@ -161,8 +164,11 @@ impl RustcHandoff {
             self.plan_record_report.as_deref(),
             compact,
             previous_link.as_deref(),
-            self.captured_sources.clone(),
-            std::mem::take(&mut self.captured_texts),
+            crate::spans::CapturedSourceInput {
+                directory: self.captured_sources.clone(),
+                texts: std::mem::take(&mut self.captured_texts),
+                documentation: Arc::clone(&self.native_documentation),
+            },
             contained,
             self.admitted_carriers.take(),
             admitted_objects.as_deref(),
@@ -578,6 +584,7 @@ mod tests {
             checked_sources: Vec::new(),
             captured_sources: None,
             captured_texts: BTreeMap::new(),
+            native_documentation: std::sync::Arc::default(),
             compact_definitions: None,
             macro_reach: None,
             admitted_carriers: None,
@@ -979,16 +986,19 @@ mod tests {
         .map_err(|error| error.message)
     }
 
-    /// The flushed observed packet has the ordinary bytes and the independently retained selection and outcome.
+    /// The flushed packet retains the accepted plan selection, outcome, and native source projection.
     #[test]
     fn handoff_proof_matches_the_original_flushed_bytes_and_pins() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = Fixture::new()?;
         let (selection, notes) = fixture.stage_selection(SELECTION_A)?;
         let [mut resident, _] = fixture.requests(selection, Some(notes), false)?;
         let root = fixture.root.path();
+        let captured = root.join("captured.incn");
+        resident.native_documentation =
+            std::sync::Arc::new(BTreeMap::from([(captured.to_string_lossy().into_owned(), vec![0..14])]));
         resident
             .checked_sources
-            .push((root.join("captured.incn"), "captured text\n".repeat(2000)));
+            .push((captured, "\"\"\"captured\"\"\"\n".repeat(2000)));
         let ordinary = root.join("ordinary.rustc-handoff");
         let observed = root.join("observed.rustc-handoff");
         write(&resident, &ordinary)?;
@@ -998,6 +1008,7 @@ mod tests {
         assert!(bytes.len() > 16_384);
         assert_eq!(proof, (bytes.len(), Sha256::digest(&bytes).into()));
         let handoff: RustcHandoff = postcard::from_bytes(&bytes)?;
+        assert_eq!(handoff.native_documentation, resident.native_documentation);
         let products = handoff.plan_record_products.ok_or("lost original Plan products")?;
         assert_eq!(products.selection, Some(selection));
         assert_eq!(products.compact_notes, Some(notes));

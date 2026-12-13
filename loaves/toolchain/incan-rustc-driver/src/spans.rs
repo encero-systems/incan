@@ -7,6 +7,7 @@ use rustc_span::{BytePos, DUMMY_SP, FileName, Pos, SourceFile, Span, StableSourc
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -25,10 +26,23 @@ pub(crate) enum CapturedSourceNames {
     Diagnostics,
 }
 
+/// Ordered authored docstring ranges for files whose native source map can omit their contents.
+pub(crate) type NativeDocumentation = BTreeMap<String, Vec<Range<usize>>>;
+
+/// Authored texts and their checked native projection, selected once for each rustc session.
+#[derive(Default)]
+pub(crate) struct CapturedSourceInput {
+    /// Leased directory a detached worker reads in place.
+    pub(crate) directory: Option<PathBuf>,
+    /// Texts already owned by an in-process compilation.
+    pub(crate) texts: BTreeMap<String, String>,
+    /// Shared ranges that also travel through the worker's authenticated handoff.
+    pub(crate) documentation: Arc<NativeDocumentation>,
+}
+
 /// Captured inputs and their registrations in the invocation's single rustc source map.
 struct CapturedSources {
-    directory: Option<PathBuf>,
-    texts: BTreeMap<String, String>,
+    input: CapturedSourceInput,
     registered: BTreeMap<String, StableSourceFileId>,
     names: CapturedSourceNames,
 }
@@ -43,20 +57,12 @@ impl CapturedSources {
                 .map(Some)
                 .ok_or_else(|| format!("captured source {logical} is missing from this rustc source map"));
         }
-        let text = match self.texts.remove(logical) {
-            Some(text) => text,
-            None => {
-                let Some(directory) = &self.directory else {
-                    return Ok(None);
-                };
-                let Some(text) =
-                    incan_driver::sources::read_captured_source(directory, logical).map_err(|error| error.message)?
-                else {
-                    return Ok(None);
-                };
-                text
-            }
+        let Some(mut text) = self.read_text(logical, path)? else {
+            return Ok(None);
         };
+        if let Some(spans) = self.input.documentation.get(logical) {
+            text = native_source(text, spans);
+        }
         let name = FileName::Real(map.path_mapping().to_real_filename(map.working_dir(), path));
         let name = match self.names {
             CapturedSourceNames::Files => name,
@@ -67,6 +73,50 @@ impl CapturedSources {
         self.registered.insert(logical.to_owned(), source.stable_id);
         Ok(Some(source))
     }
+
+    /// Prefer the checked capture. When there is no capture for a planned file requiring projection, read the
+    /// same authored path that the source map would have opened to translate its spans.
+    fn read_text(&mut self, logical: &str, path: &Path) -> Result<Option<String>, String> {
+        if let Some(text) = self.input.texts.remove(logical) {
+            return Ok(Some(text));
+        }
+        if let Some(directory) = &self.input.directory
+            && let Some(text) =
+                incan_driver::sources::read_captured_source(directory, logical).map_err(|error| error.message)?
+        {
+            return Ok(Some(text));
+        }
+        if self.input.documentation.contains_key(logical) {
+            return std::fs::read_to_string(path)
+                .map(Some)
+                .map_err(|error| format!("cannot read native source {}: {error}", path.display()));
+        }
+        Ok(None)
+    }
+}
+
+/// Preserve code lines and columns while omitting prose from the native source map. The lowered plan still
+/// carries documentation values a signature query materialized.
+fn native_source(source: String, documentation: &[Range<usize>]) -> String {
+    let mut previous = 0;
+    let mut positioned = String::new();
+    for span in documentation {
+        let Some(text) = source.get(span.clone()) else {
+            continue;
+        };
+        if span.start < previous || !text.starts_with(['"', '\'']) {
+            continue;
+        }
+        positioned.push_str(&source[previous..span.start]);
+        positioned.push_str("\"\"");
+        positioned.extend(text.chars().filter(|ch| matches!(ch, '\r' | '\n')));
+        previous = span.end;
+    }
+    if previous == 0 {
+        return source;
+    }
+    positioned.push_str(&source[previous..]);
+    positioned
 }
 
 /// Keep the invocation's capture available to rustc query threads only while its source map is active.
@@ -83,19 +133,19 @@ impl Drop for CapturedSourceScope {
 
 /// Select the request's captured texts and leased directory for a single native compilation.
 pub(crate) fn captured_source_scope(
-    directory: Option<PathBuf>,
-    texts: BTreeMap<String, String>,
+    input: CapturedSourceInput,
     names: CapturedSourceNames,
 ) -> Result<CapturedSourceScope, String> {
     let mut active = CAPTURED_SOURCES
         .lock()
         .map_err(|_| "captured source registry is poisoned")?;
-    let capture = (directory.is_some() || !texts.is_empty()).then_some(CapturedSources {
-        directory,
-        texts,
-        registered: BTreeMap::new(),
-        names,
-    });
+    let capture = (input.directory.is_some() || !input.texts.is_empty() || !input.documentation.is_empty()).then_some(
+        CapturedSources {
+            input,
+            registered: BTreeMap::new(),
+            names,
+        },
+    );
     Ok(CapturedSourceScope(std::mem::replace(&mut *active, capture)))
 }
 

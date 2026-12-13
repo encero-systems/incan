@@ -160,7 +160,7 @@ struct CheckedProgram {
     /// Encoded exact documentation reads, for the native fact and checker graph publication.
     signature_documentation: Option<Vec<u8>>,
     /// Pure Incan library source spans to normalize after all checked diagnostics complete.
-    native_documentation: BTreeMap<String, Vec<incan_frontend::ast::Span>>,
+    native_documentation: crate::spans::NativeDocumentation,
     /// The concrete callable bodies checked across this activation's actual attempts.
     body_evaluations: usize,
     /// Invocation-local producer evidence for self-contained scalar native function products.

@@ -154,7 +154,11 @@ pub(super) fn checked_attempt(
             .iter()
             .filter_map(|module| {
                 let docs = incan_frontend::api_metadata::native_documentation_spans(&module.ast);
-                (!docs.is_empty()).then(|| (module.file_path.to_string_lossy().into_owned(), docs))
+                (!docs.is_empty()).then(|| {
+                    let mut spans: Vec<_> = docs.into_iter().map(|span| span.start..span.end).collect();
+                    spans.sort_unstable_by_key(|span| (span.start, span.end));
+                    (module.file_path.to_string_lossy().into_owned(), spans)
+                })
             })
             .collect()
     } else {
@@ -1102,7 +1106,7 @@ fn checked_codegraph(
 /// What a complete attempt produced besides its Body IR modules.
 struct AttemptProducts {
     signature_documentation: Option<Vec<u8>>,
-    native_documentation: BTreeMap<String, Vec<incan_frontend::ast::Span>>,
+    native_documentation: crate::spans::NativeDocumentation,
     capabilities: Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>,
     body_evaluations: usize,
     cacheable_bodies: Vec<(incan_semantics_core::CompilerNodeId, String)>,

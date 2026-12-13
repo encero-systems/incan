@@ -447,6 +447,7 @@ impl CheckedUnit<'_> {
         } else {
             checked_program::take_captured_texts(&mut self.program)
         };
+        let native_documentation = Arc::new(std::mem::take(&mut self.program.native_documentation));
         // A capture can contain only the edited files. Native spans also refer to the unchanged authored modules
         // selected by the checker, so their exact filenames remain inputs to the detached compiler.
         let mut source_paths = std::mem::take(&mut self.program.files);
@@ -519,6 +520,7 @@ impl CheckedUnit<'_> {
             checked_sources: Vec::new(),
             captured_sources: self.captured_sources,
             captured_texts,
+            native_documentation,
             compact_definitions,
             macro_reach: None,
             admitted_carriers: None,

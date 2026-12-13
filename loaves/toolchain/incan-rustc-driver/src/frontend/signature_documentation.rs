@@ -61,28 +61,3 @@ pub(super) fn write(directory: &Path, encoded: Option<&[u8]>) -> Result<(), Stri
     }
     Ok(())
 }
-
-/// Keep each code line and its columns in the rustc source map while dropping unused documentation prose.
-/// The native plan still contains any documentation that the program materialized through reflection.
-pub(super) fn native_source(source: String, mut documentation: Vec<incan_frontend::ast::Span>) -> String {
-    documentation.sort_unstable_by_key(|span| (span.start, span.end));
-    let mut previous = 0;
-    let mut positioned = String::new();
-    for span in documentation {
-        let Some(text) = source.get(span.start..span.end) else {
-            continue;
-        };
-        if span.start < previous || !text.starts_with(['"', '\'']) {
-            continue;
-        }
-        positioned.push_str(&source[previous..span.start]);
-        positioned.push_str("\"\"");
-        positioned.extend(text.chars().filter(|ch| matches!(ch, '\r' | '\n')));
-        previous = span.end;
-    }
-    if previous == 0 {
-        return source;
-    }
-    positioned.push_str(&source[previous..]);
-    positioned
-}

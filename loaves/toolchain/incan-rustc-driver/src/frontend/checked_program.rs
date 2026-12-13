@@ -399,7 +399,7 @@ pub(super) fn check_collected_modules(
 /// Move the texts that the checker read from this capture after lowering has finished with source diagnostics.
 pub(super) fn take_captured_texts(program: &mut CheckedProgram) -> BTreeMap<String, String> {
     let mut captured = std::mem::take(&mut program.captured_source_paths);
-    let mut documentation = std::mem::take(&mut program.native_documentation);
+    let documentation = &program.native_documentation;
     if captured.is_empty() && documentation.is_empty() {
         return BTreeMap::new();
     }
@@ -408,14 +408,7 @@ pub(super) fn take_captured_texts(program: &mut CheckedProgram) -> BTreeMap<Stri
         .iter()
         .zip(&mut program.sources)
         .filter_map(|(file, text)| {
-            if let Some(spans) = documentation.remove(file) {
-                Some((
-                    file.clone(),
-                    super::signature_documentation::native_source(std::mem::take(text), spans),
-                ))
-            } else {
-                captured.remove(file).then(|| (file.clone(), std::mem::take(text)))
-            }
+            (captured.remove(file) || documentation.contains_key(file)).then(|| (file.clone(), std::mem::take(text)))
         })
         .collect()
 }
