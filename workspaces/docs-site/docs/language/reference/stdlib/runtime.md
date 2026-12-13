@@ -53,3 +53,5 @@ Registration installs or replaces the callback for `name`. Invocation checks `ho
 | `secret_bytes(key: str, value: bytes) -> None` | Record the attribute name, secret sensitivity and keyed commitment to its bytes. |
 
 Attribute functions act on the innermost reporting-mode `@provider_operation` invocation and do nothing without one. A publisher may update an attribute before its operation returns. An attempt to replace a withheld value with public text fails. The runtime records the checked decision and the operation's `Result` outcome when the invocation settles.
+
+The [runtime receipt ledger](db.md#runtime-receipt-ledgers) stores and follows these operation records in a selected database.

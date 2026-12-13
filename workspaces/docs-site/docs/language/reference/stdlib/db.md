@@ -175,6 +175,20 @@ The methods below use `T with (Reconstruct, Walk)`.
 
 Each commit processes up to 32 earliest scheduled deadlines. A due row receives a tombstone in the same commit unless that transaction replaces or deletes the row. The `expired` field is true on its `Tombstone` and the resulting `ChangeEvent`. Retained snapshots still read the earlier revision. An idle database or a backlog may leave a due row visible until a later write publishes its expiry.
 
+## Runtime receipt ledgers
+
+`std.db.receipts.open(database: Database, retention: Option[Duration] = None) -> Result[ReceiptLedger, str]` selects the runtime receipt view of an acquired database. `std.db.open_receipts` names the same function. The initial family retention is 24 hours. An explicit `retention` value sets the policy for subsequent captures. Reopening without one preserves the selected policy. Opening returns a storage error if the installed provider cannot identify the record models.
+
+| Method | Contract |
+| --- | --- |
+| `ReceiptLedger.capture(self) -> Result[ReceiptAnchor, str]` | Append up to 64 completed receipts from the current invocation in publication order. The transaction commits the records, chain head and invocation progress together. A repeated capture starts after the committed progress. A permissive invocation contributes no receipts. |
+| `ReceiptLedger.changes(self, after: Option[ReceiptAnchor] = None) -> Result[RecordStream[ReceiptRecord, ReceiptStreamState], str]` | With no anchor, follow the retained suffix and subsequent publications. With an anchor, deliver only later receipts after validating it against its retained record, immediate successor or permanent head. A changed or unavailable anchor returns an error. |
+| `ReceiptLedger.maintain(self) -> Result[None, str]` | Publish one bounded maintenance transaction. Due receipts follow the database's record-retention rules. |
+| `ReceiptRecord.anchor(self) -> ReceiptAnchor` | Return the ordinal and digest suitable for a later `changes(after=...)` call. |
+| `ReceiptRecord.verify(self) -> bool` | Check the stored record's content commitment. The stream additionally verifies each predecessor link. |
+
+`ReceiptAnchor` fields are `ordinal: int` and `digest: str`. `ReceiptRecord` has `ordinal: int` and the string fields `receipt_id`, `capability`, `status`, `wire`, `previous` and `digest`. `wire` contains the validated runtime report representation of the operation, including redaction metadata. A publisher can capture while its program runs. A quiet stream returns `SourceStatus.Waiting`. Expiring a receipt leaves the subsequent link intact.
+
 ## Typed referents
 
 | API | Contract |

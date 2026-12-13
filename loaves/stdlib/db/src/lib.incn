@@ -1,6 +1,7 @@
 """Typed embedded storage."""
 
 import db
+import db.receipts
 import schema
 import sequences
 import spool

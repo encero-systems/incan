@@ -239,6 +239,11 @@ impl Collected {
     }
 }
 
+/// Encode a completed operation exactly as the run report represents its typed evidence.
+pub fn archive_document(process: &str, receipt: &OperationReceipt) -> Result<String, String> {
+    serde_json::to_string(&project(process, receipt)?).map_err(|_| "cannot encode durable receipt evidence".into())
+}
+
 /// Bind the canonical receipt, normalized input projection, and actual outcome to one provider invocation.
 fn project<'a>(process: &'a str, receipt: &'a OperationReceipt) -> Result<ReportReceipt<'a>, String> {
     let receipt_id = commit("incan-operation-receipt-v1", &(process, receipt))?;

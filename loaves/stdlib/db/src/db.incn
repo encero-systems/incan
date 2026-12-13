@@ -56,6 +56,7 @@ pub from crate.retention import RecordRetention
 from crate.retention import RetentionWrite, expired as row_expired, maintain, policy_key, policy_value, selected_policy
 pub from crate.projections import BinaryBuffer, ProjectedBytes
 pub from crate.binary_index import BinaryIndex
+pub from crate.db.receipts import ReceiptAnchor, ReceiptLedger, ReceiptRecord, open as open_receipts
 pub from crate.errors import DbError, DbFailure, OperationError
 from crate.errors import binary_index_error, codec_error, failure, publication_error, store_error
 
