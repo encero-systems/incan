@@ -12,7 +12,7 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin, canonical
 
 use crate::async_::{construct_future, is_future};
 use crate::builtin_calls::lower_builtin;
-use crate::call_arguments::{SlotPolicy, ordered_slot_operands};
+use crate::call_arguments::{CallFrame, SlotPolicy, ordered_slot_operands};
 use crate::callable_values::owned_callable_value;
 use crate::calls::{lower_loaf_call, ordered_arguments};
 use crate::carrier_operands::boundary_plan_operand;
@@ -40,7 +40,8 @@ use crate::statements::is_nominal_type;
 use crate::string_conversion::string_conversion_callee;
 use crate::traits::{close_trait_dispatch_arguments, instantiate_type, instantiated_for_adoption, is_lazy_method_body};
 use crate::type_parameters::{
-    indexed_static_type_arguments, instantiate, request_instance, request_instance_with_defaults, substitute,
+    indexed_static_type_arguments, instantiate_declaration, request_instance, request_instance_with_defaults,
+    substitute,
 };
 use crate::validated_constructors::lower_validated_constructor;
 use crate::value_enum_methods::{lower_value_enum_from_value, lower_value_enum_ordinal_encoding};
@@ -176,7 +177,7 @@ pub fn lower_named_target(
     if is_lazy_method_body(module, body) {
         request_instance(&mut builder.instances, body, Vec::new(), Vec::new(), false);
     }
-    lower_local_call(module, builder, target, body, arguments, destination, span)
+    lower_local_call(module, builder, target, body.into(), arguments, destination, span)
 }
 
 /// Schedule the checker-selected closed frame, refusing every unadmitted type argument before use.
@@ -192,17 +193,21 @@ fn lower_type_parameter_call(
     static_receiver_owner(builder, module, target)?;
     let indexed = indexed_static_type_arguments(builder.constructors(), target)?;
     let mut closed = checked_type_arguments(builder, &indexed)?;
-    let typed_body = instantiate(body, &closed, &[])?;
+    let typed_body = instantiate_declaration(body, &closed, &[])?;
     let owned = owned_callable_slots(builder, body, &typed_body, arguments, &target.binding, 0, &mut closed)?;
     let mut concrete_body = if owned.is_empty() {
         typed_body
     } else {
-        instantiate(body, &closed, &owned)?
+        instantiate_declaration(body, &closed, &owned)?
     };
     let callable_defaults = named_default_suppliers(module, builder, body, arguments, &target.binding)?;
     name_default_instance(&mut concrete_body, &callable_defaults)?;
     request_instance_with_defaults(&mut builder.instances, body, closed, owned, false, callable_defaults);
-    lower_local_call(module, builder, target, &concrete_body, arguments, destination, span)
+    let frame = CallFrame {
+        signature: &concrete_body,
+        template: body,
+    };
+    lower_local_call(module, builder, target, frame, arguments, destination, span)
 }
 
 /// Authenticate an exact retained adapter slot before inspecting an unrelated call's operands.
@@ -215,15 +220,12 @@ pub fn has_adapter_slot(module: &BodyIrModule, slot: &CanonicalSymbolId) -> bool
     })
 }
 
-/// Return whether a retained adoption records this associated target as its checked trait slot.
-fn is_trait_associated_target(module: &BodyIrModule, target: &NamedCallableTarget) -> bool {
-    match &target.canonical {
-        Some(identity) => module
-            .trait_implementations
-            .iter()
-            .any(|implementation| implementation.method == *identity),
-        None => false,
-    }
+/// Return whether a retained adoption records this target as a checked trait slot.
+pub(crate) fn retained_trait_slot(module: &BodyIrModule, identity: &CanonicalSymbolId) -> bool {
+    module
+        .trait_implementations
+        .iter()
+        .any(|implementation| &implementation.method == identity)
 }
 
 /// Close an associated call's checked receiver and return its retained nominal owner when present.
@@ -255,11 +257,12 @@ fn lower_local_call(
     module: &BodyIrModule,
     builder: &mut Builder,
     target: &NamedCallableTarget,
-    body: &Body,
+    frame: CallFrame<'_>,
     arguments: &[ArgumentElement],
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let body = frame.signature;
     match &target.direct_call_id {
         // Publication removes source-local call ids even within one package fragment. Its exact validated canonical
         // target selected this unique body; source modules still require their local span proof.
@@ -281,29 +284,30 @@ fn lower_local_call(
             }
         }
     }
-    let operands = ordered_arguments(module, builder, &target.binding, arguments, body, span)?;
+    let operands = ordered_arguments(module, builder, &target.binding, arguments, frame, span)?;
     if body.is_async {
         let Some(place) = destination else {
             return Err("unsupported Body IR async call without carrier".into());
         };
         let output = scalar_place(builder, place, span)?;
-        return construct_future(module, builder, body, operands, output, span);
+        return construct_future(module, builder, frame, operands, output, span);
     }
     let callee = CalleeKind::Planned(function_name(module, body));
-    emit_selected_body_call(module, builder, body, callee, operands, destination, span)
+    emit_selected_body_call(module, builder, frame, callee, operands, destination, span)
 }
 
 /// Preserve the selected body's result carrier and unwind cleanup for direct and guarded static calls.
-pub fn emit_selected_body_call(
+pub(crate) fn emit_selected_body_call(
     module: &BodyIrModule,
     builder: &mut Builder,
-    body: &Body,
+    frame: CallFrame<'_>,
     callee: CalleeKind,
     operands: Vec<Operand>,
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    validate_source_input_call(module, builder, body)?;
+    validate_source_input_call(module, builder, frame)?;
+    let body = frame.signature;
     let declared = native_source_type(
         builder.constructors(),
         builder.nominals(),
@@ -381,7 +385,11 @@ fn static_receiver_target<'a>(
     target: &'a NamedCallableTarget,
 ) -> Result<(Cow<'a, NamedCallableTarget>, Option<usize>), String> {
     if target.receiver_type.is_none()
-        || (target.trait_arguments.is_none() && !is_trait_associated_target(module, target))
+        || (target.trait_arguments.is_none()
+            && !target
+                .canonical
+                .as_ref()
+                .is_some_and(|identity| retained_trait_slot(module, identity)))
     {
         return Ok((Cow::Borrowed(target), None));
     }

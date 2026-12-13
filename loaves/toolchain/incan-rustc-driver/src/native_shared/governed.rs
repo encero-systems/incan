@@ -192,10 +192,11 @@ impl Producer {
         }
         let Produced { inputs } = serde_json::from_slice(&fs::read(receipt)?)?;
         if !self.recipe.inputs.iter().all(|input| inputs.contains(input))
-            || inputs.iter().any(|(path, _)| {
+            || inputs.iter().any(|(path, stamp)| {
                 !self.recipe.inputs.iter().any(|(expected, _)| expected == path)
                     && !path.starts_with(&identity.sysroot)
                     && !self.reads.contains(path)
+                    && !is_canonical_recipe_input(&self.recipe.inputs, path, stamp)
             })
             || !unchanged(&inputs)
         {
@@ -209,6 +210,13 @@ impl Producer {
         publish(&self.store, &index, Library { path, inputs }, self.home.as_deref())?;
         Ok(())
     }
+}
+
+/// Rustc can report the canonical target of a selected library link. Match both the path and the pinned generation.
+fn is_canonical_recipe_input(inputs: &Inputs, path: &Path, stamp: &str) -> bool {
+    inputs.iter().any(|(selected, generation)| {
+        generation == stamp && fs::canonicalize(selected).is_ok_and(|canonical| canonical == path)
+    })
 }
 
 /// Reopen a compact request after its owner has published one missing carrier.
@@ -232,5 +240,29 @@ pub(crate) fn carrier(arguments: &[String], publication: bool) -> Result<(), Box
         request.publish(Path::new(scratch))
     } else {
         request.produce(Path::new(scratch))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::{fs, is_canonical_recipe_input, observed};
+
+    /// A reported target must be the current canonical spelling of the selected library generation.
+    #[test]
+    fn carrier_admits_the_canonical_target_of_a_selected_recipe_input() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let file = scratch.path().join("payload");
+        let library = scratch.path().join("library.rlib");
+        fs::write(&file, b"native library")?;
+        symlink(&file, &library)?;
+        let canonical = fs::canonicalize(&file)?;
+        let (_, generation) = observed(&canonical)?;
+        let inputs = vec![observed(&library)?];
+        assert!(is_canonical_recipe_input(&inputs, &canonical, &generation));
+        assert!(!is_canonical_recipe_input(&inputs, &canonical, "different generation"));
+        assert!(!is_canonical_recipe_input(&inputs, &library, &generation));
+        Ok(())
     }
 }

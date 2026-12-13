@@ -5,57 +5,107 @@ use std::sync::{Arc, Mutex};
 
 use incan_mir_plan_native::{CalleeKind, SharedShape};
 use incan_semantics_core::body_ir::{
-    BodyIrModule, DecoratedBinding, EnumDeclaration, NominalDeclaration, StaticDeclaration, ValueEnumDeclaration,
+    BodyIrModule, EnumDeclaration, NominalDeclaration, StaticDeclaration, StaticInitializer, ValueEnumDeclaration,
 };
 use incan_semantics_core::executable_representation::ExecutableDiagnosticFacts;
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
 use crate::body_index::{BodyIndex, empty_body_index};
+use crate::decorator_caches::DecoratorDeclaration;
+use crate::module_initializers::ModuleInitializers;
 use crate::native_type_identity::{ConstructorIndex, extend_constructor_index};
 use crate::nominal_records::{DescribedNominals, RecordedLayouts};
+use crate::runtime_calls::RuntimeDeclarations;
 use crate::signature_lifetimes::NominalSignatures;
 
 /// One validated source body or SDK item rendering a retained nominal through a shared receiver.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DisplayFunction {
     pub owner: i64,
     pub callee: CalleeKind,
 }
 
 /// Checked tables, body positions, arithmetic policy and diagnostic policy shared across frames.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProgramContext {
     pub body_indices: BodyIndex,
     /// Demand-selected constants shared by functions lowering the same closed type in this request.
+    #[serde(with = "crate::receipt_fields")]
     pub(crate) stored_shapes: Arc<Mutex<BTreeMap<IncanType, SharedShape>>>,
+    /// Runtime facade declarations for the same checked scope as the body index.
+    #[serde(with = "crate::receipt_fields")]
+    pub(crate) runtime: Arc<RuntimeDeclarations>,
     /// Signature slots computed while nominal method frames still retain their declaration binders.
+    #[serde(with = "crate::receipt_fields")]
     pub(crate) nominal_signatures: Arc<NominalSignatures>,
     /// The request's existing authenticated checker names for closed member frame admission.
+    #[serde(with = "crate::receipt_fields")]
     pub member_owners: Arc<BTreeMap<CanonicalSymbolId, String>>,
     /// This immutable copy keeps the specialized module's order, so the checked index selects the same facts.
+    #[serde(with = "crate::receipt_fields")]
     pub display_functions: Arc<Vec<DisplayFunction>>,
+    /// Ordered storage declarations. A computed initializer's executable stays with its checked module.
+    #[serde(with = "crate::native_recipe_context::statics")]
     pub statics: Arc<Vec<StaticDeclaration>>,
+    /// Module initialization authority from the same checked storage generation.
+    #[serde(with = "crate::receipt_fields")]
+    pub(crate) initializers: Arc<ModuleInitializers>,
+    #[serde(with = "crate::receipt_fields")]
     pub comparison_functions: Arc<Vec<Vec<String>>>,
     /// Source enum positions whose native Plan layout retained a checked equality bridge.
+    #[serde(with = "crate::receipt_fields")]
     pub enum_equality_bridges: Arc<BTreeSet<i64>>,
+    #[serde(with = "crate::receipt_fields")]
     pub union_types: Arc<BTreeSet<IncanType>>,
     /// Layouts are immutable after specialization; frames retain shared owners rather than copying checked tables.
+    #[serde(with = "crate::native_recipe_context::nominals")]
     pub nominals: Arc<Vec<NominalDeclaration>>,
     /// Positions borrow exactly the nominal inventory published beside them.
+    #[serde(with = "crate::receipt_fields")]
     pub constructors: Arc<ConstructorIndex>,
+    #[serde(with = "crate::native_recipe_context::enums")]
     pub enums: Arc<Vec<EnumDeclaration>>,
+    #[serde(with = "crate::receipt_fields")]
     pub value_enums: Arc<Vec<ValueEnumDeclaration>>,
-    pub decorated_bindings: Arc<Vec<DecoratedBinding>>,
+    /// Callable binding metadata for storage and dispatch, in the checked module's order.
+    #[serde(with = "crate::receipt_fields")]
+    pub(crate) decorated_bindings: Arc<Vec<DecoratorDeclaration>>,
     /// Lifted functions share their unit's ordinary integer policy along with its checked declaration tables.
     pub overflow_checks: bool,
     /// The diagnostic policy, observed once per context rather than for every frame.
     pub observe_work: bool,
     /// The rows of these tables a product nominal table has described, shared by the contexts that copy this one.
+    #[serde(with = "crate::receipt_fields")]
     pub described: Arc<DescribedNominals>,
     /// The layout witnesses the program's namespaces recorded, which describe their declarations without a digest.
+    #[serde(skip)]
     pub recorded: Arc<RecordedLayouts>,
     /// Authenticated positions and coverage reasons for the dependencies of this request.
+    #[serde(with = "crate::receipt_fields")]
     pub dependency_diagnostics: Arc<ExecutableDiagnosticFacts>,
+}
+
+/// Share the storage roster across frames without copying any computed initializer statements.
+pub(crate) fn static_storage_declarations(module: &BodyIrModule) -> Arc<Vec<StaticDeclaration>> {
+    Arc::new(
+        module
+            .static_declarations
+            .iter()
+            .map(static_storage_declaration)
+            .collect(),
+    )
+}
+
+/// Keep primitive literal and linked storage inputs intact while lending only computed initializer headers.
+fn static_storage_declaration(declaration: &StaticDeclaration) -> StaticDeclaration {
+    match &declaration.initial {
+        StaticInitializer::Computed(body) => StaticDeclaration {
+            canonical: declaration.canonical.clone(),
+            ty: declaration.ty.clone(),
+            initial: StaticInitializer::Computed(Box::new(body.declaration_view())),
+        },
+        _ => declaration.clone(),
+    }
 }
 
 /// Module storage but no dispatch mappings for external-only synthetic frames.
@@ -63,10 +113,12 @@ pub fn synthetic_program_context(module: &BodyIrModule, constructors: Arc<Constr
     ProgramContext {
         body_indices: empty_body_index(),
         stored_shapes: Arc::default(),
+        runtime: Arc::new(RuntimeDeclarations::new(module)),
         nominal_signatures: Arc::default(),
         member_owners: Arc::default(),
         display_functions: Arc::new(Vec::new()),
-        statics: Arc::new(module.static_declarations.clone()),
+        statics: static_storage_declarations(module),
+        initializers: Arc::new(ModuleInitializers::checked(&module.static_declarations)),
         comparison_functions: Arc::new(Vec::new()),
         enum_equality_bridges: Arc::default(),
         union_types: Arc::new(BTreeSet::new()),
@@ -119,15 +171,23 @@ pub fn extend_program_context(
         return Err("invalid Body IR program context generation".into());
     }
     let statics = program.statics.len();
-    Arc::make_mut(&mut program.statics).extend(module.static_declarations[statics..].iter().cloned());
+    let bindings = program.decorated_bindings.len();
+    let added_bindings = module.decorated_bindings[bindings..]
+        .iter()
+        .map(|binding| DecoratorDeclaration::checked(binding, &program.recorded))
+        .collect::<Result<Vec<_>, _>>()?;
+    let added_statics = &module.static_declarations[statics..];
+    if !added_statics.is_empty() {
+        Arc::make_mut(&mut program.initializers).append(statics, added_statics);
+        Arc::make_mut(&mut program.statics).extend(added_statics.iter().map(static_storage_declaration));
+    }
     let nominals = program.nominals.len();
     Arc::make_mut(&mut program.nominals).extend(module.nominal_declarations[nominals..].iter().cloned());
     let enums = program.enums.len();
     Arc::make_mut(&mut program.enums).extend(module.enum_declarations[enums..].iter().cloned());
     let value_enums = program.value_enums.len();
     Arc::make_mut(&mut program.value_enums).extend(module.value_enum_declarations[value_enums..].iter().cloned());
-    let bindings = program.decorated_bindings.len();
-    Arc::make_mut(&mut program.decorated_bindings).extend(module.decorated_bindings[bindings..].iter().cloned());
+    Arc::make_mut(&mut program.decorated_bindings).extend(added_bindings);
     for ty in new_unions {
         Arc::make_mut(&mut program.union_types).insert(ty.clone());
     }

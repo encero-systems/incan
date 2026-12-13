@@ -89,16 +89,25 @@ pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &S
 /// Narrow a checked shared String to its native string slice without copying its text.
 pub fn string_reference_slice(builder: &mut Builder, reference: Operand, span: &SourceSpan) -> Operand {
     let output = temporary(builder, PlanType::StrRef, span);
-    external_call(
+    crate::frame::emit_declared_external(
         builder,
-        "alloc::string::String::as_str",
-        vec![PlanType::StringRef],
-        PlanType::StrRef,
+        string_slice_declaration(span),
         vec![reference],
         output.clone(),
         span,
     );
     read_place(output, false, span)
+}
+
+/// Declare the native loan that exposes a checked String's contents as a string slice.
+pub(crate) fn string_slice_declaration(span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "alloc::string::String::as_str".into(),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::StringRef],
+        return_type: PlanType::StrRef,
+        span: span.clone(),
+    }
 }
 
 /// Borrow owned text or reuse a checked shared String reference without transferring its owner or adding a reference
@@ -223,16 +232,24 @@ pub fn lower_text_helper(
             None => return Err("unsupported Body IR spread string helper argument".into()),
         }
     }
-    let mut helper = name;
+    let mut cached = false;
     if name == "length_text"
         && let Some(receiver) = arguments.first().and_then(ArgumentElement::as_one)
         && let Some(positions) = crate::text_positions::borrow_source(builder, receiver, span)
     {
-        parameters.push(crate::text_positions::reference_type());
         operands.push(positions);
-        helper = "length_text_cached";
+        cached = true;
     }
-    let text = emit_text_helper(builder, helper, result.clone(), parameters, operands, span);
+    let text = if cached {
+        crate::frame_text_reads::emit_text_read(
+            builder,
+            crate::frame_text_reads::TextRead::Length.declare(true, span),
+            operands,
+            span,
+        )
+    } else {
+        emit_text_helper(builder, name, result.clone(), parameters, operands, span)
+    };
     // Literal arguments belong to this call, including when its source branch is skipped elsewhere.
     drop_borrowed_text_temporaries(builder, &incoming, text.local, span);
     match destination {
@@ -356,36 +373,44 @@ pub fn list_slice_view(
     if elements.len() != 1 {
         return Err("invalid Body IR native slice element arity".into());
     }
-    let (reference_type, method) = if mutable {
+    let parameter = value_type(builder, &reference)?;
+    if matches!(&parameter, PlanType::SliceRef(held) if held == elements) && !mutable {
+        return Ok(reference);
+    }
+    let declared = list_slice_declaration(parameter, elements, mutable, span)?;
+    let output = temporary(builder, declared.return_type.clone(), span);
+    let callee = CalleeKind::Instantiated(declared.path.clone(), declared.type_arguments.clone());
+    builder.externals.push(declared);
+    terminate_call(builder, callee, vec![reference], output.clone(), span);
+    Ok(read_place(output, mutable, span))
+}
+
+/// Declare the slice loan of a vector from its checked reference and exact element storage.
+pub(crate) fn list_slice_declaration(
+    parameter: PlanType,
+    elements: &[PlanType],
+    mutable: bool,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let [item] = elements else {
+        return Err("invalid Body IR native slice element arity".into());
+    };
+    let (element, depth) = require_list_shape(&parameter, "unsupported Body IR native slice owner")?;
+    if depth < 1 || list_element(&element, depth) != *item {
+        return Err("unsupported Body IR native slice element mismatch".into());
+    }
+    let (return_type, path) = if mutable {
         (PlanType::SliceMutRef(elements.to_vec()), "core::convert::AsMut::as_mut")
     } else {
         (PlanType::SliceRef(elements.to_vec()), "core::convert::AsRef::as_ref")
     };
-    let parameter = value_type(builder, &reference)?;
-    if parameter == reference_type && !mutable {
-        return Ok(reference);
-    }
-    let (element, depth) = require_list_shape(&parameter, "unsupported Body IR native slice owner")?;
-    if depth < 1 || list_element(&element, depth) != elements[0] {
-        return Err("unsupported Body IR native slice element mismatch".into());
-    }
-    let output = temporary(builder, reference_type.clone(), span);
-    let arguments = vec![PlanType::List(element, depth), PlanType::NativeSlice(elements.to_vec())];
-    builder.externals.push(ExternalFunction {
-        path: method.to_string(),
-        type_arguments: arguments.clone(),
+    Ok(ExternalFunction {
+        path: path.to_owned(),
+        type_arguments: vec![PlanType::List(element, depth), PlanType::NativeSlice(elements.to_vec())],
         parameters: vec![parameter],
-        return_type: reference_type,
+        return_type,
         span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(method.to_string(), arguments),
-        vec![reference],
-        output.clone(),
-        span,
-    );
-    Ok(read_place(output, mutable, span))
+    })
 }
 
 /// Whether `referent` is the shared nominal reference to a value of type `actual`.

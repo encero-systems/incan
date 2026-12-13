@@ -8,7 +8,7 @@ use incan_semantics_core::body_ir::{
     Place as SourcePlace, ValidatedConstructor,
 };
 
-use crate::callable_calls::lower_callable_result;
+use crate::callable_calls::{emit_selected_body_call, lower_callable_result};
 use crate::calls::instantiated_external_call;
 use crate::classes::{frame_type, function_name};
 use crate::closures::return_representation;
@@ -42,7 +42,27 @@ pub fn lower_validated_constructor(
     track_rvalue_moves(builder, &construction);
     builder.emit(plan_assign(value.clone(), construction, span));
     builder.owned.push(value.local);
-    call_validator(module, builder, owner, &contract.validator, &value, destination, span)?;
+    match validated_method_body(module, builder, owner, &contract.validator)? {
+        Some(body) => {
+            let receiver_type = frame_type(
+                builder.constructors(),
+                builder.nominals(),
+                builder.enums(),
+                &body.locals[0],
+                &builder.intrinsics,
+                "",
+            )?;
+            require_validated_receiver(owner, &receiver_type)?;
+            let receiver = temporary(builder, receiver_type, span);
+            builder.emit(plan_assign(receiver.clone(), RvalueKind::Borrow(value), span));
+            let callee = CalleeKind::Planned(function_name(module, &body));
+            let operands = vec![read_place(receiver, true, span)];
+            emit_selected_body_call(module, builder, (&body).into(), callee, operands, destination, span)?;
+        }
+        None => {
+            lower_compiled_validator(module, builder, owner, &contract.validator, value, destination, span)?;
+        }
+    }
     Ok(true)
 }
 
@@ -82,7 +102,7 @@ fn call_validator(
     require_validated_receiver(owner, &receiver_type)?;
     let receiver = temporary(builder, receiver_type, span);
     builder.emit(plan_assign(receiver.clone(), RvalueKind::Borrow(value.clone()), span));
-    crate::explicit_arguments::validate_source_input_call(module, builder, &body)?;
+    crate::explicit_arguments::validate_source_input_call(module, builder, (&body).into())?;
     let result = return_representation(
         &body,
         native_source_type(

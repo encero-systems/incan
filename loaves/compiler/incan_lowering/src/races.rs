@@ -11,6 +11,7 @@ use crate::checked_values::scalar_place;
 use crate::closure_lifting::{adopt_lifted, bind_closure_input, lifted_frame, synthesize};
 use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::generator_expressions::step_pointer;
+use crate::helper_sites::HelperSite;
 use crate::numerics::numeric_carrier;
 use crate::plan_indices::table_position;
 use crate::statements::{finish_return, lower_statement, return_operand, source_future_place};
@@ -34,12 +35,14 @@ pub fn lower_native_race(
     let mut futures: Vec<Place> = Vec::with_capacity(2);
     let mut inputs: Vec<PlanType> = Vec::with_capacity(2);
     let mut callbacks: Vec<Operand> = Vec::with_capacity(2);
-    for arm in arms {
+    for (index, arm) in arms.iter().enumerate() {
         futures.push(source_future_place(builder, &arm.awaitable, span)?);
         let binding = builder.plan_local(arm.binding);
         let input = builder.locals[table_position(binding)].ty.clone();
         inputs.push(input.clone());
-        callbacks.push(race_callback(module, builder, arm, input, &ty, span)?);
+        callbacks.push(builder.at_helper_site(HelperSite::RaceArm(index), |builder| {
+            race_callback(module, builder, arm, input, &ty, span)
+        })?);
     }
     let types = vec![
         inputs[0].clone(),
@@ -77,7 +80,7 @@ pub fn lower_native_race(
     await_future(builder, future, target, span)
 }
 
-/// Lift an arm's explicit Body IR block; enclosing lexical values stay refused until captures are retained.
+/// Lift the explicit Body IR arm under its checked local binding. Enclosing lexical values need checked captures.
 fn race_callback(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -86,8 +89,8 @@ fn race_callback(
     result: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let name = format!("__incan_race_callback_{}_{}", builder.name, builder.synthesized.len());
-    let mut lifted = lifted_frame(builder, &name, std::slice::from_ref(&input), result.clone(), span);
+    let name = format!("__incan_race_callback_{}{}", builder.name, builder.helper_site_suffix());
+    let mut lifted = lifted_frame(builder, &name, std::iter::once(&input), result.clone(), span);
     let binding = i64::from(arm.binding.0) + 2;
     let root = i64::from(arm.body.scope.0);
     let mut forbidden = Vec::new();
@@ -104,7 +107,7 @@ fn race_callback(
     for nested in std::mem::take(&mut lifted.synthesized) {
         synthesize(builder, nested);
     }
-    adopt_lifted(builder, &lifted);
+    adopt_lifted(builder, &mut lifted);
     let function = Function::new(
         name.clone(),
         vec![Parameter {
@@ -135,7 +138,7 @@ fn race_destination(
 
 /// Lower straight-line winner callbacks; unretained control transfers and suspension remain refused.
 fn lower_race_callback(module: &BodyIrModule, builder: &mut Builder, body: &Block) -> Result<(), String> {
-    for statement in &body.stmts {
+    for (index, statement) in body.stmts.iter().enumerate() {
         match &statement.kind {
             SourceStatementKind::If { .. } | SourceStatementKind::Loop { .. } => {
                 return Err("unsupported Body IR Race callback control flow".into());
@@ -152,9 +155,9 @@ fn lower_race_callback(module: &BodyIrModule, builder: &mut Builder, body: &Bloc
                 if let Rvalue::Match { .. } = rvalue {
                     return Err("unsupported Body IR Race callback Match".into());
                 }
-                lower_statement(module, builder, statement)?;
+                lower_statement(module, builder, statement, index)?;
             }
-            _ => lower_statement(module, builder, statement)?,
+            _ => lower_statement(module, builder, statement, index)?,
         }
     }
     Ok(())

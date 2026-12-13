@@ -18,7 +18,7 @@ pub use incan_semantics_core::OWNED_CALLABLE_STORAGE;
 /// `package_versions` retain the authenticated project inputs needed when a checked trait identity becomes a plan
 /// fact. `validated_constructors` admits generated Validate calls without rescanning every declaration at every call
 /// site. `count` is the inventory length indexed so far.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ConstructorIndex {
     pub owners: HashMap<String, usize>,
     pub generic_owners: HashMap<String, usize>,

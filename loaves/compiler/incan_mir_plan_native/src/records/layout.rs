@@ -16,7 +16,7 @@ use crate::records::wire_schema::{
     STORED_CALLABLE_DEFAULT_INSTANCE_SCHEMA, STORED_INSTANCE_REQUEST_SCHEMA, STORED_LAYOUT_CHECKED_TYPE_SCHEMA,
     STORED_LAYOUT_ENUM_DECLARATION_SCHEMA, STORED_LAYOUT_MODEL_DECLARATION_SCHEMA, STORED_LAYOUT_ZIP_CARRIER_SCHEMA,
 };
-use crate::types::{SourceSpan, source_span};
+use crate::types::SourceSpan;
 use crate::wire::{
     Wire, borrowed_text, list, number, read_list, read_optional, read_wire, required, text, wire_fields, write_wire,
 };

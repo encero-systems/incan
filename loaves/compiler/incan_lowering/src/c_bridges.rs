@@ -12,7 +12,9 @@ use crate::builtin_calls::coerce_numeric_operand;
 use crate::builtins::list_call;
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::enums::enum_owner;
-use crate::frame::{Builder, drop_owned, external_call, forget_owned, literal, place_type, read_place, temporary};
+use crate::frame::{
+    Builder, drop_owned, emit_declared_external, forget_owned, literal, place_type, read_place, temporary,
+};
 use crate::layout_types::native_source_type;
 use crate::list_values::{append_list_value, copy_list_range, list_borrow, value_operand};
 use crate::lists::{list_element, require_list_shape};
@@ -20,7 +22,7 @@ use crate::operand_borrows::borrow_slice_operand;
 use crate::options::assign_carrier;
 use crate::sequence_builtins::text_argument;
 use crate::text_plan::owned_literal;
-use crate::text_primitives::decode_utf8 as primitive_decode_utf8;
+use crate::text_primitives::{TextPrimitive, nul_terminated_declaration};
 use crate::tuples::tuple_fields;
 
 /// Preserve the checked bridge operation and exact native storage.
@@ -167,8 +169,7 @@ fn make_string(
 ) -> Result<(), String> {
     let text = text_argument(builder, arguments, 0, span)?;
     let local = output.local;
-    let path = "incan_stdlib_primitives::nul_terminated_utf8";
-    external_call(builder, path, vec![PlanType::StringRef], ty, vec![text], output, span);
+    emit_declared_external(builder, nul_terminated_declaration(ty, span), vec![text], output, span);
     builder.owned.push(local);
     Ok(())
 }
@@ -361,7 +362,7 @@ fn decoded_result(
 ) -> Result<(), String> {
     let reference = list_borrow(builder, copied.clone(), false, span)?;
     let replace = literal(Constant::Bool(false), span);
-    let decoded = primitive_decode_utf8(builder, reference, PlanType::ListRef(ListLeaf::U8, 1), replace, span);
+    let decoded = TextPrimitive::Decode.emit(builder, vec![reference, replace], span);
     let decoded_type = PlanType::Tuple(vec![TupleElement::Bool, TupleElement::String]);
     let fields = tuple_fields(&decoded, &decoded_type, span)?;
     let (Some(failed), Some(text)) = (fields.first(), fields.get(1)) else {

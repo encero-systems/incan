@@ -102,7 +102,7 @@ impl NamespaceBody {
         let call_targets = planning
             .read_targets()
             .map_err(|why| preparation_refusal(&source, &why))?;
-        let body = if source_import || declarations.get().is_some() {
+        let mut body = if source_import || declarations.get().is_some() {
             match Arc::try_unwrap(declarations) {
                 Ok(declarations) => declarations.into_inner().unwrap_or_else(|| {
                     read_declarations(planning.as_ref(), &source, NamespaceDeclarationUse::SourceImports)
@@ -118,14 +118,12 @@ impl NamespaceBody {
                 .read_plan_roster()
                 .map_err(|why| preparation_refusal(&source, &why))
         }?;
+        // Native dependency preparation moves Rust layouts out of the authored module.
+        let scope_count = incan_semantics_core::executable_representation::executable_owner_scopes(&mut body).count();
         Ok(RetainedNamespace {
             body: Arc::new(body),
             call_targets: Some(call_targets),
-            executable: Some(DeferredNamespace {
-                source,
-                records: Arc::clone(records),
-                body: OnceLock::new(),
-            }),
+            executable: Some(DeferredNamespace { source, scope_count }),
         })
     }
 }
@@ -146,37 +144,22 @@ fn preparation_refusal(source: &str, why: &str) -> CliDiagnosticFailure {
     super::namespace_body_refusal(format!("graph namespace `{source}` planning companion refused: {why}"))
 }
 
-/// The request's exact executable selection, opened and authenticated at most once.
+/// The request's checked source selection whose indexed executable is opened later by the native planner.
 #[derive(Debug)]
 pub struct DeferredNamespace {
     source: String,
-    records: Arc<GraphBodyRecords>,
-    body: OnceLock<Result<BodyIrModule, CliDiagnosticFailure>>,
+    scope_count: usize,
 }
 
 impl DeferredNamespace {
-    /// Lend the authored executable only when a consumer names a fresh frame it needs to lower.
-    pub fn demand(&self, reason: &str, owner: &str) -> Result<&BodyIrModule, CliDiagnosticFailure> {
-        self.body
-            .get_or_init(|| {
-                let _span = tracing::trace_span!(
-                    target: "incan::invocation", "incan_driver::demand_namespace_body",
-                    module = self.source.as_str(), reason, owner,
-                )
-                .entered();
-                super::admitted_namespace_body(&self.records, &self.source).map(|record| record.body_ir)
-            })
-            .as_ref()
-            .map_err(Clone::clone)
+    /// Name the project-relative source under the same graph snapshot that admitted its declarations.
+    pub fn source(&self) -> &str {
+        &self.source
     }
-}
 
-impl Drop for DeferredNamespace {
-    /// Return the original decoded value to resident retention after all lowering borrowers release it.
-    fn drop(&mut self) {
-        if let Some(Ok(mut module)) = self.body.take() {
-            self.records.retain_namespace(&self.source, &mut module);
-        }
+    /// The published scope directory covers the roster before native layout placement moves any owners.
+    pub fn scope_count(&self) -> usize {
+        self.scope_count
     }
 }
 
@@ -284,7 +267,10 @@ mod tests {
         GraphBodyRecord, GraphBodyRecordSource, GraphNamespaceRecord, NamespaceDeclarationUse, NamespacePlanningSource,
         NamespacePreparationRecord, RecordAdapterFault,
     };
-    use incan_semantics_core::{CanonicalSymbolId, body_ir::BodyIrModule};
+    use incan_semantics_core::{
+        CanonicalSymbolId,
+        body_ir::{BodyIrModule, native_enum_declaration},
+    };
 
     use super::{Arc, GraphBodyRecords, NamespaceBodies, NamespaceBody};
 
@@ -305,12 +291,16 @@ mod tests {
         /// Count the declaration reads independently of executable address lookups.
         fn read_declarations(&self, _demand: NamespaceDeclarationUse) -> Result<BodyIrModule, String> {
             self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(BodyIrModule::declarations_only("main".into()))
+            self.read_plan_roster()
         }
 
-        /// Supply the empty planner inventory independently of signature and executable requests.
+        /// Supply an authored namespace with a Rust layout that native preparation can move out.
         fn read_plan_roster(&self) -> Result<BodyIrModule, String> {
-            Ok(BodyIrModule::declarations_only("main".into()))
+            let mut module = BodyIrModule::declarations_only("main".into());
+            let layout = native_enum_declaration("fixture::Choice", Vec::new(), vec![("A".into(), Vec::new())])
+                .ok_or("missing fixture Rust enum identity")?;
+            module.enum_declarations.push(layout);
+            Ok(module)
         }
 
         /// The fixture's empty namespace has no checked requirements.
@@ -363,15 +353,17 @@ mod tests {
             .map_err(|error| error.render_human())?
             .ok_or("namespace declarations are absent")?;
         assert_eq!(module.module_id.path(), "main");
-        let prepared = namespace
+        let mut prepared = namespace
             .into_planning(&records, true)
             .map_err(|error| error.render_human())?;
         assert_eq!(declarations.0.load(Ordering::Relaxed), 1);
         assert_eq!(reader.0.load(Ordering::Relaxed), 0);
         let executable = prepared.executable.ok_or("selected executable address was lost")?;
-        assert!(executable.demand("ordinary Plan miss", "fixture").is_err());
-        assert!(executable.demand("new generic instance", "fixture").is_err());
-        assert_eq!(reader.0.load(Ordering::Relaxed), 1);
+        assert_eq!(executable.source(), "main.incn");
+        let body = Arc::get_mut(&mut prepared.body).ok_or("planning did not transfer sole custody of the roster")?;
+        assert!(body.enum_declarations.pop().is_some());
+        assert_eq!(executable.scope_count(), 1);
+        assert_eq!(reader.0.load(Ordering::Relaxed), 0);
         Ok(())
     }
 }

@@ -2,10 +2,10 @@
 
 use incan_lang::lang::stdlib::stored_value as slots;
 use incan_mir_plan_native::{CalleeKind, Operand, Place, PlanType, RvalueKind, SourceSpan, assign};
-use incan_semantics_core::body_ir::{ArgumentBinding, BodyIrModule, MethodTarget};
+use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 
-use crate::call_arguments::call_parameter_type;
+use crate::call_arguments::{CallFrame, call_parameter_type};
 use crate::callable_calls::lower_callable_result;
 use crate::calls::instantiated_external_call;
 use crate::classes::{frame_type, function_name};
@@ -13,10 +13,11 @@ use crate::closures::return_representation;
 use crate::explicit_arguments::reference_contract;
 use crate::frame::{Builder, dereferenced_place, place_type, read_place, temporary};
 use crate::layout_types::native_source_type;
-use crate::method_calls::{nominal_owner, owner_identity, owner_method_index};
+use crate::method_calls::{nominal_owner, owner_identity, selected_method_body};
+use crate::method_refusals::missing_loaf_callable;
 use crate::numerics::numeric_carrier;
 use crate::options::retain_carrier;
-use crate::owner_implementations::owner_method_implementation;
+use crate::owner_implementations::{SelectedImplementation, owner_implementation};
 use crate::stored_members::primitive_reflection_identity;
 use crate::traits::is_lazy_method_body;
 use crate::type_parameters::{instantiate, request_instance};
@@ -59,20 +60,7 @@ impl<'a> StoredDispatch<'a> {
         arguments: &[Place],
         span: &SourceSpan,
     ) -> Result<Place, String> {
-        let owner = owner_identity(self.module, &self.owner)?;
-        let slot = self.slot(&owner, member)?;
-        let target = MethodTarget {
-            name: member.into(),
-            canonical: Some(slot),
-            trait_arguments: Some(vec![self.error.clone()]),
-            type_args: types.to_vec(),
-            intrinsic_carrier: None,
-            operation: None,
-            loaf_trait: None,
-            native_trait_delegation: None,
-            binding: ArgumentBinding::UnresolvedPositional,
-        };
-        let implementation = owner_method_implementation(self.module, &target, &self.owner)?;
+        let implementation = select_stored_callback(self.module, &self.owner, self.protocol, &self.error, member)?;
         if builder
             .program
             .body_indices
@@ -81,7 +69,18 @@ impl<'a> StoredDispatch<'a> {
         {
             return self.call_linked(builder, member, &implementation.identity, arguments, types, span);
         }
-        let index = owner_method_index(self.module, &target, &self.owner, builder)?;
+        let index = selected_method_body(
+            self.module,
+            &builder.program,
+            &implementation,
+            &self.owner,
+            &builder.intrinsics,
+        )?
+        .ok_or_else(|| {
+            missing_loaf_callable(&builder.program, &implementation.identity).unwrap_or_else(|| {
+                format!("cannot execute method `{member}`: no executable body matches its checked receiver")
+            })
+        })?;
         let body = &self.module.bodies[index];
         let typed = if body.type_parameters.is_empty() {
             if !types.is_empty() {
@@ -105,11 +104,15 @@ impl<'a> StoredDispatch<'a> {
             &builder.intrinsics,
             "",
         )?;
+        let selected = CallFrame {
+            signature: &typed,
+            template: body,
+        };
         let parameters = typed
             .params
             .iter()
             .skip(1)
-            .map(|param| call_parameter_type(builder, &typed, param))
+            .map(|param| call_parameter_type(builder, selected, param))
             .collect::<Result<Vec<_>, _>>()?;
         let operands = self.operands(builder, member, native_receiver, &parameters, arguments, span)?;
         let result = return_representation(&typed, self.result_type(builder, &typed.return_type)?)?;
@@ -117,30 +120,6 @@ impl<'a> StoredDispatch<'a> {
         let callee = CalleeKind::Planned(function_name(self.module, &typed));
         lower_callable_result(builder, callee, operands, destination.clone(), result, span)?;
         Ok(destination)
-    }
-
-    /// Read the exact method slot of the checked trait adoption, independently of any alias at the use site.
-    fn slot(&self, owner: &CanonicalSymbolId, member: &str) -> Result<CanonicalSymbolId, String> {
-        let mut slots = self.module.trait_implementations.iter().filter(|entry| {
-            &entry.owner == owner
-                && entry.method.declaration_name == member
-                && entry.slot_arguments.as_slice() == std::slice::from_ref(&self.error)
-                && self.module.trait_declarations.iter().any(|declaration| {
-                    declaration.kind == SemanticSourceTargetKind::Trait
-                        && declaration.declaration_name == self.protocol
-                        && primitive_reflection_identity(declaration)
-                        && entry.method.origin == declaration.origin
-                        && entry.method.declaration_span.start >= declaration.declaration_span.start
-                        && entry.method.declaration_span.end <= declaration.declaration_span.end
-                })
-        });
-        let first = slots
-            .next()
-            .ok_or_else(|| format!("no checked {}.{member} implementation", self.protocol))?;
-        if slots.any(|other| other.method != first.method) {
-            return Err(format!("ambiguous checked {}.{member} implementation", self.protocol));
-        }
-        Ok(first.method.clone())
     }
 
     /// Invoke an already compiled ordinary method using the producer's retained parameters and result.
@@ -177,7 +156,7 @@ impl<'a> StoredDispatch<'a> {
                 .params
                 .iter()
                 .skip(1)
-                .map(|param| call_parameter_type(builder, frame, param))
+                .map(|param| call_parameter_type(builder, frame.into(), param))
                 .collect::<Result<Vec<_>, _>>()?,
             None => parameters
                 .iter()
@@ -221,10 +200,7 @@ impl<'a> StoredDispatch<'a> {
         let mut operands = vec![stored_argument(builder, &self.receiver, &receiver, span)?];
         for (index, (argument, ty)) in arguments.iter().zip(parameters).enumerate() {
             let operand = if index == 0
-                && matches!(
-                    member,
-                    slots::BEGIN_MODEL | slots::BEGIN_VARIANT | slots::FIELD | slots::MISSING | slots::TAKES_DEFAULT
-                )
+                && copies_metadata(member)
                 && let PlanType::Model(owner, name) = ty
             {
                 let reference_type = PlanType::ModelRef(*owner, name.clone());
@@ -254,6 +230,46 @@ impl<'a> StoredDispatch<'a> {
         )?;
         native_type(builder, ty)
     }
+}
+
+/// Identify codec slots that copy their first metadata argument when its checked ABI owns a model.
+pub(super) fn copies_metadata(member: &str) -> bool {
+    matches!(
+        member,
+        slots::BEGIN_MODEL | slots::BEGIN_VARIANT | slots::FIELD | slots::MISSING | slots::TAKES_DEFAULT
+    )
+}
+
+/// Select the exact checked codec adoption before declaring or emitting any of its callback bodies.
+pub(super) fn select_stored_callback(
+    module: &BodyIrModule,
+    receiver: &PlanType,
+    protocol: &str,
+    error: &IncanType,
+    member: &str,
+) -> Result<SelectedImplementation, String> {
+    let owner = owner_identity(module, receiver)?;
+    let arguments = std::slice::from_ref(error);
+    let mut slots = module.trait_implementations.iter().filter(|entry| {
+        entry.owner == owner
+            && entry.method.declaration_name == member
+            && entry.slot_arguments.as_slice() == arguments
+            && module.trait_declarations.iter().any(|declaration| {
+                declaration.kind == SemanticSourceTargetKind::Trait
+                    && declaration.declaration_name == protocol
+                    && primitive_reflection_identity(declaration)
+                    && entry.method.origin == declaration.origin
+                    && entry.method.declaration_span.start >= declaration.declaration_span.start
+                    && entry.method.declaration_span.end <= declaration.declaration_span.end
+            })
+    });
+    let first = slots
+        .next()
+        .ok_or_else(|| format!("no checked {protocol}.{member} implementation"))?;
+    if slots.any(|other| other.method != first.method) {
+        return Err(format!("ambiguous checked {protocol}.{member} implementation"));
+    }
+    owner_implementation(module, Some(&first.method), Some(member), Some(arguments), receiver)
 }
 
 /// Read a checked concrete type from the same layout inventory as ordinary receiver lowering.

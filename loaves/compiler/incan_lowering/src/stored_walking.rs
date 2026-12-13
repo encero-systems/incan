@@ -4,7 +4,8 @@ use incan_lang::lang::magic_methods::{self, MagicMethodId};
 use incan_lang::lang::stdlib::stored_value as slots;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
-    BinaryOp, Constant, FieldProjection, OperandKind, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign,
+    BinaryOp, Constant, ExternalFunction, FieldProjection, OperandKind, Place, PlanType, RvalueKind, SourceSpan,
+    TerminatorKind, assign,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, BodyIrModule, MethodTarget, Operand as BodyOperand, Place as SourcePlace, nominal_carrier_key,
@@ -727,28 +728,33 @@ pub(super) fn frozen_item(
     index: i64,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    let ty = place_type(&builder.locals, fields);
-    let PlanType::FrozenCollection(_, elements) = &ty else {
+    let declaration = frozen_item_declaration(&place_type(&builder.locals, fields), span)?;
+    let argument = stored_argument(builder, fields, &declaration.parameters[0], span)?;
+    let output = temporary(builder, declaration.return_type.clone(), span);
+    crate::calls::emit_instantiated_external(
+        builder,
+        declaration,
+        vec![argument, literal(Constant::Int(index), span)],
+        output.clone(),
+    )?;
+    Ok(output)
+}
+
+/// Borrow an immutable metadata table entry under the same ABI at declaration and at its indexed read.
+pub(super) fn frozen_item_declaration(ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let PlanType::FrozenCollection(_, elements) = ty else {
         return Err("stored metadata table is not frozen".into());
     };
     let [element] = elements.as_slice() else {
         return Err("stored metadata table has no checked element type".into());
     };
-    let reference = shared_receiver_type(ty.clone())?;
-    let argument = stored_argument(builder, fields, &reference, span)?;
-    let result = shared_receiver_type(element.clone())?;
-    let output = temporary(builder, result.clone(), span);
-    crate::calls::instantiated_external_call(
-        builder,
-        "incan_native_runtime::borrow_frozen_list",
-        vec![element.clone()],
-        vec![reference, PlanType::Int],
-        result,
-        vec![argument, literal(Constant::Int(index), span)],
-        output.clone(),
-        span,
-    )?;
-    Ok(output)
+    Ok(ExternalFunction {
+        path: "incan_native_runtime::borrow_frozen_list".into(),
+        type_arguments: vec![element.clone()],
+        parameters: vec![shared_receiver_type(ty.clone())?, PlanType::Int],
+        return_type: shared_receiver_type(element.clone())?,
+        span: span.clone(),
+    })
 }
 
 /// Retain an exact loop length or constant payload count as an Incan int.

@@ -13,8 +13,9 @@ use incan_mir_plan_native::{
     ADMITTED_MODULE_NOTE, AdmittedDefinition, AdmittedFunction, AdmittedModule, MAX_PLAN_MODULE_SELECTION_BYTES,
     PARTIAL_MODULE_NOTE, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE, PlanModuleMember, PlanModuleReuse,
     PlanModuleSelectionRecord, PlanModuleValue, PlanSelectedModule, PlanSelectionScope, REPOSITION_MODULE_PAGE,
-    WholeModuleAdmission, decode_plan_module, decode_staged_plan_module_selection, encode_module_note,
-    encode_whole_module_admission, read_plan_module_directory, read_plan_module_reuse, write_module_placement,
+    WholeModuleAdmission, decode_plan_module, decode_plan_module_selection, decode_staged_plan_module_selection,
+    encode_module_note, encode_whole_module_admission, projected_definition, read_plan_module_directory,
+    read_plan_module_reuse, write_module_placement,
 };
 
 use internal_models_bindings::{MappedView, complete_view, take_mapped_bytes};
@@ -340,6 +341,18 @@ impl ModulePage {
         Some(view)
     }
 
+    /// Project one native fingerprint from the same authenticated backing as the admitted page directory.
+    pub(crate) fn definition(&self, function: &str) -> Result<AdmittedDefinition, String> {
+        let selected = self
+            .resident
+            .event(function)
+            .ok_or("positioned module omits a selected definition")?;
+        let view = self
+            .event_view(function)
+            .ok_or("positioned module definition has no authenticated backing")?;
+        projected_definition(&view, &self.module, function, &selected.symbol, &selected.key)
+    }
+
     /// This request's page bytes, when they match the page's content digest.
     fn view(&self) -> Option<&MappedView> {
         page_view(&self.encoded, &self.path, &self.content)
@@ -382,6 +395,7 @@ fn named_content(path: &Path) -> Option<[u8; 32]> {
 }
 
 /// One request's exact selected graph and module inventory, checked against the digest the selector passed separately.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct PlanModuleSelection {
     digest: [u8; 32],
     record: PlanModuleSelectionRecord,
@@ -554,7 +568,7 @@ fn note_suffix(complete: bool) -> &'static str {
 }
 
 /// Settled module admissions from a single compilation request.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct PlanAdmissions {
     selection: Option<PlanModuleSelection>,
     modules: BTreeMap<String, SettledModule>,
@@ -581,19 +595,22 @@ impl PlanAdmissions {
 }
 
 /// A module's exact admission note and the native inputs established for its functions, in the same order.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct SettledModule {
+    #[serde(with = "crate::receipt_fields")]
     pub members: Arc<SettledMembers>,
     compact: Option<WholeModuleAdmission>,
 }
 
 /// Module evidence independent of the activation's current whole-module note.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct SettledMembers {
     pub note: AdmittedModule,
     pub products: Vec<AdmittedProduct>,
 }
 
 /// The exact product identity and helper inventory established while admitting one native function.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AdmittedProduct {
     pub key: String,
     pub digest: String,

@@ -16,6 +16,7 @@ pub mod corpus_recording;
 pub mod file_access;
 pub mod reuse_proof;
 
+mod arithmetic_abi;
 mod array_views;
 mod assertions;
 mod assignments;
@@ -31,6 +32,8 @@ mod c_bridges;
 mod call_arguments;
 mod callable_adapters;
 mod callable_calls;
+mod callable_default_projection;
+mod callable_item_declarations;
 mod callable_methods;
 mod callable_optionals;
 mod callable_values;
@@ -42,6 +45,8 @@ mod checked_json_contracts;
 mod checked_values;
 mod class_inheritance;
 mod classes;
+mod closure_constructor;
+mod closure_evaluator;
 mod closure_lifting;
 mod closures;
 mod collections;
@@ -59,9 +64,11 @@ mod display_methods;
 mod display_projections;
 mod element_borrows;
 mod element_places;
+mod entry_frames;
 mod enum_display;
 mod enum_instances;
 mod enum_values;
+mod enumeration;
 mod enums;
 mod equality;
 mod explicit_arguments;
@@ -70,7 +77,43 @@ mod fallible_methods;
 mod foreign_calls;
 mod formatting;
 mod frame;
+mod frame_argument_reads;
+mod frame_async_calls;
+mod frame_boundary_payloads;
+mod frame_call_types;
+mod frame_capture_inputs;
+mod frame_carrier_methods;
+mod frame_carrier_writes;
+mod frame_clone_receiver;
+mod frame_clone_uses;
+mod frame_collection_methods;
+mod frame_collection_uses;
+mod frame_comparisons;
+mod frame_cursor_access;
+mod frame_format_uses;
+mod frame_generic_arguments;
+mod frame_indexed_fields;
 mod frame_instances;
+mod frame_literal_spreads;
+mod frame_method_arguments;
+mod frame_model_deserialize;
+mod frame_native_operands;
+mod frame_payload_reads;
+mod frame_projected_aliases;
+mod frame_resize;
+mod frame_runtime;
+mod frame_rust_items;
+mod frame_sequence_builtins;
+mod frame_sequence_reads;
+mod frame_source_operands;
+mod frame_static_access;
+mod frame_static_collections;
+mod frame_static_methods;
+mod frame_static_projection;
+mod frame_static_writer;
+mod frame_storage_inputs;
+mod frame_text_reads;
+mod frame_typed_runtime;
 mod frozen_equality;
 mod frozen_key_probes;
 mod frozen_list_equality;
@@ -87,6 +130,7 @@ mod generic_callables;
 mod generic_enums;
 mod generic_layouts;
 mod hashed_collections;
+mod helper_sites;
 mod instance_products;
 mod iterator_methods;
 mod json_builtins;
@@ -107,11 +151,13 @@ mod model_construction;
 mod model_lists;
 mod model_values;
 mod models;
+mod module_initializers;
 mod mutable_parameters;
 mod namespace_executable;
 mod native_arguments;
 mod native_callables;
 mod native_interface;
+mod native_recipe_context;
 mod native_traits;
 mod native_type_identity;
 mod newtype_constants;
@@ -144,10 +190,13 @@ mod project;
 mod provider_calls;
 mod races;
 mod ranges;
+mod receipt_fields;
 #[cfg(test)]
 mod record_codec_parity;
 mod record_plan_outputs;
-pub use native_interface::{INTERFACE_COST, publish_whole_plan_record, read_report_plan, resolve_report_plan};
+pub use native_interface::{
+    INTERFACE_COST, publish_whole_plan_record, publish_whole_plan_record_from, read_report_plan, resolve_report_plan,
+};
 mod record_positions;
 mod redo_counts;
 mod reflection;
@@ -171,11 +220,13 @@ mod shared_callables;
 mod signature_lifetimes;
 mod slice_inputs;
 mod statements;
+mod static_field_writer;
 mod static_guards;
 mod static_link_exports;
 mod static_matches;
 mod static_methods;
 mod static_observations;
+mod static_projection_forwarder;
 mod static_projections;
 mod static_storage;
 mod stored_decimals;
@@ -208,17 +259,24 @@ mod validation_errors;
 mod value_enum_methods;
 mod value_enums;
 
+pub use closure_constructor::ClosureConstructor;
 pub use explicit_arguments::reference_contract;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};
 pub use layout_types::context_free_type;
-pub use lowering::{ReadyUnit, UnitAttempt, UnitContinuation, UnitPlanning};
+pub use lowering::{
+    CheckedDeclarationAttempt, CheckedDeclarationContinuation, OrdinaryDeclarationTables, OrdinaryFrameSignature,
+    PreparedOrdinaryFrames, ReadyUnit, UnitAttempt, UnitContinuation, UnitPlanning,
+};
 pub use method_refusals::{LoafDiagnosticSite, LoafLoweringRefusal, LoafProducerSite};
-pub use namespace_executable::{NamespaceBodyDemand, NamespaceExecutableSource};
+pub use namespace_executable::{
+    BodyExecution, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource, SpooledExecutables,
+    UnitBodySpool, UnitBodySpoolInputs,
+};
 pub use nominal_frames::namespace_nominal_frames;
-pub use nominal_records::{PlanDependencySource, PlanFrameSource, RecordedLayouts};
+pub use nominal_records::{AuthoredProductInputs, PlanDependencySource, PlanFrameSource, RecordedLayouts};
 pub use plan_modules::{AuthenticatedWholeAdmission, PlanAdmissions, PlanModuleSelection};
 pub use plan_product_inputs::namespace_plan_frames;
-pub use record_plan_outputs::PublishedPlanAdmissions;
+pub use record_plan_outputs::{PublicationBodies, PublishedPlanAdmissions, read_native_definition_event};
 pub use runtime_requirements::{RefusalPlanning, RuntimeRequirement};
 pub use trace_channel::emit as emit_engine_trace;
 
@@ -372,6 +430,7 @@ pub fn resume_unit_plan(
             package_versions: &inputs.package_versions,
             dependency_diagnostics: &inputs.dependency_diagnostics,
         },
+        &mut PlanAdmissions::default(),
     )?
     .finish(&inputs.tests, &inputs.linked_static_exports, published)
 }
@@ -380,8 +439,9 @@ pub fn resume_unit_plan(
 pub fn resume_selected_runtime_plan(
     continuation: UnitContinuation,
     inputs: &RuntimeInputs<'_>,
+    admissions: &mut PlanAdmissions,
 ) -> Result<UnitAttempt, LoweringError> {
-    lowering::resume_runtime_selection(continuation, inputs, true)
+    lowering::resume_runtime_selection(continuation, inputs, true, admissions)
 }
 
 /// Complete a recorded runtime batch within the current request's lowering attempt. The driver authenticated
@@ -389,8 +449,9 @@ pub fn resume_selected_runtime_plan(
 pub fn complete_recorded_runtime_plan(
     continuation: UnitContinuation,
     inputs: &RuntimeInputs<'_>,
+    admissions: &mut PlanAdmissions,
 ) -> Result<UnitAttempt, LoweringError> {
-    lowering::resume_runtime_selection(continuation, inputs, false)
+    lowering::resume_runtime_selection(continuation, inputs, false, admissions)
 }
 
 /// Collect every body's first refusal, or all of one selected body's, for the refusal census.
@@ -440,6 +501,23 @@ pub fn publish_plan_records(
     admissions: &PlanAdmissions,
 ) -> Result<PublishedPlanAdmissions, LoweringError> {
     record_plan_outputs::publish_plan_records(plan, products, report, admissions).map_err(LoweringError::Publication)
+}
+
+/// Commit native records in declaration order from an indexed body source and its executable-free unit tables.
+pub fn publish_plan_records_from(
+    tables: &Plan,
+    bodies: &(impl PublicationBodies + ?Sized),
+    products: &str,
+    report: &str,
+    admissions: &PlanAdmissions,
+) -> Result<PublishedPlanAdmissions, LoweringError> {
+    if !tables.functions.is_empty() {
+        return Err(LoweringError::Publication(
+            "native publication tables contain executable products".into(),
+        ));
+    }
+    record_plan_outputs::publish_records_from_bodies(tables, bodies, products, report, admissions)
+        .map_err(LoweringError::Publication)
 }
 
 /// Read all exact compact admissions the current activation staged under `products`, in canonical module-name order,

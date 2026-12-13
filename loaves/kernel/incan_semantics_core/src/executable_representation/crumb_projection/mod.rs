@@ -25,6 +25,7 @@ pub(super) enum Kind {
     CheckedBody,
     BodyCatalog,
     Module,
+    NativeDeclarations,
 }
 
 impl Kind {
@@ -41,6 +42,7 @@ impl Kind {
             Self::CheckedBody => (b"exbody\0", "compiler.library.checked-body/2"),
             Self::BodyCatalog => (b"excat_\0", "compiler.library.checked-body-catalog/1"),
             Self::Module => (b"exmodu\0", "compiler.library.checked-module/1"),
+            Self::NativeDeclarations => (b"exnatd\0", "compiler.native-receipt.checked-declarations/1"),
         }
     }
 }

@@ -1,0 +1,163 @@
+//! Declare the owning or lending ABI selected at a checked callable argument.
+
+use std::collections::BTreeMap;
+
+use incan_mir_plan_native::{EnumDeclaration, PlanType};
+use incan_semantics_core::{HirSourceSpan, IncanInputAccess};
+use internal_models_native::namespace_nominal_records::{
+    CallableArgumentFacts, CallableArgumentSource, ClosureFrameFacts,
+};
+
+use super::{FrameDeclaration, FrameSelection};
+use crate::call_arguments::declare_call_parameter_type;
+use crate::callable_item_declarations::{StoredItemUses, materialized_signature};
+use crate::callable_values::{CallableArgumentMode, CallableView};
+use crate::checked_values::indexed_location;
+use crate::closure_evaluator::{BorrowedArgumentFrame, LiftedDeclaration, PointerCallableFrame};
+use crate::closures::callable_signature;
+use crate::helper_sites::HelperSite;
+
+impl FrameSelection<'_> {
+    /// Lend the argument's actual evaluator carrier or its checked independent pointer storage.
+    pub(super) fn declare_selected_callable_argument(
+        &self,
+        declaration: &mut FrameDeclaration,
+        argument: &CallableArgumentFacts,
+        sites: &[ClosureFrameFacts],
+        carriers: &BTreeMap<usize, PlanType>,
+        intrinsics: &[EnumDeclaration],
+        stored_items: &mut StoredItemUses,
+    ) -> Result<(), String> {
+        match argument.source {
+            CallableArgumentSource::Local(slot) => {
+                let carrier = match carriers.get(&(slot + 1)).filter(|_| argument.fields.is_empty()) {
+                    Some(carrier) => std::borrow::Cow::Borrowed(carrier),
+                    None => std::borrow::Cow::Owned(crate::frame_collection_uses::selected_field_type(
+                        self,
+                        slot,
+                        &argument.fields,
+                        intrinsics,
+                    )?),
+                };
+                let selected = if argument.fields.is_empty() {
+                    crate::scalar_reads::implicit_scalar_referent(&carrier)?.unwrap_or(&carrier)
+                } else {
+                    &carrier
+                };
+                self.declare_callable_argument(declaration, argument, selected, intrinsics, stored_items)?;
+            }
+            CallableArgumentSource::ScopedClosure(_) | CallableArgumentSource::Closure(_) => {
+                if let Some(carrier) = argument
+                    .closure_source(sites)
+                    .and_then(|site| carriers.get(&(site.destination + 1)))
+                {
+                    self.declare_callable_argument(declaration, argument, carrier, intrinsics, stored_items)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Declare the owning view or lending envelope required by the checked call's selected native parameter.
+    fn declare_callable_argument(
+        &self,
+        declaration: &mut FrameDeclaration,
+        argument: &CallableArgumentFacts,
+        carrier: &PlanType,
+        intrinsics: &[EnumDeclaration],
+        stored_items: &mut StoredItemUses,
+    ) -> Result<(), String> {
+        let Some(position) = self.program.body_indices.unique(&argument.target) else {
+            return Ok(());
+        };
+        let target = &self.module.bodies[position];
+        let Some(parameter) = target.params.get(argument.slot) else {
+            return Ok(());
+        };
+        let access = parameter.input_access;
+        if !matches!(access, IncanInputAccess::Inferred | IncanInputAccess::InferredShared) {
+            return Ok(());
+        }
+        let expected = if target.type_parameters.is_empty() {
+            declare_call_parameter_type(
+                self.program,
+                target.into(),
+                parameter,
+                self.unions,
+                intrinsics,
+                self.file,
+            )?
+        } else {
+            let Some(bound) = stored_items.take_bound_argument(argument.start, argument.slot) else {
+                return Ok(());
+            };
+            bound
+        };
+        let span = indexed_location(
+            &declaration.line_starts,
+            &HirSourceSpan::new(argument.start, argument.start),
+            self.file,
+        );
+        if let Some(signature) = materialized_signature(&expected, access)
+            && let PlanType::FunctionItem(name, actual) = carrier
+            && actual == signature
+        {
+            let owner = declaration.native_owner().to_owned();
+            stored_items.declare_constructor(&owner, name, (signature, false), &span, &mut declaration.helpers);
+            return Ok(());
+        }
+        if access != IncanInputAccess::Inferred {
+            return Ok(());
+        }
+        let (mode, signature) = match expected {
+            PlanType::ExclusiveClosure(signature) => (CallableArgumentMode::Exclusive, signature),
+            PlanType::LendingClosure(signature) => (CallableArgumentMode::Lending, signature),
+            _ => return Ok(()),
+        };
+        let pointer = crate::closures::callable_copy_type(carrier);
+        if !(pointer
+            || matches!(
+                carrier,
+                PlanType::Closure(_)
+                    | PlanType::ClosureRef(_)
+                    | PlanType::ExclusiveClosure(_)
+                    | PlanType::BorrowingClosure(_)
+                    | PlanType::BorrowingClosureRef(_)
+                    | PlanType::LendingClosure(_)
+                    | PlanType::ExclusiveClosureRef(_)
+                    | PlanType::LendingClosureRef(_)
+            ))
+            || callable_signature(carrier)? != signature
+        {
+            return Ok(());
+        }
+        let site = format!(
+            "{}{}",
+            HelperSite::closure_suffix(&argument.branches, argument.statement),
+            HelperSite::Input(argument.slot).suffix(),
+        );
+        let view = if pointer {
+            let frame = PointerCallableFrame::declare(declaration.native_owner(), &site, &signature, false, &span)?;
+            declaration.helpers.extend([
+                LiftedDeclaration::PointerForwarder(frame.evaluator),
+                LiftedDeclaration::Constructor(frame.constructor),
+            ]);
+            CallableView::declare(PlanType::Closure(signature.clone()), &signature)?
+        } else {
+            CallableView::declare(carrier.clone(), &signature)?
+        };
+        let borrowed = BorrowedArgumentFrame::declare(
+            declaration.native_owner(),
+            &site,
+            view.carrier().clone(),
+            &signature,
+            &span,
+            mode,
+        )?;
+        declaration.helpers.extend([
+            LiftedDeclaration::BorrowedArgument(borrowed.evaluator),
+            LiftedDeclaration::Constructor(borrowed.constructor),
+        ]);
+        Ok(())
+    }
+}

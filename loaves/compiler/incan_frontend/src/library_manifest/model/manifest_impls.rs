@@ -10,6 +10,16 @@ use super::{
 };
 
 impl LibraryManifest {
+    /// Encode checked exports for another process in the same compiler invocation, before native publication.
+    pub fn encode_checked_receipt(&self) -> Result<Vec<u8>, LibraryManifestError> {
+        super::super::fact_value::encode(&RawLibraryManifest::from_semantic(self))
+    }
+
+    /// Restore the checked exports named by an authenticated compiler invocation receipt.
+    pub fn decode_checked_receipt(bytes: &[u8]) -> Result<Self, LibraryManifestError> {
+        super::super::fact_value::decode::<RawLibraryManifest>(bytes)?.into_semantic()
+    }
+
     /// The published format includes the version gate for explicit ownership declarations.
     pub(crate) fn publication_format(&self) -> u32 {
         if self.manifest_format == LIBRARY_MANIFEST_FORMAT && self.has_explicit_ownership_contracts() {

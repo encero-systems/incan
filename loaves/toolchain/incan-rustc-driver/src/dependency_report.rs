@@ -11,7 +11,7 @@ use incan_driver::unit::UnitKind;
 use incan_semantics_core::{CanonicalSymbolId, SymbolNamespace, SymbolOrigin};
 
 /// Why a package declaration became a root of the unit's dependency request.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum RootOrigin {
     /// The unit's checked source names it, directly or through a checked re-export, adoption or coercion.
     Source,

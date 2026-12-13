@@ -21,12 +21,13 @@ use crate::frame::{
     Builder, dereferenced_place, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call,
     value_type,
 };
+use crate::frame_runtime::ScalarFormatter;
 use crate::list_methods::materialized_receiver;
 use crate::list_values::{element_read, value_operand};
 use crate::lists::{is_list, is_owned_list};
 use crate::model_construction::lower_string_field_assignment;
 use crate::model_values::{debug_model_operand, display_model_place};
-use crate::numerics::{has_sized_numeric, numeric_carrier, numeric_name};
+use crate::numerics::{has_sized_numeric, numeric_carrier};
 use crate::option_tests::is_union_carrier;
 use crate::options::{clone_tuple_operand, format_carrier};
 use crate::plan_indices::{plan_index, table_position};
@@ -357,17 +358,24 @@ fn display_structured_place(
             let argument = borrow_observed_place(builder, source.clone(), span)?;
             debug_plan_operand(builder, argument, span)?
         }
-        _ if whole.is_none() && (is_list(ty) || is_collection(ty)) => {
-            let argument = if is_owned_list(ty) || is_owned_collection(ty) {
+        _ => {
+            let Some(borrow) = projected_collection_display(ty, whole.is_none()) else {
+                return Ok(None);
+            };
+            let argument = if borrow {
                 borrow_observed_place(builder, source.clone(), span)?
             } else {
                 read_place(source.clone(), false, span)
             };
             debug_plan_operand(builder, argument, span)?
         }
-        _ => return Ok(None),
     };
     Ok(Some(text))
+}
+
+/// Projected collections use native Debug on their existing loan or a new shared loan of an owned field.
+pub(crate) fn projected_collection_display(ty: &PlanType, projected: bool) -> Option<bool> {
+    (projected && (is_list(ty) || is_collection(ty))).then(|| is_owned_list(ty) || is_owned_collection(ty))
 }
 
 /// Retain the enum's selected derived, native, declared-value or intrinsic-carrier display contract.
@@ -498,29 +506,9 @@ pub fn display_plan_value(
         PlanType::StaticText => return native_format_text(builder, operand, false, span),
         _ => {}
     }
-    let name = if has_sized_numeric(&ty) {
-        format!("format_{}", numeric_name(&ty))
-    } else {
-        match ty {
-            PlanType::Decimal => "format_decimal",
-            PlanType::FrozenStr => "format_frozen",
-            PlanType::Int => "format_int",
-            PlanType::Float => "format_float",
-            PlanType::Bool => "format_bool",
-            _ => return Err("unsupported Body IR display type".into()),
-        }
-        .to_string()
-    };
+    let formatter = ScalarFormatter::for_type(&ty).ok_or("unsupported Body IR display type")?;
     let result = temporary(builder, PlanType::String, span);
-    crate::frame::external_call(
-        builder,
-        &format!("incan_native_runtime::{name}"),
-        vec![ty.clone()],
-        PlanType::String,
-        vec![operand],
-        result.clone(),
-        span,
-    );
+    crate::frame::emit_declared_external(builder, formatter.declare(span), vec![operand], result.clone(), span);
     Ok(result)
 }
 

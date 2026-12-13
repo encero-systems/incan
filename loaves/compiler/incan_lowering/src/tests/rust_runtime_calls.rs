@@ -6,15 +6,23 @@ use incan_mir_plan_native::{
     Callee, CalleeKind, EnumDeclaration, ExternalFunction, Function, FunctionSlot, ListLeaf, Local, PlanType,
     source_span,
 };
-use incan_semantics_core::IncanType;
-use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::body_ir::{
+    Body, BodyIrModule, CallableParam, CallableParamDefault, Constant, LocalDecl, LocalId, LocalOrigin, Operand,
+    RuntimeCallableBinding, Statement, StatementKind,
+};
+use incan_semantics_core::{
+    CanonicalSymbolId, CompilerNodeId, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType, IncanType,
+    SemanticSourceTargetKind, SymbolOrigin,
+};
 
+use crate::body_index::body_index;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 use crate::program_context::synthetic_program_context;
 use crate::runtime_calls::{
     GovernedFrames, RuntimeInventories, RuntimeRedirects, retain_runtime_instances, runtime_redirects,
 };
+use crate::tests::bodies::empty_body;
 use crate::type_parameters::Instance;
 
 /// The unit's inventories after runtime retention of a declarations-only module with no runtime bodies.
@@ -25,11 +33,16 @@ struct Retained {
     redirects: RuntimeRedirects,
 }
 
-fn retain(functions: Vec<Function>, externals: Vec<ExternalFunction>) -> Result<Retained, String> {
+/// Retain the selected runtime calls against an exact checked declaration roster.
+fn retain(
+    mut module: BodyIrModule,
+    functions: Vec<Function>,
+    externals: Vec<ExternalFunction>,
+) -> Result<Retained, String> {
     let constructors = ConstructorIndex::default();
-    let mut module = BodyIrModule::declarations_only("main".into());
     let templates = BodyIrModule::declarations_only("main".into());
     let mut program = synthetic_program_context(&module, Arc::new(ConstructorIndex::default()));
+    program.body_indices = body_index(&module);
     let mut retained = Retained {
         functions: functions.into_iter().map(FunctionSlot::from).collect(),
         externals,
@@ -66,7 +79,11 @@ fn generic_rust_runtime_call_stays_a_native_instantiated_external() -> Result<()
         return_type: PlanType::Unit,
         span: source_span("main.incn", 1, 1),
     };
-    let retained = retain(Vec::new(), vec![external.clone()])?;
+    let retained = retain(
+        BodyIrModule::declarations_only("main".into()),
+        Vec::new(),
+        vec![external.clone()],
+    )?;
     assert_eq!(
         retained.externals,
         [external],
@@ -112,7 +129,7 @@ fn rust_runtime_async_function_stays_the_native_future_callee() -> Result<(), St
         span,
     );
     shim.future_callee = Some(callee.clone());
-    let retained = retain(vec![shim], Vec::new())?;
+    let retained = retain(BodyIrModule::declarations_only("main".into()), vec![shim], Vec::new())?;
     assert_eq!(
         retained.functions[0].future_callee,
         Some(callee),
@@ -122,5 +139,111 @@ fn rust_runtime_async_function_stays_the_native_future_callee() -> Result<(), St
         retained.instances.is_empty(),
         "a native runtime future requested a coroutine instance"
     );
+    Ok(())
+}
+
+/// Publish one canonical runtime facade with a scalar input and a checked executable payload.
+fn governed_frame(module: &mut BodyIrModule, name: &str, is_async: bool) -> (String, Body) {
+    let mut body = empty_body(name);
+    let identity = CanonicalSymbolId {
+        origin: SymbolOrigin::Package {
+            library: "incan_native_runtime".into(),
+            module_path: vec!["runtime".into()],
+        },
+        ..CanonicalSymbolId::module_declaration(
+            vec!["runtime".into()],
+            name,
+            SemanticSourceTargetKind::Function,
+            body.span,
+        )
+    };
+    body.direct_call_id = CompilerNodeId::declaration("runtime", name);
+    body.canonical = Some(identity.clone());
+    body.is_async = is_async;
+    body.return_type = IncanType::Primitive(IncanPrimitiveType::Int);
+    body.locals.push(LocalDecl {
+        id: LocalId(0),
+        name: Some("value".into()),
+        identity: None,
+        ty: body.return_type.clone(),
+        origin: LocalOrigin::Parameter,
+        scope: body.block.scope,
+        span: body.span,
+    });
+    body.params.push(CallableParam {
+        local: LocalId(0),
+        name: "value".into(),
+        ty: body.return_type.clone(),
+        kind: IncanCallableParamKind::Normal,
+        span: body.span,
+        default: CallableParamDefault::Required,
+        mutable: false,
+        native_owned: false,
+        input_access: IncanInputAccess::Inferred,
+    });
+    body.param_locals.push(LocalId(0));
+    body.block.stmts.push(Statement {
+        kind: StatementKind::Return {
+            value: Some(Operand::Constant(Constant::Int(17))),
+        },
+        span: body.span,
+    });
+    let path = format!("incan_native_runtime::{name}");
+    module.runtime_callable_bindings.push(RuntimeCallableBinding {
+        path: path.clone(),
+        canonical: identity,
+    });
+    (path, body)
+}
+
+/// A closed synchronous facade and deferred future resolve their ABI while retaining the original executable for
+/// demand.
+#[test]
+fn governed_runtime_signatures_preserve_the_selected_executables() -> Result<(), String> {
+    let mut module = BodyIrModule::declarations_only("main".into());
+    let (plain_path, plain) = governed_frame(&mut module, "plain", false);
+    let (async_path, deferred) = governed_frame(&mut module, "deferred", true);
+    let span = source_span("main.incn", 1, 1);
+    let future = PlanType::Future(vec![PlanType::Int]);
+    let mut shim = Function::new(
+        "boxed".into(),
+        vec![incan_mir_plan_native::Parameter {
+            name: "value".into(),
+            ty: PlanType::Int,
+            span: span.clone(),
+        }],
+        future,
+        Vec::new(),
+        Vec::new(),
+        span.clone(),
+    );
+    shim.future_callee = Some(Callee {
+        kind: CalleeKind::Instantiated(async_path, Vec::new()),
+        span: span.clone(),
+    });
+    let external = ExternalFunction {
+        path: plain_path,
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::Int],
+        return_type: PlanType::Int,
+        span,
+    };
+    let plain_symbol = crate::classes::function_name(&module, &plain);
+    let deferred_symbol = crate::async_::evaluator_name(&module, &deferred);
+    module.bodies = vec![plain.clone(), deferred.clone()];
+    let retained = retain(module, vec![shim], vec![external])?;
+    assert!(retained.externals.is_empty());
+    assert_eq!(retained.redirects.bindings.len(), 1);
+    assert_eq!(
+        retained.redirects.bindings[0].replacement,
+        CalleeKind::Planned(plain_symbol)
+    );
+    assert!(matches!(
+        &retained.functions[0].future_callee,
+        Some(callee) if callee.kind == CalleeKind::Planned(deferred_symbol)
+    ));
+    assert_eq!(retained.instances.len(), 2);
+    assert_eq!(retained.instances[0].body.block, deferred.block);
+    assert_eq!(retained.instances[1].body.block, plain.block);
     Ok(())
 }

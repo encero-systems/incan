@@ -7,16 +7,15 @@
 use crate::ast_build::{
     RUST_RESULT_OK_SYMBOL, binding, block, expression, expression_statement, global_path, local, path_ty,
 };
-use crate::plan::Plan;
 use rustc_ast as ast;
 use rustc_span::{Span, Symbol, respan};
 use thin_vec::{ThinVec, thin_vec};
 
 /// Declare a fresh process main that reports one selected entry through Termination. Its signature and generics
 /// are independent of every planned function, including native signature loans.
-pub(crate) fn dispatcher(plan: &Plan, span: Span) -> Result<Box<ast::Item>, crate::error::PlanError> {
+pub(crate) fn dispatcher(programs: &[String], span: Span) -> Result<Box<ast::Item>, crate::error::PlanError> {
     let mut arms = ThinVec::new();
-    for (index, name) in plan.programs.iter().enumerate() {
+    for (index, name) in programs.iter().enumerate() {
         let pattern = ast::Pat {
             id: ast::DUMMY_NODE_ID,
             kind: ast::PatKind::TupleStruct(

@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
-use incan_mir_plan_native::{ModelDeclaration, Plan, PlanType, ShapeDeclaration, ShapeVariant, SharedShape};
+use incan_mir_plan_native::{
+    EnumDeclaration, ModelDeclaration, Plan, PlanType, ShapeDeclaration, ShapeVariant, SharedShape,
+};
 use rustc_ast as ast;
 use rustc_span::Span;
 use thin_vec::{ThinVec, thin_vec};
@@ -16,8 +18,12 @@ use crate::field_metadata::{
 };
 
 /// Verify a generated name and checked result layout before declaring an effect-free accessor.
-pub fn result(plan: &Plan, name: &str, carrier: i64) -> Result<PlanType, PlanError> {
-    let layouts = ShapeLayouts::check(plan, name, carrier)?;
+pub fn result(
+    layouts: (&[ModelDeclaration], &[EnumDeclaration]),
+    name: &str,
+    carrier: i64,
+) -> Result<PlanType, PlanError> {
+    let layouts = ShapeLayouts::check(layouts, name, carrier)?;
     Ok(PlanType::Model(carrier, layouts.shape.name.clone()))
 }
 
@@ -44,7 +50,7 @@ impl<'a> ShapeItems<'a> {
             }
             return Ok(());
         }
-        let layouts = ShapeLayouts::check(plan, name, carrier)?;
+        let layouts = ShapeLayouts::check((&plan.models, &plan.enums), name, carrier)?;
         let ty = PlanType::Model(carrier, layouts.shape.name.clone());
         let storage = format!("{name}_data");
         let declarations = data
@@ -74,7 +80,11 @@ struct ShapeLayouts<'a> {
 
 impl<'a> ShapeLayouts<'a> {
     /// Resolve FieldInfo and VariantInfo through ShapeInfo's typed fields and check the self-recursive layout.
-    fn check(plan: &'a Plan, name: &str, carrier: i64) -> Result<Self, PlanError> {
+    fn check(
+        (models, enums): (&'a [ModelDeclaration], &'a [EnumDeclaration]),
+        name: &str,
+        carrier: i64,
+    ) -> Result<Self, PlanError> {
         let invalid = || refused(name, "unsupported stored shape carrier");
         let suffix = name
             .strip_prefix(incan_lang::lang::stdlib::STORED_SHAPE_ACCESSOR_PREFIX)
@@ -82,13 +92,13 @@ impl<'a> ShapeLayouts<'a> {
         if suffix.len() != 64 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(invalid());
         }
-        let shape = model_at(plan, carrier).ok_or_else(invalid)?;
-        let field = list_model(plan, shape, "fields")
+        let shape = model_at(models, carrier).ok_or_else(invalid)?;
+        let field = list_model(models, shape, "fields")
             .filter(|layout| layout.field_metadata_carrier)
             .ok_or_else(invalid)?;
-        let variant = list_model(plan, shape, "variants").ok_or_else(invalid)?;
-        if !list_model(plan, variant, "fields").is_some_and(|layout| std::ptr::eq(layout, field))
-            || !list_model(plan, shape, "declarations").is_some_and(|layout| std::ptr::eq(layout, shape))
+        let variant = list_model(models, shape, "variants").ok_or_else(invalid)?;
+        if !list_model(models, variant, "fields").is_some_and(|layout| std::ptr::eq(layout, field))
+            || !list_model(models, shape, "declarations").is_some_and(|layout| std::ptr::eq(layout, shape))
         {
             return Err(invalid());
         }
@@ -96,7 +106,7 @@ impl<'a> ShapeLayouts<'a> {
             shape,
             field,
             variant,
-            lifecycle: lifecycle_carrier(plan, field)?,
+            lifecycle: lifecycle_carrier((models, enums), field)?,
         })
     }
 
@@ -177,7 +187,11 @@ impl<'a> ShapeLayouts<'a> {
 }
 
 /// Follow a checked FrozenList model element to its exact planned layout.
-fn list_model<'a>(plan: &'a Plan, owner: &ModelDeclaration, field: &str) -> Option<&'a ModelDeclaration> {
+fn list_model<'a>(
+    models: &'a [ModelDeclaration],
+    owner: &ModelDeclaration,
+    field: &str,
+) -> Option<&'a ModelDeclaration> {
     let PlanType::FrozenCollection(kind, elements) = &owner.fields.iter().find(|slot| slot.name == field)?.ty else {
         return None;
     };
@@ -185,14 +199,14 @@ fn list_model<'a>(plan: &'a Plan, owner: &ModelDeclaration, field: &str) -> Opti
         return None;
     };
     (collections::from_str(kind) == Some(CollectionTypeId::FrozenList))
-        .then(|| model_at(plan, *carrier))
+        .then(|| model_at(models, *carrier))
         .flatten()
         .filter(|model| &model.name == name)
 }
 
 /// Resolve one exact plan model slot.
-fn model_at(plan: &Plan, index: i64) -> Option<&ModelDeclaration> {
-    plan.models.get(usize::try_from(index).ok()?)
+fn model_at(models: &[ModelDeclaration], index: i64) -> Option<&ModelDeclaration> {
+    models.get(usize::try_from(index).ok()?)
 }
 
 /// Give the initializer static lifetime. Accessors only clone the top-level immutable handles.

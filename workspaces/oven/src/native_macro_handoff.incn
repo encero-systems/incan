@@ -12,7 +12,7 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from codegen import DARWIN_UUID_SALT
 from compiler_environment_inputs import NATIVE_FINGERPRINT_REPORT, NATIVE_PLAN_REPORT
-from compiler_plan_frames import stage_native_plan_frames
+from compiler_plan_frames import stage_checked_ranges, stage_native_plan_frames
 from compiler_runtime import compiler_executables
 from core_process import CompilerContainment, CompilerGrant, CompilerOutput, set_environment
 from files import discard_file, json_text, make_directory, open_stream, read_bytes, read_json
@@ -23,7 +23,7 @@ from native_link_admission import link_object_mirror, publish_link_objects, stag
 from observation import file_digest, query_status, trace
 from pub::incan_platform.children import ChildTerminal, CompilerPipe
 from pub::incan_platform.error_text import io_result
-from publication import place, publish
+from publication import place, publish, publish_binary
 from request_directory import working_directory
 from request_environment import environment_value
 from retained_readings import installed_digest
@@ -48,8 +48,10 @@ model Handoff:
     unit: str
     output: Path
     sources: str
+    checked_stage: str
     records: str
     report: str
+    body_count_report: str
     carriers: str
     carrier_selection: JsonValue
     carrier_request: JsonValue
@@ -291,6 +293,8 @@ def read_handoff(receipt: Path, packet: Path) -> Result[Handoff, str]:
         packet=packet, digest=digest, project=project, unit=required_text(data, "unit")?,
         output=Path(required_text(data, "output")?), sources=optional_path(data, "captured_sources"),
         records=optional_path(data, "plan_record_products"), report=optional_path(data, "plan_record_report"),
+        body_count_report=optional_path(data, "body_count_report"),
+        checked_stage=read_checked_stage(data, packet)?,
         carriers=carriers, objects=optional_path(data, "shared_store"),
         carrier_selection=data.get("carrier_selection").unwrap_or(JsonValue.null()),
         carrier_request=data.get("carrier_request").unwrap_or(JsonValue.null()),
@@ -298,6 +302,40 @@ def read_handoff(receipt: Path, packet: Path) -> Result[Handoff, str]:
         reads=text_items(data, "source_paths")?, args=text_items(data, "rustc_args")?, tools=text_items(data, "link_tools")?,
         library=required_flag(data, "library")?, diagnostics=native_diagnostics()?,
     ))
+
+
+def read_checked_stage(data: JsonValue, packet: Path) -> Result[str, str]:
+    """Admit only the request's own checked staging directory beside its authenticated packet."""
+    name = optional_path(data, "checked_stage")
+    if name == "":
+        return Ok("")
+    directory = Path(name)
+    if directory.parent().0 != packet.parent().0 or not directory.name().startswith("checked-unit-"):
+        return Err("native macro handoff names checked files outside its request directory")
+    if not directory.is_dir() or directory.is_symlink():
+        return Err("native macro handoff has no private checked staging directory")
+    return Ok(name)
+
+
+pub def prepare_detached_native_handoff(packet: Path) -> Result[None, str]:
+    """Stage selected extents beside the prepared receipt before starting its ordinary fresh process."""
+    manifest = packet.parent().joinpath(packet.stem() + ".rustc-checked-stage")
+    if not manifest.is_file():
+        return Ok(None)
+    data = read_json(manifest)?
+    if required_text(data, "schema")? != "incan.oven.native-checked-stage/1":
+        return Err("unsupported detached native staging manifest")
+    if required_text(data, "packet_digest")? != file_digest(packet)?:
+        return Err("detached native staging manifest does not identify its original packet")
+    selected = read_checked_stage(data, packet)?
+    if selected == "":
+        return Err("detached native receipt has no checked staging directory")
+    staging = Path(selected)
+    segments = staging.joinpath("checked-frames").joinpath("segments")
+    make_directory(segments)?
+    stage_checked_ranges(staging, segments)?
+    discard_file(manifest)
+    return Ok(None)
 
 
 def text_items(data: JsonValue, name: str) -> Result[list[str], str]:
@@ -398,6 +436,7 @@ def start_worker(handoff: Handoff, toolchain: Toolchain, parent: Path, key: str,
     inputs = root.joinpath("in")
     outputs = root.joinpath("out")
     make_directory(inputs.joinpath("frames"))?
+    make_directory(inputs.joinpath("checked-frames").joinpath("segments"))?
     make_directory(inputs.joinpath("objects"))?
     make_directory(outputs.joinpath("tmp"))?
     mut command = Command.new(toolchain.driver)
@@ -432,7 +471,7 @@ def start_pipe(
 
 def prepare_exchange(handoff: Handoff, inputs: Path, outputs: Path) -> Result[None, str]:
     """Populate the fixed exchange without changing any directory object the worker's grant names."""
-    clear_exchange(inputs, retained=["frames", "objects"])?
+    clear_exchange(inputs, retained=["frames", "objects", "checked-frames"])?
     for member in ["tmp", "products", "report"]:
         directory = outputs.joinpath(member)
         if directory.is_symlink():
@@ -441,18 +480,27 @@ def prepare_exchange(handoff: Handoff, inputs: Path, outputs: Path) -> Result[No
             clear_exchange(directory)?
         else:
             make_directory(directory)?
-    for stream in ["compiler.stdout", "compiler.stderr"]:
+    for stream in ["compiler.stdout", "compiler.stderr", "checked-body-counts.crumb"]:
         discard_file(outputs.joinpath(stream))
     for name in handoff.diagnostics.reports.keys():
         discard_file(outputs.joinpath(name))
     place(handoff.packet, inputs.joinpath("request.rustc-handoff"))?
+    if handoff.checked_stage != "":
+        checked = Path(handoff.checked_stage)
+        verify_native_product(checked)?
+        place(checked, inputs.joinpath("checked"))?
+    stage_checked_ranges(inputs.joinpath("checked"), inputs.joinpath("checked-frames").joinpath("segments"))?
     for source, target in [
         (handoff.sources, inputs.joinpath("sources")), (handoff.records, inputs.joinpath("records")),
         (handoff.report, outputs.joinpath("report")),
     ]:
         if source != "":
             _ = io_result(Path(source).copy(target, follow_symlinks=true, preserve_metadata=true))?
-    return stage_native_plan_frames(inputs.joinpath("records"), inputs.joinpath("frames"))
+    selected_pages = inputs.joinpath("checked").joinpath("native-pages.list")
+    prepared = match selected_pages.is_file():
+        true => Some(selected_pages)
+        false => None
+    return stage_native_plan_frames(inputs.joinpath("records"), inputs.joinpath("frames"), prepared)
 
 
 def clear_exchange(root: Path, retained: list[str] = []) -> Result[None, str]:
@@ -483,6 +531,10 @@ def publish_exchange(handoff: Handoff, inputs: Path, outputs: Path) -> Result[No
     for path in io_result(products.iterdir())?:
         verify_native_product(path)?
         place(path, handoff.output.parent().joinpath(path.name()))?
+    body_count = outputs.joinpath("checked-body-counts.crumb")
+    if handoff.body_count_report != "" and body_count.is_file():
+        verify_native_product(body_count)?
+        publish_binary(Path(handoff.body_count_report), read_bytes(body_count)?)?
     if handoff.report != "":
         for path in io_result(outputs.joinpath("report").iterdir())?:
             if path.is_file():

@@ -1,0 +1,324 @@
+//! Project literal closure declarations whose capture storage follows directly from checked local types.
+
+use std::collections::BTreeMap;
+
+use incan_semantics_core::body_ir::{
+    Body, CallableTarget, Callee, LocalOrigin, Operand, OwnershipFact, PlaceElem, Rvalue, Statement, StatementKind,
+};
+use incan_semantics_core::{CanonicalSymbolId, IncanPrimitiveType, IncanType};
+use internal_models_native::namespace_nominal_records::{
+    CallableArgumentFacts, CallableArgumentSource, CallableItemFacts, ClosureBranch, ClosureCaptureAccess,
+    ClosureCaptureSource, ClosureFrameFacts,
+};
+
+use crate::call_arguments::has_defaulted_slots;
+use crate::nominal_frames::whole_slot;
+use crate::partial_callables::default_flags;
+use crate::shared_callables::scalar_capture;
+use crate::types::primitive_type;
+
+/// Literal callable and argument selections at reached checked statements.
+#[derive(Default)]
+pub(crate) struct Projection {
+    live: BTreeMap<usize, CallableArgumentSource>,
+    dominating: BTreeMap<usize, CallableArgumentSource>,
+    scope: Vec<ClosureBranch>,
+    separate_evaluator_demands: bool,
+    pub(crate) closures: Vec<ClosureFrameFacts>,
+    pub(crate) arguments: Vec<CallableArgumentFacts>,
+    pub(crate) items: Vec<CallableItemFacts>,
+}
+
+impl Projection {
+    /// Keep executable role demands in independent namespace records.
+    pub(crate) fn for_namespace() -> Self {
+        Self {
+            separate_evaluator_demands: true,
+            ..Self::default()
+        }
+    }
+
+    /// Keep a callable locally available until its checked destination changes or its value is dropped.
+    pub(crate) fn observe<'a>(
+        &mut self,
+        owner: &Body,
+        statement: &Statement,
+        position: usize,
+        branches: &[ClosureBranch],
+        declaration: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
+    ) {
+        if let Some(item) = crate::callable_item_declarations::checked_named_item(owner, statement, position, branches)
+        {
+            self.items.push(item);
+        }
+        if self.scope != branches {
+            self.live.clear();
+            self.scope.clear();
+            self.scope.extend_from_slice(branches);
+        }
+        match &statement.kind {
+            StatementKind::Assign { place, rvalue } => {
+                let moved = match rvalue {
+                    Rvalue::Use(Operand::Place(read)) if read.fact == OwnershipFact::Move => whole_slot(&read.place)
+                        .and_then(|source| {
+                            self.live
+                                .remove(&source)
+                                .or_else(|| self.dominating.get(&source).copied())
+                        }),
+                    _ => None,
+                };
+                if let Some(local) = place.local_id() {
+                    self.live.remove(&local.index());
+                    self.dominating.remove(&local.index());
+                }
+                if let Some(closure) = project(owner, statement, position, branches, self.separate_evaluator_demands) {
+                    let source = if branches.is_empty() {
+                        CallableArgumentSource::Closure(position)
+                    } else {
+                        CallableArgumentSource::ScopedClosure(self.closures.len())
+                    };
+                    self.live.insert(closure.destination, source);
+                    if branches.is_empty() {
+                        self.dominating.insert(closure.destination, source);
+                    }
+                    self.closures.push(closure);
+                } else if let Some((destination, source)) = whole_slot(place).zip(moved) {
+                    self.live.insert(destination, source);
+                    if branches.is_empty() {
+                        self.dominating.insert(destination, source);
+                    }
+                }
+            }
+            StatementKind::Call {
+                destination,
+                callee,
+                args,
+                ..
+            } => {
+                if let Callee::Function(CallableTarget::Named(target)) = callee {
+                    self.checked_call(
+                        owner,
+                        target,
+                        args,
+                        (position, statement.span.start, branches),
+                        declaration,
+                    );
+                }
+                if let Some(local) = destination.as_ref().and_then(|place| place.local_id()) {
+                    self.live.remove(&local.index());
+                    self.dominating.remove(&local.index());
+                }
+                for argument in args {
+                    use incan_semantics_core::body_ir::ArgumentElement;
+                    let operand = match argument {
+                        ArgumentElement::Spread(spread) => Some(&spread.source),
+                        value => value.as_one(),
+                    };
+                    if let Some(Operand::Place(read)) = operand
+                        && read.fact == OwnershipFact::MutBorrow
+                        && let Some(local) = read.place.local_id()
+                    {
+                        self.dominating.remove(&local.index());
+                    }
+                }
+            }
+            StatementKind::Drop { local } => {
+                self.live.remove(&local.index());
+            }
+            StatementKind::Expr { .. } => {}
+            _ => self.live.clear(),
+        }
+    }
+
+    /// Record the written callable argument and the call site's path before either native helper is emitted.
+    fn checked_call<'a>(
+        &mut self,
+        owner: &Body,
+        target: &incan_semantics_core::body_ir::NamedCallableTarget,
+        arguments: &[incan_semantics_core::body_ir::ArgumentElement],
+        (statement, start, branches): (usize, usize, &[ClosureBranch]),
+        declaration: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
+    ) {
+        let Some(identity) = &target.canonical else { return };
+        let rust = matches!(identity.origin, incan_semantics_core::SymbolOrigin::RustCrate(_));
+        if target.builtin.is_some() || has_defaulted_slots(&target.binding) || !rust && target.receiver_type.is_some() {
+            return;
+        }
+        let binding = target.binding.slot_arguments();
+        if !(binding.is_some_and(|slots| arguments.len() == slots.len()) || rust && binding.is_none()) {
+            return;
+        }
+        let declared = std::cell::OnceCell::new();
+        for (index, element) in arguments.iter().enumerate() {
+            let slot = binding.map_or(index, |slots| slots[index].slot);
+            let Some(Operand::Place(read)) = element.as_one() else {
+                continue;
+            };
+            let Some(local) = read.place.local_id().map(|local| local.index()) else {
+                continue;
+            };
+            let (source, fields) = if read.place.projection.is_empty() {
+                let Some(source) = self.argument_source(owner, local, rust) else {
+                    continue;
+                };
+                (source, Vec::new())
+            } else {
+                let Some(body) = declared.get_or_init(|| declaration(identity)) else {
+                    continue;
+                };
+                let Some(param) = body.params.get(slot) else {
+                    continue;
+                };
+                let ty = match &param.ty {
+                    IncanType::TypeVar(binder) => body
+                        .type_parameters
+                        .iter()
+                        .position(|name| name == binder)
+                        .and_then(|position| target.type_args.get(position))
+                        .unwrap_or(&param.ty),
+                    ty => ty,
+                };
+                if !matches!(ty.callable_view_signature(), IncanType::Function { .. }) {
+                    continue;
+                }
+                let projection = &read.place.projection;
+                let prefix = projection.strip_prefix(&[PlaceElem::Deref]).unwrap_or(projection);
+                let Some(fields) = crate::frame_collection_uses::checked_collection_fields_in(prefix) else {
+                    continue;
+                };
+                if fields.is_empty() {
+                    continue;
+                }
+                (CallableArgumentSource::Local(local), fields)
+            };
+            self.arguments.push(CallableArgumentFacts {
+                branches: branches.to_vec(),
+                statement,
+                start,
+                target: identity.clone(),
+                slot,
+                source,
+                fields,
+            });
+        }
+    }
+
+    /// Lend a live closure or its dominating binding across a branch that cannot replace the stored item.
+    fn argument_source(&self, owner: &Body, local: usize, rust: bool) -> Option<CallableArgumentSource> {
+        if let Some(&source) = self.live.get(&local).or_else(|| self.dominating.get(&local)) {
+            return Some(source);
+        }
+        let binding = owner.locals.get(local)?;
+        if !matches!(binding.ty.callable_view_signature(), IncanType::Function { .. }) {
+            return None;
+        }
+        if rust && binding.origin == LocalOrigin::Temporary {
+            // A temporary from a native expression is not automatically a concrete function pointer.
+            return None;
+        }
+        Some(CallableArgumentSource::Local(local))
+    }
+}
+
+/// Capture the stable helper site and the binding storage. Neither evaluator statements nor operands escape.
+fn project(
+    owner: &Body,
+    statement: &Statement,
+    position: usize,
+    branches: &[ClosureBranch],
+    separate_evaluator_demands: bool,
+) -> Option<ClosureFrameFacts> {
+    let StatementKind::Assign {
+        place,
+        rvalue: Rvalue::Closure {
+            params,
+            captured_operands,
+            body,
+        },
+    } = &statement.kind
+    else {
+        return None;
+    };
+    let destination = place.local_id()?.index();
+    let local = owner.locals.get(destination)?;
+    if !branches.is_empty() && local.origin != LocalOrigin::Temporary
+        || !place.projection.is_empty()
+        || body.function_item
+        || body.original_callable.is_some()
+        || body
+            .native_storage
+            .as_ref()
+            .is_some_and(|storage| !storage.move_capture)
+        || captured_operands.len() != body.capture_locals.len()
+    {
+        return None;
+    }
+    let mut capture_sources = Vec::new();
+    for (position, (operand, local)) in captured_operands.iter().zip(&body.capture_locals).enumerate() {
+        let binding = owner.locals.get(local.index())?;
+        let scalar = match &binding.ty {
+            IncanType::Primitive(ty) if *ty != IncanPrimitiveType::Str => scalar_capture(&primitive_type(ty).ok()?),
+            _ => false,
+        };
+        let Operand::Place(read) = operand else {
+            // A literal already has the binding's value carrier.
+            if scalar || binding.ty == IncanType::Primitive(IncanPrimitiveType::Str) {
+                continue;
+            }
+            return None;
+        };
+        let access = ClosureCaptureAccess::from_ownership(read.fact)?;
+        if scalar
+            && matches!(access, ClosureCaptureAccess::Copy | ClosureCaptureAccess::Move)
+            && read.place.local_id().is_some()
+            && read.place.projection.iter().all(|step| {
+                matches!(
+                    step,
+                    incan_semantics_core::body_ir::PlaceElem::Deref
+                        | incan_semantics_core::body_ir::PlaceElem::Field { .. }
+                )
+            })
+        {
+            // A scalar place read carries no native allocation or copy effect.
+            continue;
+        }
+        let source = read.place.local_id()?.index();
+        let projection = &read.place.projection;
+        let (dereference, fields) = if projection.is_empty() {
+            (false, Vec::new())
+        } else {
+            if !matches!(access, ClosureCaptureAccess::Shared | ClosureCaptureAccess::Exclusive) {
+                return None;
+            }
+            let referent = projection.strip_prefix(&[PlaceElem::Deref]);
+            let fields = crate::frame_collection_uses::checked_collection_fields_in(referent.unwrap_or(projection))?;
+            (referent.is_some(), fields)
+        };
+        capture_sources.push(ClosureCaptureSource {
+            position,
+            source,
+            access,
+            dereference,
+            fields,
+        });
+    }
+    let closure = ClosureFrameFacts {
+        branches: branches.to_vec(),
+        statement: position,
+        start: statement.span.start,
+        destination,
+        captures: body.capture_locals.iter().map(|local| local.index()).collect(),
+        shared_text: Vec::new(),
+        capture_sources,
+        defaults: default_flags(params),
+        consumes: body.consumes_environment,
+        send: body.native_storage.as_ref().is_some_and(|storage| storage.send),
+        sync: body.native_storage.as_ref().is_some_and(|storage| storage.sync),
+        formats: if separate_evaluator_demands {
+            Vec::new()
+        } else {
+            crate::nominal_frames::closure_format_uses(owner, &body.stmts)
+        },
+    };
+    Some(closure)
+}

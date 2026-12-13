@@ -65,12 +65,12 @@ pub fn checked_owner_arguments(
 }
 
 /// Validate one exact source hook before closing its existing frame; never choose a body by conventional name.
-pub fn selected_deserialize_hook(
-    module: &BodyIrModule,
+pub fn selected_deserialize_hook<'a>(
+    module: &'a BodyIrModule,
     declaration: &NominalDeclaration,
     arguments: &[IncanType],
     recorded: &crate::RecordedLayouts,
-) -> Result<(Body, Body), String> {
+) -> Result<(&'a Body, Body), String> {
     let NewtypeDeserialize::Checked(hook) = &declaration.newtype_deserialize else {
         return Err("unsupported Body IR checked Deserialize without selected hook".into());
     };
@@ -98,7 +98,7 @@ pub fn selected_deserialize_hook(
     }
     let closed = instantiate(body, arguments, &[])?;
     require_closed_hook(&closed, recorded.is_generator(body)?)?;
-    Ok((body.clone(), closed))
+    Ok((body, closed))
 }
 
 /// Check that the hook Body carries the hook identity's name and declaration span and the owner's type parameters.

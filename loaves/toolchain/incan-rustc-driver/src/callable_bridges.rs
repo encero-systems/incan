@@ -3,13 +3,14 @@
 use crate::ast_build::{expression, ident, local, path_ty, self_value};
 use crate::error::PlanError;
 use crate::native_callable_traits::{Access, borrow_receiver, implementation};
-use crate::plan::{ModelDeclaration, Plan, PlanType};
+use crate::native_declarations::DeclarationInputs;
+use crate::plan::{ModelDeclaration, PlanType};
 use rustc_ast as ast;
 use rustc_span::Span;
 use thin_vec::thin_vec;
 
-/// Validate the source function and return the exclusive access required by its receiver.
-fn validate(plan: &Plan, owner: usize, model: &ModelDeclaration) -> Result<bool, PlanError> {
+/// Validate the selected source function and return the exclusive access required by its receiver.
+fn validate(plan: &DeclarationInputs<'_>, owner: usize, model: &ModelDeclaration) -> Result<bool, PlanError> {
     let refused = || PlanError::Invalid {
         function: model.name.clone(),
         reason: "unsupported native callable bridge ABI".into(),
@@ -21,11 +22,7 @@ fn validate(plan: &Plan, owner: usize, model: &ModelDeclaration) -> Result<bool,
     if !model.library_item.is_empty() {
         return Err(refused());
     }
-    let mut candidates = plan
-        .functions
-        .iter()
-        .filter(|function| function.name == model.callable_method);
-    let Some(function) = candidates.next() else {
+    let Some((function, true)) = plan.function_with_uniqueness(&model.callable_method) else {
         return Err(refused());
     };
     let mutable = match function.parameters.first().map(|receiver| &receiver.ty) {
@@ -33,13 +30,12 @@ fn validate(plan: &Plan, owner: usize, model: &ModelDeclaration) -> Result<bool,
         Some(PlanType::ModelMutRef(index, name)) if *index == owner && name == &model.name => true,
         _ => return Err(refused()),
     };
-    if candidates.next().is_some()
-        || function.parameters.len() != model.callable_signature.len()
+    if function.parameters.len() != model.callable_signature.len()
         || !function.parameters[1..]
             .iter()
             .map(|parameter| &parameter.ty)
             .eq(inputs)
-        || &function.return_type != output
+        || function.return_type != output
     {
         return Err(refused());
     }
@@ -47,7 +43,7 @@ fn validate(plan: &Plan, owner: usize, model: &ModelDeclaration) -> Result<bool,
 }
 
 /// Declare the exact native trait for the source layout; its behavior remains in the selected Incan function.
-pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
+pub(crate) fn items(plan: &DeclarationInputs<'_>, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut result = Vec::new();
     for (owner, model) in plan.models.iter().enumerate() {
         if model.callable_method.is_empty() && model.callable_signature.is_empty() {
