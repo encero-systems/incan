@@ -16,6 +16,9 @@ pub def invocation_facts(arguments: list[str], project: Path, directory: Path) -
     mut previous = ""
     for argument in arguments:
         # 1. Locations select files whose identities are already separate inputs.
+        if argument.startswith("-Lnative="):
+            previous = ""
+            continue
         if previous in ["--out-dir", "-o", "-L", "--sysroot"]:
             previous = ""
             continue

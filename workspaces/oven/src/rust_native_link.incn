@@ -1,0 +1,102 @@
+"""Local Rust libraries may link named, prebuilt native inputs in their Loaf."""
+
+from rust::std::env::consts import OS
+from std.fs import Path
+from std.toml import TomlValue
+from manifest_errors import IntakeError, IntakeErrorKind
+from manifest_fields import allowed, refusal, required, table
+from target_selection import cross_target
+from pub::incan_platform.error_text import io_result
+
+
+pub model NativeLink:
+    """A rustc link kind and its portable library name."""
+
+    pub kind: str
+    pub name: str
+
+    pub def filename(self) -> str:
+        """Resolve the target-native filename for this declaration."""
+        if self.kind == "static":
+            return f"lib{self.name}.a"
+        if OS == "macos":
+            return f"lib{self.name}.dylib"
+        return f"lib{self.name}.so"
+
+
+pub def read_native_links(value: TomlValue, manifest: str) -> Result[list[NativeLink], IntakeError]:
+    """Read ordered authored link declarations and refuse ambiguous aliases before filesystem lookup."""
+    field = ["rust", "link"]
+    entries = value.as_array().map_err((error) => refusal(manifest, field, IntakeErrorKind.Invalid, error.message()))?
+    mut links: list[NativeLink] = []
+    mut names: set[str] = set()
+    for index in range(len(entries)):
+        place = field + [str(index)]
+        entry = table(entries[index], manifest, place)?
+        allowed(entry, ["kind", "name"], manifest, place)?
+        kind = required(entry, "kind", manifest, place + ["kind"])?
+        if kind not in ["static", "dylib"]:
+            detail = f"unsupported native link kind `{kind}`. Expected static or dylib"
+            return Err(refusal(manifest, place + ["kind"], IntakeErrorKind.Unsupported, detail))
+        name = required(entry, "name", manifest, place + ["name"])?
+        if not native_alias(name) or name in names:
+            detail = f"native link name `{name}` must be a unique portable library name"
+            return Err(refusal(manifest, place + ["name"], IntakeErrorKind.Invalid, detail))
+        names.add(name)
+        links.append(NativeLink(kind=kind, name=name))
+    return Ok(links)
+
+
+pub def native_alias(name: str) -> bool:
+    """Allow one compiler-visible library name without paths, extensions or flag syntax."""
+    if name == "":
+        return false
+    for character in name:
+        if character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-":
+            return false
+    return true
+
+
+pub def native_link_arguments(root: Path, crate_type: str, links: list[NativeLink]) -> Result[list[str], str]:
+    """Select prebuilt files from the Loaf's native directory and frame their exact link names."""
+    if len(links) == 0:
+        return Ok([])
+    manifest = root.joinpath("loaf.toml").0
+    if OS not in ["macos", "linux"] or cross_target() != "":
+        return Err(f"{manifest}: rust.link requires a native macOS or Linux target")
+    if crate_type in ["", "incan"]:
+        return Err(f"{manifest}: rust.link requires a Rust library crate")
+    directory = io_result(root.resolve())?.joinpath("native")
+    if directory.is_symlink() or not directory.is_dir():
+        return Err(f"{manifest}: rust.link requires a physical native directory in the Loaf")
+    mut arguments = ["-Lnative=" + directory.0]
+    for link in links:
+        if link.kind == "dylib" and crate_type not in ["cdylib", "dylib", "proc-macro"]:
+            return Err(f"{manifest}: rust.link dylib requires a final Rust dynamic library")
+        input = directory.joinpath(link.filename())
+        if input.is_symlink() or not input.is_file():
+            return Err(f"{manifest}: rust.link needs the physical file native/{input.name()}")
+        for suffix in [".a", ".dylib", ".so", ".tbd"]:
+            candidate = directory.joinpath(f"lib{link.name}{suffix}")
+            if candidate.0 != input.0 and (candidate.exists() or candidate.is_symlink()):
+                return Err(f"{manifest}: rust.link name `{link.name}` is ambiguous in native")
+        arguments.append(f"-l{link.kind}={link.name}")
+    return Ok(arguments)
+
+
+pub def native_link_files(arguments: list[str]) -> list[str]:
+    """Recover the declared prebuilt inputs, distinct from publisher and toolchain search flags."""
+    mut inputs: list[str] = []
+    for index in range(len(arguments)):
+        argument = arguments[index]
+        if not argument.startswith("-Lnative="):
+            continue
+        directory = Path(argument[len("-Lnative="):])
+        for flag in arguments[index + 1:]:
+            if not (flag.startswith("-lstatic=") or flag.startswith("-ldylib=")):
+                break
+            fields = flag[2:].split("=")
+            link = NativeLink(kind=fields[0], name=fields[1])
+            inputs.append(directory.joinpath(link.filename()).0)
+        break
+    return inputs
