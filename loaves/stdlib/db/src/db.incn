@@ -6,7 +6,7 @@ from pub::incan_platform.ipc import session_id
 from pub::incan_platform.store import (
     EXPECT_ABSENT, EXPECT_ANY, HOME_VIEW, BindingLookup, Lookup, PresentBinding, Snapshot as StoreSnapshot,
     begin_compared, check_format, commit_strict,
-    lookup, lookup_binding, lookup_binding_metadata, snapshot as snapshot_store, store_identity,
+    locate_value, lookup, lookup_binding, lookup_binding_metadata, read_frame, snapshot as snapshot_store, store_identity,
 )
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write
 from pub::incan_platform.store.collection import collect_layouts, inspect_history
@@ -40,8 +40,10 @@ from crate.schema import check_descriptor, descriptor_bytes
 from crate.spool import policy as spool_policy
 from crate.outcomes import resolve as resolve_commit
 pub from crate.outcomes import CommitOutcome, CommitTicket, ReadTrace
-from crate.sequences import Scan, scan as scan_records
+from crate.sequences import BinaryScan, Scan, scan as scan_records, scan_binary
 pub from crate.sequences import Table
+from crate.projections import BinarySelector
+pub from crate.projections import BinaryBuffer, ProjectedBytes
 
 
 const FORMAT_NAME: str = "DB_FORMAT"
@@ -527,6 +529,39 @@ pub model Snapshot:
         selected = self.selected("scan")?
         self.admit_family(selected, family)?
         return Ok(scan_records[T](selected, record_prefix(family.namespace()), self.compatibility))
+
+    pub def project_bytes[T with (Reconstruct, Walk)](
+        self, family: Family[T], record: RecordId[T], field: str,
+    ) -> Result[Option[ProjectedBytes], DbError]:
+        """Acquire the mapped byte payload of one checked field in a live record."""
+        selected = self.selected("project bytes")?
+        key = checked_key(self.identity, family, record, "project bytes")?
+        self.admit_family(selected, family)?
+        mut budget = operation_budget().map_err((error) => codec_error("project bytes", key, error))?
+        selector = BinarySelector.resolve(family.shape(), field, budget).map_err(
+            (error) => codec_error("project bytes", field, error),
+        )?
+        location = match locate_value(selected, key).map_err((error) => store_error("project bytes", error))?:
+            Some(found) => found
+            None => return Ok(None)
+        match read_frame(selected.root, key, location).map_err((error) => store_error("project bytes", error))?:
+            Lookup.Found(row) =>
+                projected = selector.read(selected, row.view, record.identity(), hexlify(location.digest), budget)
+                return projected.map((value) => Some(value)).map_err((error) => codec_error("project bytes", key, error))
+            _ => return Err(failure(DbFailure.Corruption, "project bytes", key))
+
+    pub def scan_bytes[T with (Reconstruct, Walk)](
+        self, family: Family[T], field: str,
+    ) -> Result[RecordSet[ProjectedBytes, BinaryScan], DbError]:
+        """Acquire an independently retained scan of one checked binary field."""
+        selected = self.selected("scan bytes")?
+        check_store(self.identity, family.store_identity(), "scan bytes", family.name())?
+        self.admit_family(selected, family)?
+        mut budget = operation_budget().map_err((error) => codec_error("scan bytes", field, error))?
+        selector = BinarySelector.resolve(family.shape(), field, budget).map_err(
+            (error) => codec_error("scan bytes", field, error),
+        )?
+        return Ok(scan_binary(selected, record_prefix(family.namespace()), selector))
 
     pub def grant[T with (Reconstruct, Walk)](
         self, family: Family[T], record: RecordId[T], mut budget: Budget,

@@ -1,0 +1,102 @@
+# behavior: Binary projections retain live borrowed bytes through spooling and release of the original selection
+# fresh-project:
+# cli-commands:
+#   run src/main.incn
+# expect-stdout:
+#   projected buffers retained
+
+from std import db
+from std.data import BatchLimits, DataError, RecordBatch
+
+
+pub model Attachment:
+    pub contents: bytes
+    pub title: str
+
+
+def main() -> Result[None, str]:
+    """Use a retained batch after its source handles have gone out of scope."""
+    batch = retained_batch()?
+    check_batch(batch)
+    println("projected buffers retained")
+    return Ok(None)
+
+
+def check_batch(batch: RecordBatch[db.ProjectedBytes]) -> None:
+    """Check the selected payload range while borrowing the batch item."""
+    assert batch.record_count == 1
+    assert batch.decoded_bytes <= 8192
+    field = batch.records[0]
+    value = field.view()
+    assert field.field_name() == "contents"
+    assert len(field.record_identity()) > 0 and len(field.revision_identity()) == 64
+    assert value.len() == 3 and value.read_u8(0) == Some(65u8)
+    assert value.read_u8(3) is None and value.to_bytes() == b"Ada"
+
+
+def retained_batch() -> Result[RecordBatch[db.ProjectedBytes], str]:
+    """Retain a byte projection through a later write and closure of the originating snapshot and store."""
+    database = db.spooled(32768).map_err(db_error)?
+    mut store = database.acquire().map_err(db_error)?
+    family = store.family[Attachment]("attachments").map_err(db_error)?
+    mut writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    record = writer.insert(family, Attachment(contents=b"Ada", title="original")).map_err(db_error)?
+    mut snapshot = database.read().acquire().map_err(db_error)?
+    point = snapshot.project_bytes(family, record, "contents").map_err(db_error)?
+    projected = match point:
+        Some(value) => value
+        None => return Err("point projection is absent")
+    match snapshot.project_bytes(family, record, "title"):
+        Err(error) => assert error.kind == db.DbFailure.Codec
+        Ok(_) => return Err("a text field entered the binary projection")
+    record_set = snapshot.scan_bytes(family, "contents").map_err(db_error)?
+    mut no_space = record_set.batches(BatchLimits(records=1, bytes=1)).map_err(source_error)?
+    match no_space.__next__():
+        Err(DataError.Limit(_)) => pass
+        _ => return Err("the next encoded row exceeded the limit")
+    mut cursor = record_set.batches(BatchLimits(records=1, bytes=8192)).map_err(source_error)?
+    snapshot.close()
+    large = "spill".join(["abcdefgh" for _ in range(4096)])
+    replacement = Attachment(contents=b"new", title=large)
+    check_spool_usage(store, false, 0).map_err(db_error)?
+    write_through_spill(writer, family, record, projected, replacement).map_err(db_error)?
+    check_spool_usage(store, true, len(large)).map_err(db_error)?
+    writer.close()
+    store.close()
+    match cursor.__next__().map_err(source_error)?:
+        Some(batch) => return Ok(batch)
+        None => return Err("the projected row disappeared")
+
+
+def write_through_spill(
+    mut writer: db.Writer, family: db.Family[Attachment], record: db.RecordId[Attachment],
+    projected: db.ProjectedBytes, replacement: Attachment,
+) -> Result[None, db.DbError]:
+    """Keep the original point borrow live across a proven transition to temporary backing."""
+    data = projected.view()
+    assert data.to_bytes() == b"Ada"
+    _ = writer.put(family, record, replacement)?
+    assert data.to_bytes() == b"Ada"
+    return Ok(None)
+
+
+def check_spool_usage(store: db.Store, expected: bool, minimum: int) -> Result[None, db.DbError]:
+    """Verify the declared placement and its actual backing transition."""
+    match store.spool_usage()?:
+        Some(usage) => assert usage.spilled == expected and usage.temporary_bytes >= minimum
+        None => assert false, "both readers and writers belong to the same spool"
+    return Ok(None)
+
+
+def source_error(error: DataError) -> str:
+    """Expose the record-source refusal."""
+    return error.message()
+
+
+def db_error(error: db.DbError) -> str:
+    """Expose the failing operation and its typed reason."""
+    detail = match error.cause:
+        Some(cause) => cause.message()
+        None => ""
+    return f"{error.operation}: {error.kind.value()} {error.object} {detail}"

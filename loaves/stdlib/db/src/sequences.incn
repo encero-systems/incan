@@ -13,9 +13,11 @@ from std.data import (
 )
 from std.encoding.hex import unhexlify
 from std.primitives.crumb import CrumbError, operation_budget
+from std.primitives.hex import hexlify
 from std.primitives.crumb.typed_schema import RowCompatibility
 from std.primitives.crumb.typed_value import decode_view
 from std.primitives.reflection import Reconstruct, Walk
+from crate.projections import BinarySelector, ProjectedBytes
 
 
 pub def scan[T with (Reconstruct, Walk)](
@@ -70,6 +72,64 @@ pub class Scan[T with (Reconstruct, Walk)] with RecordSource[T]:
         self.examined = 0
         self.pending = None
         return Ok(SourceStep(status=SourceStatus.Item, value=Some(value), examined=examined, bytes=size))
+
+
+pub def scan_binary(view: StoreSnapshot, prefix: str, selector: BinarySelector) -> RecordSet[ProjectedBytes, BinaryScan]:
+    """Build a bounded scan yielding independently retained binary fields."""
+    state = BinaryScan.open(view, prefix, selector)
+    return RecordSet.from_source(state, SourceCapabilities(replayable=true, order="record-id"))
+
+
+pub class BinaryScan with RecordSource[ProjectedBytes]:
+    """Traverse one binary field across an immutable family selection."""
+
+    selection: StoreSnapshot
+    prefix: str
+    selector: BinarySelector
+    cursor: IndexCursor
+    pending: Option[Entry] = None
+    ordinal: int = 0
+
+    @staticmethod
+    pub def open(selection: StoreSnapshot, prefix: str, selector: BinarySelector) -> Self:
+        """Open an independent source without reading any row contents."""
+        return BinaryScan(
+            selection=selection, prefix=prefix, selector=selector,
+            cursor=IndexCursor.open(selection.root, selection.index, prefix),
+        )
+
+    def replay(self) -> Result[Self, DataError]:
+        """Reopen the same retained selection at its first record."""
+        return Ok(BinaryScan.open(self.selection, self.prefix, self.selector))
+
+    def pull(mut self, remaining: int) -> Result[SourceStep[ProjectedBytes], DataError]:
+        """Check the encoded row's cost before admitting the selected field."""
+        if self.pending is None:
+            self.pending = next_live(self.cursor)?
+        match self.pending:
+            None => return Ok(SourceStep(status=SourceStatus.End))
+            Some(entry) =>
+                size = payload_bytes(entry)
+                if size > remaining:
+                    return Ok(SourceStep(status=SourceStatus.NeedsBytes))
+                self.ordinal += 1
+                projected = self.project(entry)?
+                self.pending = None
+                return Ok(SourceStep(status=SourceStatus.Item, value=Some(projected), bytes=size, examined=1))
+
+    def project(self, entry: Entry) -> Result[ProjectedBytes, DataError]:
+        """Return an immutable field backed by the row's checked mapping and the selected lease."""
+        location = match live(entry):
+            Some(found) => found
+            None => return Err(operation_failure("db.corruption", "project", entry.key, "live frame unavailable"))
+        row = match read_frame(self.selection.root, entry.key, location).map_err(store_error)?:
+            Lookup.Found(found) => found
+            _ => return Err(operation_failure("db.corruption", "project", entry.key, "live frame unavailable"))
+        record = record_identity(entry.key, self.prefix)?
+        mut budget = operation_budget().map_err((error) => record_error(self.ordinal, entry.key, error))?
+        return self.selector.read(self.selection, row.view, record, hexlify(location.digest), budget).map_err(
+            (error) => record_error(self.ordinal, entry.key, error),
+        )
 
 
 model TableBinding:
