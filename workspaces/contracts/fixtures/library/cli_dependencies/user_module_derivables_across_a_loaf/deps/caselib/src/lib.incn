@@ -1,1 +1,11 @@
 """A Loaf whose modules list derivable traits by their own spellings: declared traits, private import aliases of a standard trait and of a sibling trait, and aliases of a sibling's re-exports."""
+
+__derives__ = [RootLabel]
+
+
+pub trait RootLabel:
+    """Provide the root Loaf's derivable label."""
+
+    def root_label(self) -> str:
+        """Read the default label from the root Loaf."""
+        return "root"
