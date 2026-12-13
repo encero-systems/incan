@@ -243,6 +243,7 @@ pub const STDLIB_NAMESPACES: &[StdlibNamespace] = &[
             "prelude",
             super::CAPABILITIES_MODULE,
             "providers",
+            "receipts",
             "host",
             "host.clock",
             "host.env",
