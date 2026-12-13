@@ -7,6 +7,7 @@ use crate::symbols::{ResolvedType, canonical_builtin_member_identity};
 use crate::typechecker::helpers::collection_type_id;
 use crate::typechecker::type_info::BodyIrEmptyCollectionRequirement;
 use incan_lang::lang::builtins::{BuiltinFnId, BuiltinMethodId};
+use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::surface::string_methods::StringMethodId;
 use incan_lang::lang::types::collections::CollectionTypeId;
 
@@ -58,7 +59,7 @@ impl TypeChecker {
             .insert(identity, candidate);
     }
 
-    /// Keep writes that select the ordinary list append operation, and authorize checked length and join reads.
+    /// Keep checked list appends and dictionary inserts, and authorize checked length and join reads.
     /// Captures and aliases give no additional permissions for the initializer's own lexical representation.
     pub(in crate::typechecker::check_expr) fn retain_body_ir_empty_collection_use(
         &mut self,
@@ -94,6 +95,20 @@ impl TypeChecker {
         let Expr::MethodCall(receiver, _, type_args, arguments) = &expression.node else {
             return;
         };
+        if type_args.is_empty()
+            && self.type_info.resolved_builtin_method_call(expression.span)
+                == Some(BuiltinMethodId::Dict(DictMethodId::Insert))
+            && let [CallArg::Positional(key), CallArg::Positional(value)] = arguments.as_slice()
+        {
+            if let (Some(key_ty), Some(value_ty)) = (
+                self.body_ir_checked_value_type(key.span).cloned(),
+                self.body_ir_checked_value_type(value.span).cloned(),
+            ) {
+                self.retain_body_ir_empty_dict_entry(receiver, key, &key_ty, &value_ty);
+                self.allow_body_ir_empty_collection_read(receiver);
+            }
+            return;
+        }
         let is_append = type_args.is_empty()
             && self.type_info.resolved_identity(expression.span)
                 == Some(&canonical_builtin_member_identity("List", "append"));
@@ -101,7 +116,7 @@ impl TypeChecker {
             [CallArg::Positional(value)] if is_append => self.body_ir_checked_value_type(value.span).cloned(),
             _ => None,
         };
-        let actual = actual.filter(|ty| self.body_ir_requirement_is_closed(ty) && !matches!(ty, ResolvedType::Never));
+        let actual = actual.filter(|ty| self.empty_collection_argument_is_determined(ty));
         if let Some(candidate) = self.empty_collection_receiver(receiver)
             && collection_type_id(&candidate.collection_name) == Some(CollectionTypeId::List)
         {
@@ -134,7 +149,7 @@ impl TypeChecker {
         }
     }
 
-    /// A successful indexed dict write establishes a closed key and value through the same initializer contract.
+    /// An admitted dictionary write establishes the key and value through the same initializer contract.
     /// The key must meet the ordinary literal key requirements before that contract can be used by later reads.
     pub(in crate::typechecker) fn retain_body_ir_empty_dict_entry(
         &mut self,
@@ -146,7 +161,7 @@ impl TypeChecker {
         if self.closure_depth != 0
             || [key, value]
                 .into_iter()
-                .any(|ty| matches!(ty, ResolvedType::Never) || !self.body_ir_requirement_is_closed(ty))
+                .any(|ty| !self.empty_collection_argument_is_determined(ty))
         {
             return;
         }
@@ -165,6 +180,13 @@ impl TypeChecker {
         {
             candidate.arguments = Some(vec![key.clone(), value.clone()]);
         }
+    }
+
+    /// A concrete value or an active parameter determines storage when its enclosing declaration is instantiated.
+    /// An unknown type has no such declaration, and a diverging write never provides a value.
+    fn empty_collection_argument_is_determined(&self, ty: &ResolvedType) -> bool {
+        !matches!(ty, ResolvedType::Never)
+            && (self.active_type_param_name(ty).is_some() || self.body_ir_requirement_is_closed(ty))
     }
 
     /// An exact lexical receiver can constrain its own initializer. A projection or an alias of it cannot.

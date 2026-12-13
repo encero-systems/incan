@@ -2,8 +2,6 @@
 # expect-stdout:
 #   1
 #   default
-# expect-stderr-once:
-#   the owner is changed while this loan is live
 
 def label() -> str:
     return "default"

@@ -9,11 +9,19 @@ from compiler_environment_inputs import COMPILER_REQUEST_INPUTS, RUSTC_INPUTS
 
 # The request's scratch directory selection, separate from the resident's own storage.
 pub const STEP_SCRATCH: str = "OVEN_TEST_SCRATCH"
+pub const TEST_EXECUTION_ROOT: str = "OVEN_TEST_EXECUTION_ROOT"
+
+# Git's configuration selection belongs to the calling invocation.
+pub const GIT_CONFIG_INPUTS = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
+
+# The caller's executable search path, also observed by GCC when looking up its own helpers.
+const EXECUTABLE_SEARCH_PATH: str = "PATH"
 
 # Values Oven itself reads while settling an Incan request. Native Rust preparation additionally gets the byte
 # environment exchange because code and procedural macros can read arbitrary names.
 const OVEN_INPUTS = [
-    STEP_SCRATCH, "TMPDIR", "TMP", "TEMP", "PATH", "HOME", "INCAN_JOBS", "INCAN_STDLIB",
+    STEP_SCRATCH, TEST_EXECUTION_ROOT, "TMPDIR", "TMP", "TEMP", EXECUTABLE_SEARCH_PATH, "HOME",
+    "INCAN_JOBS", "INCAN_STDLIB",
     "INCAN_TARGET", "INCAN_TOOLCHAIN_HOST",
     "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
     "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET",
@@ -57,6 +65,18 @@ model RequestEnvironment:
                 entry = entries[index]
                 command.env(OsString.from_vec(entry.name), OsString.from_vec(entry.value))
 
+    def apply_search_path(self, mut command: BorrowedMut[Command]) -> None:
+        """Restore the selected executable search path, preserving unset and non-Unicode values."""
+        let context: Borrowed[Option[list[EnvironmentEntry]]] = self.entries
+        if let Some(entries) = context:
+            name = str(EXECUTABLE_SEARCH_PATH)
+            key = name.encode("utf-8")
+            for entry in entries:
+                if entry.name == key:
+                    command.env(name, OsString.from_vec(entry.value))
+                    return
+            command.env_remove(name)
+
     pub def value(self, name: str) -> Result[Option[str], str]:
         """Read one name from this invocation, distinguishing unset, empty and invalid Unicode."""
         let context: Borrowed[Option[list[EnvironmentEntry]]] = self.entries
@@ -87,7 +107,7 @@ pub def caller_environment() -> list[EnvironmentEntry]:
 pub def oven_environment() -> list[EnvironmentEntry]:
     """Capture the small Oven selection with Submit, without an extra exchange on an Incan-only edit."""
     mut entries: list[EnvironmentEntry] = []
-    for names in [OVEN_INPUTS, RUSTC_INPUTS, COMPILER_REQUEST_INPUTS]:
+    for names in [OVEN_INPUTS, RUSTC_INPUTS, COMPILER_REQUEST_INPUTS, GIT_CONFIG_INPUTS]:
         for selected in names:
             name = str(selected)
             if let Some(value) = var_os(name):
@@ -135,6 +155,11 @@ pub def rust_environment(mut command: BorrowedMut[Command]) -> None:
     REQUEST.apply(command)
 
 
+pub def c_tool_search_path(mut command: BorrowedMut[Command]) -> None:
+    """Run a host C tool with the invocation's executable search path."""
+    REQUEST.apply_search_path(command)
+
+
 pub def environment_value(name: str) -> Result[Option[str], str]:
     """Read the caller's value, distinguishing unset, empty and invalid Unicode."""
     return REQUEST.value(name)
@@ -143,3 +168,13 @@ pub def environment_value(name: str) -> Result[Option[str], str]:
 pub def get_or(name: str, default: str) -> str:
     """Read an optional text setting with the foreground command's default behavior."""
     return environment_value(name).unwrap_or(None).unwrap_or(default)
+
+
+pub def seed_driver_selected() -> bool:
+    """
+    Whether a release still selects the driver its seed installed; the release names that seed's home while it does.
+
+    The 0.6.0-dev.14 seed's driver predates parts of what this Oven sends a driver, so the callers that ask keep the
+    form dev.14 reads while it is selected. From dev.16 on, once the dev.15 bundle is the seed, this question goes.
+    """
+    return get_or("SELFBUILD_SEED_DRIVER_HOME", "") != ""

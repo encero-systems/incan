@@ -48,6 +48,16 @@ impl NominalReference {
             name: String::new(),
         }
     }
+
+    /// Check that the selected declaration binds this operation's table position and any native name it uses.
+    ///
+    /// Position-only operations, such as a field metadata query, use the same declaration when its binding also
+    /// carries the native name from the current unit's table.
+    pub fn is_bound_by(&self, selected: &Self) -> bool {
+        self.kind == selected.kind
+            && self.index == selected.index
+            && (self.name.is_empty() || self.name == selected.name)
+    }
 }
 
 /// A declaration a product names: its table kind, stable index-free identity and checked-meaning digest.

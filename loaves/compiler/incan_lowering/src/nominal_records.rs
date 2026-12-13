@@ -578,6 +578,8 @@ pub fn retain_named_scalar(
 }
 
 /// Combine an admitted declaration identity with its closed specialization and complete checked version.
+/// Sysroot items are named by their checked path in the pinned compiler's producer profile. Other Rust items
+/// are named by their selected provider definition so a public re-export cannot change their identity.
 fn declaration_nominal(
     recorded: &RecordedLayouts,
     kind: NominalKind,
@@ -593,11 +595,15 @@ fn declaration_nominal(
         return unnamed;
     };
     let identity = match &canonical.origin {
-        SymbolOrigin::RustCrate(path) => recorded
-            .dependencies
-            .as_ref()
-            .and_then(|source| source.definition(&path.join("::")))
-            .and_then(|(library, key)| semantic_digest(&("rust", library, key.kind.name(), key.identity)).ok()),
+        SymbolOrigin::RustCrate(path)
+            if !matches!(path.first().map(String::as_str), Some("std" | "core" | "alloc")) =>
+        {
+            recorded
+                .dependencies
+                .as_ref()
+                .and_then(|source| source.definition(&path.join("::")))
+                .and_then(|(library, key)| semantic_digest(&("rust", library, key.kind.name(), key.identity)).ok())
+        }
         _ => StableDeclarationId::from_canonical(canonical, None, None).map(|stable| stable.render_compact()),
     };
     let Some(identity) = identity else { return unnamed };

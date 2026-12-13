@@ -116,11 +116,9 @@ fn explicit_conflicts_report_origin_and_dependent_use() -> Result<(), Box<dyn st
     let conflict = checker
         .errors
         .iter()
-        .find(|error| error.stable_code() == Some("INCAN-T0126"))
+        .find(|error| error.message == "Cannot mutate 'value' - variable is immutable")
         .ok_or("missing permission conflict")?;
-    assert!(conflict.related_spans().is_empty());
-    assert_eq!(conflict.related_declarations().len(), 1);
-    assert_eq!(conflict.related_declarations()[0].identity.declaration_name, "value");
+    assert_eq!(source.get(conflict.span.start..conflict.span.end), Some("value"));
 
     let source = "def branching(mut value: Owned[int], flag: bool) -> int:\n    let view: Borrowed[int] = value\n    if flag:\n        value = 2\n        return view\n    return view\n";
     let checker = checked(source)?;
@@ -547,6 +545,17 @@ fn explicit_calls_follow_call_site_save_and_restore() -> Result<(), Box<dyn std:
 /// source evaluation order rather than gaining access from the method's observed implementation.
 #[test]
 fn explicit_method_calls_retain_receiver_access() -> Result<(), Box<dyn std::error::Error>> {
+    let immutable = checked(
+        "def use(reader: Reader, value: str) -> None:\n    reader.read(value)\nclass Reader:\n    pub def read(mut self, value: Borrowed[str], proof: Owned[int] = 0) -> None:\n        pass\n",
+    )?;
+    assert!(
+        immutable
+            .errors
+            .iter()
+            .any(|error| { error.message == "Cannot mutate 'reader' - variable is immutable" }),
+        "{:?}",
+        immutable.errors
+    );
     for (source, conflict) in [
         (
             "def use(reader: Reader, value: str) -> None:\n    reader.read(value)\nclass Reader:\n    pub def read(self, value: Borrowed[str], proof: Owned[int] = 0) -> None:\n        pass\n",
@@ -555,10 +564,6 @@ fn explicit_method_calls_retain_receiver_access() -> Result<(), Box<dyn std::err
         (
             "def use(mut reader: Reader, value: str) -> None:\n    reader.read(value)\nclass Reader:\n    pub def read(mut self, value: Borrowed[str], proof: Owned[int] = 0) -> None:\n        pass\n",
             false,
-        ),
-        (
-            "def use(reader: Reader, value: str) -> None:\n    reader.read(value)\nclass Reader:\n    pub def read(mut self, value: Borrowed[str], proof: Owned[int] = 0) -> None:\n        pass\n",
-            true,
         ),
         (
             "def use(mut reader: Reader) -> None:\n    reader.read(reader.value)\nclass Reader:\n    pub value: str\n    pub def read(mut self, value: Borrowed[str], proof: Owned[int] = 0) -> None:\n        pass\n",

@@ -3,6 +3,9 @@
 from rust::std::env::consts import OS
 from rust::std::fs import Permissions, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.environ import get_or
 from std.tempfile import TemporaryDirectory
 from oven_tests import PROJECT_RESERVATION_BYTES, selected_builder_bakery
 from release_memory import release_launch_reserve, small_release_host
@@ -31,6 +34,30 @@ from rust_std_dispatch import build_rust_std_dispatch, require_rust_std_dispatch
 
 const BASELINE: str = "behavior/a/a\n"
 const GIB: int = 1073741824
+
+
+def test_relocated_oven_gate_reads_the_assigned_checkout() -> Result[None, str]:
+    """Run the actual gate outside the checkout and require it to reach the assigned checkout's inventory."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    scratch = temporary.path()
+    checkout = scratch.joinpath("checkout")
+    make_directory(checkout.joinpath("scripts"))?
+    write(checkout.joinpath("AGENTS.md"), "")?
+    write(checkout.joinpath("scripts/check_support.incn"), "")?
+
+    source = repository_root()?.joinpath("scripts/oven_tests.incn")
+    binaries = scratch.joinpath("bin")
+    _ = command_text(get_or("INCAN", "incan"), ["build", source.0, binaries.0])?
+    gate = binaries.joinpath("incan_release_scripts")
+
+    mut command = Command.new(gate.0)
+    command.current_dir(checkout.0).arg("unused-oven").arg("evidence")
+    output = command.output().map_err((error) => f"cannot start relocated Oven gate: {error}")?
+    diagnostic = RustString.from_utf8_lossy(output.stderr).into_owned()
+    assert output.status.code().unwrap_or(-1) == 1, diagnostic
+    assert diagnostic == "verify-installation: Oven test sources are absent\n", diagnostic
+    assert checkout.joinpath("evidence/oven-tests").is_dir()
+    return Ok(None)
 
 
 def test_darwin_installed_verification_requires_the_bundled_dispatcher() -> Result[None, str]:
@@ -264,11 +291,14 @@ def test_release_unit_builds_in_installed_verification_ask_the_builder_bakery() 
         run=Path("/evidence/run.x"),
         jobs=2,
         timeout_seconds=600,
+        test_state="/short",
     )
     shared = builder_environment(installation, "/builder/bakery")
     assert shared["INCAN_BAKERY"] == "/builder/bakery"
     assert shared["INCAN_HOME"] == "/installed"
     assert shared["OVEN_ENGINE_BINARY"] == "/installed/bin/incan"
+    assert shared["OVEN_TEST_STATE_ROOT"] == "/short"
+    assert shared["OVEN_TEST_EXECUTION_ROOT"] == "/short"
     own = builder_environment(installation, "")
     assert "INCAN_BAKERY" not in own
     assert len(shared) == len(own) + 1

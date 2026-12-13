@@ -35,7 +35,7 @@ pub from home_paths import bakery
 from pub::incan_platform.trace import Operation
 from jec import begin as begin_work, record as record_work
 from json_fields import required_text
-from observation import file_metadata, trace
+from observation import file_metadata, query_status, trace, verify_watched_payload
 from publication import publish_binary
 from unit_publication import PUBLICATION_SCHEMA, record_path, record_verified_payload
 from storage_admission import extend, release, reserve, tree_bytes
@@ -285,15 +285,18 @@ pub def payload_current(store: Path, file: FactFile) -> bool:
     receipt = verified_receipt(store, file.digest)
     if settled:
         if verified.get(file.digest, "") == stamp:
+            verify_watched_payload(path, stamp)
             return true
         if receipt.read_text("utf-8", "strict").unwrap_or("") == stamp:
             verified[file.digest] = stamp
+            verify_watched_payload(path, stamp)
             return true
     hashing = begin_work()
     intact = payload_intact(store, file.digest)
     record_work(Operation.FileHash, path.0, hashing, file.size)
     if not intact or file_metadata(path) != Ok(Some(observed)):
         return false
+    verify_watched_payload(path, stamp)
     if settled:
         remember_payload(store, file.digest, stamp)
     return true
@@ -479,7 +482,8 @@ pub def prepare_seal(
 def remember_sealed_payload(store: Path, file: Borrowed[FactFile]) -> None:
     """Record the readonly generation just admitted by the payload installer while its preparation lease is live."""
     path = payload_path(store, file.digest)
-    if let Ok(Some(observed)) = file_metadata(path):
+    # This status describes a writer output. A later preparation read observes it through its own checked path.
+    if let Ok(Some(observed)) = query_status(path):
         if observed.is_file() and observed.size == file.size and observed.advances() and observed.settled_for_capture(0):
             remember_payload(store, file.digest, observed.stamp())
 

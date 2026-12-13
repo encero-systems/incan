@@ -595,7 +595,7 @@ impl TypeCheckInfo {
     }
 
     /// A local without an ownership annotation may alias only a returned-view call's result: its loan is that call's
-    /// result loan, keyed by the retained invocation, with the callee's declared access over existing storage.
+    /// result loan, keyed by the retained invocation, with its checked access over existing storage.
     fn validate_view_local(
         &self,
         graph: &flow::Graph,
@@ -606,6 +606,25 @@ impl TypeCheckInfo {
             return Err("local loan has no checked ownership annotation");
         }
         let loan = graph.loans.get(id.0).ok_or("returned view local has no result loan")?;
+        // The builtin's selected method and the graph receiver prove this view. The ordinary-place profile may
+        // discard its prospective callable header after building the graph.
+        if super::builtins::selects_mutable_option_payload(self, loan.span) {
+            let input = graph
+                .invocations
+                .get(&loan.span)
+                .and_then(|invocation| invocation.receiver)
+                .and_then(|receiver| graph.loans.get(receiver.0))
+                .ok_or("mutable Option payload has no checked receiver loan")?;
+            if !matches!(input.source.root, flow::Root::Binding(_))
+                || loan.source != input.source
+                || loan.parent != input.parent
+                || loan.kind != flow::LoanKind::Exclusive
+                || !loan.writable
+            {
+                return Err("mutable Option payload differs from its checked receiver loan");
+            }
+            return Ok(());
+        }
         let call = self
             .protocols
             .explicit_input_calls

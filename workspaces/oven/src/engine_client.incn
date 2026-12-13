@@ -41,6 +41,7 @@ from rust_target import inherited_deployment_configuration
 from home import home
 from home_paths import installation_catalog
 from home_journal import RESUBMISSION_JOURNAL, HomeJournal, home_journal
+from engine_view_names import PROJECT_PREFIX, linked_project_view, project_view_source
 from home_views import selected_home_view
 from request_directory import working_directory
 from request_environment import caller_temp, oven_environment
@@ -165,7 +166,7 @@ pub def project_view_name(
         identity.append("body-refusals:" + mode)
     if unit_options != "":
         identity.append("unit-options:" + unit_options)
-    return Ok(f"project-{fingerprint(identity)?}")
+    return Ok(PROJECT_PREFIX + fingerprint(identity)?)
 
 
 pub def execute(
@@ -179,7 +180,7 @@ pub def execute(
     mut preflight: BorrowedMut[ClientStoreAdmission],
     unit_options: str = "",
     output: str = "",
-    from_directory: bool = false,
+    view_source: Option[Path] = None,
 ) -> Result[i32, str]:
     """
     Build or run one file through the engine.
@@ -194,12 +195,20 @@ pub def execute(
     mut view_profile = profile.clone()
     if command == "check":
         view_profile = profile + "+check"
-    # The directory route has checked the Loaf and its entry. Discard only self-directory components in its view key.
-    mut view_source = absolute.0.clone()
-    if from_directory and "/./" in view_source:
-        view_source = "/".join([part for part in view_source.split("/") if part != "."])
+    # Self-directory components do not give the same directory another view. Retain symbolic link names.
+    mut spelling = absolute.0.clone()
+    if let Some(directory_entry) = view_source:
+        authored = directory_entry.absolute().map_err((error) => f"cannot {error.message()}")?
+        spelling = authored.0
+        if "/./" in spelling:
+            spelling = "/".join([part for part in spelling.split("/") if part != "."])
     bound = selected_home_view()?
-    view = project_view_name(view_scope(bound)?, view_source, view_profile, get_optional("OVEN_BODY_REFUSALS"), unit_options)?
+    scope = view_scope(bound)?
+    refusals = get_optional("OVEN_BODY_REFUSALS")
+    mut view = project_view_name(scope, spelling, view_profile, refusals, unit_options)?
+    if spelling != absolute.0:
+        physical = project_view_name(scope, absolute.0, view_profile, refusals, unit_options)?
+        view = linked_project_view(physical, view)
     return execute_in(
         command, absolute, profile, arguments, argv0, format, proofs, view, bound, preflight, unit_options, output,
     )
@@ -240,12 +249,20 @@ def execute_in(
     store.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     compiler = installed_compiler()?
     mut admission = preflight.take_reader(store)
-    selected_index = store_result(admission.open(view))?.index
-    if selected_index == "":
-        # A program's first build in a home starts its project view as a copy-on-write fork of the home's view.
-        if let Some(found) = bound:
-            fork_project_view(store, found, view)?
-    elif not proofs and command != "check" and output == "" and unit_options == "":
+    selected = store_result(admission.open(view))?
+    mut local_selected = selected.index != ""
+    if not local_selected:
+        source_view = project_view_source(view)
+        if source_view != view:
+            inherited = store_result(view_snapshot(selected, source_view))?
+            if inherited.index != "":
+                fork_view(inherited, view)?
+                local_selected = true
+        if not local_selected:
+            # A project's first build forks its home view when it has no selected physical input to inherit.
+            if let Some(found) = bound:
+                fork_project_view(store, found, view)?
+    if local_selected and not proofs and command != "check" and output == "" and unit_options == "":
         match prepare_local(store, admission, view, compiler.compiler, command, absolute, profile)?:
             LocalExecution.Miss => pass
             LocalExecution.Built => return Ok(0)
@@ -338,7 +355,12 @@ pub def fork_project_view(store: Path, home_view: str, view: str) -> Result[None
     Start a program's project view as a fork of the home's view: it shares the home view's index pages and copies none
     of its records. A request that forked it first leaves it as that request made it.
     """
-    match fork(store_result(snapshot(store, home_view))?, view):
+    return fork_view(store_result(snapshot(store, home_view))?, view)
+
+
+def fork_view(source: Snapshot, view: str) -> Result[None, str]:
+    """Register a view against its exact selected parent, preserving a concurrent registration."""
+    match fork(source, view):
         Ok(_) => return Ok(None)
         Err(error) =>
             if error.kind == StoreFailure.Conflict:

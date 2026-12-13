@@ -26,6 +26,27 @@ pub struct CleanupChain {
     pub target: i64,
 }
 
+/// A loop's stable owner set and the incoming slots whose initialization is carried by native drop elaboration.
+pub struct LoopOwners {
+    pub fixed: Vec<i64>,
+    pub carried: Vec<i64>,
+}
+
+impl LoopOwners {
+    /// Record the initialized owners at the loop's first entry.
+    pub fn new(fixed: Vec<i64>) -> Self {
+        Self {
+            fixed,
+            carried: Vec::new(),
+        }
+    }
+
+    /// Identify an enclosing owner even after a backedge transferred its value.
+    pub fn contains(&self, local: &i64) -> bool {
+        self.fixed.contains(local) || self.carried.contains(local)
+    }
+}
+
 /// Construction state for one function's native frame.
 ///
 /// `owned` lists the locals that currently hold an initialized value needing a drop, in initialization order.
@@ -47,7 +68,7 @@ pub struct Builder {
     pub module_identity: String,
     pub callable_identity: Option<CanonicalSymbolId>,
     pub loops: Vec<(i64, i64)>,
-    pub loop_owners: Vec<Vec<i64>>,
+    pub loop_owners: Vec<LoopOwners>,
     /// String slots and their loop-owned scalar checkpoints, scoped through nested loop lowering.
     pub text_positions: Vec<(i64, i64)>,
     /// An enclosing unsafe region can mutate storage without a checked exclusive lend.

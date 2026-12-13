@@ -7,6 +7,7 @@ from std.json import JsonValue, parse
 from engine_client import service_generation, service_identity
 from engine_endpoint import connect_with
 from engine_messages import Message, Stop
+from engine_protocol_fixtures import linked_home, owner_stop
 from engine_wire import zero_id
 from files import json_text, parse_json, write
 from json_fields import required_flag, required_int, required_items, required_text
@@ -239,19 +240,24 @@ pub def test_a_keystroke_decodes_no_page_an_earlier_keystroke_decoded() -> Resul
     """
     scratch = scratch_directory()?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    # Other selectors can stop the installed home's compiler workers between these two requests.
+    home = linked_home(scratch.path().joinpath("home"))?
     source, helper, original = keystroke_package(scratch.path())?
     first_buffer = scratch.path().joinpath("first.incn")
     write(first_buffer, original.replace("value * 2", "value + value"))?
     second_buffer = scratch.path().joinpath("second.incn")
     write(second_buffer, original.replace("value * 2", "2 * value"))?
     store = scratch.path().joinpath("store")
-    ran = records_run(binary, source, store)
-    first = overlay(binary, helper, first_buffer, store)
-    second = overlay(binary, helper, second_buffer, store)
+    ran = records_run(binary, source, store, home=Some(home))
+    first = overlay_with(binary, helper, first_buffer, store, ["--engine-report"], home=Some(home))
+    second = overlay_with(binary, helper, second_buffer, store, ["--engine-report"], home=Some(home))
     if store.exists():
-        stop_engine(binary, store)?
+        owner_stop(binary, home, store)?
     _ = ran?
-    first_text = json_text(first?)?
+    first_answer = first?
+    first_text = json_text(first_answer)?
+    first_work = first_answer.require("work").map_err((error) => f"{error.message()}: {first_text}")?
+    assert count(first_work, "body_page_decodes")? > 0, first_text
     answer = second?
     text = json_text(answer)?
     assert required_flag(answer, "ok")?, text
@@ -317,32 +323,38 @@ def overlay(binary: str, source: Path, buffer: Path, store: Path) -> Result[Json
     return overlay_with(binary, source, buffer, store, ["--engine-report"])
 
 
-def overlay_with(binary: str, source: Path, buffer: Path, store: Path, options: list[str]) -> Result[JsonValue, str]:
+def overlay_with(
+    binary: str, source: Path, buffer: Path, store: Path, options: list[str], home: Option[Path] = None,
+) -> Result[JsonValue, str]:
     """Ask the installed Oven for one overlay answer with extra request options, against a private store."""
-    outcome = Command
-        .new(binary)
+    mut command = Command.new(binary)
+    command
         .arg("check")
         .arg(source.0)
         .args(["--overlay", buffer.0, "--document-version", "1", "--format", "json"])
         .args(options)
         .env("INCAN_BAKERY", store.0)
-        .output()
-        .map_err((error) => str(error))?
+    if let Some(selected) = home:
+        command.env("INCAN_HOME", selected.0)
+    outcome = command.output().map_err((error) => str(error))?
     text = decoded(outcome.stdout)
     return parse(text).map_err((error) => f"{error.message()}: stdout={text} stderr={decoded(outcome.stderr)}")
 
 
-def records_run(binary: str, source: Path, store: Path, profile: str = "debug") -> Result[tuple[JsonValue, str], str]:
+def records_run(
+    binary: str, source: Path, store: Path, profile: str = "debug", home: Option[Path] = None,
+) -> Result[tuple[JsonValue, str], str]:
     """Run the program through the records engine against the store, returning its proof report and its output."""
-    outcome = Command
-        .new(binary)
+    mut command = Command.new(binary)
+    command
         .arg("run")
         .arg(source.0)
         .args(["--profile", profile])
         .arg("--engine-report")
         .env("INCAN_BAKERY", store.0)
-        .output()
-        .map_err((error) => str(error))?
+    if let Some(selected) = home:
+        command.env("INCAN_HOME", selected.0)
+    outcome = command.output().map_err((error) => str(error))?
     text = decoded(outcome.stdout)
     lines = text.split("\n")
     if not outcome.status.success() or len(lines) < 2:

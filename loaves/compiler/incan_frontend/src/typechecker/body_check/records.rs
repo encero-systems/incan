@@ -328,6 +328,17 @@ impl Positions {
                     .insert(stable.render_compact(), canonical.clone());
             }
         }
+        let member_owners = local
+            .references
+            .stable_declaration_contexts
+            .iter()
+            .filter_map(|(site, context)| {
+                let member = local.references.resolved_identities.get(site)?;
+                let key = positions.contextual_identity(member, context).ok()?;
+                (positions.identities.get(&key) != Some(member)).then(|| context.owner.clone())
+            })
+            .collect();
+        imported_members::bind_transitive_owners(checker, &mut positions, member_owners)?;
         Ok(positions)
     }
 

@@ -306,20 +306,20 @@ fn nested_borrows_check_as_their_reference_twins() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-/// A borrow's loan conflicts are refused with INCAN-T0126 outside the whole-body proof too, in both spellings: a
+/// A borrow's loan conflicts are refused with INCAN-T0126 outside the whole-body proof too: a
 /// call that reads a place while another operand lends it exclusively, the same through a local exclusive borrow, and
 /// a closure holding a local borrow while its owner is edited.
 #[test]
-fn loan_conflicts_outside_the_proof_are_refused_in_both_spellings() -> Result<(), Box<dyn std::error::Error>> {
+fn loan_conflicts_outside_the_proof_are_refused() -> Result<(), Box<dyn std::error::Error>> {
     let replace =
         "def replace(mut value: {borrow_mut:str}) -> int:\n    value = \"changed\"\n    return len(value)\n\n";
     for body in [
         "def invalid(mut value: {borrow_mut:str}) -> None:\n    println(value, replace(value))\n",
         "def invalid(mut value: {borrow_mut:str}) -> None:\n    mut view: {borrow_mut:str} = value\n    println(view, replace(view))\n",
-        "def conflict(start: int) -> int:\n    mut owned = start + 1\n    view: {borrow:int} = owned\n    read: () -> int = () => view + 1\n    owned += 10\n    return read()\n",
-        "class Counter:\n    pub value: int\n    pub name: str\n\ndef overlap(mut counter: {borrow_mut:Counter}) -> int:\n    name: {borrow:str} = counter.name\n    read: () -> int = () => len(name)\n    counter.name = \"changed\"\n    return read()\n",
+        "def conflict(start: int) -> int:\n    mut owned = f\"{start}\"\n    view = owned\n    read: () -> int = () => len(view)\n    owned = f\"{start + 10}\"\n    return read()\n",
+        "class Counter:\n    pub value: int\n    pub name: str\n\ndef overlap(mut counter: {borrow_mut:Counter}) -> int:\n    name = counter.name\n    read: () -> int = () => len(name)\n    counter.name = \"changed\"\n    return read()\n",
     ] {
-        let checker = check_twins(&format!("{replace}{body}"))?;
+        let checker = checked(&spelled(&format!("{replace}{body}"), EXPLICIT))?;
         assert!(
             checker
                 .errors

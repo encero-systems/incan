@@ -6,7 +6,7 @@ from std.hash import sha256
 from files import json_text, read_bytes, read_json
 from json_fields import array_value, required_text, string_value
 from std.json import JsonValue
-from observation import Observation, file_digest, matches_recorded_digest, observe
+from observation import Observation, file_digest, matches_recorded_digest, observe, verify_watched_payload
 from publication import publish, publish_binary
 from pub::internal_models.unit_admission import encode_unit_admission, decode_unit_admission
 from home_paths import home
@@ -144,6 +144,7 @@ pub def record_verified_payload(
     """
     if observe(path)?.stamp != observation:
         return Err(f"{path.0}: verified payload changed before publication")
+    verify_watched_payload(path, observation)
     mut origins = provenance.clone()
     if record_path(path).is_file():
         previous = read_json(record_path(path))?

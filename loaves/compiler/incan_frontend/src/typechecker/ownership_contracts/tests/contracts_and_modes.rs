@@ -133,7 +133,7 @@ fn explicit_bodies_call_builtin_list_methods_on_places() -> Result<(), Box<dyn s
         refused
             .errors
             .iter()
-            .any(|error| error.stable_code() == Some("INCAN-T0126")),
+            .any(|error| error.message == "Cannot mutate 'values' - variable is immutable"),
         "{:?} {:?}",
         refused.errors,
         flow_summary(&refused)

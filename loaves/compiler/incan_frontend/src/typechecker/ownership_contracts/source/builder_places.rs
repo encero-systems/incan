@@ -45,11 +45,7 @@ impl Builder<'_> {
             )?;
             // A native reference parameter is the same borrow as its explicit spelling (RFC 164): `&T` is a shared and
             // `&mut T` an exclusive borrowed input, though it carries no contract mode of its own.
-            let mode = self
-                .checker
-                .checked_input_contract(identity, slot)
-                .map(|mode| mode.mode)
-                .or_else(|| self.checker.type_info.native_borrow_input(identity, slot));
+            let mode = self.checker.callable_parameter_mode(identity, slot);
             let writable = parameter.node.is_mut && mode.is_none_or(|mode| mode != OwnershipMode::Borrowed);
             let exclusive = mode.map_or(writable, |mode| {
                 mode == OwnershipMode::BorrowedMut || (mode == OwnershipMode::Owned && writable)

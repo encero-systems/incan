@@ -1,6 +1,6 @@
 //! Members of imported nominals that a body record may name.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{
     CanonicalSymbolId, Fields, NodeBindingError, Positions, SemanticSourceTargetKind, TypeChecker,
@@ -69,8 +69,18 @@ pub(super) fn bind_transitive(
         .iter()
         .filter(|row| row.len() == 8 && row[0] == "identity-context")
         .filter_map(|row| positions.canonical_type(&row[4]).ok())
-        .filter(|owner| matches!(owner.origin, SymbolOrigin::Package { .. } | SymbolOrigin::Module(_)))
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
+    bind_transitive_owners(checker, positions, requested)
+}
+
+/// Bind the same exact nominal owners on production and restore so call artifacts can name a transitively imported
+/// member without requiring a redundant lexical import of its type.
+pub(super) fn bind_transitive_owners(
+    checker: &TypeChecker,
+    positions: &mut Positions,
+    mut requested: BTreeSet<CanonicalSymbolId>,
+) -> Result<(), NodeBindingError> {
+    requested.retain(|owner| matches!(owner.origin, SymbolOrigin::Package { .. } | SymbolOrigin::Module(_)));
     if requested.is_empty() {
         return Ok(());
     }
@@ -113,7 +123,7 @@ pub(super) fn bind_transitive(
 /// the owner's own module origin, so a same-named nominal of another module never stands in for it.
 fn bind_sibling_members(
     checker: &TypeChecker,
-    requested: &std::collections::BTreeSet<CanonicalSymbolId>,
+    requested: &BTreeSet<CanonicalSymbolId>,
     keys: &HashMap<CanonicalSymbolId, String>,
     members: &mut Vec<(String, CanonicalSymbolId)>,
 ) {

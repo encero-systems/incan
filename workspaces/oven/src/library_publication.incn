@@ -2,6 +2,7 @@
 
 from std.fs import Path
 from std.json import JsonValue, parse
+from rust::std::str import from_utf8
 from std.primitives.crumb.values import Metadata
 from pub::internal_models_bindings import decode_library_header
 from pub::incan_platform.error_text import io_result
@@ -21,9 +22,28 @@ pub def library_header_fields(source: Path, content: bytes) -> Result[JsonValue,
     publication as work. A read that only hashes the bytes decodes nothing.
     """
     clock = begin()
-    fields = header_value(decode_library_header(content)?)?
+    mut fields = JsonValue.null()
+    if len(content) > 0 and content[0] == 123u8:
+        fields = seed_manifest_fields(content)?
+    else:
+        fields = header_value(decode_library_header(content)?)?
     record(Operation.PublicationDecode, source.0, clock, len(content))
     return Ok(fields)
+
+
+def seed_manifest_fields(content: bytes) -> Result[JsonValue, str]:
+    """
+    Read the JSON manifest the 0.6.0-dev.14 seed's compiler writes, under the typed header's field paths.
+
+    A release's seed compiles the source closure, and the tools it built from these sources publish that closure, so
+    they read the seed's manifests. The seed records no `public_rust_surface`, so its Loaves count as publishing one,
+    the answer that never misses a dependent. Once the dev.15 bundle is the seed, from dev.16 on, every publication
+    carries the typed header and this reading goes.
+    """
+    text = str(from_utf8(content).map_err((error) => str(error))?)
+    mut fields = json_result(json_result(parse(text))?.expect_object())?
+    fields["public_rust_surface"] = JsonValue.bool(true)
+    return Ok(JsonValue.object(fields))
 
 
 def header_value(value: Metadata) -> Result[JsonValue, str]:

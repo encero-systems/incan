@@ -1,0 +1,8 @@
+from pub::recipes import marker
+
+
+def main() -> None:
+    """Use the facade helper through its vocabulary expression."""
+    value = projected:
+        pass
+    println(value)

@@ -573,15 +573,17 @@ fn lower_structural_match(
     arms: &[MatchArm],
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let source_type = place_type(&builder.locals, &source);
-    // An inferred-shared text input lends its text; the patterns test that text through the reference.
-    if source_type == PlanType::StringRef && source.projection == Projection::Whole {
-        let lent = Place {
-            local: source.local,
-            projection: Projection::Deref(PlanType::String),
-            span: source.span,
-        };
-        return lower_structural_match(module, builder, target, lent, arms, span);
+    // A shared argument lends its existing tuple or text; inspect that storage without materializing a copy.
+    let mut source = source;
+    let mut source_type = place_type(&builder.locals, &source);
+    let referent = match source_type {
+        PlanType::StringRef => Some(PlanType::String),
+        PlanType::TupleRef(ref elements) => Some(PlanType::Tuple(elements.clone())),
+        _ => None,
+    };
+    if let Some(referent) = referent {
+        source = dereferenced_place(&source, referent, span)?;
+        source_type = place_type(&builder.locals, &source);
     }
     let in_place_list = validate_in_place_list_match(&source_type, arms)?;
     if !numeric_carrier(&source_type)

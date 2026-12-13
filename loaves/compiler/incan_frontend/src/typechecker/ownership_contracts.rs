@@ -239,6 +239,13 @@ impl TypeChecker {
         }
     }
 
+    /// Name the authored access of one prepared parameter slot, including native reference spellings.
+    fn callable_parameter_mode(&self, owner: &CanonicalSymbolId, slot: usize) -> Option<OwnershipMode> {
+        self.checked_input_contract(owner, slot)
+            .map(|mode| mode.mode)
+            .or_else(|| self.type_info.native_borrow_input(owner, slot))
+    }
+
     /// RFC 164: mark the active callable as lending a place to an exclusive borrow or binding a local borrow of a
     /// value outside the whole-body proof, so its loan conflicts are still reported.
     pub(in crate::typechecker) fn note_native_borrow_body(&mut self) {

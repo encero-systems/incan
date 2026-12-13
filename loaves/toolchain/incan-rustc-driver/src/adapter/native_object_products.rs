@@ -457,6 +457,7 @@ mod tests {
             let incremental = root.join("incremental");
             let finalized = incremental.join("crate").join(session);
             fs::create_dir_all(&finalized)?;
+            let finalized = fs::canonicalize(finalized)?;
             let source = finalized.join("regular.o");
             fs::write(&source, OBJECT)?;
             if !restored {

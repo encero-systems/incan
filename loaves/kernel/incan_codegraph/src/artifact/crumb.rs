@@ -23,11 +23,14 @@ mod rows;
 #[path = "value.rs"]
 mod value;
 
+use std::sync::Arc;
+
 use columns::Budget;
 use hash::Value;
 use row_cursor::Span;
 use rows::Meta;
-use rows::{ReadInputs, Record, Rows, admit, get, read_rows};
+use rows::{ReadInputs, Record, Rows, Stored, admit, read_rows};
+use sha2::{Digest, Sha256};
 
 pub(super) use directory::{decode_index, decode_origins, encode_index, encode_origins, read_first_row};
 
@@ -183,116 +186,104 @@ pub(super) fn decode_graph_value(
     value::restore(value, names)
 }
 
-/// Write the bounded codegraph payload as one synthetic Crumb row.
-fn encode_payload_row_native(
-    selector: Vec<u8>,
-    model: String,
-    kind: String,
-    id: String,
-    payload: Vec<u8>,
-) -> Option<Vec<u8>> {
-    if payload.len() > MAX_PAYLOAD_BYTES {
-        return None;
-    }
-    let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
-    let description = admit(payload_description(selector, model), true, &[], &mut budget).ok()?;
-    let value = Value::Record(vec![
-        hash::Field {
-            identity: b"kind__".to_vec(),
-            canonical: true,
-            absent: 'r',
-            value: Value::Text(kind),
-        },
-        hash::Field {
-            identity: b"id____".to_vec(),
-            canonical: true,
-            absent: 'r',
-            value: Value::Text(id),
-        },
-        hash::Field {
-            identity: b"value_".to_vec(),
-            canonical: true,
-            absent: 'r',
-            value: Value::Binary(payload.into()),
-        },
-    ]);
-    row_write::write_rows(&Rows {
-        dictionary: vec![description].into(),
-        records: vec![Record {
-            slot: 0,
-            read_allowance: None,
-            value,
-            origin: 0,
-            length: 0,
-        }],
-        sealed: false,
-        consumed: 0,
-    })
+/// The registered Crumb model shared by every row of one graph record kind.
+pub(super) struct PayloadCodec {
+    dictionary: Arc<[Stored]>,
+    supplied: Arc<[Meta]>,
+    encoded: [Vec<u8>; 1],
 }
 
-/// Read one bounded synthetic Crumb row back as selector, model, kind, id and payload. Refuse oversized input, any
-/// dictionary or record count other than one, and any field other than the three the payload row writes.
-fn decode_payload_row_native(data: &[u8]) -> Option<PayloadRow> {
-    if data.len() > MAX_PAYLOAD_BYTES + 4096 {
-        return None;
+impl PayloadCodec {
+    /// Admit the model once. Each payload carries its Crumb description reference.
+    pub(super) fn new(selector: &[u8], model: &str) -> Option<Self> {
+        let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
+        let schema = description(
+            selector,
+            model,
+            &[
+                (b"id____", "identity_digest", "binary"),
+                (b"value_", "payload", "binary"),
+            ],
+        );
+        let checked = admit(schema.clone(), false, &[], &mut budget).ok()?;
+        let encoded = [encode_value(schema.clone())?];
+        Some(Self {
+            dictionary: vec![checked].into(),
+            supplied: vec![schema].into(),
+            encoded,
+        })
     }
-    let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
-    let rows = read_rows(
-        data,
-        &ReadInputs {
-            encoded_descriptions: None,
-            supplied: &[],
-            kinds: &[],
-            require_sealed: false,
-            exact: true,
-        },
-        None,
-        &mut budget,
-    )
-    .ok()?;
-    if rows.dictionary.len() != 1 || rows.records.len() != 1 {
-        return None;
+
+    /// Keep a fixed-width identity witness so the reader can still reject a row at the wrong index address.
+    pub(super) fn write(&self, id: &str, payload: Vec<u8>) -> Option<Vec<u8>> {
+        if payload.len() > MAX_PAYLOAD_BYTES {
+            return None;
+        }
+        let value = Value::Record(vec![
+            binary_field(b"id____", Sha256::digest(id.as_bytes()).to_vec()),
+            binary_field(b"value_", payload),
+        ]);
+        row_write::write_rows(&Rows {
+            dictionary: Arc::clone(&self.dictionary),
+            records: vec![Record {
+                slot: 0,
+                read_allowance: None,
+                value,
+                origin: 0,
+                length: 0,
+            }],
+            sealed: false,
+            consumed: 0,
+        })
     }
-    let description = &rows.dictionary[0];
-    let Meta::Text(model) = get(&description.metadata, "path")? else {
-        return None;
-    };
-    let record = rows.records.into_iter().next()?;
-    let Value::Record(fields) = record.value else {
-        return None;
-    };
-    let mut kind = None;
-    let mut id = None;
-    let mut payload = None;
-    for field in fields {
-        match (field.identity.as_slice(), field.value) {
-            (b"kind__", Value::Text(value)) => kind = Some(value),
-            (b"id____", Value::Text(value)) => id = Some(value),
-            (b"value_", Value::Binary(hash::Binary::Owned(value))) => payload = Some(value),
-            _ => return None,
+
+    /// Restore the payload selected by the directory and refuse another record or description at that address.
+    pub(super) fn read(&self, data: &[u8], id: &str) -> Option<Vec<u8>> {
+        if data.len() > MAX_PAYLOAD_BYTES + 4096 {
+            return None;
+        }
+        let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
+        let rows = read_rows(
+            data,
+            &ReadInputs {
+                encoded_descriptions: Some((&self.encoded, &self.supplied)),
+                supplied: &self.supplied,
+                kinds: &[],
+                require_sealed: false,
+                exact: true,
+            },
+            None,
+            &mut budget,
+        )
+        .ok()?;
+        let [schema] = rows.dictionary.as_ref() else {
+            return None;
+        };
+        if schema.inline || schema.key != self.dictionary[0].key || schema.digest != self.dictionary[0].digest {
+            return None;
+        }
+        let [row] = <[Record; 1]>::try_from(rows.records).ok()?;
+        let Value::Record(fields) = row.value else { return None };
+        let [identity, payload] = <[hash::Field; 2]>::try_from(fields).ok()?;
+        match (identity.value, payload.value) {
+            (Value::Binary(hash::Binary::Owned(identity)), Value::Binary(hash::Binary::Owned(payload)))
+                if identity.as_slice() == &Sha256::digest(id.as_bytes())[..] =>
+            {
+                Some(payload)
+            }
+            _ => None,
         }
     }
-    Some(PayloadRow {
-        selector: description.key.clone(),
-        model: model.clone(),
-        schema: description.digest.clone(),
-        kind: kind?,
-        id: id?,
-        payload: payload?,
-    })
 }
 
-/// Describe the payload record type, nominal by `selector` at path `model`, with its kind, id and payload fields.
-fn payload_description(selector: Vec<u8>, model: String) -> Meta {
-    description(
-        &selector,
-        &model,
-        &[
-            (b"kind__", "kind", "string"),
-            (b"id____", "id", "string"),
-            (b"value_", "payload", "binary"),
-        ],
-    )
+/// Move a graph buffer directly into its required Crumb field.
+fn binary_field(identity: &[u8], value: Vec<u8>) -> hash::Field {
+    hash::Field {
+        identity: identity.to_vec(),
+        canonical: true,
+        absent: 'r',
+        value: Value::Binary(value.into()),
+    }
 }
 
 /// Describe one compiler-owned row without relying on layout or field order in a Rust type.
@@ -324,43 +315,4 @@ fn payload_field_description(identity: &[u8], name: &str, storage: &str) -> Meta
         ("absent".to_string(), Meta::Text("required".to_string())),
         ("properties".to_string(), Meta::Map(Vec::new())),
     ])
-}
-
-pub(super) struct PayloadRow {
-    pub(super) selector: Vec<u8>,
-    pub(super) model: String,
-    pub(super) schema: Vec<u8>,
-    pub(super) kind: String,
-    pub(super) id: String,
-    pub(super) payload: Vec<u8>,
-}
-
-/// Write `payload` with its selector, model path, kind and id as one Crumb row; `None` when the payload exceeds
-/// 64 MiB or the row cannot be written.
-pub(super) fn encode_payload_row(
-    selector: Vec<u8>,
-    model: String,
-    kind: String,
-    id: String,
-    payload: Vec<u8>,
-) -> Option<Vec<u8>> {
-    encode_payload_row_native(selector, model, kind, id, payload)
-}
-
-/// Read one codegraph payload row back into its named parts; `None` when the bytes are not exactly such a row.
-pub(super) fn decode_payload_row(data: &[u8]) -> Option<PayloadRow> {
-    decode_payload_row_native(data)
-}
-
-/// Compute the model description hash for the compiler's declared shape, independent of individual records.
-pub(super) fn payload_schema(selector: &[u8], model: &str) -> Option<Vec<u8>> {
-    let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
-    admit(
-        payload_description(selector.to_vec(), model.to_owned()),
-        true,
-        &[],
-        &mut budget,
-    )
-    .ok()
-    .map(|description| description.digest)
 }

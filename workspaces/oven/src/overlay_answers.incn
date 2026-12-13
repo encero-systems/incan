@@ -184,7 +184,7 @@ def answer_overlay(
         entries.append(diagnostic_json(found))
     mut fields = {"schema": JsonValue.string(OVERLAY_DIAGNOSTICS_SCHEMA), "version": JsonValue.int(request.version), "ok": JsonValue.bool(
         checked.passed,
-    ), "editor_view": JsonValue.string(editor), "diagnostics": JsonValue.array(entries)}
+    ), "editor_view": JsonValue.string(layer_name(editor)), "diagnostics": JsonValue.array(entries)}
     # 5. A check whose root is the document answers with its document too; another root's document is not this one.
     source_sha256 = hexlify(sha256.digest(text.encode("utf-8")))
     fields["source_sha256"] = JsonValue.string(source_sha256)
@@ -214,7 +214,7 @@ def graph_answer(
     if ask.cached_only and prepared.page.is_none():
         none: list[JsonValue] = []
         pending = {"schema": JsonValue.string(OVERLAY_GRAPH_SCHEMA), "version": JsonValue.int(request.version), "editor_view": JsonValue.string(
-            editor,
+            layer_name(editor),
         ), "hits": JsonValue.array(none), "pending": JsonValue.bool(true)}
         return json_text(JsonValue.object(pending))
     exported = prepared.respond()?
@@ -227,7 +227,7 @@ def graph_answer(
                 records.append(parse_json(line)?)
     hits = graph_hits(ask, records, overlay.0, program.0)?
     answer = {"schema": JsonValue.string(OVERLAY_GRAPH_SCHEMA), "version": JsonValue.int(request.version), "editor_view": JsonValue.string(
-        editor,
+        layer_name(editor),
     ), "hits": JsonValue.array(hits)}
     return json_text(JsonValue.object(answer))
 
@@ -249,7 +249,7 @@ def model_answer(ask: ModelAsk, request: OverlayRequest) -> Result[str, str]:
 def loaves_answer(editor: str, root: Path, request: OverlayRequest) -> Result[str, str]:
     """Answer a Loaf index request with the index of the program the overlay's document belongs to."""
     answer = {"schema": JsonValue.string(OVERLAY_LOAVES_SCHEMA), "version": JsonValue.int(request.version), "editor_view": JsonValue.string(
-        editor,
+        layer_name(editor),
     ), "loaves": loaf_index(root, request.profile)?}
     return json_text(JsonValue.object(answer))
 
@@ -286,7 +286,7 @@ def hover_answer(
     )?:
         hover = JsonValue.string(signature)
     answer = {"schema": JsonValue.string(OVERLAY_HOVER_SCHEMA), "version": JsonValue.int(request.version), "editor_view": JsonValue.string(
-        editor,
+        layer_name(editor),
     ), "hover": hover}
     return json_text(JsonValue.object(answer))
 
@@ -297,7 +297,9 @@ def built_overlay(editor: str, target: Path, request: OverlayRequest) -> Result[
     none: list[JsonValue] = []
     answer = {"schema": JsonValue.string(OVERLAY_DIAGNOSTICS_SCHEMA), "version": JsonValue.int(request.version), "ok": JsonValue.bool(
         code == 0,
-    ), "editor_view": JsonValue.string(editor), "built": JsonValue.bool(true), "diagnostics": JsonValue.array(none)}
+    ), "editor_view": JsonValue.string(layer_name(editor)), "built": JsonValue.bool(true), "diagnostics": JsonValue.array(
+        none,
+    )}
     return json_text(JsonValue.object(answer))
 
 

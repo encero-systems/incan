@@ -14,8 +14,8 @@ from freshness_fixtures import make_executable, write
 from home_paths import TOOLCHAIN
 from rust_target import decoded
 from scratch import scratch_directory
-from toolchain_archive import archive, install_toolchain, stage_loaves
-from toolchain import load_toolchain_at, prepare_installation
+from toolchain_archive import archive, install_toolchain, require_readable_packed_graphs, stage_loaves
+from toolchain import load_toolchain, load_toolchain_at, prepare_installation
 from unit_publication import record_path, record_payload
 from pub::incan_platform.error_text import io_result
 
@@ -115,6 +115,16 @@ pub def test_a_pack_publishes_its_archive_whole_or_not_at_all() -> Result[None, 
     staged_member = stage.joinpath("loaves/fixture/debug/libfixture.rlib")
     assert staged_member.is_file()
     assert not Path(staged_member.0 + FILE_VIEW_SUFFIX).exists(), "a local view receipt was staged for transport"
+    legacy = stage.joinpath("registry/entries/legacy/artifacts/dependency.incngraph")
+    make_directory(legacy.parent())?
+    # A legacy header is enough for the shipped reader to distinguish this from a truncated current graph.
+    io_result(legacy.write_bytes(b"\x04\x00\x00\x00\x02\x00\x00"))?
+    toolchain = load_toolchain()?
+    match require_readable_packed_graphs(toolchain, stage):
+        Ok(_) => return Err("the staged graph uses a layout the shipped reader cannot read")
+        Err(reason) => assert "dependency.incngraph: graph artifact version 4" in reason, reason
+    io_result(legacy.unlink())?
+    require_readable_packed_graphs(toolchain, stage)?
     output = scratch.path().joinpath("archives/toolchain.tar.zst")
     archive(stage, output)?
     assert output.is_file()

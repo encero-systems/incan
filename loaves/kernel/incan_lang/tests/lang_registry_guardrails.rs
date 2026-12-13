@@ -788,7 +788,7 @@ const REGISTRIES: &[(&str, &dyn RoundTrip)] = &[
         "dict_methods_spellings_unique_and_resolvable",
         &RegistryRoundTrip {
             label: "dict method",
-            expected_len: 5,
+            expected_len: 6,
             items: dict_methods::DICT_METHODS,
             id_of: |info| info.id,
             canonical_of: |info| info.canonical,

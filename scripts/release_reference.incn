@@ -29,7 +29,16 @@ pub def finish_seed[T](run: ReleaseRun, worker: BackgroundStep, outcome: Result[
         Ok(value) => joined_reference(run, worker, value)
         Err(message) => Err(cancelled_reference(worker, message))
     # 2. A successful handoff requires both the census and retirement.
-    return residents.finish(result)
+    conductor = seed_conductor_bakery(run)
+    mut bakeries: list[Path] = []
+    if conductor.is_dir():
+        bakeries.append(conductor)
+    return residents.finish(result, bakeries)
+
+
+pub def seed_conductor_bakery(run: ReleaseRun) -> Path:
+    """The projected seed conductor's private Bakery, registered for retirement before candidate production."""
+    return run.paths.output.joinpath("seed-conductor-bakery")
 
 
 def joined_reference[T](run: ReleaseRun, worker: BackgroundStep, value: T) -> Result[tuple[T, Path], str]:

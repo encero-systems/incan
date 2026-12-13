@@ -300,6 +300,7 @@ pub struct PublishedFactSet {
     entries: Vec<PublishedEntry>,
     identities: Vec<String>,
     directory_digest: String,
+    directory_bytes: u64,
 }
 
 /// A checked row extent and its independently verifiable byte identity.
@@ -366,7 +367,13 @@ impl PublishedFactSet {
             entries,
             identities,
             directory_digest,
+            directory_bytes: length,
         })
+    }
+
+    /// Size of the encoded directory used to build the resident address table, excluding on-demand record values.
+    pub(super) fn directory_bytes(&self) -> u64 {
+        self.directory_bytes
     }
 
     /// Authenticate the directory without reading unrelated record bytes. Each subsequent read verifies its own range.

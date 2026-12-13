@@ -11,7 +11,7 @@ from rust::std::env::consts import ARCH, OS
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.encoding.hex import hexlify
-from request_environment import get_or
+from request_environment import c_tool_search_path, get_or
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
@@ -136,8 +136,9 @@ def content_digest(path: Path) -> Result[str, str]:
 
 
 def run(program: str, arguments: list[str], directory: str) -> Result[str, str]:
-    """Run a host tool to completion in `directory`; a failure reports its stderr."""
+    """Run a host tool with the caller's search path and report its stderr on failure."""
     mut command = Command.new(program)
+    c_tool_search_path(command)
     command.current_dir(directory)
     for argument in arguments:
         command.arg(argument)

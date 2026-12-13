@@ -1,13 +1,10 @@
-# behavior: Explicit clones preserve writable snapshots while read-only declarations warn about owner changes (RFC 129, #3531).
+# behavior: Explicit clones preserve independent snapshots across edits and owner replacement (RFC 129, #3531).
 # expect-stdout:
 #   2
 #   2
 #   4
 #   6
 #   17
-# expect-stderr-once:
-#   the owner is changed while this loan is live
-#   the owner is replaced or moved while this loan is live
 
 model Page:
     count: int

@@ -849,6 +849,11 @@ model Watched:
         if self.active and name not in self.variables:
             self.variables[name] = observed
 
+    def verified_payload(mut self, path: str, stamp: str) -> None:
+        """Keep the first stamp once the Bakery verifies the content named by that exact observation."""
+        if self.active and self.seen.get(path, "") == stamp and path in self.fresh:
+            self.fresh = [input for input in self.fresh if input != path]
+
     def finish(mut self) -> WatchedInputs:
         """Stop watching and return what was observed."""
         self.active = false
@@ -891,6 +896,11 @@ pub def watch_inputs() -> None:
 pub def watched_inputs() -> WatchedInputs:
     """End the watch: each path observed since `watch_inputs`, with its first metadata (empty when absent)."""
     return WATCHED.finish()
+
+
+pub def verify_watched_payload(path: Path, stamp: str) -> None:
+    """Admit an observation whose canonical Bakery payload was authenticated without changing the first stamp."""
+    WATCHED.verified_payload(path.0, stamp)
 
 pub def settle_watched_publication(path: Path) -> Result[None, str]:
     """Settle a completed writer output while a request is watching, before its ordinary observation."""

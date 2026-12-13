@@ -167,7 +167,7 @@ impl TypeChecker {
         self.retain_qualified_assignment_storage(assign, span);
         self.record_explicit_local_mode(assign, explicit_mode, is_mutable);
         if let Some(mode) = place_mode {
-            self.record_place_mode(assign, mode, &ty, is_mutable);
+            self.record_inferred_place_mode(&assign.name, assign.name_span, mode, &ty, is_mutable);
         }
         if local_borrow_of_value {
             self.record_native_local_borrow(assign, ty, is_mutable);
@@ -186,7 +186,8 @@ impl TypeChecker {
     }
 
     /// Assign a local place loan to the same checked storage used by an authored local ownership mode.
-    /// A lossless numeric conversion produces a value in the destination type instead of naming a place of that type.
+    /// A value conversion creates storage for the destination type. Only an annotation of the same type can alias
+    /// the original storage.
     /// An annotated `Borrowed[T]` or `BorrowedMut[T]` local of an owned place borrows that place in its mode and keeps
     /// its declared type. A value that is already a borrow, an item a Rust iterator lends say, is no owned place: the
     /// local reborrows it on RFC 164's native reference route.
@@ -196,7 +197,9 @@ impl TypeChecker {
         annotation: Option<&ResolvedType>,
         value_ty: &ResolvedType,
     ) -> Option<OwnershipMode> {
-        if !super::super::ownership_contracts::place_bindings::checked_place(&self.type_info, &assignment.value) {
+        if matches!(value_ty, ResolvedType::Never)
+            || !super::super::ownership_contracts::place_bindings::checked_place(&self.type_info, &assignment.value)
+        {
             return None;
         }
         match annotation {
@@ -208,9 +211,13 @@ impl TypeChecker {
             Some(ResolvedType::Ref(_)) => Some(OwnershipMode::Borrowed),
             Some(ResolvedType::RefMut(_)) => Some(OwnershipMode::BorrowedMut),
             Some(target)
-                if target != value_ty
-                    && (self.numeric_values_compatible(value_ty, target)
-                        || super::super::helpers::decimal_types_compatible(value_ty, target) == Some(true)) =>
+                if self.expand_type_aliases(target.clone())
+                    != self.expand_type_aliases(
+                        self.type_info
+                            .expr_type(assignment.value.span)
+                            .unwrap_or(value_ty)
+                            .clone(),
+                    ) =>
             {
                 None
             }
@@ -220,21 +227,21 @@ impl TypeChecker {
     }
 
     /// Retain the requested permission at the canonical declaration. The graph proves its source and lifetime.
-    fn record_place_mode(
+    pub(in crate::typechecker) fn record_inferred_place_mode(
         &mut self,
-        assignment: &AssignmentStmt,
+        name: &str,
+        binding: Span,
         mode: OwnershipMode,
         ty: &ResolvedType,
         writable: bool,
     ) {
         let (Some(owner), Some(identity)) = (
             self.current_body_identity().cloned(),
-            self.type_info
-                .resolved_write_identity(assignment.name_span, &assignment.name),
+            self.type_info.resolved_write_identity(binding, name),
         ) else {
             return;
         };
-        if identity.declaration_span == assignment.name_span {
+        if identity.declaration_span == binding {
             self.type_info.protocols.explicit_local_modes.insert(
                 identity.clone(),
                 super::ownership_contracts::LocalMode {
@@ -242,7 +249,7 @@ impl TypeChecker {
                     mode,
                     value_type: ty.clone(),
                     writable,
-                    annotation: assignment.name_span,
+                    annotation: binding,
                 },
             );
         }

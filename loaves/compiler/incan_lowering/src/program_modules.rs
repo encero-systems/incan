@@ -612,7 +612,9 @@ impl OrdinaryModule<'_> {
             keyed.directory,
             content,
         )?;
-        if !positioned
+        // A selected page can lend unchanged members even when an edited call contract invalidates the complete
+        // module. The folded replacement needs the effects of both restored and newly lowered members.
+        if content.is_none()
             && let (Some(input), Some(effects), Some(report)) = (&input, admission.module_effects.take(), keyed.report)
             && effects.covers(functions, ordinary)
         {

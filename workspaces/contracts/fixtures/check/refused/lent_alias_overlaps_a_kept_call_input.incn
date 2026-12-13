@@ -3,7 +3,7 @@
 
 from rust::std::sync import Mutex
 
-pub def keep(item: Mutex[int], pair: tuple[Mutex[int], int]) -> None:
+pub def keep(item: Borrowed[Mutex[int]], pair: tuple[Mutex[int], int]) -> None:
     saved = Some(pair)
     println(item.is_poisoned(), saved.is_some())
 

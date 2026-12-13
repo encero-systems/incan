@@ -1,0 +1,30 @@
+"""Short physical executable locations owned by one installed-verification run."""
+
+from std.fs import Path
+from request_environment import TEST_EXECUTION_ROOT, environment_value
+from unit_freshness import fingerprint
+
+const EXECUTABLE_PATH_LIMIT: int = 255
+
+
+pub def verification_execution_root() -> Result[Option[Path], str]:
+    """Return the verifier's physical scratch root when one was selected for this invocation."""
+    match environment_value(TEST_EXECUTION_ROOT)?:
+        Some(value) =>
+            if value != "":
+                return Ok(Some(Path(value)))
+        None => pass
+    return Ok(None)
+
+
+pub def selected_test_directory(root: Path, inputs: list[str]) -> Result[Path, str]:
+    """Address one exact output view without repeating its project name, native identity and payload on disk."""
+    key = fingerprint(inputs)?
+    return Ok(root.joinpath(".selected").joinpath(key))
+
+
+pub def require_short_test_path(path: Path) -> Result[Path, str]:
+    """Refuse an executable the selected verification root cannot place within the portable byte limit."""
+    if len(path.0.encode()) > EXECUTABLE_PATH_LIMIT:
+        return Err(f"installed verification executable path exceeds {EXECUTABLE_PATH_LIMIT} bytes: {path.0}")
+    return Ok(path)

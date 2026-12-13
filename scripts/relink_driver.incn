@@ -670,6 +670,7 @@ pub def prepare_compiler_home(installed_home: Path, compiler_home: Path) -> Resu
         changed = bind_compiler_tree(installed, selected.joinpath(tree), destination.joinpath(tree), nested, pending)?
         trees_changed = trees_changed or changed
     manifest = read_manifest(selected)?
+    bind_compiler_version(destination, manifest)?
     selected_sysroot = manifest_text(manifest, "sysroot")?
     sysroot, runtime_changed = bind_runtime_sysroot(selected, destination, selected_sysroot, pending)?
     text = compiler_manifest(manifest, selected.0, sysroot)?
@@ -679,6 +680,21 @@ pub def prepare_compiler_home(installed_home: Path, compiler_home: Path) -> Resu
     request_readmission(pending)?
     replace_text(target, text)?
     return Ok(true)
+
+
+def bind_compiler_version(destination: Path, manifest: JsonValue) -> Result[None, str]:
+    """
+    Give the seed's Oven this compiler home under its own version's directory name, as the candidate home has it.
+
+    A release asks its seed's Oven, of the previous version, to re-admit this home, and that Oven reads the home
+    through its own version. The selected manifest keeps the seed's version name until the release's driver replaces it.
+    """
+    if manifest.get("name").is_none():
+        return Ok(None)
+    version = manifest_text(manifest, "name")?
+    if destination.parent().joinpath(version).is_symlink():
+        return Ok(None)
+    return bind_seed_version(destination, version)
 
 
 pub def refresh_compiler_home(

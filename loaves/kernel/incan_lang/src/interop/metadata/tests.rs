@@ -12,20 +12,7 @@ fn dummy_type_metadata(path: &str) -> RustItemMetadata {
         canonical_path: path.to_string(),
         definition_path: Some(path.to_string()),
         visibility: RustVisibility::Public,
-        kind: RustItemKind::Type(RustTypeInfo {
-            type_params: Vec::new(),
-            type_param_defaults: Vec::new(),
-            mutable_reference_type_params: Vec::new(),
-            expanded_derive_traits: Vec::new(),
-            has_const_params: false,
-            has_lifetime_params: false,
-            alias_target: None,
-            metadata_completeness: Default::default(),
-            methods: Vec::new(),
-            implemented_traits: Vec::new(),
-            fields: Vec::new(),
-            variants: Vec::new(),
-        }),
+        kind: RustItemKind::Type(RustTypeInfo::default()),
     }
 }
 

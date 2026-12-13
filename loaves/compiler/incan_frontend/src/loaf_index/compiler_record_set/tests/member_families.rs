@@ -1,7 +1,6 @@
 //! The member families a program's check settles from an installed Loaf's own records (RFC 179).
 
-use super::content_name;
-use super::typechecker_reads::{catalog, catalog_with, manifest_import_reads};
+use super::typechecker_reads::{catalog, catalog_with, check_member_reads, manifest_import_reads};
 use crate::library_manifest::LibraryManifest;
 use crate::library_manifest::compiler_records::RecordFamily;
 
@@ -18,23 +17,12 @@ fn contract_metadata(read: &[String]) -> Vec<&String> {
 fn a_program_checks_an_imported_overloaded_function_from_its_declaration_records()
 -> Result<(), Box<dyn std::error::Error>> {
     let overloads = "\npub def scale(cents: int) -> int:\n    return cents\n\npub def scale(cents: float, factor: float = 2.0) -> float:\n    return cents * factor\n";
+    let manifest = catalog_with(overloads)?;
     let read = manifest_import_reads(
-        &catalog_with(overloads)?,
+        &manifest,
         "from pub::prices import money\n\ndef main() -> float:\n    return money.scale(1.5) + money.scale(2.5, 3.0)\n",
     )?;
-    let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
-    let named = format!("/{}", content_name(b"money::scale"));
-    let signatures = read
-        .iter()
-        .filter(|key| key.contains(&signature) && key.ends_with(&named))
-        .count();
-    assert_eq!(
-        signatures, 1,
-        "checking reads both of `scale`'s signatures by name; it read {read:?}"
-    );
-    let callable = format!("/{}/2147483648/", RecordFamily::Function.as_str());
-    let overloads: std::collections::BTreeSet<_> = read.iter().filter(|key| key.contains(&callable)).collect();
-    assert_eq!(overloads.len(), 2, "checking reads both callable records: {read:?}");
+    check_member_reads(&manifest, &[("money::scale", 2)], &read)?;
     let whole = contract_metadata(&read);
     assert!(
         whole.is_empty(),
@@ -71,16 +59,12 @@ fn catalog_exporting_an_enum() -> Result<LibraryManifest, Box<dyn std::error::Er
 #[test]
 fn a_program_imports_a_namespace_from_the_root_of_a_loaf_exporting_an_enum_from_its_records()
 -> Result<(), Box<dyn std::error::Error>> {
+    let manifest = catalog_exporting_an_enum()?;
     let read = manifest_import_reads(
-        &catalog_exporting_an_enum()?,
+        &manifest,
         "from pub::prices import money\n\ndef main() -> int:\n    return money.price(1999)\n",
     )?;
-    let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
-    let named = format!("/{}", content_name(b"money::price"));
-    assert!(
-        read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
-        "checking reads `price`'s signature by name; it read {read:?}"
-    );
+    check_member_reads(&manifest, &[("money::price", 1)], &read)?;
     let whole = contract_metadata(&read);
     assert!(
         whole.is_empty(),
@@ -106,16 +90,12 @@ fn a_program_imports_an_enum_variant_from_the_root_of_a_loaf() -> Result<(), Box
 #[test]
 fn a_program_checks_an_imported_function_returning_nothing_from_its_declaration_records()
 -> Result<(), Box<dyn std::error::Error>> {
+    let manifest = catalog_with("\npub def note(cents: int) -> None:\n    pass\n")?;
     let read = manifest_import_reads(
-        &catalog_with("\npub def note(cents: int) -> None:\n    pass\n")?,
+        &manifest,
         "from pub::prices import money\n\ndef main() -> None:\n    money.note(5)\n",
     )?;
-    let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
-    let named = format!("/{}", content_name(b"money::note"));
-    assert!(
-        read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
-        "checking reads `note`'s signature by name; it read {read:?}"
-    );
+    check_member_reads(&manifest, &[("money::note", 1)], &read)?;
     let whole = contract_metadata(&read);
     assert!(
         whole.is_empty(),

@@ -24,6 +24,7 @@ from engine_capture import (
 from engine_messages import Submit
 from compiler_observations import CompilerObservations
 from engine_overlay import is_editor_view
+from engine_view_names import project_view_source
 from pub::incan_platform.store import (
     Lookup, Snapshot, SnapshotAdmission, Transaction, begin_compared, commit, lookup, owned, put,
 )
@@ -227,7 +228,7 @@ pub def observe_submit(
     inputs = [
         "settled-source-observation/5",
         str(project_library),
-        submit.view,
+        project_view_source(submit.view),
         source.0,
         submit.input_selection,
         admitted.pin,

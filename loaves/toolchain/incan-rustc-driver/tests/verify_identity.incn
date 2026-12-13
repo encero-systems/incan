@@ -217,9 +217,13 @@ def verify_identity_replies(context: Context) -> Result[None, str]:
 
 
 def prepare(settings: Settings) -> Result[Context, str]:
-    """Create a private installed-driver shape while leaving the supplied driver and sysroot unchanged."""
+    """
+    Create a private installed-driver shape while leaving the supplied driver and sysroot unchanged. Permissions in
+    the scratch must bind this user, because the unwritable-store check relies on them.
+    """
     if settings.scratch.exists():
         return Err(f"scratch directory already exists: {settings.scratch.0}")
+    require_binding_permissions(settings.scratch)?
     home = settings.scratch.joinpath("toolchain")
     make_directory(home.joinpath("bin"))?
     make_directory(settings.scratch.joinpath("logs"))?
@@ -237,6 +241,26 @@ def prepare(settings: Settings) -> Result[Context, str]:
             proof=home.joinpath("driver-library.proof"),
         ),
     )
+
+
+def require_binding_permissions(scratch: Path) -> Result[None, str]:
+    """
+    Refuse a user whom a read-only directory does not stop from writing. The unwritable-store check makes the home
+    read-only and expects the driver's proof write to fail; root ignores permission bits, so under root that check
+    would prove nothing.
+    """
+    directory = scratch.joinpath("read-only")
+    make_directory(directory)?
+    io_result(directory.chmod(true))?
+    created = directory.joinpath("witness").mkdir(false, false)
+    io_result(directory.chmod(false))?
+    io_result(directory.remove_tree())?
+    if created.is_ok():
+        return Err(
+            "the probe needs a user whom the home's permissions bind, because root ignores them: this user wrote into "
+            + "a read-only directory, so run the probe as another user",
+        )
+    return Ok(None)
 
 
 def compile(context: Context, name: str) -> Result[None, str]:

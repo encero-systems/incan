@@ -35,19 +35,24 @@ pub struct RustPublicRoot {
     pub paths: BTreeMap<RustTypeIdentity, String>,
 }
 
-/// Prefer a binding of the defining crate, then the lexically first binding that reaches the definition.
+/// Prefer the defining crate's own name when it is bound to the exact crate. Otherwise choose the first binding
+/// of that crate, then the first re-export that reaches the same native identity.
 pub fn select_rust_type<'a>(
     definition: &'a str,
     identity: RustTypeIdentity,
     roots: impl Iterator<Item = (&'a str, &'a RustPublicRoot)>,
 ) -> Option<Cow<'a, str>> {
+    let defining_root = definition.split_once("::").map(|(root, _)| root);
     let (alias, relative) = roots
         .filter_map(|(alias, root)| {
             let reexport = root.crate_id != identity.crate_id;
-            root.paths.get(&identity).map(|path| (reexport, alias, path.as_str()))
+            let renamed = Some(alias) != defining_root;
+            root.paths
+                .get(&identity)
+                .map(|path| (reexport, renamed, alias, path.as_str()))
         })
         .min()
-        .map(|(_, alias, relative)| (alias, relative))?;
+        .map(|(_, _, alias, relative)| (alias, relative))?;
     if definition.split_once("::") == Some((alias, relative)) {
         return Some(Cow::Borrowed(definition));
     }

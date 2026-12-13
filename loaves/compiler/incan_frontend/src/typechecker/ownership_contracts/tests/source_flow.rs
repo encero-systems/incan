@@ -846,10 +846,6 @@ const BRANCH_AND_LOOP_CASES: &[(&str, bool)] = &[
         true,
     ),
     (
-        "def readonly(mut value: Owned[int]) -> int:\n    mut view: Borrowed[int] = value\n    view = 2\n    return value\n",
-        true,
-    ),
-    (
         "def reborrow(mut value: Owned[int]) -> int:\n    mut parent: BorrowedMut[int] = value\n    mut child: BorrowedMut[int] = parent\n    parent = 2\n    return child\n",
         true,
     ),
@@ -920,6 +916,17 @@ const BRANCH_AND_LOOP_CASES: &[(&str, bool)] = &[
 /// Source branch and back-edge projections preserve consuming uses and distinguish Copy reads from transfers.
 #[test]
 fn source_flow_tracks_inputs_through_branches_and_loops() -> Result<(), Box<dyn std::error::Error>> {
+    let readonly = checked(
+        "def readonly(mut value: Owned[int]) -> int:\n    mut view: Borrowed[int] = value\n    view = 2\n    return value\n",
+    )?;
+    assert!(
+        readonly
+            .errors
+            .iter()
+            .any(|error| { error.message == "Cannot mutate 'view' - variable is immutable" }),
+        "{:?}",
+        readonly.errors
+    );
     for &(source, conflict) in BRANCH_AND_LOOP_CASES {
         let graph = source_graph(source)?.map_err(|error| format!("{source}\n{error:?}"))?;
         let analysis = flow::analyze(&graph).map_err(|error| format!("{source}\n{error:?}"))?;
@@ -953,15 +960,19 @@ fn source_flow_refuses_unprojected_dependencies() -> Result<(), Box<dyn std::err
         builtin.is_ok(),
         "a selected core builtin must retain its checked operands"
     );
-    for source in [
+    let local = checked(
         "def local(value: Borrowed[str], proof: Owned[int] = 0) -> None:\n    let view: Reference[str] = value\n",
-        "def temporary(proof: Owned[int] = 0) -> None:\n    let view: Borrowed[str] = \"temporary\"\n",
-    ] {
-        assert!(
-            source_graph(source)?.is_err(),
-            "unsupported dependency admitted: {source}"
-        );
-    }
+    )?;
+    assert!(
+        local
+            .errors
+            .iter()
+            .any(|error| error.stable_code() == Some("INCAN-T0123")),
+        "{:?}",
+        local.errors
+    );
+    let temporary = "def temporary(proof: Owned[int] = 0) -> None:\n    let view: Borrowed[str] = \"temporary\"\n";
+    assert!(source_graph(temporary)?.is_err(), "temporary dependency was admitted");
     Ok(())
 }
 
@@ -969,27 +980,16 @@ fn source_flow_refuses_unprojected_dependencies() -> Result<(), Box<dyn std::err
 /// never becomes Copy merely because the legacy caller-adaptation helper groups all reference types together.
 #[test]
 fn explicit_transfer_uses_copy_evidence() -> Result<(), Box<dyn std::error::Error>> {
-    for (source, conflict) in [
-        (
-            "def exclusive(value: Owned[&mut int]) -> &mut int:\n    let first: Owned[&mut int] = value\n    return value\n",
-            true,
-        ),
-        (
-            "def shared(value: Owned[&int]) -> &int:\n    let first: Owned[&int] = value\n    return value\n",
-            false,
-        ),
-        (
-            "def derived(value: Owned[Point]) -> Point:\n    let first: Owned[Point] = value\n    return value\n@derive(Copy)\nmodel Point:\n    x: int\n",
-            false,
-        ),
-        (
-            "def optional(value: Owned[Option[int]]) -> Option[int]:\n    let first: Owned[Option[int]] = value\n    return value\n",
-            false,
-        ),
+    let checker = TypeChecker::new();
+    assert!(checker.input_copy_value(&ResolvedType::Ref(Box::new(ResolvedType::Int))));
+    assert!(!checker.input_copy_value(&ResolvedType::RefMut(Box::new(ResolvedType::Int))));
+    for source in [
+        "def derived(value: Owned[Point]) -> Point:\n    let first: Owned[Point] = value\n    return value\n@derive(Copy)\nmodel Point:\n    x: int\n",
+        "def optional(value: Owned[Option[int]]) -> Option[int]:\n    let first: Owned[Option[int]] = value\n    return value\n",
     ] {
         let graph = source_graph(source)?.map_err(|error| format!("{source}\n{error:?}"))?;
         let analysis = flow::analyze(&graph).map_err(|error| format!("{source}\n{error:?}"))?;
-        assert_eq!(!analysis.conflicts.is_empty(), conflict, "{source}\n{analysis:?}");
+        assert!(analysis.conflicts.is_empty(), "{source}\n{analysis:?}");
     }
     Ok(())
 }

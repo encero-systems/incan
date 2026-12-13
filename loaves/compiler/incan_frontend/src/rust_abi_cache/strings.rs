@@ -14,6 +14,7 @@ use serde::ser::{self, Serialize, Serializer};
 pub(super) struct StringTable {
     ids: HashMap<String, u32>,
     strings: Vec<String>,
+    omit_implementations: bool,
 }
 
 impl StringTable {
@@ -47,6 +48,18 @@ pub(super) fn encode<T: Serialize + ?Sized>(value: &T, table: &RefCell<StringTab
         .map_err(|error| format!("cannot encode a Rust ABI cache record: {error}"))?;
     postcard::ser_flavors::Flavor::finalize(serializer.output)
         .map_err(|error| format!("cannot encode a Rust ABI cache record: {error}"))
+}
+
+/// Keep the signature's other fields in their existing typed positions. The implementation slots are restored
+/// from their own declaration rows after the codec reads the signature.
+pub(super) fn encode_signature(
+    value: &incan_lang::interop::RustItemKind,
+    table: &RefCell<StringTable>,
+) -> Result<Vec<u8>, String> {
+    table.borrow_mut().omit_implementations = true;
+    let encoded = encode(value, table);
+    table.borrow_mut().omit_implementations = false;
+    encoded
 }
 
 /// Decode one record whose strings index `strings`.
@@ -383,6 +396,9 @@ impl<C: ser::SerializeStruct> ser::SerializeStruct for Compound<'_, C> {
 
     /// Serialize one field value through the shared table; the field name passes through as it is.
     fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<(), C::Error> {
+        if matches!(key, "implemented_traits" | "implementations") && self.table.borrow().omit_implementations {
+            return self.inner.serialize_field(key, &Vec::<()>::new());
+        }
         let nested = self.nested(value);
         self.inner.serialize_field(key, &nested)
     }

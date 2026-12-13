@@ -8,6 +8,8 @@ use super::{
     dict_of_changeable_values, errors, keywords, list_of_changeable_elements, place_root_name,
 };
 
+use incan_lang::lang::types::ownership::OwnershipMode;
+
 impl TypeChecker {
     // ========================================================================
     // Declarations
@@ -667,6 +669,14 @@ impl TypeChecker {
             ViewAccess::Writable => {
                 for scrutinee in &source.scrutinees {
                     self.type_info.record_match_scrutinee_changed_in_place(*scrutinee);
+                }
+                for name in names {
+                    let Some(span) = self.lookup_symbol(&name).map(|symbol| symbol.span) else {
+                        continue;
+                    };
+                    if let Some(ty) = self.type_info.resolved_write_type(span, &name).cloned() {
+                        self.record_inferred_place_mode(&name, span, OwnershipMode::BorrowedMut, &ty, true);
+                    }
                 }
             }
             ViewAccess::ReadOnly(place) => {

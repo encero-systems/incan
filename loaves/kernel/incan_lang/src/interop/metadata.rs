@@ -279,6 +279,9 @@ pub struct RustMethodSig {
 /// One trait implementation extracted Rust metadata associates with a concrete type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RustImplementedTrait {
+    /// Physical declaration address. It comes from the record key and is independent of the checked signature.
+    #[serde(skip)]
+    pub definition: Option<String>,
     /// Canonical Rust trait path, for example `std::fmt::Display`.
     pub path: String,
     /// Whether the implementation is proven for `&mut Self` instead of `Self`.

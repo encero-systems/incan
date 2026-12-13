@@ -194,12 +194,20 @@ def namespace_companion_references(
     return references
 
 
+pub model NamespacePlanDemand:
+    """A scalar's selected demand when its checker authority is the restored namespace."""
+
+    pub module: str
+    pub key: RecordKey
+
+
 pub model CoveredBodyOwners:
-    """Exact checker owners carried by both an admitted namespace and its witnessed plan module."""
+    """Scalar authorities carried by both an admitted namespace and its witnessed plan module."""
 
     pub owners: Dict[str, str] = {}
     pub module_owners: Dict[str, list[str]] = {}
     pub symbols: Dict[str, str] = {}
+    pub namespace_demands: Dict[str, NamespacePlanDemand] = {}
 
     pub def include(mut self, module: str, owner: str, symbol: str) -> Result[None, str]:
         """Record `owner` under `module` and `symbol`; refuses a symbol or owner that another plan module claims."""

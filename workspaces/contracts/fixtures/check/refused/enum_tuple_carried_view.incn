@@ -12,4 +12,4 @@ def invalid(mut source: BorrowedMut[str]) -> int:
         (Some(text), _) =>
             source = "changed"
             return len(text)
-    return 0
+        _ => return 0

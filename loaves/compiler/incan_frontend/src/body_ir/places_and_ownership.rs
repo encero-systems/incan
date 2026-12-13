@@ -191,7 +191,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     }
 
     /// Record the owner and field of a copied read the liveness pass may turn into a transfer.
-    fn record_field_transfer_candidate(&mut self, place: &bir::Place) {
+    pub(super) fn record_field_transfer_candidate(&mut self, place: &bir::Place) {
         if let Some(local) = place.local_id()
             && let [
                 bir::PlaceElem::Field {
@@ -205,8 +205,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Whether an owner's last read may take one field out of it instead of copying that field.
     ///
-    /// The owner is a model the frame holds by value in a binding the source declared: never a parameter, a receiver,
-    /// a temporary or the storage a local alias names. The field is one stored field holding a source model or enum.
+    /// The owner is a model the frame holds by value in a binding the source declared. The field is one stored
+    /// field holding a source model or enum. Direct aliases name the same place, so liveness sees their later reads.
     /// The owner keeps its scope-exit drop, which rustc elaborates to the fields this read leaves behind (DD-0018).
     /// Text, tuples and collections keep their copy, because lowering refuses those partial moves. Whether the read is
     /// the owner's last is the caller's question.
@@ -235,7 +235,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             && declared(&owner.ty, &[SemanticSourceTargetKind::Model])
             && declared(ty, &[SemanticSourceTargetKind::Model, SemanticSourceTargetKind::Enum])
             && !self.reads_as_copy(ty)
-            && self.input_aliases.is_empty()
     }
 
     /// Whether reading a value of `ty` copies it: a scalar, or a model, class, newtype or enum whose checked derives

@@ -62,6 +62,8 @@ pub enum RecordFamily {
     Const,
     Static,
     MadePrivateType,
+    /// A Rust trait implementation reached from a type or trait declaration.
+    TraitImplementation,
     Vocabulary,
     SoftKeyword,
     ContractMetadata,
@@ -93,7 +95,7 @@ pub enum RecordFamily {
 
 impl RecordFamily {
     /// Families selected by a published compiler record directory.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Metadata,
         Self::Alias,
         Self::Partial,
@@ -107,6 +109,7 @@ impl RecordFamily {
         Self::Const,
         Self::Static,
         Self::MadePrivateType,
+        Self::TraitImplementation,
         Self::Vocabulary,
         Self::SoftKeyword,
         Self::ContractMetadata,
@@ -140,6 +143,7 @@ impl RecordFamily {
             Self::Const => "const",
             Self::Static => "static",
             Self::MadePrivateType => "made-private-type",
+            Self::TraitImplementation => LibraryDeclarationKind::TraitImplementation.name(),
             Self::Vocabulary => "vocabulary",
             Self::SoftKeyword => "soft-keyword",
             Self::ContractMetadata => "contract-metadata",

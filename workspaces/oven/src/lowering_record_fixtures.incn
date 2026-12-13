@@ -149,6 +149,50 @@ pub def lowering_example_run(
     return command_proof(outcome.stdout)
 
 
+pub def verify_keyed_field_metadata_replay(binary: str, root: Path) -> Result[None, str]:
+    """An edited sibling preserves a field metadata product whose model is used only by position."""
+    source = root.joinpath("src")
+    io_result(source.mkdir(true, true))?
+    write(
+        root.joinpath("loaf.toml"),
+        '[project]\nname = "plan_keyed_probe"\nversion = "0.1.0"\n[project.scripts]\nmain = "src/main.incn"\n',
+    )?
+    main = source.joinpath("main.incn")
+    write(
+        main,
+        "from graph_task import enabled, graph_task_spec\n\ndef main() -> Result[None, str]:\n"
+        + '    if enabled(1):\n        _ = graph_task_spec()?\n        println("spec")\n    return Ok(None)\n',
+    )?
+    member = source.joinpath("graph_task.incn")
+    original = (
+        "from std.json import JsonValue\nfrom std.mcp import ToolSpec\n\n"
+        + "pub model GraphTaskArguments:\n    pub task: str\n    pub budget: int\n\n"
+        + "pub def graph_task_spec() -> Result[JsonValue, str]:\n"
+        + '    spec = ToolSpec(\n        name="context_for_task",\n        description="Find context",\n'
+        + "        fields=GraphTaskArguments.__fields__(),\n        read_only=true,\n        open_world=false,\n"
+        + "    )\n    return spec.to_json_value()\n\n"
+        + "pub def enabled(code: int) -> bool:\n    return code == 0 or code == 1\n"
+    )
+    write(member, original)?
+    warm_store = root.joinpath("warm-store")
+    _ = lowering_example_run(binary, main, warm_store, "spec")?
+    write(member, original.replace("code == 0 or code == 1", "code in [0, 1]"))?
+    warm = lowering_example_run(binary, main, warm_store, "spec")
+    stop_example_engine(binary, warm_store)?
+    report = warm?
+    assert proof_count(report, "body_evaluations")? == 1
+    assert proof_count(report, "plan_function_reuses")? > 0
+    executable = root.joinpath("target/incan/release/bin/plan_keyed_probe")
+    warm_bytes = read_bytes(executable)?
+    io_result(root.joinpath("target").remove_tree())?
+    fresh_store = root.joinpath("fresh-store")
+    fresh = lowering_example_run(binary, main, fresh_store, "spec")
+    stop_example_engine(binary, fresh_store)?
+    _ = fresh?
+    assert warm_bytes == read_bytes(executable)?, "edited warm and fresh field metadata executables differ"
+    return Ok(None)
+
+
 pub model PlanReportPredecessor:
     """A fixture's sentinel at the preceding request's descriptor-adjacent report path."""
 

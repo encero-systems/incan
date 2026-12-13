@@ -59,24 +59,6 @@ pub(super) fn rest_destinations(
         .collect()
 }
 
-/// Keep legacy's unbuildable repeated rest spread refused instead of introducing a clone legacy never emits.
-fn rest_spread_moves_reused_local(arg: &ast::CallArg, operand: &bir::Operand, locals: &[bir::LocalDecl]) -> bool {
-    if !matches!(arg, ast::CallArg::PositionalUnpack(_) | ast::CallArg::KeywordUnpack(_)) {
-        return false;
-    }
-    let bir::Operand::Place(read) = operand else {
-        return false;
-    };
-    read.fact == bir::OwnershipFact::Clone
-        && !read.last_use
-        && read.place.projection.is_empty()
-        && read
-            .place
-            .local_id()
-            .and_then(|local| locals.get(local.index()))
-            .is_some_and(|local| matches!(local.origin, bir::LocalOrigin::UserBinding))
-}
-
 impl BodyBuilder<'_, '_> {
     /// Evaluate written arguments once, then pack rest values into explicit aggregates and bind complete slots.
     ///
@@ -133,9 +115,6 @@ impl BodyBuilder<'_, '_> {
                 Some(values) => values.next().ok_or("missing prepared rest argument")?,
                 None => (self.lower_expr_to_operand(expr, scope, out), self.resolve_ty(expr.span)),
             };
-            if rest_spread_moves_reused_local(arg, &operand, &self.locals) {
-                return Err("rest spread of a reused owned local: legacy moves its source".to_string());
-            }
             if !slots[slot].is_mut {
                 operand = self.owned_parameter_operand(expr, operand);
                 operand = self.push_assign_temp(bir::Rvalue::Use(operand), operand_ty, scope, hir_span(expr.span), out);

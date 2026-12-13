@@ -538,6 +538,7 @@ mod tests {
         let path = "core::clone::Clone";
         let implementations = vec![
             RustImplementedTrait {
+                definition: None,
                 predicate_evidence: None,
                 path: path.into(),
                 mutable_reference: false,
@@ -554,6 +555,7 @@ mod tests {
                 associated_type_bindings: Vec::new(),
             },
             RustImplementedTrait {
+                definition: None,
                 predicate_evidence: None,
                 path: path.into(),
                 mutable_reference: false,

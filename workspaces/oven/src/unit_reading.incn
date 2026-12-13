@@ -4,7 +4,7 @@ from std.json import JsonValue
 from json_fields import required_items, required_text, string_value, strings
 from toolchain import NativeCrate
 from toolchain_access import ToolchainAccess
-from unit import GRAPH_RUST_RECORDS, UnitDescription, UnitLoaf, UNIT_DESCRIPTION_SCHEMA
+from unit import GRAPH_RUST_RECORDS, SEED_GRAPH_RUST_RECORDS, UnitDescription, UnitLoaf, UNIT_DESCRIPTION_SCHEMA
 from error_text import json_result
 
 
@@ -34,7 +34,7 @@ pub def read_unit(value: JsonValue) -> Result[UnitDescription, str]:
             search=texts(value, "search")?,
             search_index=optional_text(value, "search_index")?,
             rust_abi=texts(value, "rust_abi")?,
-            graph_rust_cache=optional_text(value, GRAPH_RUST_RECORDS)?.unwrap_or(""),
+            graph_rust_cache=selected_rust_cache(value)?.unwrap_or(""),
             kind=required_text(value, "kind")?,
             program_entries=texts(value, "program_entries")?,
             vocab_entry=optional_text(value, "vocab_entry")?,
@@ -49,6 +49,13 @@ pub def read_unit(value: JsonValue) -> Result[UnitDescription, str]:
             toolchain_access=read_access(value)?,
         ),
     )
+
+
+pub def selected_rust_cache(value: JsonValue) -> Result[Option[str], str]:
+    """Read the binary ABI binding named by a typed description or its bootstrap JSON envelope."""
+    if value.get(GRAPH_RUST_RECORDS) is not None:
+        return optional_text(value, GRAPH_RUST_RECORDS)
+    return optional_text(value, SEED_GRAPH_RUST_RECORDS)
 
 
 def read_access(value: JsonValue) -> Result[ToolchainAccess, str]:

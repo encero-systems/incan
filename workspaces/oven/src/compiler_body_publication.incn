@@ -687,7 +687,7 @@ def prepare_optional_lowering_records(
             selected,
             outputs.namespaces,
             plan_modules,
-            [module for module in covered.module_owners.keys()],
+            covered,
             plan_reads,
             cutoff,
             admissions, refusals,
@@ -1086,7 +1086,7 @@ def prepare_lowering_records(
     selected: Option[Snapshot],
     namespaces: list[CompiledNamespaceValue] = [],
     admitted: list[AdmittedPlanModule] = [],
-    covered_modules: list[str] = [],
+    covered: CoveredBodyOwners = CoveredBodyOwners(),
     plan_reads: PlanReads = PlanReads(),
     cutoff: EditCutoff = EditCutoff(),
     admissions: Borrowed[PlanModuleAdmissions], refusals: Option[PlanRefusalReport] = None,
@@ -1109,7 +1109,7 @@ def prepare_lowering_records(
         bodies[value.symbol] = value
     scalar = stage_scalar_lowering(
         prepared, source, orders, scope, selected, cutoff, unit, origin, events, bodies, rechecked, fallbacks,
-        namespaces, plan_reads,
+        namespaces, covered, plan_reads,
     )?
     mut plan_keys = scalar.keys.clone()
     mut interface_namespace = scalar.namespace.clone()
@@ -1191,7 +1191,8 @@ def prepare_lowering_records(
         require_plan_refusal(report, refusals)?
         return Ok(work)
     prepare_native_interface(
-        projections, prepared, source, scope, unit, origin, values, report, plan_keys + carried, covered_modules,
+        projections, prepared, source, scope, unit, origin, values, report, plan_keys + carried,
+        [module for module in covered.module_owners.keys()],
         max([interface_namespace, carried_namespace]), orders, carried_digests,
     )?
     return Ok(work)

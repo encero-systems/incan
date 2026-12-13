@@ -6,8 +6,8 @@ mod paths;
 
 use crate::CodegraphRecord;
 use crumb::{
-    decode_graph_value, decode_index, decode_origins, decode_payload_row, encode_graph_value, encode_index,
-    encode_origins, encode_payload_row, payload_schema, read_first_row,
+    PayloadCodec, decode_graph_value, decode_index, decode_origins, encode_graph_value, encode_index, encode_origins,
+    read_first_row,
 };
 use serde_json::Value;
 use std::borrow::Borrow;
@@ -16,7 +16,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 /// Layout version of `.incngraph`. Independent Crumb origins and a paged range directory precede the record rows.
-pub const GRAPH_ARTIFACT_VERSION: u32 = 7;
+pub const GRAPH_ARTIFACT_VERSION: u32 = 8;
 
 /// A malformed or unsupported graph never supplies partial semantic facts to an inspection consumer.
 #[derive(Debug, thiserror::Error)]
@@ -87,6 +87,7 @@ fn write_graph_rows<R: Borrow<CodegraphRecord>>(
     let mut payload = Vec::new();
     let mut entries = Vec::with_capacity(records.len());
     let mut origins = BTreeSet::new();
+    let mut codecs = BTreeMap::new();
     for record in records {
         let mut wire = serde_json::to_value(record.borrow())?;
         drop(record);
@@ -106,9 +107,8 @@ fn write_graph_rows<R: Borrow<CodegraphRecord>>(
             package_origins(&wire, &mut origins)?;
         }
         let document = encode_graph_value(wire, &mut fields)?;
-        let (selector, model) = crumb_model(&kind)
-            .ok_or_else(|| GraphArtifactError::Malformed(format!("unknown graph record kind {kind}")))?;
-        let bytes = encode_payload_row(selector.to_vec(), model.to_string(), kind.clone(), id.clone(), document)
+        let bytes = payload_codec(&mut codecs, &kind)?
+            .write(&id, document)
             .ok_or_else(|| GraphArtifactError::Malformed("cannot encode graph Crumb row".into()))?;
         entries.push(Entry {
             kind,
@@ -178,7 +178,7 @@ pub struct GraphArtifact {
     origins: Vec<PackageOrigin>,
     index: Index,
     payload: Vec<u8>,
-    schemas: BTreeMap<String, Vec<u8>>,
+    codecs: BTreeMap<String, PayloadCodec>,
 }
 
 impl GraphArtifact {
@@ -222,20 +222,15 @@ impl GraphArtifact {
         if next != payload.len() {
             return Err(malformed());
         }
-        let mut schemas = BTreeMap::new();
+        let mut codecs = BTreeMap::new();
         for entry in &index.entries {
-            if !schemas.contains_key(&entry.kind)
-                && let Some((selector, model)) = crumb_model(&entry.kind)
-            {
-                let schema = payload_schema(selector, model).ok_or_else(malformed)?;
-                schemas.insert(entry.kind.clone(), schema);
-            }
+            payload_codec(&mut codecs, &entry.kind)?;
         }
         Ok(Self {
             origins,
             index,
             payload,
-            schemas,
+            codecs,
         })
     }
 
@@ -279,34 +274,20 @@ impl GraphArtifact {
     fn value(&self, entry: &Entry) -> Result<Value, GraphArtifactError> {
         let offset = usize::try_from(entry.offset).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?;
         let length = usize::try_from(entry.length).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?;
-        let row = decode_payload_row(&self.payload[offset..offset + length])
-            .ok_or_else(|| GraphArtifactError::Malformed("invalid graph Crumb row".into()))?;
-        let Some(expected) = self.schemas.get(&entry.kind) else {
-            return Err(GraphArtifactError::Malformed(format!(
-                "record `{}` has unknown kind `{}` with schema {:02x?}; no registered schema",
-                entry.id, entry.kind, row.schema,
-            )));
-        };
-        if &row.schema != expected {
-            return Err(GraphArtifactError::Malformed(format!(
-                "record `{}` ({}) has schema {:02x?}, expected {:02x?}",
-                entry.id, entry.kind, row.schema, expected,
-            )));
-        }
-        let (selector, model) = crumb_model(&entry.kind)
-            .ok_or_else(|| GraphArtifactError::Malformed(format!("unknown graph record kind {}", entry.kind)))?;
-        if row.selector != selector || row.model != model || row.kind != entry.kind || row.id != entry.id {
-            return Err(GraphArtifactError::Malformed("record does not match its index".into()));
-        }
-        let Value::Object(mut value) = decode_graph_value(&row.payload, &self.index.fields)? else {
+        let payload = self
+            .codecs
+            .get(&entry.kind)
+            .and_then(|codec| codec.read(&self.payload[offset..offset + length], &entry.id))
+            .ok_or_else(|| GraphArtifactError::Malformed("graph Crumb row does not match its index".into()))?;
+        let Value::Object(mut value) = decode_graph_value(&payload, &self.index.fields)? else {
             return Err(GraphArtifactError::Malformed("expected graph record fields".into()));
         };
         if value.contains_key("record") || value.contains_key("id") {
             return Err(GraphArtifactError::Malformed("repeated graph record identity".into()));
         }
-        value.insert("record".into(), Value::String(row.kind));
-        if !row.id.is_empty() {
-            value.insert("id".into(), Value::String(row.id));
+        value.insert("record".into(), Value::String(entry.kind.clone()));
+        if !entry.id.is_empty() {
+            value.insert("id".into(), Value::String(entry.id.clone()));
         }
         if entry.kind == "header"
             && value.get("schema_version").and_then(Value::as_u64) != Some(u64::from(crate::CODEGRAPH_SCHEMA_VERSION))
@@ -317,26 +298,43 @@ impl GraphArtifact {
     }
 }
 
+/// Prepare each registered row model once per graph, for both the writer and the lazy reader.
+fn payload_codec<'a>(
+    codecs: &'a mut BTreeMap<String, PayloadCodec>,
+    kind: &str,
+) -> Result<&'a PayloadCodec, GraphArtifactError> {
+    if !codecs.contains_key(kind) {
+        let (selector, model) = crumb_model(kind)
+            .ok_or_else(|| GraphArtifactError::Malformed(format!("unknown graph record kind {kind}")))?;
+        let codec = PayloadCodec::new(selector, model)
+            .ok_or_else(|| GraphArtifactError::Malformed(format!("cannot admit graph record model {model}")))?;
+        codecs.insert(kind.to_owned(), codec);
+    }
+    codecs
+        .get(kind)
+        .ok_or_else(|| GraphArtifactError::Malformed(format!("missing graph record model {kind}")))
+}
+
 /// The Crumb selector and versioned model path that a graph record kind's rows are written under; `None` for a kind
 /// the wire format does not know.
 fn crumb_model(kind: &str) -> Option<(&'static [u8], &'static str)> {
     Some(match kind {
-        "header" => (b"cghead\0", "incan.codegraph.header/3"),
-        "file" => (b"cgfile\0", "incan.codegraph.file/3"),
-        "namespace" => (b"cgnmsp\0", "incan.codegraph.namespace/3"),
-        "module" => (b"cgmodu\0", "incan.codegraph.module/3"),
-        "declaration" => (b"cgdecl\0", "incan.codegraph.declaration/3"),
-        "import" => (b"cgimpt\0", "incan.codegraph.import/3"),
-        "export" => (b"cgexpt\0", "incan.codegraph.export/3"),
-        "reference" => (b"cgrefe\0", "incan.codegraph.reference/3"),
-        "call" => (b"cgcall\0", "incan.codegraph.call/3"),
-        "containment" => (b"cgcont\0", "incan.codegraph.containment/3"),
-        "diagnostic" => (b"cgdiag\0", "incan.codegraph.diagnostic/3"),
-        "registry" => (b"cgregi\0", "incan.codegraph.registry/3"),
-        "c_binding" => (b"cgbind\0", "incan.codegraph.c-binding/3"),
-        "c_binding_call" => (b"cgclal\0", "incan.codegraph.c-binding-call/3"),
-        "c_binding_facade" => (b"cgfacd\0", "incan.codegraph.c-binding-facade/3"),
-        "capability" => (b"cgcapb\0", "incan.codegraph.capability/3"),
+        "header" => (b"cghead\0", "incan.codegraph.header/4"),
+        "file" => (b"cgfile\0", "incan.codegraph.file/4"),
+        "namespace" => (b"cgnmsp\0", "incan.codegraph.namespace/4"),
+        "module" => (b"cgmodu\0", "incan.codegraph.module/4"),
+        "declaration" => (b"cgdecl\0", "incan.codegraph.declaration/4"),
+        "import" => (b"cgimpt\0", "incan.codegraph.import/4"),
+        "export" => (b"cgexpt\0", "incan.codegraph.export/4"),
+        "reference" => (b"cgrefe\0", "incan.codegraph.reference/4"),
+        "call" => (b"cgcall\0", "incan.codegraph.call/4"),
+        "containment" => (b"cgcont\0", "incan.codegraph.containment/4"),
+        "diagnostic" => (b"cgdiag\0", "incan.codegraph.diagnostic/4"),
+        "registry" => (b"cgregi\0", "incan.codegraph.registry/4"),
+        "c_binding" => (b"cgbind\0", "incan.codegraph.c-binding/4"),
+        "c_binding_call" => (b"cgclal\0", "incan.codegraph.c-binding-call/4"),
+        "c_binding_facade" => (b"cgfacd\0", "incan.codegraph.c-binding-facade/4"),
+        "capability" => (b"cgcapb\0", "incan.codegraph.capability/4"),
         _ => return None,
     })
 }

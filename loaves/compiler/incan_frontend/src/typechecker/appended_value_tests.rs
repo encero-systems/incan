@@ -44,12 +44,14 @@ fn related(defaults: &str, error: &CompileError) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A match payload bound from a call result and a local a call result initializes move into the list when nothing
-/// uses them afterwards, as `Iterator.collect` appends what `__next__` returns.
+/// A match payload or a local initialized from an owned result moves into the list when nothing uses it afterwards.
+/// Standard iterator defaults follow this pattern, including a fallible poll's separately propagated success.
 #[test]
 fn an_append_moves_a_binding_the_body_gives_up() -> Result<(), Box<dyn std::error::Error>> {
     let defaults = "    def drain(mut self) -> list[T]:\n        mut items: list[T] = []\n        while true:\n            match self.__next__():\n                Some(item) => items.append(item)\n                None => return items\n\n    def first(mut self) -> list[Option[T]]:\n        mut polls: list[Option[T]] = []\n        polled = self.__next__()\n        polls.append(polled)\n        return polls\n";
-    let refusals = append_refusals(defaults)?;
+    let fallible = "\ntrait FallibleSource[T, E]:\n    def __next__(mut self) -> Result[Option[T], E]: ...\n\n    def drain(mut self) -> Result[list[T], E]:\n        mut items: list[T] = []\n        while true:\n            polled = self.__next__()\n            match polled?:\n                Some(item) => items.append(item)\n                None => return Ok(items)\n";
+    let parameters = "\ndef collect_one[T](value: T) -> list[T]:\n    mut items: list[T] = []\n    items.append(value)\n    return items\n";
+    let refusals = append_refusals(&format!("{defaults}{fallible}{parameters}"))?;
     assert!(refusals.is_empty(), "moved bindings refused: {refusals:?}");
     Ok(())
 }
@@ -83,13 +85,14 @@ fn an_append_refuses_a_binding_from_outside_its_loop() -> Result<(), Box<dyn std
     Ok(())
 }
 
-/// A field, an element, a local that names a field, and a payload bound from a field read a place the body keeps,
-/// so each append is refused.
+/// A field, an element, a field alias, a payload bound from a field, and a borrowed parameter read places the
+/// body cannot give up, so each append is refused.
 #[test]
 fn an_append_refuses_a_value_read_from_a_place() -> Result<(), Box<dyn std::error::Error>> {
     let defaults = "    def places(mut self) -> list[Option[T]]:\n        mut polls: list[Option[T]] = []\n        slot = Slot(value=self.__next__())\n        polls.append(slot.value)\n        listed = [self.__next__()]\n        polls.append(listed[0])\n        held = slot.value\n        polls.append(held)\n        return polls\n\n    def payload(mut self) -> list[T]:\n        mut items: list[T] = []\n        slot = Slot(value=self.__next__())\n        match slot.value:\n            Some(item) => items.append(item)\n            None => pass\n        return items\n";
-    let refusals = append_refusals(defaults)?;
-    assert_eq!(refusals.len(), 4, "{refusals:?}");
+    let parameter = "\ndef borrowed_one[T](value: Borrowed[T]) -> list[T]:\n    mut items: list[T] = []\n    items.append(value)\n    return items\n";
+    let refusals = append_refusals(&format!("{defaults}{parameter}"))?;
+    assert_eq!(refusals.len(), 5, "{refusals:?}");
     assert!(refusals.iter().all(|refusal| refusal.related_spans().is_empty()));
     Ok(())
 }
@@ -115,7 +118,7 @@ fn an_append_refuses_a_binding_a_closure_captures() -> Result<(), Box<dyn std::e
 /// names the view.
 #[test]
 fn an_append_refuses_a_binding_a_view_holds() -> Result<(), Box<dyn std::error::Error>> {
-    let defaults = "    def viewed(mut self) -> list[Option[T]]:\n        mut polls: list[Option[T]] = []\n        polled = self.__next__()\n        view: Borrowed[Option[T]] = polled\n        polls.append(polled)\n        println(len([view]))\n        return polls\n";
+    let defaults = "    def viewed(mut self) -> list[Option[T]]:\n        mut polls: list[Option[T]] = []\n        polled = self.__next__()\n        view: Borrowed[Option[T]] = polled\n        polls.append(polled)\n        match view:\n            Some(_) => pass\n            None => pass\n        return polls\n";
     let refusals = append_refusals(defaults)?;
     assert_eq!(refusals.len(), 1, "{refusals:?}");
     let related = related(defaults, &refusals[0]);

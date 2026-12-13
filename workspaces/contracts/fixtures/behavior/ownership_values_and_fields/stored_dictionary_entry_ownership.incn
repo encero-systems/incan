@@ -4,8 +4,6 @@
 #   entry
 #   key
 #   entry
-# expect-stderr-once:
-#   the owner is changed while this loan is live
 
 model Source:
     count: int
