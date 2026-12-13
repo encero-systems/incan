@@ -289,7 +289,7 @@ def assert_documentation_replay(
     ]
     for counter in compile_work:
         assert proof_count(replay.report, counter)? == 0, f"{source} performed {counter} on documentation-only replay"
-    starts = metadata_native_starts(trace, app.joinpath(source), false)?
+    starts = metadata_native_starts(trace, app.joinpath(source), false, command="run")?
     assert len(starts) == 0, f"documentation-only replay started a compiler or linker: {starts}"
     return Ok(None)
 

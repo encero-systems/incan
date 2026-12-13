@@ -1,6 +1,7 @@
 """Witness the published documentation values read by checked callable signatures."""
 
 from rust::std::cell import RefCell
+from rust::std::ops import Deref, DerefMut
 from rust::std::rc import Rc
 from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
@@ -56,31 +57,36 @@ model DocumentationValues:
     revisions: Dict[tuple[str, str], str] = {}
     files: ArtifactIdentities = ArtifactIdentities()
 
-
-pub class SignatureDocSelection:
-    """The authenticated documentation a request actually needs from its selected Loaves."""
-
-    state: Rc[RefCell[DocumentationValues]] = Rc.new(RefCell.new(DocumentationValues()))
-
-    pub def gather(self, unit: Borrowed[UnitDescription], keys: list[RecordKey]) -> Result[None, str]:
+    def gather(mut self, unit: Borrowed[UnitDescription], keys: list[RecordKey]) -> Result[None, str]:
         """Resolve missing anchors once per provider in this request, without opening other providers."""
-        mut selected = self.state.as_ref().borrow_mut()
         mut providers: Dict[str, set[str]] = {}
         for key in keys:
-            if (key.identity, key.facet) not in selected.revisions:
+            if (key.identity, key.facet) not in self.revisions:
                 if key.identity not in providers:
                     providers[key.identity] = set()
                 providers[key.identity].add(key.facet)
         for provider in providers.keys():
             anchors = sorted([anchor for anchor in providers[provider]])
-            values = selected_revisions(unit, provider, anchors, selected.files)?
+            values = selected_revisions(unit, provider, anchors, self.files)?
             for index in range(len(anchors)):
-                selected.revisions[(provider, anchors[index])] = values[index]
+                self.revisions[(provider, anchors[index])] = values[index]
         return Ok(None)
+
+
+pub model SignatureDocSelection:
+    """The authenticated documentation a request actually needs from its selected Loaves."""
+
+    state: Rc[RefCell[DocumentationValues]] = Rc.new(RefCell.new(DocumentationValues()))
+
+    pub def gather(self, unit: Borrowed[UnitDescription], keys: list[RecordKey]) -> Result[None, str]:
+        """Select missing documentation values through the shared request owner."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().gather(unit, keys)
 
     pub def revision(self, key: Borrowed[RecordKey]) -> str:
         """Return the revision gathered for this exact selector."""
-        return self.state.as_ref().borrow().revisions[(key.identity, key.facet)]
+        held = self.state.as_ref().borrow()
+        return held.deref().revisions[(key.identity, key.facet)]
 
     pub def matches(self, unit: Borrowed[UnitDescription], reads: Borrowed[ReadSets]) -> Result[bool, str]:
         """Authorize a native result or checker report only if every witnessed value is still selected."""
@@ -97,7 +103,8 @@ pub class SignatureDocSelection:
 
     pub def verify(self) -> Result[None, str]:
         """Require that selected artifact generations survived a selection or compilation."""
-        return self.state.as_ref().borrow().files.verify()
+        held = self.state.as_ref().borrow()
+        return held.deref().files.verify()
 
 
 def selected_revisions(
@@ -222,7 +229,7 @@ pub def stage_current_documentation(
     mut slots: set[str] = set()
     for edge in store_result(keys_with_prefix(selected, prefix))?:
         slots.add("\t".join(edge.split("\t")[1:6]) + "\t")
-    keys = [decode_record_key(slot)? for slot in sorted(slots)]
+    keys = [decode_record_key(slot)? for slot in sorted([slot for slot in slots])]
     documents.gather(unit, keys)?
     mut changed: list[RecordKey] = []
     for key in keys:

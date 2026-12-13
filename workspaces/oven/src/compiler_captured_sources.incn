@@ -65,7 +65,6 @@ pub model PreparedSourceInputs:
     pub transaction: Transaction
     pub keys: list[RecordKey]
     pub positioned: Dict[str, CapturedPosition] = {}
-    pub documentation: SignatureDocSelection = SignatureDocSelection()
     # The unit's own modules whose selected projection was carried rather than projected again.
     pub carried: set[str] = set()
     # Local modules projected from this request's sources for the same feature selection as publication.
@@ -142,6 +141,7 @@ pub def prepare_captured_source_inputs(
     compiler: str = "",
     retain_projections: bool = false,
     validated: bool = false,
+    documents: SignatureDocSelection = SignatureDocSelection(),
 ) -> Result[PreparedSourceInputs, str]:
     """
     Stage captured source projections and report only keys whose semantic values differ from the selected view. The
@@ -161,8 +161,7 @@ pub def prepare_captured_source_inputs(
     )
     staging.generation(compiler)?
     staging.rust_records()?
-    documents = SignatureDocSelection()
-    staging.changed.extend(stage_current_documentation(selected, transaction, unit, staging.origin, documents)?)
+    staging.published_documentation(documents)?
     for input in inputs:
         if input.path.endswith(".incn") and input.role in [
             InputRole.Root, InputRole.Member, InputRole.ProjectMember, InputRole.Resolved,
@@ -170,9 +169,7 @@ pub def prepare_captured_source_inputs(
             if let Some(identity) = staging.identity(input.path, input.role == InputRole.ProjectMember)?:
                 staging.stage(input, identity)?
     staging.pinned()?
-    mut prepared = staging.prepared_inputs()
-    prepared.documentation = documents
-    return Ok(prepared)
+    return Ok(staging.prepared_inputs())
 
 
 model SourceStaging:
@@ -211,6 +208,12 @@ model SourceStaging:
                 self.selected, self.prepared, self.origin, self.unit.graph_rust_selection,
                 self.unit.graph_rust_prior_index, values,
             )?)
+        return Ok(None)
+
+    def published_documentation(mut self, documents: SignatureDocSelection) -> Result[None, str]:
+        """Stage revisions only for published documentation with an existing compiled reader."""
+        changed = stage_current_documentation(self.selected, self.prepared, self.unit, self.origin, documents)?
+        self.changed.extend(changed)
         return Ok(None)
 
     def identity(mut self, path: str, project_member: bool) -> Result[Option[Tuple[str, str]], str]:
