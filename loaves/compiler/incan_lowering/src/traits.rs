@@ -36,7 +36,7 @@ impl<'a> ProjectTraits<'a> {
     /// Keep ordinary bodies in source order and specialize each imported or local default only for its adopters.
     pub(crate) fn append_bodies(&self, module: &BodyIrModule, bodies: &mut Vec<Body>) -> Result<(), String> {
         for body in &module.bodies {
-            if let Some(identity) = body.canonical.as_ref().filter(|_| is_default_body(module, body)) {
+            if let Some(identity) = body.canonical.as_ref().filter(|_| module.body_is_trait_default(body)) {
                 self.adopters
                     .get_or_init(|| TraitAdopters::new(self.modules))
                     .append(body, identity, bodies)?;
@@ -48,21 +48,9 @@ impl<'a> ProjectTraits<'a> {
     }
 }
 
-/// A retained trait method body, including receiver-free associated defaults.
-pub fn is_default_body(module: &BodyIrModule, body: &Body) -> bool {
-    let Some(identity) = &body.canonical else {
-        return false;
-    };
-    module.trait_declarations.iter().any(|owner| {
-        owner.origin == identity.origin
-            && owner.declaration_span.start <= identity.declaration_span.start
-            && identity.declaration_span.end <= owner.declaration_span.end
-    })
-}
-
 /// Keep dependency generic-owner methods governed until a call or native bridge selects them.
 pub fn is_lazy_method_body(module: &BodyIrModule, body: &Body) -> bool {
-    if is_default_body(module, body) {
+    if module.body_is_trait_default(body) {
         return true;
     }
     let Some(first) = body.locals.first() else {
