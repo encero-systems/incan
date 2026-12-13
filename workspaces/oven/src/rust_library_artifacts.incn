@@ -1,0 +1,38 @@
+"""Name Rust library outputs and keep a static archive with its compiler-reported native link inputs."""
+
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from rust_library_items import graph_members
+
+
+pub const NATIVE_STATIC_LINK_SUFFIX: str = ".native-static-libs"
+
+
+pub def static_library(directory: Path, crate_name: str, unit: str) -> Path:
+    """The exact archive that rustc names for the selected static library unit."""
+    return directory.joinpath(f"lib{crate_name}-{unit}.a")
+
+
+pub def native_static_links(archive: Path) -> Path:
+    """The adjacent rustc response file for the archive's final native link."""
+    return Path(archive.0 + NATIVE_STATIC_LINK_SUFFIX)
+
+
+pub def library_outputs(artifact: Path, graph: Path, dependencies: Path) -> list[Path]:
+    """The complete unit publication, including the archive's link inputs when it has a foreign static ABI."""
+    outputs = [artifact] + graph_members(graph) + [dependencies]
+    if artifact.name().endswith(".a"):
+        return outputs + [native_static_links(artifact)]
+    return outputs
+
+
+pub def prepare_library_codegen(directory: Path, crate_name: str, unit: str) -> Result[list[str], str]:
+    """Retire private verifier links and ask rustc for the static archive's final link inputs."""
+    archive = static_library(directory, crate_name, unit)
+    links = native_static_links(archive)
+    if archive.is_symlink():
+        io_result(archive.unlink())?
+    # A compiler invocation must leave its own report, including an empty one when no native libraries are needed.
+    if links.is_symlink() or links.is_file():
+        io_result(links.unlink())?
+    return Ok(["--print", f"native-static-libs={links.0}"])

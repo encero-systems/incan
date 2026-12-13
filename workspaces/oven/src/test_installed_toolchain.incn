@@ -16,6 +16,7 @@ from home_paths import TOOLCHAIN
 from json_fields import array_value, required_items, string_value
 from native_references import NATIVE_CLOSURE_SCHEMA, NativeAnchors, closure_reference
 from observation import file_digest, observe, observed_metadata
+from rust_library_artifacts import native_static_links
 from rust_target import decoded
 from scratch import scratch_directory
 from toolchain_archive import ToolchainStage, archive, install_toolchain, require_readable_packed_graphs, run_command
@@ -153,7 +154,7 @@ pub def test_a_pack_publishes_its_archive_whole_or_not_at_all() -> Result[None, 
 
 
 pub def test_a_pack_shares_equal_published_payloads_without_replacing_producer_files() -> Result[None, str]:
-    """Share equal profile graphs and native snapshot libraries while preserving each path's producer proof."""
+    """Share profile graphs and native libraries while preserving producer proofs and static link arguments."""
     temporary = scratch_directory()?
     scratch = temporary.path()
     loaves = scratch.joinpath("loaves")
@@ -171,6 +172,12 @@ pub def test_a_pack_shares_equal_published_payloads_without_replacing_producer_f
         library = graph.parent().joinpath("libfixture.rlib")
         write(library, f"library bytes for {profile}")?
         record_payload(library, f"native {profile}")?
+        archive = graph.parent().joinpath("libfixture.a")
+        links = native_static_links(archive)
+        write(archive, f"archive bytes for {profile}")?
+        write(links, f"link arguments for {profile}")?
+        record_payload(archive, f"static native {profile}")?
+        record_payload(links, f"static native {profile}")?
         closure = graph.parent().joinpath("fixture.native.json")
         write_file(
             closure,
@@ -228,6 +235,11 @@ def verify_native_archive_alias(profile: Path, name: str) -> Result[None, str]:
     assert observed_metadata(native)?.inode == observed_metadata(standard)?.inode
     assert read(record_path(native))?.contains(f"native {name}")
     assert read(record_path(standard))?.contains(f"native {name}")
+    archive = native.parent().joinpath("libfixture.a")
+    links = native_static_links(archive)
+    assert read(archive)? == f"archive bytes for {name}"
+    assert read(links)? == f"link arguments for {name}"
+    assert read(record_path(links))?.contains(f"static native {name}")
     return Ok(None)
 
 

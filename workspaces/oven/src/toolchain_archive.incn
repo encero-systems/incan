@@ -44,6 +44,7 @@ from native_references import (
 )
 from rust_registry import read_registry_units
 from rust_macro_files import macro_receipt_name
+from rust_library_artifacts import NATIVE_STATIC_LINK_SUFFIX
 from target_selection import cross_target
 from toolchain_target_pack import target_installation
 from rust_target import decoded
@@ -556,8 +557,9 @@ pub class ToolchainStage:
         for file in (
             source.iterdir().map_err((error) => f"standard profile directory: cannot {error.message()}")?
         ):
-            if file.is_file() and is_native_library(file.name()):
-                names.append(file.name())
+            name = file.name()
+            if file.is_file() and (is_native_library(name) or name.endswith(".a" + NATIVE_STATIC_LINK_SUFFIX)):
+                names.append(name)
         mut listed: list[str] = []
         mut libraries: list[tuple[str, FileMetadata, str]] = []
         for name in sorted(names):

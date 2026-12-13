@@ -678,6 +678,8 @@ pub def library_arguments(declared: RustFacet) -> list[str]:
     """The crate selection shared by compilation and inspection; linking remains facet-owned."""
     mut arguments = [declared.library, "--crate-name", declared.crate_name]
     arguments = arguments + ["--crate-type", declared.kind, "--edition", declared.edition]
+    if declared.kind == "dylib":
+        arguments = arguments + ["-C", "prefer-dynamic"]
     if declared.kind == "proc-macro":
         arguments = arguments + ["--extern", "proc_macro"]
     if declared.library_unstable():

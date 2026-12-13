@@ -108,6 +108,7 @@ def selected(name: str, standard: bool) -> bool:
         or ".rlib." in name
         or ".dylib." in name
         or ".so." in name
+        or ".a." in name
         or ".incnlib." in name
         or ".incnbody." in name
         or ".rustabi." in name

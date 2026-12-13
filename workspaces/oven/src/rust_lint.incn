@@ -81,7 +81,7 @@ pub def lint_rust(request: RustBuild) -> Result[i32, str]:
     mut total = 0
     for facet in facets:
         declared = rust_facet(facet.project, true, prepared.manifests)?
-        if declared.kind not in ["lib", "proc-macro"]:
+        if declared.kind in ["", "incan"]:
             continue
         # 3. One clippy check per Rust library.
         report = lint_library(clippy, facet, declared, output, prepared, built, search)?

@@ -48,6 +48,7 @@ from rust_freshness import (
 )
 from rust_library_identity import installed_symbols, recorded_symbols, rust_library_producer_key
 pub from rust_library_identity import rust_library_graph_key
+from rust_library_artifacts import library_outputs
 from rust_library_items import graph_members, publish_rust_graph, record_graph_observation
 from rust_portable import portable_reusable, record_portable
 from rust_publisher_inputs import observed_publisher_externs, publisher_arguments, publisher_paths
@@ -777,7 +778,7 @@ def installed_rust_library(
     )?
     graph = directory.joinpath(f"{declared.crate_name}.incngraph")
     dependencies = directory.joinpath("library.d")
-    outputs = [artifact] + graph_members(graph) + [dependencies]
+    outputs = library_outputs(artifact, graph, dependencies)
     stamp = directory.joinpath("library.oven-inputs")
     why = staleness(outputs, stamp, key)?
     mut relocation: Option[Key] = None
@@ -813,7 +814,7 @@ def installed_rust_library(
         Some(selected) => selected
         None => key
 
-    proof_outputs = [artifact] + graph_members(graph) + [dependencies]
+    proof_outputs = library_outputs(artifact, graph, dependencies)
     record_portable(directory, portable, proof_outputs, Some(written))?
     # 3. Consumers search the same graph-selected native closure as the installed producer.
     select_compiler_observations(key.compiler_observations)?
@@ -1025,7 +1026,7 @@ def compile_local_rust_library(
     )?
     if key.refusal == "":
         identity = rust_library_graph_key(key, toolchain.driver)?.digest
-        outputs = [artifact] + graph_members(graph) + [dependencies]
+        outputs = library_outputs(artifact, graph, dependencies)
         record_portable(directory, key, outputs)?
         portable = directory.joinpath("library.portable-inputs")
         evidence = macro_library_evidence(directory, key, portable)?
@@ -1095,7 +1096,7 @@ def refresh_baked_rust_graph(
 
     graph = directory.joinpath(f"{declared.crate_name}.incngraph")
     dependencies = directory.joinpath("library.d")
-    prior_outputs = [artifact] + graph_members(graph) + [dependencies]
+    prior_outputs = library_outputs(artifact, graph, dependencies)
     native = rust_library_producer_key(
         facet, directory, arguments, environment, request, toolchain, source_root=declared.source_root,
     )?
@@ -1110,7 +1111,7 @@ def refresh_baked_rust_graph(
     )?
     if current.digest != native.digest:
         return Err(f"Rust producer inputs changed while refreshing {declared.crate_name}'s baked graph")
-    outputs = [artifact] + graph_members(graph) + [dependencies]
+    outputs = library_outputs(artifact, graph, dependencies)
     record_portable(directory, native, outputs, Some(written))?
     identity = rust_library_graph_key(native, toolchain.driver)?.digest
     portable = directory.joinpath("library.portable-inputs")

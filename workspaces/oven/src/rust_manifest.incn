@@ -13,7 +13,7 @@ pub model RustFacet:
     """What a local Loaf's manifest says about its Rust crate."""
 
     pub crate_name: str
-    # `lib`, `proc-macro`, or an `incan` provider; empty when the Loaf has no library crate.
+    # The validated Rust library type, an `incan` provider, or empty when the Loaf has no library.
     pub kind: str
     pub edition: str
     # The library crate's Rust or Incan root file, when there is one.
@@ -71,7 +71,7 @@ pub def rust_facet(
     package = project_intent.intent.name
     crate_name = project_intent.intent.rust_name
     edition = project_intent.intent.rust_edition
-    # 2. A library crate is the `src/lib.rs` of the source root, and the manifest may type it a procedural macro.
+    # 2. A library crate is the `src/lib.rs` of the source root, with the crate type selected at intake.
     source_root = match optional_string(document, "rust.source.root")?:
         Some(declared) => root.joinpath(declared).0
         None => ""
@@ -79,7 +79,7 @@ pub def rust_facet(
         "" => project
         _ => source_root
     mut library = Path(base).joinpath("src").joinpath("lib.rs")
-    mut kind = library_type(document, library)?
+    mut kind = library_type(project_intent.intent.rust_type, library)
     # 3. Each `[[rust.bin]]` is a crate of its own, and may need unstable features or the toolchain's libraries.
     binaries = read_binaries(document, root)?
     # 4. An Incan library supplies its compiled Rust crate; a project with neither language's crate is refused.
@@ -118,13 +118,13 @@ def crate_name_of(document: TomlValue, package: str) -> Result[str, str]:
         None => return Ok(package.replace("-", "_"))
 
 
-def library_type(document: TomlValue, library: Path) -> Result[str, str]:
-    """The library crate's type (`lib` unless `rust.type` says otherwise), or empty when there is no library file."""
+def library_type(kind: str, library: Path) -> str:
+    """Use the validated type for a Rust library root, defaulting to `lib`."""
     if not library.is_file():
-        return Ok("")
-    match optional_string(document, "rust.type")?:
-        Some(declared) => return Ok(declared)
-        None => return Ok("lib")
+        return ""
+    if kind == "":
+        return "lib"
+    return kind
 
 
 def declared_library_features(document: TomlValue) -> Result[list[str], str]:

@@ -23,6 +23,7 @@ from rust_freshness import (
     relocate_dependencies,
     session_environment_arguments,
 )
+from rust_library_artifacts import native_static_links, prepare_library_codegen, static_library
 from rust_library_identity import rust_library_producer_key
 from rust_library_items import publish_rust_graph
 from rust_macro_files import macro_receipt_name
@@ -74,16 +75,20 @@ pub def compile_rust_producer(
     trace(f"unit {declared.crate_name} rust: compiled identity={identified.digest} (not baked) {identified.refusal}")
     context = artifact_context(facet, declared, request.profile)?
     # A previous verifier read can leave a borrowed archive where rustc will write.
-    if let Some(previous) = library_artifact(output, declared.crate_name, context, declared.kind)?:
-        if previous.is_symlink():
-            io_result(previous.unlink())?
+    mut emitted: list[str] = []
+    if declared.kind == "staticlib":
+        emitted = prepare_library_codegen(output, declared.crate_name, context)?
+    else:
+        if let Some(previous) = library_artifact(output, declared.crate_name, context, declared.kind)?:
+            if previous.is_symlink():
+                io_result(previous.unlink())?
     pending = output.joinpath(f"{declared.crate_name}.incngraph.{id()}.pending")
     incremental = rust_incremental_arguments(incremental_directory(request, facet, "library"), arguments)
     session = session_environment_arguments(variables)
     scope = source_scope_arguments(declared.source_root)
     graph_arguments = ["--rust-compile-codegraph", pending.0, facet.project] + scope + session + [
         "--sysroot", toolchain.sysroot,
-    ] + incremental + materialized_arguments(invocation, identified)
+    ] + incremental + materialized_arguments(invocation, identified) + emitted
     receipt = output.joinpath(macro_receipt_name())
     invoke_rustc(
         toolchain.driver, graph_arguments, environment, declared.library_unstable(),
@@ -106,6 +111,9 @@ pub def compile_rust_producer(
     if scratch is not None:
         place(dependencies, directory.joinpath(dependencies.name()))?
         place(artifact, directory.joinpath(artifact.name()))?
+        if declared.kind == "staticlib":
+            links = native_static_links(artifact)
+            place(links, directory.joinpath(links.name()))?
         if receipt.is_file():
             place(receipt, directory.joinpath(receipt.name()))?
     return Ok(directory.joinpath(artifact.name()))
@@ -128,6 +136,11 @@ def redirect_outputs(arguments: list[str], output: Path) -> list[str]:
 
 pub def library_artifact(directory: Path, crate_name: str, unit: str, kind: str) -> Result[Option[Path], str]:
     """Find the selected library kind before and after compilation, ignoring artifacts from a previous kind."""
+    if kind == "staticlib":
+        archive = static_library(directory, crate_name, unit)
+        if archive.is_file() and native_static_links(archive).is_file():
+            return Ok(Some(archive))
+        return Ok(None)
     for candidate in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
         name = candidate.name()
         if not name.startswith(f"lib{crate_name}-{unit}."):

@@ -176,8 +176,8 @@ pub def validate_facets(
         for key in ["name", "type", "edition"]:
             if key in rust_facet:
                 value = required(rust_facet, key, manifest, ["rust", key])?
-                if key == "type" and value not in ["lib", "proc-macro"]:
-                    return Err(refusal(manifest, ["rust", key], IntakeErrorKind.Invalid, "unsupported Rust type"))
+                if key == "type":
+                    validate_rust_library_type(value, manifest, issued)?
                 if key == "edition" and value not in ["2015", "2018", "2021", "2024"]:
                     return Err(refusal(manifest, ["rust", key], IntakeErrorKind.Invalid, "unsupported Rust edition"))
         if "source" in rust_facet:
@@ -215,6 +215,19 @@ pub def validate_facets(
         allowed(vocab, ["entry"], manifest, ["vocab"])?
         required(vocab, "entry", manifest, ["vocab", "entry"])?
     return Ok(None)
+
+
+def validate_rust_library_type(kind: str, manifest: str, issued: bool) -> Result[None, IntakeError]:
+    """Keep adopted dependency types separate from the artifact types an authored Loaf can build."""
+    if kind in ["lib", "proc-macro"]:
+        return Ok(None)
+    if issued:
+        detail = f"unsupported adopted Rust type `{kind}`. Expected lib or proc-macro"
+        return Err(refusal(manifest, ["rust", "type"], IntakeErrorKind.Unsupported, detail))
+    if kind in ["rlib", "dylib", "cdylib", "staticlib"]:
+        return Ok(None)
+    detail = f"unsupported Rust library type `{kind}`. Expected lib, rlib, dylib, cdylib, staticlib or proc-macro"
+    return Err(refusal(manifest, ["rust", "type"], IntakeErrorKind.Unsupported, detail))
 
 
 def validate_binaries(value: TomlValue, manifest: str) -> Result[None, IntakeError]:

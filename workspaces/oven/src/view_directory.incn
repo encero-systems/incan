@@ -285,7 +285,8 @@ def all_same(store: Path, files: list[FactFile], view: Path, prefix: str, link_r
 def rust_test_input(file: FactFile) -> bool:
     """Select only the archive and graph inputs the verifier reads from a Rust facet's private view."""
     return not file.program and (
-        file.path.endswith(".rlib") or file.path.endswith(".incngraph") or file.path.endswith(".incngraph.rustabi")
+        file.path.endswith(".rlib") or file.path.endswith(".a")
+        or file.path.endswith(".incngraph") or file.path.endswith(".incngraph.rustabi")
     )
 
 

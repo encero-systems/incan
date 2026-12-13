@@ -1,0 +1,94 @@
+"""Local Rust library types are retained by the ordinary build and exposed in its unit receipt."""
+
+from std.fs import Path
+from std.testing import fail
+from rust::std::env::consts import OS
+from rust::std::process import Command
+from files import make_directory, write
+from registry_units import RegistryUnits
+from rust_build import RustBuild, rust_output
+from rust_library_artifacts import native_static_links
+from rust_manifest import rust_facet
+from rust_target import decoded, run_text
+from rust_unit_receipts import read_receipt
+from rust_units import build_rust
+from scratch import scratch_directory
+from toolchain import load_toolchain, rust_compiler
+
+
+pub def test_rust_facet_cdylib_and_staticlib() -> Result[None, str]:
+    """Build all four explicit library types and run Rust and C callers using their receipts."""
+    scratch = scratch_directory()?
+    project = scratch.path()
+    make_directory(project.joinpath("src"))?
+    source = "#[unsafe(no_mangle)]\npub extern \"C\" fn fixture_value() -> i32 { 42 }\n"
+    write(project.joinpath("src/lib.rs"), source)?
+    toolchain = load_toolchain()?
+    registry = RegistryUnits(units=[], search=[])
+    request = RustBuild(project=project.0, rustc=rust_compiler(toolchain), registry=registry, toolchain=Some(toolchain))
+    for kind in ["rlib", "dylib", "cdylib", "staticlib"]:
+        write_manifest(project, kind)?
+        assert rust_facet(project.0)?.kind == kind
+        assert len(build_rust(request)?) == 0
+        output = rust_output(project, request.profile)
+        receipt = read_receipt(output.joinpath("units.json"))?
+        artifact = Path(receipt["crate_types"].artifact)
+        assert artifact.is_file()
+        assert artifact.name().startswith("libcrate_types-")
+        if kind == "staticlib":
+            assert artifact.name().endswith(".a")
+            run_c_consumer(output, artifact)?
+        elif kind == "rlib":
+            assert artifact.name().endswith(".rlib")
+        elif OS == "macos":
+            assert artifact.name().endswith(".dylib")
+        else:
+            assert artifact.name().endswith(".so")
+        if kind in ["rlib", "dylib"]:
+            run_rust_consumer(project, request.rustc, artifact, kind)?
+    return Ok(None)
+
+
+pub def test_rust_facet_excludes_an_unsupported_library_type() -> Result[None, str]:
+    """Reject a library type outside the local envelope before invoking a compiler."""
+    scratch = scratch_directory()?
+    project = scratch.path()
+    write_manifest(project, "bin")?
+    match rust_facet(project.0):
+        Ok(_) => fail("unsupported Rust library type `bin` was admitted")
+        Err(reason) => assert "unsupported Rust library type `bin`" in reason, reason
+    return Ok(None)
+
+
+def write_manifest(project: Path, kind: str) -> Result[None, str]:
+    """Select a crate type without moving the source or the profile's build view."""
+    identity = "[project]\nname = 'crate_types'\nversion = '1.0.0'\n"
+    return write(project.joinpath("loaf.toml"), identity + f"[rust]\ntype = '{kind}'\n")
+
+
+def run_rust_consumer(project: Path, rustc: str, artifact: Path, kind: str) -> Result[None, str]:
+    """Link and run a Rust caller using the artifact and, for a dylib, the matching toolchain runtime."""
+    directory = project.joinpath("target")
+    source = directory.joinpath("consumer.rs")
+    binary = directory.joinpath("consumer")
+    write(source, "fn main() { assert_eq!(crate_types::fixture_value(), 42); }\n")?
+    mut arguments = [source.0, "--edition", "2024", "--extern", f"crate_types={artifact.0}", "-o", binary.0]
+    if kind == "dylib":
+        runtime = run_text(rustc, ["--print", "target-libdir"], [])?.strip()
+        arguments.extend(["-C", f"link-arg=-Wl,-rpath,{artifact.parent().0}", "-C", f"link-arg=-Wl,-rpath,{runtime}"])
+    _ = run_text(rustc, arguments, [])?
+    result = Command.new(binary.0).output().map_err((error) => str(error))?
+    assert result.status.success(), decoded(result.stderr)
+    return Ok(None)
+
+
+def run_c_consumer(output: Path, archive: Path) -> Result[None, str]:
+    """Link the receipt's archive with the arguments rustc wrote while producing it, then execute the result."""
+    source = output.joinpath("caller.c")
+    binary = output.joinpath("caller")
+    links = native_static_links(archive)
+    assert links.is_file(), links.0
+    write(source, "int fixture_value(void); int main(void) { return fixture_value() != 42; }\n")?
+    _ = run_text("cc", [source.0, archive.0, f"@{links.0}", "-o", binary.0], [])?
+    _ = run_text(binary.0, [], [])?
+    return Ok(None)
