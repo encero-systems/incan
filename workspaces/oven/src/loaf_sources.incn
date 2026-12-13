@@ -29,8 +29,9 @@ pub model LoafSelection:
     pub source_root: str
     # The Rust source root `[rust] source.root` declares, empty when it declares none.
     pub rust_root: str = ""
-    # The license file and README the manifest names, project-relative.
-    pub documents: list[str] = []
+    # The license files and README the manifest names, project-relative.
+    pub license_files: list[str] = []
+    pub readme: str = ""
 
 
 pub def unit_source_files(
@@ -76,14 +77,25 @@ pub def rust_source_tree(root: Path, declared: str) -> Option[Path]:
     return None
 
 
-pub def named_documents(parsed: TomlValue) -> list[str]:
-    """The license file and README a manifest names by path; a boolean `readme` names none."""
-    mut named: list[str] = []
-    for key in ["project.license-file", "project.readme"]:
-        match parsed.get_optional[str](key):
-            Ok(Some(path)) => named.append(path)
-            _ => pass
-    return named
+pub def license_name(filename: str) -> bool:
+    """Whether a root file's name counts as a license under RFC 125."""
+    for prefix in ["license", "licence", "copying", "unlicense"]:
+        if filename.lower().startswith(prefix):
+            return true
+    return false
+
+
+pub def readme_name(filename: str) -> bool:
+    """Whether a root file's name counts as a README under RFC 125."""
+    return filename.lower().startswith("readme")
+
+
+def named_licenses(parsed: TomlValue) -> list[str]:
+    """The license paths declared in the manifest, including the earlier singular field."""
+    mut files = parsed.get_optional[list[str]]("project.license-files").unwrap_or(None).unwrap_or([])
+    if let Ok(Some(path)) = parsed.get_optional[str]("project.license-file"):
+        files.append(path)
+    return files
 
 
 pub def selection_of(directory: Path, snapshot: ManifestSnapshot) -> Result[LoafSelection, str]:
@@ -98,7 +110,8 @@ pub def selection_of(directory: Path, snapshot: ManifestSnapshot) -> Result[Loaf
             intent=intent,
             source_root=source_root_for(directory, intent),
             rust_root=rust_root.unwrap_or(""),
-            documents=named_documents(snapshot.parsed),
+            license_files=named_licenses(snapshot.parsed),
+            readme=snapshot.parsed.get_optional[str]("project.readme").unwrap_or(None).unwrap_or(""),
         ),
     )
 
@@ -114,8 +127,8 @@ pub def loaf_sources(selection: LoafSelection, manifest: bytes) -> Result[list[T
     root = selection.root
     # 1. The manifest, documents and each facet's selected sources.
     mut files = [root.joinpath("loaf.toml").0]
-    for document in selection.documents + root_documents(root)?:
-        if root.joinpath(document).is_file():
+    for document in selection.license_files + [selection.readme] + root_documents(root)?:
+        if document != "" and root.joinpath(document).is_file():
             files.append(root.joinpath(document).0)
     files.extend(incan_sources(selection)?)
     files.extend(c_sources(selection)?)
@@ -246,11 +259,8 @@ def root_documents(root: Path) -> Result[list[str], str]:
     mut found: list[str] = []
     for entry in root.iterdir().map_err((error) => f"cannot list {root.0}: {error.message()}")?:
         name = entry.name()
-        lowered = name.lower()
-        for prefix in ["license", "licence", "copying", "unlicense", "readme"]:
-            if lowered.startswith(prefix) and entry.is_file():
-                found.append(name)
-                break
+        if (license_name(name) or readme_name(name)) and entry.is_file():
+            found.append(name)
     return Ok(sorted(found))
 
 

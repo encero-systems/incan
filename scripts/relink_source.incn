@@ -68,14 +68,15 @@ pub def require_oven_sources(context: NativeContext, oven: Path) -> Result[JsonV
         None => return Err(f"the newly built Oven at {oven.0} could not name its project's sources")
 
 
-pub def record_oven_source(context: NativeContext, identity: JsonValue) -> Result[None, str]:
-    """Write the selected Oven's source identity into the candidate manifest that pack will carry."""
+pub def record_oven_source(context: NativeContext, identity: JsonValue, commit: str) -> Result[None, str]:
+    """Write the selected Oven's source identity and compiler source commit into the packed manifest."""
     path = context.toolchain_directory().joinpath("toolchain.json")
     mut document = read_json(path)?
     if let Some(recorded) = document.get(OVEN_SOURCE):
-        if same_source_identity(recorded, identity):
+        if same_source_identity(recorded, identity) and manifest_string(document, "source_sha").unwrap_or("") == commit:
             return Ok(None)
     json_result(document.set(OVEN_SOURCE, identity))?
+    json_result(document.set("source_sha", JsonValue.string(commit)))?
     return replace_json(path, document)
 
 

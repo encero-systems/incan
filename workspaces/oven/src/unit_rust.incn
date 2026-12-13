@@ -630,7 +630,7 @@ pub def prepare_linked_inputs(
     return Ok(unit)
 
 
-def with_callable_products(unit: UnitDescription, toolchain: Toolchain) -> UnitDescription:
+pub def with_callable_products(unit: UnitDescription, toolchain: Toolchain) -> UnitDescription:
     """Attach one stable checked-product selection after every semantic input has been prepared."""
     if unit.checked_context is not None:
         return unit

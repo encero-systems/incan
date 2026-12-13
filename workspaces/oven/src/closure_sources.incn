@@ -50,6 +50,13 @@ pub model SourceIndex:
         return authority == self.issuer or (self.allow_legacy and authority == "loaves.pub")
 
 
+model SelectedManifest:
+    """The selected index manifest, with authored bytes kept immutable through source admission."""
+
+    path: Path
+    authored: bool
+
+
 pub model IssuedManifest:
     """An index-verified adopted source's manifest staged for resolution before source archive acquisition."""
 
@@ -99,7 +106,7 @@ pub def locked_source(entry: LockLoaf) -> Result[LockedSource, str]:
     if not safe_component(entry.version):
         return Err(f"{label}: unsafe index version path")
     if entry.registry == "" or entry.revision < 1 or not archive_digest(entry.checksum):
-        return Err(f"{label}: source replay requires a recorded registry, adopted revision and issued archive checksum")
+        return Err(f"{label}: source replay requires a recorded registry, revision and issued archive checksum")
     return Ok(
         LockedSource(
             loaf=entry.name, version=entry.version, issuer=entry.registry, revision=entry.revision, checksum=entry.checksum,
@@ -161,7 +168,7 @@ pub def stage_issued_manifests(
         if source.key() in versions:
             return Err(f"{source.loaf} {source.version}: the bootstrap binds more than one source revision")
         versions.add(source.key())
-        manifest = selected_manifest(index, source, fresh=true)?
+        manifest = selected_manifest(index, source, fresh=true)?.path
         raw = manifest.read_bytes().map_err((error) => f"{manifest.0}: {error.message()}")?
         root = scratch.joinpath(str(position))
         root.mkdir(false, false).map_err((error) => f"{root.0}: {error.message()}")?
@@ -175,7 +182,8 @@ def stage_source(
     set_mode: Callable[(Path, bool) -> Result[None, str]],
 ) -> Result[StagedSource, str]:
     """Use one admitted archive reading and replace authority from the exact selected index revision."""
-    manifest = selected_manifest(index, source)?
+    selected = selected_manifest(index, source)?
+    manifest = selected.path
     manifest_bytes = manifest.read_bytes().map_err((error) => f"{manifest.0}: {error.message()}")?
     manifest_digest = hexlify(sha256.digest(manifest_bytes))
     original = archive_input(sources, source)?
@@ -193,7 +201,12 @@ def stage_source(
     staged_manifest = root.joinpath("loaf.toml")
     if not staged_manifest.is_file() or staged_manifest.is_symlink():
         return Err(f"{source.loaf} {source.version}: source archive has no regular root loaf.toml")
-    write_manifest(root, manifest_bytes)?
+    if selected.authored:
+        carried = staged_manifest.read_bytes().map_err((error) => f"{staged_manifest.0}: {error.message()}")?
+        if carried != manifest_bytes:
+            return Err(f"{source.loaf} {source.version}: authored archive manifest differs from the issued manifest")
+    else:
+        write_manifest(root, manifest_bytes)?
     version = input_directory(index.root, source.loaf.split("/") + [source.version])?
     prefix = fact_output_prefix(version, manifest, source)?
     committed = scratch.joinpath("committed-out")
@@ -231,8 +244,8 @@ def archive_input(sources: Path, source: LockedSource) -> Result[Path, str]:
     return Ok(archive)
 
 
-def selected_manifest(index: SourceIndex, source: LockedSource, fresh: bool = false) -> Result[Path, str]:
-    """Select the exact sparse version and adopted revision before reading its confined manifest."""
+def selected_manifest(index: SourceIndex, source: LockedSource, fresh: bool = false) -> Result[SelectedManifest, str]:
+    """Select the exact sparse version and revision before reading its confined manifest."""
     if not index.permits(source.issuer):
         return Err(f"{source.loaf} {source.version}: source registry differs from selected index issuer")
     names = source.loaf.split("/")
@@ -246,8 +259,7 @@ def selected_manifest(index: SourceIndex, source: LockedSource, fresh: bool = fa
         if text(value, "vers")? != source.version:
             continue
         version_rows += 1
-        adopted = json_result(value.require("adopted"))?
-        revision = required_int(adopted, "revision")?
+        revision = index_revision(value)?
         if revision == source.revision:
             found.append(value)
     if len(found) != 1:
@@ -261,11 +273,12 @@ def selected_manifest(index: SourceIndex, source: LockedSource, fresh: bool = fa
     if checksum != source.checksum:
         return Err(f"{source.loaf} {source.version}: selected index archive differs from the lock")
     directory = names + [source.version]
+    authored = line.get("adopted") is None
     if line.get("manifest") is None:
         # The original bake fixture names one immutable current revision with a conventional manifest.
-        if version_rows != 1 or line.get("name") is not None:
+        if authored or version_rows != 1 or line.get("name") is not None:
             return Err(f"{source.loaf} {source.version}: selected revision has no manifest locator")
-        return input_file(index.root, directory + ["loaf.toml"])
+        return Ok(SelectedManifest(path=input_file(index.root, directory + ["loaf.toml"])?, authored=false))
     if text(line, "name")? != source.loaf:
         return Err(f"{source.loaf} {source.version}: selected index row names a different Loaf")
     parts = text(line, "manifest")?.split("/")
@@ -274,7 +287,18 @@ def selected_manifest(index: SourceIndex, source: LockedSource, fresh: bool = fa
     for part in parts:
         if not safe_component(part):
             return Err(f"{source.loaf} {source.version}: invalid manifest locator component")
-    return input_file(index.root, parts)
+    if authored and parts != directory + ["loaf.toml"]:
+        return Err(f"{source.loaf} {source.version}: authored manifest must be at its version root")
+    return Ok(SelectedManifest(path=input_file(index.root, parts)?, authored=authored))
+
+
+def index_revision(line: JsonValue) -> Result[int, str]:
+    """Adopted versions name their revision. An authored version has only its initial immutable issue."""
+    if let Some(adopted) = line.get("adopted"):
+        return required_int(adopted, "revision")
+    if text(line, "publisher")? == "":
+        return Err("authored index line has no publisher")
+    return Ok(1)
 
 
 def stage_generated(source: Path, destination: Path) -> Result[Dict[str, str], str]:

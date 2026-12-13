@@ -3,7 +3,19 @@ The compiled registry units a packed toolchain ships: those reachable from a cra
 built from declares. Units an earlier home carried forward, which no Loaf names any more, stay behind.
 """
 
+from rust::incan_loaf_names import artifact_stem, native_crate_name
+from std.encoding.hex import hexlify
 from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from bakery_records import Fact
+from closure_compile import ProductFile
+from closure_products import NativeProducts
+from closure_sources import archive_digest
+from files import json_text, make_directory, read_bytes
+from publication import publish_binary
+from source_archive_codec import TarEntry, write_archive
+from store_path_conversion import payload_path
 from home import standard_packages
 from registry_units import RegistryUnit
 
@@ -77,3 +89,130 @@ pub def enclosing_checkout(start: Path) -> Result[Option[Path], str]:
         if directory.0 == "/" or parent.0 == directory.0 or not parent.0.startswith("/"):
             return Ok(None)
         directory = parent
+
+
+pub model AssetSelection:
+    """The package and binding that produced a local baked asset."""
+
+    pub package: str
+    pub version: str
+    pub compiler: str
+    pub lock: str
+    pub host: str
+    pub target: str
+    pub profile: str
+    pub features: list[str]
+    pub domain: str
+
+
+pub model AssetProduct:
+    """One compiled unit's portable members as read from its selected Bakery fact."""
+
+    pub identity: str
+    pub selection: AssetSelection
+    pub library: str
+    pub payload: str
+    pub files: list[TarEntry]
+    pub representation: Option[TarEntry] = None
+
+    pub def from_library(store: Path, fact: Fact, graph: Path, selected: AssetSelection) -> Result[AssetProduct, str]:
+        """
+        Read the selected product bytes once.
+
+        1. Verify exported members against the immutable build fact, including the native payload.
+        2. Add the independently checked graph and select the source archive's executable representation.
+        """
+        # 1. View-side evidence contains local paths and observations. It is recreated during admission.
+        package = selected.package
+        if not archive_digest(fact.identity):
+            return Err(f"{package}: the Bakery did not return a canonical unit identity")
+        library = f"lib{native_crate_name(package)}.rlib"
+        stem = artifact_stem(package)
+        mut files: list[TarEntry] = []
+        mut representation: Option[TarEntry] = None
+        mut payload = ""
+        for member in fact.files:
+            if member.path.startswith(".") or member.path.endswith(".oven-unit"):
+                continue
+            data = read_bytes(payload_path(store, member.digest))?
+            if hexlify(sha256.digest(data)) != member.digest or len(data) != member.size:
+                return Err(f"{package}: baked member {member.path} changed after admission")
+            mut name = f"artifacts/{member.path}"
+            if member.path == library:
+                name = "payload"
+                payload = f"sha256:{member.digest}"
+            elif member.path == f"{stem}.incnbody":
+                representation = Some(TarEntry(path=member.path, data=data, executable=false))
+            files.append(TarEntry(path=name, data=data, executable=member.program))
+        if payload == "":
+            return Err(f"{package}: unit {fact.identity} contains no {library}")
+
+        # 2. The graph follows the same checked unit and participates in the archive's digest.
+        files.append(
+            TarEntry(path=f"artifacts/{stem}.incngraph", data=read_bytes(graph)?, executable=false),
+        )
+        return Ok(
+            AssetProduct(
+                identity=fact.identity, selection=selected, library=library,
+                payload=payload, files=files, representation=representation,
+            ),
+        )
+
+
+    pub def from_native(native: NativeProducts, selected: AssetSelection) -> Result[AssetProduct, str]:
+        """Carry the finished Rust library, checked graph and portable inputs without project-view evidence."""
+        files = [
+            native_member("payload", native.library)?,
+            native_member(f"artifacts/{native.graph.path.name()}", native.graph)?,
+            native_member(f"artifacts/{native.portable.path.name()}", native.portable)?,
+        ]
+        return Ok(AssetProduct(
+            identity=native.unit, selection=selected, library=native.library.path.name(),
+            payload=native.library.digest, files=files,
+        ))
+
+
+def native_member(name: str, source: ProductFile) -> Result[TarEntry, str]:
+    """Retain the exact selected native member, verifying the bytes read for the archive."""
+    data = read_bytes(source.path)?
+    if "sha256:" + hexlify(sha256.digest(data)) != source.digest:
+        return Err(f"{source.path.0}: native member changed while preparing publication")
+    return Ok(TarEntry(path=name, executable=false, data=data))
+
+
+pub def write_baked_asset(
+    path: Path, product: AssetProduct, source: Option[str], incan: Option[str] = None,
+) -> Result[str, str]:
+    """Write the registry asset envelope and a receipt binding the selected native payload to its source."""
+    source_digest = match source:
+        Some(digest) => JsonValue.string(digest)
+        None => JsonValue.null()
+    selected = product.selection
+    mut fields: Dict[str, JsonValue] = {
+        "schema": JsonValue.string("incan.oven.baked-asset/1"),
+        "loaf": JsonValue.string(selected.package),
+        "version": JsonValue.string(selected.version),
+        "entry": JsonValue.string(product.identity),
+        "unit": JsonValue.string(product.identity),
+        "artifact": JsonValue.string(f"artifacts/{product.library}"),
+        "payload_digest": JsonValue.string(product.payload),
+        "source_digest": source_digest,
+        "toolchain": JsonValue.string(selected.compiler),
+        "profile": JsonValue.string(selected.profile),
+        "lock": JsonValue.string(selected.lock),
+        "target": JsonValue.string(selected.target),
+        "host": JsonValue.string(selected.host),
+        "domain": JsonValue.string(selected.domain),
+        "features": JsonValue.array([JsonValue.string(feature) for feature in selected.features]),
+    }
+    if let Some(reference) = incan:
+        fields["incan"] = JsonValue.string(reference)
+    receipt = JsonValue.object(fields)
+    entries = product.files + [
+        TarEntry(path="artifact.json", data=json_text(receipt)?.encode("utf-8"), executable=false),
+    ]
+    archive = write_archive(entries)?
+    digest = "sha256:" + hexlify(sha256.digest(archive))
+    make_directory(path.parent())?
+    publish_binary(path, archive)?
+    return Ok(digest)

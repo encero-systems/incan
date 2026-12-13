@@ -192,6 +192,32 @@ On success, lines for admitted local Loaves precede the summary. Each untested l
 
 This command is available only as `oven lock`. `incan lock` is an unknown command.
 
+## `oven plan`
+
+Prints a JSON object with the selected package and version, target triple, build profile, resolved lock graph digest, and Incan unit description. For a project with no conventional Incan entry, `unit` is null. The command resolves the dependency selection without compiling the root unit or writing the project's `oven.lock`.
+
+`PATH` defaults to the current directory and selects its enclosing project. `--profile` defaults to `release`. `--target` defaults to the build host and requires the selected target's installed support.
+
+## `oven bake`
+
+Bakes the selected project's Incan or Rust library and writes one `*.loaf` compiled-unit archive. The archive contains the library as `payload`, its companions under `artifacts/`, and an `artifact.json` receipt. The receipt records the unit identity, library digest, toolchain fingerprint, host, target, profile and active features. Its `source_digest` is null.
+
+`PATH`, `--profile` and `--target` follow [oven plan](#oven-plan). `--output FILE` defaults to `target/incan/publication/NAME-VERSION.loaf` under the project, where `NAME` is the last component of the project name. Success prints the output path. A project without an Incan or Rust library fails with status `1`.
+
+## `oven publish`
+
+Prepares the selected library Loaf for publication in a new local directory. `PATH`, `--profile` and `--target` follow [oven plan](#oven-plan). `--output DIR` defaults to `target/incan/publication/NAME-VERSION` under the project, where `NAME` is the last component of the project name. An existing destination is refused.
+
+- `source.tar` is a deterministic, uncompressed tar. It contains the manifest, README, license, selected sources, the Incan library's executable representation when present, and an `oven.lock` with the publisher's resolved closure.
+- `assets/UNIT.loaf` contains one baked library unit with its checked graph and compiler companions. `UNIT` is the hexadecimal unit identity. Each `artifact.json` binds its unit to the SHA-256 digest of `source.tar`.
+- `publication.json` names the package, version, source archive, asset and their digests. Its status is `awaiting-publisher-attestation`.
+
+The project name must have the form `SCOPE/NAME` and the version must be SemVer. Adoption scopes and path and Git dependencies are refused. Success prints the directory and exits `0`. Invalid project inputs or a failed build exit `1`. The output is local and unsigned. The registry admits the source archive with the publisher's trusted CI attestation.
+
+## `oven yank`
+
+Prints a local JSON request containing the scoped package name, exact SemVer version and nonempty reason, with status `awaiting-registry-authorization`. The request changes no registry or local lock state. Missing or invalid operands exit `2`.
+
 ## `oven add`
 
 Adds one registry dependency to the `[dependencies]` table of the root project at or above `--project PATH`, which defaults to the current directory, then locks the project as `oven lock` does. `NAME` is a full Loaf name, `SCOPE/NAME`. A name with a capital letter is refused, not folded. Several Loaves can share a short name, so a name without a scope is never guessed. When standard input and standard error are both terminals and the toolchain's registry publishes full names that end in it, `oven add` prints each of them, numbered, on standard error, asks `Which one? Its number or full name: `, and reads one line: a listed number or full name is the `NAME` it adds, and any other answer, an empty one included, adds nothing and exits `1` with the full names. Otherwise a name without a scope is refused with every published full name that ends in it.
@@ -226,7 +252,7 @@ It runs only on a toolchain the project's `requires-incan` admits. This command 
 
 ## `oven compile-closure`
 
-`oven compile-closure LOCK... --profile debug|release --sources DIR --index DIR --out DIR` compiles the registry Loaves the locks name, from their source archives, into a registry closure. Each lock entry must record its registry, adopted revision and issued archive checksum. `--index` is a registry index checkout whose `keys/root.json` names the registry's public root. Its index line and manifest for each Loaf version must agree with the lock. `--sources` holds the archives as `blobs/sha256/<hex>.tar`. An archive is admitted only when its bytes have the lock's digest and form a canonical source Loaf archive: an uncompressed tar whose entries are sorted by path, with modes 0644 or 0755 and zeroed times and owners.
+`oven compile-closure LOCK... --profile debug|release --sources DIR --index DIR --out DIR` compiles the registry Loaves the locks name, from their source archives, into a registry closure. Each lock entry must record its registry, revision and issued archive checksum. An authored version has revision `1`. Its published manifest must match the one in its source archive byte for byte. `--index` is a registry index checkout whose `keys/root.json` names the registry's public root. Its index line and manifest for each Loaf version must agree with the lock. `--sources` holds the archives as `blobs/sha256/<hex>.tar`. An archive is admitted only when its bytes have the lock's digest and form a canonical source Loaf archive: an uncompressed tar whose entries are sorted by path, with modes 0644 or 0755 and zeroed times and owners.
 
 The command writes `--out`, which must not exist, holding `closure.json` (`incan.oven.closure/1`) and an `entries/` directory. Every unit names the identity this Oven computed, its payload digest, the lock's registry, revision and archive checksum, its profile and features, and the entries it links. On success it prints `compiled N units into DIR; refused M` and exits `0`. A missing or mislabeled archive, a lock whose dependency graph differs from the one the manifests resolve, and two locks that bind one Loaf version to different revisions are refused before `--out` is written.
 

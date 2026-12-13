@@ -23,7 +23,7 @@ pub const TOOLCHAIN_HOST_SELECTION: str = "INCAN_TOOLCHAIN_HOST"
 # The release directory's subdirectory that holds one support component per installed target.
 pub const TARGET_SUPPORT: str = "targets"
 # The commands that compile for a selected target; every other command acts on the host installation.
-const TARGETED_COMMANDS: FrozenList[str] = ["build", "check", "lock", "compile-closure"]
+const TARGETED_COMMANDS: FrozenList[str] = ["build", "check", "lock", "compile-closure", "plan", "bake", "publish"]
 
 
 pub def build_host() -> str:

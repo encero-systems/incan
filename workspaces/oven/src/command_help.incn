@@ -16,6 +16,7 @@ from doctor import DOCTOR_USAGE, doctor_help
 from checked_metadata import API_USAGE, MODEL_USAGE, REGISTRY_USAGE, MetadataView, metadata_help
 from library_facts_inspection import FACTS_USAGE
 from feature_inspection import FEATURES_USAGE, features_help
+from publish_command import BAKE_USAGE, PLAN_USAGE, PUBLISH_USAGE, YANK_USAGE
 
 # The project commands both surfaces run follow the invoked surface's name.
 const RUN_OPERANDS: str = "run [PATH] [UNIT OPTIONS] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]"
@@ -68,6 +69,10 @@ pub def usage(surface: str) -> str:
                 DEPENDENCIES_USAGE,
                 INTEROP_USAGE,
                 LOCK_USAGE,
+                PLAN_USAGE,
+                BAKE_USAGE,
+                PUBLISH_USAGE,
+                YANK_USAGE,
                 ADD_USAGE,
                 DEPENDENCY_USAGE,
                 UPDATE_USAGE,
@@ -111,6 +116,12 @@ pub def command_help(surface: str, command: str, arguments: list[str]) -> Option
     if command in ["run", "check", "lint", "test", "describe-unit", "build"]:
         if requested(arguments, unit_valued()):
             return Some(unit_help(surface, command))
+    elif command in ["plan", "bake", "publish"] and requested(arguments, ["--profile", "--target", "--output"]):
+        return Some(publication_help(command))
+    elif command == "yank" and requested(arguments, ["--reason"]):
+        return Some(render(YANK_USAGE, [
+            "  --reason TEXT  Reason to record in the local request for registry authorization.",
+        ], 'oven yank acme/widgets 1.0.0 --reason "Use 1.0.1"'))
     elif command == "explain" and requested(arguments, ["--format"]):
         return Some(
             render(
@@ -391,3 +402,19 @@ def env_help_requested(arguments: list[str]) -> bool:
         if nested_help(arguments, subcommand, ["--format", "--project"]):
             return true
     return false
+
+
+def publication_help(command: str) -> str:
+    """The options and examples for the installed Oven publication commands."""
+    options = [
+        "  PATH                   Project directory. Defaults to the current directory.",
+        "  --profile debug|release  Select the build profile. Defaults to release.",
+        "  --target TRIPLE        Select an installed target. Defaults to the build host.",
+    ]
+    if command == "plan":
+        return render(PLAN_USAGE, options, "oven plan --profile debug")
+    if command == "bake":
+        return render(BAKE_USAGE, options + ["  --output FILE          Write the baked Loaf to FILE."], "oven bake")
+    return render(PUBLISH_USAGE, options + [
+        "  --output DIR           Stage the local publication in a new directory.",
+    ], "oven publish")

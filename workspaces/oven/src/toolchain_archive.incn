@@ -64,7 +64,7 @@ from compiler_record_admission import CompilerRecordPin, convert, installed_reco
 from release_signature import Verified
 from release_trust import admit_release, anchor, prepare_record, ship, stamped
 from error_text import json_result
-from source_identity_inputs import LIBRARY_SOURCES, OVEN_SOURCE
+from source_identity_inputs import LIBRARY_SOURCES, OVEN_SOURCE, TOOLCHAIN_SOURCE_COMMIT
 from pub::incan_platform.error_text import io_result
 
 # The file extensions of the native libraries an archive keeps in a Loaf's profile directory.
@@ -210,6 +210,8 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
         description = replaced(description, LIBRARY_SOURCES, value)?
     if let Some(value) = installed.get(OVEN_SOURCE):
         description = replaced(description, OVEN_SOURCE, value)?
+    if let Some(value) = installed.get(TOOLCHAIN_SOURCE_COMMIT):
+        description = replaced(description, TOOLCHAIN_SOURCE_COMMIT, value)?
     # The standard Loaves' compiler records ship as a sealed set with its selector. Installation verifies them
     # in place. The set holds the records of the Loaves the stage ships and no others.
     # Records are sealed by the driver the archive ships; a target's installation packed on another host ships

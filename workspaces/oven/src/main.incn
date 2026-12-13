@@ -40,6 +40,7 @@ from rust_manifest import rust_facet
 from rust_testing import build_rust_test_units
 from project_lock import ensure_project_lock_with_admission, locked_report, parse_lock_command
 from registry_audit_command import audit_command, parse_audit
+from publish_command import bake_publication, parse_publication, plan_publication, publish_project, yank_request
 from dependency_commands import dependency_command, parse_dependency_command
 from closure_compile import closure_options
 from closure_launcher_binding import lock_project, run_compile_closure
@@ -109,6 +110,9 @@ const INSTALLATION_COMMANDS: FrozenList[str] = [
     "fmt",
     "inspect",
     "lock",
+    "plan",
+    "bake",
+    "publish",
     "compile-closure",
     "add",
     "dependency",
@@ -244,10 +248,13 @@ def dispatch(command: str, rest: list[str]) -> None:
     if command in INSTALLATION_COMMANDS:
         begin_installation_command()
     # A build binds the home's own view of its bakery the first time the home builds (BE-01).
-    if command in ["run", "test", "build", "lint"]:
+    if command in ["run", "test", "build", "lint", "bake", "publish"]:
         match selected_home_view():
             Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
             Ok(_) => pass
+    if command in ["plan", "bake", "publish", "yank"]:
+        publication_command(command, rest)
+        return
     if dispatch_internal_command(command, rest):
         return
     if dispatch_tool_command(command, rest):
@@ -297,6 +304,25 @@ def dispatch(command: str, rest: list[str]) -> None:
     if command.startswith("-"):
         fail(f"{invoked()}: unknown option `{command}`", 2)
     fail(f"{invoked()}: unknown command `{command}`", 2)
+
+
+def publication_command(command: str, arguments: list[str]) -> None:
+    """Run the local publication operation after checking its command syntax."""
+    if command == "yank":
+        match yank_request(arguments):
+            Err(reason) => syntax_error(command, reason)
+            Ok(request) => println(request)
+        return
+    match parse_publication(command, arguments):
+        Err(reason) => syntax_error(command, reason)
+        Ok(request) =>
+            result = match command:
+                "plan" => plan_publication(request)
+                "bake" => bake_publication(request)
+                _ => publish_project(request)
+            match result:
+                Ok(report) => println(report)
+                Err(reason) => finish(command, Err(reason))
 
 
 def dispatch_internal_command(command: str, rest: list[str]) -> bool:

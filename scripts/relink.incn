@@ -490,7 +490,8 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
     identity = match relinked.source_identity:
         Some(found) => found
         None => require_oven_sources(context, Path(building.builder))?
-    record_oven_source(context, identity)?
+    commit = command_text("git", ["-C", building.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
+    record_oven_source(context, identity, commit)?
     build_rust_std_dispatch(building.repo, toolchain)?
     archive = building.toolchain_home.joinpath(CANDIDATE_ARCHIVE)
     pack_release_home(context, archive, seed_home)?
@@ -503,7 +504,10 @@ def require_relinked_generation(context: NativeContext, repo: Path, conductor: O
     """One program built and run through the Oven and compiler of `context`'s home, named by the commit of both."""
     toolchain = installed_toolchain(context.home)?
     commit = command_text("git", ["-C", repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
-    driver = absolute(manifest_text(read_manifest(toolchain)?, "driver")?, toolchain.0)
+    manifest = read_manifest(toolchain)?
+    if manifest_text(manifest, "source_sha")? != commit:
+        return Err(f"{toolchain.0}: the relink archive did not retain compiler source commit {commit}")
+    driver = absolute(manifest_text(manifest, "driver")?, toolchain.0)
     mut origin = "kept from before this relink, with the same project source identity"
     if conductor is not None:
         origin = f"built by this relink from {commit} before the driver changed"

@@ -11,6 +11,7 @@ pub const ARCHIVE_RULE: str = "incan.loaf.source-archive/1"
 pub const REGISTRY_RULE: str = "incan.registry.package-checksum/1"
 pub const LIBRARY_SOURCES: str = "library_source_identities"
 pub const OVEN_SOURCE: str = "oven_source_identity"
+pub const TOOLCHAIN_SOURCE_COMMIT: str = "source_sha"
 pub const SOURCE_OPTION: str = "--source-identity"
 pub const SOURCE_UNAVAILABLE: i32 = 3
 

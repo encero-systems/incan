@@ -1,0 +1,410 @@
+"""Prepare the local plan, baked asset or source publication from one installed Oven selection."""
+
+from rust::incan_loaf_names import native_crate_name
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from bakery import bakery
+from bakery_records import Fact
+from closure_products import native_products
+from cli_help import refused_option
+from environments import project_admission
+from error_text import intake_result
+from features import FeatureRequest
+from files import json_text, make_directory, read_json, write
+from git_sources import commit_id
+from graph_incan import inspect_prepared
+from home import dependency_artifact_dir
+from intake import ManifestReader, entry_selection, read_manifest_snapshot
+from json_fields import required_text
+from loaf_local_graph import LocalDemand, local_facets, root_purpose
+from loaf_identity import is_adopted_scope, validate_loaf_identity
+from loaf_sources import LoafSelection, license_name, loaf_sources, readme_name, selection_of
+from lock_format import OvenLock
+from manifest_models import ManifestSnapshot
+from observation import file_digest
+from project_lock import resolve_source_lock, root_project
+from publication import place
+from registry_metadata import published_crate_identity
+from registry_shipping import AssetProduct, AssetSelection, write_baked_asset
+from rust_activation import DependencyDomain
+from rust_build import BuiltUnit, RustBuild
+from rust_registry import read_registry_units
+from rust_target import target_configuration
+from rust_units import build_dependencies
+from semver_req import parse_version
+from source_archive_codec import TarEntry
+from source_identity_inputs import TOOLCHAIN_SOURCE_COMMIT
+from source_loaf import source_lock_member, write_source_loaf
+from target_selection import build_host, selected_target
+from toolchain import Toolchain, load_toolchain, rust_compiler, toolchain_file
+from unit import describe
+from unit_freshness import compiler_fingerprint, unit_key
+from unit_rust import compile_incan_library, obtain_library_unit, prepare_native, with_callable_products
+from pub::incan_platform.error_text import io_result
+
+pub const PLAN_USAGE: str = "oven plan [PATH] [--profile debug|release] [--target TRIPLE]"
+pub const BAKE_USAGE: str = "oven bake [PATH] [--profile debug|release] [--target TRIPLE] [--output FILE]"
+pub const PUBLISH_USAGE: str = "oven publish [PATH] [--profile debug|release] [--target TRIPLE] [--output DIR]"
+pub const YANK_USAGE: str = "oven yank NAME VERSION --reason TEXT"
+
+
+pub model PublicationRequest:
+    """One local publication selection, with a default release build and optional explicit destination."""
+
+    pub path: str = "."
+    pub profile: str = "release"
+    pub output: str = ""
+
+
+model PublicationPlan:
+    """The source and exact dependency graph selected for the requested Loaf."""
+
+    selection: LoafSelection
+    snapshot: ManifestSnapshot
+    lock: OvenLock
+    reader: ManifestReader
+    profile: str
+
+
+pub def parse_publication(command: str, arguments: list[str]) -> Result[PublicationRequest, str]:
+    """Parse the shared selection for plan, bake and publish before opening an installation or project."""
+    mut request = PublicationRequest()
+    mut path_seen = false
+    mut flags: set[str] = set()
+    mut index = 0
+    while index < len(arguments):
+        word = arguments[index]
+        index += 1
+        if word in ["--profile", "--output"]:
+            if word in flags:
+                return Err(f"give `{word}` once")
+            if index >= len(arguments):
+                return Err(f"`{word}` needs a value")
+            value = arguments[index]
+            index += 1
+            flags.add(word)
+            if word == "--profile":
+                if value not in ["debug", "release"]:
+                    return Err("`--profile` must select debug or release")
+                request.profile = value
+            elif command == "plan":
+                return Err(refused_option(word))
+            elif value == "" or value.startswith("-"):
+                return Err("`--output` needs a path")
+            else:
+                request.output = value
+        elif word.startswith("-"):
+            return Err(refused_option(word))
+        elif path_seen:
+            return Err(f"one PATH is selected at a time; `{word}` is a second")
+        else:
+            request.path = word
+            path_seen = true
+    return Ok(request)
+
+
+pub def plan_publication(request: PublicationRequest) -> Result[str, str]:
+    """Describe the build's selected entry, target, profile and resolved dependency graph."""
+    plan = selected_plan(request)?
+    selection = plan.selection
+    entry = entry_selection(selection.root, plan.reader)?
+    mut unit = JsonValue.null()
+    if let Some(selected) = entry:
+        mut described = describe(selected.source, plan.profile, FeatureRequest(), plan.reader)?
+        if selected.source.name() == "lib.incn":
+            described.kind = "library"
+        unit = described.to_json()
+    return json_text(JsonValue.object(
+        {
+            "package": JsonValue.string(selection.intent.name),
+            "version": JsonValue.string(selection.intent.version),
+            "target": JsonValue.string(selected_target()),
+            "profile": JsonValue.string(plan.profile),
+            "lock": JsonValue.string(plan.lock.graph),
+            "unit": unit,
+        },
+    ))
+
+
+pub def bake_publication(request: PublicationRequest) -> Result[str, str]:
+    """Write the selected library's Loaf-shaped output to a local asset file."""
+    plan = selected_plan(request)?
+    stage = project_output(plan.selection, request.output, ".loaf")
+    toolchain = load_toolchain()?
+    product = baked_libraries(plan, toolchain, false)?[0]
+    _ = write_baked_asset(stage, product, None)?
+    return Ok(stage.0)
+
+
+pub def publish_project(request: PublicationRequest) -> Result[str, str]:
+    """
+    Prepare an authored Loaf for the publisher's signing workflow.
+
+    1. Select the project's own closure and sources, and check its publishable manifest.
+    2. Obtain its library from the ordinary build and export its checked graph.
+    3. Stage the source archive, asset and receipt beside the destination, then place them together.
+    """
+    # 1. The source selection is the one local admission uses. Publication checks the registry's manifest contract.
+    plan = selected_plan(request, publishing=true)?
+    selection = plan.selection
+    mut sources = loaf_sources(selection, plan.snapshot.evidence.raw_bytes)?
+    require_documents(selection, sources)?
+    carried_lock = source_lock_member(selection, plan.lock)?
+    destination = project_output(selection, request.output, "")
+    if destination.exists() or destination.is_symlink():
+        return Err(f"{destination.0}: publication destination already exists; choose an unused --output directory")
+
+    # 2. Relate the exact native output and graph to this source publication.
+    incan = publication_compiler_reference()?
+    toolchain = load_toolchain()?
+    products = baked_libraries(plan, toolchain, true)?
+    verify_sources(selection.root, sources)?
+    sources.append(carried_lock)
+    for product in products:
+        if let Some(body) = product.representation:
+            sources.append(body)
+
+    # 3. A receipt is visible only with every referenced file. The registry workflow signs the source archive.
+    make_directory(destination.parent())?
+    scratch = io_result(TemporaryDirectory.try_new_with(".oven-publish-", "", Some(destination.parent())))?
+    stage = scratch.path()
+    source = write_source_loaf(stage.joinpath("source.tar"), sources)?
+    mut assets: list[JsonValue] = []
+    for product in products:
+        asset_path = f"assets/{product.identity[7:]}.loaf"
+        digest = write_baked_asset(stage.joinpath(asset_path), product, Some(source.digest), Some(incan))?
+        assets.append(JsonValue.object(
+            {"archive": JsonValue.string(asset_path), "digest": JsonValue.string(digest),
+             "unit": JsonValue.string(product.identity), "payload": JsonValue.string(product.payload)},
+        ))
+    receipt = JsonValue.object(
+        {
+            "schema": JsonValue.string("incan.oven.publication/1"),
+            "package": JsonValue.string(selection.intent.name),
+            "version": JsonValue.string(selection.intent.version),
+            "source": JsonValue.object({
+                "archive": JsonValue.string("source.tar"), "digest": JsonValue.string(source.digest),
+            }),
+            "lock": JsonValue.string("oven.lock"),
+            "assets": JsonValue.array(assets),
+            "status": JsonValue.string("awaiting-publisher-attestation"),
+        },
+    )
+    write(stage.joinpath("publication.json"), json_text(receipt)?)?
+    place(stage, destination)?
+    return Ok(
+        f"prepared {selection.intent.name} {selection.intent.version} in {destination.0}\n"
+        + "Source and asset attestation must be supplied by the publisher before registry admission.",
+    )
+
+
+def publication_compiler_reference() -> Result[str, str]:
+    """Bind the asset to the installed compiler's recorded source commit for registry selection."""
+    manifest = toolchain_file()?
+    document = read_json(manifest)?
+    source = required_text(document, TOOLCHAIN_SOURCE_COMMIT).map_err(
+        (_) => "the installed compiler does not record its source commit. Relink or install a stamped toolchain.",
+    )?
+    if len(source) != 40:
+        return Err("the installed compiler source commit must contain 40 lowercase hexadecimal digits")
+    return Ok("incan@" + commit_id(source)?)
+
+
+pub def yank_request(arguments: list[str]) -> Result[str, str]:
+    """Render a local yank request for the registry's authorization and signing boundary."""
+    if len(arguments) != 4 or arguments[2] != "--reason" or arguments[3].strip() == "":
+        return Err("give NAME VERSION --reason TEXT")
+    require_authored_name(arguments[0])?
+    _ = parse_version(arguments[1])?
+    return json_text(JsonValue.object(
+        {
+            "action": JsonValue.string("yank"),
+            "package": JsonValue.string(arguments[0]),
+            "version": JsonValue.string(arguments[1]),
+            "reason": JsonValue.string(arguments[3]),
+            "status": JsonValue.string("awaiting-registry-authorization"),
+        },
+    ))
+
+
+def selected_plan(request: PublicationRequest, publishing: bool = false) -> Result[PublicationPlan, str]:
+    """Select the active project and retain the same resolution used by ordinary project commands."""
+    root = match root_project(Path(request.path))?:
+        Some(path) => path
+        None => return Err(f"{request.path}: no root loaf.toml")
+    project_admission(root)?
+    reader = ManifestReader()
+    snapshot = intake_result(read_manifest_snapshot(root, reader))?
+    selection = selection_of(root, snapshot)?
+    if publishing:
+        require_authored_name(selection.intent.name)?
+        _ = parse_version(selection.intent.version)?
+        require_registry_dependencies(selection)?
+    resolved = resolve_source_lock(root, request.profile, FeatureRequest(), {}, reader, false)?
+    return Ok(
+        PublicationPlan(
+            selection=selection, snapshot=snapshot, lock=resolved.lock, reader=reader, profile=request.profile,
+        ),
+    )
+
+
+def baked_libraries(plan: PublicationPlan, toolchain: Toolchain, companions: bool) -> Result[list[AssetProduct], str]:
+    """Get the Loaf's library and any separate owned Rust facet from their ordinary producers."""
+    selected = plan.selection
+    entry = Path(selected.source_root).joinpath("lib.incn")
+    if entry.is_file():
+        return baked_incan(plan, toolchain, entry, companions)
+    if selected.intent.rust_type in ["lib", "proc-macro"]:
+        return Ok([baked_rust(plan, toolchain)?])
+    return Err(f"{selected.intent.name}: use `oven build` for an executable; this Loaf has no library facet")
+
+
+def baked_incan(
+    plan: PublicationPlan, toolchain: Toolchain, source: Path, companions: bool,
+) -> Result[list[AssetProduct], str]:
+    """
+    Obtain the checked library under its ordinary complete unit identity and capture its portable products.
+
+    1. Prepare the library and compute the key shared with the ordinary native producer.
+    2. Obtain the library's immutable Bakery fact and its checked graph.
+    3. Refuse an export if those inputs changed or the producer could not seal a portable fact.
+    """
+    # 1. No second compiler or registry path is selected for publication.
+    selection = plan.selection
+    mut described = describe(source, plan.profile, FeatureRequest(), plan.reader, Some(toolchain))?
+    described.kind = "library"
+    ready = with_callable_products(prepare_native(described, toolchain)?, toolchain)
+    key = unit_key(ready, toolchain)?
+    if key.refusal != "":
+        return Err(f"{selection.intent.name}: cannot ship a machine-local library: {key.refusal}")
+
+    # 2. Read the stored artifacts from the exact selected fact, independent of the project's mutable output view.
+    directory = dependency_artifact_dir(ready.project_root, ready.package, ready.profile)
+    completed = obtain_library_unit(ready, toolchain, directory.joinpath(library_name(ready.package)))?
+    if completed.code != 0:
+        return Err(f"{selection.intent.name}: library build exited {completed.code}")
+    fact: Fact = match completed.library_fact:
+        Some(selected) => selected
+        None => return Err(f"{selection.intent.name}: the library producer returned no portable unit")
+    graph = inspect_prepared(ready, toolchain)?
+
+    # 3. Graphs depend on the exact source even when the native unit can reuse a previous compilation.
+    if unit_key(ready, toolchain)?.replayed() != key.replayed() or fact.identity != key.digest:
+        return Err(f"{selection.intent.name}: inputs changed while baking the library; retry the command")
+    binding = asset_selection(plan, toolchain, ready.active_features, DependencyDomain.Target)?
+    mut products = [AssetProduct.from_library(bakery()?, fact, graph, binding)?]
+    if companions and selection.intent.rust_type in ["lib", "proc-macro"]:
+        for native in ready.externs:
+            if native.name == selection.intent.rust_name:
+                path = Path(native.path)
+                built = BuiltUnit(crate_name=native.name, artifact=path.0, directory=path.parent().0)
+                products.append(rust_asset(built, binding, toolchain)?)
+                return Ok(products)
+        return Err(f"{selection.intent.name}: the native producer did not bind the Loaf's declared Rust facet")
+    return Ok(products)
+
+
+def baked_rust(plan: PublicationPlan, toolchain: Toolchain) -> Result[AssetProduct, str]:
+    """Build and export the exact Rust root selected by the ordinary local facet graph."""
+    root = plan.selection.root
+    rustc = rust_compiler(toolchain)
+    configuration = target_configuration(rustc)?
+    demand = LocalDemand(project=root.0, domain=DependencyDomain.Target, features=[], defaults=true)
+    facets = local_facets(demand, configuration, {}, plan.reader)?
+    registry = read_registry_units(Path(toolchain.registry_units), root.0, plan.reader)?
+    request = RustBuild(
+        project=root.0, profile=plan.profile, rustc=rustc, registry=registry,
+        incan_compiler=Some(compile_incan_library), toolchain_search=toolchain.search, toolchain=Some(toolchain),
+        manifests=plan.reader, rust_facet_dependencies=true,
+    )
+    built = build_dependencies(request, facets)?
+    purpose = root_purpose(facets, root.0)
+    for facet in facets:
+        if facet.is_root(root.0, purpose):
+            binding = asset_selection(plan, toolchain, facet.features, facet.domain)?
+            if let Some(unit) = built.get(facet.key()):
+                return rust_asset(unit, binding, toolchain)
+    return Err(f"{plan.selection.intent.name}: the native producer did not return the Loaf's Rust facet")
+
+
+def rust_asset(unit: BuiltUnit, binding: AssetSelection, toolchain: Toolchain) -> Result[AssetProduct, str]:
+    """Authorize the library and its portable companions from the finished native producer's Bakery layout."""
+    qualified = Path(unit.artifact).stem()[3:]
+    products = native_products(unit, qualified, bakery()?, rust_compiler(toolchain), published_crate_identity)?
+    return AssetProduct.from_native(products, binding)
+
+
+def asset_selection(
+    plan: PublicationPlan, toolchain: Toolchain, features: list[str], domain: DependencyDomain,
+) -> Result[AssetSelection, str]:
+    """State the exact build selection rather than inferring it from a filename."""
+    host = build_host()
+    target = match domain:
+        DependencyDomain.Host => host
+        _ => selected_target()
+    return Ok(AssetSelection(
+        package=plan.selection.intent.name, version=plan.selection.intent.version,
+        compiler=compiler_fingerprint(toolchain)?, lock=plan.lock.graph, host=host, target=target, profile=plan.profile,
+        features=features, domain=domain.value(),
+    ))
+
+
+def library_name(package: str) -> str:
+    """Name the native artifact as the ordinary Incan library producer does."""
+    return "lib" + native_crate_name(package) + ".rlib"
+
+
+def project_output(selection: LoafSelection, explicit: str, suffix: str) -> Path:
+    """Default generated outputs to the project-local publication directory."""
+    if explicit != "":
+        return Path(explicit)
+    name = selection.intent.name.split("/")[-1]
+    return selection.root.joinpath("target/incan/publication").joinpath(f"{name}-{selection.intent.version}{suffix}")
+
+
+def require_authored_name(name: str) -> Result[None, str]:
+    """Check RFC 125's client-side syntax, leaving scope authorization to the selected registry."""
+    validate_loaf_identity(name)?
+    if "/" not in name:
+        return Err(f"`{name}`: publication needs a scoped project name (SCOPE/NAME)")
+    scope = name.split("/")[0]
+    if is_adopted_scope(scope) or scope == "c":
+        return Err(f"`{name}`: an adoption scope does not accept authored publications")
+    return Ok(None)
+
+
+def require_registry_dependencies(selection: LoafSelection) -> Result[None, str]:
+    """Reject project-owned paths and Git sources rather than shipping a manifest consumers cannot resolve."""
+    intent = selection.intent
+    rust_paths = [edge for edge in intent.rust_inputs if edge.path is not None]
+    if len(intent.dependencies) > 0 or len(rust_paths) > 0:
+        return Err(
+            f"{intent.name}: publication dependencies must name registry Loaves; remove path and Git dependencies",
+        )
+    return Ok(None)
+
+
+def require_documents(selection: LoafSelection, sources: list[TarEntry]) -> Result[None, str]:
+    """Require the README and license the archive will actually carry."""
+    mut has_license = false
+    mut has_readme = false
+    for entry in sources:
+        root = "/" not in entry.path
+        if entry.path in selection.license_files or (root and license_name(entry.path)):
+            has_license = true
+        if entry.path == selection.readme or (root and readme_name(entry.path)):
+            has_readme = true
+    if not has_license or not has_readme:
+        return Err(f"{selection.intent.name}: a source publication needs both a README and a license file")
+    return Ok(None)
+
+
+def verify_sources(root: Path, sources: list[TarEntry]) -> Result[None, str]:
+    """Refuse to bind a native bake to source bytes that changed while the publisher was building."""
+    for entry in sources:
+        if file_digest(root.joinpath(entry.path))? != hexlify(sha256.digest(entry.data)):
+            return Err(f"{entry.path}: publication source changed during the bake; retry oven publish")
+    return Ok(None)

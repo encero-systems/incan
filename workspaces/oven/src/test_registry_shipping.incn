@@ -1,7 +1,18 @@
 """A packed toolchain ships the registry units its checkout's Loaves reach and leaves carried-forward units behind."""
 
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.encoding.hex import hexlify
 from std.fs import Path
-from files import make_directory
+from std.hash import sha256
+from closure_fixture import LOAVES_PUB, installed_oven, items, text
+from closure_sources import LockedSource, SourceIndex, archive_digest, stage_sources
+from error_text import json_result
+from files import make_directory, parse_json, read, read_bytes, read_json, write
+from source_archive_codec import read_archive
+from source_loaf import read_source_loaf
+from unix_source_mode import set_unix_source_mode
+from pub::incan_platform.error_text import io_result
 from registry_shipping import enclosing_checkout, ships, ships_search, shipped_entries
 from registry_units import RegistryUnit
 from scratch import scratch_directory
@@ -53,6 +64,99 @@ pub def test_only_units_a_declared_crate_reaches_are_shipped() -> Result[None, s
     assert not ships_search("/home/toolchain/registry/entries/sha256-e5/artifacts", shipped)
     assert ships_search("/home/toolchain/native/support", shipped), "a support directory was dropped"
     return Ok(None)
+
+
+pub def test_installed_publication_binds_source_native_payload_and_graph() -> Result[None, str]:
+    """The installed command prepares a digest-bound source archive and a baked unit, with no registry write."""
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("publisher")
+    make_directory(project.joinpath("src"))?
+    write(project.joinpath("loaf.toml"), '[project]\nname = "acme/widgets"\nversion = "1.0.0"\n')?
+    write(project.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 17\n")?
+    write(project.joinpath("README.md"), "# Widgets\n")?
+    write(project.joinpath("LICENSE"), "Test data\n")?
+
+    output = scratch.path().joinpath("publication")
+    oven = installed_oven()?
+    report = run_publication(oven, project, ["publish", "--output", output.0])?
+    assert "attestation" in report
+    plan = parse_json(run_publication(oven, project, ["plan"])?)?
+    assert text(plan, "package")? == "acme/widgets"
+    assert text(plan, "profile")? == "release"
+    receipt = read_json(output.joinpath("publication.json"))?
+    assert text(receipt, "package")? == "acme/widgets"
+    assert text(receipt, "status")? == "awaiting-publisher-attestation"
+    digest = text(json_result(receipt.require("source"))?, "digest")?
+    source = read_source_loaf(output.joinpath("source.tar"), digest)?
+    assert "src/lib.incn" in source.members and "oven.lock" in source.members
+    assert len([member for member in source.members if member.endswith(".incnbody")]) == 1
+    match source.lock:
+        None => return Err("publication has no lock")
+        Some(lock) => assert lock.graph == text(plan, "lock")?, "the plan and published lock select different graphs"
+    assert not project.joinpath("oven.lock").exists(), "publishing rewrote the project lock"
+
+    assets = items(receipt, "assets")?
+    assert len(assets) == 1
+    unit_identity = text(assets[0], "unit")?
+    asset_path = text(assets[0], "archive")?
+    assert archive_digest(unit_identity), unit_identity
+    assert asset_path == f"assets/{unit_identity[7:]}.loaf", asset_path
+    archive = read_bytes(output.joinpath(asset_path))?
+    assert "sha256:" + hexlify(sha256.digest(archive)) == text(assets[0], "digest")?
+    entries = read_archive(archive)?
+    assert len([entry for entry in entries if entry.path.endswith(".incngraph")]) == 1
+    assert len([entry for entry in entries if entry.path.endswith(".incnlib")]) == 1
+    for entry in entries:
+        if entry.path == "artifact.json":
+            asset = parse_json(str(from_utf8(entry.data).map_err((error) => str(error))?))?
+            assert text(asset, "source_digest")? == digest
+            assert text(asset, "unit")? == unit_identity
+            assert text(asset, "lock")? == text(plan, "lock")?
+            assert text(asset, "payload_digest")? == text(assets[0], "payload")?
+        if entry.path == "payload":
+            assert "sha256:" + hexlify(sha256.digest(entry.data)) == text(assets[0], "payload")?
+    return admit_authored_source(scratch.path(), project, output, digest)
+
+
+def admit_authored_source(root: Path, project: Path, output: Path, digest: str) -> Result[None, str]:
+    """Stage an authored archive through the existing operator path and refuse an unrelated issued manifest."""
+    mirror = root.joinpath("mirror")
+    blob = mirror.joinpath(f"blobs/sha256/{digest[7:]}.tar")
+    manifest = mirror.joinpath("acme/widgets/1.0.0/loaf.toml")
+    index = mirror.joinpath("index/acme/widgets")
+    for directory in [blob.parent(), manifest.parent(), index.parent()]:
+        make_directory(directory)?
+    io_result(blob.write_bytes(read_bytes(output.joinpath("source.tar"))?))?
+    write(manifest, read(project.joinpath("loaf.toml"))?)?
+    prefix = '{"name":"acme/widgets","vers":"1.0.0","publisher":"fixture","manifest":"acme/widgets/1.0.0/loaf.toml"'
+    write(index, prefix + ',"cksum":"' + digest + '"}\n')?
+    source = LockedSource(loaf="acme/widgets", version="1.0.0", issuer=LOAVES_PUB, revision=1, checksum=digest)
+    selection = {source.key(): source}
+    authority = SourceIndex(issuer=LOAVES_PUB, root=mirror)
+    clean = root.joinpath("staged")
+    make_directory(clean)?
+    staged = stage_sources(selection, mirror, authority, clean, set_unix_source_mode)?
+    assert read(staged[source.key()].root.joinpath("src/lib.incn"))? == read(project.joinpath("src/lib.incn"))?
+
+    write(manifest, "# disagrees with the source archive\n")?
+    changed = root.joinpath("changed")
+    make_directory(changed)?
+    match stage_sources(selection, mirror, authority, changed, set_unix_source_mode):
+        Err(reason) => assert "authored archive manifest differs" in reason, reason
+        Ok(_) => return Err("the operator accepted a different manifest for an authored source")
+    return Ok(None)
+
+
+def run_publication(oven: Path, project: Path, arguments: list[str]) -> Result[str, str]:
+    """Run an installed Oven in an isolated publisher project and retain its diagnostic on refusal."""
+    mut command = Command.new(oven.0)
+    command.args(arguments).current_dir(project.0)
+    result = command.output().map_err((error) => str(error))?
+    if not result.status.success():
+        error = from_utf8(result.stderr).map_err((reason) => str(reason))?
+        output = from_utf8(result.stdout).map_err((reason) => str(reason))?
+        return Err(f"installed Oven {arguments[0]} exited {result.status}: {output}{error}")
+    return from_utf8(result.stdout).map((output) => str(output)).map_err((error) => str(error))
 
 
 def unit(loaf: str, entry: str, dependencies: list[str]) -> RegistryUnit:
