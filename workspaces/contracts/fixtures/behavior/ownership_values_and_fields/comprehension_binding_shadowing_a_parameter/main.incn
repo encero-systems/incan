@@ -1,4 +1,4 @@
-# behavior: 10 former ownership values and fields cases run in order, each program from its own module: comprehension_binding_shadowing_a_parameter, comprehensions_changing_their_items, dict_values_changed_in_place, enum_match_read_only_inputs, explicit_assertion_message_laziness, explicit_borrowed_operation_reads, explicit_input_body_passes_an_ordinary_argument, explicit_input_calls_a_native_method, explicit_input_short_circuit_field_reads, explicit_shared_scalar_value_reads
+# behavior: ten ownership cases run in order, including lazy boolean and pattern assertion messages (#2500, #4463)
 # expect-stdout:
 #  true 3
 #  false 3
