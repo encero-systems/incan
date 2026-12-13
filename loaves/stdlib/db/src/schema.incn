@@ -2,7 +2,7 @@
 
 from std.primitives.crumb import Budget, CrumbError
 from std.primitives.crumb.descriptions import Description, DescriptionMode, admit
-from std.primitives.crumb.description_dictionary import admit_dictionary, slot
+from std.primitives.crumb.description_dictionary import Dictionary, admit_dictionary, slot
 from std.primitives.crumb.metadata_read import read_metadata
 from std.primitives.crumb.metadata_values import encode
 from std.primitives.crumb.registrations import KindRegistry
@@ -73,3 +73,10 @@ pub def check_selector(written: MappedView, expected: bytes, mut budget: Budget)
     if source.key != expected:
         return Err(CrumbError.invalid_input("retaining reference target differs from the declared model"))
     return Ok(None)
+
+
+pub def field_dictionary(written: MappedView, mut budget: Budget) -> Result[Dictionary, CrumbError]:
+    """Admit the selected family's closed descriptions for typed index inputs."""
+    descriptions = family_descriptions(written, budget)?
+    registry = KindRegistry.create([], budget)?
+    return admit_dictionary(descriptions, registry, budget)

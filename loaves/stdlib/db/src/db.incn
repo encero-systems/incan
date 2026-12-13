@@ -36,9 +36,11 @@ from std.primitives.hex import hexlify
 from std.primitives.reflection import Reconstruct, ShapeInfo, Walk
 from std.primitives.text import copy_frozen_bytes
 from std.primitives.views import MappedView
-pub from crate.field_index import FieldIndex
+pub from crate.field_index import FieldIndex, FieldIndexInfo, IndexInteger, IndexKey
 pub from crate.writer import Writer
-from crate.field_index import BinaryIndexDefinition, create as create_field_index, maintain as maintain_indexes
+from crate.field_index import family_definitions
+from crate.field_index import IndexDefinition, create as create_field_index, maintain as maintain_indexes
+from crate.field_index import rebuild as rebuild_field_index
 from crate.open_store import absolute_root, open_disk
 from crate.schema import check_descriptor, descriptor_bytes
 from crate.spool import policy as spool_policy
@@ -616,10 +618,19 @@ pub model Snapshot:
             _ => return Err(failure(DbFailure.Unavailable, "retaining reference", binding))
 
     pub def field_index[T](self, family: Family[T], name: str) -> Result[FieldIndex, DbError]:
-        """Open a named binary index whose complete generation belongs to this snapshot."""
+        """Open a named field index whose complete generation belongs to this snapshot."""
         selected = self.selected("open index")?
         self.admit_family(selected, family)?
         return FieldIndex.open(selected, family.namespace(), name, self.horizon)
+
+    pub def field_indexes[T](self, family: Family[T]) -> Result[list[FieldIndexInfo], DbError]:
+        """List the exact indexed fields and key profiles selected by this family."""
+        selected = self.selected("inspect indexes")?
+        self.admit_family(selected, family)?
+        mut indexes: list[FieldIndexInfo] = []
+        for definition in family_definitions(selected, family.namespace())?:
+            indexes.append(definition.info()?)
+        return Ok(indexes)
 
     pub def grant[T with (Reconstruct, Walk)](
         self, family: Family[T], record: RecordId[T], mut budget: Budget,
@@ -737,7 +748,7 @@ pub model Transaction:
     retention_writes: dict[str, RetentionWrite] = {}
     references: dict[str, list[StoredReference]] = {}
     retained_grants: RetainingInputs
-    new_index: Option[BinaryIndexDefinition] = None
+    new_index: Option[IndexDefinition] = None
 
     @staticmethod
     pub def capture(state: TransactionState) -> Transaction:
@@ -806,12 +817,41 @@ pub model Transaction:
         selector = BinarySelector.resolve(family.shape(), field, budget).map_err(
             (error) => codec_error("create index", name, error),
         )?
-        definition = BinaryIndexDefinition(family=family.namespace(), name=name, selector=selector, unique=unique)
-        for write in create_field_index(base, definition, limits)?:
-            key = write.as_ref().key.clone()
-            self.pending[key] = write
+        definition = IndexDefinition(family=family.namespace(), name=name, selector=selector, unique=unique)
+        self.add_index(base, definition, limits)?
+        return Ok(None)
+
+    pub def create_index[T](
+        mut self, family: Family[T], name: str, field: str, limits: BatchLimits, unique: bool = false,
+    ) -> Result[None, DbError]:
+        """Create a maintained index in the exact checked field type's declared order."""
+        if self.new_index is not None:
+            return Err(failure(DbFailure.Resource, "create index", name))
+        self.admit_family(family)?
+        base = self.selected("create index")?
+        definition = IndexDefinition.checked(family.namespace(), name, field, family.shape(), unique)?
+        return self.add_index(base, definition, limits)
+
+    pub def rebuild_index[T](mut self, family: Family[T], name: str, limits: BatchLimits) -> Result[None, DbError]:
+        """Rebuild the selected index under its published definition and commit all memberships together."""
+        self.admit_family(family)?
+        base = self.selected("rebuild index")?
+        horizon = ExpiryHorizon.at(retention_age(base.root)?)
+        self.stage_index_writes(rebuild_field_index(base, family.namespace(), name, limits, horizon)?)
+        return Ok(None)
+
+    def add_index(mut self, base: StoreSnapshot, definition: IndexDefinition, limits: BatchLimits) -> Result[None, DbError]:
+        """Use the same complete builder for binary and other typed projections."""
+        horizon = ExpiryHorizon.at(retention_age(base.root)?)
+        self.stage_index_writes(create_field_index(base, definition, limits, horizon)?)
         self.new_index = Some(definition)
         return Ok(None)
+
+    def stage_index_writes(mut self, writes: list[Rc[Write]]) -> None:
+        """Stage a complete prepared generation only after its bounded build returned successfully."""
+        for write in writes:
+            key = write.as_ref().key.clone()
+            self.pending[key] = write
 
     pub def set_retention[T with (Reconstruct, Walk)](
         mut self, family: Family[T], policy: RecordRetention,
@@ -886,7 +926,7 @@ pub model Transaction:
         for change in attached.writes:
             key = change.as_ref().key.clone()
             writes[key] = change
-        index_updates = maintain_indexes(selected, writes, self.new_index)?
+        index_updates = maintain_indexes(selected, writes, self.new_index, ExpiryHorizon.at(now))?
         for change in index_updates:
             key = change.as_ref().key.clone()
             writes[key] = change

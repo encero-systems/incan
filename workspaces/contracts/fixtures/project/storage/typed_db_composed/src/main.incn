@@ -1,4 +1,4 @@
-# behavior: Reopened records share payload storage and maintained indexes verify typed equality across collisions
+# behavior: Reopened records share payload storage; maintained indexes verify typed equality, order and atomic rebuilds
 # fresh-project:
 # cli-commands:
 #   run src/main.incn -- write
@@ -13,7 +13,10 @@ from std.datetime.runtime import Duration
 from std.environ import args
 from std.fs import Path
 from std.primitives.crumb import operation_budget
+from std.primitives.crumb.order_keys import ordered_bytes
+from std.primitives.crumb.ordering import compare
 from std.primitives.crumb.typed_value import encode_bytes
+from std.primitives.crumb.values import IntegerValue, MapEntry, Projection, Value
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 
@@ -44,6 +47,14 @@ pub model FunctionLinks:
     pub historical: bytes
 
 
+@derive(db)
+pub model IndexRow:
+    pub enabled: bool
+    pub rank: int
+    pub title: str
+    pub parent: Option[int]
+
+
 def main() -> Result[None, str]:
     """Write in one process and reconstruct under an independent database and index acquisition."""
     argv = args().map_err((error) => error.message())?
@@ -52,11 +63,130 @@ def main() -> Result[None, str]:
         write_rows(database)?
         verify_index_at_expiry()?
         verify_expiry_backlog()?
+        verify_order_profile()?
+        write_ordered_indexes()?
     elif argv[1] == "missing":
         refuse_missing_payload(database)?
     else:
         verify_rows(database)?
+        read_ordered_indexes()?
     println("composed rows agree")
+    return Ok(None)
+
+
+def write_ordered_indexes() -> Result[None, str]:
+    """Keep distinct identities for signed and optional values and exact text in a reopened index."""
+    database = db.open(Path("ordered.db"))
+    store = database.acquire().map_err(db_error)?
+    family = store.family[IndexRow]("items").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    left = writer.insert(
+        family, IndexRow(enabled=false, rank=-17, title="é", parent=None),
+    ).map_err(db_error)?
+    right = writer.insert(
+        family, IndexRow(enabled=true, rank=2, title="é", parent=Some(-5)),
+    ).map_err(db_error)?
+    limits = BatchLimits(records=8, bytes=32768)
+    for field in ["enabled", "rank", "title", "parent"]:
+        _ = writer.create_index(family, field, field, limits, unique=true).map_err(db_error)?
+    ids = left.identity() + "\n" + right.identity()
+    return Path("ordered-identities").write_text(ids, "utf-8", "strict", None).map_err((error) => error.message())
+
+
+def read_ordered_indexes() -> Result[None, str]:
+    """Prove declared range order, exact matches and rebuild visibility after reopening."""
+    ids = Path("ordered-identities").read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n")
+    database = db.open(Path("ordered.db"))
+    snapshot = database.read().acquire().map_err(db_error)?
+    family = snapshot.family[IndexRow]("items").map_err(db_error)?
+    limits = BatchLimits(records=8, bytes=32768)
+    rank = snapshot.field_index(family, "rank").map_err(db_error)?
+    assert rank.profile() == "incan.db.ordered-field-index/1"
+    definitions = snapshot.field_indexes(family).map_err(db_error)?
+    assert sorted([item.name for item in definitions]) == ["enabled", "parent", "rank", "title"]
+    for item in definitions:
+        assert item.unique and item.name == item.field
+        if item.name == "rank":
+            assert item.identity == rank.field_identity() and item.profile == rank.profile()
+    assert rank.between_keys(integer_key(-20i128), integer_key(10i128), limits).map_err(db_error)? == ids
+    assert rank.find_key(integer_key(-17i128), limits).map_err(db_error)? == [ids[0]]
+    match rank.find_key(Value.Text("-17"), limits):
+        Err(error) => assert error.kind == db.DbFailure.Codec
+        Ok(_) => return Err("the signed key admitted a text candidate")
+
+    enabled = snapshot.field_index(family, "enabled").map_err(db_error)?
+    low = Value.Boolean(false)
+    high = Value.Boolean(true)
+    assert enabled.between_keys(low, high, limits).map_err(db_error)? == [ids[0]]
+    title = snapshot.field_index(family, "title").map_err(db_error)?
+    assert title.between_keys(Value.Text("a"), Value.Text("ê"), limits).map_err(db_error)? == ids
+    assert title.find_key(Value.Text("é"), limits).map_err(db_error)? == [ids[1]]
+
+    parent = snapshot.field_index(family, "parent").map_err(db_error)?
+    absent = Value.NoneValue
+    present = Value.Some([integer_key(-5i128)])
+    assert parent.between_keys(absent, present, limits).map_err(db_error)? == [ids[0]]
+    assert parent.find_key(present, limits).map_err(db_error)? == [ids[1]]
+    return verify_rebuild(database, family, rank, ids)
+
+
+def verify_rebuild(
+    database: db.Database, family: db.Family[IndexRow], old: db.FieldIndex, ids: list[str],
+) -> Result[None, str]:
+    """Keep a refused rebuild invisible and publish all memberships after adequate bounded work."""
+    writer = database.write().acquire().map_err(db_error)?
+    small = BatchLimits(records=1, bytes=32768)
+    match writer.rebuild_index(family, "rank", small):
+        Err(error) => assert error.kind == db.DbFailure.Resource
+        Ok(_) => return Err("a one-record rebuild published two memberships")
+    limits = BatchLimits(records=6, bytes=32768)
+    current = database.read().acquire().map_err(db_error)?.field_index(family, "rank").map_err(db_error)?
+    assert current.find_key(integer_key(-17i128), limits).map_err(db_error)? == [ids[0]]
+    receipt = writer.rebuild_index(family, "rank", limits).map_err(db_error)?
+    rebuilt = receipt.snapshot().field_index(family, "rank").map_err(db_error)?
+    assert rebuilt.between_keys(integer_key(-20i128), integer_key(10i128), limits).map_err(db_error)? == ids
+    assert old.find_key(integer_key(2i128), limits).map_err(db_error)? == [ids[1]]
+    return Ok(None)
+
+
+def integer_key(value: i128) -> db.IndexKey:
+    """Build a signed candidate under the checked field's integer width."""
+    return Value.Integer(IntegerValue.Signed(value))
+
+
+def verify_order_profile() -> Result[None, str]:
+    """Compare indexed ordering with the stored comparator for numeric and recursive values."""
+    one = integer_key(1i128)
+    two = integer_key(2i128)
+    none = Value.NoneValue
+    some_none = Value.Some([none])
+    nan = Value.Float(64, b"\x7f\xf8\x00\x00\x00\x00\x00\x00")
+    other_nan = Value.Float(64, b"\xff\xf8\x00\x00\x00\x00\x00\x01")
+    negative = Value.Float(64, b"\x80\x00\x00\x00\x00\x00\x00\x00")
+    positive = Value.Float(64, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    entries = [MapEntry(key=one, value=two), MapEntry(key=two, value=one)]
+    pairs = [
+        (Value.Decimal(-20i128, 1), Value.Decimal(-19i128, 1)),
+        (Value.Decimal(1990i128, 2), Value.Decimal(199i128, 1)),
+        (Value.Decimal(2i128, 0), Value.Decimal(100i128, 0)),
+        (none, some_none),
+        (some_none, Value.Some([Value.Some([one])])),
+        (Value.List([one]), Value.List([one, two])),
+        (Value.Tuple([one, two]), Value.Tuple([two, one])),
+        (Value.Set([one, two]), Value.Set([two, one])),
+        (Value.Map(entries), Value.Map([entries[1], entries[0]])),
+        (Value.Binary(b"\x00"), Value.Binary(b"\x00\xff")),
+        (negative, positive),
+        (positive, nan),
+        (nan, other_nan),
+    ]
+    mut budget = operation_budget().map_err((error) => error.message())?
+    for left, right in pairs:
+        expected = compare(left, right, Projection.Object, budget).map_err((error) => error.message())?
+        a = hexlify(ordered_bytes(left, budget).map_err((error) => error.message())?)
+        b = hexlify(ordered_bytes(right, budget).map_err((error) => error.message())?)
+        assert (expected == 0 and a == b) or (expected < 0 and a < b) or (expected > 0 and a > b)
     return Ok(None)
 
 
