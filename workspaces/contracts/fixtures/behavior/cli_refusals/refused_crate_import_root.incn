@@ -1,0 +1,10 @@
+# behavior: Both retired Incan import roots point to their source-root replacements (#4194)
+# expect-stderr-contains:
+#   error[INCAN-P0001]
+#   `crate` is no longer an Incan import root
+#   Use `loaf.config` to import from the source root
+#   Use `loaf.settings.nested` to import from the source root
+# expect-exit: 1
+
+import crate.config
+from crate::settings::nested import value
