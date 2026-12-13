@@ -17,7 +17,7 @@ Example:
 """
 
 # Time primitives
-pub from crate.async.time import (
+pub from loaf.async.time import (
     sleep,
     sleep_ms,
     timeout,
@@ -30,18 +30,18 @@ pub from crate.async.time import (
 )
 
 # Task spawning
-pub from crate.async.task import spawn, spawn_blocking, yield_now, JoinHandle, TaskJoinError
+pub from loaf.async.task import spawn, spawn_blocking, yield_now, JoinHandle, TaskJoinError
 
 # Channels
-pub from crate.async.channel import channel, unbounded_channel, oneshot
-pub from crate.async.channel import Sender, Receiver, OneshotSender, OneshotReceiver
-pub from crate.async.channel import SendError, RecvError
+pub from loaf.async.channel import channel, unbounded_channel, oneshot
+pub from loaf.async.channel import Sender, Receiver, OneshotSender, OneshotReceiver
+pub from loaf.async.channel import SendError, RecvError
 
 # Synchronization
-pub from crate.async.sync import Mutex, MutexGuard
-pub from crate.async.sync import RwLock, RwLockReadGuard, RwLockWriteGuard
-pub from crate.async.sync import Semaphore, SemaphorePermit, SemaphoreAcquireError
-pub from crate.async.sync import Barrier
+pub from loaf.async.sync import Mutex, MutexGuard
+pub from loaf.async.sync import RwLock, RwLockReadGuard, RwLockWriteGuard
+pub from loaf.async.sync import Semaphore, SemaphorePermit, SemaphoreAcquireError
+pub from loaf.async.sync import Barrier
 
 # Race
-pub from crate.async.race import RaceArm, arm, race, race_timeout
+pub from loaf.async.race import RaceArm, arm, race, race_timeout

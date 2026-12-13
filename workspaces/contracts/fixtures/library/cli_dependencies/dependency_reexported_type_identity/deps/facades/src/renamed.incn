@@ -1,1 +1,1 @@
-pub from crate.inner import greet as salute
+pub from loaf.inner import greet as salute

@@ -3,7 +3,7 @@
 from std.derives.collection import FallibleIterator
 from std.primitives.async.time import sleep_ms
 from std.primitives.errors import Error
-pub from crate.position import ResumePosition
+pub from loaf.position import ResumePosition
 
 
 pub model BatchLimits:

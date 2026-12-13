@@ -1,8 +1,8 @@
 """Byte-identical checks between native Crumb framing and its retained Incan twin."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.framing import (
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.framing import (
     Reader,
     encode_integer,
     encode_native_signed,
@@ -10,8 +10,8 @@ from crate.primitives.crumb.framing import (
     encode_wide_unsigned,
     frame,
 )
-from crate.primitives.crumb.values import IntegerValue
-from crate.primitives.crumb.wide_integer import WideInteger
+from loaf.primitives.crumb.values import IntegerValue
+from loaf.primitives.crumb.wide_integer import WideInteger
 
 
 def allowance() -> Result[Budget, CrumbError]:

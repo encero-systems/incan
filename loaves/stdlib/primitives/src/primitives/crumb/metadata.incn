@@ -1,12 +1,12 @@
 """Encode every property in the complete metadata tree without interpreting or executing it."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.framing import encode_native_signed
-from crate.primitives.crumb.hash_stream import HashOutput
-from crate.primitives.crumb.values import Metadata, MetadataEntry
-from crate.primitives.crumb.names import valid_name
-from crate.primitives.text import encode_utf8
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.framing import encode_native_signed
+from loaf.primitives.crumb.hash_stream import HashOutput
+from loaf.primitives.crumb.values import Metadata, MetadataEntry
+from loaf.primitives.crumb.names import valid_name
+from loaf.primitives.text import encode_utf8
 
 
 pub def emit_metadata(value: Metadata, mut output: HashOutput, mut budget: Budget) -> Result[None, CrumbError]:

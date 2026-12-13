@@ -1,12 +1,12 @@
 """Validate every offset once, then address selected retained cell ranges directly."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.encoding_buffer import offset_width, offset_table_length, valid_offset_width
-from crate.primitives.crumb.encoding_cursor import EncodingCursor
-from crate.primitives.crumb.descriptions import StoredField
-from crate.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
-from crate.primitives.crumb.types import AbsentPolicy
-from crate.primitives.views import MappedView
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.encoding_buffer import offset_width, offset_table_length, valid_offset_width
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor
+from loaf.primitives.crumb.descriptions import StoredField
+from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
+from loaf.primitives.crumb.types import AbsentPolicy
+from loaf.primitives.views import MappedView
 
 
 pub model CellIndex:

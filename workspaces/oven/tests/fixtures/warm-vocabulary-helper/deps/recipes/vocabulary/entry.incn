@@ -1,6 +1,6 @@
 """Register expressions that call the package's public exports."""
 
-import crate.lib as api
+import loaf.lib as api
 from std.vocab import (
     DeclarationSurface,
     DesugarError,

@@ -21,7 +21,7 @@ from rust::std::io import stderr, stdout, Write
 from rust::std::panic import panic_any
 from rust::std::string import String as RustString
 from rust::std::time import SystemTime, UNIX_EPOCH
-from crate.primitives._telemetry import (
+from loaf.primitives._telemetry import (
     Timestamp,
     TelemetryValue,
     Attributes,

@@ -1,10 +1,10 @@
 """Check stored field tables before matching requested fields; never repair identities from display names."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError, CrumbFailure
-from crate.primitives.crumb.spelling import selector_spelling, shape_spelling
-from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, ScalarKind, TypeNode, VariantShape
-from crate.primitives.hex import hexlify
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError, CrumbFailure
+from loaf.primitives.crumb.spelling import selector_spelling, shape_spelling
+from loaf.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, ScalarKind, TypeNode, VariantShape
+from loaf.primitives.hex import hexlify
 
 
 pub enum AdmissionFailure(str):

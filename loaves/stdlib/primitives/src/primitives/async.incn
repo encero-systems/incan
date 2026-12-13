@@ -1,6 +1,6 @@
 """Foundational async tasks, channels, synchronization, waits, timeouts, and their shared vocabulary entry."""
 
-pub from crate.primitives.async.channel import (
+pub from loaf.primitives.async.channel import (
     OneshotReceiver,
     OneshotSender,
     Receiver,
@@ -12,7 +12,7 @@ pub from crate.primitives.async.channel import (
     oneshot,
     unbounded_channel,
 )
-pub from crate.primitives.async.sync import (
+pub from loaf.primitives.async.sync import (
     Barrier,
     Mutex,
     MutexGuard,
@@ -23,8 +23,8 @@ pub from crate.primitives.async.sync import (
     SemaphoreAcquireError,
     SemaphorePermit,
 )
-pub from crate.primitives.async.task import JoinHandle, TaskJoinError, spawn, spawn_blocking, yield_now
-pub from crate.primitives.async.time import AsyncDuration as Duration, TimeoutError, sleep, sleep_ms, timeout, timeout_ms
+pub from loaf.primitives.async.task import JoinHandle, TaskJoinError, spawn, spawn_blocking, yield_now
+pub from loaf.primitives.async.time import AsyncDuration as Duration, TimeoutError, sleep, sleep_ms, timeout, timeout_ms
 
 
 pub trait Send:
