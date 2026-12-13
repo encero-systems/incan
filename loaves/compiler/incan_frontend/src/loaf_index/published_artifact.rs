@@ -4,8 +4,35 @@ use std::{path::Path, sync::Arc};
 
 use incan_loaf_names::artifact_stem;
 
-use super::{LIBRARY_MANIFEST_EXTENSION, LoafArtifact, LoafIndexError, compiler_record_set, manifest_input};
+use super::{
+    LIBRARY_MANIFEST_EXTENSION, LoafArtifact, LoafIndex, LoafIndexError, LoafNamespace, compiler_record_set,
+    manifest_input,
+};
 use crate::library_manifest::{LibraryManifest, fact_set::FACT_SET_EXTENSION};
+
+impl LoafIndex {
+    /// Open only the documentation fact named by a checked declaration's anchor.
+    pub(crate) fn reflected_docstring(
+        &self,
+        key: &str,
+        anchor: &str,
+    ) -> Result<Option<crate::api_metadata::ApiDocstring>, LoafIndexError> {
+        let Some(entry) = self.demand(key)? else {
+            return Ok(None);
+        };
+        let artifact = &entry.artifact;
+        if matches!(entry.namespace, LoafNamespace::Standard { .. }) && compiler_record_set::configured() {
+            compiler_record_set::installed_docstring(&artifact.dir, &artifact.name, anchor)
+        } else {
+            let digest = artifact
+                .identity
+                .digest
+                .strip_prefix("sha256:")
+                .unwrap_or(&artifact.identity.digest);
+            compiler_record_set::published_docstring(&artifact.manifest_path(), &artifact.name, digest, anchor)
+        }
+    }
+}
 
 /// Open the compiler facts selected by a library publication marker for a file-oriented tool.
 pub(crate) fn read_fact_manifest(

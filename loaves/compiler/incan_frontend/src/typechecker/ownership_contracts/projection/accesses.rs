@@ -625,7 +625,7 @@ impl SourceAccesses<'_, '_> {
         self.retained_source(iter, consume)
     }
 
-    /// Validate one method call using its selected view, lazy, builtin-list, native, or ordinary access policy.
+    /// Validate one method call against its selected policy. A signature description has no evaluated inputs.
     fn method_access(
         &mut self,
         expression: &Spanned<Expr>,
@@ -633,6 +633,15 @@ impl SourceAccesses<'_, '_> {
         arguments: &[CallArg],
         consume: bool,
     ) -> Result<(), &'static str> {
+        if self
+            .proof
+            .facts
+            .expressions
+            .signature_reflections
+            .contains_key(&expression.span)
+        {
+            return Ok(());
+        }
         if self
             .proof
             .facts

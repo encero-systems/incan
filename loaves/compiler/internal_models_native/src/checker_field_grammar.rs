@@ -216,6 +216,10 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             ownership_end(values)
         }
         "signature" => signature_end(values, selector),
+        "signature-reflection" if node && selector == "checked" => match values {
+            [description] if !description.is_empty() => Ok(1),
+            _ => Err(Malformed),
+        },
         "constructor" | "requirement" => constructor_field_end(field),
         "builtin" => match (selector, values) {
             ("call", [function]) if !function.is_empty() => Ok(1),

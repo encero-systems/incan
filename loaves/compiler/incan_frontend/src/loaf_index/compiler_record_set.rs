@@ -307,6 +307,87 @@ pub(super) fn read_documented(
     read_selected(dir, name, Projection::Documented)
 }
 
+/// Read a reflected declaration's documentation without decoding other installed Loaf facts.
+pub(super) fn installed_docstring(
+    dir: &Path,
+    name: &str,
+    anchor: &str,
+) -> Result<Option<crate::api_metadata::ApiDocstring>, LoafIndexError> {
+    let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
+        return Ok(None);
+    };
+    let profile = dir
+        .file_name()
+        .and_then(|part| part.to_str())
+        .ok_or_else(|| unreadable(dir, name, "Loaf profile is not UTF-8".into()))?;
+    let prefix = format!("loaf/{profile}/{name}/{DOCUMENTATION}/");
+    let suffix = format!("/{:x}", Sha256::digest(anchor.as_bytes()));
+    let entries = set
+        .members(&prefix, None, 0)
+        .map_err(|reason| unreadable(dir, name, reason))?;
+    let mut matching = entries.iter().filter(|entry| entry.key.ends_with(&suffix));
+    let Some(entry) = matching.next() else { return Ok(None) };
+    if matching.next().is_some() || entry.revision != entry.value {
+        return Err(unreadable(
+            dir,
+            name,
+            format!("invalid documentation record for '{anchor}'"),
+        ));
+    }
+    validate_payload_directory(&set.root).map_err(|reason| unreadable(dir, name, reason))?;
+    let bytes = set.read_record(entry).map_err(|reason| unreadable(dir, name, reason))?;
+    decode_reflected_docstring(&bytes, dir, name, anchor)
+}
+
+/// Open the one published documentation record selected by the checked declaration's anchor.
+pub(super) fn published_docstring(
+    path: &Path,
+    name: &str,
+    digest: &str,
+    anchor: &str,
+) -> Result<Option<crate::api_metadata::ApiDocstring>, LoafIndexError> {
+    let invalid = |reason| unreadable(path, name, reason);
+    let (mut published, _) =
+        PublishedFactSet::open_for_read(path, digest).map_err(|error| invalid(error.to_string()))?;
+    let suffix = format!("/{:x}", Sha256::digest(anchor.as_bytes()));
+    let key = {
+        let family = format!("{DOCUMENTATION}/");
+        let mut matching = published
+            .keys()
+            .filter(|key| key.starts_with(&family) && key.ends_with(&suffix));
+        let Some(key) = matching.next().map(str::to_owned) else {
+            return Ok(None);
+        };
+        if matching.next().is_some() {
+            return Err(invalid(format!("ambiguous documentation record for '{anchor}'")));
+        }
+        key
+    };
+    let bytes = published
+        .read(&key)
+        .map_err(|error| invalid(error.to_string()))?
+        .ok_or_else(|| invalid(format!("missing documentation record '{key}'")))?;
+    decode_reflected_docstring(&bytes, path, name, anchor)
+}
+
+/// Authenticate the requested anchor and reuse the publisher's parsed docstring.
+fn decode_reflected_docstring(
+    bytes: &[u8],
+    path: &Path,
+    name: &str,
+    anchor: &str,
+) -> Result<Option<crate::api_metadata::ApiDocstring>, LoafIndexError> {
+    let item = decode_library_documentation(bytes, name).map_err(|reason| unreadable(path, name, reason))?;
+    if item.anchor != anchor {
+        return Err(unreadable(path, name, "documentation anchor mismatch".into()));
+    }
+    item.sections
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| unreadable(path, name, format!("invalid checked docstring sections: {error}")))
+}
+
 /// Read what executable resolution needs of one installed Loaf: its name, version, descriptor and public identities.
 pub(super) fn read_surface(dir: &Path, name: &str) -> Result<Option<(Arc<ExecutableSurface>, String)>, LoafIndexError> {
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {

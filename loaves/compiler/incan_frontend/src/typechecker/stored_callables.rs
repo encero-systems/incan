@@ -747,7 +747,7 @@ impl TypeChecker {
     }
 
     /// Recover the invocation mode from a checked closure environment or a canonical callable adoption.
-    fn stored_callable_carrier<'a>(
+    pub(super) fn stored_callable_carrier<'a>(
         &self,
         expression: &Spanned<Expr>,
         actual: &'a ResolvedType,

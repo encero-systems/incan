@@ -294,6 +294,8 @@ struct BodyIrLoweringFacts<'type_info, 'source> {
     published_methods: &'source [published_methods::PublishedMethod],
     /// Validated source-local model constant values, without static initialization semantics.
     model_constants: &'source HashMap<CanonicalSymbolId, model_constants::ModelConstant>,
+    /// Parsed docs of source declarations actually selected by signature queries in this module.
+    signature_docstrings: &'source signature_reflection::SourceDocstrings,
     /// Checked local and published payload layouts indexed by their exact declaring identity.
     local_enum_declarations: &'source HashMap<CanonicalSymbolId, bir::EnumDeclaration>,
     /// Return carriers and parameter defaults borrowed from selected callable declarations.
@@ -632,6 +634,7 @@ pub(crate) mod runtime_nominals;
 mod runtime_storage;
 mod rust_calls;
 mod rust_values;
+mod signature_reflection;
 mod source_comparison;
 mod type_metadata;
 
