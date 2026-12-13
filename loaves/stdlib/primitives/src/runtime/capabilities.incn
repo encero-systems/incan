@@ -1,0 +1,3 @@
+"""Standard lexical capability limits used in a `with capabilities.restrict(...)` suite."""
+
+pub from crate.runtime.prelude import Restriction

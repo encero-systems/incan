@@ -18,6 +18,15 @@ impl TypeChecker {
 
     /// Check tested branches in order, preserving earlier false refinements and giving each pattern its own scope.
     pub(super) fn check_if_stmt(&mut self, if_stmt: &IfStmt) {
+        if if_stmt.with_context {
+            if let Condition::Expr(manager) = &if_stmt.condition {
+                self.check_restriction_context(manager);
+            }
+            self.symbols.enter_scope(ScopeKind::Block);
+            self.check_statement_block(&if_stmt.then_body);
+            self.symbols.exit_scope();
+            return;
+        }
         for (condition, _) in if_stmt.branches() {
             if let Condition::Let { pattern, .. } = condition {
                 pattern.visit_bindings(&mut |name, span| {

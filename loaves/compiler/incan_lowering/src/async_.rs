@@ -51,8 +51,17 @@ pub fn validate_futures(
 
 /// Separate coroutine and integer main bodies from their process entry and construction shims.
 pub fn evaluator_name(module: &BodyIrModule, body: &Body) -> String {
+    use incan_lang::lang::stdlib::{RESTRICTED_COROUTINE_PREFIX, RESTRICTION_GUARD_TYPE};
+
     let name = function_name(module, body);
     if body.is_async {
+        if body
+            .locals
+            .iter()
+            .any(|local| matches!(&local.ty, IncanType::RustInteropPath(path) if path == RESTRICTION_GUARD_TYPE))
+        {
+            return format!("{RESTRICTED_COROUTINE_PREFIX}{name}");
+        }
         return format!("__incan_async_body_{name}");
     }
     if is_program_entry(module, body) && body.return_type == IncanType::Primitive(IncanPrimitiveType::Int) {

@@ -188,7 +188,7 @@ fn scope_slice(builder: &mut Builder, parts: Vec<Operand>, span: &SourceSpan) ->
     read_place(slice, false, span)
 }
 
-/// Construct the standard Restriction value from the checker-selected declaration and scope operands.
+/// Build the value or enter its lexical scope from the same checker-selected declaration and scope operands.
 pub(super) fn lower_restriction(
     builder: &mut Builder,
     arguments: &[ArgumentElement],
@@ -205,16 +205,7 @@ pub(super) fn lower_restriction(
         destination.as_ref().ok_or("Restriction has no result slot")?,
         span,
     )?;
-    let PlanType::Model(owner, _) = place_type(&builder.locals, &output) else {
-        return Err("Restriction result does not use the standard model".into());
-    };
-    let model = builder
-        .nominals()
-        .get(table_position(owner))
-        .ok_or("invalid Restriction model index")?;
-    if !is_runtime_model(&model.canonical, stdlib::RESTRICTION_TYPE_NAME) || model.fields.len() != 1 {
-        return Err("Restriction has an invalid standard model layout".into());
-    }
+    let result = place_type(&builder.locals, &output);
     let mut parts = Vec::with_capacity(attributes.len());
     for value in attributes {
         parts.push(scope_text(
@@ -224,6 +215,30 @@ pub(super) fn lower_restriction(
         )?);
     }
     let scope = scope_slice(builder, parts, span);
+    if result == PlanType::NativeClosure(vec![PlanType::Unit], true, true) {
+        external_call(
+            builder,
+            "incan_native_runtime::enter_capability_scope",
+            vec![PlanType::StrRef, PlanType::StrSlice],
+            result,
+            vec![text_literal(declaration, span), scope],
+            output.clone(),
+            span,
+        );
+        builder.owned.push(output.local);
+        return Ok(());
+    }
+
+    let PlanType::Model(owner, _) = result else {
+        return Err("Restriction result does not use the standard model".into());
+    };
+    let model = builder
+        .nominals()
+        .get(table_position(owner))
+        .ok_or("invalid Restriction model index")?;
+    if !is_runtime_model(&model.canonical, stdlib::RESTRICTION_TYPE_NAME) || model.fields.len() != 1 {
+        return Err("Restriction has an invalid standard model layout".into());
+    }
     let encoded = temporary(builder, PlanType::String, span);
     external_call(
         builder,

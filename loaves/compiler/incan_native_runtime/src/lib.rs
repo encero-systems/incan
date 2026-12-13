@@ -86,7 +86,8 @@ pub use generators::{
 };
 pub use generic_decorators::{callable_name, initialize_binding, register_callable_name};
 pub use incan_std_primitives::authority::{
-    authority_scope_text, initialize_invocation, provider_refusal, restriction_specification,
+    authority_scope_text, enter_capability_scope, initialize_invocation, poll_with_capability_scope, provider_refusal,
+    restriction_specification,
 };
 pub use incan_std_primitives::frozen::{FrozenBytes as FrozenBytesCarrier, FrozenStr as FrozenCarrier};
 pub use incan_std_primitives::num::Decimal128 as DecimalCarrier;
