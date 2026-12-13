@@ -57,6 +57,7 @@ pub def add_fresh_lowering_witnesses(
     orders: Borrowed[LoweringOrders],
     scopes: Borrowed[ExecutableScopeInputs],
     provider_shapes: Borrowed[ProviderCallShapeSelection],
+    documentation: Borrowed[Dict[str, list[RecordKey]]],
 ) -> Result[None, str]:
     """Read the current checker outputs and collect the exact inputs each fresh lowering owner consumed."""
     editable_packages = [dependency[0] for dependency in dependency_source_roots(unit)]
@@ -80,6 +81,7 @@ pub def add_fresh_lowering_witnesses(
                     signatures.append(key)
                     signatures.append(signature_scope_key(key))
                 None => pass
+        signatures.extend(documentation.get(value.identity, []))
         if value.identity not in scopes.owners:
             return Err("graph-eligible Body IR has no authenticated owner header")
         header = scopes.owners[value.identity]

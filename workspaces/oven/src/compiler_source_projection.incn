@@ -76,6 +76,7 @@ pub enum SourceFamily(str):
     Raw = "source-raw"
     Comments = "source-comments"
     Documentation = "source-documentation"
+    PublishedDocumentation = "published-documentation"
     Capture = "source-capture"
     CaptureRoot = "source-capture-root"
 
@@ -102,6 +103,8 @@ pub enum SourceFamily(str):
             SourceFamily.Raw => return PlanReading.Unread
             SourceFamily.Comments => return PlanReading.Unread
             SourceFamily.Documentation => return PlanReading.Unread
+            # The executable fact validates only the documentation its selected bodies read.
+            SourceFamily.PublishedDocumentation => return PlanReading.Unread
             SourceFamily.Capture => return PlanReading.Unread
             SourceFamily.CaptureRoot => return PlanReading.Unread
 

@@ -9,6 +9,9 @@ from compiler_captured_sources import source_origin
 from compiler_body_projection import ProjectionRefusalMode, projection_refusal_mode, projection_refusals
 from compiler_body_rows import compiled_method_reads, compiled_namespace_order, compiled_rust_witnesses, read_compiled_body_rows
 from compiler_body_values import CoveredBodyOwners, SelectedBodyRecord
+from compiler_signature_documentation import (
+    SIGNATURE_DOCUMENTATION_FILE, SignatureDocRead, read_signature_documentation,
+)
 from compiler_executable_scopes import ExecutableScopeInputs, compiled_executable_scopes
 from compiler_namespace_layouts import read_compiled_layouts
 from jec import begin as begin_work, record as record_work
@@ -26,6 +29,7 @@ pub model AuthenticatedCompiledBodies:
     pub scopes: ExecutableScopeInputs
     pub methods: MethodReads
     pub rust_witnesses: str
+    pub documentation: Dict[str, list[SignatureDocRead]]
     pub origin: str
     pub owner_evaluations: int
     pub owner_reuses: int
@@ -56,6 +60,7 @@ pub def authenticate_compiled_bodies(
     mut methods = compiled_method_reads(output)?
     scopes = compiled_executable_scopes(output, origin, outputs)?
     witnesses = compiled_rust_witnesses(output)?
+    documentation = read_signature_documentation(output.joinpath(SIGNATURE_DOCUMENTATION_FILE))?
     remove_dir_all(output.0).map_err((error) => f"cannot consume compiled body output {output.0}: {error}")?
     chosen = set([record.identity for record in retained])
     installed_frames = set(restored_body_ir)
@@ -106,6 +111,7 @@ pub def authenticate_compiled_bodies(
             scopes=scopes,
             methods=methods,
             rust_witnesses=witnesses,
+            documentation=documentation,
             origin=origin,
             owner_evaluations=owner_evaluations,
             owner_reuses=owner_reuses,

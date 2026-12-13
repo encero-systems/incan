@@ -7,6 +7,7 @@ from compiler_body_values import ReachedBodyOwners, reached_body_owners, select_
 from compiler_captured_sources import PreparedSourceInputs, prepare_captured_source_inputs, source_origin
 from compiler_graph_records import EditReaders, select_edit_readers
 from compiler_plan_values import LOWERING_PROFILE
+from compiler_signature_documentation import SignatureDocSelection
 from engine_capture import CapturedInput
 from graph_read_demands import note_graph_demand
 from engine_overlay import is_editor_view
@@ -61,6 +62,7 @@ pub def body_reading(
     validated: bool = false,
     trust_mark: bool = false,
     pinned: Option[Snapshot] = None,
+    documents: SignatureDocSelection = SignatureDocSelection(),
 ) -> Result[BodyReading, str]:
     """
     Stage source changes against the graph that owns this request's checked bodies. An editor reads its own view.
@@ -80,7 +82,7 @@ pub def body_reading(
         unmarked = store_result(get(graph, mark))? is None
     projecting = begin_work()
     projected = prepare_captured_source_inputs(
-        graph, begin(graph), ready, inputs, record_writer, retain_projections, validated or unmarked,
+        graph, begin(graph), ready, inputs, record_writer, retain_projections, validated or unmarked, documents,
     )?
     record_work(Operation.EngineSelect, "captured-sources", projecting)
     return Ok(BodyReading(graph=graph, projected=projected, unmarked=unmarked))
@@ -95,6 +97,7 @@ pub def select_bodies(
     record_writer: str,
     validated: bool = false,
     pinned: Option[Snapshot] = None,
+    documents: SignatureDocSelection = SignatureDocSelection(),
 ) -> Result[BodySelection, str]:
     """
     Select the checked bodies a build reuses from the request's captured source and selected library shapes.
@@ -104,7 +107,7 @@ pub def select_bodies(
     """
     mut reading = body_reading(
         admission, view, ready, inputs, record_writer, retain_projections=true, validated=validated, trust_mark=true,
-        pinned=pinned,
+        pinned=pinned, documents=documents,
     )?
     origin = source_origin(ready)
     selecting = begin_work()

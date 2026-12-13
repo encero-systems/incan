@@ -15,7 +15,9 @@ from std.json import JsonValue
 from files import make_directory, write
 from local_admission import loaf_entries
 from source_archive_codec import archive_digest
-from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
+from lowering_record_fixtures import (
+    attempt_trace, command_proof, metadata_native_starts, proof_count, stop_example_engine,
+)
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
@@ -127,6 +129,176 @@ pub def test_a_consumer_without_a_lock_built_from_its_root_sees_an_edit_only_aft
     assert proof_count(updated, "native_bakes")? > 0, "`oven update leaf` did not bring the edit to the build"
     assert built(app, store)?.value == "8", "the program does not print the admitted edit"
     return stop_example_engine(binary(), store)
+
+
+pub def test_published_function_documentation_refreshes_only_the_signature_reader() -> Result[None, str]:
+    """A changed function docstring reaches its signature query while ordinary calls and neighbor edits replay."""
+    return check_documentation_replay(DocumentationForm.Function)
+
+
+pub def test_published_method_documentation_refreshes_only_the_signature_reader() -> Result[None, str]:
+    """A method query follows the selected method's docstring and ignores a neighboring method's docstring."""
+    return check_documentation_replay(DocumentationForm.Method)
+
+
+pub def test_reexported_documentation_refreshes_only_the_signature_reader() -> Result[None, str]:
+    """The signature query observes the declaring module's docstring through a renamed public re-export."""
+    return check_documentation_replay(DocumentationForm.Reexport)
+
+
+enum DocumentationForm:
+    """Three ways to reach the documented declaration without changing the consumer during the test."""
+
+    Function
+    Method
+    Reexport
+
+    pub def target(self) -> tuple[str, str, str]:
+        """The consumer import, the receiver or callable, and its provider source file."""
+        match self:
+            DocumentationForm.Function => return ("describe", "describe", "src/lib.incn")
+            DocumentationForm.Method => return ("Description", "Description(value=3).describe", "src/lib.incn")
+            DocumentationForm.Reexport => return ("reexported", "reexported", "src/authored.incn")
+
+    pub def has_sections(self) -> bool:
+        """Exercise all parsed documentation fields in the free-function replay case."""
+        match self:
+            DocumentationForm.Function => return true
+            _ => return false
+
+    pub def report(self, summary: str, sections: str) -> str:
+        """Expected program output for the selected callable's documented sections."""
+        if self.has_sections():
+            return f"{summary}|Description {sections}.|Argument {sections}.|Result {sections}."
+        return summary
+
+    pub def provider(self, summary: str, neighbor: str, sections: str = "one") -> str:
+        """Keep both edited documents in the same declaring module."""
+        match self:
+            DocumentationForm.Method =>
+                return (
+                    "pub model Description:\n    pub value: int\n\n"
+                    + "    pub def describe(self) -> int:\n"
+                    + f"        \"\"\"{summary}\"\"\"\n        return self.value\n\n"
+                    + f"    pub def neighbor(self) -> int:\n        \"\"\"{neighbor}\"\"\"\n        return self.value\n"
+                )
+            DocumentationForm.Function =>
+                return (
+                    "pub def describe(input: int = 3) -> int:\n"
+                    + f"    \"\"\"{summary}\n\n    Description {sections}.\n\n"
+                    + f"    Args:\n        input: Argument {sections}.\n\n"
+                    + f"    Returns:\n        int: Result {sections}.\n    \"\"\"\n    return input\n\n"
+                    + f"pub def neighbor() -> int:\n    \"\"\"{neighbor}\"\"\"\n    return 4\n"
+                )
+            DocumentationForm.Reexport =>
+                return (
+                    f"pub def describe() -> int:\n    \"\"\"{summary}\"\"\"\n    return 3\n\n"
+                    + f"pub def neighbor() -> int:\n    \"\"\"{neighbor}\"\"\"\n    return 4\n"
+                )
+
+
+def check_documentation_replay(form: DocumentationForm) -> Result[None, str]:
+    """
+    Run reflection and an ordinary call against one admitted provider. Republish first the selected docstring and
+    then its neighbor. Compare the retained consumer's output and prove both unaffected requests start no compiler.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    app = root.joinpath("app")
+    ordinary = root.joinpath("ordinary")
+    provider = root.joinpath("doc_provider")
+    imported, target, file = form.target()
+    source = provider.joinpath(file)
+    write_documentation_projects(app, ordinary, provider, imported, target, form.has_sections())?
+    # A renamed re-export retains the declaration in the authored submodule.
+    if file != "src/lib.incn":
+        write(provider.joinpath("src/lib.incn"), "pub from authored import describe as reexported\n")?
+    write(source, form.provider("The first text.", "Old neighbor."))?
+    _ = run(oven(), ["lock"], app, store)?
+    _ = run(oven(), ["lock"], ordinary, store)?
+    original = documentation_run(app, store, "src/main.incn")?
+    assert original.value == form.report("The first text.", "one"), original.value
+    plain = documentation_run(ordinary, store, "src/main.incn")?
+    assert plain.value == "3", plain.value
+
+    write(source, form.provider("The newer text.", "Old neighbor."))?
+    _ = run(oven(), ["update", "doc_provider"], app, store)?
+    _ = run(oven(), ["update", "doc_provider"], ordinary, store)?
+    changed = documentation_run(app, store, "src/main.incn")?
+    assert changed.value == form.report("The newer text.", "one"), f"the retained signature printed {changed.value}"
+    assert proof_count(changed.report, "native_bakes")? == 1, "the native reader did not rebuild"
+    assert proof_count(changed.report, "body_ir_evaluations")? > 0, "the reflected body was not replaced"
+    assert_documentation_replay(ordinary, store, "src/main.incn", "3", attempt_trace(root, "call-replay")?)?
+
+    write(source, form.provider("The newer text.", "New neighbor."))?
+    _ = run(oven(), ["update", "doc_provider"], app, store)?
+    # Publish the provider separately so the trace below records only work on the retained consumer.
+    _ = run(oven(), ["describe-unit", "src/main.incn", "--profile", "release"], app, store)?
+    neighbor_trace = attempt_trace(root, "neighbor-replay")?
+    expected = form.report("The newer text.", "one")
+    assert_documentation_replay(app, store, "src/main.incn", expected, neighbor_trace)?
+    if form.has_sections():
+        write(source, form.provider("The newer text.", "New neighbor.", "two"))?
+        _ = run(oven(), ["update", "doc_provider"], app, store)?
+        sections = documentation_run(app, store, "src/main.incn")?
+        assert sections.value == form.report("The newer text.", "two"), sections.value
+    return stop_example_engine(binary(), store)
+
+
+def write_documentation_projects(
+    app: Path, ordinary: Path, provider: Path, imported: str, target: str, sections: bool,
+) -> Result[None, str]:
+    """Create independent consumers so their builds share the dependency without sharing a project library."""
+    make_directory(provider.joinpath("src"))?
+    write(provider.joinpath("loaf.toml"), "[project]\nname = \"doc_provider\"\nversion = \"0.1.0\"\n")?
+    scripts = "\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    dependency = "\n[dependencies]\ndoc_provider = { path = \"../doc_provider\" }\n"
+    for consumer in [app, ordinary]:
+        make_directory(consumer.joinpath("src"))?
+        manifest = f"[project]\nname = \"{consumer.name()}\"\nversion = \"0.1.0\"\n"
+        write(consumer.joinpath("loaf.toml"), manifest + scripts + dependency)?
+    opening = f"from pub::doc_provider import {imported}\n\ndef main() -> None:\n"
+    write(ordinary.joinpath("src/main.incn"), opening + f"    println({target}())\n")?
+    query = f"    signature = {target}.__signature__()\n"
+    summary = (
+        "    if let Some(doc) = signature.doc:\n"
+        + "        if let Some(summary) = doc.summary:\n            println(summary)\n"
+    )
+    mut details = ""
+    if sections:
+        details = (
+            "        if let Some(description) = doc.description:\n            println(description)\n"
+            + "        println(doc.parameters[0].description)\n"
+            + "        if let Some(returns) = doc.returns:\n            println(returns.description)\n"
+        )
+    return write(app.joinpath("src/main.incn"), opening + query + summary + details)
+
+
+def documentation_run(app: Path, store: Path, source: str) -> Result[Built, str]:
+    """Run the retained consumer and collect both its value and the engine's work receipt."""
+    ran = run(binary(), ["run", source, "--profile", "release", "--engine-report"], app, store)?
+    value = "|".join(ran.printed.strip().split("\n")[1:])
+    return Ok(Built(report=command_proof(ran.printed.encode("utf-8"))?, value=value))
+
+
+def assert_documentation_replay(
+    app: Path, store: Path, source: str, expected: str, trace: Path,
+) -> Result[None, str]:
+    """Check that the affected provider publication kept the consumer's checker, lowering and executable reusable."""
+    ran = run(binary(), ["run", source, "--profile", "release"], app, store, Some(trace))?
+    value = "|".join(ran.printed.strip().split("\n"))
+    assert value == expected, value
+    starts = metadata_native_starts(trace, app.joinpath(source), false, command="run", include_checks=true)?
+    assert len(starts) == 0, f"documentation-only replay started a compiler or linker: {starts}"
+    replay = documentation_run(app, store, source)?
+    assert replay.value == expected, replay.value
+    compile_work = [
+        "native_bakes", "unit_evaluations", "body_evaluations", "body_ir_evaluations", "plan_function_evaluations",
+    ]
+    for counter in compile_work:
+        assert proof_count(replay.report, counter)? == 0, f"{source} performed {counter} on documentation-only replay"
+    return Ok(None)
 
 
 pub def test_a_loaf_admitted_before_it_joined_the_workspace_builds_from_its_sources() -> Result[None, str]:
@@ -527,21 +699,20 @@ def from_root(app: Path, store: Path) -> Result[JsonValue, str]:
     return command_proof(outcome.printed.encode("utf-8"))
 
 
-def run(program: str, arguments: list[str], directory: Path, store: Path) -> Result[Ran, str]:
-    """Run one command in `directory` against `store`, refusing a failed command with what it printed."""
-    outcome = Command
-        .new(program)
-        .args(arguments)
-        .current_dir(directory.0)
-        .env("INCAN_BAKERY", store.0)
-        .env_remove("INCAN_ENGINE_TRACE")
-        .output()
-        .map_err((error) => str(error))?
+def run(
+    program: str, arguments: list[str], directory: Path, store: Path, trace: Option[Path] = None,
+) -> Result[Ran, str]:
+    """Run one command in the fixture's Bakery and optionally retain its compiler-start trace."""
+    mut command = Command.new(program)
+    _ = command.args(arguments).current_dir(directory.0).env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
+    if let Some(path) = trace:
+        _ = command.env("INCAN_ENGINE_TRACE", path.0)
+    outcome = command.output().map_err((error) => str(error))?
     printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
     errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
     if not outcome.status.success():
-        command = " ".join([program] + arguments)
-        return Err(f"{command} failed: {printed}{errors}")
+        invocation = " ".join([program] + arguments)
+        return Err(f"{invocation} failed: {printed}{errors}")
     return Ok(Ran(printed=printed, errors=errors))
 
 
