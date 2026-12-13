@@ -39,6 +39,23 @@ pub(super) fn restore_local(
             };
             local.references.resolved_identities.insert(span, canonical);
         }
+        "return-value" => {
+            let name = match (row[2].as_str(), next(&mut values)?) {
+                ("name", name) if !name.is_empty() => Some(name.to_owned()),
+                ("expression", "true") => None,
+                _ => return Err(NodeBindingError::Unsupported("return expression")),
+            };
+            if local
+                .references
+                .function_return_values
+                .entry(local.owner)
+                .or_default()
+                .insert(span, name)
+                .is_some()
+            {
+                return Err(NodeBindingError::MissingNode);
+            }
+        }
         "write" => {
             local
                 .references

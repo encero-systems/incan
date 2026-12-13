@@ -15,7 +15,8 @@ use super::{ExecutableScopeRecords, validate_scope_slots};
 
 const SCOPE_DIRECTORY_VERSION: u32 = 1;
 const LAYOUT_BINDINGS_VERSION: u32 = 2;
-const PLAN_ROSTER_VERSION: u32 = 3;
+const COMPACT_BINDINGS_VERSION: u32 = 3;
+const PLAN_ROSTER_VERSION: u32 = 4;
 
 /// Publish the planner's frame order and layout tables under the kernel's versioned
 /// checked-module codec. Keep executable statements and full nominal environments with their own graph records.
@@ -46,6 +47,7 @@ pub fn encode_namespace_plan_roster(
         })
         .collect();
     let default_statements = take_default_statements(module);
+    // Decorator originals follow these scopes in the directory. Their executable bodies stay inline in a roster.
     let projected_scopes = compact_frame_scopes(module, nominal_frames)
         .into_iter()
         .chain(compact_layout_scopes(module));
@@ -78,7 +80,7 @@ fn plan_roster_payload(bytes: &[u8]) -> Result<(u32, &[u8], &[u8]), String> {
         postcard::take_from_bytes(bytes).map_err(|error| error.to_string())?;
     if !matches!(
         version,
-        SCOPE_DIRECTORY_VERSION | LAYOUT_BINDINGS_VERSION | PLAN_ROSTER_VERSION
+        SCOPE_DIRECTORY_VERSION | LAYOUT_BINDINGS_VERSION | COMPACT_BINDINGS_VERSION | PLAN_ROSTER_VERSION
     ) || roster_bytes > data.len()
     {
         return Err("unsupported namespace planning roster or invalid field length".into());
@@ -376,7 +378,12 @@ pub fn open_namespace_plan_roster(
         LAYOUT_BINDINGS_VERSION => module.bodies.len(),
         _ => 0,
     };
-    if executable_owner_scopes(&mut module).count() != slots.len()
+    let inline_originals = if version < PLAN_ROSTER_VERSION {
+        module.decorated_bindings.len()
+    } else {
+        0
+    };
+    if executable_owner_scopes(&mut module).count() != slots.len() + inline_originals
         || executable_owner_scopes(&mut module)
             .take(separate_scopes)
             .any(|scope| !scope.is_empty())
@@ -401,15 +408,18 @@ pub fn open_namespace_plan_roster(
     };
     let (body_slots, layout_slots) = slots.split_at(module.bodies.len());
     for (body, &slot) in module.bodies.iter_mut().zip(body_slots) {
-        if declaration_use.is_some() || (version < PLAN_ROSTER_VERSION && !has_deferred_declaration(body)) {
+        if declaration_use.is_some() || (version < COMPACT_BINDINGS_VERSION && !has_deferred_declaration(body)) {
             let reason = declaration_use.unwrap_or("generic or member planning");
             body.named_type_identities = scope(slot, reason, body.direct_call_id.path())?;
         }
     }
     if declaration_use.is_some() || version == SCOPE_DIRECTORY_VERSION {
         let owner = module.module_id.path().to_owned();
+        let layout_count =
+            module.nominal_declarations.len() + module.enum_declarations.len() + module.type_alias_declarations.len();
         for (bindings, &slot) in executable_owner_scopes(&mut module)
             .skip(body_slots.len())
+            .take(layout_count)
             .zip(layout_slots)
         {
             *bindings = scope(slot, "joined layout declarations", &owner)?;

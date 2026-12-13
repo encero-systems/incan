@@ -170,7 +170,7 @@ pub struct EncodedOwnerRepresentation {
     pub coordinates: Vec<(u32, u32)>,
     /// Optional graph-only Crumb publication. The compiler's shared owner schema authenticates it before reuse.
     pub call_witness: Option<Vec<u8>>,
-    /// The complete checked executable owner.
+    /// The checked source body, before any user-defined decoration of the owner.
     pub body: Body,
 }
 

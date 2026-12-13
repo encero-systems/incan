@@ -9,7 +9,7 @@ use crate::body_ir::{BodyIrModule, SharedIdentities};
 
 type Bindings = BTreeMap<String, CanonicalSymbolId>;
 
-/// Visit the outer bodies, models, enums and aliases in the namespace's scope-directory order.
+/// Visit visible bodies, models, enums, aliases and then decorator originals in graph scope-directory order.
 /// Nested executable bodies keep their own inline scope facts.
 pub fn executable_owner_scopes(module: &mut BodyIrModule) -> impl Iterator<Item = &mut SharedIdentities> {
     module
@@ -33,6 +33,12 @@ pub fn executable_owner_scopes(module: &mut BodyIrModule) -> impl Iterator<Item 
                 .type_alias_declarations
                 .iter_mut()
                 .map(|alias| &mut alias.named_type_identities),
+        )
+        .chain(
+            module
+                .decorated_bindings
+                .iter_mut()
+                .map(|binding| &mut binding.original_body.named_type_identities),
         )
 }
 

@@ -183,7 +183,12 @@ impl SettledCallInputs {
     /// here, with that target's contract digest, deduplicated and sorted.
     pub fn reads(&self, module: &mut bir::BodyIrModule) -> Vec<SettledCallRead> {
         let mut result = BTreeSet::new();
-        for body in &mut module.bodies {
+        for body in module.bodies.iter_mut().chain(
+            module
+                .decorated_bindings
+                .iter_mut()
+                .map(|binding| &mut binding.original_body),
+        ) {
             let reader = body.direct_call_id.path();
             shared_reads::walk_calls_mut(&mut body.block.stmts, &mut |statement| {
                 let bir::StatementKind::Call { callee, .. } = &statement.kind else {

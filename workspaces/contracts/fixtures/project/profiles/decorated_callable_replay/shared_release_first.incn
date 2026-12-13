@@ -1,0 +1,30 @@
+"""Use a typed shared-method decorator without losing its checked return sites."""
+
+static applications: int = 0
+
+
+def keep(callback: (Price, int) -> int) -> (Price, int) -> int:
+    """Return the input by name in either branch."""
+    applications += 1
+    if applications == 1:
+        return (callback)
+    return callback
+
+
+model Price:
+    cents: int
+
+    @keep
+    def plus(self, extra: int) -> int:
+        """Read the authored receiver and argument."""
+        return self.cents + extra
+
+
+def main() -> None:
+    """Check that the receiver can be read twice and decoration occurs once."""
+    price = Price(cents=8)
+    assert price.plus(3) == 11
+    assert price.plus(4) == 12
+    assert price.cents == 8
+    assert applications == 1
+    println("ok")

@@ -143,30 +143,47 @@ impl TypeChecker {
         let Some(mut method_info) = self.lookup_method_info_for_update(owner, &method.name) else {
             return;
         };
-        let receiver = DecoratedMethodReceiver::new(owner, method.receiver);
-        let original_binding_ty = method_info_callable_type(&method_info, receiver.surface_param());
+        let receiver = method
+            .receiver
+            .map(|receiver| DecoratedMethodReceiver::new(owner, Some(receiver)));
+        let original_binding_ty = method_info_callable_type(
+            &method_info,
+            receiver.as_ref().map(DecoratedMethodReceiver::surface_param),
+        );
         let mut binding_ty = original_binding_ty.clone();
         for decorator in method.decorators.iter().rev() {
             if self.is_user_defined_decorator_candidate(&decorator.node) {
-                binding_ty = self.apply_user_defined_method_decorator(decorator, binding_ty, &method.name, &receiver);
+                binding_ty = match &receiver {
+                    Some(receiver) => {
+                        self.apply_user_defined_method_decorator(decorator, binding_ty, &method.name, receiver)
+                    }
+                    None => self.apply_user_defined_decorator(decorator, binding_ty, &method.name),
+                };
             }
         }
 
-        let ResolvedType::Function(params, ret) = binding_ty.clone() else {
+        let ResolvedType::Function(params, ret) = &binding_ty else {
             return;
         };
-        let Some((_receiver, surface_params)) = params.split_first() else {
+        let Some(surface_params) = params.get(usize::from(receiver.is_some())..) else {
             return;
+        };
+        method_info.params = surface_params.to_vec();
+        method_info.return_type = ret.as_ref().clone();
+        let (original_unbound_ty, unbound_ty) = match receiver {
+            Some(receiver) => (
+                receiver.with_passing_receiver(original_binding_ty),
+                receiver.with_passing_receiver(binding_ty),
+            ),
+            None => (original_binding_ty, binding_ty),
         };
         self.type_info.declarations.decorated_method_bindings.insert(
             (owner.to_string(), method.name.clone()),
             DecoratedMethodBindingInfo {
-                unbound_ty: receiver.with_passing_receiver(binding_ty),
-                original_unbound_ty: receiver.with_passing_receiver(original_binding_ty),
+                unbound_ty,
+                original_unbound_ty,
             },
         );
-        method_info.params = surface_params.to_vec();
-        method_info.return_type = *ret;
         self.replace_method_info(owner, &method.name, method_info);
     }
 

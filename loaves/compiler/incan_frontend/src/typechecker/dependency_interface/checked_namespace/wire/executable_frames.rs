@@ -57,7 +57,7 @@ pub struct ExecutableScopeRecords {
     pub digests: Vec<Option<String>>,
     /// The original shared maps in the same first-use order as their wire digests.
     pub bindings: Vec<SharedIdentities>,
-    /// Scope slots in the order of bodies followed by model, enum and alias declarations.
+    /// Scope slots for visible bodies, models, enums, aliases and decorator originals, in that order.
     pub slots: Vec<usize>,
     /// Exact typed source-module records by complete value digest.
     pub values: BTreeMap<String, Vec<u8>>,
@@ -202,7 +202,8 @@ fn validate_owner_provenance(input: &ExecutableOwnerInputs<'_>, body: &Body) -> 
     Ok(())
 }
 
-/// Encode an owner and its physical attachments. Only the outer scope is moved out of the body for projection.
+/// Encode the source body and its physical attachments. A decorated source owner carries its original before
+/// replacement. Only the outer scope is moved out of the body for projection.
 pub fn encode_graph_executable_owner(
     input: ExecutableOwnerInputs<'_>,
     body: &mut Body,
@@ -380,7 +381,7 @@ fn validate_scope_slots(scopes: &[Option<String>], slots: &[usize]) -> Result<()
     Ok(())
 }
 
-/// Share directory scopes across exactly the outer bodies, models, enums and aliases of a selected module.
+/// Share directory scopes across the outer bodies, decorator originals, models, enums and aliases of a namespace.
 pub fn encode_graph_executable_namespace(
     source: &str,
     module: &mut BodyIrModule,

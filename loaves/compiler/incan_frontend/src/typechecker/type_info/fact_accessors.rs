@@ -72,7 +72,7 @@ impl TypeCheckInfo {
         })
     }
 
-    /// The retained executable frame that source lowering will take for this exact declaration.
+    /// The retained source body for this declaration, before lowering applies any checked decorator chain.
     pub fn selected_callable_body(&self, span: Span) -> Option<&incan_semantics_core::body_ir::Body> {
         self.reused_callable_bodies.get(&span)
     }

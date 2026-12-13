@@ -12,6 +12,17 @@ use super::{
     validate_async_fixture_yield_shape,
 };
 
+/// Keep return sites only for declarations that can enter shared method-decorator planning. That plan requires
+/// written callable shapes, and a decorator factory must spell its returned callable.
+fn method_decorator_return_owner(function: &FunctionDecl, span: Span) -> Option<Span> {
+    (matches!(function.return_type.node, Type::Function(..))
+        || function
+            .params
+            .first()
+            .is_some_and(|parameter| matches!(parameter.node.ty.node, Type::Function(..))))
+    .then_some(span)
+}
+
 impl TypeChecker {
     /// Collect fixture names before function bodies are checked so dependency metadata is independent of declaration
     /// order.
@@ -285,7 +296,6 @@ impl TypeChecker {
                     visibility: func.visibility,
                     declaration_span: decl_span,
                 });
-        let previous_function = self.receiver_plan_inputs.current_function.replace(decl_span);
         PreparedFunctionCheck {
             callable: self.suspend_prepared_callable(
                 previous_annotation_owner,
@@ -294,7 +304,7 @@ impl TypeChecker {
                 yield_context,
                 true,
             ),
-            function: std::mem::replace(&mut self.receiver_plan_inputs.current_function, previous_function),
+            function: method_decorator_return_owner(func, decl_span),
             c_abi_raw_call_owner: std::mem::replace(
                 &mut self.current_c_abi_raw_call_owner,
                 previous_c_abi_raw_call_owner,
@@ -346,7 +356,6 @@ impl TypeChecker {
                     visibility: func.visibility,
                     declaration_span: decl_span,
                 });
-        let previous_function = self.receiver_plan_inputs.current_function.replace(decl_span);
         PreparedFunctionCheck {
             callable: self.suspend_prepared_callable(
                 previous_annotation_owner,
@@ -355,7 +364,7 @@ impl TypeChecker {
                 YieldContext::Disallowed,
                 true,
             ),
-            function: std::mem::replace(&mut self.receiver_plan_inputs.current_function, previous_function),
+            function: method_decorator_return_owner(func, decl_span),
             c_abi_raw_call_owner: std::mem::replace(
                 &mut self.current_c_abi_raw_call_owner,
                 previous_c_abi_raw_call_owner,
