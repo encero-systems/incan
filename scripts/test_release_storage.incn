@@ -2,11 +2,13 @@
 
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from check_support import io_result, make_directory, write
+from check_support import io_result, make_directory, read, write
 from release_helpers import reclaim_release_scratch
+from release_reference import SEED_BRIDGE_SOURCE, SEED_TOOL_SOURCE, seed_projection_scratch
 from release_run import release_paths
 from release_support import check_baseline, parse_release_options
 from release_verification import packed_build_scratch
+from verify_fixed_point import Artifact, snapshot_generation
 from verify_installation import (
     Installation,
     VerificationPhase,
@@ -17,6 +19,37 @@ from verify_installation import (
 )
 
 const SHA: str = "0123456789abcdef0123456789abcdef01234567"
+
+
+def test_fixed_point_retains_equal_bytes_once_and_keeps_mismatches() -> Result[None, str]:
+    """Keep the physical generation paths and failure bytes while sharing already retained equal content."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    driver = root.joinpath("driver")
+    floor = root.joinpath("floor")
+    oven = root.joinpath("oven")
+    artifacts = [
+        Artifact(name="driver", path=driver), Artifact(name="floor", path=floor), Artifact(name="oven", path=oven),
+    ]
+    write(driver, "unchanged driver")?
+    write(floor, "first floor")?
+    write(oven, "same Oven bytes")?
+    first = snapshot_generation(root, artifacts, "one")?
+    write(floor, "changed floor")?
+    second = snapshot_generation(root, artifacts, "two", first, for_successor=true)?
+    third = snapshot_generation(root, artifacts, "three", second)?
+    write(driver, "another driver")?
+    assert root.joinpath("two/driver").is_symlink()
+    assert second["driver"].sha256 == first["driver"].sha256
+    assert read(root.joinpath("two/driver"))? == "unchanged driver"
+    assert not root.joinpath("two/floor").is_symlink()
+    assert first["floor"].sha256 != second["floor"].sha256
+    assert read(first["floor"].path)? == "first floor"
+    assert read(second["floor"].path)? == "changed floor"
+    assert not root.joinpath("two/oven").is_symlink()
+    assert third["oven"].path.is_symlink()
+    assert read(third["driver"].path)? == "unchanged driver"
+    return Ok(None)
 
 
 def test_packed_build_scratch_keeps_fixed_point_inputs_and_verifier_reuse() -> Result[None, str]:
@@ -31,7 +64,9 @@ def test_packed_build_scratch_keeps_fixed_point_inputs_and_verifier_reuse() -> R
     archive = paths.bundle.joinpath("toolchain.tar.zst")
     built_bakery = paths.home.joinpath("bakery")
     verifier_bakery = paths.output.joinpath("verification-home/bakery")
-    for output in [oven_target, support, lsp_target, built_bakery, verifier_bakery]:
+    seed_tools = paths.output.joinpath(SEED_TOOL_SOURCE)
+    bridge = paths.output.joinpath(SEED_BRIDGE_SOURCE)
+    for output in [oven_target, support, lsp_target, built_bakery, verifier_bakery, seed_tools, bridge]:
         make_directory(output)?
         write(output.joinpath("artifact"), "build output")?
     for evidence in [helper, archive, paths.output.joinpath("receipt.json")]:
@@ -39,6 +74,11 @@ def test_packed_build_scratch_keeps_fixed_point_inputs_and_verifier_reuse() -> R
         write(evidence, "retained output")?
 
     fixed_point = parse_release_options(arguments + ["--prove-fixed-point"])?
+    assert len(seed_projection_scratch(paths, true)) == 0
+    projections = seed_projection_scratch(paths, fixed_point.keep_trees)
+    assert [item.0 for item in projections] == [seed_tools.0, bridge.0]
+    reclaim_release_scratch(paths.output, "seed-source-projections", projections)?
+    assert not seed_tools.exists() and not bridge.exists() and paths.source.is_dir()
     disposable = packed_build_scratch(paths, fixed_point, Some(verifier_bakery.0))
     assert [item.0 for item in disposable] == [lsp_target.0, support.0]
     reclaim_release_scratch(paths.output, "packed-build-scratch", disposable)?
