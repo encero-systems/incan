@@ -138,6 +138,10 @@ pub def admit(fixture: Fixture, header: Header) -> Result[None, str]:
         return Err("only graph fixtures, library fixtures and fixtures with `cli-commands:` declare `fresh-project:`")
     if header.declares("check-edits"):
         check_edits(fixture, header)?
+    if header.standard_library_source and (
+        fixture.shape != "project" or fixture.family not in ["check", "project"]
+    ):
+        return Err("`standard-library-source:` requires an authored project in the check or project family")
     # 2. The header declares at least one expectation, and only ones its family compares.
     check_expectations(fixture, header)?
     # 3. The fixture has the shape its family runs.

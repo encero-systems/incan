@@ -1,5 +1,6 @@
 //! Consumer checks for one compilation's selected source conversion contract and exact raw chains.
 
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use incan_semantics_core::body_ir::{BodyIrModule, StringConversionContract, loaf_item_path};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
@@ -36,7 +37,7 @@ pub fn conversion_trait(module: &BodyIrModule) -> Result<String, String> {
     }
     match &owner.origin {
         SymbolOrigin::Package { library, module_path } => {
-            if library != "incan_stdlib_primitives" || module_path != &["traits", "convert"] {
+            if library != STDLIB_PRIMITIVES_LOAF || module_path != &["traits", "convert"] {
                 return Err(refused());
             }
             loaf_item_path(owner).ok_or_else(|| "unsupported Body IR string conversion contract item".to_owned())

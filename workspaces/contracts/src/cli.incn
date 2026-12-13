@@ -9,7 +9,7 @@ from workers import Invocation, invoke_many
 from files import io_result, make_directory, string_of
 
 
-pub def compare_cli(incan: str, project: Path, header: Header) -> Result[list[str], str]:
+pub def compare_cli(incan: str, project: Path, header: Header, launch: list[str] = []) -> Result[list[str], str]:
     """
     Return the expectations broken by each command, identifying the invocation beside every failure.
 
@@ -31,11 +31,11 @@ pub def compare_cli(incan: str, project: Path, header: Header) -> Result[list[st
         index += 1
         if header.trace_invariant:
             make_directory(channel)?
-            environment = header.items("environment") + [f"INCAN_ENGINE_TRACE={channel.0}"]
+            environment = launch + header.items("environment") + [f"INCAN_ENGINE_TRACE={channel.0}"]
             traced = Some(invoke(incan, arguments, project, environment, name)?)
         before = trace_lines(trace_file(project))
         # Under `trace-invariant:` the comparison run has tracing off.
-        mut plain = settings(project, header)?
+        mut plain = launch + settings(project, header)?
         if header.trace_invariant:
             plain.append("INCAN_ENGINE_TRACE=")
         outcome = invoke(incan, arguments, project, plain, name)?
@@ -51,7 +51,7 @@ pub def compare_cli(incan: str, project: Path, header: Header) -> Result[list[st
             if expected not in added:
                 failures.append(f"{shown(command)}: Oven's trace does not contain `{expected}`")
     # 4. Concurrent commands start at once, each in its own process.
-    failures = failures + concurrent(incan, project, header)?
+    failures = failures + concurrent(incan, project, header, launch)?
     # 5. Work that must happen once across every command, concurrent ones included.
     traced = since(start, trace_lines(trace_file(project)))
     for expected in header.items("expect-trace-at-most-once"):
@@ -61,7 +61,7 @@ pub def compare_cli(incan: str, project: Path, header: Header) -> Result[list[st
     return Ok(failures)
 
 
-def concurrent(incan: str, project: Path, header: Header) -> Result[list[str], str]:
+def concurrent(incan: str, project: Path, header: Header, launch: list[str]) -> Result[list[str], str]:
     """Run every `cli-concurrent:` command at the same time and compare each outcome."""
     commands = header.items("cli-concurrent")
     if len(commands) == 0:
@@ -75,7 +75,7 @@ def concurrent(incan: str, project: Path, header: Header) -> Result[list[str], s
                 arguments=arguments,
                 project=project,
                 selector=None,
-                environment=settings(project, header)?,
+                environment=launch + settings(project, header)?,
                 capture=f"-concurrent-{index}",
                 arg0=name,
             ),

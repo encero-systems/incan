@@ -1,5 +1,6 @@
 //! Checked source polling authority for ordinary SDK iterator storage bounds.
 
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use incan_lang::lang::surface::iterator_methods;
 use incan_mir_plan_native::{EnumDeclaration, IteratorMethods, Place, PlanType, Projection};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, MethodTarget, Operand, OwnershipFact, Rvalue};
@@ -194,7 +195,7 @@ pub fn standard_protocol(identity: &CanonicalSymbolId) -> bool {
     }
     match &identity.origin {
         SymbolOrigin::Package { library, module_path } => {
-            library == "incan_stdlib_primitives" && module_path == &["derives", "collection"]
+            library == STDLIB_PRIMITIVES_LOAF && module_path == &["derives", "collection"]
         }
         SymbolOrigin::Module(path) => path == &["std", "derives", "collection"],
         _ => false,

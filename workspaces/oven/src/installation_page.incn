@@ -514,7 +514,7 @@ def standard_packages(standard: Path) -> Result[StandardPackages, str]:
                 continue
             paths.append(manifest.0)
             stamps.append(observe(manifest)?.stamp)
-            project = intake_result(load_project(entry, reader))?
+            project = intake_result(load_project(entry, reader, standard=true))?
             manifests.append(
                 StandardManifest(
                     root=project.root,

@@ -3,15 +3,28 @@
 use super::{BodyBuilder, IncanType, TypeCheckInfo, ast, bir, checked_foreign, hir_span};
 use crate::typechecker::COutputMode;
 use incan_lang::lang::c_abi;
+use incan_lang::lang::stdlib::STDLIB_INTEROP_LOAF;
 use incan_lang::lang::types::numerics::NumericTypeId;
 use incan_semantics_core::{CanonicalSymbolId, IncanPrimitiveType, SemanticSourceTargetKind, SymbolOrigin};
 
 /// Preserve the actual standard namespace declaration rather than reconstructing authority from a source alias.
 fn namespace(facts: &TypeCheckInfo) -> Option<CanonicalSymbolId> {
-    facts.declarations.named_type_identities.values()
-        .chain(facts.declarations.qualified_type_references.values().map(|reference| &reference.identity))
-        .find(|identity| identity.kind == SemanticSourceTargetKind::Class && identity.declaration_name == "c"
-            && matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library == "incan_stdlib_interop"))
+    facts
+        .declarations
+        .named_type_identities
+        .values()
+        .chain(
+            facts
+                .declarations
+                .qualified_type_references
+                .values()
+                .map(|reference| &reference.identity),
+        )
+        .find(|identity| {
+            identity.kind == SemanticSourceTargetKind::Class
+                && identity.declaration_name == "c"
+                && matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library == STDLIB_INTEROP_LOAF)
+        })
         .cloned()
 }
 

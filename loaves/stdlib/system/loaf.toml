@@ -1,5 +1,5 @@
 [project]
-name = "incan_stdlib_system"
+name = "std/system"
 version = "0.5.0"
 license = "Apache-2.0"
 private = true

@@ -12,7 +12,7 @@ from compiler_body_keys import body_key, project_declaration_slot
 from compiler_body_values import SelectedBodyRecord
 from compiler_graph_records import EditCutoff
 from compiler_publication_local_receipts import PublicationLocalReceipts
-from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_call_shape_key
+from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_provider_keys
 from compiler_source_projection import (
     SourceFamily,
     SourceProjection,
@@ -324,7 +324,7 @@ pub def namespace_dependency_reads(
                     add_namespace_read(modules, module, key)
                 for key in dependency_interface_keys(projections, dependency, editable_packages)?:
                     add_namespace_read(modules, module, key)
-                if let Some(key) = dependency_call_shape_key(provider_shapes, origin, dependency)?:
+                for key in dependency_provider_keys(provider_shapes, origin, dependency)?:
                     add_namespace_read(modules, module, key)
     if len(retained) == 0:
         return Ok(NamespaceDependencyReads(modules=modules, retained=prior_values))
@@ -352,7 +352,9 @@ pub def namespace_dependency_reads(
                         key.origin != origin and key.family in interface_families()
                     ):
                         add_retained_namespace_read(prior, modules, prior_values, module, key)?
-                    elif key.family == SourceFamily.ProviderCallShape.value() and record.identity in restored_owners:
+                    elif key.family in [
+                        SourceFamily.ProviderBinding.value(), SourceFamily.ProviderCallShape.value(),
+                    ] and record.identity in restored_owners:
                         slot = encode_record_key(key)?
                         if slot not in provider_shapes.values:
                             return Err("a retained owner's provider shape is outside the selected request: " + slot)
