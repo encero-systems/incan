@@ -90,14 +90,14 @@ pub def with_commits(
     generation: int, digest: str,
 ) -> Result[dict[str, ViewHistory], StoreError]:
     """Replace only changed view heads and release newly unprotected history in the next manifest."""
-    mut histories = known.clone()
+    mut histories: dict[str, ViewHistory] = {}
     if len(known) == 0 and len(defaults) == 0:
         return Ok(histories)
     now = history_clock()?
     for name in changed:
-        if name not in histories and name not in defaults:
+        if name not in known and name not in defaults:
             continue
-        mut state = match histories.get(name):
+        mut state = match known.get(name):
             Some(found) => found
             None => ViewHistory(head=generation, policy=defaults[name])
         if state.head > 0:
@@ -110,6 +110,12 @@ pub def with_commits(
         state.head = generation + 1
         state.previous = available(state, now)
         histories[name] = state
+    for name in known.keys():
+        if name not in changed:
+            let previous: Borrowed[ViewHistory] = known[name]
+            histories[name] = ViewHistory(
+                head=previous.head, policy=previous.policy, previous=available(previous, now),
+            )
     return Ok(histories)
 
 

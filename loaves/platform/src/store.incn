@@ -47,7 +47,7 @@ from std.primitives.views import MappedFile, MappedView
 from crate.trace.schema import Clock, Operation
 from crate.ipc import session_id
 from crate.store.files import file_digest
-from crate.store.index import Location, entries as index_entries, insert
+from crate.store.index import Location, entries as index_entries
 from crate.store.index import read_page as index_page, search as index_search
 from crate.store.index import copied_index_bytes, page_directory, page_path, page_checked_bytes, page_reads, pages_checked, view_digest
 from crate.store.index import PageWriter, install_pack, installed_reference
@@ -70,7 +70,7 @@ from crate.store.files import (
     unreadable_failure,
 )
 from crate.store.failure_kind import StoreFailure
-from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, leaf_entries
+from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write
 pub from crate.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
 from crate.store.history import current_revision
 from crate.store.history_state import HistoryPolicy, ViewHistory, history_lines, with_commits
@@ -91,6 +91,9 @@ pub from crate.store.request_reads import (
     FrameRead, Lookup, begin_request_reads, end_request_reads, measure_frame_reads, finish_frame_reads,
 )
 from crate.store.segment_data import SegmentData
+from crate.store.stage import stage_view
+from crate.store.releases import advance_releases, check_selection, finish_publication
+from crate.store.releases import prepare_publication, recover_releases
 
 const FORMAT: str = "incan.segment-store/4"
 # A store written before index packs; this version reads its page files, and its first commit marks it with `FORMAT`.
@@ -871,6 +874,7 @@ pub class PublicationOrder:
         if execution_view != "":
             selected_view = execution_view
         latest = self.open(selected_view)?
+        recover_releases(latest)?
         staged = root.joinpath("staging").joinpath(transaction_id)
         if len(transactions) == 1 and transactions[0].fork != "":
             if execution_view != "":
@@ -915,6 +919,7 @@ pub class PublicationOrder:
                     return Err(revision_conflict(view))
                 changed[view] = (current, remaining)
         if len(changed) == 0:
+            advance_releases(latest)?
             return pinned_publication(latest, execution_view)
 
         ensure_directory(staged)?
@@ -944,6 +949,7 @@ pub class PublicationOrder:
             histories = Rc.new(updated)
         published = publish_switch(root, latest, views, transaction_id, execution_view, histories)?
         remove_tree(staged)
+        advance_releases(published.snapshot)?
         return Ok(published)
 
 
@@ -973,31 +979,6 @@ def revision_conflict(view: str) -> StoreError:
 pub def durable_commits() -> int:
     """Successful durable generation switches in this process; no-op commits add zero."""
     return counted.get("durable_commits", 0)
-
-def stage_view(
-    root: Path,
-    latest: Snapshot,
-    writes: list[Rc[Write]],
-    staged: Path,
-    writer: PageWriter,
-) -> Result[str, StoreError]:
-    """
-    Install a view's segment and place its new index pages in the request's pack, without selecting them; the caller
-    holds publication's lock. The returned root names a page inside that pack until the pack is installed. The view's
-    `store_pages_stage` span is its pages' placement; the request's own span is the pack's installation.
-    """
-    staging = begin_work()
-    data, encoded = encoded_frames(writes)?
-    delta = staged.joinpath("delta.seg")
-    segment = install_segment(root, delta, data)?
-    record_work(Operation.StoreDeltaStage, delta.value, staging)
-    publication_boundary("segment-installed")
-    paging = begin_work()
-    index = insert(root, latest.index, writer, leaf_entries(encoded, segment)).map_err(index_failure)?
-    record_work(Operation.StorePagesStage, staged.value, paging)
-    publication_boundary("pages-staged")
-    return Ok(index)
-
 
 def publish_fork(root: Path, latest: Snapshot, transaction: Transaction, staged: Path) -> Result[Snapshot, StoreError]:
     """Name a new view at the source view's root; the caller holds the publication lock."""
@@ -1097,14 +1078,6 @@ def publish_switch(
     record_work(Operation.StoreManifestWrite, manifest.value, writing)
     sync_directory(manifest.parent())?
     publication_boundary("manifest-directory-synced")
-    # Order every referenced object and name ahead of CURRENT on stable storage before CURRENT can name the graph.
-    # CURRENT's own flush below is the request's one drive flush: it makes the graph and the selection durable
-    # together, and a crash before it leaves the previous selection, whose graph was flushed with it.
-    sync_directory(root)?
-    sync_directory(root.parent())?
-    sync_graph(manifest)?
-    publication_boundary("objects-ordered")
-    # The manifest is the pin's durable descriptor; its live OS lock precedes visibility.
     mut returned_view = latest.view.clone()
     if execution_view != "":
         returned_view = execution_view
@@ -1121,13 +1094,23 @@ def publish_switch(
         views=Rc.new(views),
         histories=histories,
     )
-    pinned = pinned_publication(selected, execution_view)?
+    prepare_publication(latest, selected)?
+    # Order every referenced object and name ahead of CURRENT on stable storage before CURRENT can name the graph.
+    # CURRENT's own flush below is the request's one drive flush: it makes the graph and the selection durable
+    # together, and a crash before it leaves the previous selection, whose graph was flushed with it.
+    sync_directory(root)?
+    sync_directory(root.parent())?
+    sync_graph(manifest)?
+    publication_boundary("objects-ordered")
+    # The manifest is the pin's durable descriptor; its live OS lock precedes visibility.
+    pinned = pinned_publication(selected, execution_view, publishing=true)?
     # FORMAT names packs before CURRENT names a graph holding one; a first commit places both under the readers' gate.
     marker = (marked_current(root)?, f"{FORMAT}\n".encode("utf-8"))
     place_selection(root, latest.generation == 0, marker, f"{following} {digest}\n".encode("utf-8"))?
     sync_durable(root.joinpath("CURRENT"))?
     publication_boundary("current-durable")
     publication_boundary("root-synced")
+    finish_publication(selected)?
     counted["durable_commits"] = counted.get("durable_commits", 0) + 1
     return Ok(pinned)
 
@@ -1145,22 +1128,22 @@ pub def claim(root: Path, key: str) -> Result[LockGuard, StoreError]:
     return lock.store_lock_exclusive().map_err((error) => io_failure(lock, error))
 
 
-def pinned_publication(view: Snapshot, name: str) -> Result[Publication, StoreError]:
+def pinned_publication(view: Snapshot, name: str, publishing: bool = false) -> Result[Publication, StoreError]:
     """Acquire a selected generation's lease before its acknowledgment; an unpinned commit retains its selected view."""
     mut selected = view.clone()
     if name == "":
         if selected.pin is None:
-            selected.pin = Some(Rc.new(lease(selected)?))
+            selected.pin = Some(Rc.new(lease(selected, publishing=publishing)?))
         return Ok(Publication(snapshot=selected))
     if view.view != name:
         return Err(failure(StoreFailure.Format, name, "execution pin must name the returned view"))
     if selected.pin is None:
-        selected.pin = Some(Rc.new(lease(selected)?))
+        selected.pin = Some(Rc.new(lease(selected, publishing=publishing)?))
     publication_boundary("pin-acquired")
     return Ok(Publication(snapshot=selected, pin=selected.pin))
 
 
-pub def lease(view: Snapshot) -> Result[LockGuard, StoreError]:
+pub def lease(view: Snapshot, publishing: bool = false) -> Result[LockGuard, StoreError]:
     """
     Register a lease on `view`'s generation and view for as long as the returned lock is held.
 
@@ -1172,6 +1155,8 @@ pub def lease(view: Snapshot) -> Result[LockGuard, StoreError]:
     """
     ensure_directory(view.root.joinpath("locks"))?
     gate = view.root.joinpath("locks/lifecycle").store_lock_exclusive().map_err((error) => io_failure(view.root, error))?
+    if not publishing:
+        check_selection(view)?
     return lease_registered(view)
 
 
@@ -1197,8 +1182,7 @@ def register_lease(view: Snapshot) -> Result[LockGuard, StoreError]:
 
 def lease_path(view: Snapshot) -> Path:
     """The lock file naming one generation, manifest digest and view."""
-    name = hexlify(sha256.digest(view.view.encode("utf-8")))
-    return view.root.joinpath("leases").joinpath(f"{view.generation}-{view.digest}-{name}")
+    return view.root.joinpath("leases").joinpath(lease_token(view))
 
 
 # ---- Payloads ----
@@ -1256,8 +1240,13 @@ pub def graph_barriers() -> int:
 
 pub def lease_token(view: Snapshot) -> str:
     """The full immutable generation and scoped view named by a liveness lock and retention entry."""
-    name = hexlify(sha256.digest(view.view.encode("utf-8")))
-    return f"{view.generation}-{view.digest}-{name}"
+    return lease_coordinates(view.generation, view.digest, view.view)
+
+
+pub def lease_coordinates(generation: int, digest: str, view: str) -> str:
+    """Name an exact manifest's scoped view before opening its layout."""
+    name = hexlify(sha256.digest(view.encode("utf-8")))
+    return f"{generation}-{digest}-{name}"
 
 
 pub def check_retained(view: Snapshot) -> Result[None, StoreError]:

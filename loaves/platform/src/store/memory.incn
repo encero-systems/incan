@@ -1,5 +1,6 @@
 """Strictly in-memory placement for the shared segment-store engine."""
 
+from rust::std::collections import HashMap
 from std.primitives.hash import sha256
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
@@ -255,8 +256,8 @@ def _remove(context: StoreContextRef, path: str) -> Result[None, str]:
     if path not in current.files:
         _restore(context, current)
         return Err("object does not exist")
-    current.files = {name: current.files[name].clone() for name in current.files.keys() if name != path}
-    current.leases = {name: current.leases[name].clone() for name in current.leases.keys() if name != path}
+    _ = HashMap.remove(current.files, path)
+    _ = HashMap.remove(current.leases, path)
     _restore(context, current)
     return Ok(None)
 
@@ -285,7 +286,7 @@ def _replace(context: StoreContextRef, source: str, target: str) -> Result[None,
     if target in current.directories:
         _restore(context, current)
         return Err("replace requires a non-directory target")
-    current.files = {name: current.files[name].clone() for name in current.files.keys() if name != source}
+    _ = HashMap.remove(current.files, source)
     current.files[target] = file
     _restore(context, current)
     return Ok(None)

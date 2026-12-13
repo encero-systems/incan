@@ -94,6 +94,8 @@ A `BinaryIndex` retains one immutable selection. `field_identity(self) -> bytes`
 
 `HistoryPolicy` has `expire_after: Option[std.datetime.runtime.Duration] = Some(Duration.days(1))` and `keep_last: int = 0`. A superseded revision is readable while its age since replacement is below `expire_after` or it is among the `keep_last` most recently superseded revisions. Age uses the host's system clock, including across restarts. `expire_after=None` keeps revisions regardless of age. The current revision is always readable. Disk views default to `HistoryPolicy()`. Memory views default to `HistoryPolicy(expire_after=Some(Duration.seconds(0)))`. A fork uses the store's default.
 
+An ordinary write processes up to 128 release-queue entries. An entry covers an immutable view selection, an index page, or a physical layout file. A file remains allocated while any retained page reaches it. The release queue survives a process exit.
+
 `HistoryReport` has `policy: HistoryPolicy`, `oldest_revision: int`, `oldest_expires_in: Option[Duration]`, `readable_revisions: int`, `bytes: int`, and `holders: list[HistoryHolder]`. The expiry is the remaining age allowance of the oldest readable revision if that revision can expire by age. Each holder has `view: str`, `revision: int`, and `lease: str`. `bytes` counts layout bytes held exclusively by this view's historical selections relative to the store's current roots.
 
 `CompactionReport` has `files_reclaimed: int`, `bytes_reclaimed: int`, `working_bytes: int`, `peak_working_bytes: int`, `frames: int`, `segments: int`, `revisions: list[ReclaimedRevision]`, and `holders: list[HistoryHolder]`. Each reclaimed revision has `view: str` and `revision: int`. The peak reports the rewrite's accounted batch scratch. The frame and segment counts describe the rewrite.
@@ -118,9 +120,10 @@ The methods below use `T with (Reconstruct, Walk)`.
 | Signature | Writer result | Transaction result |
 | --- | --- | --- |
 | `declare[T](family: Family[T])` | `Result[CommitReceipt, DbError]` | `Result[None, DbError]` |
-| `insert[T](family: Family[T], value: T)` | `Result[RecordId[T], DbError]` | `Result[RecordId[T], DbError]` |
-| `put[T](family: Family[T], record: RecordId[T], value: T)` | `Result[CommitReceipt, DbError]` | `Result[None, DbError]` |
+| `insert[T](family: Family[T], value: T, expire_after: Option[Duration] = None)` | `Result[RecordId[T], DbError]` | `Result[RecordId[T], DbError]` |
+| `put[T](family: Family[T], record: RecordId[T], value: T, expire_after: Option[Duration] = None)` | `Result[CommitReceipt, DbError]` | `Result[None, DbError]` |
 | `delete[T](family: Family[T], record: RecordId[T])` | `Result[CommitReceipt, DbError]` | `Result[None, DbError]` |
+| `set_retention[T](family: Family[T], policy: RecordRetention)` | `Result[CommitReceipt, DbError]` | `Result[None, DbError]` |
 
 | Signature | Contract |
 | --- | --- |
@@ -133,9 +136,19 @@ The methods below use `T with (Reconstruct, Walk)`.
 | `Transaction.abort(mut self) -> None` | Release unpublished changes and the base snapshot. |
 | `CommitReceipt.snapshot(self) -> Snapshot` | Return a handle to the published selection. |
 
-`CommitReceipt` exposes `transaction: str`, `base_generation: int`, `generation: int`, and `placement: Placement`.
+`CommitReceipt` exposes `transaction: str`, `base_generation: int`, `generation: int`, `reclaimed_steps: int`, and `placement: Placement`. `reclaimed_steps` counts the release entries examined by that publication.
 
 `CommitTicket` exposes `store: str`, `transaction: str`, and `base_generation: int`. The transaction identifier matches the receipt and an indeterminate error's object. `CommitOutcome.Committed(generation: int)` identifies a published generation. `NotCommitted` means the checked ancestry through the base contains no matching publication, including a successful no-op. `Unknown` means reclamation removed required ancestry. Resolution does not replay the operation.
+
+## Record retention
+
+| API | Contract |
+| --- | --- |
+| `Snapshot.retention[T](self, family: Family[T]) -> Result[RecordRetention, DbError]` | Read the default age for the selected family's subsequent writes. |
+
+`RecordRetention(expire_after: Option[Duration] = None)` defaults to unlimited retention. A successful write assigns its override or the selected family default to the new revision. The deadline is relative to publication. A policy change applies to subsequent writes. A later write replaces the record's previous schedule. Ages must be below 1,000,000,000 seconds and the absolute nanosecond deadline must fit in an `int`.
+
+Each commit processes up to 32 earliest scheduled deadlines. A due row receives a tombstone in the same commit unless that transaction replaces or deletes the row. The `expired` field is true on its `Tombstone` and the resulting `ChangeEvent`. Retained snapshots still read the earlier revision. An idle database or a backlog may leave a due row visible until a later write publishes its expiry.
 
 ## Typed reference claims
 

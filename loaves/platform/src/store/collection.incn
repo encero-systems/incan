@@ -29,6 +29,7 @@ from crate.store.history_state import HistoryPolicy
 from crate.store.index import PageWriter, install_pack, installed_reference, pack_path, pack_usage, page_directory
 from crate.store.index import entries_with_prefix, page_file, read_page, repacked
 from crate.store.path import StorePath as Path
+from crate.store.releases import recover_releases
 from crate.store.segment_reads import begin_segment_reads, end_segment_reads
 from crate.store.view_layers import layer_parent
 
@@ -177,7 +178,9 @@ def collect_scoped(
     # 1. Writers keep computing; canonical publication waits for this explicit maintenance operation.
     ensure_directory(root.joinpath("locks"))?
     writer = root.joinpath("locks/publication").store_lock_exclusive().map_err((error) => io_failure(root, error))?
-    mut latest = settle_all(snapshot(root)?)?
+    initial = snapshot(root)?
+    recover_releases(initial)?
+    mut latest = settle_all(initial)?
     compacted = compacted_packs(root, latest)?
     if compacted.generation != latest.generation:
         # The replaced generation stays live only for the readers that still hold it, not for this collector.
@@ -261,6 +264,11 @@ def collect_handshake(root: Path, latest: Snapshot, mut marked: Marked) -> Resul
     sync_directory(root)?
     sync_durable(registry)?
     return Ok([])
+
+
+pub def registered_readers(root: Path) -> Result[list[Snapshot], StoreError]:
+    """Inventory earlier reader leases while the managed-layout migration holds the lifecycle gate."""
+    return live_snapshots(root, Marked())
 
 
 def live_snapshots(root: Path, mut marked: Marked) -> Result[list[Snapshot], StoreError]:

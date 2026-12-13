@@ -10,7 +10,7 @@ from pub::incan_platform.store import (
     store_identity,
 )
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write
-from pub::incan_platform.store.collection import collect_layouts, inspect_history
+from pub::incan_platform.store.collection import collect_layouts, inspect_history, registered_readers
 pub from pub::incan_platform.store.collection import HistoryHolder, ReclaimedRevision
 from pub::incan_platform.store.compaction import COMPACTION_BYTES, compact_bounded
 from pub::incan_platform.store.disk import root as disk_root
@@ -22,6 +22,7 @@ from pub::incan_platform.store.memory import root as memory_root
 pub from pub::incan_platform.store.path import SpoolUsage
 from pub::incan_platform.store.path import StorePath
 from pub::incan_platform.store.public_views import ensure_view, fork_snapshot
+from pub::incan_platform.store.releases import manage_layouts, release_steps
 from std.fs import Path
 from std.data import BatchLimits, RecordSet
 from std.datetime.runtime import Duration
@@ -43,6 +44,8 @@ pub from crate.outcomes import CommitOutcome, CommitTicket, ReadTrace
 from crate.sequences import BinaryScan, Scan, scan as scan_records, scan_binary
 pub from crate.sequences import Table
 from crate.projections import BinarySelector
+pub from crate.retention import RecordRetention
+from crate.retention import RetentionWrite, expired as row_expired, maintain, policy_key, policy_value, selected_policy
 pub from crate.projections import BinaryBuffer, ProjectedBytes
 pub from crate.binary_index import BinaryIndex
 pub from crate.errors import DbError, DbFailure, OperationError
@@ -199,6 +202,7 @@ pub model Tombstone:
     """The revision that made a record absent from the live family."""
 
     pub revision: str
+    pub expired: bool = false
 
 
 pub enum RecordState[T]:
@@ -235,12 +239,13 @@ pub model Database:
     pub def acquire(self) -> Result[Store, DbError]:
         """Open this store and validate its format before admitting operations."""
         if self.placement == Placement.Disk:
-            root = absolute_root(self.root)?
+            root = absolute_root(self.root)?.managed()
             identity = open_disk(root)?
             return Ok(Store.capture(StoreState(root=Some(root), identity=identity, placement=self.placement)))
-        root = self.root
+        root = self.root.managed()
         if not root.admits_write(0):
             return Err(failure(DbFailure.Resource, "open", root.placement))
+        manage_layouts(root, registered_readers).map_err((error) => store_error("open", error))?
         return Ok(Store.capture(StoreState(root=Some(root), identity=root.placement, placement=self.placement)))
 
     pub def read(self, view: str = HOME_VIEW) -> ReadScope:
@@ -508,6 +513,12 @@ pub model Snapshot:
             BindingLookup.Deleted(found) => return Ok(ReadTrace.Deleted(found.revision))
             BindingLookup.Absent(found) => return Ok(ReadTrace.Absent(found.exclusion_digest))
 
+    pub def retention[T](self, family: Family[T]) -> Result[RecordRetention, DbError]:
+        """Return the selected default for newly written revisions of this family."""
+        selected = self.selected("record retention")?
+        self.admit_family(selected, family)?
+        return selected_policy(selected, family.namespace())
+
     pub def scan[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[RecordSet[T, Scan[T]], DbError]:
         """Lend this leased selection to a lazy, replayable ordered family scan."""
         check_store(self.identity, family.store_identity(), "scan", family.name())?
@@ -688,19 +699,29 @@ pub model Writer:
         pending.declare(family)?
         return pending.commit()
 
-    pub def insert[T with (Reconstruct, Walk)](self, family: Family[T], value: T) -> Result[RecordId[T], DbError]:
+    pub def set_retention[T with (Reconstruct, Walk)](
+        self, family: Family[T], policy: RecordRetention,
+    ) -> Result[CommitReceipt, DbError]:
+        """Publish the default age assigned to subsequent writes to a family."""
+        mut pending = self.begin()?
+        pending.set_retention(family, policy)?
+        return pending.commit()
+
+    pub def insert[T with (Reconstruct, Walk)](
+        self, family: Family[T], value: T, expire_after: Option[Duration] = None,
+    ) -> Result[RecordId[T], DbError]:
         """Publish one new record and return its stable identity."""
         mut pending = self.begin()?
-        record = pending.insert(family, value)?
+        record = pending.insert(family, value, expire_after)?
         _ = pending.commit()?
         return Ok(record)
 
     pub def put[T with (Reconstruct, Walk)](
-        self, family: Family[T], record: RecordId[T], value: T,
+        self, family: Family[T], record: RecordId[T], value: T, expire_after: Option[Duration] = None,
     ) -> Result[CommitReceipt, DbError]:
         """Publish one replacement revision."""
         mut pending = self.begin()?
-        pending.put(family, record, value)?
+        pending.put(family, record, value, expire_after)?
         return pending.commit()
 
     pub def delete[T with (Reconstruct, Walk)](
@@ -733,6 +754,7 @@ pub model Transaction:
     transaction: str
     pending: dict[str, Rc[Write]] = {}
     pending_bytes: int = 0
+    retention_writes: dict[str, RetentionWrite] = {}
 
     @staticmethod
     pub def capture(state: TransactionState) -> Transaction:
@@ -770,11 +792,20 @@ pub model Transaction:
         self.stage(key, KIND_VALUE, value, EXPECT_ANY)?
         return Ok(None)
 
-    pub def insert[T with (Reconstruct, Walk)](mut self, family: Family[T], value: T) -> Result[RecordId[T], DbError]:
+    pub def set_retention[T with (Reconstruct, Walk)](
+        mut self, family: Family[T], policy: RecordRetention,
+    ) -> Result[None, DbError]:
+        """Stage a family default without rewriting any existing revision's schedule."""
+        self.admit_family(family)?
+        return self.stage(policy_key(family.namespace()), KIND_VALUE, policy_value(policy)?, EXPECT_ANY)
+
+    pub def insert[T with (Reconstruct, Walk)](
+        mut self, family: Family[T], value: T, expire_after: Option[Duration] = None,
+    ) -> Result[RecordId[T], DbError]:
         """Stage one new record with an independent logical identity."""
         identity = fresh_record_id(self.placement)?
         record = scoped_id(self.identity, family, identity)?
-        self.stage_value(family, record, value, EXPECT_ABSENT)?
+        self.stage_value(family, record, value, EXPECT_ABSENT, expire_after)?
         return Ok(record)
 
     pub def put[T with (Reconstruct, Walk)](
@@ -782,9 +813,10 @@ pub model Transaction:
         family: Family[T],
         record: RecordId[T],
         value: T,
+        expire_after: Option[Duration] = None,
     ) -> Result[None, DbError]:
         """Stage a replacement visible to subsequent reads in this transaction."""
-        return self.stage_value(family, record, value, EXPECT_ANY)
+        return self.stage_value(family, record, value, EXPECT_ANY, expire_after)
 
     pub def delete[T with (Reconstruct, Walk)](
         mut self,
@@ -795,6 +827,7 @@ pub model Transaction:
         self.admit_family(family)?
         key = checked_key(self.identity, family, record, "delete")?
         self.stage(key, KIND_TOMBSTONE, b"", EXPECT_ANY)?
+        self.retention_writes[key] = RetentionWrite(family=family.namespace(), expire_after=None)
         return Ok(None)
 
     pub def get[T with (Reconstruct, Walk)](
@@ -821,8 +854,12 @@ pub model Transaction:
         pending.history_default = Some(default_policy(self.placement != Placement.Disk))
         pending.id = self.transaction
         pending.logical_base = Some(current_revision(selected))
-        for key in sorted([key for key in self.pending.keys()]):
-            pending.writes.append(self.pending[key].clone())
+        maintenance = maintain(selected, self.pending, self.retention_writes)?
+        mut writes = self.pending.clone()
+        for change in maintenance:
+            key = change.as_ref().key.clone()
+            writes[key] = change
+        pending.writes = [writes[key].clone() for key in sorted([key for key in writes.keys()])]
         identity = pending.id
         self.abort()
         published = commit_strict(pending).map_err((error) => publication_error(identity, error))?
@@ -830,6 +867,7 @@ pub model Transaction:
             transaction=identity,
             base_generation=selected.generation,
             generation=published.generation,
+            reclaimed_steps=release_steps(),
             placement=self.placement,
             selection=Snapshot.capture(SnapshotState(selection=Some(published), identity=self.identity)),
         )))
@@ -838,6 +876,7 @@ pub model Transaction:
         """Release the unpublished operations and the base snapshot."""
         self.pending = {}
         self.pending_bytes = 0
+        self.retention_writes = {}
         self.base = None
 
     def selected(self, operation: str) -> Result[StoreSnapshot, DbError]:
@@ -847,7 +886,7 @@ pub model Transaction:
             None => return Err(failure(DbFailure.Closed, operation, self.identity))
 
     def stage_value[T with (Reconstruct, Walk)](
-        mut self, family: Family[T], record: RecordId[T], value: T, precondition: int,
+        mut self, family: Family[T], record: RecordId[T], value: T, precondition: int, expire_after: Option[Duration],
     ) -> Result[None, DbError]:
         """Validate and encode a complete row before changing staged state."""
         self.admit_family(family)?
@@ -855,6 +894,7 @@ pub model Transaction:
         mut budget = operation_budget().map_err((error) => codec_error("put", key, error))?
         data = encode_bytes(value, budget).map_err((error) => codec_error("put", key, error))?
         self.stage(key, KIND_VALUE, data, precondition)?
+        self.retention_writes[key] = RetentionWrite(family=family.namespace(), expire_after=expire_after)
         return Ok(None)
 
     def admit_family[T](self, family: Family[T]) -> Result[None, DbError]:
@@ -901,6 +941,7 @@ model CommitReceiptState:
     pub transaction: str
     pub base_generation: int
     pub generation: int
+    pub reclaimed_steps: int
     pub placement: Placement
     pub selection: Snapshot
 
@@ -911,6 +952,7 @@ pub model CommitReceipt:
     pub transaction: str
     pub base_generation: int
     pub generation: int
+    pub reclaimed_steps: int
     pub placement: Placement
     selection: Snapshot
 
@@ -921,6 +963,7 @@ pub model CommitReceipt:
             transaction=state.transaction,
             base_generation=state.base_generation,
             generation=state.generation,
+            reclaimed_steps=state.reclaimed_steps,
             placement=state.placement,
             selection=state.selection,
         )
@@ -1100,7 +1143,9 @@ def open_disk(root: StorePath) -> Result[str, DbError]:
         return Err(failure(DbFailure.Format, "open", root.value))
     check_marker(marker)?
     check_format(root).map_err((error) => store_error("open", error))?
-    return store_identity(root).map_err((error) => store_error("open", error))
+    identity = store_identity(root).map_err((error) => store_error("open", error))?
+    manage_layouts(root, registered_readers).map_err((error) => store_error("open", error))?
+    return Ok(identity)
 
 
 def check_marker(marker: StorePath) -> Result[None, DbError]:
@@ -1224,7 +1269,9 @@ def read_selected[T with (Reconstruct, Walk)](
     state = select_row(selected, key)?
     match state:
         BindingLookup.Absent(_) => return Ok(RecordState.Absent)
-        BindingLookup.Deleted(tombstone) => return Ok(RecordState.Deleted(Tombstone(revision=tombstone.revision)))
+        BindingLookup.Deleted(tombstone) =>
+            expiry = row_expired(selected, key).map_err((error) => store_error("get", error))?
+            return Ok(RecordState.Deleted(Tombstone(revision=tombstone.revision, expired=expiry)))
         BindingLookup.Present(found) =>
             decoded = decode_binding[T](found, key, record, compatibility)?
             return Ok(RecordState.Present(decoded))

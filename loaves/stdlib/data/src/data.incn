@@ -60,6 +60,7 @@ pub model ChangeEvent[K, T]:
     pub position: ResumePosition
     pub transaction: Option[TransactionId]
     pub ends_transaction: bool
+    pub expired: bool = false
 
 
 pub model DataCause:

@@ -1,0 +1,40 @@
+"""Place one transaction's changed frames and index paths before publication."""
+
+from rust::std::rc import Rc
+from crate.store import Snapshot, install_segment
+from crate.store.codec import KIND_REMOVE, Write, encoded_frames, leaf_entries
+from crate.store.files import StoreError, begin_work, index_failure, publication_boundary, record_work
+from crate.store.index import Entry, PageWriter, insert
+from crate.store.path import StorePath as Path
+from crate.trace.schema import Operation
+
+
+pub def stage_view(
+    root: Path, latest: Snapshot, writes: list[Rc[Write]], staged: Path, writer: PageWriter,
+) -> Result[str, StoreError]:
+    """
+    Prepare the view's additions and removals without exposing them.
+
+    1. Place the new frames, when there are any.
+    2. Merge additions and removals into the existing index in one pass.
+    """
+    # 1. Internal index removals have no physical frame.
+    staging = begin_work()
+    frames = [write for write in writes if write.as_ref().kind != KIND_REMOVE]
+    mut changes: list[Entry] = []
+    if len(frames) > 0:
+        data, encoded = encoded_frames(frames)?
+        delta = staged.joinpath("delta.seg")
+        segment = install_segment(root, delta, data)?
+        record_work(Operation.StoreDeltaStage, delta.value, staging)
+        publication_boundary("segment-installed")
+        changes = leaf_entries(encoded, segment)
+    # 2. A removed key leaves no encoded value or tombstone in the next index.
+    for write in writes:
+        if write.as_ref().kind == KIND_REMOVE:
+            changes.append(Entry(key=write.as_ref().key, location=None, child=""))
+    paging = begin_work()
+    index = insert(root, latest.index, writer, changes).map_err(index_failure)?
+    record_work(Operation.StorePagesStage, staged.value, paging)
+    publication_boundary("pages-staged")
+    return Ok(index)
