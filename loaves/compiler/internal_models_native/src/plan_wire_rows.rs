@@ -12,7 +12,8 @@ use internal_models_bindings::{
 };
 use std::sync::Arc;
 
-const MAX_WIRE_BYTES: i64 = 67_108_864;
+/// Maximum encoded size of a checked compiler row.
+pub(crate) const MAX_WIRE_BYTES: i64 = 67_108_864;
 
 /// Write a schema-checked row under the same byte, element and nesting limits as other graph records.
 pub fn write_wire(key: &[u8], descriptions: &[Description], value: Value) -> Result<Vec<u8>, String> {
@@ -109,6 +110,13 @@ impl PreparedWireReader {
         self.admit_request(view_request(view, false, true), budget, &mut slots)
     }
 
+    /// Lend the prepared reference dictionary to a reader that selects indexed fields.
+    pub(crate) fn supply_dictionary(&self, request: &mut RowRequest) {
+        for (description, _) in self.dictionary.iter() {
+            request.supply(description.clone());
+        }
+    }
+
     /// Apply the same closed reference dictionary and budget to either backing.
     fn admit_request(
         &self,
@@ -116,9 +124,7 @@ impl PreparedWireReader {
         budget: &mut Budget,
         slots: &mut Vec<i64>,
     ) -> Result<RowAdmission, String> {
-        for (entry, _) in self.dictionary.iter() {
-            request.supply(entry.clone());
-        }
+        self.supply_dictionary(&mut request);
         for (_, alternate) in &self.revisions {
             request.supply(alternate.clone());
         }

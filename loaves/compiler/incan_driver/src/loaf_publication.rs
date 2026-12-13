@@ -53,8 +53,8 @@ use incan_semantics_core::authority::CapabilityGrantDeclaration;
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::body_ir::NativeUnionDeclaration;
 use incan_semantics_core::executable_representation::{
-    EXECUTABLE_REPRESENTATION_VERSION, PreparedSurface, PublicationSource, SurfaceFragments, SurfaceReader,
-    prepare_surface_fragments,
+    CompiledSurfaceBodies, EXECUTABLE_REPRESENTATION_VERSION, PreparedSurface, PublicationSource, SurfaceFragments,
+    SurfaceReader, prepare_surface_fragments,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 pub use staged::{LoafPublicationStage, StagedLoafPublication};
@@ -584,7 +584,7 @@ pub fn prepare_executable_surface(
         native_storage,
         |_| false,
         &BTreeMap::new(),
-        bodies,
+        CompiledSurfaceBodies::from_modules(bodies),
         &mut archive,
     )?;
     encoded.checked_bodies = archive;
@@ -607,7 +607,7 @@ impl LoafSurfaceFragments {
         native_storage: bool,
         native_export: impl Fn(&CanonicalSymbolId) -> bool,
         sources: &BTreeMap<&str, PublicationSource<'_>>,
-        bodies: &[BodyIrModule],
+        bodies: CompiledSurfaceBodies<'_>,
         checked_archive: &mut dyn std::io::Write,
     ) -> CliResult<PreparedSurface> {
         let linked_layout = |fragment: &mut incan_semantics_core::executable_representation::ExecutableDeclaration| {

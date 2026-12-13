@@ -2,7 +2,7 @@
 
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_mir_plan_native::{
-    CalleeKind, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
+    CalleeKind, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan,
     assign as plan_assign, list_leaf_type,
 };
 use incan_semantics_core::body_ir::{ArgumentElement, Operand as SourceOperand, OwnershipFact};
@@ -135,43 +135,74 @@ pub fn collection_call(
     builder: &mut Builder,
     ty: &PlanType,
     operation: &str,
-    mut parameters: Vec<PlanType>,
+    parameters: Vec<PlanType>,
     result: PlanType,
     operands: Vec<Operand>,
     destination: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if parameters.len() != operands.len() {
+    let declaration = collection_declaration(ty, operation, parameters, result, span)?;
+    emit_collection_declaration(builder, declaration, operands, destination, span)
+}
+
+/// Admit operands and emit a selected hashed ABI without recomputing its generic signature.
+pub(crate) fn emit_collection_declaration(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    operands: Vec<Operand>,
+    destination: Place,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let admitted = admit_runtime_operands(builder, &declaration, operands, span)?;
+    emit_collection_result(builder, declaration, admitted, destination, span);
+    Ok(())
+}
+
+/// Enforce the runtime's key and carrier rules before registering the external call.
+fn admit_runtime_operands(
+    builder: &mut Builder,
+    declaration: &ExternalFunction,
+    operands: Vec<Operand>,
+    span: &SourceSpan,
+) -> Result<Vec<Operand>, String> {
+    let formatter = dictionary_key_text(builder, declaration, span)?;
+    if declaration.parameters.len() != operands.len() + usize::from(formatter.is_some()) {
         return Err("unsupported Body IR collection runtime arity".into());
     }
     let mut admitted = Vec::with_capacity(operands.len());
-    for (operand, parameter) in operands.into_iter().zip(&parameters) {
+    for (operand, parameter) in operands.into_iter().zip(&declaration.parameters) {
         match owned_runtime_operand(builder, operand, parameter, span)? {
             Some(operand) => admitted.push(operand),
             None => return Err("unsupported Body IR collection runtime argument coercion".into()),
         }
     }
-    if let Some((parameter, formatter)) = dictionary_index_formatter(builder, ty, operation, span)? {
-        parameters.push(parameter);
-        admitted.push(formatter);
-    }
-    let owned_result = result == PlanType::String || is_owned_collection(&result);
+    admitted.extend(formatter);
+    Ok(admitted)
+}
+
+/// Register the already selected ABI and retain any owned runtime result.
+fn emit_collection_result(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    admitted: Vec<Operand>,
+    destination: Place,
+    span: &SourceSpan,
+) {
+    let result = &declaration.return_type;
+    let owned_result = *result == PlanType::String || is_owned_collection(result);
     let local = destination.local;
-    let callee = declare_collection_runtime(builder, ty, operation, parameters, result, span)?;
+    let callee = register_collection_declaration(builder, declaration);
     terminate_call(builder, callee, admitted, destination, span);
     if owned_result {
         builder.owned.push(local);
     }
-    Ok(())
 }
 
 /// Supply the same missing-key formatter for ordinary indexing and indexing under a static guard.
-pub(crate) fn dictionary_index_formatter(
-    builder: &mut Builder,
+pub(crate) fn dictionary_index_formatter_reference(
     collection: &PlanType,
     operation: &str,
-    span: &SourceSpan,
-) -> Result<Option<(PlanType, Operand)>, String> {
+) -> Result<Option<(PlanType, PlanType)>, String> {
     let (PlanType::Dict(key, _) | PlanType::DictRef(key, _) | PlanType::DictMutRef(key, _)) = collection else {
         return Ok(None);
     };
@@ -180,7 +211,7 @@ pub(crate) fn dictionary_index_formatter(
     }
     let key = leaf_type(key);
     let reference = shared_receiver_type(key.clone())?;
-    Ok(Some(dictionary_key_text(builder, &key, reference, span)))
+    Ok(Some((key, reference)))
 }
 
 /// Declare one hashed runtime operation with exactly its checked generic instantiation, and name it as a callee.
@@ -192,16 +223,35 @@ pub fn declare_collection_runtime(
     result: PlanType,
     span: &SourceSpan,
 ) -> Result<CalleeKind, String> {
-    let arguments = collection_arguments(ty);
-    let path = format!("incan_native_runtime::{}", collection_name(ty, operation)?);
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: arguments.clone(),
+    let declared = collection_declaration(ty, operation, parameters, result, span)?;
+    Ok(register_collection_declaration(builder, declared))
+}
+
+/// Register one exact hashed runtime ABI and produce the matching instantiated callee.
+pub(crate) fn register_collection_declaration(builder: &mut Builder, declared: ExternalFunction) -> CalleeKind {
+    let callee = CalleeKind::Instantiated(declared.path.clone(), declared.type_arguments.clone());
+    builder.externals.push(declared);
+    callee
+}
+
+/// Declare one hashed collection operation from its checked carrier and exact runtime signature.
+pub(crate) fn collection_declaration(
+    ty: &PlanType,
+    operation: &str,
+    mut parameters: Vec<PlanType>,
+    return_type: PlanType,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    if let Some((_, reference)) = dictionary_index_formatter_reference(ty, operation)? {
+        parameters.push(crate::dictionary_key_text::formatter_pointer(reference));
+    }
+    Ok(ExternalFunction {
+        path: format!("incan_native_runtime::{}", collection_name(ty, operation)?),
+        type_arguments: collection_arguments(ty),
         parameters,
-        return_type: result,
+        return_type,
         span: span.clone(),
-    });
-    Ok(CalleeKind::Instantiated(path, arguments))
+    })
 }
 
 /// Pass an evaluated operand at the runtime parameter's exact carrier. A checked key or value can need the same
@@ -265,12 +315,20 @@ pub fn insert_collection(
         }
     }
     let reference = borrow_collection(builder, receiver, true, span)?;
-    let mut parameters = vec![collection_reference(&ty, true)];
-    parameters.extend(types);
     let mut operands = vec![reference];
     operands.extend(admitted);
     let unit = temporary(builder, PlanType::Unit, span);
-    collection_call(builder, &ty, "insert", parameters, PlanType::Unit, operands, unit, span)
+    let declaration = collection_insert_declaration(&ty, span)?;
+    let callee = register_collection_declaration(builder, declaration);
+    terminate_call(builder, callee, operands, unit, span);
+    Ok(())
+}
+
+/// Declare the insert ABI of the checked set or dictionary, including the exclusive receiver.
+pub(crate) fn collection_insert_declaration(ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let mut parameters = vec![collection_reference(ty, true)];
+    parameters.extend(collection_arguments(ty));
+    collection_declaration(ty, "insert", parameters, PlanType::Unit, span)
 }
 
 /// Allocate a typed owner for a checked literal without overwriting a live destination.
@@ -280,17 +338,16 @@ pub fn begin_collection(builder: &mut Builder, destination: &Place, span: &Sourc
         return Err("unsupported Body IR whole borrowed collection assignment".into());
     }
     let output = temporary(builder, ty.clone(), span);
-    collection_call(
-        builder,
-        &ty,
-        "empty",
-        Vec::new(),
-        ty.clone(),
-        Vec::new(),
-        output.clone(),
-        span,
-    )?;
+    let declaration = empty_collection_declaration(&ty, span)?;
+    let callee = register_collection_declaration(builder, declaration);
+    terminate_call(builder, callee, Vec::new(), output.clone(), span);
+    builder.owned.push(output.local);
     Ok(output)
+}
+
+/// Declare the empty owner of a set or dictionary literal from its checked carrier.
+pub(crate) fn empty_collection_declaration(ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    collection_declaration(ty, "empty", Vec::new(), ty.clone(), span)
 }
 
 /// Replace a collection binding only after its complete value is initialized.
@@ -378,18 +435,8 @@ pub fn extend_collection(
     };
     let ty = builder.locals[table_position(destination.local)].ty.clone();
     let source_type = builder.locals[table_position(source_place.local)].ty.clone();
-    let mut operation = "extend";
-    let mut source_reference_type = collection_reference(&source_type, false);
-    if source_type != collection_owned(&ty) {
-        let PlanType::Set(leaf) = &ty else {
-            return Err("unsupported Body IR dictionary spread source".into());
-        };
-        if source_type != PlanType::List(leaf.clone(), 1) {
-            return Err("unsupported Body IR set constructor source".into());
-        }
-        operation = "extend_list";
-        source_reference_type = PlanType::ListRef(leaf.clone(), 1);
-    }
+    let (_, declaration) = collection_extension(&ty, &source_type, span)?;
+    let source_reference_type = declaration.parameters[1].clone();
     let reference = temporary(builder, source_reference_type.clone(), span);
     builder.emit(plan_assign(
         reference.clone(),
@@ -398,16 +445,40 @@ pub fn extend_collection(
     ));
     let receiver = borrow_collection(builder, destination, true, span)?;
     let output = temporary(builder, PlanType::Unit, span);
-    collection_call(
+    emit_collection_declaration(
         builder,
-        &ty,
-        operation,
-        vec![collection_reference(&ty, true), source_reference_type],
-        PlanType::Unit,
+        declaration,
         vec![receiver, read_place(reference, false, span)],
         output,
         span,
     )?;
     drop_owned(builder, source_place.local, span);
     Ok(())
+}
+
+/// Declare a checked set or dictionary splice through the same borrowed source ABI as emission.
+pub(crate) fn collection_extension(
+    target: &PlanType,
+    source: &PlanType,
+    span: &SourceSpan,
+) -> Result<(&'static str, ExternalFunction), String> {
+    let (operation, reference) = if *source == collection_owned(target) {
+        ("extend", collection_reference(source, false))
+    } else {
+        let PlanType::Set(leaf) = target else {
+            return Err("unsupported Body IR dictionary spread source".into());
+        };
+        if *source != PlanType::List(leaf.clone(), 1) {
+            return Err("unsupported Body IR set constructor source".into());
+        }
+        ("extend_list", PlanType::ListRef(leaf.clone(), 1))
+    };
+    let declaration = collection_declaration(
+        target,
+        operation,
+        vec![collection_reference(target, true), reference],
+        PlanType::Unit,
+        span,
+    )?;
+    Ok((operation, declaration))
 }

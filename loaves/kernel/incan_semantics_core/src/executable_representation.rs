@@ -27,12 +27,15 @@ mod source_locations;
 mod surface_build;
 mod surface_reading;
 
-pub use checked_bodies::PublishedBodyRange;
+pub use checked_bodies::{
+    CheckedBodyRole, CheckedBodySpool, CheckedBodySpoolLease, PublishedBodyRange, SpooledBody,
+    write_checked_body_roles, write_checked_body_spool,
+};
 pub use class_receivers::{ClassReceiverBodies, ClassReceiverMembers};
 pub use linked_layout_codec::{LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES};
 pub use module_codec::{
-    decode_module, encode_module, representation_version, require_supported_version, supports_version,
-    validate_required_trait_fields,
+    decode_module, decode_native_declaration, encode_module, encode_native_declaration, representation_version,
+    require_supported_version, supports_version, validate_required_trait_fields,
 };
 /// Bound optional relocation work independently of an executable owner's supported size.
 pub const MAX_OWNER_COORDINATES: usize = 128;
@@ -41,8 +44,8 @@ pub use namespace_codec::{executable_owner_scopes, executable_scope_directory, v
 pub use source_locations::{ExecutableDiagnosticFacts, PublicationSource, PublishedSource};
 use surface_build::malformed;
 pub use surface_build::{
-    ExecutableDeclarationFacts, LinkedLayoutProducer, PreparedSurface, PublicationRefusal, SurfaceFragments,
-    build_surface, prepare_surface, prepare_surface_fragments,
+    CompiledSurfaceBodies, ExecutableDeclarationFacts, LinkedLayoutProducer, PreparedSurface, PublicationRefusal,
+    SurfaceFragments, build_surface, prepare_surface, prepare_surface_fragments,
 };
 pub use surface_reading::read_surface_index;
 

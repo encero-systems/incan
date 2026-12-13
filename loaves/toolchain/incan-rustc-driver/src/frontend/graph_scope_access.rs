@@ -1,6 +1,6 @@
 //! Open only the nominal scopes selected by executable restoration in one pinned request.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
@@ -9,9 +9,10 @@ use std::thread::{self, JoinHandle};
 use incan_frontend::checker_records::ExecutableScopeWitness;
 use incan_frontend::typechecker::executable_frames::open_mapped_graph_executable_scope;
 use incan_semantics_core::body_ir::SharedIdentities;
-use internal_models::{ExecutableSnapshot, PreparedWireReader};
+use internal_models::{ExecutableSnapshot, NamespaceReference, PreparedWireReader};
 use sha2::{Digest, Sha256};
 
+use super::namespace_admission::FrameAccess;
 use crate::byte_lengths::recorded_length;
 
 /// Freeze the authored scope dictionary for all mapped reads in this compiler process.
@@ -23,7 +24,14 @@ static EXECUTABLE_SCOPES: LazyLock<Result<PreparedWireReader, String>> =
 pub(super) struct GraphScopeAccess {
     request: PathBuf,
     bakery: Option<PathBuf>,
+    staged: Option<StagedScopes>,
     state: Mutex<ScopeState>,
+}
+
+/// Exact graph scope frames already selected by the preparing compiler.
+struct StagedScopes {
+    access: FrameAccess,
+    ranges: BTreeMap<(String, String), NamespaceReference>,
 }
 
 #[derive(Default)]
@@ -51,37 +59,48 @@ struct ScopeValue {
 
 /// Keep the thread-bound Incan lease with its owner. Compiler workers share only the resulting immutable bindings.
 struct ScopeReader {
-    requests: Option<mpsc::SyncSender<(ScopeAddress, Option<RetainedScope>)>>,
-    replies: mpsc::Receiver<(ScopeAddress, Result<ScopeValue, String>)>,
+    requests: Option<mpsc::SyncSender<ScopeRequest>>,
     owner: Option<JoinHandle<()>>,
+}
+
+/// The compiler's only snapshot-owning thread services both actual reads and deferred range selection.
+enum ScopeRequest {
+    Read(
+        ScopeAddress,
+        Option<RetainedScope>,
+        mpsc::Sender<Result<ScopeValue, String>>,
+    ),
+    Locate(ScopeAddress, mpsc::Sender<Result<NamespaceReference, String>>),
 }
 
 impl ScopeReader {
     /// Start one lazy reader for the request's exact graph. Opening the snapshot here keeps its lease on this thread.
     fn start(request: PathBuf, bakery: Option<PathBuf>) -> Result<Self, String> {
-        let (requests, queries) = mpsc::sync_channel::<(ScopeAddress, Option<RetainedScope>)>(0);
-        // One caller holds the request lock at a time. An unbounded reply channel lets the lease close during unwind.
-        let (results, replies) = mpsc::channel();
+        let (requests, queries) = mpsc::sync_channel(0);
         let parent = tracing::Span::current();
         let owner = thread::Builder::new()
             .name("incan-executable-scopes".to_owned())
             .spawn(move || {
                 let snapshot = parent.in_scope(|| open_snapshot(&request, bakery.as_deref()));
                 drop(parent);
-                for (address, retained) in queries {
-                    let result = snapshot
-                        .as_ref()
-                        .map_err(Clone::clone)
-                        .and_then(|selected| Self::open_scope(selected, &address, retained));
-                    if results.send((address, result)).is_err() {
-                        break;
+                for query in queries {
+                    let snapshot = snapshot.as_ref().map_err(Clone::clone);
+                    match query {
+                        ScopeRequest::Read(address, retained, reply) => {
+                            let _ = reply
+                                .send(snapshot.and_then(|selected| Self::open_scope(selected, &address, retained)));
+                        }
+                        ScopeRequest::Locate(address, reply) => {
+                            let _ = reply.send(snapshot.and_then(|selected| {
+                                internal_models::executable_scope_reference(selected, &address.module, &address.digest)
+                            }));
+                        }
                     }
                 }
             })
             .map_err(|error| format!("cannot start executable scope reader: {error}"))?;
         Ok(Self {
             requests: Some(requests),
-            replies,
             owner: Some(owner),
         })
     }
@@ -111,24 +130,39 @@ impl ScopeReader {
         })
     }
 
-    /// Return the address with its checked binding so the cache owns the inputs already transferred to the reader.
-    fn read(
-        &self,
-        module: &str,
-        digest: &str,
-        retained: Option<RetainedScope>,
-    ) -> Result<(ScopeAddress, ScopeValue), String> {
-        let address = ScopeAddress {
-            module: module.to_owned(),
-            digest: digest.to_owned(),
-        };
+    /// Ask the snapshot owner to open one frame.
+    fn read(&self, module: &str, digest: &str, retained: Option<RetainedScope>) -> Result<ScopeValue, String> {
+        let (reply, result) = mpsc::channel();
         self.requests
             .as_ref()
             .ok_or("the executable scope reader is closed")?
-            .send((address, retained))
+            .send(ScopeRequest::Read(
+                ScopeAddress {
+                    module: module.to_owned(),
+                    digest: digest.to_owned(),
+                },
+                retained,
+                reply,
+            ))
             .map_err(|_| "the executable scope reader stopped")?;
-        let (address, scope) = self.replies.recv().map_err(|_| "the executable scope reader stopped")?;
-        Ok((address, scope?))
+        result.recv().map_err(|_| "the executable scope reader stopped")?
+    }
+
+    /// Select a deferred scope extent through the open snapshot without reading or decoding that scope.
+    fn locate(&self, module: &str, digest: &str) -> Result<NamespaceReference, String> {
+        let (reply, result) = mpsc::channel();
+        self.requests
+            .as_ref()
+            .ok_or("the executable scope reader is closed")?
+            .send(ScopeRequest::Locate(
+                ScopeAddress {
+                    module: module.to_owned(),
+                    digest: digest.to_owned(),
+                },
+                reply,
+            ))
+            .map_err(|_| "the executable scope reader stopped")?;
+        result.recv().map_err(|_| "the executable scope reader stopped")?
     }
 }
 
@@ -153,6 +187,11 @@ impl std::fmt::Debug for GraphScopeAccess {
 }
 
 impl GraphScopeAccess {
+    /// Lend the exact request and Bakery directory for reopening its per-scope authority in a fresh driver.
+    pub(super) fn selection(&self) -> (&Path, Option<&Path>) {
+        (&self.request, self.bakery.as_deref())
+    }
+
     /// Refuse an explicit request for another executable format before consulting resident records.
     pub(super) fn validate_format(request: &Path) -> Result<(), String> {
         const FORMAT: &[u8] = b"incan.graph.checked-executable/1";
@@ -184,6 +223,25 @@ impl GraphScopeAccess {
             bakery: bakery.map(Path::to_owned),
             ..Self::default()
         }
+    }
+
+    /// Attach only the previously selected ranges inside the worker's governed exchange.
+    pub(super) fn staged(access: FrameAccess, ranges: BTreeMap<(String, String), NamespaceReference>) -> Self {
+        Self {
+            staged: Some(StagedScopes { access, ranges }),
+            ..Self::default()
+        }
+    }
+
+    /// Lend the immutable scope address through the same snapshot used for actual executable reads.
+    pub(super) fn locate(&self, module: &str, digest: &str) -> Result<NamespaceReference, String> {
+        let mut state = self.state.lock().map_err(|_| "executable scope cache is poisoned")?;
+        state
+            .reader
+            .get_or_insert_with(|| ScopeReader::start(self.request.clone(), self.bakery.clone()))
+            .as_ref()
+            .map_err(Clone::clone)?
+            .locate(module, digest)
     }
 
     /// Share one checked scope per module and complete digest for the lifetime of this request.
@@ -234,16 +292,38 @@ impl GraphScopeAccess {
             module = source, digest, reason, resident = retained.is_some(),
         )
         .entered();
-        let reader = state
-            .reader
-            .get_or_insert_with(|| ScopeReader::start(self.request.clone(), self.bakery.clone()));
-        let (address, scope) = reader.as_ref().map_err(Clone::clone)?.read(source, digest, retained)?;
+        let scope = match &self.staged {
+            Some(staged) => staged.read(source, digest)?,
+            None => state
+                .reader
+                .get_or_insert_with(|| ScopeReader::start(self.request.clone(), self.bakery.clone()))
+                .as_ref()
+                .map_err(Clone::clone)?
+                .read(source, digest, retained)?,
+        };
         state
             .decoded
-            .entry(address.module)
+            .entry(source.to_owned())
             .or_default()
-            .insert(address.digest, scope.clone());
+            .insert(digest.to_owned(), scope.clone());
         Ok(scope)
+    }
+}
+
+impl StagedScopes {
+    /// Restore one scope from its admitted exchange range and check its owner and content digest.
+    fn read(&self, source: &str, digest: &str) -> Result<ScopeValue, String> {
+        let reference = self
+            .ranges
+            .get(&(source.to_owned(), digest.to_owned()))
+            .ok_or("checked executable scope has no admitted range")?;
+        let view = self.access.read(reference).map_err(|why| format!("{why:?}"))?;
+        let reader = EXECUTABLE_SCOPES.as_ref().map_err(Clone::clone)?;
+        let bindings = open_mapped_graph_executable_scope(reader, &view, source, digest)?;
+        Ok(ScopeValue {
+            revision: reference.frame_digest.clone(),
+            bindings,
+        })
     }
 }
 

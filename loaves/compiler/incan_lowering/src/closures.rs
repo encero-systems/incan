@@ -437,60 +437,18 @@ pub fn closure_constructor(
     native_sync: bool,
     lending: bool,
 ) -> Function {
-    let signature = signature.to_vec();
-    let count = plan_index(captures.len());
-    let mut object_type = PlanType::Closure(signature.clone());
-    let mut body_call = CalleeKind::ClosureBody(lifted.to_owned(), count);
-    if native_send || native_sync {
-        object_type = PlanType::NativeClosure(signature.clone(), native_send, native_sync);
-    }
-    if lending || captures.iter().any(exclusive_capture) {
-        object_type = PlanType::ExclusiveClosure(signature.clone());
-    } else if captures.iter().any(borrowed_capture) {
-        object_type = PlanType::BorrowingClosure(signature.clone());
-    }
-    if consumes_environment {
-        object_type = PlanType::ClosureOnce(signature);
-        body_call = CalleeKind::ClosureBodyOnce(lifted.to_owned(), count);
-    }
-    let mut locals = vec![Local {
-        ty: object_type.clone(),
-        span: span.clone(),
-    }];
-    let mut parameters = Vec::with_capacity(captures.len());
-    let mut operands = Vec::with_capacity(captures.len());
-    for (index, capture) in captures.iter().enumerate() {
-        locals.push(Local {
-            ty: capture.clone(),
-            span: span.clone(),
-        });
-        parameters.push(Parameter {
-            name: format!("__incan_capture_{index}"),
-            ty: capture.clone(),
-            span: span.clone(),
-        });
-        // Owned captures move into the environment; Copy scalars are copied.
-        let place = plan_place(plan_index(index) + 1, span);
-        let kind = if consumes_environment || owned_capture(capture) || exclusive_capture(capture) {
-            OperandKind::Move(place)
-        } else {
-            OperandKind::Copy(place)
-        };
-        operands.push(Operand {
-            kind,
-            span: span.clone(),
-        });
-    }
-    let callee = Callee {
-        kind: body_call,
-        span: span.clone(),
-    };
-    let call = TerminatorKind::Call(callee, operands, plan_place(0, span), 1, Unwind::Continue);
-    let blocks = vec![
-        plan_block(Vec::new(), call, span),
-        plan_block(Vec::new(), TerminatorKind::Return, span),
-    ];
-    Function::new(name.to_owned(), parameters, object_type, locals, blocks, span.clone())
+    crate::ClosureConstructor::new(
+        name,
+        lifted,
+        captures,
+        signature,
+        consumes_environment,
+        span,
+        native_send,
+        native_sync,
+        lending,
+    )
+    .lower()
 }
 
 /// Read a retained function or callable-object signature; inputs come first and the result is last.
@@ -570,150 +528,233 @@ fn forwarded_input(ty: &PlanType, local: i64, span: &SourceSpan) -> Operand {
     }
 }
 
-/// Forward a copied function pointer and its inputs through a closure's lifted body.
-pub fn pointer_forwarder(name: &str, signature: &[PlanType], span: &SourceSpan) -> Function {
-    let pointer = PlanType::FunctionPointer(signature.to_vec());
-    let result = signature[signature.len() - 1].clone();
-    let mut locals = vec![
-        Local {
-            ty: result.clone(),
-            span: span.clone(),
-        },
-        Local {
-            ty: pointer.clone(),
-            span: span.clone(),
-        },
-    ];
-    let mut parameters = vec![Parameter {
-        name: "__incan_pointer".into(),
-        ty: pointer,
-        span: span.clone(),
-    }];
-    let mut operands = Vec::with_capacity(signature.len() - 1);
-    for (index, ty) in signature[..signature.len() - 1].iter().enumerate() {
-        locals.push(Local {
-            ty: ty.clone(),
-            span: span.clone(),
-        });
-        parameters.push(Parameter {
-            name: format!("__incan_argument_{index}"),
-            ty: ty.clone(),
-            span: span.clone(),
-        });
-        operands.push(forwarded_input(ty, plan_index(index) + 2, span));
-    }
-    let pointer_value = Operand {
-        kind: OperandKind::Copy(plan_place(1, span)),
-        span: span.clone(),
-    };
-    let call = TerminatorKind::Call(
-        Callee {
-            kind: CalleeKind::Value(pointer_value),
-            span: span.clone(),
-        },
-        operands,
-        plan_place(0, span),
-        1,
-        Unwind::Continue,
-    );
-    Function::new(
-        name.to_string(),
-        parameters,
-        result,
-        locals,
-        vec![
-            plan_block(Vec::new(), call, span),
-            plan_block(Vec::new(), TerminatorKind::Return, span),
-        ],
-        span.clone(),
-    )
+/// Declaration of a boxed callable evaluator that forwards through a copied function pointer.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct PointerForwarder {
+    name: String,
+    parameters: Vec<Parameter>,
+    result: PlanType,
+    callee: Callee,
 }
 
-/// Forward the call-owned envelope's lent source using the source's shared or exclusive invocation.
-pub fn borrowed_callable_forwarder(
-    name: &str,
-    signature: &[PlanType],
-    source: PlanType,
-    span: &SourceSpan,
-) -> Result<Function, String> {
-    let callee = match &source {
-        PlanType::ClosureRef(signature) => CalleeKind::CallClosure(signature.clone()),
-        PlanType::BorrowingClosureRef(signature) => CalleeKind::CallBorrowingClosure(signature.clone()),
-        PlanType::ExclusiveClosureRef(signature) => CalleeKind::CallExclusiveClosure(signature.clone()),
-        PlanType::LendingClosureRef(signature) => CalleeKind::CallLendingClosure(signature.clone()),
-        _ => return Err("unsupported Body IR borrowing callable argument".into()),
-    };
-    let receiver = if exclusive_capture(&source) {
-        OperandKind::Move(plan_place(1, span))
-    } else {
-        OperandKind::Copy(plan_place(1, span))
-    };
-    let result = signature[signature.len() - 1].clone();
-    let mut locals = vec![
-        Local {
-            ty: result.clone(),
-            span: span.clone(),
-        },
-        Local {
-            ty: source.clone(),
-            span: span.clone(),
-        },
-    ];
-    let mut parameters = vec![Parameter {
-        name: "__incan_callable".into(),
-        ty: source,
-        span: span.clone(),
-    }];
-    let mut operands = Vec::with_capacity(signature.len() - 1);
-    for (index, ty) in signature[..signature.len() - 1].iter().enumerate() {
-        locals.push(Local {
-            ty: ty.clone(),
+impl PointerForwarder {
+    /// Select the pointer ABI and the packed inputs without emitting a body.
+    pub(crate) fn declare(name: String, signature: &[PlanType], span: &SourceSpan) -> Result<Self, String> {
+        let (result, inputs) = signature
+            .split_last()
+            .ok_or("invalid pointer callback without result")?;
+        let mut parameters = Vec::with_capacity(signature.len());
+        parameters.push(Parameter {
+            name: "__incan_pointer".into(),
+            ty: PlanType::FunctionPointer(signature.to_vec()),
             span: span.clone(),
         });
-        parameters.push(Parameter {
+        parameters.extend(inputs.iter().enumerate().map(|(index, ty)| Parameter {
             name: format!("__incan_argument_{index}"),
             ty: ty.clone(),
             span: span.clone(),
-        });
-        operands.push(forwarded_input(ty, plan_index(index) + 2, span));
+        }));
+        let callee = Callee {
+            kind: CalleeKind::Value(Operand {
+                kind: OperandKind::Copy(plan_place(1, span)),
+                span: span.clone(),
+            }),
+            span: span.clone(),
+        };
+        Ok(Self {
+            name,
+            parameters,
+            result: result.clone(),
+            callee,
+        })
     }
-    let inputs = closure_arguments(signature)?;
-    let packed = plan_index(locals.len());
-    locals.push(Local {
-        ty: PlanType::CallableArguments(inputs),
-        span: span.clone(),
-    });
-    let pack = assign(plan_place(packed, span), RvalueKind::Tuple(operands), span);
-    let receiver = Operand {
-        kind: receiver,
-        span: span.clone(),
-    };
-    let arguments = vec![
-        receiver,
-        Operand {
-            kind: OperandKind::Move(plan_place(packed, span)),
+
+    /// Lend the pointer evaluator’s native parameters and result before the function value is lowered.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        crate::OrdinaryFrameSignature {
+            name: &self.name,
+            parameters: &self.parameters,
+            yield_parameter: None,
+            return_type: &self.result,
+            span: &self.callee.span,
+            is_async: false,
+            attributes: &[],
+            signature_lifetimes: &[],
+            generic_loans: &[],
+            retained_result_source: -1,
+            injected_call: None,
+            native_effects: &[],
+            rust_items: &[],
+            future_callee: None,
+        }
+    }
+
+    /// Emit the forwarding evaluator when the owning checked body reaches its callable argument.
+    pub(crate) fn lower(self) -> Function {
+        let Self {
+            name,
+            parameters,
+            result,
+            callee,
+        } = self;
+        let span = callee.span.clone();
+        let mut locals = Vec::with_capacity(parameters.len() + 1);
+        locals.push(Local {
+            ty: result.clone(),
             span: span.clone(),
-        },
-    ];
-    let call = TerminatorKind::Call(
-        Callee {
-            kind: callee,
+        });
+        locals.extend(parameters.iter().map(|parameter| Local {
+            ty: parameter.ty.clone(),
             span: span.clone(),
-        },
-        arguments,
-        plan_place(0, span),
-        1,
-        Unwind::Continue,
-    );
-    Ok(Function::new(
-        name.to_string(),
-        parameters,
-        result,
-        locals,
-        vec![
-            plan_block(vec![pack], call, span),
-            plan_block(Vec::new(), TerminatorKind::Return, span),
-        ],
-        span.clone(),
-    ))
+        }));
+        let operands = parameters[1..]
+            .iter()
+            .enumerate()
+            .map(|(index, parameter)| forwarded_input(&parameter.ty, plan_index(index) + 2, &span))
+            .collect();
+        let call = TerminatorKind::Call(callee, operands, plan_place(0, &span), 1, Unwind::Continue);
+        Function::new(
+            name,
+            parameters,
+            result,
+            locals,
+            vec![
+                plan_block(Vec::new(), call, &span),
+                plan_block(Vec::new(), TerminatorKind::Return, &span),
+            ],
+            span,
+        )
+    }
+}
+
+/// The synchronous evaluator of a call-owned envelope that lends a checked callable input.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct BorrowedCallableForwarder {
+    name: String,
+    parameters: Vec<Parameter>,
+    result: PlanType,
+    packed_type: PlanType,
+    callee: Callee,
+}
+
+impl BorrowedCallableForwarder {
+    /// Resolve the shared or exclusive invocation using only the source view and the expected input signature.
+    pub(crate) fn declare(
+        name: &str,
+        signature: &[PlanType],
+        source: PlanType,
+        span: &SourceSpan,
+    ) -> Result<Self, String> {
+        let kind = match &source {
+            PlanType::ClosureRef(signature) => CalleeKind::CallClosure(signature.clone()),
+            PlanType::BorrowingClosureRef(signature) => CalleeKind::CallBorrowingClosure(signature.clone()),
+            PlanType::ExclusiveClosureRef(signature) => CalleeKind::CallExclusiveClosure(signature.clone()),
+            PlanType::LendingClosureRef(signature) => CalleeKind::CallLendingClosure(signature.clone()),
+            _ => return Err("unsupported Body IR borrowing callable argument".into()),
+        };
+        let (result, inputs) = signature
+            .split_last()
+            .ok_or("invalid Body IR callable signature without result")?;
+        let mut parameters = Vec::with_capacity(signature.len());
+        parameters.push(Parameter {
+            name: "__incan_callable".into(),
+            ty: source,
+            span: span.clone(),
+        });
+        parameters.extend(inputs.iter().enumerate().map(|(index, ty)| Parameter {
+            name: format!("__incan_argument_{index}"),
+            ty: ty.clone(),
+            span: span.clone(),
+        }));
+        Ok(Self {
+            name: name.into(),
+            parameters,
+            result: result.clone(),
+            packed_type: PlanType::CallableArguments(closure_arguments(signature)?),
+            callee: Callee {
+                kind,
+                span: span.clone(),
+            },
+        })
+    }
+
+    /// Lend the generated evaluator's exact native callable declaration.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        crate::OrdinaryFrameSignature {
+            name: &self.name,
+            parameters: &self.parameters,
+            yield_parameter: None,
+            return_type: &self.result,
+            span: &self.callee.span,
+            is_async: false,
+            attributes: &[],
+            signature_lifetimes: &[],
+            generic_loans: &[],
+            retained_result_source: -1,
+            injected_call: None,
+            native_effects: std::slice::from_ref(&self.callee),
+            rust_items: &[],
+            future_callee: None,
+        }
+    }
+
+    /// Forward the declared inputs in their packed order without changing the source view's access.
+    pub(crate) fn lower(self) -> Function {
+        let Self {
+            name,
+            parameters,
+            result,
+            packed_type,
+            callee,
+        } = self;
+        let span = callee.span.clone();
+        let mut locals = Vec::with_capacity(parameters.len() + 2);
+        locals.push(Local {
+            ty: result.clone(),
+            span: span.clone(),
+        });
+        locals.extend(parameters.iter().map(|parameter| Local {
+            ty: parameter.ty.clone(),
+            span: span.clone(),
+        }));
+        let operands = parameters[1..]
+            .iter()
+            .enumerate()
+            .map(|(index, parameter)| forwarded_input(&parameter.ty, plan_index(index) + 2, &span))
+            .collect();
+        let packed = plan_index(locals.len());
+        locals.push(Local {
+            ty: packed_type,
+            span: span.clone(),
+        });
+        let pack = assign(plan_place(packed, &span), RvalueKind::Tuple(operands), &span);
+        let source = plan_place(1, &span);
+        let receiver = if exclusive_capture(&parameters[0].ty) {
+            OperandKind::Move(source)
+        } else {
+            OperandKind::Copy(source)
+        };
+        let arguments = vec![
+            Operand {
+                kind: receiver,
+                span: span.clone(),
+            },
+            Operand {
+                kind: OperandKind::Move(plan_place(packed, &span)),
+                span: span.clone(),
+            },
+        ];
+        let call = TerminatorKind::Call(callee, arguments, plan_place(0, &span), 1, Unwind::Continue);
+        Function::new(
+            name,
+            parameters,
+            result,
+            locals,
+            vec![
+                plan_block(vec![pack], call, &span),
+                plan_block(Vec::new(), TerminatorKind::Return, &span),
+            ],
+            span,
+        )
+    }
 }

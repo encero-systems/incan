@@ -21,13 +21,15 @@ use crate::frame::Builder;
 use crate::generators::{generator_type, is_generator_type};
 use crate::layout_types::native_source_type;
 use crate::slice_inputs::read_only_list_slot;
-use crate::type_parameters::{instantiate, instantiate_parameter, request_instance, substitute};
+use crate::type_parameters::{
+    instantiate, instantiate_declaration, instantiate_parameter, request_instance, substitute,
+};
 
 /// A function item: its plan symbol, its `FunctionItem` carrier and its checked declaration name.
 pub type FunctionItem = (String, PlanType, String);
 
 /// The authenticated source of a named item's defaults. The selected arguments close the owning declaration.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ItemDefaultSource {
     pub(crate) declaration: CanonicalSymbolId,
     pub(crate) arguments: Vec<IncanType>,
@@ -143,6 +145,11 @@ pub(crate) fn item_default_arguments(
     }
 }
 
+/// Whether the checked closure syntax represents a named callable rather than an anonymous evaluator.
+pub(crate) fn is_named_callable(body: &incan_semantics_core::body_ir::ClosureBody) -> bool {
+    body.function_item || body.original_callable.is_some()
+}
+
 /// Retain a function item's exact signature and declaration name from its checked named-read or original identity.
 pub fn source_function_item(
     module: &BodyIrModule,
@@ -158,7 +165,7 @@ pub fn source_function_item(
     else {
         return Ok(None);
     };
-    if !body.function_item && body.original_callable.is_none() {
+    if !is_named_callable(body) {
         return Ok(None);
     }
     let mut inputs = Vec::with_capacity(params.len());
@@ -327,11 +334,11 @@ fn instantiated_item_signature(
         .any(|param| !matches!(param.default, CallableParamDefault::Required))
         .then(|| arguments.clone());
     let item = if arguments.is_empty() {
-        item_signature(module, builder, parameters, body, span, None)?
+        item_signature(module, builder, parameters, body, body, span, None)?
     } else {
         let closed = instantiate(body, &arguments, &[])?;
         request_instance(&mut builder.instances, body, arguments, Vec::new(), false);
-        item_signature(module, builder, parameters, &closed, span, None)?
+        item_signature(module, builder, parameters, &closed, body, span, None)?
     };
     if let Some(arguments) = default_arguments {
         let declaration = body
@@ -383,7 +390,7 @@ fn loaf_item_signature(
                 if parameter.input_access != frame.params[index].input_access {
                     return Err("invalid Body IR Loaf function-item input access contract".into());
                 }
-                input = call_parameter_type(builder, frame, &frame.params[index])?;
+                input = call_parameter_type(builder, frame.into(), &frame.params[index])?;
             }
             None => {
                 if parameter.input_access != IncanInputAccess::Inferred {
@@ -464,6 +471,7 @@ fn item_signature(
     builder: &mut Builder,
     parameters: &[CallableParam],
     body: &Body,
+    template: &Body,
     span: &SourceSpan,
     selected_name: Option<String>,
 ) -> Result<(String, PlanType), String> {
@@ -471,7 +479,14 @@ fn item_signature(
         return Err("invalid Body IR function-item parameter count".into());
     }
     let mut signature = Vec::with_capacity(parameters.len() + 1);
-    let generator = builder.program.recorded.is_generator(body)?;
+    let generator = if selected_name.is_some() {
+        builder.program.recorded.is_generator_for_role(
+            template,
+            incan_semantics_core::executable_representation::CheckedBodyRole::OriginalCallable,
+        )?
+    } else {
+        builder.program.recorded.is_generator(template)?
+    };
     for (index, parameter) in parameters.iter().enumerate() {
         let declared = &body.params[index];
         if parameter.input_access != declared.input_access {
@@ -566,7 +581,7 @@ fn original_function_item(
         return Err("unsupported Body IR module decorator with type parameters".into());
     }
     let original_name = format!("{}__incan_original", evaluator_name(module, body));
-    item_signature(module, builder, parameters, body, span, Some(original_name))
+    item_signature(module, builder, parameters, body, body, span, Some(original_name))
 }
 
 /// Select a cached instantiation's original only inside its authenticated closed initializer frame.
@@ -585,7 +600,15 @@ fn initialized_original_function_item(
         return Err("unsupported Body IR original callable outside its closed decorator initializer".into());
     }
     let arguments = builder.type_arguments.clone();
-    let closed = instantiate(original, &arguments, &[])?;
+    let closed = instantiate_declaration(original, &arguments, &[])?;
     let original_name = format!("{}__incan_original", evaluator_name(module, &closed));
-    item_signature(module, builder, parameters, &closed, span, Some(original_name))
+    item_signature(
+        module,
+        builder,
+        parameters,
+        &closed,
+        original,
+        span,
+        Some(original_name),
+    )
 }

@@ -1,0 +1,252 @@
+//! The native declaration of a lifted checked closure evaluator.
+
+use incan_mir_plan_native::{BasicBlock, Callee, EnumDeclaration, Function, Local, Parameter, PlanType, SourceSpan};
+use incan_semantics_core::HirSourceSpan;
+use internal_models_native::namespace_nominal_records::ClosureFrameFacts;
+
+use crate::OrdinaryFrameSignature;
+use crate::callable_values::CallableArgumentMode;
+use crate::checked_values::indexed_location;
+use crate::closure_constructor::ClosureConstructor;
+use crate::closure_lifting::lifted_closure_name;
+use crate::closures::{BorrowedCallableForwarder, PointerForwarder, callable_signature, closure_arguments};
+use crate::helper_sites::HelperSite;
+use crate::partial_callables::with_supplied_flags;
+use crate::statements::is_owned_callable;
+use crate::static_field_writer::StaticFieldWriter;
+use crate::static_guards::GuardedReadSignature;
+use crate::static_projection_forwarder::StaticProjectionForwarder;
+
+/// A checked helper header whose executable is produced with its enclosing frame.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum LiftedDeclaration {
+    Evaluator(ClosureEvaluator),
+    /// The boxed future constructor issued at a checked call site.
+    BoxFuture(crate::async_::BoxedFutureDeclaration),
+    ItemAdapter(crate::callable_item_declarations::ItemAdapter),
+    OptionalAdapter(crate::callable_optionals::OptionalAdapterHeader),
+    Constructor(ClosureConstructor),
+    BorrowedArgument(BorrowedCallableForwarder),
+    PointerForwarder(PointerForwarder),
+    StaticProjection(StaticProjectionForwarder),
+    StaticFieldWriter(StaticFieldWriter),
+    StaticCollectionRead(GuardedReadSignature),
+    /// A keyed lookup callback chosen by its checked probe ABI.
+    DictionaryKey(crate::dictionary_key_text::DictionaryKeyFormatter),
+}
+
+impl LiftedDeclaration {
+    /// Declare the evaluator and any boxed constructor in emission order, together with the binding's final carrier.
+    pub(crate) fn for_site(
+        owner: &str,
+        target: &PlanType,
+        captures: &[PlanType],
+        site: &ClosureFrameFacts,
+        intrinsics: &[EnumDeclaration],
+        pointer_storage: bool,
+        file: &str,
+        line_starts: &[i64],
+        native_effects: Vec<Callee>,
+        rust_items: Vec<String>,
+    ) -> Result<(Vec<Self>, PlanType), String> {
+        let mut signature = callable_signature(target)?;
+        let borrowing = captures.iter().any(crate::closures::borrowed_capture);
+        if borrowing && site.requires_owned_environment() {
+            return Err("unsupported Body IR closure holding borrowed captures in an owned environment".into());
+        }
+        if site.defaults.contains(&true) {
+            if captures.is_empty() {
+                return Err("unsupported Body IR partial without presets".into());
+            }
+            signature = with_supplied_flags(intrinsics, &signature, &site.defaults)?;
+        }
+        let name = lifted_closure_name(owner, &HelperSite::closure_suffix(&site.branches, site.statement));
+        let span = indexed_location(line_starts, &HirSourceSpan::new(site.start, site.start), file);
+        let mut evaluator = ClosureEvaluator::checked(&name, captures, &signature, &site.defaults, &span)?;
+        evaluator.native_effects = native_effects;
+        evaluator.rust_items = rust_items;
+        let mut declarations = vec![Self::Evaluator(evaluator)];
+        let carrier = if !captures.is_empty() || is_owned_callable(target) {
+            closure_arguments(&signature)?;
+            let constructor = ClosureConstructor::new(
+                &format!("{name}_new"),
+                &name,
+                captures,
+                &signature,
+                site.consumes,
+                &span,
+                site.send,
+                site.sync,
+                false,
+            );
+            let carrier = constructor.signature().return_type.clone();
+            declarations.push(Self::Constructor(constructor));
+            carrier
+        } else if pointer_storage {
+            PlanType::FunctionPointer(signature)
+        } else {
+            PlanType::FunctionItem(name, signature)
+        };
+        Ok((declarations, carrier))
+    }
+
+    /// Lend the helper's declaration even if its owner has not granted executable access.
+    pub(crate) fn signature(&self) -> OrdinaryFrameSignature<'_> {
+        match self {
+            Self::Evaluator(value) => value.signature(),
+            Self::BoxFuture(value) => value.signature(),
+            Self::ItemAdapter(value) => value.signature(),
+            Self::OptionalAdapter(value) => value.signature(),
+            Self::Constructor(value) => value.signature(),
+            Self::BorrowedArgument(value) => value.signature(),
+            Self::PointerForwarder(value) => value.signature(),
+            Self::StaticProjection(value) => value.signature(),
+            Self::StaticFieldWriter(value) => value.signature(),
+            Self::StaticCollectionRead(value) => value.signature(),
+            Self::DictionaryKey(value) => value.signature(),
+        }
+    }
+}
+
+/// A copied function pointer's exact evaluator and owning constructor.
+pub(crate) struct PointerCallableFrame {
+    pub(crate) evaluator: PointerForwarder,
+    pub(crate) constructor: ClosureConstructor,
+}
+
+impl PointerCallableFrame {
+    /// Declare the site-bound forwarding pair with the ordinary owned callable ABI.
+    pub(crate) fn declare(
+        owner: &str,
+        site: &str,
+        signature: &[PlanType],
+        exclusive: bool,
+        span: &SourceSpan,
+    ) -> Result<Self, String> {
+        closure_arguments(signature)?;
+        let name = format!("__incan_pointer_closure_{owner}{site}");
+        let captures = [PlanType::FunctionPointer(signature.to_vec())];
+        let constructor = ClosureConstructor::new(
+            &format!("{name}_new"),
+            &name,
+            &captures,
+            signature,
+            false,
+            span,
+            false,
+            false,
+            exclusive,
+        );
+        let evaluator = PointerForwarder::declare(name, signature, span)?;
+        Ok(Self { evaluator, constructor })
+    }
+}
+
+/// A checked argument's forwarding evaluator and call-owned lending envelope.
+pub(crate) struct BorrowedArgumentFrame {
+    pub(crate) evaluator: BorrowedCallableForwarder,
+    pub(crate) constructor: ClosureConstructor,
+}
+
+impl BorrowedArgumentFrame {
+    /// Bind the forwarding pair to the exact argument site and callable view it lends.
+    pub(crate) fn declare(
+        owner: &str,
+        site: &str,
+        capture: PlanType,
+        signature: &[PlanType],
+        span: &SourceSpan,
+        mode: CallableArgumentMode,
+    ) -> Result<Self, String> {
+        let name = format!("__incan_borrowed_callable_{owner}{site}");
+        let evaluator = BorrowedCallableForwarder::declare(&name, signature, capture.clone(), span)?;
+        let mut constructor = ClosureConstructor::new(
+            &format!("{name}_new"),
+            &name,
+            &[capture],
+            signature,
+            false,
+            span,
+            false,
+            false,
+            true,
+        );
+        if mode == CallableArgumentMode::Lending {
+            constructor.retain_lending_result(signature);
+        }
+        Ok(Self { evaluator, constructor })
+    }
+}
+
+/// Captures followed by the checked explicit inputs, before the evaluator opens its executable.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClosureEvaluator {
+    name: String,
+    parameters: Vec<Parameter>,
+    result: PlanType,
+    span: SourceSpan,
+    native_effects: Vec<Callee>,
+    rust_items: Vec<String>,
+}
+
+impl ClosureEvaluator {
+    /// Select the evaluator's ABI from the exact capture carriers and the checked supplied-flag layout.
+    pub(crate) fn checked(
+        name: &str,
+        captures: &[PlanType],
+        signature: &[PlanType],
+        flags: &[bool],
+        span: &SourceSpan,
+    ) -> Result<Self, String> {
+        let supplied = flags.iter().filter(|flag| **flag).count();
+        let Some((result, inputs)) = signature.split_last() else {
+            return Err("invalid Body IR closure parameter count".into());
+        };
+        if flags.len() + supplied != inputs.len() {
+            return Err("invalid Body IR closure parameter count".into());
+        }
+        let parameters = captures
+            .iter()
+            .chain(inputs)
+            .enumerate()
+            .map(|(index, ty)| Parameter {
+                name: format!("__incan_argument_{index}"),
+                ty: ty.clone(),
+                span: span.clone(),
+            })
+            .collect();
+        Ok(Self {
+            name: name.into(),
+            parameters,
+            result: result.clone(),
+            span: span.clone(),
+            native_effects: Vec::new(),
+            rust_items: Vec::new(),
+        })
+    }
+
+    /// Lend the evaluator's native declaration independently of its checked executable.
+    pub(crate) fn signature(&self) -> OrdinaryFrameSignature<'_> {
+        OrdinaryFrameSignature {
+            name: &self.name,
+            parameters: &self.parameters,
+            yield_parameter: None,
+            return_type: &self.result,
+            span: &self.span,
+            is_async: false,
+            attributes: &[],
+            signature_lifetimes: &[],
+            generic_loans: &[],
+            retained_result_source: -1,
+            injected_call: None,
+            native_effects: &self.native_effects,
+            rust_items: &self.rust_items,
+            future_callee: None,
+        }
+    }
+
+    /// Publish the selected and lowered evaluator as one native product.
+    pub(crate) fn finish(self, locals: Vec<Local>, blocks: Vec<BasicBlock>) -> Function {
+        Function::new(self.name, self.parameters, self.result, locals, blocks, self.span)
+    }
+}

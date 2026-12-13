@@ -3,7 +3,6 @@
 use crate::ast_build::{
     RUST_FMT_DEBUG_SYMBOL, RUST_FMT_DISPLAY_SYMBOL, binding, expression, global_path, ident, path_ty, trait_bound,
 };
-use crate::plan::{CalleeKind, Plan, TerminatorKind};
 use rustc_ast as ast;
 use rustc_ast::token::{Delimiter, IdentIsRaw, Lit, LitKind, Token, TokenKind};
 use rustc_ast::tokenstream::{DelimSpan, Spacing, TokenStream, TokenTree};
@@ -20,26 +19,8 @@ pub(crate) fn name(debug: bool) -> &'static str {
 }
 
 /// Declare each requested trait primitive once. Its type parameter keeps erased local loans out of AST signatures.
-pub(crate) fn items(plan: &Plan, span: Span) -> Vec<Box<ast::Item>> {
-    let mut retained = Vec::new();
-    let mut items = Vec::new();
-    for function in &plan.functions {
-        for block in &function.blocks {
-            let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
-                continue;
-            };
-            let CalleeKind::FormatValue(_, debug) = &callee.kind else {
-                continue;
-            };
-            let symbol = name(*debug);
-            if retained.contains(&symbol) {
-                continue;
-            }
-            items.push(item(symbol, *debug, span));
-            retained.push(symbol);
-        }
-    }
-    items
+pub(crate) fn items(formats: &[bool], span: Span) -> Vec<Box<ast::Item>> {
+    formats.iter().map(|&debug| item(name(debug), debug, span)).collect()
 }
 
 /// Invoke the standard formatting macro with three fixed tokens so its expansion owns internal formatting features.

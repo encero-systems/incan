@@ -19,6 +19,7 @@ use super::graph_scope_access::GraphScopeAccess;
 use super::namespace_admission::{FrameAccess, PlanningFrames, ResidentInterfaces, admit_header};
 use super::namespace_crumb;
 use super::namespace_layout_pages::{LayoutPages, admit_layouts, needs_layouts, reference_for};
+use super::namespace_lease::{ModulePlanningLease, NamespaceLease, NamespaceLeases};
 use crate::byte_lengths::recorded_length;
 
 const RETAINED_BODY_BYTES: usize = 128 * 1024 * 1024;
@@ -366,17 +367,11 @@ impl NamespacePages {
         )
         .in_scope(|| self.decode_body_view(&record.body_ir, source, &mut executable_scopes))?;
         if !header.lowering_inputs.is_empty() {
-            let mut owners = HashMap::with_capacity(body_ir.bodies.len());
-            for body in &body_ir.bodies {
-                owners
-                    .entry(&body.direct_call_id)
-                    .and_modify(|unique| *unique = false)
-                    .or_insert(true);
-            }
+            let owners = graph_witness_owners(&body_ir);
             if header
                 .lowering_inputs
                 .iter()
-                .any(|(owner, _)| owners.get(owner) != Some(&true))
+                .any(|(owner, _)| owners.get(owner.path()).copied().flatten() != Some(owner.kind()))
             {
                 return Err(RecordAdapterFault::InvalidField(
                     "graph namespace lowering witness does not select exactly one Body IR owner".into(),
@@ -536,6 +531,29 @@ impl NamespacePages {
         project: &Path,
         output: &Path,
     ) -> Result<Arc<incan_lowering::RecordedLayouts>, String> {
+        self.prepare_layouts_from(program, project, output, None)
+    }
+
+    /// Supply the same authored and selected graph addresses to a worker that will retire before rustc runs.
+    pub(super) fn prepare_leased_layouts(
+        &self,
+        program: &mut CheckedProgram,
+        project: &Path,
+        output: &Path,
+    ) -> Result<(Arc<incan_lowering::RecordedLayouts>, NamespaceLeases), String> {
+        let mut leases = NamespaceLeases::issued_by(&self.scope_access);
+        let layouts = self.prepare_layouts_from(program, project, output, Some(&mut leases))?;
+        Ok((layouts, leases))
+    }
+
+    /// Prepare each checked layout from its own selected authority and optionally issue handles to those readers.
+    fn prepare_layouts_from(
+        &self,
+        program: &mut CheckedProgram,
+        project: &Path,
+        output: &Path,
+        mut leases: Option<&mut NamespaceLeases>,
+    ) -> Result<Arc<incan_lowering::RecordedLayouts>, String> {
         let Some(layouts) = &self.layouts else {
             if !program.deferred_namespaces.is_empty() {
                 return Err("selected executable namespaces have no planning companions".into());
@@ -560,7 +578,7 @@ impl NamespacePages {
             if let Some(current) = checked.get_mut(source.as_ref())
                 && let Some(preparation) = current.preparation.take()
             {
-                layouts.publish(
+                let published = layouts.publish(
                     &source,
                     (ir, text),
                     &admitted,
@@ -569,6 +587,9 @@ impl NamespacePages {
                     output,
                     &mut recorded,
                 )?;
+                if let Some(leases) = &mut leases {
+                    leases.record(ModulePlanningLease::Authored(published))?;
+                }
                 continue;
             }
             let deferred = program.deferred_namespaces.remove(ir.module_id.path());
@@ -583,10 +604,39 @@ impl NamespacePages {
                     admit_layouts(ir, &planning, &mut recorded)?;
                 }
                 let rebound = Arc::new(program.rebound_calls.remove(Path::new(path)).unwrap_or_default());
-                recorded.select_plan_frames(ir.module_id.path(), planning.clone(), Arc::clone(&rebound))?;
-                if let Some(namespace) = deferred {
-                    let executable = super::namespace_preparation::SelectedExecutable {
+                let frames = if let Some(deferred) = deferred {
+                    if deferred.source() != source {
+                        return Err("namespace executable selection disagrees with its checked source".into());
+                    }
+                    let header = self
+                        .read_header(&source)
+                        .map_err(|error| format!("{error:?}"))?
+                        .ok_or("selected namespace executable has no admission header")?;
+                    let access = self.access.clone().ok_or("namespace frame has no Bakery reader")?;
+                    Some(super::namespace_executable::NamespaceExecutableFrames::new(
+                        namespace.clone(),
+                        access,
+                        Arc::clone(&self.scope_access),
+                        Arc::clone(&header.lowering_inputs),
+                        ir,
+                        deferred.scope_count(),
+                    )?)
+                } else {
+                    None
+                };
+                if let Some(leases) = &mut leases {
+                    leases.record(ModulePlanningLease::Published(NamespaceLease::issue(
+                        ir,
                         namespace,
+                        &planning,
+                        frames.as_ref(),
+                        &rebound,
+                    )?))?;
+                }
+                recorded.select_plan_frames(ir.module_id.path(), planning.clone(), Arc::clone(&rebound))?;
+                if let Some(frames) = frames {
+                    let executable = super::namespace_preparation::SelectedExecutable {
+                        frames,
                         rebindings: rebound,
                         planning,
                     };
@@ -782,16 +832,11 @@ fn admit_namespace(
     let body_span = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::decode_namespace_body_ir", module = source, bytes = record.body_ir.0.as_bytes().len()).entered();
     let body_ir = decode_body(&record.body_ir)?;
     drop(body_span);
-    // Join witnesses by exact kernel owner path once per namespace. Duplicate declarations stay ambiguous.
-    let mut owners = std::collections::HashMap::new();
-    if !record.lowering_inputs.is_empty() {
-        for body in &body_ir.bodies {
-            owners
-                .entry(body.direct_call_id.path())
-                .and_modify(|found| *found = None)
-                .or_insert(Some(&body.direct_call_id));
-        }
-    }
+    let owners = if record.lowering_inputs.is_empty() {
+        HashMap::new()
+    } else {
+        graph_witness_owners(&body_ir)
+    };
     let mut lowering_inputs = Vec::with_capacity(record.lowering_inputs.len());
     for input in record.lowering_inputs {
         let [owner, witness]: [String; 2] = input.try_into().map_err(|_| {
@@ -799,8 +844,8 @@ fn admit_namespace(
                 "graph namespace lowering witness has the wrong field count".into(),
             )
         })?;
-        let id = match owners.get(owner.as_str()) {
-            Some(Some(id)) => *id,
+        let kind = match owners.get(owner.as_str()) {
+            Some(Some(kind)) => *kind,
             Some(None) => {
                 return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
                     "graph namespace lowering witness names multiple Body IR owners".into(),
@@ -812,7 +857,7 @@ fn admit_namespace(
                 ));
             }
         };
-        lowering_inputs.push((id.clone(), witness));
+        lowering_inputs.push((incan_semantics_core::CompilerNodeId::new(kind, owner), witness));
     }
     let call_reads = record
         .call_reads
@@ -845,6 +890,20 @@ fn admit_namespace(
         interface_digest,
         wire_bytes,
     )))
+}
+
+/// Join wire witnesses to exactly one checked role in the admitted namespace.
+fn graph_witness_owners(
+    module: &incan_semantics_core::body_ir::BodyIrModule,
+) -> HashMap<std::borrow::Cow<'_, str>, Option<incan_semantics_core::CompilerNodeKind>> {
+    let mut owners = HashMap::with_capacity(module.bodies.len());
+    for (body, role) in module.executable_roles() {
+        owners
+            .entry(role.record_owner(&body.direct_call_id))
+            .and_modify(|kind| *kind = None)
+            .or_insert(Some(body.direct_call_id.kind()));
+    }
+    owners
 }
 
 /// The worker host's frame reference for one admitted namespace reference: the same fields in the Rust record model,

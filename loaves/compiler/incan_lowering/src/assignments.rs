@@ -5,13 +5,12 @@ use incan_mir_plan_native::{
     assign as plan_assign, place as plan_place, sized_plan_type,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentElement, BinOp, BodyIrModule, Constant as SourceConstant, HelperOp,
-    Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, Rvalue,
+    AggregateKind, ArgumentElement, BinOp, BodyIrModule, Constant as SourceConstant, HelperOp, LocalId,
+    Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, PlaceRoot, Rvalue,
 };
 
 use crate::async_::is_future;
 use crate::builtin_calls::{lower_boolean_operator, lower_numeric_helper, lower_runtime_helper, validate_exact_float};
-use crate::builtins::list_call;
 use crate::callable_values::register_callable_item;
 use crate::carrier_operands::{bind_payload_in_place, boundary_plan_operand, element_operand, element_plan_operand};
 use crate::checked_values::{scalar_operand, scalar_place};
@@ -35,9 +34,9 @@ use crate::hashed_collections::{collection_assignment, dictionary_entry_assignme
 use crate::list_iteration::{
     inherit_borrowed_item, initialize_text_iterator, iterator_assignment, list_root_place, operand_list_place,
 };
-use crate::list_methods::{indexed_assignment, indexed_assignment_at};
+use crate::list_methods::{indexed_assignment, indexed_assignment_at, set_list_element};
 use crate::list_values::{frozen_list_assignment, list_assignment, list_base_place, list_borrow};
-use crate::lists::{is_exclusive_borrow, is_list, is_owned_list, list_element, require_list_shape};
+use crate::lists::{is_exclusive_borrow, is_list, is_owned_list};
 use crate::matches::lower_enum_match;
 use crate::model_lists::{prefix_place, structural_prefix};
 use crate::model_values::compare_models;
@@ -63,9 +62,10 @@ pub fn lower_assignment(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if let Some(global) = destination.global() {
-        return write_static(module, builder, destination, global, value, span);
-    }
+    let binding = match &destination.root {
+        PlaceRoot::Local(local) => *local,
+        PlaceRoot::Global(global) => return write_static(module, builder, destination, global, value, span),
+    };
     // RFC 164: a write through a whole exclusive reference (`*x = value`) replaces its referent; it is no element,
     // index or field write.
     let through_reference = matches!(destination.projection.as_slice(), [PlaceElem::Deref]);
@@ -115,7 +115,7 @@ pub fn lower_assignment(
         let arguments = [ArgumentElement::One(left.clone()), ArgumentElement::One(right.clone())];
         return lower_runtime_helper(builder, helper, &arguments, &Some(destination.clone()), span);
     }
-    lower_local_assignment(module, builder, target.clone(), value, span)?;
+    lower_local_assignment(module, builder, target.clone(), Some(binding), value, span)?;
     inherit_borrowed_item(builder, &target, value);
     Ok(())
 }
@@ -151,6 +151,7 @@ pub fn lower_local_assignment(
     module: &BodyIrModule,
     builder: &mut Builder,
     target: Place,
+    binding: Option<LocalId>,
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
@@ -184,6 +185,7 @@ pub fn lower_local_assignment(
     if let Rvalue::Closure { params, .. } = value
         && let Some(item) = source_function_item(module, builder, value, span)?
     {
+        binding.ok_or("invalid Body IR named callable without a checked expression binding")?;
         let item = crate::callable_adapters::adapt_item(builder, &target, item, params, span)?;
         return assign_function_item(builder, target, item, span);
     }
@@ -193,6 +195,7 @@ pub fn lower_local_assignment(
             captured_operands,
             body,
         } => {
+            binding.ok_or("invalid Body IR closure without a checked expression binding")?;
             let closure = ClosureExpression {
                 parameters: params,
                 captures: captured_operands,
@@ -392,10 +395,14 @@ fn assign_stored_value(
         Rvalue::Format(parts) => return lower_format(builder, target, parts, span),
         Rvalue::BinaryOp(operator, left, right) => match operator {
             BinOp::Pow => return lower_power_operator(builder, target, left, right, span),
-            BinOp::And => return lower_boolean_operator(builder, target, left, right, "boolean_and", span),
-            BinOp::Or => return lower_boolean_operator(builder, target, left, right, "boolean_or", span),
-            BinOp::FloorDiv => return lower_numeric_helper(builder, target, left, right, "py_floor_div", span),
-            BinOp::Mod => return lower_numeric_helper(builder, target, left, right, "py_mod", span),
+            BinOp::And | BinOp::Or | BinOp::FloorDiv | BinOp::Mod => {
+                let operation = crate::arithmetic_abi::ArithmeticCall::for_operator(*operator)
+                    .ok_or("checked operator has no native arithmetic declaration")?;
+                if matches!(operator, BinOp::And | BinOp::Or) {
+                    return lower_boolean_operator(builder, target, left, right, operation, span);
+                }
+                return lower_numeric_helper(builder, target, left, right, operation, span);
+            }
             _ => {
                 if compare_models(builder, target.clone(), *operator, left, right, span)? {
                     return Ok(());
@@ -594,7 +601,7 @@ fn element_assignment(
         return exclusive_view_element_assignment(module, builder, destination, value, &ty, span);
     }
     let replacement = temporary(builder, ty.clone(), span);
-    lower_local_assignment(module, builder, replacement.clone(), value, span)?;
+    lower_local_assignment(module, builder, replacement.clone(), None, value, span)?;
     let owned = builder.owned.contains(&replacement.local);
     let argument = element_plan_operand(builder, read_place(replacement, owned, span), &ty, span)?;
     let last = destination.projection.len() - 1;
@@ -603,20 +610,7 @@ fn element_assignment(
         if is_list(&container_type) {
             let subscript = scalar_operand(builder, index, span)?;
             let container = mutable_element_prefix(builder, destination, last, span)?;
-            let (leaf, depth) = require_list_shape(&container_type, "invalid Body IR list write container")?;
-            let reference = list_borrow(builder, container, true, span)?;
-            let output = temporary(builder, PlanType::Unit, span);
-            list_call(
-                builder,
-                "set_list",
-                list_element(&leaf, depth),
-                vec![PlanType::ListMutRef(leaf, depth), PlanType::Int, ty],
-                PlanType::Unit,
-                vec![reference, subscript, argument],
-                output,
-                span,
-            );
-            return Ok(());
+            return set_list_element(builder, container, subscript, argument, span);
         }
         if is_collection(&container_type) {
             let types = collection_arguments(&container_type);
@@ -661,7 +655,7 @@ fn exclusive_view_element_assignment(
         return Err("unsupported Body IR write through a shared stored view".into());
     }
     let replacement = temporary(builder, referent.clone(), span);
-    lower_local_assignment(module, builder, replacement.clone(), value, span)?;
+    lower_local_assignment(module, builder, replacement.clone(), None, value, span)?;
     let owned = builder.owned.contains(&replacement.local);
     let argument = element_plan_operand(builder, read_place(replacement, owned, span), &referent, span)?;
     let slot_reference = mutable_element_place(builder, destination, span)?;

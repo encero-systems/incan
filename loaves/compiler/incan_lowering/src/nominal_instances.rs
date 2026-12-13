@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use incan_semantics_core::body_ir::{
     Body, BodyIrModule, EnumDeclaration, NominalDeclaration, TraitImplementation, TraitTypeArgument,
 };
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
 use crate::class_inheritance::specialize_classes;
@@ -12,8 +13,8 @@ use crate::native_type_identity::{
     ConstructorIndex, argument_identities, named_positions, native_owner, representation_arguments,
 };
 use crate::nominal_frames::{
-    MemberReceiverTypes, NominalFrame, SelectedMember, closed_arguments, computed_static_frames, declaration_storage,
-    instantiated_nominal_frames,
+    ClosedCallable, MemberReceiverTypes, NominalFrame, SelectedMember, closed_arguments, computed_static_frames,
+    declaration_storage, instantiated_nominal_frames,
 };
 use crate::nominal_records::RecordedLayouts;
 use crate::signature_lifetimes::{
@@ -116,18 +117,19 @@ fn retains_declaration(declarations: &[NominalDeclaration], declaration: &Nomina
 /// 1. Collect checked frame, external-signature and concrete enum-payload instances.
 /// 2. Close their field and method dependencies.
 /// 3. Retain concrete layouts, trait dispatch records and method frames together.
-pub fn specialize_nominals_with_instances(
+pub(crate) fn specialize_nominals_with_instances(
     constructors: &ConstructorIndex,
     module: &mut BodyIrModule,
     enum_layouts: &[EnumDeclaration],
     signatures: &mut NominalSignatures,
     recorded: &RecordedLayouts,
+    callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<Vec<NominalInstance>, String> {
     let mut instances: Vec<NominalInstance> = Vec::new();
     let mut selected: Vec<SelectedMember> = Vec::new();
     collect_declared_instances(constructors, module, enum_layouts, &mut instances)?;
     let (visited, instantiated_count) =
-        discover_frame_layouts(constructors, module, recorded, &mut instances, &mut selected)?;
+        discover_frame_layouts(constructors, module, recorded, &mut instances, &mut selected, callables)?;
     let mut declarations: Vec<NominalDeclaration> = Vec::new();
     let mut implementations = nongeneric_implementations(module);
     for declaration in &module.nominal_declarations {
@@ -249,14 +251,23 @@ fn discover_frame_layouts(
     recorded: &RecordedLayouts,
     instances: &mut Vec<NominalInstance>,
     selected: &mut Vec<SelectedMember>,
+    callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<(usize, usize), String> {
-    let instantiated = instantiated_nominal_frames(constructors, module, recorded)?;
+    let types = MemberReceiverTypes { module, constructors };
+    let instantiated = instantiated_nominal_frames(constructors, module, recorded, callables)?;
     let instantiated_count = instantiated.len();
     let mut visited = 0;
-    let authored = module.bodies.iter().map(|body| NominalFrame::checked(body, recorded));
-    let statics = computed_static_frames(module).map(|body| Ok(NominalFrame::Authored(body)));
-    let types = MemberReceiverTypes { module, constructors };
-    for frame in authored.chain(statics).chain(instantiated.into_iter().map(Ok)) {
+    let authored = module.bodies.iter().map(|body| (body, recorded.namespace_frame(body)));
+    let statics = computed_static_frames(module)
+        .map(|body| (body, recorded.namespace_role(body, CheckedBodyRole::StaticInitializer)));
+    let declarations = authored.chain(statics).map(|(body, facts)| {
+        facts.map(|facts| {
+            facts.map_or(NominalFrame::Authored(body), |selection| {
+                NominalFrame::Projected(body, selection.facts)
+            })
+        })
+    });
+    for frame in declarations.chain(instantiated.into_iter().map(Ok)) {
         let frame = frame?;
         visited += 1;
         let closed_result;

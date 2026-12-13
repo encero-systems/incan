@@ -2,13 +2,14 @@
 
 use incan_mir_plan_native::{
     CalleeKind, Carrier, Constant, ExternalFunction, ListLeaf, Operand, Place, PlanType, Projection, RvalueKind,
-    SourceSpan, TerminatorKind, TupleElement, assign as plan_assign, tuple_element_type,
+    SourceSpan, TerminatorKind, assign as plan_assign, tuple_element_type,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, BuiltinFnId, Constant as SourceConstant, HelperOp, Place as SourcePlace,
 };
 
-use crate::builtins::{emit_boolean_operator, list_call, scalar_builtin};
+use crate::arithmetic_abi::ArithmeticCall;
+use crate::builtins::{ScalarBuiltin, emit_boolean_operator};
 use crate::call_arguments::function_argument;
 use crate::callable_values::lower_callable_name;
 use crate::checked_values::scalar_operand;
@@ -20,20 +21,20 @@ use crate::frame::{
     Builder, drop_owned, external_call, forget_owned, literal, place_type, read_place, temporary, terminate_call,
     value_type,
 };
+use crate::frame_runtime::FrameRuntimeCall;
 use crate::generator_adapters::zip_generators;
 use crate::generators::generator_shape;
 use crate::hashed_collections::collection_contains;
 use crate::json_builtins::lower_model_json_builtin;
 use crate::list_methods::{
-    argument_place, argument_value, borrowed_list_argument, call_destination, lower_list_builtin, lower_list_helper,
-    shared_receiver_place,
+    argument_value, borrowed_list_argument, call_destination, lower_list_builtin, lower_list_helper,
 };
-use crate::list_values::{list_borrow, sequence_read_storage, value_operand};
+use crate::list_values::value_operand;
 use crate::lists::{list_element, list_shape, require_list_shape};
-use crate::newtype_hooks::{lower_newtype_constraint_validation, lower_newtype_hook_result};
-use crate::newtype_sums::{lower_newtype_sum_add, lower_newtype_sum_extract};
+use crate::newtype_hooks::{NewtypeExtract, lower_newtype_constraint_validation, lower_newtype_hook_result};
+use crate::newtype_sums::lower_newtype_sum_add;
 use crate::numerics::{float_conversion, integer_conversion};
-use crate::numerics::{has_sized_numeric, numeric_carrier, numeric_name};
+use crate::numerics::{has_sized_numeric, numeric_carrier};
 use crate::operand_borrows::{borrow_str_operand, borrow_text_operand, lower_text_helper};
 use crate::operators::{operand_type, scalar_operator_operand};
 use crate::options::carrier_layout;
@@ -44,10 +45,10 @@ use crate::sequence_builtins::{
     lower_truth_builtin, source_operand_type, text_argument,
 };
 use crate::slice_inputs::require_viewed_list_shape;
-use crate::strings::text_helper;
+use crate::strings::CheckedTextHelper;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::text_plan::{format_parts, owned_literal};
-use crate::tuple_iterators::{enumerated_element, zip_call, zip_shape};
+use crate::tuple_iterators::{zip_call, zip_shape};
 use crate::validation_errors::lower_validation_error;
 use incan_semantics_core::body_ir::Operand as SourceOperand;
 
@@ -55,15 +56,7 @@ use incan_semantics_core::body_ir::Operand as SourceOperand;
 pub fn validate_exact_float(builder: &mut Builder, target: &Place, span: &SourceSpan) {
     if place_type(&builder.locals, target) == PlanType::F32 {
         let operand = read_place(target.clone(), false, span);
-        external_call(
-            builder,
-            "incan_std_primitives::num::require_finite_f32",
-            vec![PlanType::F32],
-            PlanType::F32,
-            vec![operand],
-            target.clone(),
-            span,
-        );
+        FrameRuntimeCall::ValidateFloat.emit(builder, vec![operand], target.clone(), span);
     }
 }
 
@@ -100,14 +93,14 @@ pub fn lower_boolean_operator(
     destination: Place,
     left: &SourceOperand,
     right: &SourceOperand,
-    name: &str,
+    operation: ArithmeticCall,
     span: &SourceSpan,
 ) -> Result<(), String> {
     let operands = vec![
         scalar_operator_operand(builder, left, span)?,
         scalar_operator_operand(builder, right, span)?,
     ];
-    emit_boolean_operator(builder, destination, operands, name, span)
+    emit_boolean_operator(builder, destination, operands, operation, span)
 }
 
 /// Call the runtime's Python-semantics `//` or `%`, which handle negative operands and division by zero.
@@ -116,11 +109,15 @@ pub fn lower_numeric_helper(
     destination: Place,
     left: &SourceOperand,
     right: &SourceOperand,
-    operation: &str,
+    operation: ArithmeticCall,
     span: &SourceSpan,
 ) -> Result<(), String> {
     let ty = place_type(&builder.locals, &destination);
-    if has_sized_numeric(&ty) {
+    let sized = has_sized_numeric(&ty);
+    let declaration = operation
+        .declare(ty.clone(), span)
+        .ok_or("unsupported Body IR division or modulo type")?;
+    let arguments = if sized {
         let arguments = vec![
             scalar_operand(builder, left, span)?,
             scalar_operand(builder, right, span)?,
@@ -128,37 +125,17 @@ pub fn lower_numeric_helper(
         if value_type(builder, &arguments[0])? != ty || value_type(builder, &arguments[1])? != ty {
             return Err("unsupported Body IR mixed numeric division or modulo".into());
         }
-        external_call(
-            builder,
-            &format!("incan_native_runtime::{operation}_{}", numeric_name(&ty)),
-            vec![ty.clone(), ty.clone()],
-            ty,
-            arguments,
-            destination.clone(),
-            span,
-        );
-        validate_exact_float(builder, &destination, span);
-        return Ok(());
-    }
-    let suffix = match ty {
-        PlanType::Int => "i64",
-        PlanType::Float => "f64",
-        _ => return Err("unsupported Body IR division or modulo type".into()),
+        arguments
+    } else {
+        vec![
+            value_operand(builder, left, span)?,
+            value_operand(builder, right, span)?,
+        ]
     };
-    let path = format!("incan_std_primitives::num::{operation}_{suffix}");
-    let arguments = vec![
-        value_operand(builder, left, span)?,
-        value_operand(builder, right, span)?,
-    ];
-    external_call(
-        builder,
-        &path,
-        vec![ty.clone(), ty.clone()],
-        ty,
-        arguments,
-        destination,
-        span,
-    );
+    crate::frame::emit_declared_external(builder, declaration, arguments, destination.clone(), span);
+    if sized {
+        validate_exact_float(builder, &destination, span);
+    }
     Ok(())
 }
 
@@ -179,10 +156,10 @@ pub fn lower_builtin(
         if matches!(ty, PlanType::Parameter(..)) {
             return Err("open `abs` requires an explicit conversion or a declared trait for absolute value".into());
         }
-        if let Some((name, result)) = scalar_builtin(builtin, &ty) {
-            let output = call_destination(builder, destination, result.clone(), span)?;
-            let path = format!("incan_native_runtime::{name}");
-            external_call(builder, &path, vec![ty], result, vec![operand], output, span);
+        if let Some(scalar) = ScalarBuiltin::select(builtin, &ty) {
+            let declaration = scalar.declare(span);
+            let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
+            crate::frame::emit_declared_external(builder, declaration, vec![operand], output, span);
             return Ok(());
         }
     }
@@ -199,7 +176,7 @@ pub fn lower_builtin(
             lower_file_builtin(builder, builtin, arguments, destination, span)
         }
         BuiltinFnId::Zip => lower_zip_builtin(builder, arguments, destination, span),
-        BuiltinFnId::Enumerate => lower_enumerate_builtin(builder, arguments, destination, span),
+        BuiltinFnId::Enumerate => crate::enumeration::lower_enumerate_builtin(builder, arguments, destination, span),
         BuiltinFnId::Len => lower_list_builtin(builder, arguments, destination, span),
         BuiltinFnId::JsonStringify => lower_model_json_builtin(builder, arguments, destination, span),
         BuiltinFnId::Range => lower_range_builtin(builder, arguments, destination, span),
@@ -235,16 +212,7 @@ fn lower_print(
     if let Some(place) = destination {
         output = scalar_place(builder, place, span)?;
     }
-    let path = "incan_native_runtime::println_text";
-    external_call(
-        builder,
-        path,
-        vec![PlanType::String],
-        PlanType::Unit,
-        vec![read_place(text, true, span)],
-        output,
-        span,
-    );
+    FrameRuntimeCall::PrintLine.emit(builder, vec![read_place(text, true, span)], output, span);
     Ok(())
 }
 
@@ -335,16 +303,12 @@ fn lower_text_scalar_conversion(
     let text = display_operand(builder, value, span)?;
     let reference = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(text.clone()), span));
-    let (name, result) = if integer {
-        ("parse_int", PlanType::Int)
-    } else {
-        ("parse_float", PlanType::Float)
-    };
-    external_call(
+    let builtin = if integer { BuiltinFnId::Int } else { BuiltinFnId::Float };
+    let parse = ScalarBuiltin::select(builtin, &PlanType::StringRef)
+        .ok_or("checked numeric text conversion has no native parser")?;
+    crate::frame::emit_declared_external(
         builder,
-        &format!("incan_native_runtime::{name}"),
-        vec![PlanType::StringRef],
-        result,
+        parse.declare(span),
         vec![read_place(reference, false, span)],
         output.clone(),
         span,
@@ -427,21 +391,25 @@ pub fn clone_enum_reference(
         .get(table_position(index))
         .is_some_and(|declaration| !library_enum_item(declaration).is_empty());
     if index >= 0 && native {
-        let owned = PlanType::Enum(index, name.to_string());
-        let borrowed = PlanType::EnumRef(index, name.to_string());
-        let path = "core::clone::Clone::clone";
-        builder.externals.push(ExternalFunction {
-            path: path.to_string(),
-            type_arguments: vec![owned.clone()],
-            parameters: vec![borrowed],
-            return_type: owned.clone(),
-            span: span.clone(),
-        });
-        callee = CalleeKind::Instantiated(path.to_string(), vec![owned]);
+        let declaration = linked_enum_clone(index, name, span);
+        callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
+        builder.externals.push(declaration);
     }
     terminate_call(builder, callee, vec![reference], result.clone(), span);
     builder.owned.push(result.local);
     read_place(result, true, span)
+}
+
+/// Declare the concrete Clone implemented by the linked Rust enum's native item.
+pub(crate) fn linked_enum_clone(index: i64, name: &str, span: &SourceSpan) -> ExternalFunction {
+    let owned = PlanType::Enum(index, name.to_owned());
+    ExternalFunction {
+        path: "core::clone::Clone::clone".into(),
+        type_arguments: vec![owned.clone()],
+        parameters: vec![PlanType::EnumRef(index, name.to_owned())],
+        return_type: owned,
+        span: span.clone(),
+    }
 }
 
 /// Dispatch retained runtime helper identities and name unsupported variants without taking their value.
@@ -475,16 +443,19 @@ pub fn lower_runtime_helper(
         HelperOp::ListNotContains => return lower_list_helper(builder, true, arguments, destination, span),
         _ => {}
     }
-    if let Some((name, result)) = text_helper(helper) {
+    if let Some(selected) = CheckedTextHelper::for_operation(helper) {
         if let Some(operator) = text_helper_comparison(helper)
             && let [ArgumentElement::One(left), ArgumentElement::One(right)] = arguments
             && let Some(value) = crate::operators::compare_static_place(builder, operator, left, right, span)?
         {
-            let output = call_destination(builder, destination, result, span)?;
+            let output = call_destination(builder, destination, selected.result().clone(), span)?;
             builder.emit(plan_assign(output, RvalueKind::Use(value), span));
             return Ok(());
         }
-        return lower_text_helper(builder, name, result, arguments, destination, span);
+        return lower_text_helper(builder, selected, arguments, destination, span);
+    }
+    if let Some(extract) = NewtypeExtract::for_helper(helper) {
+        return lower_newtype_hook_result(builder, arguments, destination, extract, span);
     }
     match helper {
         HelperOp::RangeValidate => {
@@ -493,25 +464,13 @@ pub fn lower_runtime_helper(
             }
             let output = temporary(builder, PlanType::Unit, span);
             let operands = fixed_arguments(builder, arguments, span)?;
-            let int_triple = vec![PlanType::Int, PlanType::Int, PlanType::Int];
-            external_call(
-                builder,
-                "incan_native_runtime::validate_range",
-                int_triple,
-                PlanType::Unit,
-                operands,
-                output,
-                span,
-            );
+            FrameRuntimeCall::ValidateRange.emit(builder, operands, output, span);
             Ok(())
         }
         HelperOp::NewtypeConstraintValidate => {
             lower_newtype_constraint_validation(builder, arguments, destination, span)
         }
-        HelperOp::NewtypeHookExtract => lower_newtype_hook_result(builder, arguments, destination, false, span),
-        HelperOp::NewtypeFieldHookExtract => lower_newtype_hook_result(builder, arguments, destination, true, span),
         HelperOp::NewtypeSumAdd => lower_newtype_sum_add(builder, arguments, destination, span),
-        HelperOp::NewtypeSumExtract => lower_newtype_sum_extract(builder, arguments, destination, span),
         HelperOp::ValidationErrorNew => lower_validation_error(builder, arguments, destination, false, span),
         HelperOp::ValidationErrorWithCode => lower_validation_error(builder, arguments, destination, true, span),
         _ => Err(format!("unsupported Body IR Helper {helper:?}")),
@@ -520,16 +479,8 @@ pub fn lower_runtime_helper(
 
 /// Read the comparison kind of a checked text helper without relying on its native symbol spelling.
 fn text_helper_comparison(helper: HelperOp) -> Option<incan_semantics_core::body_ir::BinOp> {
-    use incan_semantics_core::body_ir::BinOp;
-    Some(match helper {
-        HelperOp::StrEq => BinOp::Eq,
-        HelperOp::StrNe => BinOp::Ne,
-        HelperOp::StrLt => BinOp::Lt,
-        HelperOp::StrLe => BinOp::Le,
-        HelperOp::StrGt => BinOp::Gt,
-        HelperOp::StrGe => BinOp::Ge,
-        _ => return None,
-    })
+    internal_models_native::namespace_nominal_records::CheckedComparison::from_text_helper(helper)
+        .map(internal_models_native::namespace_nominal_records::CheckedComparison::operator)
 }
 
 /// Raise the checked value error with its borrowed message; the call never returns.
@@ -550,17 +501,31 @@ fn lower_raise_value_error(
     };
     let operands = vec![borrow_str_operand(builder, message, span)?];
     let output = temporary(builder, PlanType::Never, span);
-    external_call(
-        builder,
-        "incan_std_primitives::errors::raise_value_error",
-        vec![PlanType::StrRef],
-        PlanType::Never,
-        operands,
-        output,
-        span,
-    );
+    crate::frame::emit_declared_external(builder, value_error_declaration(span), operands, output, span);
     builder.finish(TerminatorKind::Unreachable, span);
     Ok(())
+}
+
+/// Select the canonical Rust entry for the checked ValueError helper.
+pub(crate) const fn value_error_path() -> [&'static str; 3] {
+    use incan_lang::lang::stdlib::{INCAN_STD_ERRORS_MODULE, facets};
+
+    [
+        facets::PRIMITIVES,
+        INCAN_STD_ERRORS_MODULE,
+        HelperOp::RaiseValueError.as_str(),
+    ]
+}
+
+/// Declare the canonical diverging error ABI shared by checked preparation and emission.
+pub(crate) fn value_error_declaration(span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: value_error_path().join("::"),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::StrRef],
+        return_type: PlanType::Never,
+        span: span.clone(),
+    }
 }
 
 /// Read already ordered positional elements, refusing spreading by name.
@@ -592,36 +557,11 @@ fn lower_extrema_builtin(
     }
     let source_type = argument_type(builder, arguments, 0, span)?;
     let (leaf, depth) = require_viewed_list_shape(&source_type, "unsupported Body IR extrema builtin type")?;
-    if depth != 1 {
-        return Err("unsupported Body IR nested extrema list".into());
-    }
-    let (suffix, result) = match leaf {
-        ListLeaf::Int => ("int", PlanType::Int),
-        ListLeaf::Float => ("float", PlanType::Float),
-        ListLeaf::Bool => ("bool", PlanType::Bool),
-        ListLeaf::Str => ("text", PlanType::String),
-        _ => return Err("unsupported Body IR extrema list element".into()),
-    };
-    let name = if builtin == BuiltinFnId::Max {
-        "maximum"
-    } else {
-        "minimum"
-    };
+    let declaration = crate::sequence_builtins::sequence_builtin_declaration(builtin, leaf, depth, span)?;
+    let result = declaration.return_type.clone();
     let output = call_destination(builder, destination, result.clone(), span)?;
     let reference = borrowed_list_argument(builder, arguments, 0, false, span)?;
-    let local = output.local;
-    external_call(
-        builder,
-        &format!("incan_native_runtime::{name}_{suffix}"),
-        vec![PlanType::ListRef(leaf, depth)],
-        result.clone(),
-        vec![reference],
-        output,
-        span,
-    );
-    if result == PlanType::String {
-        builder.owned.push(local);
-    }
+    crate::frame::emit_declared_external(builder, declaration, vec![reference], output, span);
     Ok(())
 }
 
@@ -756,100 +696,6 @@ fn lower_zip_builtin(
     Ok(())
 }
 
-/// Materialize the checked builtin's zero-based tuple list from admitted list or text inputs.
-fn lower_enumerate_builtin(
-    builder: &mut Builder,
-    arguments: &[ArgumentElement],
-    destination: &Option<SourcePlace>,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    if arguments.len() != 1 {
-        return Err("invalid Body IR enumerate arity".into());
-    }
-    let source_type = argument_type(builder, arguments, 0, span)?;
-    let text_source = matches!(
-        source_type,
-        PlanType::String | PlanType::StringRef | PlanType::FrozenStr
-    );
-    let byte_source = source_type == PlanType::FrozenBytes
-        || matches!(
-            &source_type,
-            PlanType::List(ListLeaf::U8, 1)
-                | PlanType::ListRef(ListLeaf::U8, 1)
-                | PlanType::ListMutRef(ListLeaf::U8, 1)
-        );
-    let element_type = if text_source {
-        PlanType::String
-    } else if byte_source {
-        PlanType::Int
-    } else {
-        let (leaf, depth) =
-            require_viewed_list_shape(&source_type, "unsupported Body IR enumerate non-list or text source")?;
-        list_element(&leaf, depth)
-    };
-    let element = enumerated_element(&element_type)?;
-    let result = PlanType::List(ListLeaf::Tuple(vec![TupleElement::Int, element]), 1);
-    let output = call_destination(builder, destination, result.clone(), span)?;
-    if place_type(&builder.locals, &output) != result {
-        return Err("unsupported Body IR enumerate checked destination".into());
-    }
-    drop_owned(builder, output.local, span);
-    let local = output.local;
-    if text_source {
-        let reference = text_argument(builder, arguments, 0, span)?;
-        let path = "incan_native_runtime::enumerate_text";
-        external_call(
-            builder,
-            path,
-            vec![PlanType::StringRef],
-            result,
-            vec![reference],
-            output,
-            span,
-        );
-        builder.owned.push(local);
-        return Ok(());
-    }
-    if byte_source {
-        let reference = enumerated_byte_argument(builder, arguments, &source_type, span)?;
-        let path = "incan_native_runtime::enumerate_bytes";
-        let parameters = vec![PlanType::ListRef(ListLeaf::U8, 1)];
-        external_call(builder, path, parameters, result, vec![reference], output, span);
-        builder.owned.push(local);
-        return Ok(());
-    }
-    let receiver = shared_receiver_place(builder, arguments, 0, span)?;
-    let (leaf, depth) = require_viewed_list_shape(&source_type, "unsupported Body IR enumerate source layout")?;
-    let reference = list_borrow(builder, receiver, false, span)?;
-    let parameters = vec![PlanType::ListRef(leaf, depth)];
-    list_call(
-        builder,
-        "enumerate_list",
-        element_type,
-        parameters,
-        result,
-        vec![reference],
-        output,
-        span,
-    );
-    Ok(())
-}
-
-/// Borrow owned byte storage or a literal, materializing only a frozen wrapper's immutable bytes.
-fn enumerated_byte_argument(
-    builder: &mut Builder,
-    arguments: &[ArgumentElement],
-    ty: &PlanType,
-    span: &SourceSpan,
-) -> Result<Operand, String> {
-    if *ty != PlanType::FrozenBytes {
-        return borrowed_list_argument(builder, arguments, 0, false, span);
-    }
-    let source = argument_place(builder, arguments, 0, span)?;
-    let snapshot = sequence_read_storage(builder, source, span)?;
-    list_borrow(builder, snapshot, false, span)
-}
-
 /// Construct a checked builtin `range` value as legacy's lazy integer range, rejecting a zero step now.
 ///
 /// The checker types the call as a list, but legacy never materializes one: the value is a native range that only
@@ -876,18 +722,10 @@ fn lower_range_builtin(
     if place_type(&builder.locals, &output) != list {
         return Err("unsupported Body IR builtin range destination type".into());
     }
-    let result = PlanType::Generator(ListLeaf::Int, 0);
-    builder.locals[table_position(output.local)].ty = result.clone();
+    let declaration = FrameRuntimeCall::ConstructRange.declare(span);
+    builder.locals[table_position(output.local)].ty = declaration.return_type.clone();
     let local = output.local;
-    external_call(
-        builder,
-        "incan_native_runtime::range_generator",
-        vec![PlanType::Int, PlanType::Int, PlanType::Int],
-        result,
-        bounds,
-        output,
-        span,
-    );
+    crate::frame::emit_declared_external(builder, declaration, bounds, output, span);
     builder.owned.push(local);
     Ok(())
 }

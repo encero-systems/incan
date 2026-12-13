@@ -2,8 +2,8 @@
 
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
 use incan_mir_plan_native::{
-    Carrier, Constant, FieldProjection, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind,
-    SourceSpan, TerminatorKind, TupleElement, assign as plan_assign, carrier_position, place as plan_place,
+    Carrier, Constant, EnumDeclaration, FieldProjection, ListLeaf, Operand, OperandKind, Place, PlanType, Projection,
+    RvalueKind, SourceSpan, TerminatorKind, TupleElement, assign as plan_assign, carrier_position, place as plan_place,
     tuple_element_type,
 };
 use incan_semantics_core::body_ir::{Operand as SourceOperand, OwnershipFact, Pattern};
@@ -12,7 +12,6 @@ use incan_semantics_core::{IncanType, SemanticSourceTargetKind};
 use crate::builtin_calls::{clone_enum_reference, clone_model_reference, coerce_numeric_operand};
 use crate::callable_calls::carrier_callable_operand;
 use crate::callable_values::owned_callable_value;
-use crate::calls::instantiated_external_call;
 use crate::checked_values::{clone_nominal_operand, reference_read_fact, scalar_place};
 use crate::closures::function_assignment;
 use crate::compiler_record_adapters::semantic_key_matches_native;
@@ -25,6 +24,7 @@ use crate::frame::{
 };
 use crate::frozen_plan::frozen_bytes_literal;
 use crate::generators::generator_shape;
+use crate::helper_sites::HelperSite;
 use crate::layout_types::shared_receiver_type;
 use crate::layout_types::{native_alias_boundary, native_source_type};
 use crate::list_values::{cloned_list, sequence_read_storage};
@@ -126,15 +126,11 @@ pub fn boundary_plan_operand(
     }
     if source == PlanType::StaticBytes && *target == PlanType::List(ListLeaf::U8, 1) {
         let output = temporary(builder, target.clone(), span);
-        instantiated_external_call(
+        crate::calls::emit_instantiated_external(
             builder,
-            "incan_native_runtime::own_static_bytes",
-            vec![source.clone()],
-            vec![source],
-            target.clone(),
+            crate::frozen_plan::own_static_bytes_declaration(span),
             vec![value],
             output.clone(),
-            span,
         )?;
         builder.owned.push(output.local);
         return Ok(read_place(output, true, span));
@@ -200,7 +196,7 @@ pub fn boundary_plan_operand(
         }
         _ => {}
     }
-    if converted_carrier(builder, &source, target) {
+    if converts_carrier(&source, target, &builder.intrinsics) {
         return converted_carrier_operand(builder, value, &source, target, span);
     }
     match target {
@@ -302,14 +298,7 @@ fn owned_union_member(
     target: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let PlanType::Enum(owner, _) = target else {
-        return Ok(value);
-    };
-    let declared = builder
-        .intrinsics
-        .get(table_position(carrier_position(*owner)))
-        .is_some_and(|declaration| declaration.carrier == Carrier::Declared);
-    if !declared {
+    if crate::frame_boundary_payloads::declared_union(target, &builder.intrinsics).is_none() {
         return Ok(value);
     }
     match value_type(builder, &value)? {
@@ -347,28 +336,43 @@ pub(crate) fn copied_native_scalar_referent(
 
 /// Whether checked Option/Result payload carriers convert without changing the active variant; exact Option payloads
 /// stay on the wrapping boundary.
-fn converted_carrier(builder: &Builder, source: &PlanType, target: &PlanType) -> bool {
+pub(crate) fn converts_carrier(source: &PlanType, target: &PlanType, intrinsics: &[EnumDeclaration]) -> bool {
+    carrier_conversion_layouts(source, target, intrinsics).is_some()
+}
+
+/// Lend both variant layouts when the checked boundary preserves the carrier and converts its payloads.
+pub(crate) fn carrier_conversion_layouts<'a>(
+    source: &PlanType,
+    target: &PlanType,
+    intrinsics: &'a [EnumDeclaration],
+) -> Option<[&'a EnumDeclaration; 2]> {
     if source == target {
-        return false;
+        return None;
     }
     let (PlanType::Enum(source_owner, _), PlanType::Enum(target_owner, _)) = (source, target) else {
-        return false;
+        return None;
     };
-    let enums = plan_index(builder.enums().len());
-    if *source_owner < enums || *target_owner < enums {
-        return false;
-    }
-    let before = &builder.intrinsics[table_position(carrier_position(*source_owner))];
-    let after = &builder.intrinsics[table_position(carrier_position(*target_owner))];
+    let [Some(before), Some(after)] = [source_owner, target_owner].map(|owner| {
+        incan_mir_plan_native::is_carrier_index(*owner)
+            .then(|| table_position(carrier_position(*owner)))
+            .and_then(|position| intrinsics.get(position))
+    }) else {
+        return None;
+    };
     if before.carrier == Carrier::Declared || before.carrier != after.carrier {
-        return false;
+        return None;
     }
     // An existing optional payload lifts as a whole, including None inside Some(None).
-    !(after.carrier == Carrier::Option && after.variants[1].fields.len() == 1 && after.variants[1].fields[0] == *source)
+    let wraps_source = after.carrier == Carrier::Option
+        && after
+            .variants
+            .get(1)
+            .is_some_and(|variant| variant.fields.as_slice() == std::slice::from_ref(source));
+    (!wraps_source).then_some([before, after])
 }
 
 /// Convert checked Option/Result payload carriers without changing the active variant or duplicating owners; exact
-/// Option payloads stay on the wrapping boundary. `converted_carrier` has already selected the conversion.
+/// Option payloads stay on the wrapping boundary. `converts_carrier` has already selected the conversion.
 fn converted_carrier_operand(
     builder: &mut Builder,
     value: Operand,
@@ -404,12 +408,11 @@ fn converted_carrier_operand(
             // A carrier held in another carrier's payload is read through that payload, never as the outer carrier.
             let payload =
                 variant_payload_place(&source, plan_index(slot), plan_index(index), payload_type.clone(), span)?;
-            fields.push(boundary_plan_operand(
-                builder,
-                read_place(payload, true, span),
-                &to[index],
-                span,
-            )?);
+            fields.push(builder.at_helper_site(HelperSite::Variant(slot), |builder| {
+                builder.at_helper_site(HelperSite::Input(index), |builder| {
+                    boundary_plan_operand(builder, read_place(payload, true, span), &to[index], span)
+                })
+            })?);
         }
         assign_carrier(builder, output.clone(), *target_owner, plan_index(slot), fields, span);
         builder.finish(TerminatorKind::Goto(joined), span);
@@ -456,9 +459,11 @@ fn converted_tuple_operand(
         }
     };
     let mut fields = Vec::with_capacity(to.len());
-    for (field, element) in tuple_fields(&tuple, &source, span)?.into_iter().zip(to) {
+    for (slot, (field, element)) in tuple_fields(&tuple, &source, span)?.into_iter().zip(to).enumerate() {
         let read = read_place(field, moved, span);
-        fields.push(element_plan_operand(builder, read, &tuple_element_type(element), span)?);
+        fields.push(builder.at_helper_site(HelperSite::Input(slot), |builder| {
+            element_plan_operand(builder, read, &tuple_element_type(element), span)
+        })?);
     }
     let output = temporary(builder, target.clone(), span);
     let operation = RvalueKind::Tuple(fields);

@@ -260,17 +260,16 @@ impl TypeChecker {
                 self.symbol_kind_from_api_declaration(artifact.manifest.contract_metadata.api.as_ref(), declaration)
             })
         }?;
-        if let Some((_, module)) = artifact
-            .manifest
-            .contract_metadata
-            .identity_graph
-            .declaration_source_path(&canonical)
-            .and_then(|path| path.split_last())
-            && let Some(record) = self.prepared_install_record(&entry.key)
-        {
-            let scope = self.recorded_declaration_scope(&entry.key, &record, module);
-            self.remap_symbol_kind_with_import_aliases(&mut kind, &scope);
+        let record = self.prepared_install_record(&entry.key)?;
+        let source_path = record.identity_graph.declaration_source_path(&canonical)?;
+        let (_, module) = source_path.split_last()?;
+        let mut scope = self.recorded_declaration_scope(&entry.key, &record, module);
+        for root in self.prepared_canonical_type_remapping(&entry.key, &record).iter() {
+            scope
+                .entry(root.public_name.clone())
+                .or_insert_with(|| root.canonical_name.clone());
         }
+        self.remap_symbol_kind_with_import_aliases(&mut kind, &scope);
         Some(kind)
     }
 

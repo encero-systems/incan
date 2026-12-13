@@ -18,7 +18,7 @@ pub(crate) use storage::SignatureLayouts;
 pub(crate) type SignatureLoans = Vec<Vec<String>>;
 
 /// A checked binder occurrence in a signature, including one hidden by a linked Rust alias.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SignatureLoan {
     slot: i64,
     path: Vec<i64>,
@@ -49,7 +49,7 @@ pub(crate) fn plan_signature_loans<'a>(
 
 /// Both representations of a specialized method's signature. Local layout lifetimes go into its AST, and linked
 /// aliases retain checked type-argument paths for rustc's native signature query.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct NominalSignature {
     pub lifetimes: SignatureLoans,
     pub linked: Vec<SignatureLoan>,
@@ -57,7 +57,7 @@ pub(crate) struct NominalSignature {
 
 /// A checked method and its concrete receiver. A resumed dependency supplies the same declaration and receiver
 /// even when its native symbol is named relative to a different project context.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct NominalSignatureKey {
     declaration: CanonicalSymbolId,
     receiver: IncanType,

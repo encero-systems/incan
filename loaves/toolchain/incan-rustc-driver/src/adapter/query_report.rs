@@ -41,9 +41,14 @@ pub(super) fn write(tcx: TyCtxt<'_>, plan: &PlanReader) -> std::io::Result<()> {
     let mut rows = Vec::new();
     for item in tcx.hir_crate_items(()).free_items() {
         let def = item.owner_id.def_id;
-        if let Some(name) = plan.function_name_at(tcx, def) {
-            for kind in [DepKind::fn_sig, DepKind::mir_built, DepKind::optimized_mir] {
-                rows.push(row(tcx, def.to_def_id(), kind, name.as_str()));
+        if let Some((_, function)) = plan.function_at(tcx, def) {
+            for kind in [
+                DepKind::fn_sig,
+                DepKind::mir_built,
+                DepKind::mir_drops_elaborated_and_const_checked,
+                DepKind::optimized_mir,
+            ] {
+                rows.push(row(tcx, def.to_def_id(), kind, &function.name));
             }
         } else if tcx.def_kind(def) == DefKind::TyAlias && tcx.parent(def.to_def_id()).is_crate_root() {
             let name = tcx.item_name(def.to_def_id());
