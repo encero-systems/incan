@@ -864,6 +864,7 @@ project/storage/typed_db_projections
 project/storage/typed_db_reopen
 project/storage/typed_db_sequences
 project/storage/typed_db_transactions
+project/storage/typed_float_cells_preserve_width_and_bits
 project/units/bakery_concurrent_builds_bake_once
 project/units/bakery_shared_dependency_compiles_once
 project/units/minimal_program

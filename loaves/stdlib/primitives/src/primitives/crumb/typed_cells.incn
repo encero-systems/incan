@@ -17,8 +17,10 @@ from crate.primitives.crumb.framing import frame
 from crate.primitives.crumb.identity import closed_selector
 from crate.primitives.crumb.ordering import compare, order_values
 from crate.primitives.crumb.reference_fields import ReferenceField, ReferenceInventory, ReferenceKind
-from crate.primitives.crumb.scalar_cells import integer_cell, decimal_native_cell, scalar_cell
-from crate.primitives.crumb.scalar_read import typed_integer, typed_boolean, typed_text, typed_bytes, typed_decimal
+from crate.primitives.crumb.scalar_cells import integer_cell, decimal_native_cell, scalar_cell, typed_float_cell
+from crate.primitives.crumb.scalar_read import (
+    typed_boolean, typed_bytes, typed_decimal, typed_float, typed_integer, typed_text,
+)
 from crate.primitives.crumb.typed_schema import (
     FieldPlans, RowCompatibility, describe_field, nominal_key, prepare_fields, prepare_variant,
 )
@@ -215,8 +217,14 @@ pub class TypedCellWriter with Walker[CrumbError]:
         return Err(CrumbError.invalid_input("typed unsigned integer kind"))
 
     def float(mut self, value: f64) -> Result[None, CrumbError]:
-        """Refuse until the protocol exposes the declared float width alongside its widened value."""
-        return Err(CrumbError.invalid_input("typed float width unavailable"))
+        """Write the canonical float at the width already admitted for this cell."""
+        match self.node:
+            TypeNode.Scalar(kind) =>
+                if let Some(width) = kind.float_width():
+                    self.result = Some(typed_float_cell(value, width, self.budget)?)
+                    return Ok(None)
+            _ => pass
+        return Err(CrumbError.invalid_input("typed float kind"))
 
     def decimal(mut self, value: DecimalValue) -> Result[None, CrumbError]:
         """Encode one exact native decimal under the description's declared precision and scale."""
@@ -604,8 +612,10 @@ pub class TypedCellSource with Source[CrumbError]:
         return Err(CrumbError.invalid_input("typed unsigned integer"))
 
     def float(mut self) -> Result[f64, CrumbError]:
-        """Refuse until the protocol retains the exact float width needed by Crumb."""
-        return Err(CrumbError.invalid_input("typed float width unavailable"))
+        """Read a canonical float from the width admitted for this cell."""
+        match self.node:
+            TypeNode.Scalar(kind) => return typed_float(kind, self.view, self.origin, self.budget).map_err(as_crumb)
+            _ => return Err(CrumbError.invalid_input("typed float"))
 
     def decimal(mut self) -> Result[DecimalValue, CrumbError]:
         """Read one exact decimal into RFC 173's native carrier."""
