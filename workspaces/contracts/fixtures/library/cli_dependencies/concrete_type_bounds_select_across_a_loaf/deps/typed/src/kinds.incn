@@ -1,0 +1,7 @@
+"""Types that select overloads by their declarations."""
+
+pub model Schema:
+    pub name: str
+
+
+pub type UserId = newtype int
