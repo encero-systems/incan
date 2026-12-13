@@ -150,10 +150,7 @@ impl Builder<'_> {
             })
             && conditional_result(result))
         .then(|| result.clone());
-        let closed_source_result = matches!(call.kind, InputCallKind::Ordinary | InputCallKind::Explicit)
-            && contract.is_none_or(|contract| contract.result_source.is_none())
-            && !self.checker.type_holds_borrow(result)
-            && !self.checker.type_holds_source_storage_loan(result);
+        let closed_source_result = self.closed_source_call_result(call, contract, result);
         if !has_view
             && native_dependencies.is_none()
             && !native_independent_result
@@ -187,6 +184,20 @@ impl Builder<'_> {
                 && native_dependencies.is_none()
                 && call.generic_result_source.is_none(),
         })
+    }
+
+    /// Check the selected source contract for a result that carries no checked input relation or storage loan.
+    pub(super) fn closed_source_call_result(
+        &self,
+        call: &InputCall,
+        contract: Option<&crate::ownership_metadata::CheckedOwnershipContract>,
+        result: &ResolvedType,
+    ) -> bool {
+        matches!(call.kind, InputCallKind::Ordinary | InputCallKind::Explicit)
+            && call.generic_result_source.is_none()
+            && contract.is_none_or(|contract| contract.result_source.is_none())
+            && !self.checker.type_holds_borrow(result)
+            && !self.checker.type_holds_source_storage_loan(result)
     }
 
     /// Opaque values can carry their input's stored dependencies. Invocation-only loans do not carry into
