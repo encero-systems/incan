@@ -1,0 +1,15 @@
+# behavior: annotation and return mismatches name a transparent alias the way the program spells it, as argument mismatches already do (#1033; RFC 107)
+# expect-stderr-contains:
+#   Return type mismatch: expected 'Type[Count]', found 'Type[Str]'
+#   Assignment to 'token' has type mismatch: expected 'Type[Count]', found 'Type[Str]'
+# expect-exit: 1
+
+type Count = int
+
+
+def give() -> Type[Count]:
+    return str
+
+
+def main() -> None:
+    token: Type[Count] = str
