@@ -68,6 +68,7 @@ pub def prepare_mixed_rust(unit: UnitDescription, toolchain: Toolchain) -> Resul
 
 pub def mixed_rust_arguments(
     unit: UnitDescription, output: Path, graph: Option[Path] = None, incan_graph: Option[Path] = None,
+    analysis_only: bool = false,
 ) -> Result[list[str], str]:
     """Pass the selected Rust role and the private dependency output path to the shared compiler session."""
     if let Some(selected) = unit.mixed_rust:
@@ -83,6 +84,7 @@ pub def mixed_rust_arguments(
         }
         if let Some(path) = graph:
             fields["graph"] = JsonValue.string(path.0)
+        if analysis_only or graph is not None:
             fields["analysis_only"] = JsonValue.bool(true)
         if let Some(path) = incan_graph:
             fields["incan_graph"] = JsonValue.string(path.0)
