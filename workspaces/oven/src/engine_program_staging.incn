@@ -25,6 +25,7 @@ from compiler_runtime_requirements import (
     RUNTIME_REQUIREMENTS, RUNTIME_REQUIREMENTS_REPORT, runtime_requirements_key, stage_runtime_recipe,
 )
 from compiler_source_projection import SourceProjection
+from compiler_signature_documentation import SIGNATURE_DOCUMENTATION_FILE, SignatureDocSelection, retained_documentation_page
 from engine_native_results import stored_program, unit_record
 from engine_overlay import is_editor_view
 from engine_program_records import NativeUnit, program_key, program_view, selected_program_handle
@@ -163,6 +164,8 @@ pub def select_program_records(
     if graph.generation > 0:
         selected_bodies.append(reopen_selection(graph, origin)?)
     selected_bodies.extend(namespaces.pages)
+    if let Some(documentation) = retained_documentation_page(graph, origin, namespaces.complete)?:
+        selected_bodies.append(SelectedBodyPage(key=SIGNATURE_DOCUMENTATION_FILE, value=documentation))
     checker_page_count = len(selected_bodies)
     selecting = begin_work()
     scalar_plans = select_plan_inventory_except(graph, origin, invalid_plans, plan_modules.outputs, cutoff=cutoff,
@@ -212,6 +215,7 @@ pub def stage_program_bodies(
     projected: Borrowed[PreparedSourceInputs], mut captured_sources: Dict[str, SourceProjection], cutoff: EditCutoff,
     selected: Borrowed[SelectedProgramRecords], body_output: Path, records: Path, plan_report: Path,
     completed_plan_events: Option[CompletedPlanEvents], provider_shapes: ProviderCallShapeSelection,
+    documents: SignatureDocSelection,
 ) -> Result[tuple[PreparedCompiledBodies, CheckerRecordCounts, int], str]:
     """Stage this activation's checked products and any Plan products in the request transaction."""
     let ready: Borrowed[UnitDescription] = request.unit
@@ -265,6 +269,7 @@ pub def stage_program_bodies(
         completed_plan_events=completed_plan_events,
         report_roots=produced.native_bakes == 1 and request.report_lowering, provider_shapes=provider_shapes,
         ranked_methods=produced.ranked_methods, ranked_rust_witnesses=produced.ranked_rust_witnesses,
+        documentation=documents,
     )?
     return Ok((bodies, checker_counts, plan_module_reuses))
 

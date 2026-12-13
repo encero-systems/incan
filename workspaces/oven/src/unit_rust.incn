@@ -30,6 +30,9 @@ from bakery import (
 from bakery_records import Fact
 from bakery_registration import Registration
 from unit_registration import registration_label
+from compiler_signature_documentation import (
+    SIGNATURE_DOCUMENTATION_FILE, SignatureDocSelection, read_signature_documentation,
+)
 from features import FeatureRequest
 from json_fields import array, strings
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose, unique
@@ -248,13 +251,16 @@ def select_library(
 ) -> Result[PreparedUnitCompletion, str]:
     """Find or seal a complete fact. The producer claim ends before the caller publishes a view."""
     label = f"unit {library.package} library"
+    documents = SignatureDocSelection()
     if let Some(fact) = find(store, identity)?:
-        trace(f"{label}: reused")
-        return retained_library(library, toolchain, store, fact, warnings)
+        if documents.matches_fact(library, store, fact)?:
+            trace(f"{label}: reused")
+            return retained_library(library, toolchain, store, fact, warnings)
     held = claim(store, identity)?
     if let Some(fact) = find(store, identity)?:
-        trace(f"{label}: reused (built meanwhile by another command)")
-        return retained_library(library, toolchain, store, fact, warnings)
+        if documents.matches_fact(library, store, fact)?:
+            trace(f"{label}: reused (built meanwhile by another command)")
+            return retained_library(library, toolchain, store, fact, warnings)
     directory = output.parent()
     # 3. A failed compilation publishes nothing.
     staged = staging(store, identity, prior_size(store, unit_name(library)))?
@@ -291,6 +297,9 @@ def select_library(
     if compiled.code != 0:
         _ = staged.remove_tree()
         return Ok(compiled)
+    if not documents.matches(library, read_signature_documentation(staged.joinpath(SIGNATURE_DOCUMENTATION_FILE))?)?:
+        _ = staged.remove_tree()
+        return Err("published signature documentation changed while the library producer ran")
     # 4. Publication can add an indexed Rust ABI cache, and the new manifest decides whether a vocabulary worker
     #    belongs to the completed set; a partial set is never sealed.
     artifacts = published_artifact_files(staged, library.package)?
