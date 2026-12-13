@@ -117,7 +117,7 @@ New record values use full encoded-content sharing. Equal bytes can have one phy
 | `View.history(self) -> Result[HistoryReport, DbError]` | Report the view's policy, availability and leases on released revisions. |
 | `Store.compact(self, working_bytes: int = 67108864) -> Result[CompactionReport, DbError]` | Rewrite current selections, preserve values and tombstones, and reclaim layouts outside available history and live leases. A frame exceeding the working budget returns `db.busy`. |
 
-`HistoryPolicy` has `expire_after: Option[std.datetime.runtime.Duration] = Some(Duration.days(1))` and `keep_last: int = 0`. A superseded revision is readable while its age since replacement is below `expire_after` or it is among the `keep_last` most recently superseded revisions. Age uses the host's system clock, including across restarts. `expire_after=None` keeps revisions regardless of age. The current revision is always readable. Disk views default to `HistoryPolicy()`. Memory views default to `HistoryPolicy(expire_after=Some(Duration.seconds(0)))`. A fork uses the store's default.
+`HistoryPolicy` has `expire_after: Option[std.datetime.runtime.Duration] = Some(Duration.days(1))` and `keep_last: int = 0`. A superseded revision is readable while its age since replacement is below `expire_after` or it is among the `keep_last` most recently superseded revisions. Age uses monotonic elapsed time. A disk store carries its checkpoint across process restarts and resumes from the saved age after a host reboot. `expire_after=None` keeps revisions regardless of age. The current revision is always readable. Disk views default to `HistoryPolicy()`. Memory views default to `HistoryPolicy(expire_after=Some(Duration.seconds(0)))`. A fork uses the store's default.
 
 An ordinary write processes up to 128 release-queue entries. An entry covers an immutable view selection, an index page, or a physical layout file. A file remains allocated while any retained page reaches it. The release queue survives a process exit.
 
@@ -171,7 +171,7 @@ The methods below use `T with (Reconstruct, Walk)`.
 | --- | --- |
 | `Snapshot.retention[T](self, family: Family[T]) -> Result[RecordRetention, DbError]` | Read the default age for the selected family's subsequent writes. |
 
-`RecordRetention(expire_after: Option[Duration] = None)` defaults to unlimited retention. A successful write assigns its override or the selected family default to the new revision. The deadline is relative to publication. A policy change applies to subsequent writes. A later write replaces the record's previous schedule. Ages must be below 1,000,000,000 seconds and the absolute nanosecond deadline must fit in an `int`.
+`RecordRetention(expire_after: Option[Duration] = None)` defaults to unlimited retention. A successful write assigns its override or the selected family default to the new revision. The deadline uses the same elapsed clock as history. A policy change applies to subsequent writes. A later write replaces the record's previous schedule. Ages must be below 1,000,000,000 seconds and the elapsed nanosecond deadline must fit in an `int`.
 
 Each commit processes up to 32 earliest scheduled deadlines. A due row receives a tombstone in the same commit unless that transaction replaces or deletes the row. The `expired` field is true on its `Tombstone` and the resulting `ChangeEvent`. Retained snapshots still read the earlier revision. An idle database or a backlog may leave a due row visible until a later write publishes its expiry.
 

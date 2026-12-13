@@ -13,6 +13,8 @@ from std import db
 from std.environ import args
 from std.datetime.runtime import Duration
 from std.fs import Path
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
 
 
 pub model Entry:
@@ -24,6 +26,8 @@ def main() -> Result[None, str]:
     arguments = args().map_err((error) => error.message())?
     if len(arguments) == 4 and arguments[2] == "concurrent":
         return publish_concurrently(arguments[1], arguments[3])
+    if len(arguments) == 4 and arguments[2].startswith("clock-"):
+        return reopen_clock_case(arguments[1], arguments[3], arguments[2] == "clock-due")
     if len(arguments) == 3:
         if arguments[2] == "compact":
             store = db.open(Path(arguments[1])).acquire().map_err(db_error)?
@@ -36,6 +40,7 @@ def main() -> Result[None, str]:
     check_interrupted_compaction()?
     check_incremental_reclamation()?
     check_partial_segment()?
+    check_restarted_clock()?
     check_retention().map_err(db_error)?
     check_current_only(db.memory()).map_err(db_error)?
     temporary = db.spooled(0).map_err(db_error)?
@@ -211,6 +216,76 @@ def metadata_segment(path: Path) -> Result[Path, str]:
     match selected:
         Some(found) => return Ok(found)
         None => return Err("the scheduled batch did not produce its expected source segment")
+
+
+def check_restarted_clock() -> Result[None, str]:
+    """
+    Age survives process restart, and an unrelated clock origin gives no credit for its reading.
+
+    1. Publish one finite record and retain a superseded view revision.
+    2. Reopen with clock checkpoints from higher and lower tick values on other boots.
+    3. Reopen with proven elapsed age over both limits and publish the record's expiry.
+    """
+    # 1. Both policies leave one hour of allowance at the later publication.
+    path = Path("restart-clock")
+    database = db.open(path)
+    store = database.acquire().map_err(db_error)?
+    view = store.view("home").map_err(db_error)?
+    policy = db.HistoryPolicy(expire_after=Some(Duration.hours(1)))
+    view.set_history(policy).map_err(db_error)?
+    family = store.family[Entry]("entries").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    record = writer.insert(family, Entry(value=7), expire_after=Some(Duration.hours(1))).map_err(db_error)?
+    _ = writer.insert(family, Entry(value=8)).map_err(db_error)?
+    # 2. The checkpoint models separate boot origins and shifts on either side of the running clock.
+    checkpoint = path.joinpath("AGE_CLOCK")
+    force_clock(checkpoint, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", 8000000000, 0)?
+    run_clock_child(path, record.identity(), "clock-forward")?
+    force_clock(checkpoint, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 0, 0)?
+    run_clock_child(path, record.identity(), "clock-backward")?
+    # 3. The checkpoint has evidence for a full elapsed day, independent of the new boot's reading.
+    force_clock(checkpoint, "cccccccc-cccc-cccc-cccc-cccccccccccc", 0, 86400)?
+    return run_clock_child(path, record.identity(), "clock-due")
+
+
+def force_clock(path: Path, origin: str, tick_seconds: int, elapsed_seconds: int) -> Result[None, str]:
+    """Write a complete checkpoint in this test's private store, without setting the host clock."""
+    data = f"incan.store.age/1\n{origin} {tick_seconds} 0 {elapsed_seconds} 0\n"
+    digest = hexlify(sha256.digest(data.encode("utf-8")))
+    return path.write_bytes((digest + "\n" + data).encode("utf-8")).map_err((error) => error.message())
+
+
+def run_clock_child(path: Path, record: str, command: str) -> Result[None, str]:
+    """Reopen from a fresh process with its own clock source and descriptor caches."""
+    executable = current_exe().map_err((error) => str(error))?
+    mut child = Command.new(executable)
+    child.args([path.0, command, record])
+    output = child.output().map_err((error) => str(error))?
+    assert output.status.success(), f"retention child {command} exited {output.status:?}"
+    return Ok(None)
+
+
+def reopen_clock_case(path: str, identity: str, due: bool) -> Result[None, str]:
+    """Check both policies against the reopened elapsed-time checkpoint."""
+    database = db.open(Path(path))
+    store = database.acquire().map_err(db_error)?
+    view = store.view("home").map_err(db_error)?
+    before = view.history().map_err(db_error)?
+    selected = view.snapshot().map_err(db_error)?
+    family = selected.family[Entry]("entries").map_err(db_error)?
+    record = selected.record_id(family, identity).map_err(db_error)?
+    if not due:
+        assert before.readable_revisions > 1
+        assert present(selected.get(family, record).map_err(db_error)?) == 7
+        return Ok(None)
+    assert before.readable_revisions == 1
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.insert(family, Entry(value=9)).map_err(db_error)?
+    match view.snapshot().map_err(db_error)?.get(family, record).map_err(db_error)?:
+        db.RecordState.Deleted(tombstone) => assert tombstone.expired
+        _ => return Err("proven time did not expire the record")
+    return Ok(None)
 
 
 def publish_concurrently(root: str, identity: str) -> Result[None, str]:

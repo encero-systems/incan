@@ -5,6 +5,7 @@ Consumers import a facility through its module, for example `from pub::incan_pla
 """
 
 import store
+import store.age_clock
 import store.bytes
 import store.codec
 import store.collection

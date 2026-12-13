@@ -9,10 +9,12 @@ from pub::incan_platform.store.index import IndexCursor
 from std.datetime.runtime import Duration
 from crate.errors import DbError, DbFailure, failure, store_error
 
-const DEADLINES: str = "expiry:"
+const DEADLINES: str = "expiry2:"
+const LEGACY_DEADLINES: str = "expiry:"
 const DEADLINE_DIGITS: int = 19
 const MAX_STAMP: int = 9223372036854775807
 const MAX_SECONDS: int = 1000000000
+const LEGACY_MAX_AGE: int = MAX_SECONDS * MAX_SECONDS
 pub const EXPIRY_STEPS: int = 32
 
 
@@ -65,22 +67,12 @@ pub def maintain(
     1. Read the bounded oldest-deadline prefix and expire due rows not replaced by this transaction.
     2. Remove obsolete schedules and install one deadline for each finite new revision.
     """
-    now = history_clock().map_err((error) => store_error("record retention", error))?
+    now = history_clock(selected.root).map_err((error) => store_error("record retention", error))?
     mut writes: list[Rc[Write]] = []
     # 1. A direct replacement or deletion wins over its old deadline in the same publication.
-    mut cursor = IndexCursor.open(selected.root, selected.index, DEADLINES)
-    for _step in range(EXPIRY_STEPS):
-        match cursor.next().map_err((error) => failure(DbFailure.Corruption, "record expiry", error.object))?:
-            None => break
-            Some(entry) =>
-                deadline, binding = parse_deadline(entry.key)?
-                if deadline > now:
-                    break
-                if binding not in pending:
-                    writes.append(change(binding, KIND_TOMBSTONE, b""))
-                    writes.append(change(expired_key(binding), KIND_VALUE, b"expiry"))
-                    writes.append(change(entry.key, KIND_REMOVE, b""))
-                    writes.append(change(scheduled_key(binding), KIND_REMOVE, b""))
+    examined = due_writes(selected, pending, DEADLINES, now, EXPIRY_STEPS, writes)?
+    if now >= LEGACY_MAX_AGE:
+        _ = due_writes(selected, pending, LEGACY_DEADLINES, now, EXPIRY_STEPS - examined, writes)?
     # 2. Updating a row replaces its schedule, including when its value is byte-identical.
     for binding in sorted([key for key in ages.keys()]):
         updated = ages[binding]
@@ -101,6 +93,27 @@ pub def maintain(
             writes.append(change(deadline, KIND_VALUE, b""))
             writes.append(change(scheduled_key(binding), KIND_VALUE, deadline.encode("utf-8")))
     return Ok(writes)
+
+
+def due_writes(
+    selected: StoreSnapshot, pending: Borrowed[dict[str, Rc[Write]]], prefix: str,
+    now: int, limit: int, mut writes: list[Rc[Write]],
+) -> Result[int, DbError]:
+    """Spend one step per examined deadline, stopping as soon as the ordered queue reaches a later one."""
+    mut cursor = IndexCursor.open(selected.root, selected.index, prefix)
+    for step in range(limit):
+        match cursor.next().map_err((error) => failure(DbFailure.Corruption, "record expiry", error.object))?:
+            None => return Ok(step)
+            Some(entry) =>
+                deadline, binding = parse_deadline(entry.key)?
+                if deadline > now:
+                    return Ok(step + 1)
+                if binding not in pending:
+                    writes.append(change(binding, KIND_TOMBSTONE, b""))
+                    writes.append(change(expired_key(binding), KIND_VALUE, b"expiry"))
+                    writes.append(change(entry.key, KIND_REMOVE, b""))
+                    writes.append(change(scheduled_key(binding), KIND_REMOVE, b""))
+    return Ok(limit)
 
 
 def effective_policy(
@@ -165,14 +178,21 @@ def parse_policy(value: str, key: str) -> Result[RecordRetention, DbError]:
 
 def parse_deadline(key: str) -> Result[tuple[int, str], DbError]:
     """Read the fixed-width sortable timestamp and its exact record binding."""
-    boundary = len(DEADLINES) + DEADLINE_DIGITS
-    if not key.startswith(DEADLINES) or not key[boundary:].startswith(":record:"):
+    prefix = match key.startswith(LEGACY_DEADLINES):
+        true => LEGACY_DEADLINES
+        false => DEADLINES
+    boundary = len(prefix) + DEADLINE_DIGITS
+    if not key.startswith(prefix) or len(key) <= boundary or not key[boundary:].startswith(":record:"):
         return Err(failure(DbFailure.Corruption, "record expiry", key))
-    return Ok((number(key[len(DEADLINES):boundary], key)?, key[boundary + 1:]))
+    stamp = number(key[len(prefix):boundary], key)?
+    # Legacy rows did not retain the write's age override. Never infer it from an adjustable epoch timestamp.
+    if prefix == LEGACY_DEADLINES:
+        return Ok((LEGACY_MAX_AGE, key[boundary + 1:]))
+    return Ok((stamp, key[boundary + 1:]))
 
 
 def padded(stamp: int) -> str:
-    """Encode an epoch timestamp in chronological lexical order."""
+    """Encode a retention-clock timestamp in chronological lexical order."""
     digits = str(stamp)
     return "0000000000000000000"[:DEADLINE_DIGITS - len(digits)] + digits
 

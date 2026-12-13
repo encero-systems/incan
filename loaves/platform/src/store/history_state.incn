@@ -1,9 +1,11 @@
 """The revision policy and exact historical roots encoded in a managed store manifest."""
 
-from std.datetime.runtime import Duration, SystemTime
+from std.datetime.runtime import Duration
+from crate.store.age_clock import age_clock
 from crate.store.failure_kind import StoreFailure
 from crate.store.files import StoreError, failure, natural
 from crate.store.manifest import check_view_key
+from crate.store.path import StorePath as Path
 
 const NANOS_PER_SECOND: int = 1000000000
 const MAX_STAMP: int = 9223372036854775807
@@ -33,12 +35,9 @@ pub model ViewHistory:
     pub previous: list[HistoricalRevision] = []
 
 
-pub def history_clock() -> Result[int, StoreError]:
-    """Read an epoch timestamp so persisted policies continue aging across host restarts."""
-    now = SystemTime.now().unix_nanoseconds()
-    if now < 0:
-        return Err(failure(StoreFailure.Io, "history clock", "system time precedes the Unix epoch"))
-    return Ok(now)
+pub def history_clock(root: Path, checkpoint: bool = false) -> Result[int, StoreError]:
+    """Measure retention on the placement's elapsed timeline shared by history and records."""
+    return age_clock(root, checkpoint)
 
 
 pub def default_policy(memory: bool) -> HistoryPolicy:
@@ -59,7 +58,7 @@ pub def check_policy(policy: HistoryPolicy) -> Result[None, StoreError]:
 
 
 pub def time_left(revision: HistoricalRevision, policy: HistoryPolicy, now: int) -> Option[Duration]:
-    """Return the remaining age allowance, using zero elapsed time for a backward clock adjustment."""
+    """Return the remaining age allowance on the store's elapsed timeline."""
     match policy.expire_after:
         None => return None
         Some(limit) =>
@@ -87,13 +86,13 @@ pub def available(state: ViewHistory, now: int) -> list[HistoricalRevision]:
 
 pub def with_commits(
     known: Borrowed[dict[str, ViewHistory]], changed: list[str], defaults: dict[str, HistoryPolicy],
-    generation: int, digest: str,
+    generation: int, digest: str, root: Path,
 ) -> Result[dict[str, ViewHistory], StoreError]:
     """Replace only changed view heads and release newly unprotected history in the next manifest."""
     mut histories: dict[str, ViewHistory] = {}
     if len(known) == 0 and len(defaults) == 0:
         return Ok(histories)
-    now = history_clock()?
+    now = history_clock(root, checkpoint=true)?
     for name in changed:
         if name not in known and name not in defaults:
             continue
@@ -131,7 +130,7 @@ pub def history_lines(known: Borrowed[dict[str, ViewHistory]]) -> list[str]:
         for item in state.previous:
             seconds = item.replaced_at // NANOS_PER_SECOND
             fraction = item.replaced_at % NANOS_PER_SECOND
-            lines.append(f"revision {name} {item.revision} {item.generation} {item.digest} {seconds} {fraction}")
+            lines.append(f"revision-age {name} {item.revision} {item.generation} {item.digest} {seconds} {fraction}")
     return lines
 
 
@@ -150,11 +149,14 @@ pub def add_history_line(
             true => None
             false => Some(Duration.nanoseconds(history_number(fields[4])?))
         known[name] = ViewHistory(head=head, policy=HistoryPolicy(expire_after=age, keep_last=count))
-    elif len(fields) == 7 and fields[0] == "revision" and fields[1] in known:
+    elif len(fields) == 7 and fields[0] in ["revision", "revision-age"] and fields[1] in known:
         name = fields[1]
         revision = history_number(fields[2])?
         generation = history_number(fields[3])?
-        stamp = history_stamp(fields[5], fields[6])?
+        mut stamp = history_stamp(fields[5], fields[6])?
+        if fields[0] == "revision":
+            # The legacy adjustable timestamp proves no elapsed age before the store's clock was initialized.
+            stamp = 0
         mut state = known[name]
         length = len(state.previous)
         if revision <= 0 or revision >= state.head or revision > generation or generation >= manifest:
@@ -182,7 +184,7 @@ def history_number(text: str) -> Result[int, StoreError]:
 
 
 def history_stamp(seconds: str, fraction: str) -> Result[int, StoreError]:
-    """Restore an epoch timestamp without overflowing the signed nanosecond representation."""
+    """Restore nanoseconds without overflowing the signed representation."""
     whole = history_number(seconds)?
     nanos = history_number(fraction)?
     if nanos >= NANOS_PER_SECOND or whole > (MAX_STAMP - nanos) // NANOS_PER_SECOND:

@@ -976,7 +976,7 @@ pub class PublicationOrder:
         mut histories = latest.histories.clone()
         if len(histories.as_ref()) > 0 or len(defaults) > 0:
             changed_views = [name for name in staged_roots.keys()]
-            updated = with_commits(histories.as_ref(), changed_views, defaults, latest.generation, latest.digest)?
+            updated = with_commits(histories.as_ref(), changed_views, defaults, latest.generation, latest.digest, root)?
             histories = Rc.new(updated)
         published = publish_switch(root, latest, views, transaction_id, execution_view, histories)?
         remove_tree(staged)

@@ -98,7 +98,7 @@ pub def checked_manifest(root: Path, generation: int, digest: str, view: str) ->
         elif len(fields) == 2 and fields[0] == "view":
             check_view_key(fields[VIEW_KEY_WORD])?
             views.append(ViewRoot(view=fields[VIEW_KEY_WORD], root=""))
-        elif lines[0] == MANAGED_MANIFEST_SCHEMA and fields[0] in ["history", "revision"]:
+        elif lines[0] == MANAGED_MANIFEST_SCHEMA and fields[0] in ["history", "revision", "revision-age"]:
             add_history_line(histories, fields, generation)?
         else:
             return Err(failure(StoreFailure.Integrity, path.value, f"malformed manifest line {line}"))
