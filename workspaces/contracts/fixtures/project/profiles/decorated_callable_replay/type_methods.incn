@@ -1,0 +1,33 @@
+"""Replay a decorated static method and a decorated class method."""
+
+static applications: int = 0
+
+
+def keep[F](callback: F) -> F:
+    """Record initialization without changing the callable."""
+    applications += 1
+    return callback
+
+
+class Reading:
+    pub value: int
+
+    @keep
+    @staticmethod
+    pub def increment(value: int) -> int:
+        """Pass only the written argument to the static method."""
+        return value + 1
+
+    @keep
+    @classmethod
+    pub def measure(cls, value: int) -> Reading:
+        """Use the class token without passing it as a runtime argument."""
+        return cls(value=value)
+
+
+def main() -> None:
+    """Check both original method bodies and their initialization count."""
+    assert Reading.increment(4) == 5
+    assert Reading.measure(6).value == 6
+    assert applications == 2
+    println("ok")

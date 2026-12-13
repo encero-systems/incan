@@ -145,10 +145,10 @@ pub def admit_with_spec(
     return publish_verified(root, directory, set_root, verified)
 
 
-pub def admit_content_revisions(
-    root: Path, directory: Path, set_root: str, supported: Profile, origin: str, producer: str,
-) -> Result[tuple[Snapshot, SetSpec], StoreError]:
-    """Admit the exact producer's transport only when every revision names its own verified value bytes."""
+pub def verify_content_revisions(
+    directory: Path, set_root: str, supported: Profile, origin: str, producer: str,
+) -> Result[SetSpec, StoreError]:
+    """Verify a self-contained transport whose revisions name the exact producer's value bytes."""
     verified = verify_transport(directory, set_root, supported)?
     if verified.spec.origin != origin:
         return Err(failure(StoreFailure.Integrity, set_root, "sealed record origin differs from the selected origin"))
@@ -156,7 +156,11 @@ pub def admit_content_revisions(
         return Err(
             failure(StoreFailure.Integrity, set_root, "sealed record producer differs from the selected producer"),
         )
+    if len(verified.spec.dependencies) != 0:
+        return Err(failure(StoreFailure.Integrity, set_root, "content revisions require a self-contained set"))
     for entry in verified.entries:
+        if len(entry.record.external) != 0:
+            return Err(failure(StoreFailure.Integrity, entry.record.key, "content revision has external references"))
         if entry.record.revision != entry.value:
             return Err(
                 failure(
@@ -165,7 +169,7 @@ pub def admit_content_revisions(
                     "sealed record revision differs from its value digest",
                 ),
             )
-    return publish_verified(root, directory, set_root, verified)
+    return Ok(verified.spec)
 
 
 def publish_verified(

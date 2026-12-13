@@ -12,7 +12,7 @@ use crumb::{
 use serde_json::Value;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 /// Layout version of `.incngraph`. Independent Crumb origins and a paged range directory precede the record rows.
@@ -83,15 +83,52 @@ fn write_graph_rows<R: Borrow<CodegraphRecord>>(
     ids: BTreeMap<String, String>,
     output: &mut impl Write,
 ) -> Result<(), GraphArtifactError> {
-    let mut fields = BTreeMap::new();
-    let mut payload = Vec::new();
-    let mut entries = Vec::with_capacity(records.len());
-    let mut origins = BTreeSet::new();
-    let mut codecs = BTreeMap::new();
-    for record in records {
+    let records = records.map(|record| {
         let mut wire = serde_json::to_value(record.borrow())?;
         drop(record);
         paths::portable(&mut wire, root, &ids);
+        Ok(wire)
+    });
+    write_portable_rows(records, output)
+}
+
+/// Re-encode an authenticated seed reader's complete JSONL export with an empty source root.
+/// The semantic schema must match. The existing compiler, export identities and portable paths are preserved.
+pub fn reencode_graph(records: impl BufRead, output: &mut impl Write) -> Result<(), GraphArtifactError> {
+    let mut records = records.lines();
+    let header = records
+        .next()
+        .ok_or_else(|| GraphArtifactError::Malformed("graph records have no header".into()))??;
+    let header: Value = serde_json::from_str(&header)?;
+    if header.get("record").and_then(Value::as_str) != Some("header")
+        || header.get("schema_version").and_then(Value::as_u64) != Some(u64::from(crate::CODEGRAPH_SCHEMA_VERSION))
+    {
+        return Err(GraphArtifactError::Malformed(
+            "invalid graph header or unsupported graph wire schema".into(),
+        ));
+    }
+    let records = records.map(|line| {
+        let wire: Value = serde_json::from_str(&line?)?;
+        if wire.get("record").and_then(Value::as_str) == Some("header") {
+            return Err(GraphArtifactError::Malformed("graph has more than one header".into()));
+        }
+        Ok(wire)
+    });
+    write_portable_rows(std::iter::once(Ok(header)).chain(records), output)
+}
+
+/// Write already portable records through the same compiler-owned codec used for new checked graphs.
+fn write_portable_rows(
+    records: impl Iterator<Item = Result<Value, GraphArtifactError>>,
+    output: &mut impl Write,
+) -> Result<(), GraphArtifactError> {
+    let mut fields = BTreeMap::new();
+    let mut payload = Vec::new();
+    let mut entries = Vec::with_capacity(records.size_hint().0);
+    let mut origins = BTreeSet::new();
+    let mut codecs = BTreeMap::new();
+    for record in records {
+        let mut wire = record?;
         let object = wire
             .as_object_mut()
             .ok_or_else(|| GraphArtifactError::Malformed("expected graph object".into()))?;
@@ -118,7 +155,6 @@ fn write_graph_rows<R: Borrow<CodegraphRecord>>(
         });
         payload.extend_from_slice(&bytes);
     }
-    drop(ids);
     let mut names: Vec<_> = fields.into_iter().collect();
     names.sort_by_key(|(_, index)| *index);
     let index = Index {
@@ -341,7 +377,7 @@ fn crumb_model(kind: &str) -> Option<(&'static [u8], &'static str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GraphArtifact, GraphArtifactError, crumb_model, encode_graph, write_owned_graph};
+    use super::{GraphArtifact, GraphArtifactError, crumb_model, encode_graph, reencode_graph, write_owned_graph};
     use crate::{
         CODEGRAPH_SCHEMA_VERSION, CodegraphFileRecord, CodegraphHeaderRecord, CodegraphLanguage, CodegraphMode,
         CodegraphProvenance, CodegraphRecord,
@@ -546,7 +582,7 @@ mod tests {
         values.into_iter().map(serde_json::from_value).collect()
     }
 
-    /// The staged Rust producer and byte-buffer consumers use the same portable row and index layout.
+    /// The staged Rust producer and the release's graph refresh both use the same portable row and index layout.
     #[test]
     fn owned_graph_writer_preserves_the_wire_bytes() -> Result<(), GraphArtifactError> {
         let records = origin_records()?;
@@ -555,6 +591,17 @@ mod tests {
         let mut streamed = Vec::new();
         write_owned_graph(records, root, &mut streamed)?;
         assert_eq!(streamed, expected);
+
+        let records = GraphArtifact::decode(&expected)?.records(Path::new(""), "")?;
+        let mut transport = Vec::new();
+        for record in records {
+            serde_json::to_writer(&mut transport, &record)?;
+            transport.push(b'\n');
+        }
+        let mut migrated = Vec::new();
+        reencode_graph(transport.as_slice(), &mut migrated)?;
+        assert_eq!(migrated, expected);
+        assert!(reencode_graph(&b"{\"record\":\"header\",\"schema_version\":0}\n"[..], &mut migrated).is_err());
         Ok(())
     }
 

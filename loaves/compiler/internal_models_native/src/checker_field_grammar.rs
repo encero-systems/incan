@@ -235,6 +235,11 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             }
             Ok(1)
         }
+        "return-value" => match (selector, values) {
+            ("name", [name]) if node && !name.is_empty() => Ok(1),
+            ("expression", [present]) if node && present == "true" => Ok(1),
+            _ => Err(Malformed),
+        },
         "parameter" => type_end(values, 0, 0),
         "identifier" if selector == "namespace" => match values {
             [kind] if node && matches!(kind.as_str(), "module" | "rust-import") => Ok(1),

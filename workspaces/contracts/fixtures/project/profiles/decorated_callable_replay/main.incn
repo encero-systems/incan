@@ -1,0 +1,43 @@
+# behavior: Decorated callables keep their original behavior when the project changes profiles in either order (#4396)
+# fresh-project:
+# cli-commands:
+#   run src/main.incn --profile debug
+#   run src/main.incn --profile release
+#   run src/shared_release_first.incn --profile release
+#   run src/shared_release_first.incn --profile debug
+#   run src/stacked_release_first.incn --profile release
+#   run src/stacked_release_first.incn --profile debug
+#   run src/type_methods.incn --profile debug
+#   run src/type_methods.incn --profile release
+# expect-stdout:
+#   ok
+
+"""Keep a decorated mutable method's authored writes across a profile change."""
+
+static applications: int = 0
+
+
+def keep(callback: (mut Ledger, int) -> int) -> (mut Ledger, int) -> int:
+    """Count initialization and return the method unchanged."""
+    applications += 1
+    return callback
+
+
+model Ledger:
+    total: int
+
+    @keep
+    def deposit(mut self, amount: int) -> int:
+        """Apply each deposit to the original receiver."""
+        self.total += amount
+        return self.total
+
+
+def main() -> None:
+    """Check two deposits and one decorator application."""
+    mut ledger = Ledger(total=4)
+    assert ledger.deposit(1) == 5
+    assert ledger.deposit(2) == 7
+    assert ledger.total == 7
+    assert applications == 1
+    println("ok")

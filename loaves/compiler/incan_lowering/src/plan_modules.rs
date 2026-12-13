@@ -1,13 +1,14 @@
 //! A module's admitted plan record: the page a worker restores its functions from, and the note of what it restored.
 
 mod compact;
+mod file_stamp;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
 
 use incan_mir_plan_native::{
     ADMITTED_MODULE_NOTE, AdmittedDefinition, AdmittedFunction, AdmittedModule, MAX_PLAN_MODULE_SELECTION_BYTES,
@@ -24,6 +25,7 @@ use crate::LoweringError;
 use crate::file_access;
 use crate::plan_indices::recorded_length;
 use crate::resident_products::{ResidentPage, resident_full_page, resident_page};
+use file_stamp::FileStamp;
 
 pub use compact::{AuthenticatedWholeAdmission, read_plan_module_admission_notes, read_plan_module_admissions};
 
@@ -52,37 +54,36 @@ struct ListedFrame {
     content: [u8; 32],
 }
 
-/// The frame list this worker parsed last, by its path, size and modification time: a request reads one list for
-/// every page it stages.
-type ParsedList = (PathBuf, u64, SystemTime, Arc<HashMap<String, ListedFrame>>);
+/// The last frame list this worker parsed beyond its timestamp tick, by path and stamp.
+type ParsedList = (PathBuf, FileStamp, HashMap<String, ListedFrame>);
 static LISTED: Mutex<Option<ParsedList>> = Mutex::new(None);
 
 /// The frame the list of a staged page's directory offers for it, if it names the page.
 fn listed_frame(path: &Path) -> Option<ListedFrame> {
     let list = path.parent()?.join(FRAME_LIST);
     let name = path.file_name()?.to_str()?;
-    let metadata = std::fs::metadata(&list).ok()?;
-    let (size, modified) = (metadata.len(), metadata.modified().ok()?);
+    let observed = FileStamp::at_path(&list);
     if let Ok(guard) = LISTED.lock()
-        && let Some((kept, kept_size, kept_modified, frames)) = guard.as_ref()
+        && let Some((kept, stamp, frames)) = guard.as_ref()
         && *kept == list
-        && *kept_size == size
-        && *kept_modified == modified
+        && Some(stamp) == observed.as_ref()
     {
         return frames.get(name).cloned();
     }
-    let frames = Arc::new(read_frame_list(&list)?);
+
+    let mut file = File::open(&list).ok()?;
+    let retain = FileStamp::opened(&file).filter(|stamp| stamp.precedes_read(&list));
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    let frames = parse_frame_list(&text)?;
     let found = frames.get(name).cloned();
-    if let Ok(mut guard) = LISTED.lock() {
-        *guard = Some((list, size, modified, frames));
+    if let Some(stamp) = retain
+        && FileStamp::opened(&file).as_ref() == Some(&stamp)
+        && let Ok(mut guard) = LISTED.lock()
+    {
+        *guard = Some((list, stamp, frames));
     }
     found
-}
-
-/// Every page a frame list names; none when any line is malformed.
-fn read_frame_list(list: &Path) -> Option<HashMap<String, ListedFrame>> {
-    let text = std::fs::read_to_string(list).ok()?;
-    parse_frame_list(&text)
 }
 
 /// Interpret the canonical staged frame columns without reading their payloads.
@@ -193,40 +194,33 @@ fn read_range(file: &mut std::fs::File, offset: u64, length: usize) -> Option<Ve
 }
 
 /// Identity of one previously authenticated segment range. The selected digest is carried by the owning page.
-#[derive(PartialEq, Eq)]
 pub(crate) struct SegmentRange {
     path: PathBuf,
     offset: u64,
     length: usize,
-    stamp: [u64; 7],
+    stamp: FileStamp,
+    past_tick: bool,
 }
 
 impl SegmentRange {
-    /// Identify the opened immutable segment, including a change time that also detects restored modification times.
-    #[cfg(unix)]
-    fn observe(frame: &ListedFrame, file: &std::fs::File) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata().ok()?;
+    /// Observe the opened segment range. The stamp alone does not establish a reusable read.
+    fn observe(frame: &ListedFrame, file: &File) -> Option<Self> {
         Some(Self {
             path: frame.segment.clone(),
             offset: frame.offset,
             length: frame.length,
-            stamp: [
-                metadata.dev(),
-                metadata.ino(),
-                metadata.len(),
-                metadata.mtime().cast_unsigned(),
-                metadata.mtime_nsec().cast_unsigned(),
-                metadata.ctime().cast_unsigned(),
-                metadata.ctime_nsec().cast_unsigned(),
-            ],
+            stamp: FileStamp::opened(file)?,
+            past_tick: false,
         })
     }
 
-    /// Require ordinary authentication where the host does not supply an equivalent segment identity.
-    #[cfg(not(unix))]
-    fn observe(_frame: &ListedFrame, _file: &std::fs::File) -> Option<Self> {
-        None
+    /// Lend the prior authentication only if its read was beyond the recorded stamp's tick.
+    pub(crate) fn authenticates(&self, current: &Self) -> bool {
+        self.past_tick
+            && self.path == current.path
+            && self.offset == current.offset
+            && self.length == current.length
+            && self.stamp == current.stamp
     }
 }
 /// An admitted module's final events by native function name, and whether its bodies must be placed at the current
@@ -300,16 +294,17 @@ impl ModulePage {
             && frame.content == self.content
             && !self.path.is_file()
             && let Ok(mut file) = std::fs::File::open(&frame.segment)
-            && let Some(backing) = SegmentRange::observe(&frame, &file)
+            && let Some(mut backing) = SegmentRange::observe(&frame, &file)
         {
             if self.resident.authenticated_segment(&backing) {
                 return true;
             }
+            backing.past_tick = backing.stamp.precedes_read(&backing.path);
             let view =
                 read_range(&mut file, frame.offset, frame.length).and_then(|bytes| verified_view(bytes, &self.content));
             let verified = view.is_some();
             let _ = self.encoded.set(view);
-            if verified && SegmentRange::observe(&frame, &file).as_ref() == Some(&backing) {
+            if verified && backing.past_tick && FileStamp::opened(&file).as_ref() == Some(&backing.stamp) {
                 self.resident.remember_segment(backing);
             }
             return verified;

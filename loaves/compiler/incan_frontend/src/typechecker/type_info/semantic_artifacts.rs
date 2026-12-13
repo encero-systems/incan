@@ -245,6 +245,9 @@ pub(crate) struct BodyIrOpenValue {
 /// Source-reference resolution facts keyed by source spans.
 #[derive(Debug, Default, Clone)]
 pub struct ReferenceArtifacts {
+    /// Return expressions checked in potential shared method decorators and factories, by function and expression
+    /// span. A bare name (possibly parenthesized) keeps its spelling for receiver planning.
+    pub(crate) function_return_values: BTreeMap<Span, BTreeMap<Span, Option<String>>>,
     /// RFC 120 canonical identities of resolved value and type references.
     ///
     /// A local, an import, an alias, and a re-export of one declaration all record the *same* value here, so a

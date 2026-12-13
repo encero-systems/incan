@@ -143,11 +143,10 @@ fn function_info_callable_type(info: &FunctionInfo) -> ResolvedType {
     ResolvedType::Function(info.params.clone(), Box::new(info.return_type.clone()))
 }
 
-/// Convert a collected method signature into the callable value type that method decorators receive.
-fn method_info_callable_type(info: &MethodInfo, receiver: CallableParam) -> ResolvedType {
-    let mut params = Vec::with_capacity(info.params.len() + 1);
-    params.push(receiver);
-    params.extend(info.params.clone());
+/// Convert a method signature into the decorator's callable type. Only instance methods pass an instance receiver
+/// to the decorator. The compile-time class name of a class method does not occupy a runtime argument slot.
+fn method_info_callable_type(info: &MethodInfo, receiver: Option<CallableParam>) -> ResolvedType {
+    let params = receiver.into_iter().chain(info.params.iter().cloned()).collect();
     ResolvedType::Function(params, Box::new(info.return_type.clone()))
 }
 

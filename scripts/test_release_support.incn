@@ -81,7 +81,7 @@ from verify_installation import (
     require_shipped_standard_sources,
 )
 from relink_driver import absolute_manifest
-from release import validate_seed_bridge
+from release_source import validate_seed_bridge
 from release_receipts import release_receipt
 from registry_checksums import REGISTRY_CHECKSUMS, checksummed_closure, is_sha256, prepare_seed_registry
 from registry_supply import qualify_registry_modes

@@ -198,6 +198,7 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--codegraph") => codegraph::incan(&args[1..]),
         Some("--read-codegraph") => codegraph::read(&args[1..]),
         Some("--read-codegraph-origins") => codegraph::read_origins(&args[1..]),
+        Some("--reencode-codegraph") => codegraph::reencode(&args[1..]),
         Some("--rust-codegraph") => rust_codegraph::export(&args[1..]),
         Some("--rust-compile-codegraph") => rust_codegraph::compile(&args[1..]),
         Some("--rust-abi") => rust_facts_output(&args[1..], RustFactsOutput::Cache),
@@ -327,7 +328,7 @@ mod identity_reply_tests {
                 "incan.driver-capabilities/2\naarch64-apple-darwin\n",
                 "incan.plan-module-selection-sha256/1\n",
                 "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/24\n"
+                "incan.checker-free-functions/25\n"
             )
         );
         let [sysroot, capability, _] = arguments;
@@ -344,7 +345,7 @@ mod identity_reply_tests {
                 "incan.driver-capabilities/3\naarch64-apple-darwin\n",
                 "incan.plan-module-selection-sha256/1\n",
                 "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/24\n",
+                "incan.checker-free-functions/25\n",
                 "incan.checked-body-counts/2\n"
             )
         );

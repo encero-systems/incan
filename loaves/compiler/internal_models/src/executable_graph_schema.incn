@@ -9,8 +9,8 @@ pub const EXECUTABLE_NAMESPACE: bytes = b"exnspc\x00"
 
 pub def executable_owner_description() -> Description:
     """Keep metadata addressable independently of executable statements or the shared nominal scope."""
-    return model_description(EXECUTABLE_OWNER, "incan.graph.checked-executable-owner/1", [
-        ModelField(identity=b"bodyir", name="body", storage="record@02ff73c4b317"),
+    return model_description(EXECUTABLE_OWNER, "incan.graph.checked-executable-owner/2", [
+        ModelField(identity=b"bodyir", name="source_body", storage="record@02ff73c4b317"),
         ModelField(identity=b"calls_", name="settled_call_reads", storage="option<binary>"),
         ModelField(identity=b"canon_", name="symbol", storage="string"),
         ModelField(identity=b"coords", name="coordinates", storage="list<tuple<u32,u32>>"),
@@ -25,8 +25,8 @@ pub def executable_owner_description() -> Description:
 
 
 pub def executable_namespace_description() -> Description:
-    """Associate each outer scope-bearing declaration with one authenticated first-use map slot."""
-    return model_description(EXECUTABLE_NAMESPACE, "incan.graph.checked-executable-namespace/1", [
+    """Associate outer declarations and decorator originals with authenticated first-use map slots."""
+    return model_description(EXECUTABLE_NAMESPACE, "incan.graph.checked-executable-namespace/2", [
         ModelField(identity=b"bodyir", name="module", storage="record@702749a1724a"),
         ModelField(identity=b"scopes", name="scope_digests", storage="list<option<string>>"),
         ModelField(identity=b"slots_", name="scope_slots", storage="list<u64>"),

@@ -143,6 +143,55 @@ fn attached_output(
     Ok((output, scratch))
 }
 
+/// A checked owner's frame restores the source original, while its completed namespace keeps the separate wrapper.
+#[test]
+fn decorated_owner_and_namespace_preserve_the_two_body_roles() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "def keep[F](callback: F) -> F:\n    return callback\n\n",
+        "model Counter:\n    total: int\n",
+        "    @keep\n    def add(mut self, amount: int) -> int:\n",
+        "        self.total += amount\n        return self.total\n\n",
+        // A public declaration gives the checked module a namespace to publish alongside its private owners.
+        "pub def marker() -> int:\n    return 0\n",
+    );
+    let (output, scratch) = attached_output(source, "decorated-owner")?;
+    std::fs::remove_dir_all(scratch)?;
+    let value = output
+        .values
+        .iter()
+        .find(|value| value.name == "add")
+        .ok_or("missing checked method")?;
+    let resolve = |digest: &str| -> Result<_, Box<dyn std::error::Error>> {
+        let scope = output.scope_values.get(digest).ok_or("missing executable scope")?;
+        Ok(super::open_graph_executable_scope(scope, &value.module, digest)?)
+    };
+    let mut owner = super::open_graph_executable_owner(&value.body_ir)?;
+    if let Some(digest) = owner.scope_digest {
+        owner.frame.body.named_type_identities = resolve(&digest)?;
+    }
+    let namespace = output.namespaces.first().ok_or("missing checked namespace")?;
+    let encoded = internal_models::decode_executable_namespace_frame(&namespace.body_ir)?;
+    let restored = incan_frontend::typechecker::executable_frames::restore_graph_executable_namespace(
+        encoded,
+        &value.module,
+        resolve,
+    )?;
+    let original = &restored
+        .decorated_bindings
+        .first()
+        .ok_or("missing decorator binding")?
+        .original_body;
+    let wrapper = restored
+        .bodies
+        .iter()
+        .find(|body| body.name == "add")
+        .ok_or("missing visible method")?;
+    assert_eq!(&owner.frame.body, original);
+    assert_eq!(wrapper.direct_call_id, original.direct_call_id);
+    assert_ne!(wrapper.block, original.block);
+    Ok(())
+}
+
 /// Two overloads whose source signatures differ only in their bounds share one stable identity, so neither can
 /// own a graph-body row: their spelling is one fallback owner, and the output keeps one row per identity.
 #[test]

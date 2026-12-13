@@ -253,8 +253,8 @@ fn settled_call_contracts(
     Ok(contracts.into_values().collect())
 }
 
-/// Encode each checker owner's Body IR row, with its call witness and scope. Without a namespace in this output,
-/// `referenced_scopes` collects the scopes the rows name.
+/// Encode each checker owner's source body with its call witness and scope. The namespace keeps visible wrappers
+/// and original bodies in their separate roles. Without a namespace, retain just the scopes the owner rows name.
 fn attach_owner_rows(
     values: &mut [PendingBodyValue],
     module: &ModuleAttachment<'_>,
@@ -273,10 +273,29 @@ fn attach_owner_rows(
                 digest: read.digest.clone(),
             });
     }
+    let first_original = lowered.bodies.len()
+        + lowered.nominal_declarations.len()
+        + lowered.enum_declarations.len()
+        + lowered.type_alias_declarations.len();
+    let mut originals: std::collections::HashMap<_, _> = lowered
+        .decorated_bindings
+        .iter_mut()
+        .enumerate()
+        .map(|(index, binding)| {
+            (
+                binding.original_body.span,
+                (first_original + index, &mut binding.original_body),
+            )
+        })
+        .collect();
     let no_reads = Vec::new();
-    for (body_index, body) in lowered.bodies.iter_mut().enumerate() {
-        let Some(index) = owner_of(module.owners, values, body) else {
+    for (body_index, visible) in lowered.bodies.iter_mut().enumerate() {
+        let Some(index) = owner_of(module.owners, values, visible) else {
             continue;
+        };
+        let (body_index, body) = match originals.get_mut(&visible.span) {
+            Some((index, original)) if original.direct_call_id == visible.direct_call_id => (*index, &mut **original),
+            _ => (body_index, visible),
         };
         let pending = &mut values[index];
         let witness = if module.call_reads.is_some() && incan_frontend::body_ir::needs_call_witness(body) {

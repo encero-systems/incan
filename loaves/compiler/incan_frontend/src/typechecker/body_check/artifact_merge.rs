@@ -86,11 +86,15 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
 /// Consume all references fields into the compatibility view; field additions require an explicit ownership choice.
 pub(super) fn append_references(target: &mut ReferenceArtifacts, local: ReferenceArtifacts) {
     let ReferenceArtifacts {
+        function_return_values,
         resolved_identities,
         stable_declaration_contexts,
         resolved_write_identities,
         resolved_write_types,
     } = local;
+    for (owner, values) in function_return_values {
+        target.function_return_values.entry(owner).or_default().extend(values);
+    }
     target.resolved_identities.extend(resolved_identities);
     target.stable_declaration_contexts.extend(stable_declaration_contexts);
     target.resolved_write_identities.extend(resolved_write_identities);

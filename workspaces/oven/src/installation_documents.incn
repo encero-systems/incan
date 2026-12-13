@@ -21,7 +21,7 @@ pub model Captured:
 
 pub def capture(directory: Path, toolchain: Toolchain) -> Result[Captured, str]:
     """
-    Capture only the installation's standard and ambient linking metadata, excluding graphs and registry payloads.
+    Capture standard payload proofs and ambient linking metadata without reading registry payloads.
 
     1. Observe standard artifact membership and each ambient native producer directory.
     2. Read each selected publication or linking record once, bracketing it with generation observations.
@@ -50,8 +50,10 @@ pub def capture(directory: Path, toolchain: Toolchain) -> Result[Captured, str]:
     mut payloads: Dict[str, InstalledPayload] = {}
     # 2. Each record is parsed at admission, and its original generation remains an explicit witness.
     for path in sorted([path for path in directories.keys()]):
-        for entry in Path(path).iterdir().map_err((error) => f"cannot {error.message()}")?:
-            if not selected(entry.name()) or not entry.is_file():
+        parent = Path(path)
+        standard = parent.parent().parent().0 == loaves.0
+        for entry in parent.iterdir().map_err((error) => f"cannot {error.message()}")?:
+            if not selected(entry.name(), standard) or not entry.is_file():
                 continue
             before = observe(entry)?.stamp
             if entry.name().endswith(".oven-unit"):
@@ -95,14 +97,15 @@ pub def capture(directory: Path, toolchain: Toolchain) -> Result[Captured, str]:
     )
 
 
-def selected(name: str) -> bool:
-    """Only native linking projections and producer identities consumed by ordinary commands enter this page."""
+def selected(name: str, standard: bool) -> bool:
+    """Keep every standard publication proof and the producer identities needed for ambient linking."""
     if name.endswith(".native.json"):
         return true
     if not name.endswith(".oven-unit"):
         return false
     return (
-        ".rlib." in name
+        standard
+        or ".rlib." in name
         or ".dylib." in name
         or ".so." in name
         or ".incnlib." in name

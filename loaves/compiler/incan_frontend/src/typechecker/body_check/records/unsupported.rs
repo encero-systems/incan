@@ -71,6 +71,7 @@ fn collect_expression_artifacts(value: &ExpressionArtifacts, refusals: &mut Vec<
 /// Refuse every unrepresented nonempty ReferenceArtifacts field; additions must choose a canonical capability.
 pub(super) fn reference_artifacts(value: &ReferenceArtifacts) -> Result<(), NodeBindingError> {
     let ReferenceArtifacts {
+        function_return_values: _,
         resolved_identities: _,
         stable_declaration_contexts: _,
         resolved_write_identities: _,

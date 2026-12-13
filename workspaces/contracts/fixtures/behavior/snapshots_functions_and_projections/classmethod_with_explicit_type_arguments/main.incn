@@ -1,4 +1,4 @@
-# behavior: 11 former snapshots functions and projections cases run in order, each program from its own module: classmethod_with_explicit_type_arguments, decorated_variadic_function, decorator_factory_on_function_and_method, derived_default_associated_function, method_classmethod_staticmethod_property, public_model_static_method_and_property, same_spelling_type_owned_and_instance_methods, static_factory_named_like_field, user_defined_method_decorators, user_defined_mutable_method_decorator_replacement, user_defined_mutable_method_decorators
+# behavior: Method and decorator calls retain checked signatures and initialize each generic identity decorator once (#4305)
 # expect-stdout:
 #  1
 #  two
@@ -46,6 +46,7 @@ import static_factory_named_like_field
 import user_defined_method_decorators
 import user_defined_mutable_method_decorator_replacement
 import user_defined_mutable_method_decorators
+import generic_identity_method_decorators
 
 
 def main() -> None:
@@ -61,3 +62,4 @@ def main() -> None:
     user_defined_method_decorators.main()
     user_defined_mutable_method_decorator_replacement.main()
     user_defined_mutable_method_decorators.main()
+    generic_identity_method_decorators.main()
