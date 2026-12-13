@@ -622,6 +622,8 @@ check/refused/place_binding_writable_alias_of_read_only_source
 check/refused/projected_binary_view_escape
 check/refused/provider_operation_without_denied_error_refused
 check/refused/python_import
+check/refused/returned_view_overlapping_edit
+check/refused/returned_view_owner_replacement
 check/refused/rust_and_standard_type_mismatch
 check/refused/rust_function_expected_mismatch
 check/refused/rust_function_inferred_mismatch

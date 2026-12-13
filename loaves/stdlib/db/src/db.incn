@@ -47,6 +47,11 @@ pub from crate.sequences import Table
 from crate.projections import BinarySelector
 pub from crate.rows import Family, RecordId, RecordState, RecordVersion, Tombstone
 from crate.rows import FamilyState, RecordIdState
+pub from crate.scalars import (
+    ProjectedScalar, ScalarType, scalar_bool, scalar_bytes, scalar_float, scalar_int, scalar_str,
+)
+from crate.scalars import ScalarScan, ScalarSelector, scan_scalar
+pub from crate.links import LogicalRef, ObservedRevision
 pub from crate.retention import RecordRetention
 from crate.retention import RetentionWrite, expired as row_expired, maintain, policy_key, policy_value, selected_policy
 pub from crate.projections import BinaryBuffer, ProjectedBytes
@@ -295,6 +300,20 @@ pub model View:
         )?
         return Ok(Snapshot.capture(SnapshotState(selection=Some(owned), identity=self.identity)))
 
+    pub def follow_observation[T with (Reconstruct, Walk)](
+        self, family: Family[T], observation: ObservedRevision,
+    ) -> Result[RecordVersion[T], DbError]:
+        """Acquire the observation's exact still-available revision in this view."""
+        if observation.view != self.name or observation.target.store != self.identity:
+            return Err(failure(DbFailure.Scope, "follow observation", observation.view))
+        selected = self.snapshot_at(observation.snapshot)?
+        match selected.follow(family, observation.target)?:
+            RecordState.Present(value) =>
+                if value.revision == observation.revision:
+                    return Ok(value)
+            _ => pass
+        return Err(failure(DbFailure.Unavailable, "follow observation", observation.target.record))
+
     pub def set_history(self, policy: HistoryPolicy) -> Result[None, DbError]:
         """Publish the policy for the view's existing and future history."""
         return set_store_history(self.root, self.name, policy).map_err((error) => store_error("set history", error))
@@ -466,6 +485,74 @@ pub model Snapshot:
         return BinaryIndex.build(selected, record_prefix(family.namespace()), selector, limits).map_err(
             (error) => binary_index_error(field, error),
         )
+
+    pub def project_scalar[P with Reconstruct, T with (Reconstruct, Walk)](
+        self, family: Family[T], record: RecordId[T], field: str, projection: ScalarType[P],
+    ) -> Result[Option[ProjectedScalar[P]], DbError]:
+        """Decode one typed scalar or optional field in an existing record."""
+        selected = self.selected("project scalar")?
+        key = checked_key(self.identity, family, record, "project scalar")?
+        self.admit_family(selected, family)?
+        mut budget = operation_budget().map_err((error) => codec_error("project scalar", field, error))?
+        selector = ScalarSelector.resolve(family.shape(), field, projection, self.compatibility, budget).map_err(
+            (error) => codec_error("project scalar", field, error),
+        )?
+        location = match locate_value(selected, key).map_err((error) => store_error("project scalar", error))?:
+            Some(found) => found
+            None => return Ok(None)
+        match read_frame(selected.root, key, location).map_err((error) => store_error("project scalar", error))?:
+            Lookup.Found(row) =>
+                projected = selector.read[P](row.view, record.identity(), binding_revision(key, location), budget)
+                return projected.map((value) => Some(value)).map_err(
+                    (error) => codec_error("project scalar", field, error),
+                )
+            _ => return Err(failure(DbFailure.Corruption, "project scalar", key))
+
+    pub def scan_scalar[P with Reconstruct, T with (Reconstruct, Walk)](
+        self, family: Family[T], field: str, projection: ScalarType[P],
+    ) -> Result[RecordSet[ProjectedScalar[P], ScalarScan[P]], DbError]:
+        """Acquire a bounded scalar projection that retains this family's immutable selection."""
+        selected = self.selected("scan scalar")?
+        self.admit_family(selected, family)?
+        mut budget = operation_budget().map_err((error) => codec_error("scan scalar", field, error))?
+        selector = ScalarSelector.resolve(family.shape(), field, projection, self.compatibility, budget).map_err(
+            (error) => codec_error("scan scalar", field, error),
+        )?
+        return Ok(scan_scalar[P](selected, record_prefix(family.namespace()), selector))
+
+    pub def link[T with (Reconstruct, Walk)](
+        self, family: Family[T], record: RecordId[T],
+    ) -> Result[LogicalRef, DbError]:
+        """Describe a logical record under its checked target type and local store."""
+        selected = self.selected("record link")?
+        _ = checked_key(self.identity, family, record, "record link")?
+        self.admit_family(selected, family)?
+        return Ok(LogicalRef(
+            store=self.identity, family=family.namespace(), record=record.identity(), selector=referent_selector[T]()?,
+        ))
+
+    pub def follow[T with (Reconstruct, Walk)](
+        self, family: Family[T], link: LogicalRef,
+    ) -> Result[RecordState[T], DbError]:
+        """Resolve the typed logical coordinate under this snapshot's store, family and revision."""
+        _ = self.selected("follow link")?
+        check_store(self.identity, link.store, "follow link", link.record)?
+        if link.family != family.namespace() or link.selector != referent_selector[T]()?:
+            return Err(failure(DbFailure.Scope, "follow link", link.record))
+        return self.get(family, scoped_id(self.identity, family, link.record)?)
+
+    pub def observe_revision[T with (Reconstruct, Walk)](
+        self, family: Family[T], record: RecordId[T],
+    ) -> Result[Option[ObservedRevision], DbError]:
+        """Capture a live selection's exact revision without taking another lease."""
+        link = self.link(family, record)?
+        selected = self.selected("observe revision")?
+        match self.observe(family, record)?:
+            ReadTrace.Present(revision, _, _) =>
+                return Ok(Some(ObservedRevision(
+                    target=link, view=selected.view, snapshot=current_revision(selected), revision=revision,
+                )))
+            _ => return Ok(None)
 
     pub def field_index[T](self, family: Family[T], name: str) -> Result[FieldIndex, DbError]:
         """Open a named binary index whose complete generation belongs to this snapshot."""
@@ -1111,6 +1198,12 @@ def binding_key(family: str, identity: str) -> str:
 def record_prefix(family: str) -> str:
     """Select only the bindings of one family in the shared index."""
     return "record:" + family + ":"
+
+
+def referent_selector[T with Walk]() -> Result[bytes, DbError]:
+    """Authenticate typed links by the exact target model rather than its spelling or family label alone."""
+    mut budget = operation_budget().map_err((error) => codec_error("record link", "", error))?
+    return model_key(ShapeInfo.of[T](), budget).map_err((error) => codec_error("record link", "", error))
 
 
 def check_store(expected: str, found: str, op: str, object: str) -> Result[None, DbError]:

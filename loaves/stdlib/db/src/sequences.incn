@@ -425,7 +425,7 @@ class Difference:
         self.pending = Some(ChangedPair(key=entry.key, before=None, after=Some(entry)))
 
 
-def next_live(mut cursor: IndexCursor) -> Result[Option[Entry], DataError]:
+pub def next_live(mut cursor: IndexCursor) -> Result[Option[Entry], DataError]:
     """Skip tombstones and return the next live binding in key order."""
     while let Some(entry) = cursor.next().map_err(index_error)?:
         if live(entry) is not None:
@@ -433,7 +433,7 @@ def next_live(mut cursor: IndexCursor) -> Result[Option[Entry], DataError]:
     return Ok(None)
 
 
-def live(entry: Entry) -> Option[Location]:
+pub def live(entry: Entry) -> Option[Location]:
     """Return a value address only for a live binding."""
     if let Some(location) = entry.location:
         if not location.tombstone:
@@ -448,7 +448,7 @@ def revision_at(entry: Entry) -> bytes:
         None => return b""
 
 
-def payload_bytes(entry: Entry) -> int:
+pub def payload_bytes(entry: Entry) -> int:
     """Count the encoded value, excluding the fixed key-length field and key bytes."""
     match live(entry):
         Some(location) =>
@@ -473,7 +473,7 @@ def restore[T with (Reconstruct, Walk)](
     return Err(operation_failure("db.corruption", "decode record", entry.key, "live frame unavailable"))
 
 
-def record_identity(key: str, prefix: str) -> Result[str, DataError]:
+pub def record_identity(key: str, prefix: str) -> Result[str, DataError]:
     """Read the typed family's original logical key from the selected index coordinates."""
     value = unhexlify(key[len(prefix):]).map_err(
         (_) => operation_failure("db.corruption", "record identity", key, "invalid key encoding"),
@@ -488,17 +488,17 @@ def index_error(error: IndexError) -> DataError:
     return operation_failure(error.kind.value(), "index", error.object, error.detail)
 
 
-def store_error(error: StoreError) -> DataError:
+pub def store_error(error: StoreError) -> DataError:
     """Preserve the storage failure category and object."""
     return operation_failure(error.kind.value(), "store", error.object, error.detail)
 
 
-def record_error(number: int, key: str, error: CrumbError) -> DataError:
+pub def record_error(number: int, key: str, error: CrumbError) -> DataError:
     """Keep the decoder failure and its source ordinal in the item error."""
     cause = DataCause(code="db.codec", operation="decode record", object=key, detail=error.detail)
     return DataError.Record(number, cause)
 
 
-def operation_failure(code: str, operation: str, object: str, detail: str) -> DataError:
+pub def operation_failure(code: str, operation: str, object: str, detail: str) -> DataError:
     """Preserve source failure context in the standard record-source channel."""
     return DataError.Source(DataCause(code=code, operation=operation, object=object, detail=detail))
