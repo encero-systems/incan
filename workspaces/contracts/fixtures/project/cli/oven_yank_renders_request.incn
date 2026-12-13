@@ -1,0 +1,11 @@
+# behavior: `oven yank` renders a local request for a scoped Loaf, exact version, and reason.
+# cli-commands:
+#   oven yank acme/widgets 1.0.0 --reason superseded
+# expect-stdout:
+#   {"action":"yank","package":"acme/widgets","reason":"superseded","status":"awaiting-registry-authorization","version":"1.0.0"}
+# expect-stderr:
+# expect-exit: 0
+
+def main() -> None:
+    """Provide the project case's source; a local yank request never compiles it."""
+    pass

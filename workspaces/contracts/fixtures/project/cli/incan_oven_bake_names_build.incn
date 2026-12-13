@@ -1,4 +1,4 @@
-# behavior: 0.5.1's `incan oven bake` materialized a project's Loaves and executable plans without running them; it refuses by naming `oven build`, which does that in 0.6, never an `oven bake` that does not exist.
+# behavior: The legacy `incan oven bake` command points to `oven build` for materializing a project's Loaves and executable without running it. The standalone `oven bake` writes a library asset.
 # cli-commands:
 #   incan oven bake
 #   incan oven bake --project . --format json

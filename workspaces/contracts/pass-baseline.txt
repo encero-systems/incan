@@ -954,3 +954,4 @@ library/cli_dependencies/independent_decorator_releases_bound_receiver
 check/refused/retaining_decorator_keeps_bound_receiver_loan
 check/refused/unknown_decorator_keeps_bound_receiver_loan
 project/storage/durable_db_publication
+project/cli/oven_yank_renders_request
