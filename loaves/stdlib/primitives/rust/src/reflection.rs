@@ -67,8 +67,19 @@ pub trait HasTypeClassName {
 ///
 /// The compiler emits this for source expressions such as `int` when they are used as values. It exists so APIs can
 /// accept `Type[int]`, `Type[float]`, and similar parameters without forcing users to pass strings or dummy values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+///
+/// The token is `Copy` for every `T`, because it holds no value of `T`: a stored token can be read again after it was
+/// passed on, whatever type it names.
+#[derive(Debug, PartialEq, Eq, Hash, Default)]
 pub struct TypeToken<T>(PhantomData<T>);
+
+impl<T> Clone for TypeToken<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for TypeToken<T> {}
 
 impl<T> TypeToken<T> {
     /// Construct a type token for `T`.
