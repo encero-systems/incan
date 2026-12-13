@@ -3,7 +3,8 @@
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from compile_time_trust import DirectCoverage, MISSING_TRUST_CODE, decide_registry_from_coverage
-from files import write
+from files import make_directory, read_bytes, write
+from source_archive_codec import read_archive, write_archive
 from home_paths import TOOLCHAIN
 from local_admission import loaf_entries
 from lock_format import LockDependency, LockFeatures, LockLoaf, LockToolchain, OvenLock, graph_identity, lock_text
@@ -29,9 +30,10 @@ pub def test_source_loaf_carries_only_its_resolved_lock_and_adoption_carries_non
 
     first_path = scratch.path().joinpath("widgets.loaf")
     first = create_source_loaf(member, lock_path, first_path, ["loaf.toml", "src/lib.incn"], false)?
-    assert first.members == ["loaf.toml", "message.txt", "oven.lock", "src/lib.incn", "src/lib.rs"], (
-        f"members: {first.members}"
-    )
+    expected = [
+        "documents/intro.md", "documents/terms", "loaf.toml", "message.txt", "oven.lock", "src/lib.incn", "src/lib.rs",
+    ]
+    assert first.members == expected, f"members: {first.members}"
     match first.lock:
         None => return Err("published source Loaf carried no lock")
         Some(carried) =>
@@ -40,6 +42,10 @@ pub def test_source_loaf_carries_only_its_resolved_lock_and_adoption_carries_non
             )
             assert carried.loaves[0].origin == "root" and carried.loaves[0].path == ""
             assert carried.loaves[1].checksum == "sha256:macro-v1"
+    wire = read_bytes(first_path)?
+    entries = read_archive(wire)?
+    assert [entry.path for entry in entries] == first.members
+    assert write_archive(entries)? == wire, "a source publication is already canonical RFC 125 tar"
     checked = read_source_loaf(first_path, first.digest)?
     assert checked.digest == first.digest
     copied = loaf_entries(member)?
@@ -167,8 +173,13 @@ def write_project(root: Path) -> Result[None, str]:
     io_result(root.joinpath("src").mkdir(true, true))?
     write(
         root.joinpath("loaf.toml"),
-        '[project]\nname = "acme/widgets"\nversion = "1.0.0"\n[rust]\nname = "widgets"\ntype = "lib"\n',
+        '[project]\nname = "acme/widgets"\nversion = "1.0.0"\n'
+        + 'license-files = ["documents/terms"]\nreadme = "documents/intro.md"\n'
+        + '[rust]\nname = "widgets"\ntype = "lib"\n',
     )?
+    make_directory(root.joinpath("documents"))?
+    write(root.joinpath("documents/terms"), "Nested license fixture\n")?
+    write(root.joinpath("documents/intro.md"), "Nested README fixture\n")?
     write(root.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 1\n")?
     write(root.joinpath("src/lib.rs"), 'pub const MESSAGE: &str = include_str!("../message.txt");\n')?
     write(root.joinpath("message.txt"), "literal Rust input\n")?
