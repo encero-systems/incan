@@ -739,7 +739,8 @@ def test_a_standard_relink_builds_its_helper_again_in_the_same_lane() -> Result[
             Ok(_) => assert false, "the fixture supplies no installable driver"
             Err(reason) => assert reason.startswith("driver build must report one incan-rustc-driver"), reason
     actual = read(root.joinpath("requests"))?
-    expected = "helper:seed:seed\ndriver:candidate:candidate:candidate\n" * 2
+    one_relink = "helper:seed:seed\ndriver:candidate:candidate:candidate\n"
+    expected = one_relink + one_relink
     assert actual == expected, f"source generations observed by relink children:\n{actual}"
     helper = lane.joinpath("out/native-builds/toolchain-native")
     assert io_result(helper.read_bytes())? == b"seed", "the helper published other source bytes"

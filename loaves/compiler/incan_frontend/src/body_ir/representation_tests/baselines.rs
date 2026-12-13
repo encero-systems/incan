@@ -65,6 +65,7 @@ pub(super) fn assert_settled_function_seeds() -> Result<(), Box<dyn std::error::
             stored_callable_contracts: context.stored_callable_contracts,
             published_methods: &[],
             model_constants: &Default::default(),
+            signature_docstrings: &Default::default(),
             local_enum_declarations: &Default::default(),
             published_callables: &Default::default(),
             published_newtype_returns: &Default::default(),

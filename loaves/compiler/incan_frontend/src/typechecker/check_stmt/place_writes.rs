@@ -100,6 +100,17 @@ impl TypeChecker {
         object: &Spanned<Expr>,
         span: Span,
     ) {
+        if self
+            .type_info
+            .expr_type(object.span)
+            .is_some_and(|ty| self.is_signature_reflection_type(ty))
+        {
+            self.errors.push(
+                crate::diagnostics::CompileError::type_error("Callable signature metadata is read-only".into(), span)
+                    .with_stable_code("INCAN-T0001"),
+            );
+            return;
+        }
         let Some(root) = Self::written_place_root(object) else {
             return;
         };

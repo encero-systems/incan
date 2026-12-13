@@ -3,7 +3,7 @@
 use incan_syntax::editor_document::CallableSurface;
 use incan_syntax::source_tokens::first_identifier_span_named;
 
-use crate::ast::{Expr, ParamKind, Span, Spanned};
+use crate::ast::{Expr, Span, Spanned};
 use crate::parsed_module::ParsedModule;
 use crate::symbols::{CallableParam, ResolvedType, render_callable_parameters};
 use crate::typechecker::TypeCheckInfo;
@@ -58,12 +58,6 @@ fn call_surface(expression: &Expr, span: Span, source: &str, types: &TypeCheckIn
         };
         Some(parameters.as_slice())
     })?;
-    let erase = callee_span
-        .and_then(|callee| types.expr_type(callee))
-        .is_some_and(|ty| ty.stored_callable_signature().is_some());
-    if !erase && !has_rich_parameters(parameters) {
-        return None;
-    }
     let start = last_type_argument
         .map_or(callee_end, |parameter| parameter.span.end)
         .max(token.end);
@@ -89,9 +83,6 @@ fn value_surface(expression: &Expr, span: Span, source: &str, types: &TypeCheckI
     let ResolvedType::Function(parameters, result) = stored.unwrap_or(ty) else {
         return None;
     };
-    if stored.is_none() && !has_rich_parameters(parameters) {
-        return None;
-    }
     let (signature, parameters) = signature_label(parameters, result, types);
     let label = if stored.is_some() {
         format!("{}[{signature}]", incan_lang::lang::callables::NAME)
@@ -122,21 +113,13 @@ fn value_token(expression: &Expr, span: Span, source: &str) -> Option<Span> {
     }
 }
 
-/// Decide whether the checked shape carries restricted binding or omission information for the editor.
-fn has_rich_parameters(parameters: &[CallableParam]) -> bool {
-    parameters
-        .iter()
-        .any(|slot| slot.kind != ParamKind::Normal || slot.has_default)
-}
-
 /// Render names and omission from the checked parameter model, using source spellings for resolved types.
 fn signature_label(
     parameters: &[CallableParam],
     result: &ResolvedType,
     types: &TypeCheckInfo,
 ) -> (String, Vec<String>) {
-    let identities = &types.declarations.named_type_identities;
-    let type_name = |ty: &ResolvedType| ty.for_source_diagnostic(identities, None).to_string();
+    let type_name = |ty: &ResolvedType| types.checked_signature_type_name(ty);
     let (list, labels) = render_callable_parameters(parameters, type_name);
     (format!("({list}) -> {}", type_name(result)), labels)
 }
