@@ -1,0 +1,133 @@
+"""The installed Rust build path qualifies a Loaf without Cargo."""
+
+from rust::std::env::consts import OS
+from rust::std::process import Command
+from std.fs import Path
+from closure_fixture import installed_oven
+from files import make_directory, read, write
+from observation import file_digest
+from rust_build import rust_output
+from rust_target import decoded
+from rust_unit_receipts import read_receipt
+from scratch import scratch_directory
+
+
+pub def test_rust_facet_host_features_cache_offline_relocation_and_failure() -> Result[None, str]:
+    """
+    1. Build a locked fixture with a host macro and a default feature.
+    2. Repeat the same request and verify that no compiler compilation or probe starts.
+    3. Build the copied sources from their own path while network access is denied on macOS.
+    4. Select another feature configuration, then verify the failure status and diagnostic of an edited source.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = make_fixture(root.joinpath("original"), root.name())?
+    if OS == "macos":
+        assert not Path("/usr/bin/cargo").is_file() and not Path("/bin/cargo").is_file()
+    status, lock_stdout, diagnostic = run_oven(project, ["lock", "."], root.joinpath("lock.trace"))?
+    assert status == 0i32, lock_stdout + diagnostic
+    lock = project.joinpath("oven.lock")
+    original_lock = read(lock)?
+    build = ["build", "--locked", ".", "--profile", "release"]
+    cold = root.joinpath("cold.trace")
+
+    # 1. A target consumer executes with the feature and the expansion from the host producer.
+    initial = build_program(project, build, cold, false)?
+    assert "Rust compiler launch:" in read(cold)?
+    assert program_output(initial)? == "42"
+    artifact = rust_library(project)?
+    digest = file_digest(artifact)?
+
+    # 2. Unchanged compiler inputs and outputs reuse the complete build.
+    warm = root.joinpath("warm.trace")
+    assert build_program(project, build, warm, false)? == initial
+    reuse = read(warm)?
+    assert "Rust compiler launch:" not in reuse, reuse
+    assert "Rust compiler probe:" not in reuse, reuse
+    assert file_digest(rust_library(project)?)? == digest
+
+    # 3. Do not copy target directories. Oven must verify the local graph at the relocated paths.
+    relocated = make_fixture(root.joinpath("relocated"), root.name())?
+    write(relocated.joinpath("oven.lock"), original_lock)?
+    copied = build_program(relocated, build, root.joinpath("relocated.trace"), OS == "macos")?
+    assert program_output(copied)? == "42"
+    assert file_digest(rust_library(relocated)?)? == digest
+    assert read(lock)? == original_lock
+    assert read(relocated.joinpath("oven.lock"))? == original_lock
+
+    # 4. The feature and source edits each change what the compiler must do.
+    feature_request = ["build", ".", "--profile", "release", "--no-default-features"]
+    disabled = build_program(project, feature_request, root.joinpath("feature.trace"), false)?
+    assert program_output(disabled)? == "7"
+    write(project.joinpath("src/lib.rs"), "compile_error!(\"fixture failure from selected Rust source\");\n")?
+    failed, failed_stdout, stderr = run_oven(project, build, root.joinpath("failed.trace"))?
+    assert failed == 1i32, failed_stdout + stderr
+    assert "fixture failure from selected Rust source" in stderr, stderr
+    return Ok(None)
+
+
+def make_fixture(workspace: Path, nonce: str) -> Result[Path, str]:
+    """Create one local macro provider and a feature-selecting Rust library and binary."""
+    project = workspace.joinpath("app")
+    macro = workspace.joinpath("macros")
+    make_directory(project.joinpath("src"))?
+    make_directory(macro.joinpath("src"))?
+    write(workspace.joinpath("loaf.toml"), "[workspace]\nmembers = ['app', 'macros']\n")?
+    app = "[project]\nname = 'fixture_app'\nversion = '1.0.0'\n[project.features]\ndefault = ['full']\nfull = []\n"
+    dependency = "[dependencies]\nfixture_macros = { loaf = 'fixture_macros', path = '../macros' }\n"
+    binary = "[[rust.bin]]\nname = 'fixture_app'\npath = 'src/main.rs'\n"
+    write(project.joinpath("loaf.toml"), app + dependency + binary)?
+    write(project.joinpath("Cargo.toml"), "this file is deliberately invalid Cargo metadata\n")?
+    write(project.joinpath("build.rs"), "compile_error!(\"build.rs was unexpectedly compiled\");\n")?
+    note = f"// conformance input {nonce}\n"
+    value = "#[cfg(feature = \"full\")] pub fn value() -> u32 { fixture_macros::forty_two!() }\n"
+    baseline = "#[cfg(not(feature = \"full\"))] pub fn value() -> u32 { 7 }\n"
+    write(project.joinpath("src/lib.rs"), note + value + baseline)?
+    write(project.joinpath("src/main.rs"), "fn main() { println!(\"{}\", fixture_app::value()); }\n")?
+    identity = "[project]\nname = 'fixture_macros'\nversion = '1.0.0'\n[rust]\ntype = 'proc-macro'\n"
+    write(macro.joinpath("loaf.toml"), identity)?
+    code = "use proc_macro::TokenStream; #[proc_macro] pub fn forty_two(_: TokenStream) -> TokenStream {"
+    write(macro.joinpath("src/lib.rs"), code + "\"42\".parse().unwrap_or_default() }\n")?
+    return Ok(project)
+
+
+def rust_library(project: Path) -> Result[Path, str]:
+    """Look up the selected application library in its build receipt."""
+    path = rust_output(project, "release").joinpath("units.json")
+    receipt = read_receipt(path)?
+    return Ok(Path(receipt["fixture_app"].artifact))
+
+
+def build_program(project: Path, arguments: list[str], trace: Path, offline: bool) -> Result[Path, str]:
+    """Require the selected CLI build to produce a runnable binary and warn once per inert input."""
+    status, stdout, stderr = run_oven(project, arguments, trace, offline)?
+    assert status == 0i32, f"{stdout}\n{stderr}"
+    assert len([line for line in stderr.split("\n") if "build script" in line and "is inert" in line]) == 1, stderr
+    assert "loaf.toml is authoritative" in stderr, stderr
+    assert "fixture_macros (host)" in stdout, stdout
+    for line in stdout.split("\n"):
+        if line.startswith("binary: "):
+            return Ok(Path(line[len("binary: "):]))
+    return Err(f"Oven reported no binary: {stdout}")
+
+
+def program_output(binary: Path) -> Result[str, str]:
+    """Run the exact binary named by Oven and require success."""
+    result = Command.new(binary.0).output().map_err((error) => str(error))?
+    assert result.status.success(), decoded(result.stderr)
+    return Ok(decoded(result.stdout).strip())
+
+
+def run_oven(
+    project: Path, arguments: list[str], trace: Path, offline: bool = false,
+) -> Result[tuple[i32, str, str], str]:
+    """Use the installed command with a Cargo-free PATH and fresh trace output."""
+    oven = installed_oven()?.0
+    mut command = Command.new(oven)
+    if offline:
+        command = Command.new("/usr/bin/sandbox-exec")
+        command.args(["-p", "(version 1) (allow default) (deny network*)", oven])
+    command.args(arguments).current_dir(project.0).env("PATH", "/usr/bin:/bin")
+    command.env("OVEN_OWNER", "off").env("INCAN_RUST_SCHEDULER", "serial").env("OVEN_TRACE", trace.0)
+    result = command.output().map_err((error) => str(error))?
+    return Ok((result.status.code().unwrap_or(-1), decoded(result.stdout), decoded(result.stderr)))
