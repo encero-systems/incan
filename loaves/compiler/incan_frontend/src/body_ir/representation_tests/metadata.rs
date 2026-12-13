@@ -76,7 +76,8 @@ fn assert_metadata_publication(
     Ok(())
 }
 
-/// Admit the real SDK metadata declaration before checking a source helper that obtains it without an import.
+/// Admit the SDK's metadata declarations in isolation. Unrelated traversal procedures need the installed Rust
+/// signatures, which the library contract tests exercise through the full SDK.
 fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModule), Box<dyn std::error::Error>> {
     use crate::api_metadata::{
         CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, collect_checked_api_metadata,
@@ -90,9 +91,20 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
     let sdk = include_str!("../../../../../stdlib/primitives/src/primitives/reflection.incn");
     let facade = include_str!("../../../../../stdlib/primitives/src/reflection.incn");
     let tokens = crate::lexer::lex(sdk).map_err(|errors| format!("{errors:?}"))?;
-    let declaration = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut declaration = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let is_metadata = |name: &str| matches!(name, "FieldInfo" | "LifecycleInfo");
+    declaration
+        .declarations
+        .retain(|declaration| crate::typechecker::declaration_name(declaration).is_some_and(is_metadata));
     let tokens = crate::lexer::lex(facade).map_err(|errors| format!("{errors:?}"))?;
-    let facade = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut facade = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    for declaration in &mut facade.declarations {
+        if let crate::ast::Declaration::Import(import) = &mut declaration.node
+            && let crate::ast::ImportKind::From { items, .. } = &mut import.kind
+        {
+            items.retain(|item| is_metadata(&item.name));
+        }
+    }
     let owner_path = vec!["primitives".to_owned(), "reflection".to_owned()];
     let mut modules = Vec::new();
     let mut checked_exports = Vec::new();

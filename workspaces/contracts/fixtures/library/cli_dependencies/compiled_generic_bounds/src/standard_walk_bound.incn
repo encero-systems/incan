@@ -25,10 +25,11 @@ model TypedI8 with Reconstruct:
         """Describe the scalar spelling used by the caller's field description."""
         return ShapeInfo(
             name="TypedI8",
-            identity=b"",
+            identity=None,
             renamed_from=NO_RENAMES,
             renamed_from_lifecycle=None,
-            spelling="i8",
+            selector=None,
+            spelling=Some("i8"),
             fields=NO_FIELDS,
             variants=NO_VARIANTS,
         )
