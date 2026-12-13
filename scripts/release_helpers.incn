@@ -18,6 +18,7 @@ pub const SEED_GENERATION_SOURCES: FrozenList[str] = [
     "loaves/kernel/incan_lang",
     "loaves/kernel/incan_authority",
     "loaves/platform",
+    "loaves/kernel/incan_crumb_codec",
 ]
 
 

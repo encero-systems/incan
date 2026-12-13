@@ -79,6 +79,13 @@ def test_stock_relink_starts_with_an_edited_platform_provider() -> Result[None, 
         "from check_support import", "from bootstrap_io import",
     ).replace("from release_helpers import", "from release_git import")
     assert mirrored == expected, "the bootstrap and embedded release must select the same seed sources"
+    marker = "pub const SEED_GENERATION_SOURCES: FrozenList[str] = ["
+    release_roots = read(repository.joinpath("scripts/release_helpers.incn"))?.split(marker)
+    launcher_roots = read(repository.joinpath("scripts/relink_start/release_git.incn"))?.split(marker)
+    assert len(release_roots) == 2 and len(launcher_roots) == 2
+    assert launcher_roots[1].split("]")[0] == release_roots[1].split("]")[0], (
+        "the bootstrap and embedded release must compare the same native source roots"
+    )
     source = lane.joinpath("incan")
     make_directory(source)?
     archive = lane.joinpath("source.tar")
