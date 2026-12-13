@@ -171,8 +171,21 @@ impl TypeChecker {
         Option<SignatureDocumentationRead>,
     ) {
         let stable = self.type_info.declarations.source_identities.get(identity);
-        if let SymbolOrigin::Package { module_path, .. } = &identity.origin
-            && let Some(entry) = self.loaves.declaring_loaf(identity)
+        if let SymbolOrigin::Package { library, module_path } = &identity.origin
+            && let Some((entry, callable)) = self
+                .loaves
+                .package_names()
+                .filter(|(_, name)| *name == library.as_str())
+                .filter_map(|(key, _)| self.loaves.entry(key))
+                .find_map(|entry| {
+                    let metadata = &entry.artifact.manifest.contract_metadata;
+                    let callable = metadata
+                        .api
+                        .as_ref()
+                        .and_then(|api| published_callable(api, module_path, identity));
+                    // Methods are declarations inside their owner's API, not root exports of the identity graph.
+                    (callable.is_some() || metadata.identity_graph.publishes(identity)).then_some((entry, callable))
+                })
         {
             let metadata = &entry.artifact.manifest.contract_metadata;
             let signature = metadata
@@ -186,11 +199,7 @@ impl TypeChecker {
             } else {
                 StableDeclarationId::from_canonical(identity, signature, None).map(|id| id.render_compact())
             };
-            if let Some((anchor, parameters)) = metadata
-                .api
-                .as_ref()
-                .and_then(|api| published_callable(api, module_path, identity))
-            {
+            if let Some((anchor, parameters)) = callable {
                 let (doc, read) = match self.loaves.reflected_docstring(&entry.key, &anchor.id) {
                     Ok(selected) => (
                         selected
