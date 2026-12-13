@@ -40,8 +40,9 @@ fn a_namespace_header_carries_the_records_admission_facts_without_its_payloads()
     let mut value = namespace();
     let record = encode_graph_namespace_value(&value).map_err(|fault| format!("{fault:?}"))?;
     let header = namespace_header_of(&record)?.ok_or("a current namespace record has no header")?;
-    let (selected_header, selected_interface) =
-        namespace_admission_records(&record)?.ok_or("a current namespace has no admission records")?;
+    let (roots, admission) = namespace_admission_records(&record)?;
+    assert_eq!(roots, value.package_roots);
+    let (selected_header, selected_interface) = admission.ok_or("a current namespace has no admission records")?;
     assert_eq!(selected_header, header);
     assert_eq!(selected_interface, value.interface);
     assert!(header.len() < record.len());
@@ -81,7 +82,9 @@ fn a_namespace_header_needs_a_proof_and_refuses_damage() -> Result<(), String> {
     older.identity_proof.clear();
     let record = encode_graph_namespace_value(&older).map_err(|fault| format!("{fault:?}"))?;
     assert!(namespace_header_of(&record)?.is_none());
-    assert!(namespace_admission_records(&record)?.is_none());
+    let (roots, admission) = namespace_admission_records(&record)?;
+    assert!(admission.is_none());
+    assert_eq!(roots, older.package_roots);
     let record = encode_graph_namespace_value(&namespace()).map_err(|fault| format!("{fault:?}"))?;
     let header = namespace_header_of(&record)?.ok_or("missing header")?;
     assert!(decode_namespace_header(&header[..header.len() - 1]).is_err());

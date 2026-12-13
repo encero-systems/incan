@@ -84,7 +84,7 @@ fn path_and_source_method_results_supply_temporary_receivers() -> Result<(), Box
     let consumer = "from views import Path\n\ndef owned_child(root: Borrowed[Path]) -> Owned[Path]:\n    return root.joinpath(\"/\").joinpath(\"owned\")\n";
     let receiver_spans = joinpath_receiver_spans(consumer)?;
     for (route, checker) in
-        consumer_checkers_with_package_path(provider, consumer, Some("incan_stdlib_system"), path_module.clone())?
+        consumer_checkers_with_package_path(provider, consumer, Some("std/system"), path_module.clone())?
     {
         let (owner, flow) = checker
             .type_info
@@ -164,7 +164,7 @@ fn assert_canonical_joinpath_selection(
     assert!(
         matches!(&call.callee.origin,
             incan_semantics_core::SymbolOrigin::Package { library, module_path }
-                if library == "incan_stdlib_system"
+                if library == "std/system"
                     && module_path.iter().map(String::as_str).eq(["fs", "path"])),
         "{route}: {:?}",
         call.callee
@@ -245,7 +245,7 @@ fn assert_joinpath_identities_agree(
     assert!(
         matches!(&result_identity.origin,
             incan_semantics_core::SymbolOrigin::Package { library, module_path }
-                if library == "incan_stdlib_system"
+                if library == "std/system"
                     && module_path.iter().map(String::as_str).eq(["fs", "path"])),
         "{route}: {result_identity:?}"
     );
@@ -307,12 +307,9 @@ fn assert_ordinary_joinpath_temporaries(
 
     let other_provider = "pub type Other = newtype str:\n    pub def joinpath(self, segment: str) -> Other:\n        return Other(self.0 + segment)\n";
     let other_consumer = "from views import Other\n\ndef owned_child(root: Borrowed[Other]) -> Owned[Other]:\n    return root.joinpath(\"/\").joinpath(\"owned\")\n";
-    for (route, checker) in consumer_checkers_with_package_path(
-        other_provider,
-        other_consumer,
-        Some("incan_stdlib_system"),
-        path_module.clone(),
-    )? {
+    for (route, checker) in
+        consumer_checkers_with_package_path(other_provider, other_consumer, Some("std/system"), path_module.clone())?
+    {
         assert_joinpath_temporary(route, &checker)?;
     }
 
@@ -321,7 +318,7 @@ fn assert_ordinary_joinpath_temporaries(
     for (route, checker) in consumer_checkers_with_package_path(
         changed_result_provider,
         changed_result_consumer,
-        Some("incan_stdlib_system"),
+        Some("std/system"),
         path_module,
     )? {
         assert_joinpath_temporary(route, &checker)?;
@@ -359,7 +356,7 @@ fn standard_path_wrapped_slot_survives_the_complete_value_lifecycle() -> Result<
     for (route, mut checker) in consumer_checkers_with_package_path(
         provider,
         consumer,
-        Some("incan_stdlib_system"),
+        Some("std/system"),
         vec!["fs".to_string(), "path".to_string()],
     )? {
         assert_no_lifecycle_refusals(route, &checker, &expected)?;
@@ -406,7 +403,7 @@ fn standard_path_wrapped_slot_survives_the_complete_value_lifecycle() -> Result<
             assert!(
                 matches!(&identity.origin,
                     incan_semantics_core::SymbolOrigin::Package { library, module_path }
-                        if library == "incan_stdlib_system"
+                        if library == "std/system"
                             && module_path.iter().map(String::as_str).eq(["fs", "path"])),
                 "{route}: {identity:?}"
             );

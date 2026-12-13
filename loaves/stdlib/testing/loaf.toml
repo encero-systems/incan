@@ -1,5 +1,5 @@
 [project]
-name = "incan_stdlib_testing"
+name = "std/testing"
 version = "0.5.0"
 license = "Apache-2.0"
 private = true
@@ -14,4 +14,4 @@ root = "rust"
 
 [dependencies]
 incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
-incan_std_primitives = { loaf = "incan_stdlib_primitives", path = "../primitives", version = "0.5.0" }
+incan_std_primitives = { loaf = "std/primitives", path = "../primitives", version = "0.5.0" }

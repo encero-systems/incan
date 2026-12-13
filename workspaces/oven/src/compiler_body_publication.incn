@@ -83,7 +83,9 @@ from compiler_selected_body_roots import BodyRootSelection
 from compiler_lowering_settlement import check_reused_output, require_plan_refusal, settle_reported_lowering
 from engine_lowering_evidence import LoweredFunction, PlanRefusalReport, SelectedBodyRoot
 from stale_retention import StaleKind, StaleRetention
-from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_call_shape_key
+from selected_provider_call_shapes import (
+    ProviderCallShapeSelection, dependency_provider_keys, namespace_provider_bindings,
+)
 from compiler_source_projection import (
     SourceFamily,
     SourceProjection,
@@ -424,7 +426,7 @@ def stage_compiled_body_values(
                 local_reads.append(prepared_product_request(declarations[dependency.identity]))
                 environment.add(dependency.identity)
             offered.extend(dependency_read_keys(projections, unit, origin, dependency, editable_packages)?)
-            if let Some(key) = dependency_call_shape_key(provider_shapes, origin, dependency)?:
+            for key in dependency_provider_keys(provider_shapes, origin, dependency)?:
                 local_reads.append(prepared_product_request(key))
             for key in dependency_span_keys(projections, dependency, editable_packages)?:
                 local_reads.append(prepared_product_request(key))
@@ -551,6 +553,8 @@ def stage_compiled_namespaces(
     """
     for namespace in namespaces:
         projection = projections[namespace.module]
+        value = namespace_record(namespace)?
+        roots, admission = namespace_admission_records(value)?
         key = namespace_key(origin, namespace.module)
         mut reads = [
             prepared_product_request(projection.header.key),
@@ -561,6 +565,9 @@ def stage_compiled_namespaces(
             reads.append(prepared_product_request(feature.key))
         for owner in projection.owners:
             reads.append(prepared_product_request(owner.key))
+        for binding in namespace_provider_bindings(origin, roots)?:
+            if source.holds(encode_record_key(binding)?):
+                reads.append(prepared_product_request(binding))
         for dependency in namespace.dependencies:
             reads.append(prepared_product_request(declaration_index_key(origin, dependency)))
             reads.append(prepared_product_request(owner_census_key(origin, dependency)))
@@ -578,7 +585,6 @@ def stage_compiled_namespaces(
         if namespace.module in scopes.namespaces:
             reads.extend([prepared_product_request(binding) for binding in scopes.namespaces[namespace.module]])
         receipt = source.receipt(scope, key, reads, position.evidence)?
-        value = namespace_record(namespace)?
         _ = prepare_evaluation(
             prepared,
             "compiled-namespace-" + namespace.module,
@@ -587,7 +593,7 @@ def stage_compiled_namespaces(
             receipt,
         )?
         # A checker can select the header and open the positioned interface under the same snapshot.
-        if let Some((header, interface)) = namespace_admission_records(value)?:
+        if let Some((header, interface)) = admission:
             header_key = namespace_header_key(origin, namespace.module)
             header_receipt = source.receipt(scope, header_key, reads, position.evidence)?
             _ = prepare_evaluation(prepared, "compiled-namespace-header-" + namespace.module, rank, header, header_receipt)?

@@ -4,7 +4,7 @@
 # expect-stdout-contains:
 #   program `closure_of_unrelated_primitive_hex` reaches 2 packages
 #   incan_native_runtime
-#   incan_stdlib_primitives
+#   std/primitives
 # expect-exit: 0
 
 from std.primitives import hexlify
