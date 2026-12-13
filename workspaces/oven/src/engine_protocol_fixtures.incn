@@ -48,7 +48,10 @@ pub def owner_stop(binary: str, home: Path, store: Path) -> Result[None, str]:
     command.args(["owner", "stop"]).env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0)
     outcome = command.output().map_err((error) => str(error))?
     if not outcome.status.success():
-        return Err(f"oven owner stop failed: {str(from_utf8(outcome.stderr).map_err((error) => str(error))?)}")
+        # The status names the exit code, or the signal that ended a stop that printed nothing.
+        printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+        reported = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+        return Err(f"oven owner stop failed ({outcome.status}); stdout: {printed}; stderr: {reported}")
     return Ok(None)
 
 
