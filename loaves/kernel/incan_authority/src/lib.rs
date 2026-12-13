@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 pub mod authority;
 mod authority_decisions;
 mod canonical_symbols;
+pub mod receipts;
 mod source_span;
 mod source_targets;
 

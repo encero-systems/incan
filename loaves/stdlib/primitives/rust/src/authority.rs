@@ -35,8 +35,20 @@ fn invocation() -> &'static StaticAuthority {
     })
 }
 
-/// Decide a compiler-projected provider invocation before its code runs. An empty reason denotes acceptance.
+/// Decide one compiler-projected provider invocation, recording refusals before returning to the caller.
+pub fn provider_begin(encoded: &str, scope: &[&str]) -> i64 {
+    crate::receipts::begin(projected_authority(encoded, scope))
+}
+
+/// Keep the seed compiler's decision-only native signature available while it builds the current compiler.
 pub fn provider_refusal(encoded: &str, scope: &[&str]) -> String {
+    projected_authority(encoded, scope)
+        .denial_reason()
+        .map_or_else(String::new, |reason| reason.as_str().to_owned())
+}
+
+/// Decide the checked request with its evaluated scopes and the selected invocation policy.
+fn projected_authority(encoded: &str, scope: &[&str]) -> OperationAuthority {
     let mut request: AuthorityRequest = match serde_json::from_str(encoded) {
         Ok(request) => request,
         Err(error) => panic!("invalid checked provider request: {error}"),
@@ -47,8 +59,6 @@ pub fn provider_refusal(encoded: &str, scope: &[&str]) -> String {
             .map(|pair| (pair[0].to_owned(), pair[1].to_owned())),
     );
     authorize(invocation(), &request)
-        .denial_reason()
-        .map_or_else(String::new, |reason| reason.as_str().to_owned())
 }
 
 /// Borrow the exact string carrier native scope projections already hold without moving the provider's input.

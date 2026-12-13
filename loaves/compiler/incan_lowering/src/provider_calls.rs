@@ -2,7 +2,7 @@
 
 use incan_lang::lang::stdlib;
 use incan_mir_plan_native::{
-    Carrier, Operand, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign,
+    BinaryOp, Carrier, Constant, Operand, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, BodyIrModule, Constant as SourceConstant, NamedCallableTarget,
@@ -13,9 +13,10 @@ use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 use crate::assignments::assignment_place;
 use crate::callable_calls::lower_named_target;
 use crate::formatting::display_operand;
-use crate::frame::{Builder, drop_owned, external_call, forget_owned, place_type, read_place, temporary, text_literal};
+use crate::frame::{Builder, external_call, forget_owned, literal, place_type, read_place, temporary, text_literal};
 use crate::matches::join_branch_owners;
 use crate::operand_borrows::borrow_text_operand;
+use crate::option_tests::enum_tag;
 use crate::options::{carrier_layout, replace_owned_destination};
 use crate::plan_indices::{plan_index, table_position};
 use crate::sequence_builtins::source_operand_type;
@@ -54,32 +55,26 @@ pub(super) fn lower_provider_call(
     let request = plan.authority_request();
     let encoded = serde_json::to_string(&request).map_err(|error| error.to_string())?;
     let scope = projected_scope(builder, plan, arguments, span)?;
-    let reason = temporary(builder, PlanType::String, span);
+    let ticket = temporary(builder, PlanType::Int, span);
     external_call(
         builder,
-        "incan_native_runtime::provider_refusal",
+        "incan_native_runtime::provider_begin",
         vec![PlanType::StrRef, PlanType::StrSlice],
-        PlanType::String,
+        PlanType::Int,
         vec![text_literal(&encoded, span), scope],
-        reason.clone(),
+        ticket.clone(),
         span,
     );
-    let reason_ref = temporary(builder, PlanType::StringRef, span);
+    let denied = temporary(builder, PlanType::Bool, span);
     builder.emit(plan_assign(
-        reason_ref.clone(),
-        RvalueKind::Borrow(reason.clone()),
+        denied.clone(),
+        RvalueKind::Binary(
+            BinaryOp::Less,
+            read_place(ticket.clone(), false, span),
+            literal(Constant::Int(0), span),
+        ),
         span,
     ));
-    let denied = temporary(builder, PlanType::Bool, span);
-    external_call(
-        builder,
-        "incan_native_runtime::truth_text",
-        vec![PlanType::StringRef],
-        PlanType::Bool,
-        vec![read_place(reason_ref, false, span)],
-        denied.clone(),
-        span,
-    );
     let invoke = builder.new_block(span);
     let deny = builder.new_block(span);
     let join = builder.new_block(span);
@@ -91,7 +86,6 @@ pub(super) fn lower_provider_call(
 
     // ---- Native call and typed denial ----
     builder.select(invoke);
-    drop_owned(builder, reason.local, span);
     // The checked provider identity selects the same body as the retained local source call.
     let direct_call_id = builder
         .program
@@ -109,11 +103,22 @@ pub(super) fn lower_provider_call(
         trait_arguments: None,
     };
     lower_named_target(module, builder, &target, arguments, destination, span)?;
+    settle_receipt(builder, ticket.clone(), output.clone(), span);
     let call_owners = builder.owned.clone();
     let call_end = i64::try_from(builder.current).map_err(|error| error.to_string())?;
 
     builder.select(deny);
     builder.owned = before;
+    let reason = temporary(builder, PlanType::String, span);
+    external_call(
+        builder,
+        "incan_native_runtime::provider_denial",
+        vec![PlanType::Int],
+        PlanType::String,
+        vec![read_place(ticket, false, span)],
+        reason.clone(),
+        span,
+    );
     let denial = materialize_denial(builder, error_type, &request, reason, span)?;
     replace_owned_destination(builder, output, RvalueKind::Enum(result_owner, 1, vec![denial]), span);
     let deny_owners = builder.owned.clone();
@@ -121,6 +126,45 @@ pub(super) fn lower_provider_call(
     builder.owned = join_branch_owners(builder, join, &[call_end, deny_end], &[call_owners, deny_owners], span)?;
     builder.select(join);
     Ok(())
+}
+
+/// Settle a reporting attempt using the selected result variant. Permissive skips the receipt runtime altogether.
+fn settle_receipt(
+    builder: &mut Builder,
+    ticket: incan_mir_plan_native::Place,
+    output: incan_mir_plan_native::Place,
+    span: &SourceSpan,
+) {
+    let reporting = temporary(builder, PlanType::Bool, span);
+    builder.emit(plan_assign(
+        reporting.clone(),
+        RvalueKind::Binary(
+            BinaryOp::Greater,
+            read_place(ticket.clone(), false, span),
+            literal(Constant::Int(0), span),
+        ),
+        span,
+    ));
+    let record = builder.new_block(span);
+    let next = builder.new_block(span);
+    builder.finish(
+        TerminatorKind::SwitchBool(read_place(reporting, false, span), next, record),
+        span,
+    );
+    builder.select(record);
+    let tag = enum_tag(builder, output, span);
+    let unit = temporary(builder, PlanType::Unit, span);
+    external_call(
+        builder,
+        "incan_native_runtime::provider_finish",
+        vec![PlanType::Int, PlanType::Int],
+        PlanType::Unit,
+        vec![read_place(ticket, false, span), read_place(tag, false, span)],
+        unit,
+        span,
+    );
+    builder.finish(TerminatorKind::Goto(next), span);
+    builder.select(next);
 }
 
 /// Borrow the actual, already evaluated argument slots that supply capability scope dimensions.
