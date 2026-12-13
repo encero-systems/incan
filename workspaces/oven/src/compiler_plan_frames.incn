@@ -9,20 +9,55 @@ from pub::incan_mir_plan import (
 )
 from pub::incan_platform.error_text import io_result
 from pub::internal_models_bindings import single_row_reference_prefix
-from files import parse_json, read
+from compiler_native_interface import INDEX as INTERFACE_INDEX, PART as INTERFACE_PART, index_parts
+from files import parse_json, read, read_bytes
 from publication import publish, publish_binary
 
 # A selected staged page names its segment, offset, length, and digest on one tab-separated line.
 pub const FRAME_LIST: str = "frames.list"
+pub const CHECKED_RANGE_LIST: str = "checked-ranges.list"
 
 
-pub def stage_native_plan_frames(records: Path, cache: Path) -> Result[None, str]:
+pub def stage_checked_ranges(staging: Path, cache: Path) -> Result[None, str]:
+    """Rebind selected checked graph frames to immutable ranges in the worker's fixed exchange."""
+    inventory = staging.joinpath(CHECKED_RANGE_LIST)
+    mut kept: set[str] = set()
+    if inventory.is_file():
+        for line in read(inventory)?.split("\n"):
+            if line == "":
+                continue
+            fields = line.split("\t")
+            if len(fields) != 4:
+                return Err("malformed checked graph range")
+            segment, offset, length, digest = fields[0], fields[1], fields[2], fields[3]
+            if not canonical_digest(digest):
+                return Err("checked graph range has no canonical digest")
+            name = digest + ".seg"
+            publish_native_plan_frame(cache.joinpath(name), Path(segment), offset, length, digest)?
+            kept.add(name)
+        io_result(inventory.unlink())?
+    for frame in io_result(cache.iterdir())?:
+        if frame.name() not in kept:
+            io_result(frame.unlink())?
+    return Ok(None)
+
+
+pub def stage_native_plan_frames(records: Path, cache: Path, prepared: Option[Path] = None) -> Result[None, str]:
     """Rebind admitted native Plan reads to exact page bytes inside the compiler's input grant."""
     inventory = records.joinpath(FRAME_LIST)
     admissions = records.joinpath("admissions")
+    interface = records.joinpath(INTERFACE_INDEX)
     mut kept: set[str] = set()
-    if inventory.is_file() and admissions.is_dir():
-        selected = selected_native_frames(admissions)?
+    if inventory.is_file() and (prepared is not None or admissions.is_dir() or interface.is_file()):
+        mut selected: dict[str, str] = {}
+        if let Some(path) = prepared:
+            selected = selected_prepared_frames(path)?
+        elif admissions.is_dir():
+            selected = selected_native_frames(admissions)?
+        if interface.is_file():
+            parts = index_parts(read_bytes(interface)?)?
+            for name in parts.keys():
+                selected[name + INTERFACE_PART] = parts[name]
         mut rebound: list[str] = []
         for line in read(inventory)?.split("\n"):
             if line == "":
@@ -47,6 +82,19 @@ pub def stage_native_plan_frames(records: Path, cache: Path) -> Result[None, str
     return Ok(None)
 
 
+def selected_prepared_frames(path: Path) -> Result[dict[str, str], str]:
+    """Read the compiler's page selections before the successful native run can publish its notes."""
+    mut selected: dict[str, str] = {}
+    for line in read(path)?.split("\n"):
+        if line == "":
+            continue
+        fields = line.split("\t")
+        if len(fields) != 2 or not canonical_digest(fields[1]) or fields[0] in selected:
+            return Err("invalid prepared positioned Plan page selection")
+        selected[fields[0]] = fields[1]
+    return Ok(selected)
+
+
 def selected_native_frames(admissions: Path) -> Result[Dict[str, str], str]:
     """Select only the positioned backing pages the detached native compiler reopens."""
     mut selected: Dict[str, str] = {}
@@ -59,7 +107,7 @@ def selected_native_frames(admissions: Path) -> Result[Dict[str, str], str]:
 
 
 def publish_native_plan_frame(frame: Path, segment: Path, start: str, size: str, digest: str) -> Result[None, str]:
-    """Transfer one bounded range once per grant without exposing its Bakery segment to the compiler."""
+    """Transfer one bounded range once per grant while keeping its original Bakery segment private."""
     if frame.is_file():
         return Ok(None)
     offset = parse_json(start)?.as_int().unwrap_or(-1)

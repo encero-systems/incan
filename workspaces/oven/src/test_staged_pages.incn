@@ -14,6 +14,7 @@ from scratch import scratch_directory
 from incan_units import obtain_executable
 from compiler_body_values import SelectedBodyPage
 from compiler_body_keys import body_key
+from compiler_native_interface import INDEX as INTERFACE_INDEX, PART as INTERFACE_PART
 from compiler_plan_frames import stage_native_plan_frames
 from files import read, read_bytes, write
 from freshness_fixtures import make_executable
@@ -142,6 +143,16 @@ def verify_native_frame_exchange(root: Path, records: Path, unselected: str) -> 
     stage_native_plan_frames(records, cache)?
     assert read_bytes(frame)? == b"selected"
     io_result(admission.unlink())?
+    prepared = root.joinpath("native-pages.list")
+    write(prepared, f"{NAMED}\t{digest}\n")?
+    interface = records.joinpath(INTERFACE_INDEX)
+    write(interface, f"unit-enums\t{digest}\n")?
+    part = "unit-enums" + INTERFACE_PART
+    write(inventory, original + f"{part}\t{segment.0}\t8\t8\t{digest}\n")?
+    stage_native_plan_frames(records, cache, Some(prepared))?
+    assert read_bytes(frame)? == b"selected"
+    assert read(inventory)? == f"{NAMED}\t{frame.0}\t0\t8\t{digest}\n{part}\t{frame.0}\t0\t8\t{digest}\n"
+    io_result(interface.unlink())?
     stage_native_plan_frames(records, cache)?
     assert not frame.exists()
     return Ok(None)
