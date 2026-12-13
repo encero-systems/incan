@@ -1,8 +1,8 @@
 //! Close checked generated type metadata against the same retained nominal declaration used for storage.
 
-use incan_mir_plan_native::{Constant, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
-use incan_semantics_core::SemanticSourceTargetKind;
+use incan_mir_plan_native::{Constant, Operand, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 use incan_semantics_core::body_ir::{Place as SourcePlace, TypeMetadataOperation, TypeMetadataTarget};
+use incan_semantics_core::{IncanPrimitiveType, IncanType, SemanticSourceTargetKind};
 
 use crate::checked_values::scalar_place;
 use crate::frame::{Builder, drop_owned, literal, place_type, read_place, text_literal, track_rvalue_moves};
@@ -35,6 +35,16 @@ pub fn lower_type_metadata(
         return Err("unsupported Body IR type metadata owner".into());
     }
     let closed = substitute(&target.receiver_type, &builder.type_parameters, &builder.type_arguments)?;
+    if let Some(class_name) = primitive_class_name(target, &closed) {
+        let name = owned_literal(builder, &class_name, span);
+        return store_metadata(
+            builder,
+            read_place(name, true, span),
+            PlanType::String,
+            destination,
+            span,
+        );
+    }
     let PlanType::Model(owner, _) = model_type(builder.constructors(), builder.nominals(), &closed, "")? else {
         return Err("unsupported Body IR type metadata without a retained nominal layout".into());
     };
@@ -73,6 +83,38 @@ pub fn lower_type_metadata(
         }
         TypeMetadataOperation::SignatureTypeDisplay => return Err("unsupported nominal metadata operation".into()),
     };
+    store_metadata(builder, value, result, destination, span)
+}
+
+/// The source name `T.__class_name__()` reports for a primitive type argument: the spelling the program writes, the
+/// same one the standard library's primitive reflection carriers return. Only the class-name contract applies.
+fn primitive_class_name(target: &TypeMetadataTarget, closed: &IncanType) -> Option<String> {
+    if !matches!(target.operation, TypeMetadataOperation::ClassName)
+        || target.member.declaration_name != "__class_name__"
+        || target.owner.kind != SemanticSourceTargetKind::GenericBinder
+    {
+        return None;
+    }
+    match closed {
+        IncanType::Primitive(
+            primitive @ (IncanPrimitiveType::Int
+            | IncanPrimitiveType::Float
+            | IncanPrimitiveType::Numeric(_)
+            | IncanPrimitiveType::Bool
+            | IncanPrimitiveType::Str),
+        ) => Some(primitive.to_string()),
+        _ => None,
+    }
+}
+
+/// Write one metadata result into its checked destination carrier.
+fn store_metadata(
+    builder: &mut Builder,
+    value: Operand,
+    result: PlanType,
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
     let Some(place) = destination else {
         return Err("unsupported Body IR discarded type metadata".into());
     };
