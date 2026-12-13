@@ -46,14 +46,37 @@ fn whole_plan_digest(plan: &Plan) -> Result<(usize, [u8; 32]), String> {
     Ok(digest.finish())
 }
 
-/// A library's native symbol namespace follows the lowered code, including reflected literals, without mixing
-/// documentation the checked program never materialized into that namespace.
-pub(crate) fn library_metadata(plan: &Plan, root: &std::path::Path, args: &mut [String]) -> Result<(), String> {
-    let Some(metadata) = args.iter_mut().find(|arg| arg.starts_with("-Cmetadata=incan-unit-")) else {
+/// A library's native symbol namespace follows the lowered code, target and compiler options. Remap sources are
+/// placement details and the existing metadata argument includes the raw documentation being projected away.
+pub(crate) fn library_metadata(
+    plan: &Plan,
+    root: &std::path::Path,
+    target: &str,
+    args: &mut [String],
+) -> Result<(), String> {
+    let Some(metadata) = args.iter().position(|arg| arg.starts_with("-Cmetadata=incan-unit-")) else {
         return Ok(());
     };
-    let (_, digest) = incan_mir_plan_native::with_logical_span_paths(root, || whole_plan_digest(plan))?;
-    *metadata = format!("-Cmetadata=incan-library-plan-{}", hex::encode(digest));
+    let (_, plan_digest) = incan_mir_plan_native::with_logical_span_paths(root, || whole_plan_digest(plan))?;
+    let options = args.iter().enumerate().filter_map(|(index, arg)| {
+        if index == metadata {
+            None
+        } else {
+            Some(
+                arg.strip_prefix("--remap-path-prefix=")
+                    .and_then(|mapping| mapping.rsplit_once('='))
+                    .map_or(arg.as_str(), |(_, destination)| destination),
+            )
+        }
+    });
+    let mut digest = Sha256::new();
+    digest.update(plan_digest);
+    for input in std::iter::once(target).chain(options) {
+        digest.update(input.len().to_string());
+        digest.update(b":");
+        digest.update(input);
+    }
+    args[metadata] = format!("-Cmetadata=incan-library-plan-{}", hex::encode(digest.finalize()));
     Ok(())
 }
 

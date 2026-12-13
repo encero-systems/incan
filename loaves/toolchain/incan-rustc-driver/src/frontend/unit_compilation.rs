@@ -477,7 +477,12 @@ impl CheckedUnit<'_> {
         // Clove archives a checked binding links are found in the directories Oven compiled them into (RFC 159).
         let mut rustc_args = dependencies.rustc_args;
         if self.kind == UnitKind::Library && self.mixed_name.is_none() {
-            crate::native_plan_report::library_metadata(&plan, &self.project_root, &mut rustc_args)?;
+            crate::native_plan_report::library_metadata(
+                &plan,
+                &self.project_root,
+                &self.identity.target,
+                &mut rustc_args,
+            )?;
         }
         rustc_args.extend(
             crate::foreign::clove_link_arguments(&plan, &self.cloves).map_err(|error| {
