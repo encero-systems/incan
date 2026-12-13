@@ -77,7 +77,6 @@ pub const FROM_CRUMB_METHOD: &str = "from_crumb";
 
 /// Primitive reflection carrier returned by the generated stored shape member.
 pub const SHAPE_INFO: &str = "ShapeInfo";
-
 /// Primitive carriers used by checked callable reflection.
 pub mod signature {
     pub const SIGNATURE: &str = "SignatureInfo";

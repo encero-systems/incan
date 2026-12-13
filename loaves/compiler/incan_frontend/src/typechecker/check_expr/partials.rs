@@ -336,7 +336,7 @@ impl TypeChecker {
     }
 
     /// Read one unambiguous method from a value. A place lends its receiver, while a temporary transfers the
-    /// receiver into the environment. The callable exposes only the method's ordinary parameters.
+    /// receiver into the environment. Reflection reads the same signature without borrowing the receiver.
     pub(super) fn check_bound_method_value(
         &mut self,
         base: &Spanned<Expr>,
@@ -355,7 +355,8 @@ impl TypeChecker {
         };
         let target = self.method_value_target(owner, member)?;
         let mode = target.info.receiver?;
-        if target.overloaded || !target.info.type_params.is_empty() || target.info.is_async {
+        let reflecting = self.signature_query_receiver == Some(span);
+        if target.overloaded || (!reflecting && (!target.info.type_params.is_empty() || target.info.is_async)) {
             return None;
         }
         let bindings = type_param_subst_map_call_site(&target.owner_parameters, arguments);
@@ -363,10 +364,12 @@ impl TypeChecker {
         let identity = target.info.identity.clone()?;
         let mutable = mode == Receiver::Mutable;
         self.refuse_inaccessible_method(&target.method, &target.info, receiver, span);
-        if mutable && !owned_receiver {
+        if mutable && !owned_receiver && !reflecting {
             self.refuse_write_through_read_only_binding(base, span);
         }
-        self.note_native_borrow_body();
+        if !reflecting {
+            self.note_native_borrow_body();
+        }
         let close = |ty: &ResolvedType| {
             substitute_resolved_type(&self.substitute_self_in_resolved_type(ty.clone(), receiver), &bindings)
         };
@@ -462,6 +465,25 @@ impl TypeChecker {
             overloaded: overloads.get(method).is_some_and(|overloads| overloads.len() > 1),
             owner_parameters: owner_parameters.clone(),
         })
+    }
+
+    /// Select a callable object's own checked method and substitute its nominal arguments into the caller's view.
+    pub(super) fn reflected_call_method(&self, receiver: &ResolvedType) -> Option<(ResolvedType, MethodInfo)> {
+        let receiver = match receiver {
+            ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => inner.as_ref(),
+            receiver => receiver,
+        };
+        let (owner, arguments) = match receiver {
+            ResolvedType::Named(owner) => (owner, &[][..]),
+            ResolvedType::Generic(owner, arguments) => (owner, arguments.as_slice()),
+            _ => return None,
+        };
+        let target = self.method_value_target(owner, incan_lang::lang::callables::METHOD_NAME)?;
+        if target.overloaded || target.info.receiver.is_none() {
+            return None;
+        }
+        let bindings = type_param_subst_map_call_site(&target.owner_parameters, arguments);
+        Some((self.method_value_type(receiver, &bindings, &target.info), target.info))
     }
 
     /// Close the caller-facing method signature against its bound receiver.

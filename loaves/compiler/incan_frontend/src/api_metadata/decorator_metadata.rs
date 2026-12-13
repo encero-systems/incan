@@ -218,7 +218,7 @@ pub(super) fn safe_value_from_const(value: &ConstValue) -> SafeMetadataValue {
 }
 
 /// Extract the leading function docstring expression, when present.
-pub(super) fn function_docstring(body: &[Spanned<Statement>]) -> Option<String> {
+pub(crate) fn function_docstring(body: &[Spanned<Statement>]) -> Option<String> {
     let first = body.first()?;
     let Statement::Expr(expr) = &first.node else {
         return None;

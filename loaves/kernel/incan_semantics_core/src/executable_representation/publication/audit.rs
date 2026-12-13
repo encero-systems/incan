@@ -52,9 +52,16 @@ impl<'a> PublicationAudit<'a> {
         let name = match target.operation {
             TypeMetadataOperation::ClassName => as_str(MagicMethodId::ClassName),
             TypeMetadataOperation::FieldCount | TypeMetadataOperation::Fields => as_str(MagicMethodId::Fields),
+            TypeMetadataOperation::SignatureTypeDisplay => as_str(MagicMethodId::Signature),
         };
         if target.member != target.owner.generated_member(name, SemanticSourceTargetKind::Method) {
             return Err(CoverageReason::UnresolvedReference);
+        }
+        if target.operation == TypeMetadataOperation::SignatureTypeDisplay {
+            if !target.is_signature_type_display() {
+                return Err(CoverageReason::UnresolvedReference);
+            }
+            return self.ty(&target.receiver_type);
         }
         if target.owner.kind != SemanticSourceTargetKind::GenericBinder {
             let receiver = match &target.receiver_type {
