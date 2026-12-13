@@ -190,7 +190,7 @@ pub def projects() -> list[Project]:
             name="platform",
             directories=["loaves/platform/src"],
             helper_files=["loaves/platform/src/error_text.incn"],
-            converter="crate.error_text",
+            converter="loaf.error_text",
         ),
         Project(
             name="rustc-driver-programs",

@@ -107,7 +107,7 @@ impl<'a> LibraryReexportResolver<'a> {
             let module_name = module_key(&module.segments);
             let Some(exports_by_name) = self.module_exports.get(&module_name) else {
                 errors.push(diagnostics::errors::library_reexport_unknown_module(
-                    &module.to_rust_path(),
+                    &module.to_incan_path(),
                     &known_modules,
                     decl.span,
                 ));
@@ -128,7 +128,7 @@ impl<'a> LibraryReexportResolver<'a> {
                         .collect::<Vec<_>>();
                     errors.push(diagnostics::errors::import_not_exported(
                         &item.name,
-                        &module.to_rust_path(),
+                        &module.to_incan_path(),
                         &available,
                         decl.span,
                     ));
@@ -182,7 +182,7 @@ impl<'a> LibraryReexportResolver<'a> {
                     && module.parent_levels == 0
                     && module.segments.first().is_some_and(|root| root == "std") =>
             {
-                Some((module.to_rust_path(), items))
+                Some((module.to_incan_path(), items))
             }
             _ => None,
         }
