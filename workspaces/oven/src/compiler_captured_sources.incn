@@ -38,7 +38,7 @@ from jec import begin as begin_work, record as record_work
 from compiler_graph_records import decode_record_key
 from engine_capture import CapturedInput, InputRole
 from project_library import provides_source
-from semantic_text import source_comments
+from semantic_text import positioned_documentation_free, source_comments
 from unit import UnitDescription, dependency_source_roots
 from files import read_bytes
 from git_store import GitStore
@@ -220,7 +220,7 @@ model SourceStaging:
         """The package and logical module of one source file, as its Loaf's source root names them."""
         return captured_source_identity(self.unit, path, project_member, self.roots)
 
-    def stage(mut self, input: CapturedInput, identity: Tuple[str, str]) -> Result[None, str]:
+    def stage(mut self, input: CapturedInput, identity: Tuple[str, str], pinned: bool = false) -> Result[None, str]:
         """
         Stage one module's projection. A module captured with the bytes, features and engine its selected projection
         was made from projects to the same records: its positioned record is carried and nothing is projected again.
@@ -277,7 +277,7 @@ model SourceStaging:
             records.extend([owner, signature_record(owner)])
         for record in records:
             self.staged(record)?
-        if moved_code(self.selected, identity, self.changed[first:], code)?:
+        if moved_code(self.selected, identity, self.changed[first:], code, source, pinned)?:
             self.moved.append(identity)
         if self.retain_projections and local:
             self.projections[identity[1]] = projection
@@ -339,7 +339,7 @@ model SourceStaging:
                 module = CapturedInput(
                     path=path, role=InputRole.Member, metadata=unobserved(), digest=digest, settled=false,
                 )
-                self.stage(module, identity)?
+                self.stage(module, identity, pinned=true)?
                 current.add(identity[1])
                 lines.append(f"{path}\t{identity[1]}\n")
         for module in previous:
@@ -409,6 +409,7 @@ def stage_source_input(
 
 def moved_code(
     selected: Snapshot, identity: Tuple[str, str], changed: Borrowed[list[RecordKey]], code: str,
+    source: str, pinned: bool,
 ) -> Result[bool, str]:
     """
     Whether a module whose position records changed moved a line or column of code: `code`, its positioned-code
@@ -428,7 +429,11 @@ def moved_code(
     previous = match stored.decode("utf-8", "strict"):
         Ok(text) => text
         Err(error) => return Err(f"selected raw source of {identity[1]}: invalid UTF-8: {str(error)}")
-    return Ok(source_reading(previous, hexlify(sha256.digest(stored))).positioned_digest != code)
+    if source_reading(previous, hexlify(sha256.digest(stored))).positioned_digest == code:
+        return Ok(false)
+    # A published Loaf's documentation is authenticated through its own checked records. Its positioned source
+    # remains a witness for code placement and for literals that are executable rather than documentation.
+    return Ok(not pinned or positioned_documentation_free(previous) != positioned_documentation_free(source))
 
 
 def stage_source_witnesses(
