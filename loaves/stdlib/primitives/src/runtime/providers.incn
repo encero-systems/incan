@@ -2,9 +2,9 @@
 
 from std.traits.callable import Callable
 from std.traits.error import Error
-from crate.runtime.host.model import invoke as model_invoke
-from crate.runtime.host.tool import invoke as tool_invoke
-from crate.runtime.prelude import CapabilityDenied
+from loaf.runtime.host.model import invoke as model_invoke
+from loaf.runtime.host.tool import invoke as tool_invoke
+from loaf.runtime.prelude import CapabilityDenied
 
 
 pub model ProviderError with Error:

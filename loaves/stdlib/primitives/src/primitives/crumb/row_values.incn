@@ -1,11 +1,11 @@
 """Build Incan carriers from a native row read's pre-order nodes; no envelope byte is decoded here."""
 
 from rust::incan_std_primitives::crumb import RowRead
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, NominalKind, ScalarKind, TypeNode
-from crate.primitives.crumb.values import IntegerValue, MapEntry, Metadata, MetadataEntry, Value, ValueField
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.types import AbsentPolicy, ContainerKind, NominalKind, ScalarKind, TypeNode
+from loaf.primitives.crumb.values import IntegerValue, MapEntry, Metadata, MetadataEntry, Value, ValueField
 
 
 pub def settle(read: Borrowed[RowRead], mut budget: Budget) -> Result[None, BinaryError]:

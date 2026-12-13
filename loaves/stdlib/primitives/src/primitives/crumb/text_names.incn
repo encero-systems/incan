@@ -1,7 +1,7 @@
 """COMIC source-position errors around Crumb's shared Unicode name admission."""
 
-from crate.primitives.crumb.names import NameStatus, admit_name
-from crate.primitives.crumb.text_types import TextError, TextFailure, TextPosition
+from loaf.primitives.crumb.names import NameStatus, admit_name
+from loaf.primitives.crumb.text_types import TextError, TextFailure, TextPosition
 
 
 pub def require_name(value: str, position: TextPosition, invalid: TextFailure) -> Result[str, TextError]:

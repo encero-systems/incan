@@ -225,7 +225,7 @@ def write_revision(
     producer = app.joinpath("producer")
     make_directory(producer.joinpath("src"))?
     write(producer.joinpath("loaf.toml"), project(package, Some(registry)))?
-    write(producer.joinpath("src/lib.incn"), f"pub from crate.{module} import Customer, Status, selection\n")?
+    write(producer.joinpath("src/lib.incn"), f"pub from loaf.{module} import Customer, Status, selection\n")?
     write(producer.joinpath(f"src/{module}.incn"), declarations + SELECTION)?
 
     make_directory(app.joinpath("src"))?
@@ -260,7 +260,7 @@ def write_producer(app: Path, package: str, registry: Option[str]) -> Result[Non
     producer = app.joinpath("producer")
     make_directory(producer.joinpath("src"))?
     write(producer.joinpath("loaf.toml"), project(package, registry))?
-    write(producer.joinpath("src/lib.incn"), "pub from crate.customers import Customer\n")?
+    write(producer.joinpath("src/lib.incn"), "pub from loaf.customers import Customer\n")?
     return write(producer.joinpath("src/customers.incn"), CUSTOMER)
 
 

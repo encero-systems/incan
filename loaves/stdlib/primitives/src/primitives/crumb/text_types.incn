@@ -1,10 +1,10 @@
 """Owned COMIC text descriptions and values, separate from source-language syntax trees."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.registrations import KindRegistration, KindRegistry
-from crate.primitives.crumb.types import FieldShape, NominalKind, TypeNode, VariantShape
-from crate.primitives.crumb.values import Metadata, Value
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.registrations import KindRegistration, KindRegistry
+from loaf.primitives.crumb.types import FieldShape, NominalKind, TypeNode, VariantShape
+from loaf.primitives.crumb.values import Metadata, Value
 
 
 pub model TextPosition:

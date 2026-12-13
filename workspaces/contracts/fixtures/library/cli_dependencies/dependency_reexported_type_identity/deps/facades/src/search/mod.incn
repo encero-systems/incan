@@ -1,6 +1,6 @@
 """Public facade for the search profiles."""
 
-pub from crate.search.exact import (
+pub from loaf.search.exact import (
     ExactResult,
     Index,
     Outcome,
@@ -8,7 +8,7 @@ pub from crate.search.exact import (
     build_index,
     exact_query,
 )
-pub from crate.search.models import (
+pub from loaf.search.models import (
     MAX_TOP_K,
     Candidate,
     Nomination,

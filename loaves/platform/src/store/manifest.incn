@@ -3,11 +3,11 @@
 from rust::std::rc import Rc
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
-from crate.store import Snapshot, ViewRoot
-from crate.store.files import StoreError, decode_text, failure, unreadable_failure
-from crate.store.history_state import ViewHistory, add_history_line
-from crate.store.failure_kind import StoreFailure
-from crate.store.path import StorePath as Path
+from loaf.store import Snapshot, ViewRoot
+from loaf.store.files import StoreError, decode_text, failure, unreadable_failure
+from loaf.store.history_state import ViewHistory, add_history_line
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.path import StorePath as Path
 
 pub const MANIFEST_SCHEMA: str = "incan.segment-manifest/3"
 pub const MANAGED_MANIFEST_SCHEMA: str = "incan.segment-manifest/4"

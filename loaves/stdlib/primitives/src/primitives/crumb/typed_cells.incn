@@ -3,23 +3,23 @@
 from rust::std::primitive import str as NativeText
 from std.derives.copying import Clone
 from rust::std::rc import Rc
-from crate.primitives.crumb.admission import ValuePlan
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.description_dictionary import Dictionary
-from crate.primitives.crumb.descriptions import StoredDescription, StoredField
-from crate.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
-from crate.primitives.crumb.encoding_cursor import EncodingCursor, copied
-from crate.primitives.crumb.encoding_errors import BinaryError, BinaryFailure
-from crate.primitives.crumb.encoding_index import CellIndex, RecordIndex, bit, rank, read_index, read_record_index, selected
-from crate.primitives.crumb.errors import CrumbError, CrumbFailure
-from crate.primitives.crumb.framing import frame
-from crate.primitives.crumb.scalar_cells import integer_cell, decimal_native_cell
-from crate.primitives.crumb.scalar_read import typed_integer, typed_boolean, typed_text, typed_bytes, typed_decimal
-from crate.primitives.crumb.typed_schema import FieldPlans, RowCompatibility, prepare_fields
-pub from crate.primitives.crumb.typed_schema import model_key
-from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, NominalKind, ScalarKind, TypeNode
-from crate.primitives.crumb.values import IntegerValue
-from crate.primitives.reflection import (
+from loaf.primitives.crumb.admission import ValuePlan
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.description_dictionary import Dictionary
+from loaf.primitives.crumb.descriptions import StoredDescription, StoredField
+from loaf.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor, copied
+from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure
+from loaf.primitives.crumb.encoding_index import CellIndex, RecordIndex, bit, rank, read_index, read_record_index, selected
+from loaf.primitives.crumb.errors import CrumbError, CrumbFailure
+from loaf.primitives.crumb.framing import frame
+from loaf.primitives.crumb.scalar_cells import integer_cell, decimal_native_cell
+from loaf.primitives.crumb.scalar_read import typed_integer, typed_boolean, typed_text, typed_bytes, typed_decimal
+from loaf.primitives.crumb.typed_schema import FieldPlans, RowCompatibility, prepare_fields
+pub from loaf.primitives.crumb.typed_schema import model_key
+from loaf.primitives.crumb.types import AbsentPolicy, ContainerKind, NominalKind, ScalarKind, TypeNode
+from loaf.primitives.crumb.values import IntegerValue
+from loaf.primitives.reflection import (
     ByteView,
     DecimalValue,
     FieldInfo,
@@ -32,9 +32,9 @@ from crate.primitives.reflection import (
     Walk,
     Walker,
 )
-from crate.primitives.hex import hexlify
-from crate.primitives.text import copy_frozen_bytes
-from crate.primitives.views import MappedView
+from loaf.primitives.hex import hexlify
+from loaf.primitives.text import copy_frozen_bytes
+from loaf.primitives.views import MappedView
 
 
 pub def match_model_key(
