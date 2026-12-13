@@ -42,6 +42,12 @@ impl TypeChecker {
         ty: &ResolvedType,
         span: Span,
     ) -> bool {
+        // A token names a type for dispatch; it is not a constructor (RFC 107).
+        if matches!(ty, ResolvedType::TypeToken(_)) {
+            self.errors
+                .push(errors::type_token_operation_not_supported("calls", span));
+            return true;
+        }
         if !cannot_be_called(ty) {
             return false;
         }

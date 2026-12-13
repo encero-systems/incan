@@ -164,6 +164,7 @@ impl TypeChecker {
                 Some(UnprintableValue::Generator)
             }
             ResolvedType::Function(..) => Some(UnprintableValue::Function),
+            ResolvedType::TypeToken(_) => Some(UnprintableValue::TypeToken),
             ResolvedType::Bytes => Some(UnprintableValue::Bytes),
             _ if is_frozen_bytes(ty) => Some(UnprintableValue::Bytes),
             // `None` as a type has no text of its own (#1561).
