@@ -324,6 +324,7 @@ pub(super) fn read_graph_body_records(
             bakery,
             reopened: std::sync::OnceLock::new(),
         }));
+    let records = records.with_signature_documentation(super::signature_documentation::selected(path)?);
     if path.join("ranked-source-edit.crumb").try_exists().map_err(|error| {
         format!(
             "cannot inspect {}: {error}",

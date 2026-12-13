@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use incan_lang::lang::stdlib;
 use incan_semantics_core::stable_identity::StableDeclarationId;
 use incan_semantics_core::{IncanType, SymbolOrigin, substitute_type_parameters};
+use internal_models_native::library_fact_archive::SignatureDocumentationRead;
 
 use crate::api_metadata::ApiDocstring;
 use crate::resolved_type_subst::map_resolved_type_leaves;
@@ -21,6 +22,8 @@ pub(crate) struct CheckedSignatureReflection {
     pub(crate) name: Option<String>,
     pub(crate) identity: Option<String>,
     pub(crate) doc: ReflectedDocumentation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) published_read: Option<SignatureDocumentationRead>,
 }
 
 /// A checked declaration's documentation comes from its source owner or an authenticated publication.
@@ -61,6 +64,14 @@ pub(crate) struct ReflectedReceiver {
 }
 
 impl TypeCheckInfo {
+    /// Exact documentation values materialized by this module's checked signature queries.
+    pub fn signature_documentation_reads(&self) -> impl Iterator<Item = &SignatureDocumentationRead> {
+        self.expressions
+            .signature_reflections
+            .values()
+            .filter_map(|signature| signature.published_read.as_ref())
+    }
+
     /// Render a checked type for both editor and reflected callable descriptions.
     pub(crate) fn checked_signature_type_name(&self, ty: &ResolvedType) -> String {
         ty.for_source_diagnostic(&self.declarations.named_type_identities, None)

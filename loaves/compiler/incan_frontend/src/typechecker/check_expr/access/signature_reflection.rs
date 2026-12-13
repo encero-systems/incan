@@ -3,6 +3,7 @@
 use incan_lang::{interop::capabilities::CallableReceiver, lang::stdlib};
 use incan_semantics_core::stable_identity::StableDeclarationId;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
+use internal_models_native::library_fact_archive::SignatureDocumentationRead;
 
 use crate::api_metadata::{ApiDeclaration, CheckedApiMetadataPackage, SourceAnchor};
 use crate::ast::{Expr, ParamKind, Receiver, Spanned};
@@ -139,8 +140,8 @@ impl TypeChecker {
                 mutable: slot.is_mut,
             })
             .collect();
-        let (canonical, doc, mut type_parameters) = identity.as_ref().map_or_else(
-            || (None, ReflectedDocumentation::None, Vec::new()),
+        let (canonical, doc, mut type_parameters, published_read) = identity.as_ref().map_or_else(
+            || (None, ReflectedDocumentation::None, Vec::new(), None),
             |identity| self.reflected_declaration(identity, expression),
         );
         if let Some(method) = method {
@@ -154,6 +155,7 @@ impl TypeChecker {
             identity: canonical,
             type_parameters,
             doc,
+            published_read,
         })
     }
 
@@ -162,10 +164,28 @@ impl TypeChecker {
         &mut self,
         identity: &CanonicalSymbolId,
         expression: &Spanned<Expr>,
-    ) -> (Option<String>, ReflectedDocumentation, Vec<String>) {
+    ) -> (
+        Option<String>,
+        ReflectedDocumentation,
+        Vec<String>,
+        Option<SignatureDocumentationRead>,
+    ) {
         let stable = self.type_info.declarations.source_identities.get(identity);
         if let SymbolOrigin::Package { library, module_path } = &identity.origin
-            && let Some(entry) = self.loaves.entry(library)
+            && let Some((entry, callable)) = self
+                .loaves
+                .package_names()
+                .filter(|(_, name)| *name == library.as_str())
+                .filter_map(|(key, _)| self.loaves.entry(key))
+                .find_map(|entry| {
+                    let metadata = &entry.artifact.manifest.contract_metadata;
+                    let callable = metadata
+                        .api
+                        .as_ref()
+                        .and_then(|api| published_callable(api, module_path, identity));
+                    // Methods are declarations inside their owner's API, not root exports of the identity graph.
+                    (callable.is_some() || metadata.identity_graph.publishes(identity)).then_some((entry, callable))
+                })
         {
             let metadata = &entry.artifact.manifest.contract_metadata;
             let signature = metadata
@@ -179,27 +199,28 @@ impl TypeChecker {
             } else {
                 StableDeclarationId::from_canonical(identity, signature, None).map(|id| id.render_compact())
             };
-            if let Some((anchor, parameters)) = metadata
-                .api
-                .as_ref()
-                .and_then(|api| published_callable(api, module_path, identity))
-            {
-                let doc = match self.loaves.reflected_docstring(&entry.key, &anchor.id) {
-                    Ok(Some(doc)) => ReflectedDocumentation::Published(doc),
-                    Ok(None) => ReflectedDocumentation::None,
+            if let Some((anchor, parameters)) = callable {
+                let (doc, read) = match self.loaves.reflected_docstring(&entry.key, &anchor.id) {
+                    Ok(selected) => (
+                        selected
+                            .doc
+                            .map_or(ReflectedDocumentation::None, ReflectedDocumentation::Published),
+                        selected.read,
+                    ),
                     Err(error) => {
                         self.errors
                             .push(CompileError::type_error(error.to_string(), expression.span));
-                        ReflectedDocumentation::None
+                        (ReflectedDocumentation::None, None)
                     }
                 };
                 return (
                     canonical,
                     doc,
                     parameters.iter().map(|param| param.name.clone()).collect(),
+                    read,
                 );
             }
-            return (canonical, ReflectedDocumentation::None, Vec::new());
+            return (canonical, ReflectedDocumentation::None, Vec::new(), None);
         }
         let canonical = stable.map(StableDeclarationId::render_compact);
         let doc = stable
@@ -217,7 +238,7 @@ impl TypeChecker {
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
-        (canonical, doc, binders)
+        (canonical, doc, binders, None)
     }
 }
 
