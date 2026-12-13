@@ -489,6 +489,25 @@ fn a_longer_docstring_keeps_the_semantic_facts_digest() -> Result<(), String> {
     Ok(())
 }
 
+// The same length as `ALIASED_RESULT`: only the written spelling of the return type differs.
+const ALIASED_RESULT: &str = "pub type Cents = int\n\npub def price() -> Cents:\n    return 1999\n";
+const DIRECT_RESULT: &str = "pub type Cents = int\n\npub def price() -> int  :\n    return 1999\n";
+
+#[test]
+fn a_return_type_spelling_keeps_the_semantic_facts_digest() -> Result<(), String> {
+    let aliased = digests(ALIASED_RESULT, "0.1.0", FIRST_FILE)?;
+    let direct = digests(DIRECT_RESULT, "0.1.0", FIRST_FILE)?;
+    assert_eq!(
+        aliased.semantic_facts, direct.semantic_facts,
+        "a written alias is presentation, not a compile fact"
+    );
+    assert_ne!(
+        aliased.record_content, direct.record_content,
+        "the record keeps the spelling it displays"
+    );
+    Ok(())
+}
+
 /// Treat a decorator's embedded anchor like the span of its source declaration.
 #[test]
 fn a_decorator_anchor_is_a_source_position() -> Result<(), Box<dyn std::error::Error>> {
