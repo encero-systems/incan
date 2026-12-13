@@ -8,6 +8,10 @@ use super::{
     CheckedOwnerDependencyRead, CheckedOwnerRecordOutput, GraphBodyRecord, GraphBodyRecords,
     checked_graph_record_outputs, checked_owner_record_outputs, stable_dependency_contexts,
 };
+use crate::api_metadata::{
+    CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, CheckedApiPackageIdentity,
+    collect_checked_api_metadata,
+};
 use crate::library_exports::collect_checked_public_exports;
 use crate::library_manifest::LibraryManifest;
 use crate::loaf_index::LoafIndex;
@@ -63,7 +67,7 @@ fn provider_index(source: &str) -> Result<(Arc<LoafIndex>, tempfile::TempDir), B
     Ok((loaves, directory))
 }
 
-/// Capture checked provider identities before serializing the public exports for import.
+/// Publish the provider's checked declarations and install record so consumers can resolve canonical trait layouts.
 fn provider_index_with_identities(
     source: &str,
 ) -> Result<
@@ -74,10 +78,12 @@ fn provider_index_with_identities(
     ),
     Box<dyn std::error::Error>,
 > {
+    let package = "provider";
     let provider = program(source)?;
+    let module_path = vec!["lib".into()];
     let mut checker = TypeChecker::new();
-    checker.set_current_package_identity(Some("provider".into()));
-    checker.set_current_module_path(Some(vec!["lib".into()]));
+    checker.set_current_package_identity(Some(package.into()));
+    checker.set_current_module_path(Some(module_path.clone()));
     checker
         .check_test_program(&provider)
         .map_err(|errors| format!("{errors:?}"))?;
@@ -93,11 +99,25 @@ fn provider_index_with_identities(
                 .cloned()
         })
         .collect();
-    let manifest = LibraryManifest::from_checked_exports("provider", "0.1.0", &exports);
+    let mut manifest = LibraryManifest::from_checked_exports(package, "0.1.0", &exports);
+    manifest.contract_metadata.api = Some(CheckedApiMetadataPackage {
+        schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
+        package: Some(CheckedApiPackageIdentity {
+            name: manifest.name.clone(),
+            version: Some(manifest.version.clone()),
+        }),
+        modules: vec![collect_checked_api_metadata(&provider, &checker, module_path)],
+        public_namespaces: Vec::new(),
+    });
+    let record = checker.loaf_install_record(package, &manifest);
+    let install = manifest.prepare_install_record(&record, false)?;
+    let header = manifest.publication_header()?;
     let directory = tempfile::tempdir()?;
-    manifest.write_checked_interface(&directory.path().join("provider.incnlib"))?;
-    let entry = LoafIndex::dependency("provider", "provider", directory.path())?;
-    Ok((Arc::new(LoafIndex::new([entry])?), directory, identities))
+    let path = directory.path().join("provider.incnlib");
+    manifest.write_test_loaf_facts(&path.with_extension("incnfacts"), &header, Some(install))?;
+    std::fs::write(path, header)?;
+    let loaves = LoafIndex::deferred([(package.into(), package.into(), directory.path().to_path_buf(), false)])?;
+    Ok((Arc::new(loaves), directory, identities))
 }
 
 /// A program owner that calls an editable dependency publishes itself and the exact declaration record it read.
