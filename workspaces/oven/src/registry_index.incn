@@ -1,0 +1,78 @@
+"""Authenticate exact sparse-index bytes before making versions visible to dependency commands."""
+
+from dependency_plans import PublishedVersion
+from files import parse_json
+from json_fields import required_flag, required_text
+from loaf_identity import validate_loaf_identity
+from registry_audit_wire import VerifiedAudit, integer_field, require_fields, signature_field
+from registry_trust import StatementKind, verify_statement
+from rust_fact_values import fact_digest
+from semver_req import parse_version
+
+
+pub def published_index_versions(
+    audit: VerifiedAudit, loaf: str, index: bytes, statement: str,
+) -> Result[list[PublishedVersion], str]:
+    """
+    Return the versions a verified registry index makes available for a full Loaf name.
+
+    1. Bind the detached signature to the requested path and the authenticated audit history.
+    2. Parse only the verified bytes and omit yanked versions.
+    """
+    # 1. An old signature is valid for unchanged files. It cannot cover a later version-selection event.
+    validate_loaf_identity(loaf)?
+    verify_index(audit, loaf, index, statement)?
+
+    # 2. Every row must belong to this package, including rows that will not be selected.
+    text = match index.decode("utf-8", "strict"):
+        Ok(decoded) => decoded
+        Err(_) => return Err(f"{loaf}: registry index is not UTF-8")
+    mut versions: list[PublishedVersion] = []
+    mut seen: set[str] = set()
+    for line in text.split("\n"):
+        if line == "":
+            continue
+        row = parse_json(line)?
+        if required_text(row, "name")? != loaf:
+            return Err(f"{loaf}: registry index contains another Loaf")
+        version = required_text(row, "vers")?
+        _ = parse_version(version)?
+        if version in seen:
+            return Err(f"{loaf}: registry index repeats version {version}")
+        seen.add(version)
+        if not fact_digest(required_text(row, "cksum")?):
+            return Err(f"{loaf} {version}: registry index source digest is malformed")
+        if not required_flag(row, "yanked")?:
+            versions.append(PublishedVersion(loaf=loaf, version=version))
+    return Ok(versions)
+
+
+def verify_index(audit: VerifiedAudit, loaf: str, index: bytes, statement: str) -> Result[None, str]:
+    """Require the registry's detached index statement under the key active at its signed position."""
+    document = parse_json(statement)?
+    require_fields(
+        document, ["schema", "kind", "registry", "sequence", "key", "payload-sha256", "signature"], "index statement",
+    )?
+    if (
+        required_text(document, "schema")? != "loaves.pub/statement/1" or
+        required_text(document, "kind")? != "index" or
+        required_text(document, "registry")? != audit.registry
+    ):
+        return Err(f"{loaf}: registry index statement has another schema, kind or registry")
+    sequence = integer_field(document, "sequence")?
+    if sequence < 1 or sequence > audit.checkpoint.length:
+        return Err(f"{loaf}: registry index statement is outside the authenticated checkpoint")
+    if sequence < audit.version_changes.get(loaf).unwrap_or(0):
+        return Err(f"{loaf}: registry index statement precedes a recorded version change")
+    identity = required_text(document, "key")?
+    match audit.signers.get(identity):
+        None => return Err(f"{loaf}: registry index signer has no root delegation")
+        Some(signer) =>
+            if sequence < signer.since or (signer.revoked_at > 0 and sequence >= signer.revoked_at):
+                return Err(f"{loaf}: registry index signer was not active at {sequence}")
+            verified = verify_statement(
+                signer.trust, StatementKind.Index, sequence, index, signature_field(document)?, path=f"index/{loaf}",
+            ).map_err((reason) => f"{loaf}: {reason}")?
+            if required_text(document, "payload-sha256")? != verified.payload_digest:
+                return Err(f"{loaf}: registry index bytes do not match the signed digest")
+            return Ok(None)

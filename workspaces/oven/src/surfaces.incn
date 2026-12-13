@@ -25,6 +25,7 @@ const OVEN_COMMANDS: FrozenList[str] = [
     "add",
     "dependency",
     "update",
+    "audit",
     "trust",
     "interop",
 ]

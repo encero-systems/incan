@@ -1,0 +1,97 @@
+"""Authenticate one publisher's dependency change before handing it to the manifest planner."""
+
+from dependency_plans import ManifestChange, PublishedVersion, plan_remove, plan_update, require_offer_dependency
+from loaf_identity import validate_loaf_identity
+from lock_format import LockLoaf
+from registry_trust import Key, Signature, verify_publisher_signature
+from rust_fact_values import fact_digest
+from semver_req import compare_versions, parse_version
+
+
+pub enum OfferAction(str):
+    """The two mutations an explicitly selected registry offer may request."""
+
+    Upgrade = "upgrade"
+    Remove = "remove"
+
+
+pub model DependencyOffer:
+    """A publisher's request against one exact registry source and receiver profile."""
+
+    pub registry: str
+    pub package: str
+    pub version: str
+    pub checksum: str
+    pub profile: str
+    pub action: OfferAction
+    pub replacement: str = ""
+
+    pub def signed_bytes(self) -> bytes:
+        """Bind the normalized request to the signer, independently of transport and manifest formatting."""
+        text = (
+            "incan-registry-dependency-offer-v1\n" +
+            f"registry={self.registry}\n" +
+            f"package={self.package}\n" +
+            f"version={self.version}\n" +
+            f"checksum={self.checksum}\n" +
+            f"profile={self.profile}\n" +
+            f"action={self.action.value()}\n" +
+            f"replacement={self.replacement}\n"
+        )
+        return text.encode("utf-8")
+
+    pub def plan(
+        self, signature: Signature, trusted_publishers: Borrowed[Dict[str, Dict[str, Key]]],
+        locked: LockLoaf, profile: str, original: str, manifest: str,
+    ) -> Result[ManifestChange, str]:
+        """
+        Plan an explicitly selected offer with one refusal that names the offer and the cause.
+
+        1. Authenticate the request with the publisher key authorized for the exact Loaf.
+        2. Require the exact receiver profile and registry lock pin before planning the edit.
+        """
+        # 1. An offer never supplies its own verification authority.
+        label = f"{self.package} {self.action.value()} offer at {self.version} for {self.profile}"
+        payload = self.signed_bytes()
+        self.verify_publisher(trusted_publishers, payload, signature).map_err((reason) => f"{label}: {reason}")?
+
+        # 2. Reuse the manifest planners only after the sender and receiver agree on the source.
+        return self.plan_for(locked, profile, original, manifest).map_err((reason) => f"{label}: {reason}")
+
+    def verify_publisher(
+        self, trusted: Borrowed[Dict[str, Dict[str, Key]]], payload: bytes, signature: Signature,
+    ) -> Result[None, str]:
+        """Verify under the exact Loaf's externally authorized publisher key."""
+        validate_loaf_identity(self.package)?
+        if let Some(publishers) = trusted.get(self.registry):
+            if let Some(key) = publishers.get(self.package):
+                return verify_publisher_signature(key, payload, signature)
+        return Err("publisher is not trusted for this Loaf")
+
+    def plan_for(self, locked: LockLoaf, profile: str, original: str, manifest: str) -> Result[ManifestChange, str]:
+        """Select an edit only while the registry, source digest, version and profile still match."""
+        if self.profile != profile:
+            return Err(f"wrong profile, expected {profile}")
+        if profile == "" or "\n" in profile or "\r" in profile:
+            return Err("invalid receiver profile")
+        if not fact_digest(self.registry) or not fact_digest(self.checksum):
+            return Err("malformed registry or source digest")
+        if locked.origin != "registry" or locked.registry != self.registry or locked.name != self.package:
+            return Err("offer names another registry source")
+        if locked.version != self.version or locked.checksum != self.checksum:
+            return Err("offer does not match the currently locked version and source digest")
+        require_offer_dependency(original, manifest, self.package)?
+        current = parse_version(self.version)?
+        if self.action == OfferAction.Remove:
+            if self.replacement != "":
+                return Err("removal offer names a replacement version")
+            return plan_remove(self.package, original, manifest)
+        replacement = parse_version(self.replacement)?
+        if compare_versions(replacement, current) <= 0:
+            return Err("replacement must be newer than the locked version")
+        change = plan_update(self.package, original, manifest, [
+            PublishedVersion(loaf=self.package, version=self.replacement),
+        ])?
+        if change.text == original:
+            return Err(f"replacement {self.replacement} cannot raise the authored requirement")
+        return Ok(change)

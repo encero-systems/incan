@@ -11,6 +11,7 @@ from cli_help import refused_option
 from error_text import intake_result
 from dependency_plans import (
     ManifestChange,
+    PublishedVersion,
     chosen_name,
     listed_dependencies,
     name_question,
@@ -243,10 +244,20 @@ def planned_change(request: DependencyRequest, original: str, manifest: str) -> 
         return plan_remove(request.name, original, manifest)
     toolchain = load_toolchain()?
     units = read_registry_units(Path(toolchain.registry_units), "", ManifestReader(), false)?.units
-    if request.verb == DependencyVerb.Add:
-        name = asked_name(request.name, [unit.loaf for unit in units if unit.refusal == ""])?
-        return plan_add(name, request.version, request.key, original, manifest, units)
-    return plan_update(request.name, original, manifest, units)
+    versions = [PublishedVersion(loaf=unit.loaf, version=unit.version) for unit in units if unit.refusal == ""]
+    return plan_registry_change(request, original, manifest, versions)
+
+
+pub def plan_registry_change(
+    request: DependencyRequest, original: str, manifest: str, versions: list[PublishedVersion],
+) -> Result[ManifestChange, str]:
+    """Plan a dependency command against the available versions admitted by the selected provider."""
+    match request.verb:
+        DependencyVerb.Add =>
+            name = asked_name(request.name, [entry.loaf for entry in versions])?
+            return plan_add(name, request.version, request.key, original, manifest, versions)
+        DependencyVerb.Update => return plan_update(request.name, original, manifest, versions)
+        _ => return Err(f"`{request.verb.value()}` does not use a registry version selection")
 
 
 def asked_name(name: str, published: list[str]) -> Result[str, str]:
