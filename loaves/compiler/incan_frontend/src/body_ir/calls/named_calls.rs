@@ -37,17 +37,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
-        if let Some(declaration) = self.type_info.expressions.restriction_declarations.get(&span) {
-            let mut attributes = vec![bir::Operand::Constant(bir::Constant::Str(declaration.clone()))];
-            for argument in args.iter().skip(1) {
-                if let ast::CallArg::Named(name, value) = argument {
-                    attributes.push(bir::Operand::Constant(bir::Constant::Str(name.node.clone())));
-                    attributes.push(self.lower_expr_to_operand(value, scope, out));
-                }
-            }
+        if let Some(attributes) = self.lower_restriction_arguments(args, span, scope, out) {
             return self.push_call_temp(
                 bir::Callee::Helper(bir::HelperOp::BuildRestriction),
-                attributes.into_iter().map(bir::ArgumentElement::One).collect(),
+                attributes,
                 self.resolve_ty(span),
                 scope,
                 hir_span(span),
@@ -94,6 +87,25 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return value;
         }
         self.lower_evaluated_callable_call(callee, &call, out)
+    }
+
+    /// Project the same checked declaration and evaluated scope operands for both forms of restriction.
+    pub(in crate::body_ir) fn lower_restriction_arguments(
+        &mut self,
+        arguments: &[ast::CallArg],
+        checked_at: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> Option<Vec<bir::ArgumentElement>> {
+        let declaration = self.type_info.expressions.restriction_declarations.get(&checked_at)?;
+        let mut attributes = vec![bir::Operand::Constant(bir::Constant::Str(declaration.clone()))];
+        for argument in arguments.iter().skip(1) {
+            if let ast::CallArg::Named(name, value) = argument {
+                attributes.push(bir::Operand::Constant(bir::Constant::Str(name.node.clone())));
+                attributes.push(self.lower_expr_to_operand(value, scope, out));
+            }
+        }
+        Some(attributes.into_iter().map(bir::ArgumentElement::One).collect())
     }
 
     /// Evaluate the held function and arguments in source order up to the argument that cannot return. The checked

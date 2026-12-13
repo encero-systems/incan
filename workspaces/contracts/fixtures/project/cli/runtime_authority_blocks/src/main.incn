@@ -1,0 +1,83 @@
+# behavior: Lexical capability restrictions apply across suspension and child tasks and end on every suite exit.
+# cli-commands:
+#   run src/main.incn --mode observe
+#   run src/main.incn --mode governed
+#   run src/main.incn --mode permissive
+# environment:
+#   INCAN_SCOPE_INNER=inner
+#   INCAN_SCOPE_OUTER=outer
+# expect-stdout:
+#   lexical restrictions held
+# expect-exit: 0
+
+from std.async import JoinHandle, OneshotReceiver, oneshot, spawn, yield_now
+from std.environ import EnvironError, get
+from std.runtime import CapabilityDenied, capabilities, host
+
+const INNER: str = "INCAN_SCOPE_INNER"
+const OUTER: str = "INCAN_SCOPE_OUTER"
+
+
+def denied(key: str) -> bool:
+    """Distinguish a restriction denial from a missing environment key."""
+    match get(key):
+        Err(CapabilityDenied(denial)) => return denial.capability == "host.env.read"
+        _ => return false
+
+
+async def after_exit(signal: OneshotReceiver[bool]) -> bool:
+    """Wait for the parent's block to exit before proving inherited authority."""
+    match await signal.recv():
+        Ok(true) => return denied(OUTER) and get(INNER).is_ok()
+        _ => return false
+
+
+def start_child(signal: OneshotReceiver[bool]) -> JoinHandle[bool]:
+    """Leave a restriction by returning a child that already inherited it."""
+    with capabilities.restrict(host.env.read, key=INNER):
+        return spawn(after_exit(signal))
+
+
+def propagate() -> Result[str, Union[EnvironError, CapabilityDenied]]:
+    """Leave a restriction through error propagation."""
+    with capabilities.restrict(host.env.read, key=INNER):
+        return Ok(get(OUTER)?)
+
+
+def check_loop_exits() -> None:
+    """Restore the ambient policy after continue, break, and ordinary fallthrough."""
+    for stop in [false, true]:
+        assert get(OUTER).is_ok()
+        with capabilities.restrict(host.env.read, key=INNER):
+            assert denied(OUTER)
+            if stop:
+                break
+            continue
+    assert get(OUTER).is_ok()
+
+
+async def main() -> Result[None, str]:
+    """Check nested scope intersection, suspension, child inheritance, and scope restoration."""
+    assert get(OUTER).is_ok()
+    with capabilities.restrict(host.env.read, key=INNER):
+        await yield_now()
+        assert get(INNER).is_ok()
+        assert denied(OUTER)
+        with capabilities.restrict(host.env.read, key=OUTER):
+            assert denied(INNER)
+            assert denied(OUTER)
+        assert get(INNER).is_ok()
+    assert get(OUTER).is_ok()
+    tx, rx = oneshot[bool]()
+    child = start_child(rx)
+    assert get(OUTER).is_ok()
+    assert tx.send(true).is_ok()
+    match await child:
+        Ok(true) => pass
+        _ => return Err("child lost the restriction after its parent's block ended")
+    match propagate():
+        Err(CapabilityDenied(_)) => pass
+        _ => return Err("capability refusal did not propagate through the block")
+    check_loop_exits()
+    println("lexical restrictions held")
+    return Ok(None)
