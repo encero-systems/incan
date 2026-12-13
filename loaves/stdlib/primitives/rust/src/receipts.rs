@@ -4,9 +4,14 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use incan_authority::authority::OperationAuthority;
-use incan_authority::receipts::{OperationReceipt, ReceiptStatus, ReplayClassification};
+use incan_authority::authority::{OperationAuthority, host_capability};
+use incan_authority::receipts::{
+    AttributeSensitivity, OperationReceipt, ReceiptAttribute, ReceiptStatus, ReplayClassification,
+};
 use incan_authority::{AuthorityDecision, AuthorityDenialReason, AuthorityMode};
+use incan_lang::lang::stdlib::HostCapability;
+
+use crate::receipt_redaction::{RECEIPT_AUDIT_KEY, protected};
 
 thread_local! {
     static ACTIVE: RefCell<Vec<PendingReceipt>> = const { RefCell::new(Vec::new()) };
@@ -20,6 +25,7 @@ struct PendingReceipt {
     sequence: i64,
     decision: AuthorityDecision,
     parent: Option<u64>,
+    attributes: Vec<ReceiptAttribute>,
 }
 
 impl PendingReceipt {
@@ -32,6 +38,7 @@ impl PendingReceipt {
             sequence,
             decision,
             parent,
+            attributes: Vec::new(),
         }
     }
 
@@ -39,7 +46,12 @@ impl PendingReceipt {
     fn complete(mut self, status: ReceiptStatus) {
         let operation = self.decision.provenance.operation.clone();
         let kind = operation.declaration_path();
-        self.decision.grant.requested_scope.clear();
+        self.settle_authority_attributes();
+        let replay = if self.attributes.iter().any(ReceiptAttribute::is_redacted) {
+            ReplayClassification::Redacted
+        } else {
+            ReplayClassification::Unavailable
+        };
         let receipt = match OperationReceipt::new(
             self.sequence.cast_unsigned(),
             operation,
@@ -47,8 +59,8 @@ impl PendingReceipt {
             status,
             self.decision,
             self.parent,
-            Vec::new(),
-            ReplayClassification::Unavailable,
+            self.attributes,
+            replay,
         ) {
             Ok(receipt) => receipt,
             Err(error) => panic!("invalid runtime operation receipt: {error}"),
@@ -57,6 +69,54 @@ impl PendingReceipt {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(receipt);
+    }
+
+    /// Project the original policy and checked scopes without retaining protected values in the decision wire.
+    fn settle_authority_attributes(&mut self) {
+        let host = host_capability(&self.decision.capability);
+        for (dim, value) in std::mem::take(&mut self.decision.grant.requested_scope) {
+            let public = matches!(
+                (host, dim.as_str()),
+                (Some(HostCapability::EnvironmentRead), "key") | (Some(HostCapability::HttpRequest), "method")
+            );
+            let name = format!("scope.{dim}");
+            if public {
+                self.attributes.push(ReceiptAttribute::public(name, &value));
+                self.decision.grant.requested_scope.push((dim, value));
+            } else {
+                self.attributes.push(protected(
+                    self.sequence,
+                    &name,
+                    value.as_bytes(),
+                    AttributeSensitivity::Internal,
+                ));
+            }
+        }
+        if let Some(link) = self.decision.provenance.invocation.take() {
+            self.attributes.push(protected(
+                self.sequence,
+                "authority.invocation",
+                link.as_bytes(),
+                AttributeSensitivity::Internal,
+            ));
+        }
+    }
+
+    /// Keep a typed attribute once, with the most recent description from its publisher.
+    fn attribute(&mut self, attribute: ReceiptAttribute) {
+        if let Some(existing) = self
+            .attributes
+            .iter_mut()
+            .find(|existing| existing.key() == attribute.key())
+        {
+            assert!(
+                !existing.is_redacted() || attribute.is_redacted(),
+                "a receipt attribute cannot be made public after withholding it",
+            );
+            *existing = attribute;
+        } else {
+            self.attributes.push(attribute);
+        }
     }
 }
 
@@ -114,6 +174,43 @@ pub fn provider_finish(ticket: i64, result_tag: i64) {
         _ => panic!("invalid provider receipt result"),
     };
     pending.complete(status);
+}
+
+/// Whether the current checked provider has an active reporting attempt.
+pub fn receipt_active() -> bool {
+    ACTIVE.with(|active| !active.borrow().is_empty())
+}
+
+/// Attach safe text to the innermost active checked provider. Outside reporting there is no active receipt.
+pub fn record_text(key: &str, value: &str) {
+    ACTIVE.with(|active| {
+        if let Some(receipt) = active.borrow_mut().last_mut() {
+            receipt.attribute(ReceiptAttribute::public(key, value));
+        }
+    });
+}
+
+/// Attach a keyed commitment to protected text without retaining its cleartext in the receipt.
+pub fn record_secret(key: &str, value: &str) {
+    record_secret_bytes(key, value.as_bytes());
+}
+
+/// Attach a keyed commitment to protected bytes without cloning the payload.
+pub fn record_secret_bytes(key: &str, value: &[u8]) {
+    ACTIVE.with(|active| {
+        if let Some(receipt) = active.borrow_mut().last_mut() {
+            receipt.attribute(protected(receipt.sequence, key, value, AttributeSensitivity::Secret));
+        }
+    });
+}
+
+/// Record the environment result using the caller's sensitivity selection and the reserved channel policy.
+pub fn record_environment_value(key: &str, value: &str, secret: bool) {
+    if secret || key == RECEIPT_AUDIT_KEY {
+        record_secret("result.value", value);
+    } else {
+        record_text("result.value", value);
+    }
 }
 
 /// Inspect the completed process receipts in publication order while borrowing the shared records.

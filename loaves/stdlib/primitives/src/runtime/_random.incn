@@ -5,6 +5,7 @@ from rust::std::random import Rng, SystemRng
 from rust::std::vec import Vec
 from loaf.runtime.host import random
 from loaf.runtime.prelude import CapabilityDenied
+from loaf.runtime.receipts import active, public_text, secret_bytes
 
 
 @provider_operation(random)
@@ -15,4 +16,7 @@ pub def random_bytes(count: u16) -> Result[bytes, CapabilityDenied]:
     if count > 0u16:
         mut source = SystemRng.default()
         source.fill_bytes(data.as_mut_slice())
+    if active():
+        public_text("input.count", str(count))
+        secret_bytes("result.bytes", data)
     return Ok(data)

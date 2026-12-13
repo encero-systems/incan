@@ -3,7 +3,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 #![cfg_attr(
     incan_unstable_library,
-    feature(fn_traits, ptr_metadata, rustc_attrs, tuple_trait, unboxed_closures)
+    feature(fn_traits, ptr_metadata, random, rustc_attrs, tuple_trait, unboxed_closures)
 )]
 
 pub mod authority;
@@ -22,6 +22,7 @@ pub mod locking;
 pub mod mapping;
 pub mod num;
 mod positions;
+mod receipt_redaction;
 pub mod receipts;
 pub mod reflection;
 pub mod strings;

@@ -109,6 +109,7 @@ import result
 import runtime.capabilities
 import runtime.host
 import runtime.providers
+import runtime.receipts
 import this
 import traits.callable
 import traits.convert

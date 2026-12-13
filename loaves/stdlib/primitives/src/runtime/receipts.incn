@@ -1,0 +1,23 @@
+"""Add public or protected attributes to the current checked provider operation."""
+
+from rust::incan_std_primitives::receipts import receipt_active, record_text, record_secret, record_secret_bytes
+
+
+pub def active() -> bool:
+    """Return whether the enclosing checked provider is recording receipt attributes."""
+    return receipt_active()
+
+
+pub def public_text(key: str, value: str) -> None:
+    """Attach text declared public by the publisher to the active operation receipt."""
+    record_text(key, value)
+
+
+pub def secret_text(key: str, value: str) -> None:
+    """Attach a keyed commitment to text that must be withheld."""
+    record_secret(key, value)
+
+
+pub def secret_bytes(key: str, value: bytes) -> None:
+    """Attach a keyed commitment to bytes that must be withheld."""
+    record_secret_bytes(key, value.as_slice())

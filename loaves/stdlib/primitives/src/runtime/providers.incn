@@ -5,6 +5,7 @@ from std.traits.error import Error
 from loaf.runtime.host.model import invoke as model_invoke
 from loaf.runtime.host.tool import invoke as tool_invoke
 from loaf.runtime.prelude import CapabilityDenied
+from loaf.runtime.receipts import active, secret_text
 
 
 pub model ProviderError with Error:
@@ -67,7 +68,13 @@ def _invoke(
     """Select and call the registration for the authorized name."""
     if name not in callbacks:
         return Err(ProviderError(detail=f"no provider registered for {name}"))
-    return callbacks[name](input).map_err(_provider_failure)
+    recording = active()
+    if recording:
+        secret_text("input.value", input)
+    result = callbacks[name](input).map_err(_provider_failure)?
+    if recording:
+        secret_text("result.value", result)
+    return Ok(result)
 
 
 def _provider_failure(error: ProviderError) -> Union[ProviderError, CapabilityDenied]:

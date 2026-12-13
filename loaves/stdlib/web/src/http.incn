@@ -1,5 +1,6 @@
 """Make a single bounded HTTP GET request to a numeric address."""
 
+from rust::incan_std_primitives::receipts import receipt_active, record_text, record_secret, record_secret_bytes
 from rust::std::io import Read, Write
 from rust::std::net import SocketAddr, TcpStream
 from rust::std::primitive import u16 as RustU16
@@ -78,7 +79,15 @@ def _request_at(
     host: str, method: str, address: SocketAddr, target: str,
 ) -> Result[HttpResponse, Union[HttpError, CapabilityDenied]]:
     """Send the authorized method to the parsed numeric address, then decode its response."""
-    return _exchange(method, address, target).map_err(_http_failure)
+    recording = receipt_active()
+    if recording:
+        record_secret("input.address", str(address))
+        record_secret("input.target", target)
+    response = _exchange(method, address, target).map_err(_http_failure)?
+    if recording:
+        record_text("result.status", str(response.status))
+        record_secret_bytes("result.body", response.body.as_slice())
+    return Ok(response)
 
 
 def _exchange(method: str, address: SocketAddr, target: str) -> Result[HttpResponse, HttpError]:

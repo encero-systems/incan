@@ -20,6 +20,7 @@ Example:
 
 from rust::std::env import args_os
 from rust::incan_std_primitives::errors import raise_value_error
+from rust::incan_std_primitives::receipts import record_environment_value
 pub from std.primitives.environ import EnvironErrorKind
 from std.primitives.environ import read as _get_raw
 pub from std.traits.error import Error
@@ -122,8 +123,21 @@ pub def get(key: str) -> Result[str, Union[EnvironError, CapabilityDenied]]:
         `Ok(value)` when `key` is present and Unicode. `CapabilityDenied` reports a refused read and `EnvironError`
         reports missing, invalid, or non-Unicode variables.
     """
+    return _observe(key, false)
+
+
+@provider_operation(host.env.read)
+pub def get_secret(key: str) -> Result[str, Union[EnvironError, CapabilityDenied]]:
+    """Read the Unicode value and protect it in receipts with a keyed commitment."""
+    return _observe(key, true)
+
+
+def _observe(key: str, secret: bool) -> Result[str, Union[EnvironError, CapabilityDenied]]:
+    """Record the exact Unicode result with the selected sensitivity and retain structured read errors."""
     match _get_raw(key):
-        Ok(value) => return Ok(value)
+        Ok(value) =>
+            record_environment_value(key, value, secret)
+            return Ok(value)
         Err(kind) => return Err(_error_from_raw_kind(key, kind))
 
 

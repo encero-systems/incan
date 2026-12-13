@@ -116,6 +116,17 @@ impl AttributeSensitivity {
     }
 }
 
+/// An audit binding over a withheld attribute, with the key retained by its owner.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RedactionCommitment {
+    /// The named algorithm and canonical input format.
+    pub algorithm: String,
+    /// The selected audit key's public identifier.
+    pub key_id: String,
+    /// The keyed tag encoded as lowercase hexadecimal.
+    pub tag: String,
+}
+
 /// One attribute recorded on a receipt.
 ///
 /// A redacted attribute keeps its key and sensitivity and drops only the value. That lets a reader distinguish a
@@ -126,6 +137,8 @@ pub struct ReceiptAttribute {
     key: String,
     value: Option<String>,
     sensitivity: AttributeSensitivity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment: Option<RedactionCommitment>,
 }
 
 #[derive(Deserialize)]
@@ -133,6 +146,8 @@ struct ReceiptAttributeWire {
     key: String,
     value: Option<String>,
     sensitivity: AttributeSensitivity,
+    #[serde(default)]
+    commitment: Option<RedactionCommitment>,
 }
 
 impl<'de> Deserialize<'de> for ReceiptAttribute {
@@ -143,6 +158,7 @@ impl<'de> Deserialize<'de> for ReceiptAttribute {
             key: wire.key,
             value: wire.value,
             sensitivity: wire.sensitivity,
+            commitment: wire.commitment,
         };
         attribute
             .validate()
@@ -158,6 +174,7 @@ impl ReceiptAttribute {
             key: key.into(),
             value: Some(value.into()),
             sensitivity: AttributeSensitivity::Public,
+            commitment: None,
         }
     }
 
@@ -167,7 +184,25 @@ impl ReceiptAttribute {
             key: key.into(),
             value: None,
             sensitivity,
+            commitment: None,
         }
+    }
+
+    /// Record a withheld value with a commitment an authorized reviewer can check.
+    pub fn committed(
+        key: impl Into<String>,
+        sensitivity: AttributeSensitivity,
+        commitment: RedactionCommitment,
+    ) -> Self {
+        Self {
+            commitment: Some(commitment),
+            ..Self::redacted(key, sensitivity)
+        }
+    }
+
+    /// The audit binding when the publisher observed a withheld value.
+    pub fn commitment(&self) -> Option<&RedactionCommitment> {
+        self.commitment.as_ref()
     }
 
     /// The attribute's stable name.
@@ -770,6 +805,7 @@ mod tests {
             key: "http.authorization".to_string(),
             value: Some("Bearer secret".to_string()),
             sensitivity: AttributeSensitivity::Secret,
+            commitment: None,
         }];
 
         assert_eq!(
