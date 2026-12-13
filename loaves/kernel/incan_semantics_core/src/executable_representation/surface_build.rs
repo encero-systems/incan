@@ -551,11 +551,6 @@ pub(super) fn publishes_compiled_frame(module: &BodyIrModule, body: &Body) -> bo
                 | crate::SemanticSourceTargetKind::Method
                 | crate::SemanticSourceTargetKind::Property
         )
-        && !module.trait_declarations.iter().any(|owner| {
-            owner.origin == identity.origin
-                && owner.declaration_span.start <= identity.declaration_span.start
-                && owner.declaration_span.end >= identity.declaration_span.end
-        })
 }
 
 /// The checked trait dispatch slots `owner` fills, each concrete implementation and the slot it fills added to
