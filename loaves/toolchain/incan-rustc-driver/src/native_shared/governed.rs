@@ -191,12 +191,7 @@ impl Producer {
             return Err("carrier producer did not write a regular receipt".into());
         }
         let Produced { inputs } = serde_json::from_slice(&fs::read(receipt)?)?;
-        if !self.recipe.inputs.iter().all(|input| inputs.contains(input))
-            || inputs.iter().any(|(path, _)| {
-                !self.recipe.inputs.iter().any(|(expected, _)| expected == path)
-                    && !path.starts_with(&identity.sysroot)
-                    && !self.reads.contains(path)
-            })
+        if !receipt_within_selection(&self.recipe.inputs, &inputs, &self.reads, &identity.sysroot)?
             || !unchanged(&inputs)
         {
             return Err("carrier producer changed or exceeded its selected native inputs".into());
@@ -207,6 +202,67 @@ impl Producer {
             return Err("carrier producer did not write its selected regular library".into());
         }
         publish(&self.store, &index, Library { path, inputs }, self.home.as_deref())?;
+        Ok(())
+    }
+}
+
+/// Admit the producer's observed paths against the metadata-selected archives. rustc follows archive links in its
+/// dependency report, while library search still needs the original installed names.
+fn receipt_within_selection(
+    required: &Inputs,
+    observed: &Inputs,
+    selected: &[PathBuf],
+    sysroot: &Path,
+) -> io::Result<bool> {
+    if !required.iter().all(|input| observed.contains(input)) {
+        return Ok(false);
+    }
+    let mut resolved_paths = observed
+        .iter()
+        .map(|(path, _)| path)
+        .filter(|path| {
+            !required.iter().any(|(expected, _)| expected == *path)
+                && !path.starts_with(sysroot)
+                && !selected.contains(path)
+        })
+        .peekable();
+    if resolved_paths.peek().is_none() {
+        return Ok(true);
+    }
+    let allowed = selected
+        .iter()
+        .map(fs::canonicalize)
+        .collect::<io::Result<std::collections::BTreeSet<_>>>()?;
+    Ok(resolved_paths.all(|path| allowed.contains(path)))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{Inputs, receipt_within_selection};
+    use std::{fs, io, os::unix::fs::symlink};
+
+    /// A selected library link authorizes its resolved archive and leaves an unrelated archive outside the grant.
+    #[test]
+    fn carrier_receipt_accepts_only_selected_archive_paths() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let archive = directory.path().join("payload");
+        let link = directory.path().join("libselected.rlib");
+        let unrelated = directory.path().join("libunrelated.rlib");
+        let sysroot = directory.path().join("sysroot");
+        fs::write(&archive, b"archive")?;
+        fs::write(&unrelated, b"archive")?;
+        symlink(&archive, &link)?;
+        let required: Inputs = vec![(directory.path().join("recipe"), "selected".into())];
+        let mut receipt = required.clone();
+        receipt.push((archive.canonicalize()?, "observed".into()));
+        assert!(receipt_within_selection(
+            &required,
+            &receipt,
+            std::slice::from_ref(&link),
+            &sysroot
+        )?);
+        receipt.push((unrelated, "unrelated".into()));
+        assert!(!receipt_within_selection(&required, &receipt, &[link], &sysroot)?);
         Ok(())
     }
 }
