@@ -1,0 +1,12 @@
+"""A sibling module whose overloads key on its own model."""
+
+pub model Ticket:
+    pub code: str
+
+
+pub def issue[T with Ticket]() -> Ticket:
+    return Ticket(code="t-1")
+
+
+pub def issue[T with int]() -> int:
+    return 1
