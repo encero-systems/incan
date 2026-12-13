@@ -1,0 +1,16 @@
+# behavior: a type token is not a constructor and has no text: calling it, printing it and converting it to text are refused as type-token operations, not left to code generation (#1033; RFC 107)
+# expect-stderr-contains:
+#   Type tokens do not support calls
+#   'println' cannot print the type token 'token'
+#   'str' cannot convert the type token 'token' to text
+# expect-exit: 1
+
+model Schema:
+    name: str
+
+
+def main() -> None:
+    token: Type[Schema] = Schema
+    made = token(name="x")
+    println(token)
+    text = str(token)
