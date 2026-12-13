@@ -42,6 +42,10 @@ View names are nonempty. ASCII whitespace and controls and leading or trailing U
 
 The typed family contract excludes the standard secret types `SecretStr` and `SecretBytes`, including nested or optional fields. Checking identifies the field path before a record can reach storage or indexing.
 
+A family with composed nominal types records a closed Crumb description dictionary using `incan.std.db.schema/2`. A single-description family continues to use its original descriptor. Row encoding uses the unsealed Crumb row profile in each case.
+
+`@derive(db)` adopts the `Record` trait through the public module derive. `describe_record[T with (Record, Walk)](mut budget: Budget) -> Result[Description, CrumbError]` returns the checked Crumb descriptor, including the model selector and declared stored fields. Database family names are assigned when a family handle is created.
+
 `Family[T].name(self) -> str` returns the declared name, `store_identity(self) -> str` the store identity, `namespace(self) -> str` the family scope, `descriptor(self) -> Description` the checked Crumb model descriptor, and `shape(self) -> ShapeInfo` the checked stored model shape.
 
 `RecordId[T].identity(self) -> str` returns the opaque identifier within its family. `store_identity(self) -> str` and `family_identity(self) -> str` return its originating scope. Two insertions create independent identities. A record handle is scoped to its originating store and family.
@@ -52,6 +56,7 @@ The typed family contract excludes the standard secret types `SecretStr` and `Se
 | `Snapshot.record_id[T](self, family: Family[T], identity: str) -> Result[RecordId[T], DbError]` | Bind a nonempty identity to a family in this store. |
 | `Snapshot.get[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]` | Read the scoped identity from the pinned selection. |
 | `Snapshot.observe[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[ReadTrace, DbError]` | Return evidence about an exact binding in the selected index. |
+| `Snapshot.index_bytes[T with (Reconstruct, Walk)](self, family: Family[T], field: str, limits: BatchLimits) -> Result[BinaryIndex, DbError]` | Build an equality index over one required binary field in this snapshot. Incomplete coverage within the supplied row and encoded-byte bounds returns `db.resource`. |
 | `Snapshot.project_bytes[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T], field: str) -> Result[Option[ProjectedBytes], DbError]` | Retain a selected binary payload. An absent or deleted record returns `None`. |
 | `Snapshot.scan_bytes[T with (Reconstruct, Walk)](self, family: Family[T], field: str) -> Result[RecordSet[ProjectedBytes, BinaryScan], DbError]` | Retain a replayable scan of one binary field on this selection in record identity order. |
 | `Snapshot.close(mut self) -> None` | Release this reader's selection. |
@@ -72,6 +77,10 @@ Binary projection accepts a required declared `bytes` field by its current name.
 | `BinaryBuffer.len(self) -> int` | Return the projected payload length. |
 | `BinaryBuffer.read_u8(self, index: int) -> Option[u8]` | Return the byte at a valid index or `None`. |
 | `BinaryBuffer.to_bytes(self) -> bytes` | Copy the projected payload into independent bytes. |
+
+A `BinaryIndex` retains one immutable selection. `field_identity(self) -> bytes` returns the checked field identity, and `equality_profile(self) -> str` returns `"incan.db.binary-equality/1"`. `find(self, value: bytes) -> list[str]` confirms byte-for-byte equality for hash candidates and returns matching logical record identities in scan order. The index is held by its owning value and is rebuilt explicitly for another selection.
+
+`BinaryBuffer.digest(self) -> bytes` and `ProjectedBytes.digest(self) -> bytes` return the SHA-256 digest of the selected bytes. `matches(self, other: bytes) -> bool` on either type compares the exact payload without copying it.
 
 ## History and compaction
 

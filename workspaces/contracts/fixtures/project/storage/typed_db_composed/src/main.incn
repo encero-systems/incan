@@ -1,0 +1,143 @@
+# behavior: Composed records survive a restart and field lookup resolves digest collisions
+# fresh-project:
+# cli-commands:
+#   run src/main.incn -- write
+#   run src/main.incn -- read
+# expect-stdout:
+#   composed rows agree
+
+from std import db
+from std.data import BatchLimits
+from std.environ import args
+from std.fs import Path
+from std.primitives.crumb import operation_budget
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+
+
+pub model SourceSpan:
+    pub path: str
+    pub line: int
+    pub column: int
+
+
+pub enum Instruction:
+    Load(SourceSpan, str)
+    Constant(int)
+
+
+@derive(db)
+pub model Function:
+    pub key: bytes
+    pub other: bytes
+    pub instructions: list[Instruction]
+    pub aliases: dict[str, int]
+    pub tags: set[str]
+    pub entry: Option[SourceSpan]
+
+
+def main() -> Result[None, str]:
+    """Write in one process and reconstruct under an independent database and index acquisition."""
+    argv = args().map_err((error) => error.message())?
+    database = db.open(Path("composition.db"))
+    if argv[1] == "write":
+        write_rows(database)?
+    else:
+        verify_rows(database)?
+    println("composed rows agree")
+    return Ok(None)
+
+
+def example(key: bytes, other: bytes) -> Function:
+    """Supply two distinct source locations and both payload alternatives."""
+    span = SourceSpan(path="src/main.incn", line=3, column=5)
+    other_span = SourceSpan(path="src/main.incn", line=4, column=5)
+    return Function(
+        key=key, other=other,
+        instructions=[Instruction.Load(span, "name"), Instruction.Constant(7), Instruction.Load(other_span, "end")],
+        aliases={"return": 2, "entry": 0, "middle": 1},
+        tags={"return", "entry", "middle"},
+        entry=Some(span),
+    )
+
+
+def write_rows(database: db.Database) -> Result[None, str]:
+    """Publish equal records under two identities and a distinct value in the same candidate bucket."""
+    source = example(b"attachment-115976", b"attachment-121495")
+    # The public derive and the database use the same checked Crumb descriptor.
+    mut budget = operation_budget().map_err((error) => error.message())?
+    descriptor = db.describe_record[Function](budget).map_err((error) => error.message())?
+    store = database.acquire().map_err(db_error)?
+    family = store.family[Function]("functions").map_err(db_error)?
+    assert descriptor.metadata == family.descriptor().metadata
+
+    mut writer = database.transaction().acquire().map_err(db_error)?
+    writer.declare(family).map_err(db_error)?
+    first = writer.insert(family, source).map_err(db_error)?
+    equal = writer.insert(family, source).map_err(db_error)?
+    collision = writer.insert(family, example(b"attachment-121495", b"attachment-115976")).map_err(db_error)?
+    _ = writer.commit().map_err(db_error)?
+    assert first.identity() != equal.identity()
+    ids = "\n".join([first.identity(), equal.identity(), collision.identity()])
+    return Path("identities").write_text(ids, "utf-8", "strict", None).map_err((error) => error.message())
+
+
+def verify_rows(database: db.Database) -> Result[None, str]:
+    """Check declared values and field-scoped candidate equality from the reopened selection."""
+    raw = Path("identities").read_text("utf-8", "strict").map_err((error) => error.message())?
+    ids = raw.split("\n")
+    store = database.acquire().map_err(db_error)?
+    assert store.format() == "incan.std.db/1"
+    snapshot = store.snapshot().map_err(db_error)?
+    family = snapshot.family[Function]("functions").map_err(db_error)?
+    key = snapshot.record_id(family, ids[0]).map_err(db_error)?
+    match snapshot.get(family, key).map_err(db_error)?:
+        db.RecordState.Present(row) => check_function(row.value)?
+        _ => return Err("the composed record is absent after reopening")
+
+    first = b"attachment-115976"
+    other = b"attachment-121495"
+    assert first != other
+    assert hexlify(sha256.digest(first))[:8] == hexlify(sha256.digest(other))[:8]
+    small = snapshot.index_bytes(family, "key", BatchLimits(records=2, bytes=32768))
+    match small:
+        Err(error) => assert error.kind == db.DbFailure.Resource
+        Ok(_) => return Err("the incomplete index was admitted")
+    limits = BatchLimits(records=3, bytes=32768)
+    keys = snapshot.index_bytes(family, "key", limits).map_err(db_error)?
+    alternate = snapshot.index_bytes(family, "other", limits).map_err(db_error)?
+    assert keys.field_identity() != alternate.field_identity()
+    assert keys.equality_profile() == "incan.db.binary-equality/1"
+    assert sorted(keys.find(first)) == sorted([ids[0], ids[1]])
+    assert keys.find(other) == [ids[2]]
+    assert alternate.find(first) == [ids[2]]
+    assert keys.find(b"missing") == []
+    return Ok(None)
+
+
+def check_function(restored: Function) -> Result[None, str]:
+    """Check nested model, enum payloads, collections, optional data and distinct provenance."""
+    assert restored.aliases == {"entry": 0, "middle": 1, "return": 2}
+    assert restored.tags == {"entry", "middle", "return"}
+    assert len(restored.instructions) == 3
+    match restored.entry:
+        Some(span) => assert span.path == "src/main.incn" and span.line == 3 and span.column == 5
+        None => return Err("the optional span is missing")
+    match restored.instructions[0]:
+        Instruction.Load(span, name) => assert span.line == 3 and name == "name"
+        _ => return Err("the first payload alternative changed")
+    match restored.instructions[1]:
+        Instruction.Constant(value) => assert value == 7
+        _ => return Err("the second payload alternative changed")
+    match restored.instructions[2]:
+        Instruction.Load(span, name) => assert span.line == 4 and name == "end"
+        _ => return Err("the second source location changed")
+    return Ok(None)
+
+
+def db_error(error: db.DbError) -> str:
+    """Report the exact refused database operation."""
+    cause = match error.cause:
+        Some(detail) => detail.message()
+        None => ""
+    return f"{error.operation}: {error.kind.value()} {error.object} {cause}"

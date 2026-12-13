@@ -7,6 +7,7 @@ from std.primitives.crumb.row_reader import read_rows
 from std.primitives.crumb.typed_cells import as_crumb, model_key
 from std.primitives.crumb.typed_schema import describe_field
 from std.primitives.crumb.types import AbsentPolicy, ScalarKind, TypeNode
+from std.primitives.hash import sha256
 from std.primitives.reflection import ShapeInfo
 from std.primitives.views import MappedView
 
@@ -68,6 +69,17 @@ pub class BinaryBuffer:
         return self.backing.to_bytes()
 
 
+    pub def digest(self) -> bytes:
+        """Hash this bounded byte range without materializing it."""
+        mut hasher = sha256.new()
+        hasher.update_view(self.backing)
+        return hasher.finalize_bytes()
+
+    pub def matches(self, other: bytes) -> bool:
+        """Compare with the exact caller value, including length."""
+        return len(other) == self.backing.len() and self.backing.0.as_bytes().starts_with(other.as_slice())
+
+
 pub class ProjectedBytes:
     """One independently retained binary field, its identity and its immutable selection lease."""
 
@@ -101,3 +113,11 @@ pub class ProjectedBytes:
     pub def field_name(self) -> str:
         """Return the checked field's name in the requesting declaration."""
         return self.field
+
+    pub def digest(self) -> bytes:
+        """Hash the binary field value in place for candidate selection."""
+        return self.buffer.digest()
+
+    pub def matches(self, other: bytes) -> bool:
+        """Confirm exact value equality without copying the projected bytes."""
+        return self.buffer.matches(other)
