@@ -263,6 +263,7 @@ pub fn substitute_type_parameters<'a>(
             .ok_or(name.as_str()),
         IncanType::Ref(inner) => Ok(IncanType::Ref(Box::new(close(inner)?))),
         IncanType::RefMut(inner) => Ok(IncanType::RefMut(Box::new(close(inner)?))),
+        IncanType::TypeToken(inner) => Ok(IncanType::TypeToken(Box::new(close(inner)?))),
         IncanType::NativeArray { element, length } => Ok(native_array_type(close(element)?, *length)),
         IncanType::Generic { base, args } => {
             Ok(generic(base.clone(), args.iter().map(close).collect::<Result<_, _>>()?))
@@ -378,7 +379,8 @@ impl IncanType {
             | Self::Primitive(IncanPrimitiveType::Bool | IncanPrimitiveType::Unit)
             | Self::Decimal { .. }
             | Self::NativePointer { .. }
-            | Self::NativeCChar => AbiV0Ownership::CopyOrTrivial,
+            | Self::NativeCChar
+            | Self::TypeToken(_) => AbiV0Ownership::CopyOrTrivial,
             Self::Ref(_) => AbiV0Ownership::Borrowed,
             Self::RefMut(_) => AbiV0Ownership::MutBorrowed,
             Self::Never | Self::TypeVar(_) | Self::SelfType | Self::Infer | Self::Unknown | Self::Unsupported(_) => {
