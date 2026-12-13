@@ -1,0 +1,43 @@
+"""Check the source and build home of the reader a relink hands to its candidate."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, read, write
+from native_build import NativeContext, PROJECT_RESERVATION_BYTES
+from relink_driver import prepare_candidate_support
+from release_helpers import command_text
+
+const SUPPORT_OBSERVER: str = """#!/usr/bin/ruby
+require "fileutils"
+abort "expected a support build" unless ARGV[0] == "build" && ARGV[1].end_with?("/src/toolchain_native.incn")
+FileUtils.mkdir_p("target/incan/release/bin")
+File.binwrite("target/incan/release/bin/oven", File.binread(ARGV[1]) + ENV.fetch("INCAN_HOME"))
+"""
+
+
+def test_candidate_support_reads_candidate_sources_and_native_home() -> Result[None, str]:
+    """Bind the candidate source and admitted home to the helper's real build entry point."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = scratch.path()
+    repo = root.joinpath("candidate-source")
+    oven = repo.joinpath("workspaces/oven")
+    make_directory(oven.joinpath("src"))?
+    make_directory(repo.joinpath("loaves"))?
+    write(repo.joinpath("loaf.toml"), "[workspace]\nmembers = [\"workspaces/oven\"]\n")?
+    write(oven.joinpath("loaf.toml"), "[project]\nname = \"oven\"\n")?
+    source = "def main() -> None:\n    pass\n"
+    write(oven.joinpath("src/toolchain_native.incn"), source)?
+    builder = root.joinpath("builder")
+    write(builder, SUPPORT_OBSERVER)?
+    _ = command_text("chmod", ["755", builder.0])?
+    lane = root.joinpath("lane")
+    home = root.joinpath("candidate-native")
+    context = NativeContext(
+        repo=repo, home=home, builder=builder.0, stdlib=repo.joinpath("loaves/stdlib").0, lane=lane,
+        evidence=root.joinpath("logs"), timings=root.joinpath("timings.tsv"), jobs=1,
+        memory=PROJECT_RESERVATION_BYTES, timeout_seconds=30,
+    )
+    helper = prepare_candidate_support(context)?
+    assert helper == lane.joinpath("candidate-tools/out/native-builds/toolchain-native")
+    assert read(helper)? == source + home.0
+    return Ok(None)
