@@ -36,7 +36,7 @@ mod view_arguments;
 pub(super) use view_arguments::view_argument_value;
 
 pub(super) use admission::{direct_function_boundary, method_input_header};
-pub(crate) use builtins::carried_view_binding;
+pub(crate) use builtins::{byte_slice_view, carried_view_binding};
 pub(super) use source::{CallableSource, Unavailable};
 
 use super::{TypeCheckInfo, TypeChecker};

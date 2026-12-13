@@ -38,9 +38,10 @@ impl TypeChecker {
         span: crate::ast::Span,
     ) -> bool {
         let native = self.rust_native_value_type(receiver).unwrap_or_else(|| ty.clone());
-        if (&native == ty
-            && matches!(ty, ResolvedType::Generic(name, _)
-                if crate::typechecker::helpers::collection_type_id(name).is_some()))
+        let builtin = matches!(ty, ResolvedType::Generic(name, _)
+            if crate::typechecker::helpers::collection_type_id(name).is_some())
+            || matches!(ty, ResolvedType::Ref(inner) if inner.as_ref() == &ResolvedType::Str);
+        if (&native == ty && builtin)
             || matches!(&native, ResolvedType::RustPath(path) if self.rust_array_parts(path).is_some())
         {
             return false;
