@@ -5,7 +5,7 @@ use std::fmt::Display;
 use std::hash::Hash;
 
 use incan_std_primitives::collections::{
-    dict_contains_key, dict_get, dict_get_mut, normalize_list_index, set_contains,
+    dict_contains_key, dict_get_mut_with_key_text, dict_get_with_key_text, normalize_list_index, set_contains,
 };
 use incan_std_primitives::errors::raise_index_error;
 use incan_std_primitives::iter::nonnegative_count;
@@ -92,18 +92,34 @@ pub fn clone_dict<K: Clone, V: Clone>(values: &HashMap<K, V>) -> HashMap<K, V> {
     values.clone()
 }
 
-/// Index a dictionary with the legacy missing-key diagnostic.
+/// Preserve the seed compiler's two-argument entry point for owned dictionary reads.
+#[inline]
 pub fn get_dict<K: Eq + Hash + Display, V: Clone>(values: &HashMap<K, V>, key: K) -> V {
-    dict_get(values, &key).clone()
+    get_dict_with_key_text(values, key, ToString::to_string)
 }
 
-/// Borrow a stored value in place through the legacy missing-key diagnostic.
+/// Preserve the seed compiler's two-argument entry point for writable dictionary places.
+#[inline]
 pub fn borrow_mut_dict<K: Eq + Hash + Display, V>(values: &mut HashMap<K, V>, key: K) -> &mut V {
-    dict_get_mut(values, &key)
+    borrow_mut_dict_with_key_text(values, key, ToString::to_string)
+}
+
+/// Copy the selected value, formatting the probe only if the key is missing.
+pub fn get_dict_with_key_text<K: Eq + Hash, V: Clone>(values: &HashMap<K, V>, key: K, key_text: fn(&K) -> String) -> V {
+    dict_get_with_key_text(values, &key, key_text).clone()
+}
+
+/// Borrow the selected value in place, formatting the probe only if the key is missing.
+pub fn borrow_mut_dict_with_key_text<K: Eq + Hash, V>(
+    values: &mut HashMap<K, V>,
+    key: K,
+    key_text: fn(&K) -> String,
+) -> &mut V {
+    dict_get_mut_with_key_text(values, &key, key_text)
 }
 
 /// Copy a present value or report its absence.
-pub fn optional_dict<K: Eq + Hash + Display, V: Clone>(values: &HashMap<K, V>, key: K) -> Option<V> {
+pub fn optional_dict<K: Eq + Hash, V: Clone>(values: &HashMap<K, V>, key: K) -> Option<V> {
     values.get(&key).cloned()
 }
 
@@ -113,12 +129,12 @@ pub fn keys_dict<K: Clone, V>(values: &HashMap<K, V>) -> Vec<K> {
 }
 
 /// Copy values in native order.
-pub fn values_dict<K: Eq + Hash + Clone + Display, V: Clone>(values: &HashMap<K, V>) -> Vec<V> {
+pub fn values_dict<K, V: Clone>(values: &HashMap<K, V>) -> Vec<V> {
     values.values().cloned().collect()
 }
 
 /// Copy the stored value, or return the eagerly evaluated default.
-pub fn default_dict<K: Eq + Hash + Display, V: Clone>(values: &HashMap<K, V>, key: K, default: V) -> V {
+pub fn default_dict<K: Eq + Hash, V: Clone>(values: &HashMap<K, V>, key: K, default: V) -> V {
     match values.get(&key) {
         Some(value) => value.clone(),
         None => default,
@@ -157,7 +173,7 @@ pub fn extend_set<T: Eq + Hash + Clone>(values: &mut HashSet<T>, source: &HashSe
 }
 
 /// Apply a mapping spread, overwriting earlier destination keys.
-pub fn extend_dict<K: Eq + Hash + Clone + Display, V: Clone>(values: &mut HashMap<K, V>, source: &HashMap<K, V>) {
+pub fn extend_dict<K: Eq + Hash + Clone, V: Clone>(values: &mut HashMap<K, V>, source: &HashMap<K, V>) {
     for (key, item) in source {
         values.insert(key.clone(), item.clone());
     }

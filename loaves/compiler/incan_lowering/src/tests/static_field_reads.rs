@@ -282,7 +282,7 @@ fn display_lends_a_tuple_in_guarded_dictionary_storage() -> Result<(), String> {
     assert!(matches!(
         callees(&accessor.blocks).as_slice(),
         [CalleeKind::Instantiated(path, _), CalleeKind::External(text), CalleeKind::External(number), ..]
-            if path == "incan_std_primitives::collections::dict_get"
+            if path == "incan_std_primitives::collections::dict_get_with_key_text"
                 && text == "incan_native_runtime::debug_text"
                 && number == "incan_native_runtime::debug_int"
     ));

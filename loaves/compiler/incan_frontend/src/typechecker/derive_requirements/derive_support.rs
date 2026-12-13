@@ -9,6 +9,9 @@ use super::{
 use crate::typechecker::derive_contract::standard_comparison_signature;
 use incan_lang::lang::magic_methods::ComparisonDunderId;
 
+/// Rust's native tuples provide Eq and Hash through twelve elements.
+pub(super) const NATIVE_TUPLE_HASH_ARITY: usize = 12;
+
 impl TypeChecker {
     // ========================================================================
     // The relation
@@ -83,7 +86,9 @@ impl TypeChecker {
                     DeriveSupport::Supported
                 }
             }
-            ResolvedType::Tuple(items) => self.all_derive_support(items, derive, assumed, visiting),
+            ResolvedType::Tuple(items) => {
+                self.collection_derive_support(ty, CollectionTypeId::Tuple, items, derive, assumed, visiting)
+            }
             // The frozen collections are baked slices: `Clone`, `Debug`, `PartialEq` and `Eq` follow their contents;
             // none hashes or orders, and the remaining derive support is not recorded.
             ResolvedType::FrozenList(inner) | ResolvedType::FrozenSet(inner) => match derive {
@@ -283,7 +288,13 @@ impl TypeChecker {
                 DeriveId::Default => DeriveSupport::Missing(ty.clone()),
                 _ => follows(self, visiting),
             },
-            CollectionTypeId::Tuple => follows(self, visiting),
+            CollectionTypeId::Tuple => {
+                if args.len() > NATIVE_TUPLE_HASH_ARITY && matches!(derive, DeriveId::Eq | DeriveId::Hash) {
+                    DeriveSupport::Missing(ty.clone())
+                } else {
+                    follows(self, visiting)
+                }
+            }
             CollectionTypeId::FrozenList | CollectionTypeId::FrozenSet | CollectionTypeId::FrozenDict => match derive {
                 DeriveId::Hash | DeriveId::Ord | DeriveId::PartialOrd => DeriveSupport::Missing(ty.clone()),
                 DeriveId::Clone | DeriveId::Debug | DeriveId::PartialEq | DeriveId::Eq => follows(self, visiting),
