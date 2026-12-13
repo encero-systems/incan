@@ -1,4 +1,4 @@
-# behavior: compiled library traits retain matching Self bounds and associated dispatch (#2774, RFC 173), inherited slots in ordinary Loaves (#4308), and standard supertrait bounds without an import in the caller (#4327).
+# behavior: compiled library traits retain matching Self bounds and associated defaults across Loaves (#2774, RFC 173), inherited slots (#4308), and standard supertraits without a caller import (#4327).
 # expect-stdout:
 #   1
 #   first
