@@ -108,6 +108,26 @@ impl TypeChecker {
         }
     }
 
+    /// Whether two alias-expanded types are one type, however each is spelled: an import rename, a module path and a
+    /// package path all name their declaration. Each must be usable where the other is required, so no widening,
+    /// union membership or trait adoption lets a different type stand in. An open or unknown type is never one type
+    /// with another.
+    pub(in crate::typechecker) fn names_one_type(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
+        if actual == expected {
+            return true;
+        }
+        let open = |ty: &ResolvedType| {
+            matches!(
+                ty,
+                ResolvedType::Unknown | ResolvedType::TypeVar(_) | ResolvedType::CallSiteInfer | ResolvedType::Never
+            ) || self.is_generic_placeholder_type(ty)
+        };
+        if open(actual) || open(expected) {
+            return false;
+        }
+        self.types_compatible(actual, expected) && self.types_compatible(expected, actual)
+    }
+
     /// Check a boundary that requires declaration authority for body-supplied capabilities.
     pub(in crate::typechecker) fn type_argument_satisfies_declared_bound_info(
         &self,
@@ -620,7 +640,7 @@ impl TypeChecker {
         }
         // A bound that names a type is satisfied by that type and no other (#1033).
         if let Some(bound_type) = self.bound_names_a_type(bound) {
-            return self.expand_type_aliases(ty.clone()) == bound_type;
+            return self.names_one_type(&self.expand_type_aliases(ty.clone()), &bound_type);
         }
         if let Some(marker) = self.native_thread_marker(bound) {
             return self.native_thread_safety(ty, marker) != Some(false);
