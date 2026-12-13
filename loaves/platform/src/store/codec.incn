@@ -114,9 +114,16 @@ pub def frame_identity(key: str, digest: bytes, tombstone: bool) -> str:
     return key + "\t" + hexlify(digest) + kind
 
 
+pub def binding_revision(key: str, location: Location) -> str:
+    """Bind the physical content to its full logical key, preserving either layout's revision identity."""
+    if not location.is_shared():
+        return hexlify(location.digest)
+    return hexlify(sha256.digest(("incan.store.shared-revision/1:" + hexlify(location.digest) + key).encode("utf-8")))
+
+
 pub def matches_value_frame(write: Borrowed[Write], location: Location) -> Result[bool, StoreError]:
     """Whether a staged value supplies the exact full key and bytes authenticated in this live index location."""
-    if location.tombstone or write.kind != KIND_VALUE:
+    if location.tombstone or location.is_shared() or write.shared or write.kind != KIND_VALUE:
         return Ok(false)
     key = write.key.encode("utf-8")
     if location.length != 8 + len(key) + write.payload_length():
@@ -132,7 +139,7 @@ def frame_prefix(key: bytes) -> Result[bytes, StoreError]:
     return Ok(buffer)
 
 
-def frame_digest(prefix: bytes, write: Borrowed[Write]) -> bytes:
+pub def frame_digest(prefix: bytes, write: Borrowed[Write]) -> bytes:
     """Return the SHA-256 digest of the frame prefix and, for a value frame, its payload."""
     mut hasher = sha256.new()
     hasher.update(prefix)

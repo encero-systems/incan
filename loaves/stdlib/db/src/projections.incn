@@ -36,14 +36,18 @@ pub model BinarySelector:
         self, selection: StoreSnapshot, row: MappedView, record: str, revision: str, mut budget: Budget,
     ) -> Result[ProjectedBytes, CrumbError]:
         """Bind the selected mapped payload and its retention lease."""
+        view = self.read_view(row, budget)?
+        return Ok(ProjectedBytes.capture(selection, view, record, revision, self.name))
+
+    pub def read_view(self, row: MappedView, mut budget: Budget) -> Result[MappedView, CrumbError]:
+        """Borrow the payload of the checked required field from the admitted immutable row."""
         registry = KindRegistry.create([], budget)?
         rows = read_rows(row, [], registry, false, budget).map_err(as_crumb)?
         if rows.len() != 1 or rows.key(0) != self.selector:
             return Err(CrumbError(
                 kind=CrumbFailure.ModelIdentityMismatch, detail="projected row has a different model selector",
             ))
-        view = rows.binary_field_view(0, self.field, budget).map_err(as_crumb)?
-        return Ok(ProjectedBytes.capture(selection, view, record, revision, self.name))
+        return rows.binary_field_view(0, self.field, budget).map_err(as_crumb)
 
 
 pub class BinaryBuffer:

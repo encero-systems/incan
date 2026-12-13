@@ -13,7 +13,7 @@ from std.data import (
 )
 from std.encoding.hex import unhexlify
 from std.primitives.crumb import CrumbError, operation_budget
-from std.primitives.hex import hexlify
+from pub::incan_platform.store.codec import binding_revision
 from std.primitives.crumb.typed_schema import RowCompatibility
 from std.primitives.crumb.typed_value import decode_view
 from std.primitives.reflection import Reconstruct, Walk
@@ -130,7 +130,8 @@ pub class BinaryScan with RecordSource[ProjectedBytes]:
             _ => return Err(operation_failure("db.corruption", "project", entry.key, "live frame unavailable"))
         record = record_identity(entry.key, self.prefix)?
         mut budget = operation_budget().map_err((error) => record_error(self.ordinal, entry.key, error))?
-        return self.selector.read(self.selection, row.view, record, hexlify(location.digest), budget).map_err(
+        revision = binding_revision(entry.key, location)
+        return self.selector.read(self.selection, row.view, record, revision, budget).map_err(
             (error) => record_error(self.ordinal, entry.key, error),
         )
 
@@ -450,7 +451,10 @@ def revision_at(entry: Entry) -> bytes:
 def payload_bytes(entry: Entry) -> int:
     """Count the encoded value, excluding the fixed key-length field and key bytes."""
     match live(entry):
-        Some(location) => return location.length - 8 - len(entry.key)
+        Some(location) =>
+            if location.is_shared():
+                return location.length
+            return location.length - 8 - len(entry.key)
         None => return 0
 
 

@@ -20,6 +20,7 @@ pub model Write:
     pub value: bytes
     pub expect: int
     pub mapped: Option[MappedView] = None
+    pub shared: bool = false
 
     pub def payload_length(self) -> int:
         """Return the encoded payload length without reading or copying its contents."""

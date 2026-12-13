@@ -82,6 +82,22 @@ A `BinaryIndex` retains one immutable selection. `field_identity(self) -> bytes`
 
 `BinaryBuffer.digest(self) -> bytes` and `ProjectedBytes.digest(self) -> bytes` return the SHA-256 digest of the selected bytes. `matches(self, other: bytes) -> bool` on either type compares the exact payload without copying it.
 
+## Maintained binary indexes
+
+| API | Contract |
+| --- | --- |
+| `Writer.create_bytes_index[T with (Reconstruct, Walk)](self, family: Family[T], name: str, field: str, limits: BatchLimits, unique: bool = false) -> Result[CommitReceipt, DbError]` | Publish a complete index over a required `bytes` field. An existing name, or duplicate exact values under `unique=true`, returns `db.conflict`. |
+| `Transaction.create_bytes_index[T](mut self, family: Family[T], name: str, field: str, limits: BatchLimits, unique: bool = false) -> Result[None, DbError]` | Stage one complete binary index definition per transaction. A second staged definition returns `db.resource`. |
+| `Snapshot.field_index[T](self, family: Family[T], name: str) -> Result[FieldIndex, DbError]` | Acquire the named generation inside the immutable snapshot. An absent definition returns `db.unavailable`. |
+| `FieldIndex.profile(self) -> str` | Return `incan.db.binary-field-index/1`. |
+| `FieldIndex.field_identity(self) -> bytes` | Return the selected field's identity. |
+| `FieldIndex.find(self, value: bytes, limits: BatchLimits) -> Result[list[str], DbError]` | Return logical record identities whose typed bytes equal `value`. Each hash candidate counts as an examined record, and its encoded row size counts against `limits.bytes`. |
+| `FieldIndex.between(self, lower: bytes, upper: bytes, limits: BatchLimits) -> Result[list[str], DbError]` | Return logical record identities in the half-open unsigned lexicographic range. Each addressed membership counts against the record and encoded key bounds. |
+
+Index limits require positive record and byte budgets. A request exceeding either returns `db.resource`. A family can have up to 16 maintained indexes per view. A maintained binary key can contain up to 1,024 bytes. Create, insert, replacement, deletion, and expiry publish complete membership with the corresponding record revisions. Retained snapshots continue to select their own index generations.
+
+New record values use full encoded-content sharing. Equal bytes can have one physical payload while each lookup retains that record's own identity and revision. Existing inline segment records remain readable. Pages containing shared locations use the index page profile `INCIDX/3`.
+
 ## History and compaction
 
 | Signature | Contract |

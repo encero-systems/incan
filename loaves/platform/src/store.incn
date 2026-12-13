@@ -70,7 +70,7 @@ from crate.store.files import (
     unreadable_failure,
 )
 from crate.store.failure_kind import StoreFailure
-from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write
+from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, binding_revision
 pub from crate.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
 from crate.store.history import current_revision
 from crate.store.history_state import HistoryPolicy, ViewHistory, history_lines, with_commits
@@ -468,7 +468,7 @@ def select_binding(view: Snapshot, key: str, materialize: bool) -> Result[Bindin
     match searched.location:
         None => return Ok(BindingLookup.Absent(AbsentBinding(exclusion_digest=searched.path_digest)))
         Some(location) =>
-            revision = hexlify(location.digest)
+            revision = binding_revision(key, location)
             match read_frame(view.root, key, location)?:
                 Lookup.Found(value) =>
                     semantic = hexlify(view_digest(value.view))
@@ -538,7 +538,7 @@ def select_members(
                         members.append(
                             MemberBinding(
                                 key=entry.key,
-                                revision=hexlify(location.digest),
+                                revision=binding_revision(entry.key, location),
                                 semantic_digest=hexlify(sha256.digest(bytes)),
                             ),
                         )
@@ -580,8 +580,9 @@ pub def read_frame(root: Path, key: str, location: Location) -> Result[Lookup, S
     address = frame_address(path, key, location)
     if let Some(selected) = requested_frame(address):
         return Ok(selected)
-    mapped = open_segment(path, location.offset, location.length).map_err((error) => unreadable_failure(path, error))?
-    frame = part(path, mapped.as_ref().view(location.offset, location.length), "frame runs past its segment")?
+    offset = location.physical_offset()
+    mapped = open_segment(path, offset, location.length).map_err((error) => unreadable_failure(path, error))?
+    frame = part(path, mapped.as_ref().view(offset, location.length), "frame runs past its segment")?
     selected = read_placed_frame(path, frame, key, location, mapped)?
     retain_frame(address, selected)
     return Ok(selected)
@@ -595,6 +596,11 @@ def read_placed_frame(
     counted["bytes"] = counted.get("bytes", 0) + location.length
     if view_digest(frame) != location.digest:
         return Err(failure(StoreFailure.Integrity, path.value, "frame does not match its digest"))
+    if location.is_shared():
+        if frame.len() != mapped.as_ref().len() or hexlify(location.digest) != location.segment:
+            return Err(failure(StoreFailure.Integrity, path.value, "shared value does not match its stored extent"))
+        observed_frame(key, location, frame.len())
+        return Ok(Lookup.Found(SegmentValue.anchored(frame, mapped)))
     size = match frame.read_u64_le(0):
         Some(width) => int(width)
         None => return Err(failure(StoreFailure.Integrity, path.value, "malformed frame"))
@@ -675,7 +681,7 @@ pub def revisions_with_prefix(view: Snapshot, prefix: str) -> Result[list[str], 
         match entry.location:
             Some(location) =>
                 if not location.tombstone:
-                    live.append(hexlify(location.digest))
+                    live.append(binding_revision(entry.key, location))
             None => pass
     counted["listed"] = counted.get("listed", 0) + len(live)
     return Ok(live)
