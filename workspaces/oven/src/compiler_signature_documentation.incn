@@ -51,9 +51,6 @@ pub model SignatureDocRead:
         })
 
 
-pub type ReadSets = Dict[str, list[SignatureDocRead]]
-
-
 model DocumentationValues:
     """Selected values are shared by graph validation, executable replay and successful publication."""
 
@@ -91,7 +88,9 @@ pub model SignatureDocSelection:
         held = self.state.as_ref().borrow()
         return held.deref().revisions[documentation_slot(key.identity, key.facet)]
 
-    pub def matches(self, unit: Borrowed[UnitDescription], reads: Borrowed[ReadSets]) -> Result[bool, str]:
+    pub def matches(
+        self, unit: Borrowed[UnitDescription], reads: Borrowed[Dict[str, list[SignatureDocRead]]],
+    ) -> Result[bool, str]:
         """Authorize a native result or checker report only if every witnessed value is still selected."""
         mut keys: list[RecordKey] = []
         for module in reads.keys():
@@ -179,13 +178,13 @@ def parse_reads(value: JsonValue) -> Result[list[SignatureDocRead], str]:
     return Ok([parse_read(item)? for item in items])
 
 
-def read_sets(text: str) -> Result[ReadSets, str]:
+def read_sets(text: str) -> Result[Dict[str, list[SignatureDocRead]], str]:
     """Decode module-indexed evidence produced by the checker or retained with a unit."""
     fields = json_result(parse_json(text)?.expect_object())?
     return Ok({module: parse_reads(fields[module])? for module in fields.keys()})
 
 
-pub def read_signature_documentation(path: Path) -> Result[ReadSets, str]:
+pub def read_signature_documentation(path: Path) -> Result[Dict[str, list[SignatureDocRead]], str]:
     """Read the optional bounded proof. A unit that never queried a published docstring has none."""
     if not path.is_file():
         return Ok({})
@@ -215,7 +214,7 @@ def module_key(origin: str, module: str = "") -> str:
 
 def stage_documentation_modules(
     mut transaction: Transaction, selected: Option[Snapshot], origin: str,
-    modules: list[str], reads: Borrowed[ReadSets],
+    modules: list[str], reads: Borrowed[Dict[str, list[SignatureDocRead]]],
 ) -> Result[None, str]:
     """Replace published read sets and remove previous sets only when a newly checked module stopped reading them."""
     mut previous: set[str] = set()
@@ -274,7 +273,7 @@ pub def stage_current_documentation(
 
 pub def stage_checked_documentation(
     mut transaction: Transaction, mut source: PreparedBodyRecordSource, unit: Borrowed[UnitDescription],
-    selected: Option[Snapshot], origin: str, modules: list[str], reads: Borrowed[ReadSets],
+    selected: Option[Snapshot], origin: str, modules: list[str], reads: Borrowed[Dict[str, list[SignatureDocRead]]],
     values: Borrowed[list[CompiledBodyValue]],
     mut dependencies: Dict[str, list[RecordKey]], documents: SignatureDocSelection,
 ) -> Result[None, str]:
