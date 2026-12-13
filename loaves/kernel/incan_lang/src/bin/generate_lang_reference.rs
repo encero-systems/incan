@@ -158,7 +158,7 @@ fn write_language_reference(path: &Path) -> io::Result<()> {
     fs::write(path, out)
 }
 
-/// Render the keyword registry table, then an examples subsection when any keyword carries examples.
+/// Render the keyword table, contextual import prefix, and examples from the language registry.
 fn render_keywords_section(out: &mut String) {
     start_section(out, "## Keywords");
 
@@ -214,6 +214,10 @@ fn render_keywords_section(out: &mut String) {
         ));
     }
     out.push('\n');
+    let source_root = keywords::LOAF_IMPORT_ROOT;
+    out.push_str(&format!(
+        "`{source_root}` is a contextual import prefix. It selects the source root before `.` or `::` at the head of an import path. In all other positions it is an identifier. See [Module paths](imports_and_modules.md#module-paths).\n\n"
+    ));
 
     if keywords::KEYWORDS.iter().any(|k| !k.examples.is_empty()) {
         out.push_str("### Examples\n\n");
