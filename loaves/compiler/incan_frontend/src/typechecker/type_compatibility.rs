@@ -772,11 +772,34 @@ impl TypeChecker {
             (ResolvedType::RustPath(a), ResolvedType::RustPath(b)) => {
                 incan_lang::interop::ancestral_rust_display(a) == incan_lang::interop::ancestral_rust_display(b)
             }
+            (
+                ResolvedType::RustPath(path),
+                ResolvedType::Named(expected_name) | ResolvedType::Generic(expected_name, _),
+            ) if self.known_native_owner_and_source_nominal(path, expected_name) => {
+                let concrete = self.rust_inference_type(actual, &[]);
+                concrete != *actual && self.types_compatible(&concrete, expected)
+            }
             // Without full Rust type knowledge, treat any `RustPath` as compatible with non-Rust surfaces so mixed
             // Incan/Rust-typed expressions stay checkable (RFC 005/041 permissive model).
             (ResolvedType::RustPath(_), _) | (_, ResolvedType::RustPath(_)) => true,
             _ => false,
         }
+    }
+
+    /// Select a known applied Rust owner whose storage must be compared to an ordinary source nominal. Unknown
+    /// native paths retain their existing permissive checking, and rusttypes have already compared their ABI owners.
+    fn known_native_owner_and_source_nominal(&self, native: &str, source: &str) -> bool {
+        let Some((base, _)) = Self::rust_generic_base_and_args(native) else {
+            return false;
+        };
+        let ordinary_nominal = match self.lookup_semantic_type_info(source) {
+            Some(TypeInfo::Model(_) | TypeInfo::Class(_) | TypeInfo::Enum(_)) => true,
+            Some(TypeInfo::Newtype(info)) => !info.is_rusttype,
+            _ => false,
+        };
+        ordinary_nominal && self.known_rust_metadata_for_path(base).is_some_and(|metadata| {
+            matches!(&metadata.kind, incan_lang::interop::RustItemKind::Type(info) if info.alias_target.is_none())
+        })
     }
 
     /// Check compatibility of a type written inside another type: a type argument, a tuple element, a callable

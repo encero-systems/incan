@@ -1,0 +1,13 @@
+# behavior: A Rust owner must convert to the source parameter carrier before it can cross a value boundary
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::rc import Rc
+
+model Entry:
+    pub value: int
+
+def value(entry: Entry) -> int:
+    return entry.value
+
+def main() -> None:
+    println(value(Rc.new(Entry(value=42))))
