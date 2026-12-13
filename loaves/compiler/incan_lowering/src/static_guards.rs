@@ -179,8 +179,8 @@ pub fn field_copier(
     )
 }
 
-/// A read-only collection call's static receiver: the static's slot, the reference its accessor receives, the field
-/// path from the stored value to the collection (empty when the static is the dictionary) and the collection's type.
+/// A read-only collection call's static receiver, with the cell's slot, the reference its accessor receives,
+/// the field path from the cell to the collection, and the collection's type. A root collection has no fields.
 pub struct GuardedCollection {
     slot: usize,
     root: PlanType,
@@ -189,8 +189,8 @@ pub struct GuardedCollection {
 }
 
 impl GuardedCollection {
-    /// Borrow a dictionary that occupies the static cell itself.
-    pub(crate) fn dictionary(slot: usize, collection: PlanType) -> Self {
+    /// Borrow the hashed collection that occupies the entire static cell.
+    pub(crate) fn at_root(slot: usize, collection: PlanType) -> Self {
         Self {
             slot,
             root: collection_reference(&collection, false),
@@ -200,8 +200,7 @@ impl GuardedCollection {
     }
 }
 
-/// The guarded static a read-only collection call's receiver names: a dictionary static, or a dictionary or set field
-/// of a model static. None for any other receiver, which keeps its ordinary read.
+/// Resolve the guarded receiver of a read-only hashed collection call: the static itself or one of its model fields.
 pub fn guarded_collection(
     builder: &Builder,
     arguments: &[ArgumentElement],
@@ -224,11 +223,7 @@ pub fn guarded_collection(
     }
     let ty = static_carrier(builder, global)?;
     if read.place.projection.is_empty() {
-        // The native storage cell admits a dictionary itself as an accessor's receiver, not a set.
-        if !matches!(ty, PlanType::Dict(..)) {
-            return Ok(None);
-        }
-        return Ok(Some(GuardedCollection::dictionary(slot, ty)));
+        return Ok(matches!(ty, PlanType::Dict(..) | PlanType::Set(_)).then(|| GuardedCollection::at_root(slot, ty)));
     }
     let PlanType::Model(index, name) = &ty else {
         return Ok(None);
@@ -317,8 +312,7 @@ pub fn guarded_collection_call(
     Ok(())
 }
 
-/// The accessor of one guarded collection operation: it borrows the collection out of its receiver (or receives the
-/// dictionary itself) and calls the runtime operation with the forwarded operands.
+/// Call the runtime operation on a guarded collection, borrowing a field when the collection is nested in its cell.
 fn collection_accessor(
     name: &str,
     receiver: &GuardedCollection,
@@ -372,17 +366,21 @@ fn collection_accessor(
 /// The slot and dictionary type of a dictionary static whose native cell takes a keyed write under its exclusive
 /// guard; None for any other static, which keeps its snapshot write.
 pub fn guarded_dictionary_static(builder: &Builder, global: &GlobalPlace) -> Result<Option<(usize, PlanType)>, String> {
+    Ok(guarded_hashed_static(builder, global)?.filter(|(_, ty)| matches!(ty, PlanType::Dict(..))))
+}
+
+/// Resolve a guarded set or dictionary root by its checked declaration identity.
+fn guarded_hashed_static(builder: &Builder, global: &GlobalPlace) -> Result<Option<(usize, PlanType)>, String> {
     let slot = static_slot(&builder.program.statics, global)?;
     if !has_native_static_cell(&builder.program.statics[slot]) {
         return Ok(None);
     }
     let ty = static_carrier(builder, global)?;
-    Ok(matches!(ty, PlanType::Dict(..)).then_some((slot, ty)))
+    Ok(matches!(ty, PlanType::Dict(..) | PlanType::Set(_)).then_some((slot, ty)))
 }
 
-/// The dictionary static an insertion's exclusive receiver names, when its native cell takes the entry under its
-/// guard; None for any other receiver, which keeps its ordinary route and refusals.
-pub fn guarded_dictionary_receiver(
+/// Resolve a native hashed collection cell when a checked exclusive receiver names the whole static.
+pub fn guarded_hashed_receiver(
     builder: &Builder,
     arguments: &[ArgumentElement],
 ) -> Result<Option<(usize, PlanType)>, String> {
@@ -395,36 +393,34 @@ pub fn guarded_dictionary_receiver(
     if !read.place.projection.is_empty() || read.fact != OwnershipFact::MutBorrow {
         return Ok(None);
     }
-    guarded_dictionary_static(builder, global)
+    guarded_hashed_static(builder, global)
 }
 
-/// Insert one evaluated entry into a dictionary static under its exclusive guard. The dictionary is neither loaded nor
-/// stored: the accessor borrows it in place and the runtime inserts the key and value.
+/// Insert evaluated elements into a set or dictionary static in place under its exclusive guard.
 pub fn guarded_insert(
     builder: &mut Builder,
     slot: usize,
     ty: &PlanType,
-    key: Operand,
-    value: Operand,
+    operands: Vec<Operand>,
     span: &SourceSpan,
 ) -> Result<(), String> {
     let types = collection_arguments(ty);
-    if types.len() != 2 {
-        return Err("unsupported Body IR guarded dictionary insert arity".into());
+    if types.len() != operands.len() {
+        return Err("unsupported Body IR guarded collection insert arity".into());
     }
-    let mut admitted = Vec::with_capacity(2);
-    for (operand, parameter) in [key, value].into_iter().zip(&types) {
+    let mut admitted = Vec::with_capacity(operands.len());
+    for (operand, parameter) in operands.into_iter().zip(&types) {
         match owned_runtime_operand(builder, operand, parameter, span)? {
             Some(operand) => admitted.push(operand),
             None => return Err("unsupported Body IR collection element coercion".into()),
         }
     }
-    guarded_dictionary_write(builder, slot, ty, "insert", &types, admitted, span)
+    guarded_hashed_write(builder, slot, ty, "insert", &types, admitted, span)
 }
 
-/// Mutate a dictionary static in its native cell by forwarding evaluated operands under its exclusive guard.
+/// Mutate a set or dictionary static by forwarding evaluated operands under its exclusive guard.
 #[allow(clippy::too_many_arguments)] // The selected cell, runtime operation and its typed operands.
-pub fn guarded_dictionary_write(
+pub fn guarded_hashed_write(
     builder: &mut Builder,
     slot: usize,
     ty: &PlanType,

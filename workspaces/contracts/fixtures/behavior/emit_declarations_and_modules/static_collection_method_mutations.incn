@@ -1,4 +1,4 @@
-# behavior: collection mutations reach shared statics; list reservation preserves elements and length before appending, including empty and nested storage (#2256)
+# behavior: list reservation preserves elements and length (#2256) and collection mutations reach shared statics, including boolean sets (#TBD-static-set)
 # expect-stdout:
 #   3
 #   9 5 1
@@ -16,6 +16,7 @@
 static items: list[int] = [1]
 static counts: dict[str, int] = {}
 static seen: set[int] = Set()
+static flags: set[bool] = {false}
 
 
 def render() -> str:
@@ -98,3 +99,9 @@ def main() -> None:
     println(len(seen))
     println(seen.contains(4))
     println(seen.contains(5))
+    flags.add(true)
+    assert flags.contains(false) and flags.contains(true)
+    assert flags == {true, false}
+    flags.clear()
+    assert flags != {true, false}
+    assert len(flags) == 0
