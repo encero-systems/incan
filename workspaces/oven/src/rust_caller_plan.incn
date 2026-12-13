@@ -1,0 +1,139 @@
+"""Select the checked Incan caller exports required by the Rust facet graph."""
+
+from std.fs import Path
+from std.json import JsonValue
+from driver_command import driver_command
+from error_text import json_result
+from files import parse_json, read
+from json_fields import field, required_text
+from loaf_local_graph import LocalFacet
+from retained_readings import file_reading
+from retained_reading_records import ReadingKind
+from rust_macro_inputs import rust_source_files
+from rust_manifest import RustFacet, rust_facet
+from rust_target import decoded
+from toolchain import Toolchain
+from intake import ManifestReader
+
+
+pub model CallerPlan:
+    """Rust units select aliases, and each selected callee owns the union of referenced public items."""
+
+    pub users: JsonValue = JsonValue.object({})
+    pub providers: JsonValue = JsonValue.object({})
+
+    pub def select(self, facet: LocalFacet) -> LocalFacet:
+        """Bind exactly the aliases this Rust unit uses through a caller projection."""
+        mut selected = facet.clone()
+        if let Ok(aliases) = field(self.users, facet.key(), []):
+            selected.caller_aliases = sorted(aliases.keys())
+        return selected
+
+    pub def document(self) -> JsonValue:
+        """Carry the parent plan to its scheduled dependency workers."""
+        return JsonValue.object({"users": self.users, "providers": self.providers})
+
+
+pub def read_caller_plan(document: JsonValue) -> Result[CallerPlan, str]:
+    """Recover the same graph selection for a scheduled Rust unit."""
+    users = json_result(document.require("users"))?
+    providers = json_result(document.require("providers"))?
+    _ = json_result(users.expect_object())?
+    _ = json_result(providers.expect_object())?
+    return Ok(CallerPlan(users=users, providers=providers))
+
+
+pub def plan_callers(facets: list[LocalFacet], root: Path, reader: ManifestReader, toolchain: Toolchain) -> Result[CallerPlan, str]:
+    """
+    Plan one projection per callee using the existing native dependency edges.
+
+    1. Find existing Incan providers and the authored Rust units that link them.
+    2. Read caller references as facts of the selected Rust source files.
+    3. Union each provider's exported names and retain the consuming aliases for linking.
+    """
+    # 1. Ordinary Rust-only edges never enter caller planning.
+    mut declarations: Dict[str, RustFacet] = {}
+    for facet in facets:
+        declarations[facet.key()] = rust_facet(facet.project, true, reader)?
+    # 2. Select references only for Rust units able to name a checked Incan provider.
+    mut users: Dict[str, JsonValue] = {}
+    mut providers: Dict[str, Dict[str, JsonValue]] = {}
+    for facet in facets:
+        eligible = [
+            edge for edge in facet.local if edge.key() in declarations and (
+                declarations[edge.key()].mixed or declarations[edge.key()].kind == "incan"
+            )
+        ]
+        if len(eligible) == 0:
+            continue
+        references = rust_references(facet, declarations[facet.key()], root, toolchain)?
+        # 3. Resolve the names against the graph's exact provider selection.
+        mut aliases: Dict[str, JsonValue] = {}
+        for edge in eligible:
+            alias = edge.alias.replace("-", "_")
+            if alias not in references:
+                continue
+            items = references[alias]
+            mut union = providers.get(edge.key(), {})
+            for name in sorted(items.keys()):
+                path = required_text(items, name)?
+                if name == "*":
+                    return Err(f"Loaf {facet.package}, Rust facet at {path}: name the public caller items of {alias} explicitly")
+                if name not in union:
+                    union[name] = JsonValue.string(f"Loaf {facet.package}, Rust facet at {path}")
+            aliases[alias] = items
+            providers[edge.key()] = union
+        if len(aliases) > 0:
+            users[facet.key()] = JsonValue.object(aliases)
+    return Ok(CallerPlan(
+        users=JsonValue.object(users),
+        providers=JsonValue.object({key: JsonValue.object(providers[key]) for key in providers.keys()}),
+    ))
+
+
+def rust_references(
+    facet: LocalFacet, declared: RustFacet, root: Path, toolchain: Toolchain,
+) -> Result[Dict[str, JsonValue], str]:
+    """Read the selected crate roots from the normal Rust build and merge references from their source reach."""
+    mut entries: list[str] = []
+    if declared.library.endswith(".rs"):
+        entries.append(declared.library)
+    if facet.project == root.0:
+        entries.extend([binary.source for binary in declared.binaries])
+    mut references: Dict[str, Dict[str, JsonValue]] = {}
+    for path in sorted(list(set(rust_source_files(Path(facet.project), entries)?))):
+        found = source_references(Path(path), toolchain)?
+        for alias in found.keys():
+            items = json_result(found.require(alias))?
+            mut merged = references.get(alias, {})
+            for name in items.keys():
+                if name not in merged:
+                    merged[name] = json_result(items.require(name))?
+            references[alias] = merged
+    return Ok({alias: JsonValue.object(references[alias]) for alias in references.keys()})
+
+
+def source_references(path: Path, toolchain: Toolchain) -> Result[JsonValue, str]:
+    """Retain the compiler's lexical projection against the exact generation of this Rust input."""
+    mut receipt = file_reading(path, f"rust-caller-references/1:{toolchain.driver}", ReadingKind.RustProbe)?
+    if let Some(value) = receipt.recalled():
+        if let Some(encoded) = value.as_str():
+            return parse_json(encoded)
+    receipt.before_read()
+    text = read(path)?
+    mut output = "{}"
+    if "caller" in text and "incan" in text:
+        output = caller_driver(toolchain, ["--rust-caller-references", path.0])?
+    document = parse_json(output)?
+    _ = json_result(document.expect_object())?
+    receipt.retain(JsonValue.string(output))
+    return Ok(document)
+
+
+pub def caller_driver(toolchain: Toolchain, arguments: list[str]) -> Result[str, str]:
+    """Run the selected compiler's source or library declaration projection."""
+    mut command = driver_command(toolchain, rust_request=true)?
+    child = command.args(arguments).output().map_err((error) => str(error))?
+    if not child.status.success():
+        return Err(decoded(child.stderr))
+    return Ok(decoded(child.stdout))

@@ -1,0 +1,174 @@
+"""Verify the caller facet from installed Oven's ordinary Rust build entry point."""
+
+from rust::std::process import Command
+from std.environ import get_or
+from std.fs import Path
+from engine_endpoint import stop_engines
+from files import make_directory, write
+from graph_queries import nested, text
+from json_fields import required_items, string_value
+from pub::incan_platform.error_text import io_result
+from rust_build import rust_output
+from rust_caller_receipt import CallerArtifact
+from rust_target import decoded
+from rust_unit_receipts import read_receipt
+from scratch import scratch_directory
+
+const CALLER: str = """
+[project]
+name = "caller_trial"
+version = "1.0.0"
+
+[[rust.bin]]
+name = "caller_trial"
+path = "src/main.rs"
+
+[[rust.bin]]
+name = "caller_other"
+path = "src/other.rs"
+
+[dependencies]
+caller_policy = { path = "../policy" }
+"""
+
+const POLICY: str = """
+[project]
+name = "caller_policy"
+version = "1.0.0"
+"""
+
+const FIRST_CALLER: str = """
+use caller_policy::caller::incan::evaluate;
+
+fn main() {
+    println!("{}", evaluate(19));
+}
+"""
+
+const SECOND_CALLER: str = """
+use caller_policy::{caller::incan::{size as count}};
+
+fn main() {
+    println!("{}", count());
+}
+"""
+
+
+pub def test_a_rust_bake_selects_one_caller_facet_and_admits_its_callee() -> Result[None, str]:
+    """
+    Verify one checked caller facet shared by two compiled Rust executables.
+
+    1. Bake a workspace whose two Rust binaries reference separate public items of a sibling Incan library.
+    2. Require one compiled carrier and retain its exact callee identity and source map.
+    3. Reuse the unchanged bake, rebuild for a shape edit, and refuse a stale artifact pairing.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    store = root.joinpath("bakery")
+    outcome = verify_caller_bake(root, store)
+    if store.joinpath("CURRENT").is_file():
+        _ = stop_engines(store).map_err((error) => error.detail)?
+    return outcome
+
+
+def verify_caller_bake(root: Path, store: Path) -> Result[None, str]:
+    """Prove the successful, unchanged, edited and mismatched selections through one workspace."""
+    # 1. The dependency is a sibling Loaf and the Rust binaries use disjoint caller items.
+    app = root.joinpath("app")
+    policy = root.joinpath("policy")
+    make_directory(app.joinpath("src"))?
+    make_directory(policy.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), '[workspace]\nmembers = ["app", "policy"]\n')?
+    write(app.joinpath("loaf.toml"), CALLER)?
+    write(app.joinpath("src/main.rs"), FIRST_CALLER)?
+    write(app.joinpath("src/other.rs"), SECOND_CALLER)?
+    write(policy.joinpath("loaf.toml"), POLICY)?
+    source = policy.joinpath("src/lib.incn")
+    write(source, provider("int", "requested"))?
+    # 2. Both binaries execute against one selected carrier and one checked callee.
+    cold = bake(app, store)?
+    assert len(cold.split("compiled caller facet caller_policy (target)")) == 2, cold
+    output = rust_output(app, "release")
+    run_binary(cold, "caller_trial", "19\n")?
+    run_binary(cold, "caller_other", "7\n")?
+    loaf, callee, carrier = selection(output)?
+    assert [string_value(item)? for item in required_items(carrier.receipt, "items")?] == ["evaluate", "size"]
+    assert sorted(nested(carrier.receipt, "source_map").keys()) == ["evaluate", "size"]
+    carrier.require_callee("caller_trial", loaf, Path(callee))?
+    # 3. The next bake keeps both Rust executables, and a shape edit makes the previous pair inadmissible.
+    warm = bake(app, store)?
+    assert len(warm.split("reused caller facet caller_policy (target)")) == 2, warm
+    assert "compiled caller facet" not in warm and "compiled caller_trial" not in warm and "compiled caller_other" not in warm
+    write(source, provider("str", 'str(requested) + " changed signature"'))?
+    edited = bake(app, store)?
+    assert len(edited.split("compiled caller facet caller_policy (target)")) == 2, edited
+    assert len(edited.split("compiled caller_trial")) == 2 and len(edited.split("compiled caller_other")) == 2, edited
+    run_binary(edited, "caller_trial", "19 changed signature\n")?
+    current_loaf, current_callee, projected = selection(output)?
+    assert text(carrier.receipt, "caller_unit") != text(projected.receipt, "caller_unit")
+    assert text(carrier.receipt, "callee_unit") != text(projected.receipt, "callee_unit")
+    match carrier.require_callee("caller_trial", current_loaf, Path(current_callee)):
+        Ok(_) => return Err("bake admitted a Rust caller carrier paired with the wrong Incan library")
+        Err(reason) =>
+            assert "Loaf caller_trial, Rust unit calling caller_policy::caller::incan (items evaluate, size)" in reason
+            assert text(carrier.receipt, "callee_unit") in reason and text(projected.receipt, "callee_unit") in reason
+            assert "Bake the caller and callee together" in reason
+    return Ok(None)
+
+
+def provider(signature: str, returned: str) -> str:
+    """Write a checked provider with one selected signature and one unchanged public item."""
+    declaration = (
+        f"pub def evaluate(requested: int) -> {signature}:\n" + '    """Return the checked decision."""\n'
+        + f"    return {returned}\n"
+    )
+    return declaration + """
+
+pub def size() -> int:
+    \"\"\"Return the stable size.\"\"\"
+    return 7
+
+
+pub def unused() -> int:
+    \"\"\"This public export is unused by either Rust unit.\"\"\"
+    return 0
+"""
+
+
+def bake(project: Path, store: Path) -> Result[str, str]:
+    """Run the actual installed command that admits and builds a Rust-authored project."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = Command.new(binary)
+        .args(["build", ".", "--profile", "release"])
+        .current_dir(project.0)
+        .env("INCAN_BAKERY", store.0)
+        .output()
+        .map_err((error) => str(error))?
+    if not result.status.success():
+        return Err(decoded(result.stderr))
+    return Ok(decoded(result.stdout))
+
+
+def run_binary(bake_output: str, unit: str, expected: str) -> Result[None, str]:
+    """Run the exact executable Oven reported for the selected Rust unit."""
+    for line in bake_output.split("\n"):
+        if not line.startswith("binary: "):
+            continue
+        path = Path(line[len("binary: "):])
+        if path.name() == unit:
+            result = Command.new(path.0).output().map_err((error) => str(error))?
+            assert result.status.success(), decoded(result.stderr)
+            assert decoded(result.stdout) == expected, decoded(result.stdout)
+            return Ok(None)
+    return Err(f"Oven reported no executable for Rust unit {unit}")
+
+
+def selection(output: Path) -> Result[tuple[str, str, CallerArtifact], str]:
+    """Read the exact carrier the successful Oven build selected in its normal receipt."""
+    units = read_receipt(output.joinpath("units.json"))?
+    if "caller_policy" not in units:
+        return Err("the Rust bake receipt has no caller_policy Loaf")
+    unit = units["caller_policy"]
+    match unit.caller:
+        Some(carrier) => return Ok((unit.loaf, unit.artifact, carrier))
+        None => return Err("the Rust bake receipt has no caller_policy facet")
