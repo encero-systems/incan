@@ -1,4 +1,4 @@
-# behavior: imported models expose public field metadata and round-trip private state through generated hooks (#2519)
+# behavior: imported models expose public field metadata, describe nested carriers without values, and round-trip private state through generated hooks (#2519)
 # expect-stdout:
 #   type_:type, balance:balance, external_id:externalId, title:title
 #   type_:type, balance:balance, external_id:externalId, title:title
@@ -45,6 +45,10 @@ def assert_stored_shape() -> None:
     assert direct.fields[0].renamed_from[0] == "mail"
     assert not direct.fields[0].canonical
     assert ["hidden"] == [str(field.name) for field in generic.fields if field.position == 4]
+    nested = ShapeInfo.of[Option[Option[int]]]()
+    wrapped_model = ShapeInfo.of[Option[Account]]()
+    assert nested.spelling == Some("option<option<i64>>")
+    assert wrapped_model.spelling is not None
 
 
 def assert_library_codec() -> Result[None, str]:
