@@ -25,7 +25,8 @@ from driver_command import driver_command
 from compiler_worker import Completion, captured_resident, observe_plan_module_dispatch, show_compiler_warnings
 from files import json_text, open_stream, read_bytes
 from observation import trace
-from core_process import capture_command, status_code
+from core_process import capture_command
+from exit_status import status_code
 from publication import publish_binary
 from toolchain import Toolchain
 from unit import UnitDescription

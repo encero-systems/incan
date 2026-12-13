@@ -14,7 +14,7 @@ retryable.
 
 from rust::incan_loaf_names import native_crate_name
 from rust::std::fs import read_link
-from rust::std::os::unix::process import CommandExt, ExitStatusExt
+from rust::std::os::unix::process import CommandExt
 from trace_adapter import flush as flush_trace
 from rust::std::process import Command
 from std.fs import Path
@@ -54,6 +54,7 @@ from compiler_refusals import (
 from compiler_rust_records import bind_request_rust_records, rust_record_digest, supports_rust_records
 from compiler_worker import relay_console
 from core_process import wait_for_command
+from exit_status import waited_status
 from engine_overlay import EDITOR_DOCUMENT_SCHEMA
 from engine_program_records import NativeUnit
 from observation import trace, trace_launch
@@ -767,14 +768,7 @@ pub class ProgramLaunch:
         if wait or trace_failed or self.scratch is not None:
             finished = wait_for_command(command, self.logical)
             self.release_pin()
-            status = finished?
-            match status.code():
-                Some(code) => return Ok(code)
-                None =>
-                    if trace_failed or self.scratch is not None:
-                        if let Some(signal) = status.signal():
-                            return Ok(128i32 + signal)
-                    return Ok(1)
+            return Ok(waited_status(finished?, "run", "the program"))
         failure = command.exec()
         self.release_pin()
         return Err(f"cannot run {self.logical}: {failure}")

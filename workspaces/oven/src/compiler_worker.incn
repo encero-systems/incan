@@ -28,7 +28,8 @@ from pub::incan_worker_host.record_protocol import (
     record_frame,
 )
 from observation import trace, trace_boundary
-from core_process import issuing_oven, resident_directory, set_environment, status_code, wait_for_command
+from core_process import issuing_oven, resident_directory, set_environment, wait_for_command
+from exit_status import status_code
 from resident_endpoints import Endpoint, bindable, prepare_directory, record_socket, socket_prefix, worker_record
 from decimal_text import digits_only
 from toolchain import Toolchain
