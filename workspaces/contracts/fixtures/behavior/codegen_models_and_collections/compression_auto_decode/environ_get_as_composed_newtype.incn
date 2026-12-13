@@ -1,6 +1,7 @@
 # Former case environ_get_as_composed_newtype: with the conversion traits imported under a module binding, get_as over a newtype of a newtype of int reads an absent variable as None and a supplied default as the typed value
 
-from std.environ import get_as
+from std.environ import EnvironError, get_as
+from std.runtime import CapabilityDenied
 import std.traits.convert as convert
 
 type Port = newtype int
@@ -15,9 +16,11 @@ pub def main() -> None:
                     inner = port.0
                     println(inner.0)
                 None => println("absent")
-        Err(error) => println(error.message())
+        Err(EnvironError(error)) => println(error.message())
+        Err(CapabilityDenied(error)) => println(error.message())
     match get_as[WrappedPort]("INCAN_BEHAVIOR_FIXTURE_UNSET_PORT", WrappedPort(Port(8080))):
         Ok(port) =>
             inner = port.0
             println(inner.0)
-        Err(error) => println(error.message())
+        Err(EnvironError(error)) => println(error.message())
+        Err(CapabilityDenied(error)) => println(error.message())
