@@ -1,7 +1,9 @@
 //! Rust item, type, alias, signature, trait bound, trait implementation, trait and module descriptions.
 
+use std::cell::RefCell;
+
 use super::{
-    DefId, DefKind, HashSet, RustAssociatedTypeBinding, RustFieldInfo, RustFunctionSig, RustImplementedTrait,
+    DefId, DefKind, HashMap, HashSet, RustAssociatedTypeBinding, RustFieldInfo, RustFunctionSig, RustImplementedTrait,
     RustItemKind, RustItemMetadata, RustMacroForm, RustMacroInfo, RustMethodSig, RustModuleChild, RustModuleChildKind,
     RustModuleInfo, RustParam, RustPayloadCarrier, RustTraitAssoc, RustTraitBound, RustTraitInfo, RustTypeInfo,
     RustTypeMetadataCompleteness, RustTypeShape, RustVariantInfo, RustVisibility, Ty, TyCtxt, TypeFoldable, TypeFolder,
@@ -14,6 +16,45 @@ use rustc_infer::infer::TyCtxtInferExt;
 use rustc_middle::traits::ObligationCause;
 use rustc_middle::ty::TypeVisitableExt;
 use rustc_trait_selection::traits::{ObligationCtxt, query::evaluate_obligation::InferCtxtExt};
+
+thread_local! {
+    static IMPL_TEMPLATES: RefCell<ImplTemplates> = RefCell::new(ImplTemplates::default());
+}
+
+/// The checked template and the definitions its signature contributes to each reader's reachability walk.
+struct ImplTemplate {
+    value: RustImplementedTrait,
+    dependencies: HashSet<DefId>,
+}
+
+#[derive(Default)]
+struct ImplTemplates {
+    templates: HashMap<DefId, ImplTemplate>,
+    reused: usize,
+}
+
+/// Scope template reuse to the rustc session and public naming projection that produced it.
+pub(super) struct ImplTemplateScope(ImplTemplates);
+
+impl ImplTemplateScope {
+    /// Start a fresh memo before any owners or traits request candidate implementations.
+    pub(super) fn enter() -> Self {
+        Self(IMPL_TEMPLATES.with_borrow_mut(std::mem::take))
+    }
+}
+
+impl Drop for ImplTemplateScope {
+    /// Release the templates with their native identities, restoring any enclosing extraction.
+    fn drop(&mut self) {
+        let completed = IMPL_TEMPLATES.with(|active| active.replace(std::mem::take(&mut self.0)));
+        tracing::debug!(
+            target: "incan::invocation",
+            projected_templates = completed.templates.len(),
+            reused_templates = completed.reused,
+            "Rust extraction implementation templates",
+        );
+    }
+}
 
 /// Fold signature constants under their declaring item's environment without normalizing aliases or opaque types.
 /// Concrete array lengths must cross the metadata boundary as values; unresolved generic constants stay explicit.
@@ -580,15 +621,35 @@ pub(super) fn trait_impl_template(
     if tcx.impl_polarity(implementation) != ty::ImplPolarity::Positive {
         return None;
     }
-    recorded_impl_template(tcx, implementation, named)
+    Some(recorded_impl_template(tcx, implementation, named))
 }
 
-/// Read an explicit impl without interpreting polarity. Auto-trait evidence retains polarity beside this template.
+/// Reuse the checked template without losing the dependency edges of the owner that asks for it. Each owner keeps
+/// its own metadata value for the ABI writer, which emits the keyed implementation only once.
 pub(super) fn recorded_impl_template(
     tcx: TyCtxt<'_>,
     implementation: DefId,
     named: &mut HashSet<DefId>,
-) -> Option<RustImplementedTrait> {
+) -> RustImplementedTrait {
+    IMPL_TEMPLATES.with_borrow_mut(|memo| {
+        let template = match memo.templates.entry(implementation) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                memo.reused += 1;
+                entry.into_mut()
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut dependencies = HashSet::new();
+                let value = describe_impl_template(tcx, implementation, &mut dependencies);
+                entry.insert(ImplTemplate { value, dependencies })
+            }
+        };
+        named.extend(template.dependencies.iter().copied());
+        template.value.clone()
+    })
+}
+
+/// Read an explicit impl without interpreting polarity. Auto-trait evidence retains polarity beside this template.
+fn describe_impl_template(tcx: TyCtxt<'_>, implementation: DefId, named: &mut HashSet<DefId>) -> RustImplementedTrait {
     let reference = tcx
         .impl_trait_ref(implementation)
         .instantiate_identity()
@@ -609,7 +670,7 @@ pub(super) fn recorded_impl_template(
         .collect();
     named.insert(reference.def_id);
     let id = tcx.def_path_hash(implementation);
-    Some(RustImplementedTrait {
+    RustImplementedTrait {
         definition: Some(format!(
             "{}::{:016x}{:016x}",
             tcx.crate_name(implementation.krate),
@@ -637,7 +698,7 @@ pub(super) fn recorded_impl_template(
         bounds: projected_bounds(tcx, implementation, named, false),
         predicate_evidence: Some(impl_predicate_evidence(tcx, implementation)),
         associated_type_bindings,
-    })
+    }
 }
 
 /// Record static outlives obligations and flag clause forms whose identities the declaration row cannot express.

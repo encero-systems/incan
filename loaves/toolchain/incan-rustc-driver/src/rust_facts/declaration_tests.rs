@@ -205,7 +205,7 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
     let input = directory.join("lib.rs");
     let output = directory.join("provider_native.incngraph");
     let source = format!(
-        "{OWN}\npub struct Constants;\nimpl Constants {{ pub const COUNT: i64 = 3; pub const fn value() -> i64 {{ Self::COUNT }} }}\npub const fn count() -> i64 {{ Constants::value() }}\nmod values {{ pub struct Carrier; }}\npub use values::Carrier;\npub fn carrier() -> Carrier {{ Carrier }}\npub fn foreign(value: producer_bridge::Value) -> producer_bridge::Value {{ value }}"
+        "{OWN}\npub struct Constants;\nimpl Constants {{ pub const COUNT: i64 = 3; pub const fn value() -> i64 {{ Self::COUNT }} }}\npub const fn count() -> i64 {{ Constants::value() }}\nmod values {{ pub struct Carrier; }}\npub use values::Carrier;\npub trait LocalEvidence {{ type Output; }}\nimpl<T: Copy> LocalEvidence for T {{ type Output = Carrier; }}\npub fn carrier() -> Carrier {{ Carrier }}\npub fn foreign(value: producer_bridge::Value) -> producer_bridge::Value {{ value }}"
     );
     fs::write(&input, source)?;
     crate::rust_codegraph::export(&[
@@ -228,6 +228,25 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
         .ok_or("missing published Rust carrier")?;
     assert_eq!(carrier.item.visibility, incan_lang::interop::RustVisibility::Public);
     assert!(carrier.item.definition_path.is_none());
+    let RustItemKind::Type(info) = carrier.item.kind else {
+        return Err("published carrier has no type metadata".into());
+    };
+    let template = info
+        .implemented_traits
+        .iter()
+        .find(|item| item.path == "provider_native::LocalEvidence")
+        .ok_or("carrier did not retain the blanket implementation")?;
+    let evidence = cache
+        .get("provider_native::LocalEvidence")?
+        .ok_or("missing published trait")?;
+    let RustItemKind::Trait(evidence) = evidence.kind else {
+        return Err("published evidence is not a trait".into());
+    };
+    assert!(evidence.implementations.contains(template));
+    assert_eq!(
+        template.associated_type_bindings[0].value_path,
+        "provider_native::Carrier"
+    );
     let function = cache
         .get("provider_native::carrier")?
         .ok_or("missing carrier function")?;
