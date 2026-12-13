@@ -20,6 +20,7 @@ from json_fields import array_value, field, required_flag, required_items, requi
 from intake import ManifestReader, resolved_lock_text
 from home import standard_artifact_dir, standard_library_dir
 from home_paths import TOOLCHAIN
+from standard_manifest import checkout_standard_library
 from lock_format import OvenLock, lock_path, read_lock, read_lock_text, recorded_bindings
 from loaf_local_graph import LocalFacet
 from native_closure_input import NativeClosureInput, native_bindings
@@ -441,8 +442,9 @@ pub def bind_standard_registry_facets(
 
 
 pub def standard_source_root(root: Path) -> Result[bool, str]:
-    """Whether a resolved source project is a child of the selected standard-library directory."""
-    return Ok(root.parent().0 == standard_library_dir()?.0)
+    """Whether a resolved source project uses the selected or checkout standard library's registry bindings."""
+    parent = root.parent()
+    return Ok(checkout_standard_library(parent) or parent.0 == standard_library_dir()?.0)
 
 
 pub def resolve_registry(

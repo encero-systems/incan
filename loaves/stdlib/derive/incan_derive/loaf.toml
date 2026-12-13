@@ -1,5 +1,5 @@
 [project]
-name = "incan_derive"
+name = "std/derive"
 version = "0.6.0-dev.16"
 license = "Apache-2.0"
 private = true

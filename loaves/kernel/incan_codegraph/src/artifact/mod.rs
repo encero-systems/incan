@@ -726,10 +726,11 @@ mod tests {
     /// The standard primitives graphs the selected installation ships, every profile it ships one for.
     fn installed_primitives_graphs(home: &Path) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
         let mut graphs = Vec::new();
+        let stem = incan_loaf_names::artifact_stem("std/primitives");
         for toolchain in std::fs::read_dir(home.join("toolchains"))? {
-            let loaf = toolchain?.path().join("loaves/incan_stdlib_primitives");
+            let loaf = toolchain?.path().join("loaves").join(&stem);
             for profile in ["release", "debug"] {
-                let graph = loaf.join(profile).join("incan_stdlib_primitives.incngraph");
+                let graph = loaf.join(profile).join(format!("{stem}.incngraph"));
                 if graph.is_file() {
                     graphs.push(graph);
                 }

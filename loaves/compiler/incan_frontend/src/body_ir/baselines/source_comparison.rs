@@ -1,5 +1,6 @@
 //! Body IR-only native ABI facts for checked standard comparison implementations.
 
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use std::collections::BTreeSet;
 
 use incan_semantics_core::body_ir::{BodyIrModule, LocalOrigin};
@@ -18,7 +19,7 @@ pub(super) fn is_standard_slot(identity: &CanonicalSymbolId, name: &str) -> bool
     match &identity.origin {
         SymbolOrigin::Module(path) => path.iter().map(String::as_str).eq(["std", "derives", "comparison"]),
         SymbolOrigin::Package { library, module_path } => {
-            library == "incan_stdlib_primitives" && module_path.iter().map(String::as_str).eq(["derives", "comparison"])
+            library == STDLIB_PRIMITIVES_LOAF && module_path.iter().map(String::as_str).eq(["derives", "comparison"])
         }
         _ => false,
     }

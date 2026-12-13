@@ -75,7 +75,7 @@ fn absent_standard_trait_method_preserves_checked_nominal_scope() -> Result<(), 
     use crate::loaf_index::LoafIndex;
 
     let equality = incan_lang::lang::traits::as_str(incan_lang::lang::traits::TraitId::Eq);
-    let package = "incan_stdlib_primitives";
+    let package = "std/primitives";
     let path = vec!["derives".to_owned(), "comparison".to_owned()];
     let declarations = program(&format!(
         "pub trait {equality}:\n    def __eq__(self, other: Self) -> bool: ...\n"
@@ -101,7 +101,11 @@ fn absent_standard_trait_method_preserves_checked_nominal_scope() -> Result<(), 
         .extend_checked_api_exports(package, &api, &[(path, exports)])?;
     manifest.contract_metadata.api = Some(api);
     let directory = tempfile::tempdir()?;
-    manifest.write_checked_interface(&directory.path().join(format!("{package}.incnlib")))?;
+    manifest.write_checked_interface(
+        &directory
+            .path()
+            .join(format!("{}.incnlib", incan_loaf_names::artifact_stem(package))),
+    )?;
     let entry = LoafIndex::standard(package, directory.path())?;
     let mut consumer = TypeChecker::new();
     consumer.set_loaves(std::sync::Arc::new(LoafIndex::new([entry])?));

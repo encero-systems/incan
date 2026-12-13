@@ -1,6 +1,7 @@
 //! Derived nominal formatting and comparisons over the retained source field layout.
 
 use incan_lang::lang::derives::{self, DeriveId};
+use incan_lang::lang::stdlib::STDLIB_DATA_LOAF;
 use incan_mir_plan_native::{
     CalleeKind, Carrier, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
 };
@@ -289,7 +290,7 @@ fn is_json_protocol_member(identity: Option<&CanonicalSymbolId>, name: &str) -> 
     match &identity.origin {
         SymbolOrigin::Module(path) => path.len() == 3 && path[0] == "std" && path[1] == "serde" && path[2] == "json",
         SymbolOrigin::Package { library, module_path } => {
-            library == "incan_stdlib_data"
+            library == STDLIB_DATA_LOAF
                 && module_path.len() == 2
                 && module_path[0] == "serde"
                 && module_path[1] == "json"

@@ -168,7 +168,7 @@ fn a_frozen_list_diagnostic_names_the_reflection_declaration() {
     use crate::symbols::ResolvedType;
     use crate::typechecker::canonical_public_library_type_name;
 
-    let field = canonical_public_library_type_name("incan_stdlib_primitives", "primitives::reflection::FieldInfo");
+    let field = canonical_public_library_type_name("std/primitives", "primitives::reflection::FieldInfo");
     let ty = ResolvedType::FrozenList(Box::new(ResolvedType::Named(field)));
     let checker = TypeChecker::new();
     assert_eq!(checker.diagnostic_type(&ty), "FrozenList[FieldInfo]");

@@ -92,7 +92,8 @@ def compare_command(
     project = materialize_copy(fixture, attempt.joinpath("project"))?
     locks.apply(index, project)?
     output = io_result(attempt.absolute())?.joinpath("operands")
-    outcome = invoke(producer, [output.0] + arguments, project, header.items("environment"), Some(name))?
+    environment = fixture.launch_environment(project) + header.items("environment")
+    outcome = invoke(producer, [output.0] + arguments, project, environment, Some(name))?
     if outcome.code != Some(0):
         evidence = single_line(outcome.stdout + "\n" + outcome.stderr)
         return Err(f"plan producer {outcome.exit_text()}: {evidence}")

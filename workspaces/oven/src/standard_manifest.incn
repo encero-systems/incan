@@ -1,0 +1,46 @@
+"""Recognize manifests from the selected standard-library source layout."""
+
+from std.fs import Path
+from home_paths import toolchain_directory
+from loaf_identity import STANDARD_SCOPE
+from request_environment import get_or
+
+
+pub def is_standard_manifest(manifest: str, package: str = "") -> bool:
+    """Recognize selected standard sources, or a checkout member when intake has its declared package name."""
+    if let Ok(path) = Path(manifest).resolve():
+        member = path.parent()
+        mut parent = member.parent()
+        if parent.name() == "derive" and member.name() in ["incan_derive", "incan_web_macros"]:
+            parent = parent.parent()
+        configured = get_or("INCAN_STDLIB", "")
+        if configured != "":
+            if let Ok(selected) = Path(configured).resolve():
+                if parent.0 == selected.0:
+                    return true
+        if let Ok(toolchain) = toolchain_directory():
+            if let Ok(shipped) = toolchain.joinpath("stdlib").resolve():
+                if parent.0 == shipped.0:
+                    return true
+        if package != "" and checkout_standard_library(parent):
+            return package == f"{STANDARD_SCOPE}/{checkout_member_name(member, parent)}"
+    return false
+
+
+def checkout_member_name(member: Path, stdlib: Path) -> str:
+    """Project the two nested derive Loaves and immediate source directories to their package name segment."""
+    if member.parent().0 == stdlib.0:
+        return member.name()
+    if member.name() == "incan_derive":
+        return "derive"
+    return "web-macros"
+
+
+pub def checkout_standard_library(directory: Path) -> bool:
+    """Recognize the canonical standard-source directory beside the checkout's pinned build toolchain."""
+    loaves = directory.parent()
+    return (
+        directory.name() == "stdlib"
+        and loaves.name() == "loaves"
+        and loaves.parent().joinpath("build-toolchain.comic").is_file()
+    )

@@ -1,5 +1,6 @@
 [dependencies]
 incan_crumb_codec = { loaf = "incan_crumb_codec", path = "../incan_crumb_codec" }
+incan_loaf_names = { loaf = "incan_loaf_names", path = "../incan_loaf_names" }
 sha2 = { loaf = "crates-io/sha2", version = "0.10.9" }
 thiserror = { loaf = "crates-io/thiserror", version = "2.0" }
 serde = { features = ["derive"], loaf = "crates-io/serde", version = "1.0" }

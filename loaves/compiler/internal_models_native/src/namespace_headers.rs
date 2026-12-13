@@ -197,32 +197,34 @@ pub fn decode_namespace_header_with_warnings(encoded: &[u8]) -> Result<(Namespac
 /// record (known call reads and a compiler identity proof) has a header; an older one is admitted from its frame.
 pub fn namespace_header_of(record: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let view = decode_owned_namespace_view(record).map_err(|fault| format!("{fault:?}"))?;
-    header_from_view(view)
+    Ok(header_from_view(view)?.0)
 }
 
-/// Publish the positioned interface alongside its admission header, projecting both from one compiler output.
-pub fn namespace_admission_records(record: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+/// Project canonical provider roots and, when available, the admission header and positioned interface.
+pub fn namespace_admission_records(record: &[u8]) -> Result<(Vec<String>, Option<(Vec<u8>, Vec<u8>)>), String> {
     let view = decode_owned_namespace_view(record).map_err(|fault| format!("{fault:?}"))?;
     let interface = view.interface.clone();
-    header_from_view(view).map(|header| header.map(|header| (header, interface.0.as_bytes().to_vec())))
+    let (header, package_roots) = header_from_view(view)?;
+    Ok((
+        package_roots,
+        header.map(|header| (header, interface.0.as_bytes().to_vec())),
+    ))
 }
 
-/// Project the header without materializing either payload of the producer envelope.
-fn header_from_view(view: GraphNamespaceView) -> Result<Option<Vec<u8>>, String> {
+/// Project the header without materializing either producer payload and return the decoded roots to their caller.
+fn header_from_view(view: GraphNamespaceView) -> Result<(Option<Vec<u8>>, Vec<String>), String> {
     if !view.call_reads_known || view.identity_proof.is_empty() {
-        return Ok(None);
+        return Ok((None, view.package_roots));
     }
     let warnings = view.warnings.as_ref().map_or(&[][..], |bytes| bytes.0.as_bytes());
-    encode_header(
-        &NamespaceHeaderValue {
-            module: view.module,
-            identity_proof: view.identity_proof,
-            lowering_inputs: view.lowering_inputs,
-            package_roots: view.package_roots,
-            call_reads: view.call_reads,
-            stored_callable_evidence: view.stored_callable_evidence,
-        },
-        warnings,
-    )
-    .map(Some)
+    let header = NamespaceHeaderValue {
+        module: view.module,
+        identity_proof: view.identity_proof,
+        lowering_inputs: view.lowering_inputs,
+        package_roots: view.package_roots,
+        call_reads: view.call_reads,
+        stored_callable_evidence: view.stored_callable_evidence,
+    };
+    let encoded = encode_header(&header, warnings)?;
+    Ok((Some(encoded), header.package_roots))
 }

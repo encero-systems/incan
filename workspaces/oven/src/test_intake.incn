@@ -4,6 +4,7 @@ from rust::incan_stdlib::testing import TestEnv
 from intake import entry_source, intake, read_project, ManifestReader
 from manifest_intent import parse_intent, parse_document
 from manifest_errors import IntakeError, IntakeErrorKind
+from loaf_identity import LOAVES_PUB_REGISTRY_ID, STANDARD_SCOPE
 from manifest_tolerance import tolerated_warnings
 from std.fs import Path
 from std.testing import fail
@@ -22,6 +23,33 @@ from workspace import find_workspace
 from rust::std::process import Command
 from error_text import intake_result, toml_result
 from pub::incan_platform.error_text import io_result
+
+
+pub def test_checkout_standard_loaf_uses_its_reserved_identity() -> Result[None, str]:
+    """
+    1. Admit a standard Loaf in checkout layout and preserve its canonical registry identity.
+    2. Refuse the same manifest outside that layout or under a different member name.
+    """
+    scratch = scratch_directory()?
+    checkout = scratch.path()
+    package = f"{STANDARD_SCOPE}/codecs"
+    text = f"[project]\nname='{package}'\nversion='1.0.0'\nprivate=true\n"
+    stdlib = checkout.joinpath("loaves/stdlib")
+
+    # 1. A checkout can build its named standard Loaf without a standard-source override.
+    write(checkout.joinpath("build-toolchain.comic"), "")?
+    actual = stdlib.joinpath("codecs")
+    make_directory(actual)?
+    write(actual.joinpath("loaf.toml"), text)?
+    project = intake_result(read_project(actual))?
+    assert project.intent.name == package and project.intent.registry_id == Some(LOAVES_PUB_REGISTRY_ID)
+
+    # 2. An ordinary local manifest still cannot declare the reserved identity.
+    for misplaced in [checkout.joinpath("codecs"), stdlib.joinpath("other")]:
+        make_directory(misplaced)?
+        write(misplaced.joinpath("loaf.toml"), text)?
+        assert refused(read_project(misplaced))
+    return Ok(None)
 
 
 pub def test_formatting_changes_evidence_not_effective_requests() -> Result[None, str]:
