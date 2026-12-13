@@ -29,7 +29,7 @@ model TypedI8 with Reconstruct:
             renamed_from=NO_RENAMES,
             renamed_from_lifecycle=None,
             selector=None,
-            spelling="i8",
+            spelling=Some("i8"),
             fields=NO_FIELDS,
             variants=NO_VARIANTS,
         )
