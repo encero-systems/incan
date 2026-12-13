@@ -558,10 +558,11 @@ impl TypeChecker {
                 Some(self.imported_variant_type(base, info))
             }
             ResolvedNamespaceMemberKind::Symbol(SymbolKind::Type(type_info)) => Some(self.imported_type_name(
-                resolved.public_library.as_deref(),
+                self.loaf_module(&resolved.namespace_path),
+                field,
                 resolved.source_module_path,
                 resolved.source_name,
-                &type_info,
+                type_info,
                 span,
             )),
             ResolvedNamespaceMemberKind::Symbol(SymbolKind::Function(info)) => {
@@ -641,27 +642,38 @@ impl TypeChecker {
         }
     }
 
-    /// The canonical name of a type read through a module, recording it as a type name and its source target. A type
-    /// from a public library is named by its path below the library's binding root.
+    /// Keep a type expression's checked nominal layout under its declaration identity. A public module may forward
+    /// a nominal without publishing its layout at the facade path used to reach it.
     fn imported_type_name(
         &mut self,
-        public_library: Option<&str>,
+        public_module: Option<(String, Vec<String>)>,
+        public_name: &str,
         source_module_path: Option<Vec<String>>,
         source_name: String,
-        type_info: &TypeInfo,
+        type_info: TypeInfo,
         span: Span,
     ) -> ResolvedType {
-        let canonical_name = if let Some(library) = public_library {
-            let root_len = self.loaf_binding_root(library).len();
-            let mut source_type_path = source_module_path
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .skip(root_len)
-                .cloned()
-                .collect::<Vec<_>>();
-            source_type_path.push(source_name.clone());
-            canonical_public_library_type_name(library, &source_type_path.join("::"))
+        self.type_info.expressions.ident_kinds.insert(span, IdentKind::TypeName);
+        if let (Some(source), Some(source_kind)) =
+            (source_module_path, Self::source_target_kind_for_type_info(&type_info))
+        {
+            self.record_source_target(span, source, source_name.clone(), source_kind);
+        }
+        let identity = self.type_info.resolved_identity(span).cloned();
+        if public_module.is_some()
+            && let Some(carrier) = identity
+                .as_ref()
+                .and_then(incan_semantics_core::body_ir::nominal_carrier_key)
+        {
+            if self.lookup_semantic_type_info(&carrier).is_none() {
+                let layout = crate::typechecker::TransitiveLayout::ready(type_info);
+                self.cache_retained_nominal_layout(identity.as_ref(), &layout);
+            }
+            return ResolvedType::Named(carrier);
+        }
+        let canonical_name = if let Some((library, mut public_path)) = public_module {
+            public_path.push(public_name.to_owned());
+            canonical_public_library_type_name(&library, &public_path.join("::"))
         } else if let Some(carrier) = self
             .type_info
             .resolved_identity(span)
@@ -671,12 +683,6 @@ impl TypeChecker {
         } else {
             source_name.clone()
         };
-        self.type_info.expressions.ident_kinds.insert(span, IdentKind::TypeName);
-        if let (Some(source), Some(source_kind)) =
-            (source_module_path, Self::source_target_kind_for_type_info(type_info))
-        {
-            self.record_source_target(span, source, source_name, source_kind);
-        }
         ResolvedType::Named(canonical_name)
     }
 
