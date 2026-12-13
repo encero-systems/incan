@@ -1,0 +1,351 @@
+//! Project ordinary call identities, selected native arguments, and their checked operands.
+
+use incan_semantics_core::body_ir::{
+    ArgumentBinding, ArgumentElement, Body, CallableTarget, Callee, MethodTarget, Operand, Place,
+};
+use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
+use internal_models_native::namespace_nominal_records::{CheckedTextInput, NativeCallFacts, is_stored_reconstruction};
+
+use super::whole_slot;
+
+/// Select the checked native dependency independently of its executable operands.
+pub(crate) fn native_call(
+    body: &Body,
+    callee: &Callee,
+    args: &[ArgumentElement],
+    destination: Option<&Place>,
+    start: usize,
+) -> Option<NativeCallFacts> {
+    if let Callee::ProviderOperation(plan) = callee {
+        let target = crate::provider_calls::operation_target(plan, args.len());
+        return native_call(
+            body,
+            &Callee::Function(CallableTarget::Named(target)),
+            args,
+            destination,
+            start,
+        );
+    }
+    if let Some(call) = crate::frame_float_methods::checked_call(body, callee, args, start) {
+        return Some(call);
+    }
+    if let Some(probe) = crate::frozen_key_probes::checked_frozen_text_probe(body, callee, args, start) {
+        return Some(probe);
+    }
+    if matches!(
+        callee,
+        Callee::Helper(incan_semantics_core::body_ir::HelperOp::RaiseValueError)
+    ) {
+        let [message] = args else { return None };
+        if destination.is_some() {
+            return None;
+        }
+        let message = message.as_one()?;
+        return Some(NativeCallFacts {
+            target: incan_semantics_core::body_ir::rust_item_identity(
+                &crate::builtin_calls::value_error_path().join("::"),
+            )?,
+            arguments: Vec::new(),
+            receiver: None,
+            trait_arguments: None,
+            future_site: None,
+            result: None,
+            operands: crate::frame_native_operands::checked_operand(0, message)
+                .into_iter()
+                .collect(),
+            defaults: Vec::new(),
+            native_constructor: false,
+            start,
+        });
+    }
+    if let Callee::Function(CallableTarget::Local(call)) = callee {
+        return crate::frame_source_operands::checked_callable_input(body, call, args, destination, start);
+    }
+    if let Callee::Function(CallableTarget::Named(call)) = callee
+        && crate::model_values::is_json_deserialize_method(call)
+    {
+        return crate::frame_model_deserialize::checked_call(call, args, destination, start);
+    }
+    if let Callee::Function(CallableTarget::Named(call)) = callee
+        && let Some(selected) = checked_stored_reconstruction(call, destination, start)
+    {
+        return Some(selected);
+    }
+    if let Callee::Function(CallableTarget::Named(call)) = callee
+        && let Some(target) = call.canonical.as_ref()
+        && internal_models_native::namespace_nominal_records::is_string_conversion_method(target)
+        && call.direct_call_id.is_none()
+        && call.type_args.is_empty()
+        && let Some(receiver) = &call.receiver_type
+        && let [input] = args
+    {
+        return Some(NativeCallFacts {
+            target: target.clone(),
+            arguments: vec![receiver.clone()],
+            receiver: None,
+            trait_arguments: None,
+            future_site: None,
+            result: destination.and_then(whole_slot),
+            operands: input
+                .as_one()
+                .and_then(|input| crate::frame_native_operands::checked_operand(0, input))
+                .into_iter()
+                .collect(),
+            defaults: Vec::new(),
+            native_constructor: false,
+            start,
+        });
+    }
+    let (target, arguments, receiver) = selected_native_call(callee, args)?;
+    let mut operands = match callee {
+        Callee::Function(CallableTarget::Named(call)) if matches!(target.origin, SymbolOrigin::RustCrate(_)) => {
+            crate::frame_native_operands::checked_native_operands(body, &call.binding, args)
+        }
+        Callee::Function(CallableTarget::Named(call)) if direct_source_operands(call) => {
+            let needs_literal_selection = crate::call_arguments::has_defaulted_slots(&call.binding)
+                || !call.type_args.is_empty()
+                || !associated_owner_arguments(call).is_empty()
+                || call.direct_call_id.is_none();
+            crate::frame_native_operands::checked_native_operands(body, &call.binding, args)
+                .into_iter()
+                .filter(|input| {
+                    needs_literal_selection
+                        || matches!(input.value, CheckedTextInput::Local { .. })
+                        || matches!(
+                            input.access,
+                            internal_models_native::namespace_nominal_records::CheckedOperandAccess::BytesLiteral { .. }
+                        )
+                })
+                .collect()
+        }
+        Callee::Method(call) if crate::derived_methods::comparison_dunder(call).is_some() && args.len() == 2 => {
+            // The standard comparison consumes its one positional operand even in an older checked Loaf.
+            crate::frame_native_operands::checked_operand(1, args[1].as_one()?)
+                .into_iter()
+                .collect()
+        }
+        Callee::Method(call) if checked_source_method_operands(call, args) => {
+            crate::frame_native_operands::checked_native_operands(body, &call.binding, &args[1..])
+                .into_iter()
+                .map(|mut operand| {
+                    operand.parameter += 1;
+                    operand
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    if let Callee::Method(_) = callee
+        && let Some(input) = checked_receiver_operand(args)
+    {
+        operands.insert(0, input);
+    }
+    let trait_arguments = match callee {
+        Callee::Method(call) => call.trait_arguments.clone(),
+        _ => None,
+    };
+    let defaults = selected_ordinary_defaults(callee, target);
+    if matches!(target.origin, SymbolOrigin::Module(_))
+        && operands.is_empty()
+        && arguments.is_empty()
+        && defaults.is_empty()
+        && trait_arguments.is_none()
+        && !(target.kind == SemanticSourceTargetKind::Method
+            && target.declaration_name == incan_lang::lang::conventions::NEW_METHOD)
+        && !future_call_result(body, destination)
+    {
+        return None;
+    }
+    let associated = match callee {
+        Callee::Function(CallableTarget::Named(call)) => associated_owner_arguments(call),
+        _ => &[],
+    };
+    Some(NativeCallFacts {
+        target: target.clone(),
+        arguments: associated.iter().chain(arguments).cloned().collect(),
+        receiver,
+        trait_arguments,
+        future_site: None,
+        result: destination.and_then(whole_slot),
+        operands,
+        defaults,
+        native_constructor: false,
+        start,
+    })
+}
+
+/// Retain source omissions in declaration parameter order, including a method's separate receiver slot.
+fn selected_ordinary_defaults(callee: &Callee, target: &CanonicalSymbolId) -> Vec<usize> {
+    let (binding, offset) = match callee {
+        Callee::Function(CallableTarget::Named(call))
+            if target.kind == SemanticSourceTargetKind::Function
+                && call.type_args.is_empty()
+                && direct_source_operands(call) =>
+        {
+            (&call.binding, 0)
+        }
+        Callee::Method(call)
+            if target.kind == SemanticSourceTargetKind::Method
+                && matches!(target.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }) =>
+        {
+            (&call.binding, 1)
+        }
+        _ => return Vec::new(),
+    };
+    match binding {
+        ArgumentBinding::Resolved { defaulted_slots, .. }
+        | ArgumentBinding::ResolvedDeclarationOrder { defaulted_slots, .. } => {
+            defaulted_slots.iter().map(|slot| slot + offset).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Preserve the generated associated owner's exact type and its typed Source selection before ordinary calls are
+/// filtered.
+fn checked_stored_reconstruction(
+    call: &incan_semantics_core::body_ir::NamedCallableTarget,
+    destination: Option<&Place>,
+    start: usize,
+) -> Option<NativeCallFacts> {
+    let identity = call
+        .canonical
+        .as_ref()
+        .filter(|identity| is_stored_reconstruction(identity))?;
+    let owner = call.receiver_type.as_ref()?;
+    Some(NativeCallFacts {
+        target: identity.clone(),
+        arguments: std::iter::once(owner).chain(&call.type_args).cloned().collect(),
+        receiver: None,
+        trait_arguments: call.trait_arguments.clone(),
+        future_site: None,
+        result: destination.and_then(whole_slot),
+        operands: Vec::new(),
+        defaults: Vec::new(),
+        native_constructor: false,
+        start,
+    })
+}
+
+/// Require the checked awaitable carrier at a call's ordinary destination.
+fn future_call_result(body: &Body, destination: Option<&Place>) -> bool {
+    destination
+        .and_then(whole_slot)
+        .and_then(|slot| body.locals.get(slot))
+        .is_some_and(|local| future_result_type(&local.ty))
+}
+
+/// Check whether this result represents deferred native execution, using the language's trait registry.
+pub(super) fn future_result_type(ty: &IncanType) -> bool {
+    let awaitable = incan_lang::lang::traits::as_str(incan_lang::lang::traits::TraitId::Awaitable);
+    matches!(ty, IncanType::Generic { base, args } if base == awaitable && args.len() == 1)
+}
+
+/// Lend a directly selected native declaration and its call-site bindings without copying them during projection.
+pub(super) fn selected_native_call<'a>(
+    callee: &'a Callee,
+    args: &[ArgumentElement],
+) -> Option<(&'a CanonicalSymbolId, &'a [IncanType], Option<usize>)> {
+    let (target, arguments, receiver) = match callee {
+        Callee::Function(CallableTarget::Named(call)) => {
+            let target = call.canonical.as_ref()?;
+            let metadata = matches!(target.origin, SymbolOrigin::RustCrate(_));
+            let compiled = matches!(target.origin, SymbolOrigin::Package { .. })
+                && call.type_args.is_empty()
+                && (call.receiver_type.is_none() || call.trait_arguments.is_none());
+            if !(direct_source_operands(call) || call.direct_call_id.is_none() && (metadata || compiled)) {
+                return None;
+            }
+            (target, call.type_args.as_slice(), None)
+        }
+        Callee::Method(call) => (
+            call.canonical.as_ref()?,
+            call.type_args.as_slice(),
+            Some(source_method_receiver(call, args)?),
+        ),
+        _ => return None,
+    };
+    Some((target, arguments, receiver))
+}
+
+/// Bind an ordinary associated owner's lexical arguments before the method's own binders.
+fn associated_owner_arguments(call: &incan_semantics_core::body_ir::NamedCallableTarget) -> &[IncanType] {
+    if call
+        .canonical
+        .as_ref()
+        .is_some_and(|target| target.kind == SemanticSourceTargetKind::Method)
+        && call.trait_arguments.is_none()
+        && let Some(IncanType::Generic { args, .. }) = &call.receiver_type
+    {
+        return args;
+    }
+    &[]
+}
+
+/// Lend an ordinary source call's written slot selections, including calls with omitted inputs.
+fn direct_source_operands(call: &incan_semantics_core::body_ir::NamedCallableTarget) -> bool {
+    call.canonical.as_ref().is_some_and(|identity| {
+        if !matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }) {
+            return false;
+        }
+        match identity.kind {
+            SemanticSourceTargetKind::Function => call.receiver_type.is_none(),
+            SemanticSourceTargetKind::Method => call.trait_arguments.is_none(),
+            _ => false,
+        }
+    }) && call.builtin.is_none()
+        && call.binding.slot_arguments().is_some()
+}
+
+/// Lend the receiver slot of an ordinary source or compiled method, including a reborrow of its stored referent.
+fn source_method_receiver(call: &MethodTarget, args: &[ArgumentElement]) -> Option<usize> {
+    let identity = call.canonical.as_ref()?;
+    if !matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+        || !matches!(
+            call.operation,
+            None | Some(incan_semantics_core::body_ir::ReflectionOperation::Builtin(_))
+        )
+        || call.intrinsic_carrier.is_some()
+    {
+        return None;
+    }
+    let Operand::Place(read) = args.first()?.as_one()? else {
+        return None;
+    };
+    whole_slot(&read.place).or_else(|| {
+        if !matches!(
+            read.place.projection.as_slice(),
+            [incan_semantics_core::body_ir::PlaceElem::Deref]
+        ) {
+            checked_receiver_operand(args)?;
+        }
+        read.place.local_id().map(|local| local.index())
+    })
+}
+
+/// Retain canonical fields or narrowed payloads of a checked scalar method receiver.
+fn checked_receiver_operand(
+    args: &[ArgumentElement],
+) -> Option<internal_models_native::namespace_nominal_records::NativeOperandFacts> {
+    use internal_models_native::namespace_nominal_records::CheckedOperandAccess;
+    let operand = args.first()?.as_one()?;
+    if let Some(indexed) = crate::frame_indexed_fields::checked_indexed_method_receiver(operand) {
+        return Some(indexed);
+    }
+    let input = crate::frame_native_operands::checked_operand(0, operand)?;
+    match input.access {
+        CheckedOperandAccess::Direct if !input.fields.is_empty() => Some(input),
+        CheckedOperandAccess::Payload | CheckedOperandAccess::Index { .. } => Some(input),
+        _ => None,
+    }
+}
+
+/// Retain written ordinary arguments only when the exact checked method and its slot binding are available.
+fn checked_source_method_operands(call: &MethodTarget, args: &[ArgumentElement]) -> bool {
+    call.canonical.as_ref().is_some_and(|identity| {
+        identity.kind == SemanticSourceTargetKind::Method && identity.declaration_name == call.name
+    }) && call
+        .binding
+        .slot_arguments()
+        .is_some_and(|slots| args.len() == slots.len() + 1)
+}

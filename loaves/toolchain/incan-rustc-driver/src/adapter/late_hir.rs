@@ -15,7 +15,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::late_adoptions::Adoptions;
 use super::late_closure;
-use crate::plan::{Function, PlanType};
+use crate::native_declarations::CallableDeclaration;
+use crate::plan::PlanType;
 
 thread_local! {
     static MIXED: RefCell<Option<Bindings>> = const { RefCell::new(None) };
@@ -84,17 +85,25 @@ impl Bindings {
             self.late_impls.entry(trait_id).or_default().push(implementation);
         }
         self.index_native_layouts(plan);
-        for function in &plan.functions {
-            if let Some(method) = self.adoptions.function(&function.name) {
+        let declarations = plan.declarations_for(plan);
+        for function in declarations.functions() {
+            if let Some(method) = self.adoptions.function(function.name) {
                 self.inputs.insert(method, method);
                 continue;
             }
-            let early = self.early.get(&function.name).copied();
+            let early = self.early.get(function.name).copied();
             let name = match early {
                 Some(_) => format!("__incan_body_input_{}", function.name),
-                None => function.name.clone(),
+                None => function.name.to_owned(),
             };
-            if early.is_none() && !late_function_supported(function) {
+            if early.is_none()
+                && !late_function_supported(
+                    &function,
+                    plan.injected_body(function.name)
+                        .and_then(|injected| injected.closure.as_ref())
+                        .is_some(),
+                )
+            {
                 return Err(format!(
                     "late Incan definition `{}` has an unsupported native declaration",
                     function.name
@@ -110,7 +119,11 @@ impl Bindings {
             );
             let def = feed.def_id();
             feed.visibility(rustc_middle::ty::Visibility::Restricted(self.module.to_def_id()));
-            let callback = if early.is_none() && super::late_closure::signature(function).is_some() {
+            let callback = if early.is_none()
+                && plan
+                    .injected_body(function.name)
+                    .is_some_and(|injected| injected.closure.is_some())
+            {
                 let mut disambiguator = PerParentDisambiguatorState::new(def);
                 Some(
                     tcx.at(span)
@@ -120,10 +133,16 @@ impl Bindings {
             } else {
                 None
             };
-            let fingerprint = match plan.function_input(&function.name) {
+            let fingerprint = match plan.function_input(function.name) {
                 Some(input) => input.fingerprint().to_owned(),
-                None => incan_semantics_core::semantic_digest::semantic_digest(&**function)
-                    .map_err(|error| error.to_string())?,
+                None => plan
+                    .checked_body_input(
+                        plan.query_owner(function.name)
+                            .ok_or("mixed declaration has no admitted owner")?
+                            .0,
+                        function.name,
+                    )?
+                    .ok_or("mixed declaration has no checked input")?,
             };
             self.generated.insert(
                 def,
@@ -177,13 +196,32 @@ pub(super) fn native_layout(name: &str) -> Option<NativeLayout> {
     MIXED.with_borrow(|slot| slot.as_ref()?.native_layouts.get(name).copied())
 }
 
-/// Identify the checked Incan function implementing an associated Rust method.
-pub(super) fn adopted_name(def: LocalDefId) -> Option<rustc_span::Symbol> {
+/// Resolve an executable owner through the admitted written, generated, or adopted declaration.
+pub(super) fn selected_owner<'plan>(
+    tcx: TyCtxt<'_>,
+    def: LocalDefId,
+    plan: &'plan super::PlanReader,
+) -> Option<(usize, &'plan super::active_plan::NativeQueryOwner)> {
     MIXED.with_borrow(|slot| {
-        slot.as_ref()?
-            .adoptions
-            .function_name(def)
-            .map(rustc_span::Symbol::intern)
+        let bindings = slot.as_ref()?;
+        if let Some(name) = bindings.adoptions.function_name(def) {
+            return plan.query_owner(name);
+        }
+        if let Some(generated) = bindings.generated.get(&def) {
+            return generated.function.then(|| plan.query_owner(&generated.name)).flatten();
+        }
+        let name = tcx.opt_item_name(def.to_def_id())?;
+        (bindings.early.get(name.as_str()) == Some(&def))
+            .then(|| plan.query_owner(name.as_str()))
+            .flatten()
+    })
+}
+
+/// Distinguish the generated primary callback from other closures inside a mixed definition.
+pub(super) fn callback_owner(def: LocalDefId, parent: LocalDefId) -> Option<bool> {
+    MIXED.with_borrow(|slot| {
+        let generated = slot.as_ref()?.generated.get(&parent)?;
+        Some(generated.callback == Some(def))
     })
 }
 
@@ -232,25 +270,6 @@ pub(crate) fn item(name: &str) -> Option<DefId> {
     })
 }
 
-/// Read the mixed declaration inventory directly. Compiler-created HIR bodies must have an executable reader
-/// even when rustc's crate inventory was collected from the authored declarations.
-pub(super) fn visit_mir_owners(mut visit: impl FnMut(&str, LocalDefId, Option<LocalDefId>)) {
-    MIXED.with_borrow(|slot| {
-        let Some(bindings) = slot else { return };
-        for (name, &def) in &bindings.early {
-            visit(name, def, None);
-        }
-        for (&def, generated) in &bindings.generated {
-            if generated.function {
-                visit(&generated.name, def, generated.callback);
-            }
-        }
-        for (name, def) in bindings.adoptions.bodies() {
-            visit(name, def, None);
-        }
-    });
-}
-
 /// Read the tracked HIR input of a planned function before rustc builds its MIR.
 pub(super) fn track_input(tcx: TyCtxt<'_>, def: LocalDefId) {
     let input = MIXED.with_borrow(|slot| {
@@ -270,7 +289,7 @@ pub(super) fn track_input(tcx: TyCtxt<'_>, def: LocalDefId) {
 }
 
 /// Late helpers use the ordinary planned MIR body and a non-generic native signature with a closed result.
-fn late_function_supported(function: &Function) -> bool {
+fn late_function_supported(function: &CallableDeclaration<'_>, closure: bool) -> bool {
     !function.is_async
         && function.future_callee.is_none()
         && function.attributes.is_empty()
@@ -281,9 +300,11 @@ fn late_function_supported(function: &Function) -> bool {
             .parameters
             .iter()
             .all(|parameter| late_parameter(&parameter.ty))
-        && (closed_carrier(&function.return_type)
-            || owned_nominal(&function.return_type)
-            || super::late_closure::signature(function).is_some_and(|signature| signature.iter().all(closed_carrier)))
+        && (closed_carrier(function.return_type)
+            || owned_nominal(function.return_type)
+            || closure
+                && super::late_closure::signature(function)
+                    .is_some_and(|signature| signature.iter().all(closed_carrier)))
 }
 
 /// Model and enum values resolve to declarations admitted before the late function signature is queried.
@@ -311,13 +332,13 @@ pub(super) fn closed_carrier(ty: &PlanType) -> bool {
 }
 
 /// Use the checked native signature when the HIR placeholder cannot spell a carrier or reference.
-pub(super) fn native_signature(def: LocalDefId, function: &Function) -> bool {
+pub(super) fn native_signature(def: LocalDefId, function: &CallableDeclaration<'_>) -> bool {
     MIXED.with_borrow(|slot| {
         slot.as_ref()
             .and_then(|bindings| bindings.generated.get(&def))
             .is_some_and(|generated| {
                 generated.callback.is_some()
-                    || owned_nominal(&function.return_type)
+                    || owned_nominal(function.return_type)
                     || function
                         .parameters
                         .iter()
@@ -394,24 +415,23 @@ pub(super) fn lower_to_hir<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> hir::May
 /// while the planned function's executable body still comes from the existing MIR provider.
 fn function_owner<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, generated: &Generated) -> hir::MaybeOwner<'tcx> {
     let plan = super::active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
-    let function = generated.function.then(|| match plan.function(&generated.name) {
-        Ok(Some(function)) => function,
-        Ok(None) => tcx
-            .dcx()
-            .fatal("the generated Incan function is absent from the checked plan"),
-        Err(error) => tcx.dcx().fatal(error.to_string()),
+    let declarations = plan.declarations_for(&plan);
+    let function = generated.function.then(|| {
+        declarations.function(&generated.name).unwrap_or_else(|| {
+            tcx.dcx()
+                .fatal("the generated Incan function is absent from the checked plan")
+        })
     });
-    let function = function.as_deref();
     let span = tcx.def_span(def);
     let owner = hir::OwnerId { def_id: def };
     let mut body = OwnerBuilder::new(tcx, owner, span);
-    let signature = function.map_or_else(
+    let signature = function.as_ref().map_or_else(
         || hir::FnDecl::dummy(span),
         |function| {
-            let result = if generated.callback.is_some() || owned_nominal(&function.return_type) {
+            let result = if generated.callback.is_some() || owned_nominal(function.return_type) {
                 &PlanType::Unit
             } else {
-                &function.return_type
+                function.return_type
             };
             body.signature(
                 function.parameters.iter().map(|parameter| {
@@ -426,8 +446,10 @@ fn function_owner<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, generated: &Generate
             )
         },
     );
-    let params = function.map_or(&[][..], |function| body.parameters(function, false));
-    let entry = if let (Some(callback), Some(function)) = (generated.callback, function) {
+    let params = function
+        .as_ref()
+        .map_or(&[][..], |function| body.parameters(function, false));
+    let entry = if let (Some(callback), Some(function)) = (generated.callback, function.as_ref()) {
         super::late_closure::construct(&mut body, callback, function, params)
     } else {
         body.diverge(hir::ItemLocalId::ZERO)
@@ -571,7 +593,11 @@ impl<'tcx> OwnerBuilder<'tcx> {
     }
 
     /// Give rustc the ordinary parameter binding nodes for the projected declaration.
-    pub(super) fn parameters(&mut self, function: &Function, receiver: bool) -> &'tcx [hir::Param<'tcx>] {
+    pub(super) fn parameters(
+        &mut self,
+        function: &CallableDeclaration<'_>,
+        receiver: bool,
+    ) -> &'tcx [hir::Param<'tcx>] {
         let params = self
             .tcx
             .arena

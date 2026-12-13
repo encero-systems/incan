@@ -2,14 +2,14 @@
 
 use incan_lang::lang::types::collections::{self as collection_types, CollectionTypeId};
 use incan_mir_plan_native::{
-    FieldProjection, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
-    place as plan_place,
+    ExternalFunction, FieldProjection, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan,
+    assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
     Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace, PlaceElem,
 };
 
-use crate::calls::instantiated_external_call;
+use crate::calls::{emit_instantiated_external, instantiated_external_call};
 use crate::checked_values::scalar_operand;
 use crate::collections::{borrow_collection, collection_arguments, is_collection};
 use crate::dictionary_key_text::dictionary_key_text;
@@ -337,36 +337,53 @@ fn dictionary_element(
     };
     let reference = shared_receiver_type(value.clone())?;
     let output = temporary(builder, reference.clone(), span);
-    let (path, receiver) = if frozen {
-        let path = if incan_mir_plan_native::frozen_keys::key_is_indexed(&key) {
-            "incan_native_runtime::borrow_indexed_frozen_dict"
-        } else {
-            "incan_native_runtime::borrow_frozen_dict"
-        };
-        (path, borrow_frozen_receiver(builder, container, span)?)
+    let receiver = if frozen {
+        borrow_frozen_receiver(builder, container, span)?
     } else {
-        (
-            "incan_std_primitives::collections::dict_get_with_key_text",
-            borrow_collection(builder, &container, false, span)?,
-        )
+        borrow_collection(builder, &container, false, span)?
     };
     let receiver_type = value_type(builder, &receiver)?;
-    let mut parameters = vec![receiver_type, probe_reference.clone()];
-    let mut operands = vec![receiver, probe];
-    if !frozen {
-        let (ty, formatter) = dictionary_key_text(builder, &probe_type, probe_reference, span);
-        parameters.push(ty);
-        operands.push(formatter);
-    }
-    instantiated_external_call(
-        builder,
-        path,
-        vec![key, probe_type, value.clone()],
-        parameters,
-        reference,
-        operands,
-        output.clone(),
+    let declaration = dictionary_element_declaration(
+        receiver_type,
+        key,
+        probe_type,
+        probe_reference,
+        value.clone(),
+        frozen,
         span,
     )?;
+    let mut operands = vec![receiver, probe];
+    operands.extend(dictionary_key_text(builder, &declaration, span)?);
+    emit_instantiated_external(builder, declaration, operands, output.clone())?;
     dereferenced_place(&output, value, span)
+}
+
+/// Declare the selected stored-value loan with the probe and result kept at their checked carriers.
+pub(crate) fn dictionary_element_declaration(
+    receiver: PlanType,
+    key: PlanType,
+    probe_type: PlanType,
+    probe: PlanType,
+    value: PlanType,
+    frozen: bool,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let path = if frozen && incan_mir_plan_native::frozen_keys::key_is_indexed(&key) {
+        "incan_native_runtime::borrow_indexed_frozen_dict"
+    } else if frozen {
+        "incan_native_runtime::borrow_frozen_dict"
+    } else {
+        "incan_std_primitives::collections::dict_get_with_key_text"
+    };
+    let mut parameters = vec![receiver, probe.clone()];
+    if !frozen {
+        parameters.push(crate::dictionary_key_text::formatter_pointer(probe));
+    }
+    Ok(ExternalFunction {
+        path: path.into(),
+        type_arguments: vec![key, probe_type, value.clone()],
+        parameters,
+        return_type: shared_receiver_type(value)?,
+        span: span.clone(),
+    })
 }

@@ -1,22 +1,22 @@
 //! Reuse an ordinary module's verified contribution to the joined Plan.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
     AdmittedFunction, AdmittedModule, EnumDeclaration, EventReference, ExternalFunction, Function, FunctionSlot,
-    PLAN_MODULE_REUSE_REPORT, PlanModuleReuse, PlanModuleReuseMember, PositionChange, UnitNominals, WirePositions,
-    open_positioned_event, place_mapped_product_record,
+    ModelDeclaration, PLAN_MODULE_REUSE_REPORT, PlanModuleReuse, PlanModuleReuseMember, PositionChange, RestoredSlot,
+    UnitNominals, WirePositions, open_positioned_event, place_mapped_product_record,
 };
-use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
+use incan_semantics_core::{CompilerNodeId, IncanType};
 
-use crate::checked_values::line_starts;
+use crate::checked_values::SourcePositions;
 use crate::frame_instances::{ExternalIndex, FunctionNames, merge_indexed, named_functions};
 use crate::instance_products::restore_requests;
 use crate::lowering::Inventories;
-use crate::nominal_records::sync_carriers;
+use crate::nominal_records::{PositionedPlanFrames, sync_carriers};
 use crate::plan_modules::{
     AdmittedProduct, ModulePage, PlanAdmissions, SettledMembers, admitted_page, report_admitted, settle_members,
 };
@@ -47,6 +47,27 @@ impl ModuleContext {
         checked_links: &BTreeSet<String>,
         arithmetic: bool,
     ) -> Option<Self> {
+        Self::from_declarations(
+            &inventory.models,
+            &inventory.enums,
+            context,
+            &keyed.nominals,
+            checked_links,
+            keyed.generation.as_deref(),
+            arithmetic,
+        )
+    }
+
+    /// Name the same declaration layout when the native driver owns the executable products independently.
+    pub(crate) fn from_declarations(
+        declared_models: &[ModelDeclaration],
+        declared_enums: &[EnumDeclaration],
+        context: &BodyIrModule,
+        nominal_inputs: &UnitNominals,
+        checked_links: &BTreeSet<String>,
+        generation: Option<&str>,
+        arithmetic: bool,
+    ) -> Option<Self> {
         let UnitNominals {
             models,
             enums,
@@ -54,7 +75,7 @@ impl ModuleContext {
             model_names,
             enum_names,
             ..
-        } = &keyed.nominals;
+        } = nominal_inputs;
         let named = [models, enums, statics].map(|table| {
             table
                 .iter()
@@ -62,15 +83,15 @@ impl ModuleContext {
                 .collect::<Vec<_>>()
         });
         let fixed = semantic_digest(&(
-            &inventory.models,
-            &inventory.enums,
+            declared_models,
+            declared_enums,
             named,
             model_names,
             enum_names,
             checked_links,
             &context.runtime_binding_scopes,
             &context.program_entrypoints,
-            &keyed.generation,
+            generation,
             arithmetic,
         ))
         .ok()?;
@@ -112,7 +133,7 @@ impl ModuleInput {
         context: &BodyIrModule,
         program: &ProgramContext,
         emitted: &EmittedFrames,
-        keyed: &KeyedProducts<'_>,
+        witnesses: &BTreeMap<CompilerNodeId, String>,
         layout: (&str, &str),
     ) -> Result<Self, &'static str> {
         let mut ordinary = Vec::new();
@@ -127,8 +148,7 @@ impl ModuleInput {
                 .canonical
                 .as_ref()
                 .ok_or("ordinary frame has no checked identity")?;
-            let witness = keyed
-                .admitted
+            let witness = witnesses
                 .get(&body.direct_call_id)
                 .ok_or("ordinary frame has no checker read witness")?;
             // A specialized frame also depends on the receiver and substitutions applied to its source meaning.
@@ -164,6 +184,29 @@ impl ModuleInput {
     }
 }
 
+/// Lend the complete contribution once its content, checked context and ordinary owner count match.
+pub(crate) fn matching_positioned_reuse<'a>(
+    input: &ModuleInput,
+    page: &'a ModulePage,
+    owner: &str,
+) -> Result<Option<&'a PlanModuleReuse>, String> {
+    let Some(reuse) = &page.reuse else {
+        return Ok(None);
+    };
+    if reuse.context != input.context
+        || reuse.members.len() != input.positions.len()
+        || reuse.members.len() != page.events.len()
+    {
+        return Ok(None);
+    }
+    if !page.current_positioned_bytes() {
+        return Err(format!(
+            "positioned Plan page for {owner} differs from its selected content"
+        ));
+    }
+    Ok(Some(reuse))
+}
+
 /// A complete module's previously checked slots and contribution to the ordinary unit inventories.
 pub(crate) struct PositionedModule {
     key: String,
@@ -178,7 +221,7 @@ pub(crate) struct PositionedModule {
 
 /// A module's independent runtime and instance contributions, in first demand order.
 #[derive(Default)]
-pub(super) struct ModuleEffects {
+pub(crate) struct ModuleEffects {
     externals: Vec<ExternalFunction>,
     signatures: ExternalIndex,
     requests: Vec<Vec<u8>>,
@@ -268,39 +311,22 @@ impl PositionedModule {
         context: &BodyIrModule,
         keyed: &KeyedProducts<'_>,
     ) -> Result<Option<Self>, String> {
-        let Some(reuse) = &page.reuse else {
+        let Some(reuse) = matching_positioned_reuse(input, page, owner)? else {
             return Ok(None);
         };
-        if reuse.context != input.context
-            || reuse.members.len() != input.positions.len()
-            || reuse.members.len() != page.events.len()
-        {
-            return Ok(None);
-        }
-        if !page.current_positioned_bytes() {
-            return Err(format!(
-                "positioned Plan page for {owner} differs from its selected content"
-            ));
-        }
         let mut functions = Vec::with_capacity(reuse.members.len());
         let mut admitted = Vec::with_capacity(reuse.members.len());
         let mut products = Vec::with_capacity(reuse.members.len());
         for (&position, member) in input.positions.iter().zip(&reuse.members) {
-            let body = &context.bodies[position];
-            if crate::async_::evaluator_name(context, body) != member.function {
+            if crate::async_::evaluator_name(context, &context.bodies[position]) != member.function {
                 return Err("positioned Plan reuse changes the ordered function set".into());
             }
-            reopen_member(
-                member,
-                page,
-                owner,
-                file,
-                context,
-                keyed,
-                &mut functions,
-                &mut admitted,
-                &mut products,
-            )?;
+            let (restored, note, product) =
+                restore_positioned_member(member, page, owner, file, context, &keyed.linked)?;
+            functions.push(restored.slot);
+            functions.extend(restored.frames.into_iter().map(FunctionSlot::from));
+            admitted.push(note);
+            products.push(product);
         }
         Ok(Some(Self {
             key: input.context.clone(),
@@ -358,7 +384,7 @@ impl PositionedModule {
         }
         settle_members(admissions, report, directory, &self.members, content)?;
         merge_indexed(&mut inventory.externals, signatures, self.externals.clone())?;
-        merge_instance_requests(&mut inventory.instances, &requests);
+        merge_instance_requests(&mut inventory.instances, requests);
         // The context digest binds the carrier prefix. Every member position after it names this sealed suffix.
         intrinsics.extend(self.carriers.iter().cloned());
         let mut shared = shared.into_iter().peekable();
@@ -396,18 +422,14 @@ impl PositionedModule {
 }
 
 /// Place executable member bytes from the verified page, borrowing the module's proved binding positions.
-#[allow(clippy::too_many_arguments)]
-fn reopen_member(
+pub(crate) fn restore_positioned_member(
     member: &PlanModuleReuseMember,
     page: &ModulePage,
     owner: &str,
     file: &str,
     context: &BodyIrModule,
-    keyed: &KeyedProducts<'_>,
-    functions: &mut Vec<FunctionSlot>,
-    admitted: &mut Vec<AdmittedFunction>,
-    products: &mut Vec<AdmittedProduct>,
-) -> Result<(), String> {
+    linked: &BTreeSet<String>,
+) -> Result<(RestoredSlot, AdmittedFunction, AdmittedProduct), String> {
     let selected = page
         .event(&member.function)
         .ok_or("positioned module reuse names another function")?;
@@ -432,14 +454,13 @@ fn reopen_member(
     ));
     let placed = place_mapped_product_record(&event.function, &positions)?;
     let resolved = nominal_references(&references)?;
-    let restored = admitted_function(&AdmittedPlanFunction::Bound(placed), &resolved, &keyed.linked, context).map_err(
-        |reason| {
+    let restored =
+        admitted_function(&AdmittedPlanFunction::Bound(placed), &resolved, linked, context).map_err(|reason| {
             format!(
                 "positioned Plan module {owner} function {} cannot restore: {reason}",
                 member.function
             )
-        },
-    )?;
+        })?;
     if restored.slot.name != member.function
         || restored
             .frames
@@ -449,20 +470,18 @@ fn reopen_member(
     {
         return Err("positioned Plan module differs from its recorded function or helpers".into());
     }
-    admitted.push(AdmittedFunction {
+    let admitted = AdmittedFunction {
         function: member.function.clone(),
         identity: selected.symbol.clone(),
         references,
         placement: None,
-    });
-    products.push(AdmittedProduct {
+    };
+    let product = AdmittedProduct {
         key: selected.key.clone(),
         digest: event.digest,
         helpers: member.helpers.clone(),
-    });
-    functions.push(restored.slot);
-    functions.extend(restored.frames.into_iter().map(FunctionSlot::from));
-    Ok(())
+    };
+    Ok((restored, admitted, product))
 }
 
 /// A contiguous source module's ordinary contribution to one Plan.
@@ -514,7 +533,7 @@ impl OrdinaryModule<'_> {
                     context,
                     program,
                     emitted,
-                    keyed,
+                    keyed.admitted,
                     layout
                         .witness(intrinsics)
                         .ok_or("carrier layout witness cannot be named")?,
@@ -543,14 +562,14 @@ impl OrdinaryModule<'_> {
                 Err(reason) => reason,
             },
         };
-        let lines = self.placement_lines(&page);
         let frame = FrameSource {
             source: self.source,
             file: self.file,
+            locations: SourcePositions::new(self.source),
             witnesses: if page.events.is_empty() {
-                &[]
+                PositionedPlanFrames::default()
             } else {
-                program.recorded.plan_frames(self.owner)?
+                program.recorded.positioned_plan_frames(self.owner)?
             },
         };
         let retained = if positioned {
@@ -559,9 +578,14 @@ impl OrdinaryModule<'_> {
         } else {
             None
         };
+        let lines = if !page.events.is_empty() && page.inspect_placement {
+            frame.locations.lines()
+        } else {
+            &[]
+        };
         let mut admission = ModuleAdmission {
             page: &page,
-            placement_lines: &lines,
+            placement_lines: lines,
             restored: Vec::new(),
             products: Vec::new(),
             seeding: positioned && retained.is_none(),
@@ -705,14 +729,5 @@ impl OrdinaryModule<'_> {
         Ok(Err(
             "complete module no longer fits the current functions or generic requests",
         ))
-    }
-
-    /// Only repositioned products need to translate source coordinates through a line index.
-    fn placement_lines(&self, page: &ModulePage) -> Vec<i64> {
-        if !page.events.is_empty() && page.inspect_placement {
-            line_starts(self.source)
-        } else {
-            Vec::new()
-        }
     }
 }

@@ -17,7 +17,8 @@ pub mod nominal_planning;
 mod planning_roster;
 
 pub use planning_roster::{
-    NamespaceDefaultRows, encode_namespace_plan_roster, has_deferred_declaration, open_namespace_plan_roster,
+    NamespaceDefaultRows, encode_namespace_plan_roster, has_deferred_declaration, namespace_plan_scope_digests,
+    open_namespace_plan_roster,
 };
 
 static OWNER_WIRE: LazyLock<Result<PreparedWireReader, String>> =
@@ -432,22 +433,20 @@ pub fn encode_graph_namespace_declarations(
     scopes: &[Option<String>],
     slots: &[usize],
 ) -> Result<Vec<u8>, CheckedNamespaceError> {
-    let executables = module
-        .bodies
-        .iter_mut()
-        .map(|body| {
-            (
-                body.take_statement_block(),
-                std::mem::take(&mut body.panic_facts),
-                std::mem::take(&mut body.scopes),
-            )
-        })
-        .collect::<Vec<_>>();
+    use planning_roster::{computed_static_bodies, decorated_bodies, restore_body_execution, take_body_execution};
+
+    let executables: Vec<_> = module.bodies.iter_mut().map(take_body_execution).collect();
+    let statics: Vec<_> = computed_static_bodies(module).map(take_body_execution).collect();
+    let decorators: Vec<_> = decorated_bodies(module).map(take_body_execution).collect();
     let encoded = encode_graph_executable_namespace(source, module, scopes, slots);
-    for (body, (block, panics, lexical_scopes)) in module.bodies.iter_mut().zip(executables) {
-        body.block = block;
-        body.panic_facts = panics;
-        body.scopes = lexical_scopes;
+    for (body, execution) in module.bodies.iter_mut().zip(executables) {
+        restore_body_execution(body, execution);
+    }
+    for (body, execution) in computed_static_bodies(module).zip(statics) {
+        restore_body_execution(body, execution);
+    }
+    for (body, execution) in decorated_bodies(module).zip(decorators) {
+        restore_body_execution(body, execution);
     }
     encoded
 }
@@ -458,11 +457,12 @@ pub fn restore_graph_namespace_declarations(
     source: &str,
     resolve: impl FnMut(&str) -> Result<SharedIdentities, String>,
 ) -> Result<BodyIrModule, String> {
-    let module = restore_graph_executable_namespace(value, source, resolve)?;
-    if module
-        .bodies
-        .iter()
-        .any(|body| !body.block.stmts.is_empty() || !body.panic_facts.is_empty())
+    use planning_roster::{computed_static_bodies, decorated_bodies, is_projected};
+
+    let mut module = restore_graph_executable_namespace(value, source, resolve)?;
+    if module.bodies.iter().any(|body| !is_projected(body))
+        || computed_static_bodies(&mut module).any(|body| !is_projected(body))
+        || decorated_bodies(&mut module).any(|body| !is_projected(body))
     {
         return Err("namespace declarations contain executable callable statements".into());
     }
@@ -488,6 +488,97 @@ pub fn restore_graph_executable_namespace<E: From<CheckedNamespaceError>>(
         *scope = Arc::clone(&maps[slot]);
     }
     Ok(module)
+}
+
+/// One selected namespace's original body rows and their exact nominal scopes.
+pub struct GraphExecutableBodyRows {
+    rows: internal_models_native::namespace_rows::ExecutableBodyRows,
+    scopes: Vec<Option<String>>,
+    slots: Vec<usize>,
+}
+
+impl GraphExecutableBodyRows {
+    /// Validate the row directory against the source and declaration roster already admitted by the request.
+    pub fn open(
+        reader: &internal_models::PreparedWireReader,
+        view: &internal_models::MappedView,
+        source: &str,
+        module: &CompilerNodeId,
+        bodies: usize,
+        scope_owners: usize,
+    ) -> Result<Self, String> {
+        let (rows, directory) = internal_models_native::namespace_rows::index_executable_body_rows(reader, view)?;
+        if source.is_empty()
+            || String::restore(to_cell(directory.source)?)? != source
+            || &CompilerNodeId::restore(to_cell(directory.module)?)? != module
+        {
+            return Err("executable namespace belongs to another source module".into());
+        }
+        let scopes = Vec::<Option<String>>::restore(to_cell(directory.scopes)?)?;
+        let slots = Vec::<usize>::restore(to_cell(directory.slots)?)?;
+        validate_scope_slots(&scopes, &slots)?;
+        if rows.body_count != bodies || slots.len() != scope_owners {
+            return Err("executable namespace has conflicting scope ownership".into());
+        }
+        Ok(Self { rows, scopes, slots })
+    }
+
+    /// Read one original checked body and resolve just its scope through the selected snapshot.
+    pub fn body(
+        &self,
+        position: usize,
+        frame: &Body,
+        resolve: impl FnOnce(&str) -> Result<SharedIdentities, String>,
+    ) -> Result<Body, String> {
+        let mut body = Body::restore(to_cell(self.rows.body(position)?)?)?;
+        Self::verify_owner(&body, frame)?;
+        if !body.named_type_identities.is_empty() {
+            return Err("executable namespace has conflicting scope ownership".into());
+        }
+        if let Some(digest) = &self.scopes[self.slots[position]] {
+            body.named_type_identities = resolve(digest)?;
+        }
+        Ok(body)
+    }
+
+    /// Restore the selected static's computed body without decoding that module's ordinary bodies or other cells.
+    pub fn static_initializer(&self, position: usize, frame: &Body) -> Result<Body, String> {
+        use incan_semantics_core::body_ir::StaticInitializer;
+
+        let row = self.rows.static_initializer(position)?;
+        let StaticInitializer::Computed(body) = StaticInitializer::restore(to_cell(row)?)? else {
+            return Err("selected namespace storage has no computed initializer".into());
+        };
+        Self::verify_owner(&body, frame)?;
+        Ok(*body)
+    }
+
+    /// Restore the exact decorated original without reading its wrapper or initializer.
+    pub fn decorator_original(&self, position: usize, frame: &Body) -> Result<Body, String> {
+        let body = Body::restore(to_cell(self.rows.decorator_original(position)?)?)?;
+        Self::verify_owner(&body, frame)?;
+        Ok(body)
+    }
+
+    /// Restore the independently addressed generic decorator computation.
+    pub fn decorator_initializer(&self, position: usize, frame: &Body) -> Result<Body, String> {
+        let row = self.rows.decorator_initializer(position)?;
+        let body = Option::<Box<Body>>::restore(to_cell(row)?)?
+            .ok_or("selected checked decorator has no per-instance initializer")?;
+        Self::verify_owner(&body, frame)?;
+        Ok(*body)
+    }
+
+    /// Bind an opened executable to the same canonical and direct-call authority that selected its address.
+    fn verify_owner(body: &Body, frame: &Body) -> Result<(), String> {
+        if body.direct_call_id != frame.direct_call_id || body.canonical != frame.canonical {
+            return Err(format!(
+                "namespace executable omits its selected frame {}",
+                frame.direct_call_id,
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Restore a namespace's checked module and its validated scope directory, before any scope value is resolved.

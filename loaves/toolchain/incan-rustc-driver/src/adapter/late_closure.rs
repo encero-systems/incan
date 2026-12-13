@@ -1,7 +1,8 @@
 //! Project the boxing expression of a late Incan closure constructor into the resolved crate.
 
 use super::late_hir::OwnerBuilder;
-use crate::plan::{Function, PlanType};
+use crate::native_declarations::CallableDeclaration;
+use crate::plan::PlanType;
 use rustc_ast::{BorrowKind, CaptureBy, Mutability};
 use rustc_hir as hir;
 use rustc_hir::def::{DefKind, Res};
@@ -9,9 +10,8 @@ use rustc_hir::def_id::LocalDefId;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 
 /// Return the checked callback signature when the object uses a native Fn-family trait and closed storage.
-pub(super) fn signature(function: &Function) -> Option<&[PlanType]> {
-    crate::closures::constructor(function)?;
-    match &function.return_type {
+pub(super) fn signature<'a>(function: &CallableDeclaration<'a>) -> Option<&'a [PlanType]> {
+    match function.return_type {
         PlanType::NativeClosure(signature, ..)
         | PlanType::ClosureOnce(signature)
         | PlanType::Closure(signature)
@@ -35,14 +35,14 @@ pub(super) fn capture_reference(ty: &PlanType) -> bool {
 /// All shared captures can be reborrowed for the single common lifetime of a borrowing constructor's result.
 pub(super) fn native_signature<'tcx>(
     tcx: TyCtxt<'tcx>,
-    function: &Function,
+    function: &CallableDeclaration<'_>,
 ) -> Result<ty::PolyFnSig<'tcx>, crate::error::PlanError> {
     let inputs = function
         .parameters
         .iter()
         .map(|parameter| crate::types::native_type(tcx, &parameter.ty))
         .collect::<Result<Vec<_>, _>>()?;
-    if let PlanType::BorrowingClosure(signature) = &function.return_type {
+    if let PlanType::BorrowingClosure(signature) = function.return_type {
         let kind = ty::BoundRegionKind::Anon;
         let region = ty::Region::new_bound(
             tcx,
@@ -62,7 +62,7 @@ pub(super) fn native_signature<'tcx>(
             tcx.mk_bound_variable_kinds(&[ty::BoundVariableKind::Region(kind)]),
         ));
     }
-    let output = crate::types::native_type(tcx, &function.return_type)?;
+    let output = crate::types::native_type(tcx, function.return_type)?;
     let signature = ty::Binder::dummy(tcx.mk_fn_sig_safe_rust_abi(inputs, output));
     Ok(crate::native_loans::signature(tcx, signature))
 }
@@ -72,7 +72,7 @@ pub(super) fn native_signature<'tcx>(
 pub(super) fn construct<'tcx>(
     owner: &mut OwnerBuilder<'tcx>,
     def: LocalDefId,
-    function: &Function,
+    function: &CallableDeclaration<'_>,
     captures: &'tcx [hir::Param<'tcx>],
 ) -> &'tcx hir::Expr<'tcx> {
     let Some((result, inputs)) = signature(function).and_then(<[_]>::split_last) else {

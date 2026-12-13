@@ -3,7 +3,8 @@
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::stdlib::STDLIB_DATA_LOAF;
 use incan_mir_plan_native::{
-    CalleeKind, Carrier, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+    CalleeKind, Carrier, EnumDeclaration, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan,
+    assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, Body, BodyIrModule, MethodTarget, NamedCallableTarget, NominalDeclaration,
@@ -12,6 +13,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
 use crate::callable_calls::lower_callable_result;
+use crate::calls::emit_instantiated_external;
 use crate::checked_values::scalar_place;
 use crate::decls::{has_derive, library_item};
 use crate::element_places::{element_place_type, is_element_place};
@@ -21,6 +23,7 @@ use crate::layout_types::native_source_type;
 use crate::list_methods::materialized_receiver;
 use crate::options::carrier_layout;
 use crate::plan_indices::table_position;
+use crate::program_context::ProgramContext;
 use crate::sequence_builtins::text_argument;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::type_parameters::substitute;
@@ -138,8 +141,24 @@ fn compare_places(
     if ty != place_type(&builder.locals, &second) {
         return Err("unsupported Body IR distinct model comparison".into());
     }
+    let declaration = model_comparison_declaration(&builder.program, &ty, operator, span)?;
+    let arguments = vec![
+        borrow_model(builder, first, &ty, span)?,
+        borrow_model(builder, second, &ty, span)?,
+    ];
+    emit_instantiated_external(builder, declaration, arguments, destination)?;
+    Ok(true)
+}
+
+/// Use the same retained nominal trait witness and borrowed ABI for declaration and emission.
+pub(crate) fn model_comparison_declaration(
+    program: &ProgramContext,
+    ty: &PlanType,
+    operator: BinOp,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
     let name = comparison_name(operator)?;
-    let PlanType::Model(owner, _) = &ty else {
+    let PlanType::Model(owner, model_name) = ty else {
         return Err("unsupported Body IR model comparison carrier".into());
     };
     let equality = matches!(operator, BinOp::Eq | BinOp::Ne);
@@ -148,22 +167,24 @@ fn compare_places(
     } else {
         (DeriveId::PartialOrd, 5)
     };
-    let declaration = &builder.nominals()[table_position(*owner)];
+    let slot = table_position(*owner);
+    let declaration = &program.nominals[slot];
     if library_item(declaration).is_empty()
         && !has_derive(&declaration.derives, required)
-        && builder.program.comparison_functions[table_position(*owner)].len() < count
+        && program.comparison_functions[slot].len() < count
     {
         return Err(format!(
             "unsupported Body IR model comparison without derived {}",
             derives::as_str(required)
         ));
     }
-    let arguments = vec![
-        borrow_model(builder, first, &ty, span)?,
-        borrow_model(builder, second, &ty, span)?,
-    ];
-    model_call(builder, name, &ty, PlanType::Bool, arguments, destination, span)?;
-    Ok(true)
+    Ok(ExternalFunction {
+        path: format!("incan_native_runtime::{name}"),
+        type_arguments: vec![ty.clone()],
+        parameters: vec![PlanType::ModelRef(*owner, model_name.clone()); 2],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    })
 }
 
 /// Use native Rust comparison implementations or retained source derives and implementation frames.
@@ -347,7 +368,12 @@ fn declares_own_method(owner: &NominalDeclaration, body: &Body, method: &str) ->
 
 /// Recognize the JSON protocol's `from_json` default in source and compiled SDK identities, never an override.
 pub fn is_json_deserialize_method(target: &NamedCallableTarget) -> bool {
-    is_json_protocol_member(target.canonical.as_ref(), "from_json")
+    target.canonical.as_ref().is_some_and(is_json_deserialize_identity)
+}
+
+/// Recognize the serde deserialization default used by both native emission and declaration preparation.
+pub(crate) fn is_json_deserialize_identity(identity: &CanonicalSymbolId) -> bool {
+    is_json_protocol_member(Some(identity), "from_json")
 }
 
 /// Parse a model that derives serde's Deserialize through legacy's serde decoding and its error text.
@@ -382,19 +408,24 @@ pub fn lower_model_from_json(
     require_parsed_result(builder, &result, &ty)?;
     let incoming = builder.owned.clone();
     let text = text_argument(builder, arguments, 0, span)?;
-    let path = "incan_native_runtime::deserialize_model";
-    builder.externals.push(ExternalFunction {
-        path: path.into(),
-        type_arguments: vec![ty.clone()],
-        parameters: vec![PlanType::StringRef],
-        return_type: result.clone(),
-        span: span.clone(),
-    });
+    let declaration = deserialize_model_declaration(ty, result.clone(), span);
+    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
+    builder.externals.push(declaration);
     let local = output.local;
-    let callee = CalleeKind::Instantiated(path.into(), vec![ty]);
     lower_callable_result(builder, callee, vec![text], output, result, span)?;
     drop_borrowed_text_temporaries(builder, &incoming, local, span);
     Ok(())
+}
+
+/// Declare the selected model parser against the exact checked Result layout the runtime returns.
+pub(crate) fn deserialize_model_declaration(model: PlanType, result: PlanType, span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "incan_native_runtime::deserialize_model".into(),
+        type_arguments: vec![model],
+        parameters: vec![PlanType::StringRef],
+        return_type: result,
+        span: span.clone(),
+    }
 }
 
 /// The checked static owner, closed in the active instance when it names a type parameter.
@@ -417,11 +448,18 @@ fn static_receiver_type(builder: &Builder, target: &NamedCallableTarget) -> Resu
 /// Require the destination to be the `Result[Model, str]` carrier legacy's `from_json` returns.
 fn require_parsed_result(builder: &Builder, result: &PlanType, payload: &PlanType) -> Result<(), String> {
     let (_, declaration) = carrier_layout(builder, result)?;
-    if declaration.carrier != Carrier::Result
-        || declaration.variants[0].fields != [payload.clone()]
-        || declaration.variants[1].fields != [PlanType::String]
-    {
+    if !is_deserialize_result(&declaration, payload) {
         return Err("unsupported Body IR from_json destination carrier".into());
     }
     Ok(())
+}
+
+/// Check the exact Result variant payloads the runtime parser produces.
+pub(crate) fn is_deserialize_result(declaration: &EnumDeclaration, payload: &PlanType) -> bool {
+    let [ok, error] = declaration.variants.as_slice() else {
+        return false;
+    };
+    declaration.carrier == Carrier::Result
+        && ok.fields.as_slice() == std::slice::from_ref(payload)
+        && error.fields == [PlanType::String]
 }

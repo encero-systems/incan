@@ -14,8 +14,9 @@ use incan_mir_plan_native::{
     ADMITTED_MODULE_NOTE, AdmittedDefinition, AdmittedFunction, AdmittedModule, MAX_PLAN_MODULE_SELECTION_BYTES,
     PARTIAL_MODULE_NOTE, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE, PlanModuleMember, PlanModuleReuse,
     PlanModuleSelectionRecord, PlanModuleValue, PlanSelectedModule, PlanSelectionScope, REPOSITION_MODULE_PAGE,
-    WholeModuleAdmission, decode_plan_module, decode_staged_plan_module_selection, encode_module_note,
-    encode_whole_module_admission, read_plan_module_directory, read_plan_module_reuse, write_module_placement,
+    WholeModuleAdmission, decode_plan_module, decode_plan_module_selection, decode_staged_plan_module_selection,
+    encode_module_note, encode_whole_module_admission, projected_definition, read_plan_module_directory,
+    read_plan_module_reuse, write_module_placement,
 };
 
 use internal_models_bindings::{MappedView, complete_view, take_mapped_bytes};
@@ -335,6 +336,18 @@ impl ModulePage {
         Some(view)
     }
 
+    /// Project one native fingerprint from the same authenticated backing as the admitted page directory.
+    pub(crate) fn definition(&self, function: &str) -> Result<AdmittedDefinition, String> {
+        let selected = self
+            .resident
+            .event(function)
+            .ok_or("positioned module omits a selected definition")?;
+        let view = self
+            .event_view(function)
+            .ok_or("positioned module definition has no authenticated backing")?;
+        projected_definition(&view, &self.module, function, &selected.symbol, &selected.key)
+    }
+
     /// This request's page bytes, when they match the page's content digest.
     fn view(&self) -> Option<&MappedView> {
         page_view(&self.encoded, &self.path, &self.content)
@@ -377,6 +390,7 @@ fn named_content(path: &Path) -> Option<[u8; 32]> {
 }
 
 /// One request's exact selected graph and module inventory, checked against the digest the selector passed separately.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct PlanModuleSelection {
     digest: [u8; 32],
     record: PlanModuleSelectionRecord,
@@ -394,13 +408,7 @@ impl PlanModuleSelection {
     pub fn read(products: &Path, expected: [u8; 32]) -> Result<Self, LoweringError> {
         let refused = LoweringError::Admission;
         let path = products.join(PLAN_MODULE_SELECTION_PAGE);
-        let mut companion = path.as_os_str().to_os_string();
-        companion.push(".digest");
-        if read_selection_file(Path::new(&companion), 64).map_err(refused)? != hex::encode(expected).as_bytes() {
-            return Err(refused(
-                "staged plan-module selection does not name the accepted digest".into(),
-            ));
-        }
+        Self::verify_name(products, expected)?;
         // Oven forms this descriptor for the activation, so it has no retained store frame to read here.
         let encoded = read_selection_file(&path, MAX_PLAN_MODULE_SELECTION_BYTES).map_err(refused)?;
         if <[u8; 32]>::from(Sha256::digest(&encoded)) != expected {
@@ -416,6 +424,20 @@ impl PlanModuleSelection {
             })
             .map_err(refused)?,
         })
+    }
+
+    /// Recheck the staged selection's name after transfer. Checked recipes already carry the admitted selection and
+    /// the digests of the positioned pages they can use, so this check does not reopen the descriptor or its pages.
+    pub fn verify_name(products: &Path, expected: [u8; 32]) -> Result<(), LoweringError> {
+        let refused = LoweringError::Admission;
+        let mut companion = products.join(PLAN_MODULE_SELECTION_PAGE).into_os_string();
+        companion.push(".digest");
+        if read_selection_file(Path::new(&companion), 64).map_err(refused)? != hex::encode(expected).as_bytes() {
+            return Err(refused(
+                "staged plan-module selection does not name the accepted digest".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The exact digest supplied by the graph selector.
@@ -549,7 +571,7 @@ fn note_suffix(complete: bool) -> &'static str {
 }
 
 /// Settled module admissions from a single compilation request.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct PlanAdmissions {
     selection: Option<PlanModuleSelection>,
     modules: BTreeMap<String, SettledModule>,
@@ -576,19 +598,22 @@ impl PlanAdmissions {
 }
 
 /// A module's exact admission note and the native inputs established for its functions, in the same order.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct SettledModule {
+    #[serde(with = "crate::receipt_fields")]
     pub members: Arc<SettledMembers>,
     compact: Option<WholeModuleAdmission>,
 }
 
 /// Module evidence independent of the activation's current whole-module note.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct SettledMembers {
     pub note: AdmittedModule,
     pub products: Vec<AdmittedProduct>,
 }
 
 /// The exact product identity and helper inventory established while admitting one native function.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AdmittedProduct {
     pub key: String,
     pub digest: String,
@@ -709,7 +734,7 @@ fn whole_module_candidate(
 
 /// Emit a nominated admission once the publisher knows which declarations the scalar events already name.
 pub(crate) fn publish_settled_module_note(
-    directory: &str,
+    directory: &Path,
     report: &Path,
     settled: &SettledModule,
     reported: &HashSet<String>,
@@ -718,7 +743,7 @@ pub(crate) fn publish_settled_module_note(
         return Ok(None);
     };
     let basename = format!("{}{ADMITTED_MODULE_NOTE}", hex::encode(&compact.module));
-    let private = Path::new(directory).join("admissions").join(&basename);
+    let private = directory.join(&basename);
     let diagnostic = report.join(&basename);
     if settled
         .members

@@ -2,12 +2,14 @@
 
 use incan_lang::numeric_strings::parse_float_string;
 use incan_mir_plan_native::{
-    BinaryOp, Carrier, Constant, FieldProjection, Place, PlanType, Projection, RvalueKind, SourceSpan, TerminatorKind,
-    assign as plan_assign, carrier_position,
+    BinaryOp, Carrier, Constant, ExternalFunction, FieldProjection, Place, PlanType, Projection, RvalueKind,
+    SourceSpan, TerminatorKind, assign as plan_assign, carrier_position,
 };
-use incan_semantics_core::body_ir::{Constant as SourceConstant, NominalPatternTarget, OwnershipFact, Pattern};
+use incan_semantics_core::body_ir::{
+    Constant as SourceConstant, NominalPatternTarget, OwnershipFact, Pattern, Rvalue, Statement, StatementKind,
+};
 
-use crate::calls::instantiated_external_call;
+use crate::calls::emit_instantiated_external;
 use crate::enums::pattern_variant;
 use crate::frame::{Builder, appended_field, literal, place_type, read_place, temporary, text_literal};
 use crate::layout_types::{native_source_type, stored_field_type};
@@ -18,6 +20,53 @@ use crate::options::{intrinsic_pattern, variant_condition};
 use crate::plan_indices::{plan_index, table_position};
 use crate::tuples::{is_tuple_type, tuple_fields};
 use crate::unions::union_pattern_slot;
+
+pub(crate) const TEXT_PATTERN_EQUAL: &str = "incan_std_primitives::strings::str_eq";
+
+/// Select the literal text comparison supplied by the reached arms of a checked match.
+pub(crate) fn match_text_use(statement: &Statement) -> Option<&'static str> {
+    let StatementKind::Assign {
+        rvalue: Rvalue::Match { arms, .. },
+        ..
+    } = &statement.kind
+    else {
+        return None;
+    };
+    for arm in arms {
+        if has_text_literal(&arm.pattern) {
+            return Some(TEXT_PATTERN_EQUAL);
+        }
+        if arm.guard.is_none() && matches!(arm.pattern, Pattern::Wildcard | Pattern::Var(_)) {
+            break;
+        }
+    }
+    None
+}
+
+/// Inspect the supported payload and alternative patterns that can select a borrowed text comparison.
+fn has_text_literal(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Literal(SourceConstant::Str(_)) => true,
+        Pattern::Tuple(fields)
+        | Pattern::Or(fields)
+        | Pattern::Enum { fields, .. }
+        | Pattern::Result { fields, .. }
+        | Pattern::UnionMember { fields, .. } => fields.iter().any(has_text_literal),
+        Pattern::Nominal { fields, .. } => fields.iter().any(|(_, field)| has_text_literal(field)),
+        _ => false,
+    }
+}
+
+/// Bind pattern equality to the primitive's exact borrowed string specialization.
+pub(crate) fn text_pattern_declaration(span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: TEXT_PATTERN_EQUAL.to_owned(),
+        type_arguments: vec![PlanType::StrRef, PlanType::StrRef],
+        parameters: vec![PlanType::StrRef, PlanType::StrRef],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    }
+}
 
 /// Inspect a stored shared enum reference without moving its owner or losing a preceding payload projection.
 pub fn enum_pattern_place(builder: &mut Builder, source: Place, span: &SourceSpan) -> Place {
@@ -376,15 +425,12 @@ fn text_literal_test(
         _ => return Err("invalid Body IR string pattern carrier".into()),
     };
     let result = temporary(builder, PlanType::Bool, span);
-    instantiated_external_call(
+    let declaration = text_pattern_declaration(span);
+    emit_instantiated_external(
         builder,
-        "incan_std_primitives::strings::str_eq",
-        vec![PlanType::StrRef, PlanType::StrRef],
-        vec![PlanType::StrRef, PlanType::StrRef],
-        PlanType::Bool,
+        declaration,
         vec![slice, text_literal(text, span)],
         result.clone(),
-        span,
     )?;
     Ok(result)
 }

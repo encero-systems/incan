@@ -1,58 +1,128 @@
 //! Lower one function: its body builder, frame parameters, locals, scopes, and entrypoint effects.
 
-use incan_mir_plan_native::{
-    Constant, EnumDeclaration, ExternalFunction, Function, Local, Parameter, PlanType, RvalueKind, SourceSpan,
-    TerminatorKind, assign as plan_assign, place as plan_place,
-};
-use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, CallableParam, EntrypointEffect, EnumDeclaration as SourceEnumDeclaration, LocalDecl,
-    NominalDeclaration,
-};
-use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use crate::async_::{evaluator_name, future_type, integer_entry, is_future};
-use crate::attributes::native_attributes;
-use crate::builtin_calls::validate_exact_float;
-use crate::call_arguments::{lacks_exclusive_parameter, owned_collection, stored_parameter_type};
-use crate::checked_values::{builder_location, indexed_location, line_starts, location};
-use crate::classes::{body_module_identity, body_type_bindings, frame_type, function_name, is_program_entry};
-use crate::closures::{
-    function_pointer_storage, local_representation, parameter_representation, return_representation,
-    validate_callable_representation,
+use incan_mir_plan_native::{
+    Callee, Constant, EnumDeclaration, ExternalFunction, Function, GenericLoan, Local, NativeAttribute, Parameter,
+    PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
 };
-use crate::computed_statics::{enters_module_initialization, initialize_module_statics};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, EntrypointEffect};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
+
+use crate::async_::{AsyncEvaluator, evaluator_name, is_future};
+use crate::attributes::native_attributes;
+use crate::call_arguments::{owned_collection, stored_parameter_type_for_frame};
+use crate::checked_values::{builder_location, indexed_location, line_starts};
+use crate::classes::{body_module_identity, body_type_bindings, frame_type, function_name, is_program_entry};
+use crate::closure_evaluator::LiftedDeclaration;
+use crate::closures::{function_pointer_storage, return_representation, validate_callable_representation};
+use crate::computed_statics::{ModuleInitializationCall, enters_module_initialization};
 use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name, validate_binding_policy};
+use crate::entry_frames::IntegerEntry;
 use crate::explicit_arguments::direct_view_access;
-use crate::frame::{Builder, drop_all_owned, external_call, literal, read_place, temporary};
-use crate::frame_instances::entry_result;
+use crate::frame::{Builder, drop_all_owned, literal, read_place, temporary};
+use crate::frame_instances::{InstanceAbi, entry_result};
+use crate::frame_runtime::FrameRuntimeCall;
+use crate::frame_storage_inputs::FrameStorageProjection;
 use crate::generators::{generator_shape, producer_frame, producer_name};
 use crate::layout_types::native_source_type;
-use crate::lists::{list_iterator_locals, list_parameter_type, taking_iterator_locals};
+use crate::namespace_executable::NamespaceBodyDemand;
 use crate::native_type_identity::ConstructorIndex;
-use crate::pair_generators::{pair_generator_locals, pair_generator_type};
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::redo_counts::record_lowering;
 use crate::result_requirements::validate_result_requirements;
-use crate::signature_lifetimes::{NominalSignatureKey, signature_lifetimes};
+use crate::signature_lifetimes::{NominalSignatureKey, SignatureLoans, signature_lifetimes};
 use crate::statements::{is_nominal_type, is_owned_callable, lower_block};
 use crate::text_plan::owned_literal;
 use crate::traits::append_default_type_bindings;
-use crate::tuple_iterators::zip_shape;
 use crate::type_parameters::{Instance, substitute};
 use crate::unions::retain_body_unions;
+use internal_models_native::namespace_nominal_records::FrameStorageFacts;
+
+#[path = "frame_native_uses.rs"]
+mod native_uses;
+
+#[path = "function_frame_storage.rs"]
+mod storage;
+pub(crate) use storage::frame_parameter_type_for_frame;
+use storage::{frame_local_storage, frame_parameters_at};
+pub use storage::{frame_parameter_type, frame_parameters};
 
 /// A lowered frame with the runtime externals it calls, the instances it requests and the functions it lifted.
 pub type LoweredFrame = (Function, Vec<ExternalFunction>, Vec<Instance>, Vec<Function>);
 
-/// The checked frame storage a body's builder starts from.
-struct FrameStart<'a> {
-    parameters: &'a [Parameter],
+/// The checked callable's native ABI, source location, and decorator role. It owns no executable storage.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct FrameDeclaration {
+    #[serde(skip)]
+    line_starts: Arc<[i64]>,
+    module_identity: Result<String, String>,
+    #[serde(with = "crate::receipt_fields::maybe_shared")]
+    module_initializer: Option<Arc<ModuleInitializationCall>>,
+    parameters: Vec<Parameter>,
     return_type: PlanType,
+    producer: Result<Option<ProducerDeclaration>, String>,
     selected_name: String,
     cached_decorator: i64,
     initializing_decorator: Option<CanonicalSymbolId>,
     span: SourceSpan,
+    is_async: bool,
+    program_entry: bool,
+    integer_entry: Option<IntegerEntry>,
+    attributes: Vec<NativeAttribute>,
+    retained_result_source: i64,
+    signature_loans: Result<FrameSignatureLoans, String>,
+    locals: Option<CheckedFrameLocals>,
+    authored_storage: Option<FrameStorageFacts>,
+    #[serde(with = "crate::receipt_fields::maybe_shared")]
+    text_loops: Option<Arc<[internal_models_native::namespace_nominal_records::TextLoopFacts]>>,
+    native_effects: Vec<Callee>,
+    rust_items: Vec<String>,
+    required_callables: Vec<crate::frame_method_arguments::CheckedCallableRequest>,
+    helpers: Vec<LiftedDeclaration>,
+}
+
+/// The generator's checked native symbol and hidden yield input, shared by frame storage and the native signature.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProducerDeclaration {
+    name: String,
+    yield_parameter: Parameter,
+}
+
+/// Native local carriers resolved from a checked declaration and its authenticated iteration facts.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CheckedFrameLocals {
+    /// Return slot and source locals in checked order.
+    types: Vec<PlanType>,
+    /// Final carriers whose constructors still need their provisional type during lowering.
+    final_carriers: BTreeMap<usize, PlanType>,
+    /// The slots polled by this frame, in checked local numbering.
+    iteration: Vec<i64>,
+}
+
+/// Lifetime inputs of the frame's native declaration. They can be prepared from the checked signature alone.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct FrameSignatureLoans {
+    lifetimes: SignatureLoans,
+    generic: Vec<GenericLoan>,
+}
+
+/// Inputs moved or borrowed from a declaration to open an executable builder.
+struct FrameStart<'a> {
+    line_starts: Arc<[i64]>,
+    module_identity: Result<String, String>,
+    parameters: &'a [Parameter],
+    return_type: &'a PlanType,
+    generator: bool,
+    selected_name: String,
+    cached_decorator: i64,
+    initializing_decorator: Option<CanonicalSymbolId>,
+    locals: Option<CheckedFrameLocals>,
+    authored_storage: Option<FrameStorageFacts>,
+    text_loops: Option<Arc<[internal_models_native::namespace_nominal_records::TextLoopFacts]>>,
 }
 
 /// Build a concrete frame and retain its instance requests and lifted functions.
@@ -73,13 +143,355 @@ pub fn lower_function(
     role: DecoratorFrame,
     callable_defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
 ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
-    // 1. Validate the source role and declared ABI before creating executable storage.
+    if role != DecoratorFrame::Normal {
+        return FrameSelection {
+            module,
+            program,
+            body,
+            unions,
+            file,
+            type_arguments,
+            role,
+        }
+        .prepare(source, intrinsics)
+        .open(NamespaceBodyDemand::GenericInstance)?
+        .lower();
+    }
+    let declaration = prepare_frame_declaration(
+        module,
+        program,
+        body,
+        unions,
+        line_starts(source).into(),
+        file,
+        intrinsics,
+        type_arguments,
+        role,
+        body.is_generator(),
+    )?;
+    lower_frame_body(
+        module,
+        program,
+        body,
+        unions,
+        file,
+        intrinsics,
+        type_arguments,
+        callable_defaults,
+        declaration,
+    )
+}
+
+/// Checked scope and placement of one ordinary frame or closed instance.
+pub(crate) struct FrameSelection<'a> {
+    pub(crate) module: &'a BodyIrModule,
+    pub(crate) program: &'a ProgramContext,
+    pub(crate) body: &'a Body,
+    pub(crate) unions: &'a [IncanType],
+    pub(crate) file: &'a str,
+    pub(crate) type_arguments: &'a [IncanType],
+    pub(crate) role: DecoratorFrame,
+}
+
+/// One selected owner after ABI preparation, with its executable still unopened.
+pub(crate) struct PreparedFrame<'a> {
+    frame: FrameSelection<'a>,
+    intrinsics: &'a [EnumDeclaration],
+    declaration: Result<FrameDeclaration, crate::method_refusals::FrameRefusal>,
+}
+
+/// The selected checked payload, lent by the current unit or restored by its record reader.
+pub(crate) struct OpenFrame<'a> {
+    prepared: PreparedFrame<'a>,
+    executable: Cow<'a, Body>,
+}
+
+impl<'a> FrameSelection<'a> {
+    /// Prepare a single source frame and leave the body lease untouched.
+    pub(crate) fn prepare(self, source: &str, intrinsics: &'a [EnumDeclaration]) -> PreparedFrame<'a> {
+        self.prepare_at(line_starts(source).into(), intrinsics)
+    }
+
+    /// Prepare a checked frame using the position index shared by its source owner.
+    pub(crate) fn prepare_at(self, starts: Arc<[i64]>, intrinsics: &'a [EnumDeclaration]) -> PreparedFrame<'a> {
+        let declaration = self.declare(starts, intrinsics);
+        self.with_declaration(intrinsics, declaration)
+    }
+
+    /// Determine the declaration inputs independently of the executable reader.
+    pub(crate) fn declare(
+        &self,
+        starts: Arc<[i64]>,
+        intrinsics: &[EnumDeclaration],
+    ) -> Result<FrameDeclaration, crate::method_refusals::FrameRefusal> {
+        let generator = self
+            .program
+            .recorded
+            .is_generator_for_role(self.body, self.role.checked_role())?;
+        prepare_frame_declaration(
+            self.module,
+            self.program,
+            self.body,
+            self.unions,
+            starts,
+            self.file,
+            intrinsics,
+            self.type_arguments,
+            self.role,
+            generator,
+        )
+    }
+
+    /// Rejoin the prepared declaration with this exact scope ahead of demand.
+    pub(crate) fn with_declaration(
+        self,
+        intrinsics: &'a [EnumDeclaration],
+        declaration: Result<FrameDeclaration, crate::method_refusals::FrameRefusal>,
+    ) -> PreparedFrame<'a> {
+        PreparedFrame {
+            frame: self,
+            intrinsics,
+            declaration,
+        }
+    }
+}
+
+impl<'a> PreparedFrame<'a> {
+    /// Include the checked instance's native loan facts in the ABI before either consumer sees it.
+    pub(crate) fn with_instance_abi(mut self, abi: Option<InstanceAbi>) -> Self {
+        if let Some(abi) = abi
+            && let Ok(declaration) = &mut self.declaration
+        {
+            declaration.include_instance_abi(abi);
+        }
+        self
+    }
+
+    /// Lend the prepared native signature without opening this frame's executable role.
+    pub(crate) fn signature(&self) -> Result<crate::OrdinaryFrameSignature<'_>, String> {
+        self.declaration
+            .as_ref()
+            .map_err(ToString::to_string)?
+            .ordinary_signature()
+    }
+
+    /// Lend the declared evaluator ABI so entry and export wrappers can be issued before body demand.
+    pub(crate) fn async_evaluator(&self) -> Option<AsyncEvaluator<'_>> {
+        self.declaration.as_ref().ok()?.async_evaluator()
+    }
+
+    /// Open exactly the selected checked frame. Admission keeps its existing priority over an ABI refusal.
+    pub(crate) fn open(self, demand: NamespaceBodyDemand) -> Result<OpenFrame<'a>, String> {
+        let demand = self.frame.role.executable_demand(demand);
+        let executable = self.frame.program.recorded.executable(self.frame.body, demand)?;
+        Ok(OpenFrame {
+            prepared: self,
+            executable,
+        })
+    }
+}
+
+impl OpenFrame<'_> {
+    /// Consume the selected executable and its prepared ABI. Restored Body IR is released when lowering returns.
+    pub(crate) fn lower(self) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
+        self.lower_with_defaults(&[])
+    }
+
+    /// Apply the admitted omission authority after opening the exact checked template.
+    pub(crate) fn lower_with_defaults(
+        mut self,
+        defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
+    ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
+        let frame = self.prepared.frame;
+        if defaults
+            .iter()
+            .any(crate::generic_callable_defaults::GenericCallableDefault::demanded)
+        {
+            crate::generic_callable_defaults::specialize_default_calls(
+                frame.module,
+                frame.program,
+                self.executable.to_mut(),
+                defaults,
+            )?;
+        }
+        lower_frame_body(
+            frame.module,
+            frame.program,
+            &self.executable,
+            frame.unions,
+            frame.file,
+            self.prepared.intrinsics,
+            frame.type_arguments,
+            defaults,
+            self.prepared.declaration?,
+        )
+    }
+}
+
+impl FrameDeclaration {
+    /// Lend the line index once per source when encoding the body's prepared recipe.
+    pub(crate) fn source_lines(&self) -> &Arc<[i64]> {
+        &self.line_starts
+    }
+
+    /// Rejoin the source's shared line index after admitting the recipe receipt.
+    pub(crate) fn attach_source_lines(&mut self, lines: &Arc<[i64]>) {
+        self.line_starts = Arc::clone(lines);
+    }
+
+    /// Transfer each declared helper to the unit roster before granting the owning frame a body lease.
+    pub(crate) fn take_lifted_declarations(&mut self) -> Vec<LiftedDeclaration> {
+        std::mem::take(&mut self.helpers)
+    }
+
+    /// Apply checked generic loan provenance to the exact ABI shared by the declaration and body readers.
+    pub(crate) fn include_instance_abi(&mut self, abi: InstanceAbi) {
+        if let Ok(loans) = &mut self.signature_loans {
+            if !abi.lifetimes.is_empty() {
+                loans.lifetimes = abi.lifetimes;
+            }
+            loans.generic.extend(abi.loans);
+        }
+    }
+
+    /// Lend the native owner symbol, using a generator's declared producer when it has one.
+    pub(crate) fn native_owner(&self) -> &str {
+        self.producer
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map_or(self.selected_name.as_str(), |producer| &producer.name)
+    }
+
+    /// Transfer the exact callable applications selected by this frame's declarations to the unit roster.
+    pub(crate) fn take_required_callables(&mut self) -> Vec<crate::frame_method_arguments::CheckedCallableRequest> {
+        std::mem::take(&mut self.required_callables)
+    }
+
+    /// Lend the checked callable declaration without coupling the consumer to its body.
+    pub(crate) fn ordinary_signature(&self) -> Result<crate::OrdinaryFrameSignature<'_>, String> {
+        let producer = self.producer.as_ref().map_err(Clone::clone)?;
+        let loans = self.signature_loans.as_ref().map_err(Clone::clone)?;
+        Ok(crate::OrdinaryFrameSignature {
+            name: self.native_owner(),
+            parameters: &self.parameters,
+            yield_parameter: producer.as_ref().map(|producer| &producer.yield_parameter),
+            return_type: &self.return_type,
+            span: &self.span,
+            is_async: self.is_async,
+            attributes: &self.attributes,
+            signature_lifetimes: &loans.lifetimes,
+            generic_loans: &loans.generic,
+            retained_result_source: self.retained_result_source,
+            injected_call: None,
+            native_effects: &self.native_effects,
+            rust_items: &self.rust_items,
+            future_callee: None,
+        })
+    }
+
+    /// Whether this callable declares a separate producer and lazy wrapper.
+    pub(crate) fn has_generator_constructor(&self) -> bool {
+        self.producer.as_ref().is_ok_and(Option::is_some)
+    }
+
+    /// Transfer the separately selected process entry to the declaration roster before requesting the evaluator.
+    pub(crate) fn take_integer_entry(&mut self) -> Option<IntegerEntry> {
+        self.integer_entry.take()
+    }
+
+    /// Declare the entry setup and exact float ingress in their frame order, before any body is opened.
+    pub(crate) fn prologue_externals(&self, module: &BodyIrModule, file: &str) -> Vec<ExternalFunction> {
+        let mut externals = Vec::new();
+        if self.program_entry {
+            externals.push(FrameRuntimeCall::InitializeInvocation.declare(&self.span));
+        }
+        if let Some(external) = self
+            .module_initializer
+            .as_ref()
+            .and_then(|call| call.external(&self.span))
+        {
+            externals.push(external);
+        }
+        if self.program_entry {
+            externals.push(FrameRuntimeCall::InitializePanicHook.declare(&self.span));
+        }
+        if self.parameters.iter().any(|parameter| parameter.ty == PlanType::F32) {
+            externals.push(FrameRuntimeCall::ValidateFloat.declare(&self.span));
+        }
+        if self.program_entry
+            && !self.is_async
+            && !self.has_generator_constructor()
+            && !module.entrypoint_effects.is_empty()
+        {
+            for effect in &module.entrypoint_effects {
+                let EntrypointEffect::PrintText { span, .. } = effect;
+                let span = indexed_location(&self.line_starts, span, file);
+                externals.push(FrameRuntimeCall::ConcatText.declare(&span));
+                externals.push(FrameRuntimeCall::PrintLine.declare(&span));
+            }
+        }
+        externals
+    }
+
+    /// Lend the declared native storage order, including callable bindings that settle when their site runs.
+    pub(crate) fn local_types(&self) -> Option<impl Iterator<Item = &PlanType>> {
+        let storage = self.locals.as_ref()?;
+        let (output, authored) = storage.types.split_first()?;
+        let yield_type = self
+            .producer
+            .as_ref()
+            .ok()?
+            .as_ref()
+            .map(|producer| &producer.yield_parameter.ty);
+        let authored = authored
+            .iter()
+            .enumerate()
+            .map(|(position, ty)| storage.final_carriers.get(&(position + 1)).unwrap_or(ty));
+        Some(std::iter::once(output).chain(yield_type).chain(authored))
+    }
+
+    /// Lend the checked location shared by a native frame and the storage it initializes.
+    pub(crate) fn span(&self) -> &SourceSpan {
+        &self.span
+    }
+
+    /// Lend the checked evaluator ABI, including the native symbol used by an entry wrapper.
+    pub(crate) fn async_evaluator(&self) -> Option<AsyncEvaluator<'_>> {
+        if !self.is_async {
+            return None;
+        }
+        let producer = self.producer.as_ref().ok()?.as_ref();
+        Some(AsyncEvaluator {
+            name: producer.map_or(&self.selected_name, |producer| &producer.name),
+            implicit_yield: producer.map(|producer| &producer.yield_parameter),
+            parameters: &self.parameters,
+            output: &self.return_type,
+            span: &self.span,
+        })
+    }
+}
+
+/// Determine an ordinary or instantiated frame's ABI from the checked callable facts and shared layouts.
+/// A generator producer's executable return slot is unit, independently of the declared generator type.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_frame_declaration(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    body: &Body,
+    unions: &[IncanType],
+    starts: Arc<[i64]>,
+    file: &str,
+    intrinsics: &[EnumDeclaration],
+    type_arguments: &[IncanType],
+    role: DecoratorFrame,
+    generator: bool,
+) -> Result<FrameDeclaration, crate::method_refusals::FrameRefusal> {
     let constructors: &ConstructorIndex = &program.constructors;
     let nominals = &module.nominal_declarations;
     let enums = &module.enum_declarations;
-    let span = location(&body.span, source, file);
+    let span = indexed_location(&starts, &body.span, file);
     let selected_name = frame_name(evaluator_name(module, body), role);
-    record_lowering(program.observe_work, body, &selected_name, type_arguments, file);
     let (cached_decorator, initializing_decorator) = frame_decorator_role(module, body, role)?;
     validate_callable_representation(body)?;
     validate_result_requirements(body, nominals, enums)?;
@@ -102,43 +514,146 @@ pub fn lower_function(
         }
     };
     let declared_type = return_representation(body, declared_carrier)?;
-    let return_type = producer_return_type(constructors, module, body, declared_type.clone(), intrinsics)?;
-    validate_entry_signature(module, body, &return_type, intrinsics)?;
-    let parameters = frame_parameters(
-        constructors,
-        module,
+    let (return_type, producer) = if generator {
+        validate_producer_parameters(constructors, module, body, intrinsics)?;
+        (
+            PlanType::Unit,
+            producer_declaration(&selected_name, &declared_type, &span).map(Some),
+        )
+    } else {
+        (declared_type, Ok(None))
+    };
+    let program_entry = is_program_entry(module, body);
+    validate_entry_signature(module, body, &return_type, intrinsics, program_entry)?;
+    let parameters = frame_parameters_at(constructors, module, body, &starts, file, intrinsics, generator)?;
+    let integer_entry = (program_entry && return_type == PlanType::Int)
+        .then(|| IntegerEntry::new(function_name(module, body), selected_name.clone(), span.clone()));
+    let module_identity = body_module_identity(body);
+    let module_initializer = if enters_module_initialization(body) {
+        module_identity
+            .as_ref()
+            .ok()
+            .and_then(|owner| program.initializers.entry(owner))
+            .cloned()
+    } else {
+        None
+    };
+    let signature_loans = prepare_signature_loans(
         body,
-        source,
-        file,
+        program,
+        module,
+        unions,
         intrinsics,
-        body.is_generator(),
-    )?;
-    // 2. Initialize storage and lower the checked executable body.
-    let start = FrameStart {
-        parameters: &parameters,
-        return_type: return_type.clone(),
+        file,
+        type_arguments,
+        (&return_type, parameters.len()),
+    );
+    Ok(FrameDeclaration {
+        line_starts: starts,
+        module_identity,
+        module_initializer,
+        parameters,
+        return_type,
+        producer,
         selected_name,
         cached_decorator,
         initializing_decorator,
-        span: span.clone(),
+        span,
+        is_async: body.is_async,
+        program_entry,
+        integer_entry,
+        attributes: native_attributes(body),
+        retained_result_source: retained_result_source(body),
+        signature_loans,
+        locals: None,
+        authored_storage: None,
+        text_loops: None,
+        native_effects: Vec::new(),
+        rust_items: Vec::new(),
+        required_callables: Vec::new(),
+        helpers: Vec::new(),
+    })
+}
+
+/// Declare the producer from the checked result carrier, before opening its lexical frame.
+fn producer_declaration(
+    name: &str,
+    declared_type: &PlanType,
+    span: &SourceSpan,
+) -> Result<ProducerDeclaration, String> {
+    let (leaf, depth) = generator_shape(declared_type).ok_or("unsupported Body IR generator return type")?;
+    Ok(ProducerDeclaration {
+        name: producer_name(name),
+        yield_parameter: Parameter {
+            name: "__incan_yield".into(),
+            ty: PlanType::GeneratorYield(leaf, depth),
+            span: span.clone(),
+        },
+    })
+}
+
+/// Emit one checked body against its prepared ABI. Source-order lowering still settles its helper and instance
+/// requests, and signature loan checks retain their original refusal precedence.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_frame_body(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    body: &Body,
+    unions: &[IncanType],
+    file: &str,
+    intrinsics: &[EnumDeclaration],
+    type_arguments: &[IncanType],
+    callable_defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
+    declaration: FrameDeclaration,
+) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
+    let FrameDeclaration {
+        line_starts,
+        module_identity,
+        module_initializer,
+        parameters,
+        return_type,
+        producer,
+        selected_name,
+        cached_decorator,
+        initializing_decorator,
+        span,
+        is_async,
+        program_entry,
+        integer_entry,
+        attributes,
+        retained_result_source,
+        signature_loans,
+        locals,
+        authored_storage,
+        text_loops,
+        native_effects: _,
+        rust_items: _,
+        required_callables: _,
+        helpers: _,
+    } = declaration;
+    // ---- Executable locals and blocks ----
+    record_lowering(program.observe_work, body, &selected_name, type_arguments, file);
+    let generator = !matches!(&producer, Ok(None));
+    let start = FrameStart {
+        line_starts,
+        module_identity,
+        parameters: &parameters,
+        return_type: &return_type,
+        generator,
+        selected_name,
+        cached_decorator,
+        initializing_decorator,
+        locals,
+        authored_storage,
+        text_loops,
     };
-    let mut builder = body_builder(
-        module,
-        program,
-        body,
-        unions,
-        source,
-        file,
-        intrinsics,
-        type_arguments,
-        start,
-    )?;
+    let mut builder = body_builder(module, program, body, unions, file, intrinsics, type_arguments, start)?;
     builder.forwarded_callable_defaults = callable_defaults
         .iter()
         .map(|authority| (body.params[authority.slot].local, authority.source.clone()))
         .collect();
     if let Some(access) = direct_view_access(body) {
-        if body.is_generator() {
+        if generator {
             return Err("unsupported Body IR returned view in a generator frame".into());
         }
         // A carried view's carrier is an ordinary owned result whose carrying payload already holds the borrow.
@@ -148,45 +663,41 @@ pub fn lower_function(
         builder.carries_view =
             view.access != IncanInputAccess::Owned && (view.carried.is_some() || !view.component.is_empty());
     }
-    initialize_body_frame(module, body, &mut builder, &parameters, &declared_type, &span)?;
+    // Keep storage and direct-view refusals ahead of the producer's shape refusal.
+    let producer = producer?;
+    initialize_body_frame(
+        module,
+        body,
+        &mut builder,
+        &parameters,
+        producer.as_ref(),
+        (module_initializer, program_entry),
+        &span,
+    )?;
     lower_frame_block(module, &mut builder, body)?;
     finish_body_frame(&mut builder, &return_type, &span)?;
-    // A reached stored reconstruction can introduce nested result carriers in its checked codec calls.
-    intrinsics.extend(builder.intrinsics.drain(intrinsics.len()..));
-
-    // 3. Retain the completed frame and any producer or program entry wrappers.
+    // ---- Completed frame and entry wrappers ----
     crate::callable_optionals::retain_optional_adapters(module, &mut builder)?;
     let mut function = Function::new(
-        builder.name.clone(),
+        std::mem::take(&mut builder.name),
         parameters,
-        return_type.clone(),
+        return_type,
         std::mem::take(&mut builder.locals),
         std::mem::take(&mut builder.blocks),
         span,
     );
-    function.is_async = body.is_async;
-    function.attributes = native_attributes(body);
-    function.retained_result_source = retained_result_source(body);
-    attach_signature_loans(
-        &mut function,
-        body,
-        program,
-        module,
-        unions,
-        intrinsics,
-        file,
-        type_arguments,
-    )?;
-    if body.is_generator() {
-        let Some((leaf, depth)) = generator_shape(&declared_type) else {
-            return Err("unsupported Body IR generator return type".into());
-        };
-        producer_frame(&mut function, builder.generator_handle, &leaf, depth);
-        function.name = producer_name(&function.name);
+    function.is_async = is_async;
+    function.attributes = attributes;
+    function.retained_result_source = retained_result_source;
+    let loans = signature_loans?;
+    function.signature_lifetimes = loans.lifetimes;
+    function.generic_loans = loans.generic;
+    if let Some(producer) = producer {
+        producer_frame(&mut function, builder.generator_handle, producer.yield_parameter);
+        function.name = producer.name;
     }
-    if is_program_entry(module, body) && return_type == PlanType::Int {
-        let entry = integer_entry(&function, function_name(module, body));
-        builder.synthesized.push(entry);
+    if let Some(entry) = integer_entry {
+        builder.synthesized.push(entry.lower());
     }
     Ok((function, builder.externals, builder.instances, builder.synthesized))
 }
@@ -213,57 +724,56 @@ fn finish_body_frame(
     Ok(())
 }
 
-/// Attach the checked return loan and resolve any linked nominal loans against this concrete frame's carriers.
-#[allow(clippy::too_many_arguments)]
-fn attach_signature_loans(
-    function: &mut Function,
+/// Resolve checked return and nominal loans before body demand. Preserve the refusal until body emission finishes.
+fn prepare_signature_loans(
     body: &Body,
     program: &ProgramContext,
     module: &BodyIrModule,
     unions: &[IncanType],
-    intrinsics: &mut Vec<EnumDeclaration>,
+    intrinsics: &[EnumDeclaration],
     file: &str,
     type_arguments: &[IncanType],
-) -> Result<(), crate::method_refusals::FrameRefusal> {
-    if matches!(function.return_type, PlanType::BorrowingClosure(_)) {
+    (result, parameter_count): (&PlanType, usize),
+) -> Result<FrameSignatureLoans, String> {
+    let mut loans = FrameSignatureLoans::default();
+    if matches!(result, PlanType::BorrowingClosure(_)) {
         let source = crate::generic_callables::borrowed_callable_return_slot(body)
+            .filter(|&source| source < parameter_count)
             .ok_or("borrowed callable result has no exact captured parameter")?;
-        function.signature_lifetimes = vec![Vec::new(); function.parameters.len() + 1];
-        function.signature_lifetimes[source].push("callable".into());
-        function.signature_lifetimes[function.parameters.len()].push("callable".into());
+        loans.lifetimes = vec![Vec::new(); parameter_count + 1];
+        loans.lifetimes[source].push("callable".into());
+        loans.lifetimes[parameter_count].push("callable".into());
     }
-    // A returned view's result shares its source parameter's loan; instances recompute the same relation.
     if let Some(view) = body.explicit_result_dependency()
         && view.access != IncanInputAccess::Owned
     {
-        function.signature_lifetimes = signature_lifetimes(body, type_arguments)?;
+        loans.lifetimes = signature_lifetimes(body, type_arguments)?;
     }
     if let Some(key) = NominalSignatureKey::for_body(body)
         && let Some(signature) = program.nominal_signatures.get(&key)
     {
         if !signature.lifetimes.is_empty() {
-            function.signature_lifetimes.clone_from(&signature.lifetimes);
+            loans.lifetimes.clone_from(&signature.lifetimes);
         }
         if !signature.linked.is_empty() {
-            function.generic_loans =
-                crate::signature_lifetimes::plan_signature_loans(signature.linked.iter(), |slot| {
-                    let binding = body
-                        .nominal_instantiation
-                        .get(slot)
-                        .ok_or("missing nominal signature argument")?;
-                    native_source_type(
-                        &program.constructors,
-                        &module.nominal_declarations,
-                        &module.enum_declarations,
-                        unions,
-                        &binding.argument,
-                        intrinsics,
-                        file,
-                    )
-                })?;
+            loans.generic = crate::signature_lifetimes::plan_signature_loans(signature.linked.iter(), |slot| {
+                let binding = body
+                    .nominal_instantiation
+                    .get(slot)
+                    .ok_or("missing nominal signature argument")?;
+                native_source_type(
+                    &program.constructors,
+                    &module.nominal_declarations,
+                    &module.enum_declarations,
+                    unions,
+                    &binding.argument,
+                    intrinsics,
+                    file,
+                )
+            })?;
         }
     }
-    Ok(())
+    Ok(loans)
 }
 
 /// Keep the innermost refusing statement's original offset through the native-frame boundary.
@@ -286,8 +796,9 @@ fn validate_entry_signature(
     body: &Body,
     return_type: &PlanType,
     intrinsics: &[EnumDeclaration],
+    program_entry: bool,
 ) -> Result<(), String> {
-    if is_program_entry(module, body) && *return_type != PlanType::Unit {
+    if program_entry && *return_type != PlanType::Unit {
         if (body.is_async || *return_type != PlanType::Int) && !entry_result(module, return_type, intrinsics) {
             return Err("unsupported Body IR non-unit native main".into());
         }
@@ -295,7 +806,7 @@ fn validate_entry_signature(
             return Err("unsupported Body IR non-unit native main parameters".into());
         }
     }
-    if body.is_async && is_program_entry(module, body) && !body.params.is_empty() {
+    if body.is_async && program_entry && !body.params.is_empty() {
         return Err("unsupported Body IR async entry signature".into());
     }
     Ok(())
@@ -342,7 +853,6 @@ fn body_builder(
     program: &ProgramContext,
     body: &Body,
     unions: &[IncanType],
-    source: &str,
     file: &str,
     intrinsics: &[EnumDeclaration],
     type_arguments: &[IncanType],
@@ -364,17 +874,42 @@ fn body_builder(
     let mut selected_unions = unions.to_vec();
     retain_body_unions(&mut selected_unions, &program.union_types, body);
     let (scoped_locals, scope_parents) = frame_scopes(body);
-    let locals = frame_locals(
-        &program.constructors,
-        module,
-        body,
-        &start.return_type,
-        &start.span,
-        source,
-        file,
-        intrinsics,
-    )?;
-    let module_identity = body_module_identity(body)?;
+    let place_local = |ty, span: &HirSourceSpan| Local {
+        ty,
+        span: indexed_location(&start.line_starts, span, file),
+    };
+    let mut text_loops = start.text_loops;
+    let (locals, iteration_locals) = if let Some(CheckedFrameLocals { types, iteration, .. }) = start.locals {
+        let spans = std::iter::once(&body.span).chain(body.locals.iter().map(|local| &local.span));
+        (
+            types
+                .into_iter()
+                .zip(spans)
+                .map(|(ty, span)| place_local(ty, span))
+                .collect(),
+            iteration,
+        )
+    } else {
+        let storage = start
+            .authored_storage
+            .unwrap_or_else(|| FrameStorageProjection::for_body(body));
+        let locals = frame_local_storage(
+            &program.constructors,
+            module,
+            body,
+            start.return_type,
+            file,
+            intrinsics,
+            start.generator,
+            &storage,
+            place_local,
+        )?;
+        if text_loops.is_none() {
+            text_loops = storage.text_loops;
+        }
+        (locals, storage.polls)
+    };
+    let module_identity = start.module_identity?;
     let reference_values = reference_value_storage(body, &names, &bindings)?;
     let callable_name_dynamic_profile = callable_name_profile(module, &module_identity)?;
     Ok(Builder {
@@ -383,15 +918,15 @@ fn body_builder(
         parameter_count: plan_index(start.parameters.len()),
         blocks: Vec::new(),
         current: 0,
-        source: source.to_string(),
         file: file.to_string(),
-        line_starts: line_starts(source),
+        line_starts: Some(start.line_starts),
         refusal_span: None,
         module_identity,
         callable_identity: body.canonical.clone(),
         loops: Vec::new(),
         loop_owners: Vec::new(),
         text_positions: Vec::new(),
+        checked_text_loops: text_loops,
         in_unsafe_region: false,
         externals: Vec::new(),
         owned: Vec::new(),
@@ -420,10 +955,12 @@ fn body_builder(
         function_pointer_locals: function_pointer_storage(body),
         name: start.selected_name,
         synthesized: Vec::new(),
+        helper_sites: Vec::new(),
+        guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,
         anchor: None,
-        iteration_locals: list_iterator_locals(&body.block),
+        iteration_locals,
         step_bindings: Vec::new(),
         step_clauses: Vec::new(),
         scoped_locals,
@@ -452,19 +989,15 @@ fn initialize_body_frame(
     body: &Body,
     builder: &mut Builder,
     parameters: &[Parameter],
-    declared_type: &PlanType,
+    producer: Option<&ProducerDeclaration>,
+    (module_initializer, program_entry): (Option<Arc<ModuleInitializationCall>>, bool),
     span: &SourceSpan,
 ) -> Result<(), String> {
     builder.new_block(span);
-    if body.is_generator() {
-        match generator_shape(declared_type) {
-            Some((leaf, depth)) => {
-                let handle = temporary(builder, PlanType::GeneratorYield(leaf, depth), span);
-                builder.generator_handle = handle.local;
-                builder.owned.push(handle.local);
-            }
-            None => return Err("unsupported Body IR generator return type".into()),
-        }
+    if let Some(producer) = producer {
+        let handle = temporary(builder, producer.yield_parameter.ty.clone(), span);
+        builder.generator_handle = handle.local;
+        builder.owned.push(handle.local);
     }
     for (index, parameter) in parameters.iter().enumerate() {
         let ty = &parameter.ty;
@@ -477,41 +1010,28 @@ fn initialize_body_frame(
             builder.owned.push(plan_index(index) + 1);
         }
     }
-    let entry = is_program_entry(module, body);
-    if entry {
+    if program_entry {
         let initialized = temporary(builder, PlanType::Unit, span);
-        external_call(
-            builder,
-            "incan_native_runtime::initialize_invocation",
-            Vec::new(),
-            PlanType::Unit,
-            Vec::new(),
-            initialized,
-            span,
-        );
+        FrameRuntimeCall::InitializeInvocation.emit(builder, Vec::new(), initialized, span);
     }
     // Computed statics initialize on module entry (RFC 052), before a program entry installs the panic hook.
-    if enters_module_initialization(body) {
-        initialize_module_statics(builder, &body_module_identity(body)?, span);
+    if let Some(initializer) = module_initializer {
+        initializer.emit(builder, span);
     }
     // Only the checked program entry requests panic initialization; other functions named main remain ordinary calls.
-    if entry {
+    if program_entry {
         let initialized = temporary(builder, PlanType::Unit, span);
-        external_call(
-            builder,
-            "incan_native_runtime::initialize_panic_hook",
-            Vec::new(),
-            PlanType::Unit,
-            Vec::new(),
-            initialized,
-            span,
-        );
+        FrameRuntimeCall::InitializePanicHook.emit(builder, Vec::new(), initialized, span);
     }
-    for index in 0..parameters.len() {
-        validate_exact_float(builder, &plan_place(plan_index(index) + 1, span), span);
+    for (index, parameter) in parameters.iter().enumerate() {
+        if parameter.ty == PlanType::F32 {
+            let input = plan_place(plan_index(index) + 1, span);
+            let operand = read_place(input.clone(), false, span);
+            FrameRuntimeCall::ValidateFloat.emit(builder, vec![operand], input, span);
+        }
     }
-    if entry {
-        if !module.entrypoint_effects.is_empty() && (body.is_async || body.is_generator()) {
+    if program_entry {
+        if !module.entrypoint_effects.is_empty() && (body.is_async || producer.is_some()) {
             return Err("unsupported Body IR producer entrypoint setup effects".into());
         }
         lower_entrypoint_effects(module, builder);
@@ -529,29 +1049,17 @@ fn lower_entrypoint_effects(module: &BodyIrModule, builder: &mut Builder) {
         let span = builder_location(builder, source_span);
         let value = owned_literal(builder, text, &span);
         let output = temporary(builder, PlanType::Unit, &span);
-        external_call(
-            builder,
-            "incan_native_runtime::println_text",
-            vec![PlanType::String],
-            PlanType::Unit,
-            vec![read_place(value, true, &span)],
-            output,
-            &span,
-        );
+        FrameRuntimeCall::PrintLine.emit(builder, vec![read_place(value, true, &span)], output, &span);
     }
 }
 
-/// A generator producer returns unit and holds only owned parameters; ordinary functions retain their declared result.
-fn producer_return_type(
+/// Generator producer frames own the captured parameters that their constructor transfers into them.
+fn validate_producer_parameters(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
     body: &Body,
-    declared: PlanType,
     intrinsics: &[EnumDeclaration],
-) -> Result<PlanType, String> {
-    if !body.is_generator() {
-        return Ok(declared);
-    }
+) -> Result<(), String> {
     for parameter in &body.params {
         let capture = frame_type(
             constructors,
@@ -561,7 +1069,7 @@ fn producer_return_type(
             intrinsics,
             "",
         )?;
-        if stored_parameter_type(body, parameter, capture.clone())? != capture {
+        if stored_parameter_type_for_frame(body, parameter, capture.clone(), true)? != capture {
             return Err(format!(
                 "unsupported Body IR borrowed generator parameter in {}",
                 body.name
@@ -571,7 +1079,7 @@ fn producer_return_type(
             return Err("unsupported Body IR borrowed generator receiver".into());
         }
     }
-    Ok(PlanType::Unit)
+    Ok(())
 }
 
 /// Retain the checked reference-value slots after ordinary type substitution. Receiver origins and borrowed
@@ -607,207 +1115,4 @@ fn frame_scopes(body: &Body) -> (Vec<(i64, i64)>, Vec<(i64, i64)>) {
         })
         .collect();
     (scoped_locals, scope_parents)
-}
-
-/// The frame's locals: the return slot first, then Body IR's locals in `LocalId` order.
-#[allow(clippy::too_many_arguments)]
-fn frame_locals(
-    constructors: &ConstructorIndex,
-    module: &BodyIrModule,
-    body: &Body,
-    return_type: &PlanType,
-    span: &SourceSpan,
-    source: &str,
-    file: &str,
-    intrinsics: &[EnumDeclaration],
-) -> Result<Vec<Local>, String> {
-    let iterators = list_iterator_locals(&body.block);
-    let taking = taking_iterator_locals(&body.block);
-    let pairs = pair_generator_locals(body);
-    let starts = line_starts(source);
-    let mut locals = vec![Local {
-        ty: return_type.clone(),
-        span: span.clone(),
-    }];
-    // Borrow each local and parameter: every frame types every local, so copied declarations cost per frame.
-    for local in &body.locals {
-        if local.id.index() + 1 != locals.len() {
-            return Err("Body IR local order disagrees with LocalId".into());
-        }
-        let index = i64::from(local.id.0) + 1;
-        let checked = match future_type(constructors, module, &local.ty, intrinsics)? {
-            Some(carrier) => carrier,
-            None => body_frame_type(
-                constructors,
-                &module.nominal_declarations,
-                &module.enum_declarations,
-                body,
-                local,
-                intrinsics,
-                file,
-            )?,
-        };
-        let mut ty = local_representation(body, local.id.index(), checked);
-        for parameter in &body.params {
-            if parameter.local == local.id
-                && parameter.input_access != IncanInputAccess::Inferred
-                && (taking.contains(&index) || iterators.contains(&index) || pairs.contains(&index))
-            {
-                return Err("unsupported Body IR explicit input iteration storage".into());
-            }
-        }
-        if pairs.contains(&index) {
-            ty = pair_generator_type(ty);
-        }
-        if taking.contains(&index) {
-            // A checked move preserves an admitted generator or zip carrier's existing ownership. Only an owned list
-            // needs the consuming list cursor representation; borrowed or unsupported carriers cannot supply it.
-            ty = match ty {
-                PlanType::List(leaf, depth) => PlanType::ListIntoIter(leaf, depth),
-                PlanType::Generator(..) | PlanType::ZipIterator(..) => ty,
-                _ => return Err("unsupported Body IR consuming iteration outside an owned list".into()),
-            };
-        } else if iterators.contains(&index) {
-            ty = iterator_storage(ty)?;
-        }
-        for parameter in &body.params {
-            if parameter.local == local.id {
-                let represented = parameter_representation(body, local.id.index(), ty)?;
-                ty = stored_parameter_type(body, parameter, represented)?;
-            }
-        }
-        locals.push(Local {
-            ty,
-            span: indexed_location(&starts, &local.span, file),
-        });
-    }
-    Ok(locals)
-}
-
-/// A builtin cursor keeps a copyable frozen handle, a zip or generator poll reference, or a list view.
-fn iterator_storage(ty: PlanType) -> Result<PlanType, String> {
-    if let PlanType::FrozenCollectionRef(name, arguments) = ty {
-        return Ok(PlanType::FrozenCollection(name, arguments));
-    }
-    let ty = zip_shape(&ty).map_or(ty, |(left, right)| PlanType::ZipIteratorMutRef(left, right));
-    match generator_shape(&ty) {
-        Some((leaf, depth)) => Ok(PlanType::GeneratorMutRef(leaf, depth)),
-        None => Ok(list_parameter_type(&ty, false)),
-    }
-}
-
-/// Resolve a frame local, retaining its location and Body IR's own unsupported-construct explanation on failure.
-fn body_frame_type(
-    constructors: &ConstructorIndex,
-    nominals: &[NominalDeclaration],
-    enums: &[SourceEnumDeclaration],
-    body: &Body,
-    local: &LocalDecl,
-    intrinsics: &[EnumDeclaration],
-    file: &str,
-) -> Result<PlanType, String> {
-    match frame_type(constructors, nominals, enums, local, intrinsics, file) {
-        Ok(ty) => Ok(ty),
-        Err(reason) => {
-            let mut context = format!("{reason} in {} frame local {} in {file}", body.name, local.id.index());
-            if let Some(gap) = body.first_representation_gap() {
-                context = format!("{context}; unsupported source construct: {gap}");
-            }
-            Err(format!(
-                "{context} at source bytes {}..{}",
-                local.span.start, local.span.end
-            ))
-        }
-    }
-}
-
-/// Read a declared frame slot's checked representation for its definition and generated runtime forwarders.
-pub fn frame_parameter_type(
-    constructors: &ConstructorIndex,
-    nominals: &[NominalDeclaration],
-    enums: &[SourceEnumDeclaration],
-    body: &Body,
-    parameter: &CallableParam,
-    intrinsics: &[EnumDeclaration],
-    file: &str,
-) -> Result<PlanType, String> {
-    frame_parameter_type_for_frame(
-        constructors,
-        nominals,
-        enums,
-        body,
-        parameter,
-        intrinsics,
-        file,
-        body.is_generator(),
-    )
-}
-
-/// Convert an exact checked parameter using the deferred flag of its selected callable.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn frame_parameter_type_for_frame(
-    constructors: &ConstructorIndex,
-    nominals: &[NominalDeclaration],
-    enums: &[SourceEnumDeclaration],
-    body: &Body,
-    parameter: &CallableParam,
-    intrinsics: &[EnumDeclaration],
-    file: &str,
-    generator: bool,
-) -> Result<PlanType, String> {
-    let local = &body.locals[parameter.local.index()];
-    let ty = parameter_representation(
-        body,
-        parameter.local.index(),
-        body_frame_type(constructors, nominals, enums, body, local, intrinsics, file)?,
-    )?;
-    if parameter.input_access == IncanInputAccess::Inferred && parameter.mutable && lacks_exclusive_parameter(&ty) {
-        return Err("unsupported Body IR mutable tuple or iterator parameter".into());
-    }
-    if parameter.input_access == IncanInputAccess::Inferred && ty == PlanType::FrozenStr && parameter.mutable {
-        return Err("unsupported Body IR mutable FrozenStr parameter: mutable scalar parameter representation".into());
-    }
-    crate::call_arguments::stored_parameter_type_for_frame(body, parameter, ty, generator)
-}
-
-/// Build declaration-ordered parameters from their checked frame storage and source locations.
-pub fn frame_parameters(
-    constructors: &ConstructorIndex,
-    module: &BodyIrModule,
-    body: &Body,
-    source: &str,
-    file: &str,
-    intrinsics: &[EnumDeclaration],
-    generator: bool,
-) -> Result<Vec<Parameter>, String> {
-    let mut parameters: Vec<Parameter> = Vec::new();
-    let starts = line_starts(source);
-    let nominals = &module.nominal_declarations;
-    let enums = &module.enum_declarations;
-    for parameter in &body.params {
-        let ty = frame_parameter_type_for_frame(
-            constructors,
-            nominals,
-            enums,
-            body,
-            parameter,
-            intrinsics,
-            file,
-            generator,
-        )?;
-        if parameter.local.index() != parameters.len() {
-            return Err("Body IR parameter order disagrees with scalar frame".into());
-        }
-        let name = if parameter.name == "self" {
-            "__incan_self".to_string()
-        } else {
-            parameter.name.clone()
-        };
-        parameters.push(Parameter {
-            name,
-            ty,
-            span: indexed_location(&starts, &parameter.span, file),
-        });
-    }
-    Ok(parameters)
 }

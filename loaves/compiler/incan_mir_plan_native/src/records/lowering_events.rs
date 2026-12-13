@@ -140,7 +140,7 @@ static PLACEMENT_SHAPE: Shape = Shape {
 static PLACEMENT_SCHEMA: Schema = Schema::new(&[&PLACEMENT_SHAPE]);
 
 /// A named ordinal's position in the current model, enum or static cell table.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct EventReference {
     pub kind: String,
     pub index: i64,
@@ -148,7 +148,7 @@ pub struct EventReference {
 }
 
 /// A Body IR node's current source coordinates.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct EventPosition {
     pub line: i64,
     pub column: i64,
@@ -195,14 +195,14 @@ pub struct AdmittedDefinition {
 }
 
 /// Current Body IR node coordinates for an admitted scalar in a physically edited file.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AdmittedPlacement {
     pub key: String,
     pub positions: Vec<EventPosition>,
 }
 
 /// A restored function's identity and native declaration positions in this request.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AdmittedFunction {
     pub function: String,
     pub identity: String,
@@ -211,7 +211,7 @@ pub struct AdmittedFunction {
 }
 
 /// Actual restored functions of a named module, including whether every ordinary body was restored.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AdmittedModule {
     pub module: String,
     pub complete: bool,
@@ -407,7 +407,7 @@ fn validate_event_role(role: &str, demand: &str) -> Result<(), String> {
 }
 
 /// Read an authenticated positioned event's native fingerprint while its product bytes remain in the parent page.
-pub(crate) fn projected_definition(
+pub fn projected_definition(
     view: &MappedView,
     module: &str,
     function: &str,

@@ -43,45 +43,53 @@ pub fn borrow_array_slice(
     if mutable && *fact != OwnershipFact::MutBorrow {
         return Err("unsupported Body IR native array slice without exclusive authority".into());
     }
-    let (parameter, result, method, operation) = if mutable {
-        (
-            PlanType::NativeArrayMutRef(items.clone(), count),
-            PlanType::SliceMutRef(elements.to_vec()),
-            "core::convert::AsMut::as_mut",
-            RvalueKind::MutBorrow(owner),
-        )
+    let declaration = array_slice_declaration(&items, count, mutable, span);
+    let operation = if mutable {
+        RvalueKind::MutBorrow(owner)
     } else {
-        (
-            PlanType::NativeArrayRef(items.clone(), count),
-            PlanType::SliceRef(elements.to_vec()),
-            "core::convert::AsRef::as_ref",
-            RvalueKind::Borrow(owner),
-        )
+        RvalueKind::Borrow(owner)
     };
     let mut reference = read_place(source.clone(), false, span);
     if !already_shared {
-        let borrowed = temporary(builder, parameter.clone(), span);
+        let borrowed = temporary(builder, declaration.parameters[0].clone(), span);
         builder.emit(plan_assign(borrowed.clone(), operation, span));
         reference = read_place(borrowed, mutable, span);
     }
-    let output = temporary(builder, result.clone(), span);
-    let arguments = vec![
-        PlanType::NativeArray(items, count),
-        PlanType::NativeSlice(elements.to_vec()),
-    ];
-    builder.externals.push(ExternalFunction {
-        path: method.to_owned(),
-        type_arguments: arguments.clone(),
+    let output = temporary(builder, declaration.return_type.clone(), span);
+    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
+    builder.externals.push(declaration);
+    terminate_call(builder, callee, vec![reference], output.clone(), span);
+    Ok(Some(read_place(output, mutable, span)))
+}
+
+/// Declare the exact native array view after element layout and exclusive authority have been checked.
+pub(crate) fn array_slice_declaration(
+    items: &[PlanType],
+    count: i64,
+    mutable: bool,
+    span: &SourceSpan,
+) -> ExternalFunction {
+    let (path, parameter, result) = if mutable {
+        (
+            "core::convert::AsMut::as_mut",
+            PlanType::NativeArrayMutRef(items.to_vec(), count),
+            PlanType::SliceMutRef(items.to_vec()),
+        )
+    } else {
+        (
+            "core::convert::AsRef::as_ref",
+            PlanType::NativeArrayRef(items.to_vec(), count),
+            PlanType::SliceRef(items.to_vec()),
+        )
+    };
+    ExternalFunction {
+        path: path.to_owned(),
+        type_arguments: vec![
+            PlanType::NativeArray(items.to_vec(), count),
+            PlanType::NativeSlice(items.to_vec()),
+        ],
         parameters: vec![parameter],
         return_type: result,
         span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(method.to_owned(), arguments),
-        vec![reference],
-        output.clone(),
-        span,
-    );
-    Ok(Some(read_place(output, mutable, span)))
+    }
 }

@@ -160,12 +160,26 @@ fn owned_source(
     Ok(read_place(output, true, span))
 }
 
-/// Read the item type the source generator yields to each step.
-pub fn source_item(builder: &Builder, source: &Operand) -> Result<PlanType, String> {
-    match generator_shape(&value_type(builder, source)?) {
-        Some((leaf, depth)) => Ok(generator_element(&leaf, depth)),
-        None => Err("invalid native generator expression source".into()),
+/// A compiled step value and the checked ABI that selects its exact native chain.
+pub(crate) struct GeneratorStepInput {
+    pub(crate) item: PlanType,
+    pub(crate) captures: bool,
+    pub(crate) operand: Operand,
+}
+
+/// Read the first or later clause's checked item storage, and verify that the source can supply it.
+pub(crate) fn checked_step_item(builder: &Builder, binding: i64, source: &Operand) -> Result<PlanType, String> {
+    let checked = builder
+        .locals
+        .get(table_position(binding + 1 + builder.local_offset))
+        .ok_or("unsupported Body IR generator expression item binding")?;
+    let Some((leaf, depth)) = generator_shape(&value_type(builder, source)?) else {
+        return Err("invalid native generator expression source".into());
+    };
+    if checked.ty != generator_element(&leaf, depth) {
+        return Err("unsupported Body IR generator expression item binding".into());
     }
+    Ok(checked.ty.clone())
 }
 
 /// Name the runtime chain family for a first-source item the step takes by value.
@@ -235,27 +249,32 @@ pub fn step_pointer(builder: &mut Builder, step: &str, signature: Vec<PlanType>,
 /// holding captures in its boxed environment, goes through the chain that takes any callable of the item. A tuple or
 /// owned list item's step goes through the callable chain generic over the item, preserving a boxed environment's
 /// exact by-value signature as well as a capture-free function pointer.
-pub fn construct_chain(
+pub(crate) fn construct_chain(
     builder: &mut Builder,
     source: Operand,
-    step: Operand,
+    step: GeneratorStepInput,
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let item = source_item(builder, &source)?;
+    let GeneratorStepInput {
+        item,
+        captures,
+        operand: step,
+    } = step;
     let family = item_family(&item)?;
     let result = builder.locals[table_position(output.local)].ty.clone();
-    let callable = value_type(builder, &step)?;
     let source_type = value_type(builder, &source)?;
     let Some((leaf, depth)) = generator_shape(&result) else {
         return Err("unsupported Body IR generator expression type".into());
     };
     let element = generator_element(&leaf, depth);
     let signature = vec![item.clone(), result.clone()];
+    let callable = if captures {
+        PlanType::Closure(signature)
+    } else {
+        PlanType::FunctionPointer(signature)
+    };
     if family == "item" {
-        if callable != PlanType::FunctionPointer(signature.clone()) && callable != PlanType::Closure(signature) {
-            return Err("invalid Body IR compound generator step signature".into());
-        }
         let types = vec![item, element, callable.clone()];
         let path = "incan_native_runtime::item_callable_step_generator";
         return instantiated_chain(
@@ -271,7 +290,7 @@ pub fn construct_chain(
             span,
         );
     }
-    if callable == PlanType::FunctionPointer(signature) && family != "str" {
+    if !captures && family != "str" {
         let name = format!("{family}_step_generator");
         let parameters = vec![source_type, callable];
         generator_runtime_call(

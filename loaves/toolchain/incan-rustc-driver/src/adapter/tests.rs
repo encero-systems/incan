@@ -1,9 +1,9 @@
-//! Tests for the native adapter’s callable, incremental, and code generation contracts.
+//! Native adapter fixtures and supported build profiles.
 
 use super::{
     PrivateOutput, UnitKind, debuginfo, incremental_session, native_incremental, optimization_level, split_debuginfo,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const CALLABLE_LENDING_SOURCE: &str = r#"def twice(callback: Callable[(int) -> bool]) -> bool:
     if callback(3):
@@ -119,11 +119,9 @@ pub def owned(limit: int) -> bool:
 fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std::error::Error>> {
     use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
     use incan_frontend::{lexer, parser, typechecker::TypeChecker};
-    use incan_lang::lang::callables::{MODULE_PATH, NAME};
     use incan_lowering::{PlanAdmissions, SourceInputs, UnitPlanning, unit_plan};
 
-    let module = MODULE_PATH.join(".");
-    let source = format!("from {module} import {NAME}\n\n{CALLABLE_LENDING_SOURCE}");
+    let source = CALLABLE_LENDING_SOURCE;
     let directory = tempfile::tempdir()?;
     let project = directory.path();
     let file = project.join("src/lib.incn");
@@ -132,22 +130,22 @@ fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std:
         project.join("loaf.toml"),
         "[project]\nname = \"callable_lending\"\nversion = \"0.1.0\"\n",
     )?;
-    std::fs::write(&file, &source)?;
-    let tokens = lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+    std::fs::write(&file, source)?;
+    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
-    let (oven, loaves) = super::callable_fixture::inputs(&file)?;
     let mut checker = TypeChecker::new();
-    checker.set_loaves(loaves);
+    checker.set_loaves(super::fixture_prelude::selected()?);
     checker
         .check_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
+    let providers = ProviderOperationCatalog::new();
     let module = build_body_ir_module(
         &program,
         &[],
         checker.type_info(),
         &BodyIrContext {
             modules: ContextModules::default(),
-            provider_operations: &ProviderOperationCatalog::new(),
+            provider_operations: &providers,
             registry_package: None,
             library_package: None,
             include_inline_tests: false,
@@ -155,7 +153,7 @@ fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std:
         },
     );
     let inputs = SourceInputs {
-        sources: vec![source],
+        sources: vec![source.to_owned()],
         files: vec![file.to_string_lossy().into_owned()],
         ..Default::default()
     };
@@ -180,7 +178,25 @@ fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std:
             .any(|external| external.path == "incan_native_runtime::append_list"),
         "missing the native list append"
     );
-    build_callable_fixture(project, &oven)
+    let output = std::process::Command::new(native_fixture_oven()?)
+        .current_dir(project)
+        .arg("build")
+        .arg(&file)
+        .args(["--profile", "release"])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not build callable fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    assert!(
+        project
+            .join("target/incan/loaves/callable_lending/release/libcallable_lending.rlib")
+            .is_file()
+    );
+    Ok(())
 }
 
 /// Identify the caller's owned payload and its copied view in the writable environment constructor.
@@ -372,11 +388,38 @@ fn assert_mixed_callable_drops(
     Ok(())
 }
 
-/// Compile the fixture through Oven so the selected native macro reach is settled before publication.
-fn build_callable_fixture(project: &Path, oven: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let output = std::process::Command::new(oven)
-        .current_dir(project)
-        .args(["build", "--profile", "release"])
+/// Find the toolchain home of this test independently of its Oven executable.
+pub(super) fn native_fixture_home() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let selected_path = |variable| {
+        std::env::var_os(variable)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    };
+    selected_path("INCAN_HOME")
+        .or_else(|| {
+            ["HOME", "USERPROFILE"]
+                .into_iter()
+                .find_map(selected_path)
+                .map(|home| home.join(".incan"))
+        })
+        .ok_or_else(|| "no Incan home for the callable fixture".into())
+}
+
+/// Find the Oven entry that owns the test's selected installed generation.
+pub(super) fn native_fixture_oven() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(engine) = std::env::var_os("OVEN_ENGINE_BINARY").filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(engine).with_file_name("oven"));
+    }
+    Ok(native_fixture_home()?.join("bin/oven"))
+}
+
+/// Use the ordinary unit description to admit derives and runtime libraries for the fixture.
+pub(crate) fn describe_native_fixture(source: &Path, profile: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let oven = native_fixture_oven()?;
+    let output = std::process::Command::new(&oven)
+        .arg("describe-unit")
+        .arg(source)
+        .args(["--unattended", "--profile", profile])
         .output()
         .map_err(|error| format!("cannot run {} for the callable fixture: {error}", oven.display()))?;
     if !output.status.success() {
@@ -386,13 +429,7 @@ fn build_callable_fixture(project: &Path, oven: &Path) -> Result<(), Box<dyn std
         )
         .into());
     }
-    let library = project.join("target/incan/loaves/callable_lending/release/libcallable_lending.rlib");
-    assert!(
-        library.is_file(),
-        "missing callable fixture library at {}",
-        library.display()
-    );
-    Ok(())
+    Ok(output.stdout)
 }
 
 /// Check the actual native carriers and captures before compiling the fixture.
@@ -411,7 +448,19 @@ fn assert_callable_environments(plan: &crate::plan::Plan) -> Result<(), Box<dyn 
             .functions
             .iter()
             .find(|function| function.name.starts_with(&constructor_prefix) && function.name.ends_with("_new"))
-            .ok_or_else(|| format!("missing {owner} lending envelope"))?;
+            .ok_or_else(|| {
+                let names: Vec<_> = plan
+                    .functions
+                    .iter()
+                    .filter_map(|function| {
+                        function
+                            .name
+                            .starts_with("__incan_borrowed_callable_")
+                            .then_some(&function.name)
+                    })
+                    .collect();
+                format!("missing {owner} lending envelope among {names:?}")
+            })?;
         assert!(
             matches!(envelope.return_type, PlanType::LendingClosure(_)),
             "{} has lending carrier {:?}",
@@ -422,7 +471,10 @@ fn assert_callable_environments(plan: &crate::plan::Plan) -> Result<(), Box<dyn 
             return Err(format!("{} has {} captures", envelope.name, envelope.parameters.len()).into());
         };
         assert!(
-            matches!(capture.ty, PlanType::ClosureRef(_) | PlanType::BorrowingClosureRef(_)),
+            match owner {
+                "forward" => matches!(capture.ty, PlanType::ClosureRef(_)),
+                _ => matches!(capture.ty, PlanType::BorrowingClosureRef(_)),
+            },
             "{} capture is {:?}",
             envelope.name,
             capture.ty

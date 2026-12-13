@@ -15,6 +15,7 @@ incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/incan_semantics_core" }
 internal_models_native = { loaf = "internal_models_native", path = "../internal_models_native" }
 internal_models_bindings = { path = "../internal_models_bindings" }
+postcard = { default-features = false, features = ["use-std"], loaf = "crates-io/postcard", version = "1.1" }
 serde = { features = ["derive"], loaf = "crates-io/serde", version = "1" }
 serde_json = { loaf = "crates-io/serde_json", version = "1" }
 sha2 = { loaf = "crates-io/sha2", version = "0.10" }

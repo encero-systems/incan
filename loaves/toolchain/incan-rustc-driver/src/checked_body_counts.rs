@@ -21,15 +21,25 @@ pub(crate) fn encode(bodies: &CheckedBodies, decoded: usize) -> CliResult<Vec<u8
 
 /// Publish the original native activation's tally at its private, previously unused output path.
 pub(crate) fn publish_provider(report: &Path, descriptor: &str, evaluations: usize) -> Result<(), String> {
+    publish_transferred_provider(report, report, descriptor, evaluations)
+}
+
+/// Retain the original report identity when a worker publishes through its fixed output slot.
+pub(crate) fn publish_transferred_provider(
+    file: &Path,
+    report: &Path,
+    descriptor: &str,
+    evaluations: usize,
+) -> Result<(), String> {
     let attempt = report.to_str().ok_or("provider body tally path is not UTF-8")?;
     let evaluations = i64::try_from(evaluations).map_err(|_| "provider body tally exceeds i64")?;
     let bytes = internal_models::encode_provider_body_tally(descriptor.to_owned(), attempt.to_owned(), evaluations)?;
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(report)
+        .open(file)
         .and_then(|mut file| file.write_all(&bytes))
-        .map_err(|error| format!("cannot write provider body tally {}: {error}", report.display()))
+        .map_err(|error| format!("cannot write provider body tally {}: {error}", file.display()))
 }
 
 #[cfg(test)]

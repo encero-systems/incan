@@ -1,8 +1,10 @@
 //! Separate HIR owners for Plan inputs that must invalidate independently.
 
+use super::active_plan::MirSource;
 use super::{PlanReader, TyCtxt, ast, declarations};
-use crate::plan::{ExternalFunction, Function, PlanType, SourceSpan};
+use crate::plan::{ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::semantic_digest::semantic_digest;
+use incan_semantics_core::wire_digest::WireDigest;
 use rustc_hir::OwnerId;
 use rustc_hir::def::DefKind;
 use rustc_span::{Span, Symbol};
@@ -27,23 +29,34 @@ pub(super) struct QueryInputs {
 }
 
 impl QueryInputs {
-    /// Partition body records from signature-only inputs. An external input names the selected checked ABI,
+    /// Partition body records from signature-only inputs. An authored body tracks its checked record even when
+    /// it produces identical MIR. The eager route still binds concrete placement until the checked producer alone
+    /// can supply it. An external input names the selected checked ABI,
     /// including the const-argument equation at a call site when one exists.
     pub(super) fn issued(plan: &PlanReader) -> Result<Self, String> {
         let mut inputs = Self::default();
-        if !plan.has_record_inputs() {
-            return Ok(inputs);
-        }
-        for function in &plan.functions {
-            if plan.function_input(&function.name).is_none() {
-                return Err(format!("missing native body input for {}", function.name));
+        for (position, owner) in plan.query_owners().enumerate() {
+            let injected = plan.injected_body(&owner.name);
+            if owner.has_executable(injected) {
+                let body = match plan.checked_body_input(position, &owner.name)? {
+                    Some(checked) => checked,
+                    None => positioned_body_input(plan, position, &owner.name)?,
+                };
+                inputs.fingerprints.insert(body_name(&owner.name), body);
             }
-            inputs
-                .fingerprints
-                .insert(body_name(&function.name), placed_body_digest(function)?);
+            if let callback @ (MirSource::GeneratorCallback(_) | MirSource::ClosureCallback(_)) =
+                owner.mir_source(injected, true)
+            {
+                // A callback's source locations affect its emitted MIR even when its evaluator and ABI match.
+                let writer = postcard::to_io(&callback, WireDigest::new(std::io::sink()))
+                    .map_err(|error| format!("cannot fingerprint native callback {}: {error}", owner.name))?;
+                inputs
+                    .fingerprints
+                    .insert(callback_name(&owner.name), hex::encode(writer.finish().1));
+            }
             inputs.fingerprints.insert(
-                signature_name(&function.name),
-                digest(&(&function.generic_loans, function.retained_result_source))?,
+                signature_name(&owner.name),
+                digest(&(&owner.generic_loans, owner.retained_result_source))?,
             );
         }
         for external in &plan.externals {
@@ -139,10 +152,17 @@ impl QueryInputs {
         tcx.hir_attr_map(*owner);
     }
 
-    /// Read the authenticated body input for an ordinary function or its injected closure or coroutine.
+    /// Read the authenticated executable input for an ordinary function or its injected coroutine.
     pub(super) fn track_body(&self, tcx: TyCtxt<'_>, name: &str) {
         if !self.fingerprints.is_empty() {
             self.track(tcx, &body_name(name));
+        }
+    }
+
+    /// Track just the declared environment and selected evaluator for an injected native callback.
+    pub(super) fn track_callback(&self, tcx: TyCtxt<'_>, name: &str) {
+        if !self.fingerprints.is_empty() {
+            self.track(tcx, &callback_name(name));
         }
     }
 
@@ -168,19 +188,31 @@ impl QueryInputs {
     }
 }
 
-/// Bind the exact placed function supplied to MIR. An authenticated body record may keep owner-relative
-/// coordinates, while emitted MIR also depends on the concrete source positions chosen for this request.
-fn placed_body_digest(function: &Function) -> Result<String, String> {
-    let writer = crate::native_plan_report::PlanDigest::new(std::io::sink());
-    let writer = postcard::to_io(function, writer)
-        .map_err(|error| format!("cannot fingerprint placed native body {}: {error}", function.name))?;
-    let (_, digest) = writer.finish();
-    Ok(hex::encode(digest))
+/// Authenticate the current eager producer's product and the exact checked input that selected it when recorded.
+fn positioned_body_input(plan: &PlanReader, position: usize, owner: &str) -> Result<String, String> {
+    let function = plan
+        .preflight_products()
+        .get(position)
+        .ok_or_else(|| format!("missing positioned native body for {owner}"))?;
+    let placed = hex::encode(
+        function
+            .positioned_digest()
+            .map_err(|error| format!("cannot fingerprint placed native body {owner}: {error}"))?,
+    );
+    match plan.function_input(owner).and_then(|input| input.checked_body()) {
+        Some(checked) => digest(&(checked, &placed)),
+        None => Ok(placed),
+    }
 }
 
 /// The function's executable identity is independent of its signature adjustment.
 fn body_name(name: &str) -> String {
     format!("body_{name}")
+}
+
+/// Give an injected native callback its own input, independent of the enclosing executable and signature.
+fn callback_name(name: &str) -> String {
+    format!("callback_{name}")
 }
 
 /// Name a slot for Plan-only signature adjustments, distinct from executable input.

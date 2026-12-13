@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 use incan_mir_plan_native::{
     EventPosition, EventReference, ExternalFunction, Function, FunctionSlot, LoweringEvent, LoweringRefusal,
     NominalKind, NominalReference, PlacedRecord, PlanFunctionRecord, PositionChange, ProductNominal,
-    RestoreApplicability, RestoredSlot, SourceSpan, UnitNominals, WirePositions, decode_lowering_event,
-    decode_plan_function_record, decode_product_parts, encode_evaluated_lowering_refusal, encode_lowering_event,
-    encode_lowering_refusal, encode_plan_function_record, encode_product, open_lowering_event,
-    open_plan_function_record, place_mapped_product_record, place_product_record, plan_function_digest,
-    product_nominals, resolve_nominals, unresolved_nominal,
+    RestoreApplicability, RestoredSlot, SourceSpan, UnitNominals, WirePositions, borrowed_product_nominals,
+    decode_lowering_event, decode_plan_function_record, decode_product_parts, encode_borrowed_product,
+    encode_evaluated_lowering_refusal, encode_lowering_event, encode_lowering_refusal, encode_plan_function_record,
+    encode_product, open_lowering_event, open_plan_function_record, place_mapped_product_record, place_product_record,
+    plan_function_digest, resolve_nominals, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
@@ -23,6 +23,7 @@ use internal_models_bindings::MappedView;
 
 use crate::file_access;
 use crate::plan_indices::plan_index;
+use crate::plan_product_inputs::ProductInputs;
 use crate::producer_trace::{enter_producer, finish_producer};
 use crate::record_positions::{
     index_positions, indexed_product, place_positions, positioned_product, relocate_product,
@@ -47,6 +48,14 @@ pub type RetainedProduct = (
     Vec<Function>,
     Vec<Vec<u8>>,
 );
+
+/// One verified member of a selected Plan page and its native publication evidence.
+pub(crate) struct RetainedModuleScalar {
+    pub(crate) event: LoweringEvent,
+    /// Digest of the checked function product and its encoded generic requests.
+    pub(crate) digest: String,
+    pub(crate) product: RetainedProduct,
+}
 
 /// Bind a native product to its checked body, consumed signatures, physical frame and diagnostic provenance.
 pub fn scalar_inputs(body: &str, name: &str, span: &SourceSpan, overflow_checks: bool, reads: &str) -> Vec<String> {
@@ -113,6 +122,43 @@ pub fn retained_scalar(
     Some((function, runtime, resolved, frames, requests))
 }
 
+/// Restore the same keyed product directly from a selected module event. The authenticated page already owns its
+/// record bytes, so it can lend the indexed function without publishing or rereading a scalar file.
+pub(crate) fn retained_module_scalar(
+    event: &MappedView,
+    inputs: &ProductInputs<'_>,
+    unit: &UnitNominals,
+    linked: &BTreeSet<String>,
+    runtime_scope: &BodyIrModule,
+) -> Option<RetainedModuleScalar> {
+    let (event, product) = open_lowering_event(event).ok()?;
+    let (record, function) = open_plan_function_record(&product).ok()?;
+    if record.inputs != inputs.key
+        || !inputs
+            .positions
+            .iter()
+            .copied()
+            .eq(event.positions.iter().map(|position| (position.line, position.column)))
+    {
+        return None;
+    }
+    let placement = WirePositions::new(PositionChange::PlaceAt(
+        inputs.positions.as_ref().into(),
+        String::new(),
+        0,
+        inputs.span.file.to_string(),
+        inputs.span.line,
+    ));
+    let placed = place_mapped_product_record(&function, &placement).ok()?;
+    let resolved = resolve_nominals(placed.nominals(), unit)?;
+    let (function, runtime, frames) = restore_scalar_product(&placed, &resolved, linked, Some(runtime_scope)).ok()?;
+    Some(RetainedModuleScalar {
+        event,
+        digest: record.digest,
+        product: (function, runtime, resolved, frames, record.requests),
+    })
+}
+
 /// Say why [`retained_scalar`] restores no product for these inputs: none is stored under their key, or the stored one
 /// fails the step named. A diagnostic for the trace channel only; it repeats the lookup's reads.
 pub fn scalar_miss(
@@ -155,6 +201,7 @@ pub fn scalar_miss(
 /// 1. Encode and authenticate every function field and named declaration against its producer inputs.
 /// 2. Write a complete temporary record and atomically replace its destination.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn retain_scalar(
     directory: &str,
     inputs: &[String],
@@ -166,7 +213,7 @@ pub fn retain_scalar(
     requests: &[Vec<u8>],
 ) -> Result<(), String> {
     // 1. Records mode must preserve an unsupported native shape as an explicit producer refusal.
-    let encoded = encoded_record(inputs, function, runtime, nominals, positions, frames, requests)?;
+    let encoded = encoded_record(inputs, function, runtime, nominals, positions, frames.iter(), requests)?;
     // 2. The request-local transport is required input to Bakery publication, so failed writes refuse the producer.
     publish_record(directory, inputs, &encoded)
 }
@@ -188,17 +235,32 @@ pub struct ProductEvent<'a> {
 
 /// Publish one bounded product event for Bakery admission; records mode refuses incomplete transport.
 pub fn report_scalar(directory: Option<&str>, event: &ProductEvent<'_>) -> Result<(), String> {
-    let Some(root) = directory else {
+    let Some(directory) = directory else {
         return Ok(());
     };
     let key = scalar_key(event.inputs)?;
     let encoded = std::fs::read(scalar_path_for_key(event.products, &key))
         .map_err(|error| format!("cannot read plan-function product {error}"))?;
+    report_keyed_product(directory, event, key, encoded)
+}
+
+/// Validate and publish a freshly encoded product through the receipt's writable report.
+pub(crate) fn report_scalar_product(directory: &str, event: &ProductEvent<'_>, encoded: Vec<u8>) -> Result<(), String> {
+    report_keyed_product(directory, event, scalar_key(event.inputs)?, encoded)
+}
+
+/// Publish the one authenticated capture under its scalar key, preserving an earlier evaluation in this request.
+fn report_keyed_product(
+    directory: &str,
+    event: &ProductEvent<'_>,
+    key: String,
+    encoded: Vec<u8>,
+) -> Result<(), String> {
     // Revalidate the exact bytes before they cross from private lowering transport into Bakery publication.
     if !valid_record(&encoded, event.inputs) {
         return Err("plan-function product failed its lowering codec round trip".into());
     }
-    let path = Path::new(root).join(format!("{key}.event"));
+    let path = Path::new(directory).join(format!("{key}.event"));
     let mut reused = event.reused;
     // Oven empties this report for each compiler request. A runtime retry can read a product this request just
     // produced before its final native function existed. Keep that first production verdict while recording the
@@ -376,16 +438,16 @@ pub fn reported(directory: Option<&str>, inputs: &[String]) -> Result<bool, Stri
 ///
 /// A keyed record's spans are owner-relative, and each span that locates a Body IR node names that node's ordinal, so
 /// the record holds no line a moved comment or docstring can change.
-fn encoded_record(
+pub(crate) fn encoded_record<'a>(
     inputs: &[String],
     function: &Function,
     runtime: &[ExternalFunction],
     nominals: &[ProductNominal],
     positions: &[(i64, i64)],
-    frames: &[Function],
+    frames: impl ExactSizeIterator<Item = &'a Function> + Clone,
     requests: &[Vec<u8>],
 ) -> Result<Vec<u8>, String> {
-    let mut payload = encode_product(function, runtime, nominals, frames)?;
+    let mut payload = encode_borrowed_product(function, runtime, nominals, frames.clone())?;
     if inputs.first().map(String::as_str) == Some(RECORD_FUNCTION) {
         payload = indexed_record(&payload, function, runtime, nominals, positions, frames)?;
     }
@@ -430,13 +492,13 @@ fn record_payload(
 /// Move a records product's spans into its owner's node coordinate space after proving the move loses nothing.
 ///
 /// A noncanonical spelling must still pass the original codec's independent relocation and index proofs.
-fn indexed_record(
+fn indexed_record<'a>(
     payload: &[u8],
     function: &Function,
     runtime: &[ExternalFunction],
     nominals: &[ProductNominal],
     positions: &[(i64, i64)],
-    frames: &[Function],
+    frames: impl ExactSizeIterator<Item = &'a Function>,
 ) -> Result<Vec<u8>, String> {
     let file = function.span.file.to_string();
     let line = function.span.line;
@@ -448,7 +510,7 @@ fn indexed_record(
     let relative = relocate_product(payload, "<owner>", 1)?;
     let original = relocate_product(&relative, &file, line)?;
     if original != payload {
-        let references = product_nominals(function, runtime, frames)?;
+        let references = borrowed_product_nominals(function, runtime, frames)?;
         let (restored_function, restored_runtime, restored_frames, _identities) =
             decode_product_parts(&original, &references)?;
         if encode_product(&restored_function, &restored_runtime, nominals, &restored_frames)? != payload {
@@ -481,29 +543,34 @@ pub struct FinalizedPlanProduct {
 /// Retain the whole-program plan's final function under a keyed product's unchanged inputs and lowering demand.
 ///
 /// 1. Read the product lowering retained or reused for this declaration, at the positions this request resolved.
-/// 2. Encode the function the whole-program plan compiles, after unit-level runtime resolution, with that demand and
-///    the declarations the product named for those positions.
-/// 3. Accept a reused product only when it is already identical; replace a fresh product atomically.
+/// 2. Compare the retained function and helpers with the selected bodies after runtime resolution.
+/// 3. Require a reused product to agree. Return a replacement for a fresh capture that differs and update a shared
+///    cache when the caller supplied one.
 #[allow(clippy::too_many_arguments)]
-pub fn finalized_plan_product(
-    directory: &str,
+pub fn finalized_plan_product<T: std::ops::Deref<Target = Function>>(
+    cache: Option<&str>,
     key: &str,
     function: &Function,
     reused: bool,
     references: Vec<NominalReference>,
     positions: &[(i64, i64)],
     reported: &[u8],
-    resolve_frames: impl FnOnce(&[String]) -> Result<Vec<Function>, String>,
+    resolve_frames: impl FnOnce(&[String]) -> Result<Vec<T>, String>,
 ) -> Result<FinalizedPlanProduct, String> {
-    // 1. The event and the retained file witness the same capture under its producer inputs.
-    let path = Path::new(directory).join(format!("{key}.incnfunction"));
-    if std::fs::read(&path).map_err(|error| format!("cannot read plan-function product {error}"))? != reported {
-        return Err(format!(
-            "plan-function {} event disagrees with its retained capture",
-            function.name
-        ));
+    // 1. The checked exchange carries the original capture in its report. The shared cache also has its own file.
+    if let Some(directory) = cache {
+        let path = Path::new(directory).join(format!("{key}.incnfunction"));
+        if std::fs::read(&path).map_err(|error| format!("cannot read plan-function product {error}"))? != reported {
+            return Err(format!(
+                "plan-function {} event disagrees with its retained capture",
+                function.name
+            ));
+        }
     }
     let record = decode_plan_function_record(reported)?;
+    if scalar_key(&record.inputs)? != key {
+        return Err("plan-function event key disagrees with its capture".into());
+    }
     if record.digest != plan_function_digest(&record.function, &record.requests)? {
         return Err("plan-function product digest disagrees with its capture".into());
     }
@@ -522,12 +589,13 @@ pub fn finalized_plan_product(
         captured_digest: record.digest,
     };
     // 2. Compare the positioned capture to the final stored shape once, before writing any replacement.
-    let frames = resolve_frames(&finalized.frames)?;
-    let (matches, demand) = placed.matches_final_function(function, &frames, &references)?;
+    let leases = resolve_frames(&finalized.frames)?;
+    let frames = leases.iter().map(std::ops::Deref::deref);
+    let (matches, demand) = placed.matches_final_function(function, frames.clone(), &references)?;
     if matches {
         return Ok(finalized);
     }
-    let whole = product_nominals(function, &demand, &frames)?;
+    let whole = borrowed_product_nominals(function, &demand, frames.clone())?;
     let mut nominals = Vec::with_capacity(whole.len());
     let mut order = Vec::with_capacity(whole.len());
     for reference in &whole {
@@ -554,7 +622,7 @@ pub fn finalized_plan_product(
         &demand,
         &nominals,
         positions,
-        &frames,
+        frames,
         &record.requests,
     )?;
     finish_producer(retried, "produced");
@@ -568,7 +636,9 @@ pub fn finalized_plan_product(
             function.name
         ));
     }
-    publish_record(directory, &record.inputs, &last)?;
+    if let Some(directory) = cache {
+        publish_record(directory, &record.inputs, &last)?;
+    }
     let reordered = order.iter().copied().ne(0..references.len());
     finalized.replacement = Some(last);
     finalized.reference_order = reordered.then_some(order);
@@ -745,8 +815,8 @@ fn fingerprint(inputs: &[String]) -> Result<String, String> {
     semantic_digest(&inputs.to_vec()).map_err(|error| error.to_string())
 }
 
-/// Publish one complete record with a process-local temporary name under the producer's locked build.
-fn publish_record(directory: &str, inputs: &[String], encoded: &[u8]) -> Result<(), String> {
+/// Publish one complete shared-cache record with a process-local temporary name under the producer's locked build.
+pub(crate) fn publish_record(directory: &str, inputs: &[String], encoded: &[u8]) -> Result<(), String> {
     let path = scalar_path(directory, inputs)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| format!("cannot create scalar cache directory {error}"))?;

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::types::{ListLeaf, PlanType, TupleElement};
 
 /// The unit table a plan position selects: a model or enum of a type, or a static cell of a storage operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum NominalKind {
     Model,
     Enum,
@@ -61,7 +61,7 @@ impl NominalReference {
 }
 
 /// A declaration a product names: its table kind, stable index-free identity and checked-meaning digest.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProductNominal {
     pub kind: NominalKind,
     pub identity: String,
@@ -459,7 +459,7 @@ pub fn remap_element(element: &TupleElement, remap: &mut NominalRemap) -> Result
 /// `model_positions` and `enum_positions` keep each identity's first position, as lowering's own first-match name
 /// resolution does. A carrier's position is its lowering position, [`carrier_index`] of its place among the carriers,
 /// so a source enum appended later moves none.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct UnitNominals {
     pub models: Vec<ProductNominal>,
     pub enums: Vec<ProductNominal>,

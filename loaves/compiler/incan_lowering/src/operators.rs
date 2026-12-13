@@ -22,7 +22,7 @@ use crate::collections::is_collection;
 use crate::decimal_plan::decimal_comparison;
 use crate::element_borrows::shared_element_place;
 use crate::element_places::is_element_place;
-use crate::enum_display::native_enum_owner;
+use crate::enum_display::native_enum_declaration;
 use crate::enums::{unit_variant, validate_unit_comparison, validate_unit_ordering};
 use crate::equality::{emit_collection_equality, equality_shape};
 use crate::frame::{
@@ -47,7 +47,7 @@ use crate::sequence_builtins::source_operand_type;
 use crate::slice_inputs::{slice_comparison, slice_view};
 use crate::statements::is_text_or_nominal;
 use crate::static_observations::{StaticObservation, borrow_observed_place, observed_argument};
-use crate::strings::emit_text_helper;
+use crate::strings::CheckedTextHelper;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::value_enums::value_variant;
 
@@ -620,17 +620,19 @@ fn negated_result(builder: &mut Builder, output: Place, span: &SourceSpan) -> Op
 
 /// Select native comparison from the enum declaration, including the bridge to a checked authored body.
 /// The returned flag preserves a native carrier's own `ne`; source enums otherwise negate equality.
-fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp) -> Result<Option<bool>, String> {
+fn external_enum_comparison_kind(
+    program: &crate::program_context::ProgramContext,
+    intrinsics: &[incan_mir_plan_native::EnumDeclaration],
+    owner: i64,
+    operator: BinOp,
+) -> Result<Option<bool>, String> {
     if owner < 0 {
         return Err("invalid Body IR enum comparison owner".into());
     }
     let equality = operator == BinOp::Eq || operator == BinOp::Ne;
-    let Some(declaration) = builder.enums().get(table_position(owner)) else {
+    let Some(declaration) = program.enums.get(table_position(owner)) else {
         let index = carrier_position(owner);
-        let Some(intrinsic) = usize::try_from(index)
-            .ok()
-            .and_then(|slot| builder.intrinsics.get(slot))
-        else {
+        let Some(intrinsic) = usize::try_from(index).ok().and_then(|slot| intrinsics.get(slot)) else {
             return Err("invalid Body IR intrinsic enum comparison owner".into());
         };
         if intrinsic.carrier != Carrier::Declared && (equality || is_ordering(operator)) {
@@ -638,10 +640,10 @@ fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp)
         }
         return Ok(None);
     };
-    if native_enum_owner(builder, owner) {
+    if native_enum_declaration(declaration) {
         return Ok(if equality { Some(true) } else { None });
     }
-    if equality && builder.program.enum_equality_bridges.contains(&owner) {
+    if equality && program.enum_equality_bridges.contains(&owner) {
         return Ok(Some(false));
     }
     if declaration.variants.iter().all(|variant| variant.fields.is_empty()) {
@@ -666,6 +668,38 @@ fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp)
     Ok(None)
 }
 
+/// Declare the selected enum comparison and tell the emitter when inequality negates the equality bridge.
+pub(crate) fn enum_comparison_declaration(
+    program: &crate::program_context::ProgramContext,
+    intrinsics: &[incan_mir_plan_native::EnumDeclaration],
+    ty: &PlanType,
+    operator: BinOp,
+    span: &SourceSpan,
+) -> Result<Option<(ExternalFunction, bool)>, String> {
+    let PlanType::Enum(owner, name) = ty else {
+        return Ok(None);
+    };
+    let Some(native) = external_enum_comparison_kind(program, intrinsics, *owner, operator)? else {
+        return Ok(None);
+    };
+    let reference = PlanType::EnumRef(*owner, name.clone());
+    let path = if native {
+        comparison_trait_path(operator)
+    } else {
+        ordering_path(operator)
+    };
+    Ok(Some((
+        ExternalFunction {
+            path: path.into(),
+            type_arguments: vec![ty.clone(), ty.clone()],
+            parameters: vec![reference.clone(), reference],
+            return_type: PlanType::Bool,
+            span: span.clone(),
+        },
+        operator == BinOp::Ne && !native,
+    )))
+}
+
 /// Borrow enums and native carriers for their checked derive or retained authored comparison bridge.
 fn native_enum_comparison(
     builder: &mut Builder,
@@ -685,40 +719,20 @@ fn native_enum_comparison(
         }
         return Err("unsupported Body IR mixed enum comparison".into());
     }
-    let PlanType::Enum(owner, name) = &ty else {
-        return Ok(None);
-    };
-    let reference = PlanType::EnumRef(*owner, name.clone());
-    let Some(native) = external_enum_comparison_kind(builder, *owner, operator)? else {
+    let Some((declaration, negate)) =
+        enum_comparison_declaration(&builder.program, &builder.intrinsics, &ty, operator, span)?
+    else {
         return Ok(None);
     };
     let mut operands = Vec::with_capacity(2);
-    for source in [left, right] {
+    for (source, reference) in [left, right].into_iter().zip(&declaration.parameters) {
         let borrowed = temporary(builder, reference.clone(), span);
         builder.emit(plan_assign(borrowed.clone(), RvalueKind::Borrow(source.clone()), span));
         operands.push(read_place(borrowed, false, span));
     }
-    let path = if native && operator == BinOp::Ne {
-        "core::cmp::PartialEq::ne"
-    } else {
-        ordering_path(operator)
-    };
-    builder.externals.push(ExternalFunction {
-        path: path.to_owned(),
-        type_arguments: vec![ty.clone(), ty.clone()],
-        parameters: vec![reference.clone(), reference],
-        return_type: PlanType::Bool,
-        span: span.clone(),
-    });
     let output = temporary(builder, PlanType::Bool, span);
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path.to_owned(), vec![ty.clone(), ty]),
-        operands,
-        output.clone(),
-        span,
-    );
-    if operator == BinOp::Ne && !native {
+    crate::calls::emit_instantiated_external(builder, declaration, operands, output.clone())?;
+    if negate {
         return Ok(Some(negated_result(builder, output, span)));
     }
     Ok(Some(read_place(output, false, span)))
@@ -1059,24 +1073,32 @@ fn emit_tuple_comparison(
     span: &SourceSpan,
 ) -> Result<Operand, String> {
     let output = temporary(builder, PlanType::Bool, span);
-    instantiated_external_call(
-        builder,
-        ordering_path(operator),
-        vec![owned.clone(), owned],
-        vec![reference.clone(), reference],
-        PlanType::Bool,
-        operands,
-        output.clone(),
-        span,
-    )?;
+    let declaration = tuple_comparison_declaration(owned, reference, operator, span);
+    crate::calls::emit_instantiated_external(builder, declaration, operands, output.clone())?;
     if operator == BinOp::Ne {
         return Ok(negated_result(builder, output, span));
     }
     Ok(read_place(output, false, span))
 }
 
+/// Declare the native tuple comparison over two identical checked shared layouts.
+pub(crate) fn tuple_comparison_declaration(
+    owned: PlanType,
+    reference: PlanType,
+    operator: BinOp,
+    span: &SourceSpan,
+) -> ExternalFunction {
+    ExternalFunction {
+        path: ordering_path(operator).into(),
+        type_arguments: vec![owned.clone(), owned],
+        parameters: vec![reference.clone(), reference],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    }
+}
+
 /// Normalize tuple storage and its shared view while preserving every structural field carrier.
-fn tuple_comparison_layout(ty: &PlanType) -> Option<(PlanType, PlanType)> {
+pub(crate) fn tuple_comparison_layout(ty: &PlanType) -> Option<(PlanType, PlanType)> {
     match ty {
         PlanType::Tuple(fields) | PlanType::TupleRef(fields) | PlanType::TupleMutRef(fields) => {
             Some((PlanType::Tuple(fields.clone()), PlanType::TupleRef(fields.clone())))
@@ -1181,7 +1203,7 @@ fn text_comparison_operand(builder: &mut Builder, value: &SourceOperand, span: &
 }
 
 /// Recognize the text carriers handled by the borrowed runtime comparison.
-fn is_text_comparison_type(ty: &PlanType) -> bool {
+pub(crate) fn is_text_comparison_type(ty: &PlanType) -> bool {
     matches!(
         ty,
         PlanType::String | PlanType::StringRef | PlanType::StrRef | PlanType::FrozenStr
@@ -1195,7 +1217,7 @@ fn text_comparison(
     inputs: &ComparisonInputs<'_>,
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
-    let Some(name) = text_comparison_name(operator) else {
+    let Some(helper) = CheckedTextHelper::for_comparison(operator) else {
         return Ok(None);
     };
     let (operands, incoming) = match inputs {
@@ -1223,27 +1245,8 @@ fn text_comparison(
             (operands, Vec::new())
         }
     };
-    let output = emit_text_helper(
-        builder,
-        name,
-        PlanType::Bool,
-        vec![PlanType::StringRef, PlanType::StringRef],
-        operands,
-        span,
-    );
+    let output = temporary(builder, PlanType::Bool, span);
+    crate::frame::emit_declared_external(builder, helper.declare(span), operands, output.clone(), span);
     drop_borrowed_text_temporaries(builder, &incoming, output.local, span);
     Ok(Some(read_place(output, false, span)))
-}
-
-/// Select the runtime operation for the checked text comparison.
-fn text_comparison_name(operator: BinOp) -> Option<&'static str> {
-    Some(match operator {
-        BinOp::Eq => "equal_text",
-        BinOp::Ne => "unequal_text",
-        BinOp::Lt => "less_text",
-        BinOp::Le => "less_equal_text",
-        BinOp::Gt => "greater_text",
-        BinOp::Ge => "greater_equal_text",
-        _ => return None,
-    })
 }

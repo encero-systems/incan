@@ -1,8 +1,16 @@
 //! Refusals at the plain-data-to-native-body boundary.
 
 /// A malformed plan must be rejected before any native compilation effect.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum PlanError {
+    /// A checked owner refused while producing its native body. Preserve the lowering diagnostic and provenance.
+    #[error("{reason}")]
+    CheckedLowering {
+        /// Position of the checked executable owner, shared by a generated helper and its parent.
+        owner: usize,
+        /// Original checked lowering diagnostic.
+        reason: incan_lowering::LoweringError,
+    },
     /// An index does not name a local in the containing function.
     #[error("function `{function}` refers to unknown local {index}")]
     UnknownLocal { function: String, index: i64 },

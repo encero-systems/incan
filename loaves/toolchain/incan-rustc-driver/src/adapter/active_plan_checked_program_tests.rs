@@ -1,0 +1,166 @@
+//! Compare real program outputs from independent native sessions on the same sealed checked source.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use incan_driver::unit::{UnitDescription, UnitKind};
+
+use super::{issue_fixture, prepare_frames};
+use crate::adapter::CompilationSession;
+use crate::adapter::active_plan::checked_frames::CheckedNativeRoster;
+use crate::adapter::compilation_session::NativePlacement;
+use crate::adapter::tests::{describe_native_fixture, native_fixture_home};
+
+const FIXTURE: &str = "INCAN_CHECKED_NATIVE_PROGRAM_FIXTURE";
+const CASE: &str = "adapter::active_plan::checked_source_tests::program_tests::checked_native_program_matches_independent_native_sessions";
+const EXECUTABLE: &str = "checked_program";
+const INITIAL: &str =
+    "def answer(value: int) -> int:\n    return value + 7\n\ndef main() -> int:\n    return answer(1)\n";
+const BODY_EDIT: &str =
+    "def answer(value: int) -> int:\n    return value + 8\n\ndef main() -> int:\n    return answer(1)\n";
+const SIGNATURE_EDIT: &str = concat!(
+    "def answer(value: int, extra: int) -> int:\n    return value + extra + 7\n\n",
+    "def main() -> int:\n    return answer(1, 1)\n",
+);
+
+/// Find the stable linker beside this fixture's verified driver generation. The test binary itself cannot serve
+/// linker requests, so its native session explicitly selects the installed linker on Darwin.
+fn installed_linker() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let home = native_fixture_home()?;
+    let legacy = home.join("toolchains").join(incan_lang::version::INCAN_VERSION);
+    let root = match fs::canonicalize(home.join("bin/incan")) {
+        Ok(installed) => installed
+            .parent()
+            .and_then(Path::parent)
+            .filter(|root| root.join("toolchain.json").is_file())
+            .map(Path::to_owned)
+            .unwrap_or(legacy),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => legacy,
+        Err(error) => return Err(error.into()),
+    };
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(root.join("toolchain.json"))?)?;
+    let entry = manifest
+        .get("driver")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing installed driver")?;
+    let driver = root.join(entry);
+    let suffix = driver
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("incan-rustc-driver"))
+        .ok_or("installed driver has no paired linker name")?;
+    let linker = driver.with_file_name(format!("incan-link{suffix}"));
+    if !linker.is_file() {
+        return Err("missing paired stable linker".into());
+    }
+    Ok(linker)
+}
+
+/// Run exactly the declaration-first native consumer in the process selected by the harness.
+fn compile_program(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let identity = crate::identity::verify_loaded_test_sysroot()?;
+    let unit = UnitDescription::read(&directory.join("unit.json")).map_err(|why| why.message)?;
+    let dependencies = crate::frontend::dependencies(&unit, &[])?;
+    let (plan, headers, checked) = prepare_frames(directory, "program", &[])?;
+    let roster = CheckedNativeRoster::new(plan, headers, &checked.local_types)?;
+    let output = directory.join(EXECUTABLE);
+    let reports = directory.join("native").join("reports");
+    let kind = UnitKind::Program;
+    let darwin = identity.target.ends_with("-apple-darwin");
+    let store = darwin.then(|| directory.join("link-store"));
+    let rustc_args = if darwin {
+        vec![format!("-Clinker={}", installed_linker()?.display())]
+    } else {
+        Vec::new()
+    };
+    let deferred = CompilationSession {
+        crate_name: EXECUTABLE,
+        output: &output,
+        identity: &identity,
+        externs: &dependencies.externs,
+        dependency_search_paths: &dependencies.directories,
+        rustc_args: &rustc_args,
+        access: &unit.toolchain_access,
+        shared_store: store.as_deref(),
+        installed: &Default::default(),
+        kind,
+        overflow_checks: true,
+        library_facades: Default::default(),
+        plan_record_report: Some(&reports),
+        previous_link_locator: None,
+        captured: Default::default(),
+        project_root: directory,
+    }
+    .compile_at(&roster, checked, None, NativePlacement::Detached)?;
+    assert!(
+        deferred.is_none(),
+        "arithmetic fixture unexpectedly deferred native codegen"
+    );
+    Ok(())
+}
+
+/// Start a fresh native process with the same authored inputs and an empty native cache at the same path.
+fn compare_fresh_program(directory: &Path, revision: &str, warm: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let state = directory.join("native");
+    let warm_state = directory.join("warm");
+    let store = directory.join("link-store");
+    let warm_store = directory.join("warm-link-store");
+    let linked = store.is_dir();
+    let output = directory.join(EXECUTABLE);
+    fs::rename(&state, &warm_state)?;
+    fs::create_dir(&state)?;
+    if linked {
+        fs::rename(&store, &warm_store)?;
+    }
+    let fresh = Command::new(std::env::current_exe()?)
+        .args(["--exact", CASE, "--nocapture"])
+        .env(FIXTURE, directory)
+        .output()?;
+    assert!(
+        fresh.status.success(),
+        "fresh checked native program refused {revision}\n{}\n{}",
+        String::from_utf8_lossy(&fresh.stdout),
+        String::from_utf8_lossy(&fresh.stderr),
+    );
+    assert!(Command::new(&output).status()?.success());
+    assert!(
+        warm == fs::read(&output)?,
+        "warm and independent native program outputs differ after {revision}"
+    );
+    fs::rename(&state, directory.join(revision))?;
+    fs::rename(&warm_state, &state)?;
+    if linked {
+        fs::rename(&store, directory.join(format!("{revision}-link-store")))?;
+        fs::rename(&warm_store, &store)?;
+    }
+    Ok(())
+}
+
+/// Use one native session and immutable checked input for each revision, including body and signature edits.
+#[test]
+fn checked_native_program_matches_independent_native_sessions() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(directory) = std::env::var_os(FIXTURE) {
+        return compile_program(Path::new(&directory));
+    }
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    issue_fixture(path, INITIAL)?;
+    let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
+    fs::write(path.join("unit.json"), descriptor)?;
+    fs::create_dir(path.join("native"))?;
+    compile_program(path)?;
+    let output = path.join(EXECUTABLE);
+    assert!(Command::new(&output).status()?.success());
+    let mut previous = fs::read(&output)?;
+
+    for (revision, source) in [("body-edit", BODY_EDIT), ("signature-edit", SIGNATURE_EDIT)] {
+        issue_fixture(path, source)?;
+        compile_program(path)?;
+        let current = fs::read(&output)?;
+        assert!(current != previous, "the native output did not change after {revision}");
+        compare_fresh_program(path, revision, &current)?;
+        previous = current;
+    }
+    Ok(())
+}

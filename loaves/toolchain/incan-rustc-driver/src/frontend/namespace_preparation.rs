@@ -4,17 +4,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use incan_driver::session::DeferredNamespace;
 use incan_frontend::body_ir::{CallRebindings, apply_body_call_rebindings, visit_receiver_argument_calls};
 use incan_frontend::checker_records::NamespacePlanningSource;
 use incan_frontend::typechecker::executable_frames::{
     ExecutableScopeRecords, encode_namespace_plan_roster, has_deferred_declaration,
 };
-use incan_lowering::{NamespaceBodyDemand, NamespaceExecutableSource, namespace_nominal_frames};
+use incan_lowering::{
+    CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource, namespace_nominal_frames,
+};
 use incan_semantics_core::body_ir::{
     Body, BodyIrModule, CallableParamDefault, CallableTarget, Callee, DefaultComputation, Rvalue, Statement,
     StatementKind, constructed_rust_items,
 };
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan};
 use internal_models_native::namespace_layout_records::{
     NamespaceCallSite, NamespacePlanningProjection, NamespacePreparationRecord, NamespaceReceiverCall,
@@ -26,55 +28,41 @@ pub(super) type SelectedNamespaces = BTreeMap<PathBuf, Arc<dyn NamespacePlanning
 /// Connect one Plan roster to its executable and the request's checked call locator substitutions.
 #[derive(Debug)]
 pub(super) struct SelectedExecutable {
-    pub(super) namespace: DeferredNamespace,
+    pub(super) frames: super::namespace_executable::NamespaceExecutableFrames,
     pub(super) rebindings: Arc<CallRebindings>,
     pub(super) planning: Arc<super::namespace_layout_pages::SelectedPlanning>,
 }
 
 impl NamespaceExecutableSource for SelectedExecutable {
+    /// Select the body's exact role and canonical owner in the published namespace directory.
+    fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String> {
+        self.frames.includes(frame, role)
+    }
+
+    /// Identify the visible callable through the same authority as its independently executable roles.
+    fn identity(&self, frame: &Body) -> Result<Option<CheckedExecutableIdentity<'_>>, String> {
+        self.identity_for_role(frame, CheckedBodyRole::Callable)
+    }
+
+    /// Identify a checked role from the header whose executable reader will authorize its statements.
+    fn identity_for_role<'a>(
+        &'a self,
+        frame: &Body,
+        role: CheckedBodyRole,
+    ) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
+        Ok(self
+            .frames
+            .witness(frame, role)?
+            .map(CheckedExecutableIdentity::Namespace))
+    }
+
     /// Rejoin the executable statements, panic sites and lexical scope tree to the prepared frame.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
-        let module = self
-            .namespace
-            .demand(demand.reason(), frame.direct_call_id.path())
-            .map_err(|error| error.render_human())?;
-        let mut owners = module
-            .bodies
-            .iter()
-            .filter(|body| body.direct_call_id == frame.direct_call_id && body.canonical == frame.canonical);
-        let Some(source) = owners.next() else {
-            return Err(format!(
-                "namespace executable omits its selected frame {}",
-                frame.direct_call_id
-            ));
-        };
-        if owners.next().is_some() {
-            return Err(format!(
-                "namespace executable repeats its selected frame {}",
-                frame.direct_call_id
-            ));
-        }
-        let mut body = frame.clone();
-        body.block.clone_from(&source.block);
-        body.panic_facts.clone_from(&source.panic_facts);
-        body.scopes.clone_from(&source.scopes);
-        if has_deferred_declaration(frame) {
-            for (param, original) in body.params.iter_mut().zip(&source.params) {
-                param.default.clone_from(&original.default);
-            }
-        }
-        if !Arc::ptr_eq(&body.named_type_identities, &source.named_type_identities) {
-            let extra = std::mem::replace(
-                &mut body.named_type_identities,
-                Arc::clone(&source.named_type_identities),
-            );
-            if extra.keys().any(|name| !body.named_type_identities.contains_key(name)) {
-                let bindings = Arc::make_mut(&mut body.named_type_identities);
-                for (name, identity) in extra.iter() {
-                    bindings.entry(name.clone()).or_insert_with(|| identity.clone());
-                }
-            }
-        }
+        let source = self.frames.demand(frame, demand)?;
+        let callable = demand.role() == CheckedBodyRole::Callable;
+        let mut body = source
+            .into_owned()
+            .rejoin(frame, callable && has_deferred_declaration(frame));
         apply_body_call_rebindings(&mut body, &self.rebindings, true);
         Ok(body)
     }
@@ -140,7 +128,7 @@ fn receiver_calls(module: &BodyIrModule) -> Vec<NamespaceReceiverCall> {
 /// Keep the first calling position and whether a named function call selected each exact dependency.
 pub(super) fn call_sites(module: &BodyIrModule) -> Vec<NamespaceCallSite> {
     let mut sites = BTreeMap::new();
-    for body in &module.bodies {
+    for (body, _) in module.executable_roles() {
         find_checked_call(&body.block.stmts, &mut |callee, span| {
             let (target, named) = match callee {
                 Callee::Function(CallableTarget::Named(call)) => (call.canonical.as_ref(), true),

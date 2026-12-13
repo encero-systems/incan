@@ -492,6 +492,13 @@ pub(super) struct RetainedNamespaceBody {
     rust_layouts: AuthoredRustLayouts,
 }
 
+impl RetainedNamespaceBody {
+    /// Identify the authored module whose full decoded body returns to the resident checker.
+    pub(super) fn authored_offset(&self) -> usize {
+        self.offset
+    }
+}
+
 /// A restored module can return its exact compiled Body IR once planning drops the invocation's native context.
 /// Exclude modules with rewritten call locators or fields the context takes ownership of.
 fn retained_namespace_bodies(
@@ -908,6 +915,7 @@ mod tests {
                 package_versions: Default::default(),
                 diagnostics: Default::default(),
                 layout_admissions: Default::default(),
+                checked_callables: Default::default(),
                 package: String::new(),
                 layout_modules: Vec::new(),
             },

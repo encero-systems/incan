@@ -6,17 +6,20 @@ use thin_vec::thin_vec;
 
 use crate::ast_build::{ident, inherited, path_ty};
 use crate::error::PlanError;
-use crate::plan::Function;
+use crate::native_declarations::CallableDeclaration;
 
 /// Attach the planned method to the declaring library's actual generic nominal, preserving static method slots.
-pub(crate) fn declaration(item: Box<ast::Item>, function: &Function, span: Span) -> Result<Box<ast::Item>, PlanError> {
+pub(crate) fn declaration(
+    item: Box<ast::Item>,
+    function: &CallableDeclaration<'_>,
+    span: Span,
+) -> Result<Box<ast::Item>, PlanError> {
     let invalid = |reason: &str| PlanError::Invalid {
-        function: function.name.clone(),
+        function: function.name.to_owned(),
         reason: reason.to_owned(),
     };
     let owner = function
         .open_owner
-        .as_ref()
         .ok_or_else(|| invalid("open method has no native nominal"))?;
     let ast::ItemKind::Fn(mut native) = item.kind else {
         return Err(invalid("open method has no native function signature"));

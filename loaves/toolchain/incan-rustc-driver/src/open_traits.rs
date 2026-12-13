@@ -1,9 +1,7 @@
 //! Declare checked source traits in their defining native Loaf, using Rust for conformance and dispatch.
 
-use std::collections::BTreeMap;
-
 use incan_mir_plan_native::{
-    Function, GenericLayoutType, OpenBound, OpenTrait, OpenTraitField, OpenTraitImplementation, OpenTraitMethod, Plan,
+    GenericLayoutType, OpenBound, OpenParameter, OpenTrait, OpenTraitField, OpenTraitImplementation, OpenTraitMethod,
 };
 use rustc_ast as ast;
 use rustc_span::{Span, kw};
@@ -12,20 +10,17 @@ use thin_vec::ThinVec;
 use crate::ast_build::{expression, ident, inherited, local, path_ty, self_value, trait_bound};
 use crate::error::PlanError;
 use crate::generic_layouts::{applied_path, layout_type};
+use crate::native_declarations::DeclarationInputs;
 
 /// Declare the selected traits and implementations once. Their bodies are the checked plan's existing functions.
-pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
-    if plan.open_traits.is_empty() {
-        return Ok(Vec::new());
-    }
-    let functions: BTreeMap<&str, &Function> = plan
-        .functions
-        .iter()
-        .map(|frame| (frame.name.as_str(), &**frame))
-        .collect();
+pub(crate) fn items(
+    traits: &[OpenTrait],
+    declarations: &DeclarationInputs<'_>,
+    span: Span,
+) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut items = Vec::new();
-    for definition in &plan.open_traits {
-        items.push(declaration(definition, &functions, span));
+    for definition in traits {
+        items.push(declaration(definition, declarations, span));
         for implementation in &definition.implementations {
             items.push(adoption(definition, implementation, span)?);
         }
@@ -34,7 +29,7 @@ pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, Plan
 }
 
 /// Make the trait visible to Rust metadata, including required slots and the checked default call targets.
-fn declaration(definition: &OpenTrait, functions: &BTreeMap<&str, &Function>, span: Span) -> Box<ast::Item> {
+fn declaration(definition: &OpenTrait, declarations: &DeclarationInputs<'_>, span: Span) -> Box<ast::Item> {
     let parameters = definition
         .parameters
         .iter()
@@ -65,8 +60,10 @@ fn declaration(definition: &OpenTrait, functions: &BTreeMap<&str, &Function>, sp
             let generics = method
                 .default_body
                 .as_deref()
-                .and_then(|name| functions.get(name))
-                .map_or_else(ast::Generics::default, |frame| default_bounds(definition, frame, span));
+                .and_then(|name| declarations.function(name))
+                .map_or_else(ast::Generics::default, |frame| {
+                    default_bounds(definition, frame.open_parameters, span)
+                });
             member(method, body, generics, |ty| layout_type(ty, span), span)
         })
         .collect();
@@ -99,14 +96,14 @@ fn declaration(definition: &OpenTrait, functions: &BTreeMap<&str, &Function>, sp
 }
 
 /// Put inferred default-body predicates on the method that needs them, in its trait's binder scope.
-fn default_bounds(definition: &OpenTrait, frame: &Function, span: Span) -> ast::Generics {
-    let Some(receiver) = frame.open_parameters.first() else {
+fn default_bounds(definition: &OpenTrait, parameters: &[OpenParameter], span: Span) -> ast::Generics {
+    let Some(receiver) = parameters.first() else {
         return ast::Generics::default();
     };
     let names = std::slice::from_ref(&receiver.name);
     let replacement = [GenericLayoutType::Parameter("Self".into())];
     let mut predicates = ThinVec::new();
-    for (position, parameter) in frame.open_parameters.iter().enumerate() {
+    for (position, parameter) in parameters.iter().enumerate() {
         let bounds = parameter
             .bounds
             .iter()

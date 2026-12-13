@@ -1,0 +1,282 @@
+//! Resolve checked method instances once the lifted argument has its native storage.
+
+use std::collections::BTreeMap;
+
+use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_semantics_core::SymbolOrigin;
+use incan_semantics_core::body_ir::NativeCallableParameter;
+use internal_models_native::namespace_nominal_records::{FrameDemandFacts, NativeCallFacts};
+
+use super::{FrameDeclaration, FrameDependencies, FrameSelection};
+use crate::native_callables::{CheckedNativeCallbacks, declare_native_callbacks};
+
+/// A call already present in an authenticated demand list or projected by an authored frame.
+pub(super) enum NativeCallInput<'a> {
+    Authored(NativeCallFacts),
+    Retained(usize, &'a NativeCallFacts),
+}
+
+impl NativeCallInput<'_> {
+    /// Lend the same checked selection to immediate and deferred declarations.
+    pub(super) fn facts(&self) -> &NativeCallFacts {
+        match self {
+            Self::Authored(facts) => facts,
+            Self::Retained(_, facts) => facts,
+        }
+    }
+}
+
+/// Keep authenticated facts in their existing list and move newly projected facts into the pending request.
+enum DeferredCall {
+    Authored(NativeCallFacts),
+    Retained(usize),
+}
+
+struct MethodOrder {
+    calls: usize,
+    externals: usize,
+    instances: usize,
+    helpers: usize,
+}
+
+/// A checked call reached before its lifted arguments have their native storage.
+pub(super) struct DeferredNativeCall {
+    call: DeferredCall,
+    target: DeferredNativeTarget,
+    order: MethodOrder,
+}
+
+/// Native declarations resumed after the enclosing frame selects its concrete callable carriers.
+pub(super) enum DeferredNativeTarget {
+    /// A source or compiled method uses the checked receiver and its native arguments.
+    Method { receiver: usize, span: SourceSpan },
+    /// A Rust generic signature retains the declared positions occupied by callback environments.
+    Metadata {
+        declaration: ExternalFunction,
+        callbacks: Vec<NativeCallableParameter>,
+    },
+}
+
+impl FrameDependencies<'_> {
+    /// Record the call's original dependency positions for single-pass publication in source order.
+    pub(super) fn defer_call(&mut self, input: NativeCallInput<'_>, target: DeferredNativeTarget) {
+        let call = match input {
+            NativeCallInput::Authored(facts) => DeferredCall::Authored(facts),
+            NativeCallInput::Retained(position, _) => DeferredCall::Retained(position),
+        };
+        if let Some(pending) = &mut self.deferred_calls {
+            pending.push(DeferredNativeCall {
+                call,
+                target,
+                order: MethodOrder {
+                    calls: self.calls.len(),
+                    externals: self.externals.len(),
+                    instances: self.required_callables.len(),
+                    helpers: self.guarded_helpers.len(),
+                },
+            });
+        }
+    }
+}
+
+impl FrameSelection<'_> {
+    /// Use the exact lifted carrier to close instance and operand declarations at the original call position.
+    pub(super) fn finish_deferred_calls(
+        &self,
+        pending: Vec<DeferredNativeCall>,
+        facts: Option<&FrameDemandFacts>,
+        intrinsics: &[EnumDeclaration],
+        checked: &CheckedNativeCallbacks<'_>,
+        declaration: &mut FrameDeclaration,
+        helper_start: usize,
+        sort_externals: Option<usize>,
+        externals: &mut Vec<ExternalFunction>,
+    ) -> Result<(), String> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut calls = Vec::new();
+        let mut linked = Vec::new();
+        let mut instances = Vec::new();
+        let mut helpers = Vec::new();
+        for deferred in pending {
+            let call = match &deferred.call {
+                DeferredCall::Authored(call) => call,
+                DeferredCall::Retained(position) => facts
+                    .and_then(|demands| demands.native_calls.get(*position))
+                    .ok_or("checked call lost its native call selection")?,
+            };
+            let mut selected = FrameDependencies::default();
+            match deferred.target {
+                DeferredNativeTarget::Method { receiver, span } => self.declare_method_call(
+                    call,
+                    receiver,
+                    intrinsics,
+                    span,
+                    declaration.native_owner(),
+                    Some(checked.carriers),
+                    &mut selected,
+                )?,
+                DeferredNativeTarget::Metadata {
+                    declaration: signature,
+                    callbacks,
+                } => {
+                    let signature = declare_native_callbacks(self, call, &callbacks, signature, checked, intrinsics)?;
+                    self.declare_external_operands(
+                        call,
+                        intrinsics,
+                        signature,
+                        declaration.native_owner(),
+                        &mut selected,
+                    )?;
+                }
+            }
+            calls.push((deferred.order.calls, selected.calls));
+            linked.push((deferred.order.externals, selected.externals));
+            instances.push((deferred.order.instances, selected.required_callables));
+            helpers.push((helper_start + deferred.order.helpers, selected.guarded_helpers));
+        }
+        insert_in_order(&mut declaration.native_effects, calls);
+        let prefix = sort_externals.map(|length| length + linked.iter().map(|(_, rows)| rows.len()).sum::<usize>());
+        insert_in_order(externals, linked);
+        if let Some(prefix) = prefix {
+            externals[..prefix].sort_by_key(|external| (external.span.line, external.span.column));
+        }
+        insert_in_order(&mut declaration.required_callables, instances);
+        insert_in_order(&mut declaration.helpers, helpers);
+        Ok(())
+    }
+
+    /// Resolve the receiver's implementation once before publishing its linked entry or retained executable.
+    pub(super) fn declare_method_call(
+        &self,
+        call: &NativeCallFacts,
+        receiver: usize,
+        intrinsics: &[EnumDeclaration],
+        span: SourceSpan,
+        native_owner: &str,
+        carriers: Option<&BTreeMap<usize, PlanType>>,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        self.declare_selected_method(call, receiver, intrinsics, span, native_owner, carriers, dependencies)
+            .map_err(|why| {
+                format!(
+                    "{why} while declaring {} in {}",
+                    call.target.render_compact(),
+                    self.body.name
+                )
+            })
+    }
+
+    /// Keep a compiled member or retained instance tied to the same checked receiver and actual callback carrier.
+    fn declare_selected_method(
+        &self,
+        call: &NativeCallFacts,
+        receiver: usize,
+        intrinsics: &[EnumDeclaration],
+        span: SourceSpan,
+        native_owner: &str,
+        carriers: Option<&BTreeMap<usize, PlanType>>,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        let observed = crate::frame_method_arguments::selected_method_receiver(self, call, receiver, intrinsics)?;
+        if self.declare_stored_walk(call, receiver, &observed, intrinsics, &span, dependencies)? {
+            return Ok(());
+        }
+        if crate::operators::is_text_comparison_type(&observed)
+            && let Some(operator) = crate::derived_methods::comparison_dunder_identity(&call.target)
+        {
+            return crate::frame_comparisons::declare_text_dunder(
+                self,
+                call,
+                receiver,
+                operator,
+                intrinsics,
+                &span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            );
+        }
+        let Some(owner) = crate::method_calls::nominal_owner(self.module, &observed) else {
+            return Ok(());
+        };
+        let selected = crate::frame_method_arguments::selected_implementation(self, call, &owner)?;
+        if matches!(selected.identity.origin, SymbolOrigin::Package { .. })
+            && let Some(declaration) = self.compiled_call(&selected.identity, Some(&owner), intrinsics, span.clone())?
+        {
+            let writable = matches!(
+                declaration.parameters.first(),
+                Some(PlanType::ModelMutRef(..) | PlanType::EnumMutRef(..))
+            );
+            crate::frame_method_arguments::declare_indexed_receiver(
+                self,
+                call,
+                &owner,
+                writable,
+                true,
+                intrinsics,
+                &span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            )?;
+            if call.uses_ordinary_defaults()
+                && let Some(body) = self
+                    .module
+                    .loaf_callables
+                    .iter()
+                    .find(|declaration| declaration.canonical == selected.identity)
+                    .and_then(|declaration| declaration.declaration_frame())
+            {
+                self.declare_default_slots(body, call, intrinsics, &span, native_owner, dependencies)?;
+            }
+            return self.declare_external_operands(call, intrinsics, declaration, native_owner, dependencies);
+        }
+        if let Some(method) =
+            crate::frame_method_arguments::selected_method_request(self, call, &owner, &selected, intrinsics, carriers)?
+        {
+            crate::frame_method_arguments::declare_method_operands(
+                self,
+                call,
+                (&owner, &method),
+                intrinsics,
+                &span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            )?;
+            let frame = &self.module.bodies[method.position];
+            self.declare_default_slots(frame, call, intrinsics, &span, native_owner, dependencies)?;
+            if frame.is_async && call.future_site.is_some() {
+                let constructor = self.declare_source_future(
+                    call,
+                    method.position,
+                    (&method.arguments, &method.owned_callable_slots),
+                    intrinsics,
+                    native_owner,
+                    &span,
+                )?;
+                dependencies.guarded_helpers.extend(constructor);
+            }
+            if !method.arguments.is_empty() || crate::traits::is_lazy_method_body(self.module, frame) {
+                dependencies.required_callables.push(method);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Merge deferred declarations between existing events without moving any payload more than once.
+fn insert_in_order<T>(events: &mut Vec<T>, inserts: Vec<(usize, Vec<T>)>) {
+    if !inserts.iter().any(|(_, values)| !values.is_empty()) {
+        return;
+    }
+    let capacity = events.len() + inserts.iter().map(|(_, values)| values.len()).sum::<usize>();
+    let original = std::mem::replace(events, Vec::with_capacity(capacity));
+    let mut remaining = original.into_iter();
+    let mut assigned = 0;
+    for (position, additional) in inserts {
+        events.extend(remaining.by_ref().take(position - assigned));
+        events.extend(additional);
+        assigned = position;
+    }
+    events.extend(remaining);
+}

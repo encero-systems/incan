@@ -39,11 +39,11 @@ use crate::options::{assign_carrier, carrier_layout, lower_option_as_mut, replac
 use crate::plan_indices::table_position;
 use crate::resize::emit_resize;
 use crate::sequence_builtins::{argument_type, text_argument};
-use crate::strings::{emit_text_helper, emit_text_slice, text_method};
+use crate::strings::{CheckedTextHelper, emit_text_slice};
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::text_plan::owned_slice_text;
 use crate::text_positions;
-use crate::text_primitives::{copy_frozen_bytes, decode_utf8, encode_utf8};
+use crate::text_primitives::TextPrimitive;
 use crate::tuples::tuple_fields;
 
 /// Dispatch retained builtin registry members to text, numeric resize, or collection boundaries.
@@ -217,8 +217,8 @@ fn lower_string_method(
         builder.owned.push(owned.local);
         return assign_text_result(builder, owned, destination, span);
     }
-    match text_method(method, &receiver_type) {
-        Some((name, result)) => lower_text_helper(builder, name, result, arguments, destination, span),
+    match CheckedTextHelper::for_method(method, &receiver_type) {
+        Some(helper) => lower_text_helper(builder, helper, arguments, destination, span),
         None => refuse_remaining_builtin_method(target),
     }
 }
@@ -391,11 +391,9 @@ fn lower_string_slice(
         ];
         emit_text_slice(builder, text, bounds, Some(positions), span)
     } else {
-        emit_text_helper(
+        crate::frame_text_reads::emit_text_read(
             builder,
-            "slice_text_bounds",
-            PlanType::String,
-            vec![PlanType::StringRef, PlanType::Int, PlanType::Int],
+            crate::frame_text_reads::TextRead::Bounds.declare(false, span),
             operands,
             span,
         )
@@ -498,19 +496,7 @@ fn lower_primitive_decode(
     let [receiver, encoding, errors] = <[Operand; 3]>::try_from(operands)
         .map_err(|_| "unsupported Body IR incomplete builtin codec arguments".to_string())?;
     let policy_type = PlanType::Tuple(vec![TupleElement::Bool, TupleElement::Bool]);
-    let policy = temporary(builder, policy_type.clone(), span);
-    let labels = vec![PlanType::StringRef, PlanType::StringRef];
-    let options = vec![encoding.clone(), errors.clone()];
-    let path = "incan_native_runtime::decode_replacement_policy";
-    external_call(
-        builder,
-        path,
-        labels.clone(),
-        policy_type.clone(),
-        options,
-        policy.clone(),
-        span,
-    );
+    let policy = TextPrimitive::DecodePolicy.emit(builder, vec![encoding.clone(), errors.clone()], span);
     let policy_fields = tuple_fields(&policy, &policy_type, span)?;
     let rejected = builder.new_block(span);
     let accepted = builder.new_block(span);
@@ -520,17 +506,7 @@ fn lower_primitive_decode(
     // Rejected options construct the legacy error without reading the receiver.
     let policy_owners = builder.owned.clone();
     builder.select(rejected);
-    let error = temporary(builder, PlanType::ValidationError, span);
-    let path = "incan_native_runtime::invalid_decoder_options";
-    external_call(
-        builder,
-        path,
-        labels,
-        PlanType::ValidationError,
-        vec![encoding, errors],
-        error.clone(),
-        span,
-    );
+    let error = TextPrimitive::InvalidOptions.emit(builder, vec![encoding, errors], span);
     let (owner, _) = carrier_layout(builder, result)?;
     assign_carrier(
         builder,
@@ -546,16 +522,15 @@ fn lower_primitive_decode(
     builder.select(accepted);
     builder.owned = policy_owners;
     let replace_invalid = read_place(policy_fields[1].clone(), false, span);
-    let byte_view = PlanType::ListRef(ListLeaf::U8, 1);
     let decoded = if frozen {
-        let copied = copy_frozen_bytes(builder, receiver, span);
+        let copied = TextPrimitive::CopyFrozenBytes.emit(builder, vec![receiver], span);
         let local = copied.local;
         let encoded = list_borrow(builder, copied, false, span)?;
-        let decoded = decode_utf8(builder, encoded, byte_view, replace_invalid, span);
+        let decoded = TextPrimitive::Decode.emit(builder, vec![encoded, replace_invalid], span);
         drop_owned(builder, local, span);
         decoded
     } else {
-        decode_utf8(builder, receiver, byte_view, replace_invalid, span)
+        TextPrimitive::Decode.emit(builder, vec![receiver, replace_invalid], span)
     };
     adapt_decoded(builder, decoded, output, owner, span)?;
     builder.finish(TerminatorKind::Goto(after), span);
@@ -582,17 +557,8 @@ fn adapt_decoded(
     forget_owned(builder, decoded.local);
     let decoded_owners = builder.owned.clone();
     builder.select(invalid);
-    let adapted = temporary(builder, PlanType::ValidationError, span);
     let detail = read_place(decoded_fields[1].clone(), true, span);
-    external_call(
-        builder,
-        "incan_native_runtime::invalid_utf8_error",
-        vec![PlanType::String],
-        PlanType::ValidationError,
-        vec![detail],
-        adapted.clone(),
-        span,
-    );
+    let adapted = TextPrimitive::InvalidUtf8.emit(builder, vec![detail], span);
     assign_carrier(
         builder,
         output.clone(),
@@ -625,17 +591,13 @@ fn lower_primitive_encode(
     let (Some(value), Some(label)) = (operands.next(), operands.next()) else {
         return;
     };
-    let validated = temporary(builder, PlanType::Unit, span);
-    external_call(
-        builder,
-        "incan_native_runtime::validate_encoder_label",
-        vec![PlanType::StringRef],
-        PlanType::Unit,
-        vec![label],
-        validated,
-        span,
-    );
-    let encoded = encode_utf8(builder, value, frozen, span);
+    TextPrimitive::ValidateEncoderLabel.emit(builder, vec![label], span);
+    let operation = if frozen {
+        TextPrimitive::EncodeFrozen
+    } else {
+        TextPrimitive::Encode
+    };
+    let encoded = operation.emit(builder, vec![value], span);
     replace_owned_destination(builder, output, RvalueKind::Use(read_place(encoded, true, span)), span);
 }
 
@@ -657,10 +619,8 @@ fn lower_selected_float(
     if method == FloatMethodId::Sqrt {
         return lower_float_square_root(builder, receiver, arguments, destination, span);
     }
-    match float_method(method, &receiver) {
-        Some((name, parameters, result)) => {
-            lower_float_method(builder, &name, parameters, result, arguments, destination, span)
-        }
+    match crate::frame_float_methods::select(method, &receiver, span) {
+        Some(declaration) => lower_float_method(builder, declaration, arguments, destination, span),
         None => refuse_remaining_builtin_method(target),
     }
 }
@@ -690,59 +650,28 @@ fn lower_float_square_root(
     let output = call_destination(builder, destination, PlanType::Float, span)?;
     let operand = numeric_receiver(builder, arguments, span)?;
     let widened = coerce_numeric_operand(builder, operand, &PlanType::Float, span)?;
-    external_call(
-        builder,
-        "std::primitive::f64::sqrt",
-        vec![PlanType::Float],
-        PlanType::Float,
-        vec![widened],
-        output,
-        span,
-    );
+    crate::frame_runtime::FrameRuntimeCall::SquareRoot.emit(builder, vec![widened], output, span);
     Ok(())
-}
-
-/// Select the checked native float member; these primitives must not reenter their runtime wrappers.
-fn float_method(method: FloatMethodId, receiver: &PlanType) -> Option<(String, Vec<PlanType>, PlanType)> {
-    let width = match receiver {
-        PlanType::F32 => "f32",
-        PlanType::Float | PlanType::F64 => "f64",
-        _ => return None,
-    };
-    let wide = *receiver != PlanType::F32;
-    match method {
-        FloatMethodId::Powf if wide => Some((
-            "f64::powf".into(),
-            vec![receiver.clone(), receiver.clone()],
-            receiver.clone(),
-        )),
-        FloatMethodId::Abs if wide => Some(("f64::abs".into(), vec![receiver.clone()], PlanType::Float)),
-        FloatMethodId::IsFinite => Some((format!("{width}::is_finite"), vec![receiver.clone()], PlanType::Bool)),
-        FloatMethodId::IsNan => Some((format!("{width}::is_nan"), vec![receiver.clone()], PlanType::Bool)),
-        _ => None,
-    }
 }
 
 /// Call the native float member with the copied receiver and each argument at its checked carrier.
 fn lower_float_method(
     builder: &mut Builder,
-    name: &str,
-    parameters: Vec<PlanType>,
-    result: PlanType,
+    declaration: incan_mir_plan_native::ExternalFunction,
     arguments: &[ArgumentElement],
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if arguments.len() != parameters.len() {
+    if arguments.len() != declaration.parameters.len() {
         return Err("unsupported Body IR float Method arity".into());
     }
     let mut operands = vec![numeric_receiver(builder, arguments, span)?];
-    for (index, parameter) in parameters.iter().enumerate().skip(1) {
+    for (index, parameter) in declaration.parameters.iter().enumerate().skip(1) {
         let argument = argument_value(builder, arguments, index, span)?;
         operands.push(coerce_numeric_operand(builder, argument, parameter, span)?);
     }
-    let output = call_destination(builder, destination, result.clone(), span)?;
-    external_call(builder, name, parameters, result, operands, output, span);
+    let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
+    crate::frame::emit_declared_external(builder, declaration, operands, output, span);
     Ok(())
 }
 
