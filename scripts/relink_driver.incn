@@ -51,6 +51,7 @@ from relink_home import (
     stopped_before_commit,
 )
 from relink_seed import SEED_SOURCE_OPTION, native_sources_changed, select_seed_source
+from relink_seed_standard import match_seed_standard_names, matches_seed_standard_sources
 from relink_source import (
     OvenSourceDecision, ask_oven_sources, oven_source_decision, record_oven_source, require_oven_sources,
 )
@@ -254,6 +255,7 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
         )?
         if seed != "":
             tools = context.with_repo(seed_tool_source(relink, seed)?)
+            tools.stdlib = tools.repo.joinpath("loaves/stdlib").0
     if relink.install and get_or("INCAN_DRIVER_INSTALL", "1") != "0":
         answer = ask_oven_sources(context, relink.toolchain_home.joinpath("bin/incan"))?
         source = Some(oven_source_decision(manifest, answer))
@@ -328,7 +330,9 @@ def prepare_relink_build(
             bootstrap.home = scratch
             bootstrap.seed_driver_home = relink.toolchain_home.0
             match publish_relink_providers(bootstrap, toolchain, seed_version, seed, support):
-                Ok(_) => return Ok(bootstrap)
+                Ok(stdlib) =>
+                    bootstrap.stdlib = stdlib
+                    return Ok(bootstrap)
                 Err(reason) =>
                     remove_resident_scratch(Path(context.builder), scratch)?
                     return Err(reason)
@@ -336,7 +340,7 @@ def prepare_relink_build(
 
 def publish_relink_providers(
     context: NativeContext, seed: Path, seed_version: str, seed_source: str, support: Path,
-) -> Result[None, str]:
+) -> Result[str, str]:
     """Build the candidate's native support, then qualify the seed compiler's standard Loaf publications."""
     toolchain = context.toolchain_directory()
     seed_candidate_toolchain(seed, toolchain)?
@@ -346,13 +350,16 @@ def publish_relink_providers(
     publish_support(context, support)?
     require_unique_runtime_root(context)?
     profiles = standard_profiles(StandardGeneration.SourceClosure)
-    if seed_source == "":
-        return build_standard_packages(context, support, "relink-bootstrap-", profiles, bootstrap=true)
-    standards = seed_standard_context(context, seed_source)?
-    return build_standard_packages(standards, support, "relink-bootstrap-", profiles, bootstrap=true)
+    installed = seed.joinpath("stdlib")
+    if seed_source == "" or matches_seed_standard_sources(context, seed_source, installed)?:
+        build_standard_packages(context, support, "relink-bootstrap-", profiles, bootstrap=true)?
+        return Ok(context.stdlib)
+    standards = seed_standard_context(context, seed_source, installed)?
+    build_standard_packages(standards, support, "relink-bootstrap-", profiles, bootstrap=true)?
+    return Ok(standards.stdlib)
 
 
-def seed_standard_context(context: NativeContext, seed: str) -> Result[NativeContext, str]:
+def seed_standard_context(context: NativeContext, seed: str, installed_stdlib: Path) -> Result[NativeContext, str]:
     """Use the seed's standard modules with the candidate's Rust support and complete package catalog."""
     revision = command_text("git", ["-C", context.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
     root = context.lane.joinpath("seed-standard-source").joinpath(revision).joinpath(seed)
@@ -371,6 +378,7 @@ def seed_standard_context(context: NativeContext, seed: str) -> Result[NativeCon
     _ = command_text("git", ["-C", root.0, "diff", "--exit-code", seed, "--"] + sources)?
     mut standards = context.with_repo(root)
     standards.stdlib = root.joinpath("loaves/stdlib").0
+    match_seed_standard_names(installed_stdlib, Path(standards.stdlib), directories)?
     return Ok(standards)
 
 
@@ -382,7 +390,9 @@ def compile_relink(
     if tools.home.0 != relink.toolchain_home.0:
         compiler_home = tools.home
     prepared = started.elapsed().as_secs_f64()
-    built = build_driver(relink, tools.builder, sysroot, compiler_home, relink.log)?
+    mut selected = relink.built_by(Path(tools.builder))
+    selected.stdlib = tools.stdlib
+    built = build_driver(selected, tools.builder, sysroot, compiler_home, relink.log)?
     compiled = started.elapsed().as_secs_f64()
     println(f"{relink.profile} driver built: {built.executable.0}")
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":

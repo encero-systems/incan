@@ -141,7 +141,7 @@ const fn ordinal_source_adapter(
     PrimitiveSourceAdapterInfo {
         capability: TraitCapabilityId::StableOrdinalKey,
         receiver,
-        package: "incan_stdlib_data",
+        package: super::stdlib::STDLIB_DATA_LOAF,
         module_path: &["ordinal_adapters"],
         declaration_name,
         payload_field: "value",

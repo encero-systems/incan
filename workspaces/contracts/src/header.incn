@@ -33,6 +33,7 @@ const DIRECTIVES: FrozenList[str] = [
     "hosts",
     "trace-invariant",
     "fresh-project",
+    "standard-library-source",
 ]
 # The directives whose lines follow them as an indented block.
 const BLOCKS: FrozenList[str] = [
@@ -106,6 +107,8 @@ pub model Header:
     # Whether the case runs in a new project directory on every runner invocation (`# fresh-project:`), for a case
     # whose claims hold only for a project with no earlier outputs, editor views or graph publications.
     pub fresh_project: bool = false
+    # This project fixture supplies an editable standard-library source Loaf.
+    pub standard_library_source: bool = false
     # The hosts the case runs on (`# hosts:`); empty for every host. Another host reports the case skipped.
     pub hosts: list[str] = []
     # Why the fixture does not hold yet (`# pending:`).
@@ -133,6 +136,8 @@ pub model Header:
             return self.trace_invariant
         if key == "fresh-project":
             return self.fresh_project
+        if key == "standard-library-source":
+            return self.standard_library_source
         return false
 
     pub def expected_exit(self) -> int:
@@ -281,6 +286,11 @@ def scalar_directive(header: Header, number: int, key: str, value: str) -> Resul
         if value != "" or next.fresh_project:
             return Err(f"line {number}: `fresh-project:` takes no value and is declared once")
         next.fresh_project = true
+        return Ok(next)
+    if key == "standard-library-source":
+        if value != "" or next.standard_library_source:
+            return Err(f"line {number}: `standard-library-source:` takes no value and is declared once")
+        next.standard_library_source = true
         return Ok(next)
     if key == "hosts":
         return hosts_directive(next, number, value)

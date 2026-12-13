@@ -411,7 +411,7 @@ mod tests {
         assert_eq!(generated_module(TraitId::Error).as_deref(), Some("primitives::errors"));
         assert_eq!(from_qualified_str("std.primitives.errors.Error"), Some(TraitId::Error));
         assert_eq!(
-            from_bound_str("pub::incan_stdlib_primitives::primitives::errors::Error"),
+            from_bound_str("pub::std/primitives::primitives::errors::Error"),
             Some(TraitId::Error)
         );
         assert_eq!(from_qualified_str("std.traits.error.Error"), None);

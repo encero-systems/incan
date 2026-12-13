@@ -1,7 +1,7 @@
 # behavior: primitive capabilities, async mechanisms, text, authentication, collections and output select no higher-level standard package (#2501)
 # expect-dependencies:
 # expect-std-packages:
-#   incan_stdlib_primitives
+#   std/primitives
 # expect-active-features:
 
 """Use native-backed foundations without a higher-level standard-package dependency."""

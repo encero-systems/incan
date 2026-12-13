@@ -26,6 +26,8 @@ pub const MINIMAL_MANIFEST: str = "[project]\nname = \"{name}\"\nversion = \"0.1
 const PROJECT_ONLY_MANIFEST: str = "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n"
 # Cases with external path dependencies keep their relative layout inside an exclusive scratch directory.
 const STAGED_TREE: str = ".fixture-tree"
+# A fixture that exercises the compiler's own standard source namespace owns this private source root.
+const STANDARD_SOURCE_PROJECT: str = "stdlib/source"
 # The test that obtains its own temporary directory from the built-in harness fixtures.
 const BUILTIN_SCRATCH_CASE: str = "testing/fixtures/test_builtin_fixtures"
 
@@ -50,14 +52,18 @@ pub model Fixture:
         return f"{self.family}/{self.area}/{self.name}"
 
     pub def launch_environment(self, project: Path) -> list[str]:
-        """Keep the built-in scratch fixture's temporary directory inside its declared grant."""
+        """Select fixture-owned temporary paths and standard sources for cases that declare them."""
         if self.case_name() == BUILTIN_SCRATCH_CASE:
             return [f"TMPDIR={project.0}"]
+        if self.standard_library_source():
+            return [f"INCAN_STDLIB={project.parent().0}"]
         return []
 
     pub def project_path(self, scratch: Path) -> Path:
         """Locate the prepared project, including when it sits beside its declared dependencies."""
         directory = self.case_path(scratch)
+        if self.standard_library_source():
+            return directory.joinpath(STANDARD_SOURCE_PROJECT)
         if self.shape == "project":
             staged = directory.joinpath(STAGED_TREE).joinpath(self.case_name())
             if staged.joinpath("loaf.toml").is_file():
@@ -82,6 +88,12 @@ pub model Fixture:
         """Whether the case's header declares `fresh-project:`; admission refuses an unreadable header separately."""
         match self.input.program(self.program):
             Ok(program) => return program.header.fresh_project
+            Err(_) => return false
+
+    pub def standard_library_source(self) -> bool:
+        """Whether the case exercises a Loaf from a selected standard source directory."""
+        match self.input.program(self.program):
+            Ok(program) => return program.header.standard_library_source
             Err(_) => return false
 
 
@@ -201,11 +213,16 @@ pub def materialize_copy(fixture: Fixture, directory: Path) -> Result[Path, str]
     uses_tree, dependencies = staged_dependencies(fixture.entry, fixture.case_name(), source)?
     # 2. The manifest's paths work unchanged and each case still owns all its scratch inputs.
     mut project = ""
-    mut manifest_path = "loaf.toml"
-    if uses_tree:
+    if fixture.standard_library_source():
+        if uses_tree:
+            return Err("a standard source fixture must contain its own dependencies")
+        project = STANDARD_SOURCE_PROJECT
+    elif uses_tree:
         project = f"{STAGED_TREE}/{fixture.case_name()}"
-        manifest_path = f"{project}/loaf.toml"
     mut staged: Dict[str, bytes] = {}
+    mut manifest_path = "loaf.toml"
+    if project != "":
+        manifest_path = f"{project}/loaf.toml"
     staged[manifest_path] = content
     collect(fixture.entry, project, staged, fixture.input)?
     for dependency in dependencies:

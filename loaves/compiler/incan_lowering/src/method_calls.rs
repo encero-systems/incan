@@ -1,6 +1,7 @@
 //! Method calls: checked receivers, selected implementations and their ordinary arguments.
 
 use incan_lang::lang::magic_methods::{self, MagicMethodId};
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use incan_lang::lang::surface::iterator_methods::{IteratorMethodId, as_str as iterator_method_name};
 use incan_mir_plan_native::{
     CalleeKind, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, UnaryOp, assign as plan_assign,
@@ -327,7 +328,7 @@ pub fn is_std_primitives_method(target: &MethodTarget, section: &str, module: &s
     match &identity.origin {
         SymbolOrigin::Module(path) => path.len() == 3 && path[0] == "std" && path[1] == section && path[2] == module,
         SymbolOrigin::Package { library, module_path } => {
-            library == "incan_stdlib_primitives"
+            library == STDLIB_PRIMITIVES_LOAF
                 && module_path.len() == 2
                 && module_path[0] == section
                 && module_path[1] == module
