@@ -40,133 +40,13 @@ use super::install_record::{LOAF_FACTS_SCHEMA, LoafInstallRecord};
 use super::type_scope::module_type_scopes;
 use super::{LibraryManifest, LibraryManifestError};
 
-/// The record identity and value schema every installed compiler record follows.
-pub const COMPILER_RECORD_PROFILE: &str = "incan.compiler-records/2";
+pub(crate) use internal_models_native::library_fact_families::REACHABLE_DECLARATION_ORDINAL;
+use internal_models_native::library_fact_families::address;
+pub(super) use internal_models_native::library_fact_families::record_address;
+pub use internal_models_native::library_fact_families::{COMPILER_RECORD_PROFILE, CompilerRecord, RecordFamily};
 
 /// The executable descriptor's field naming the governed bodies by the digest of their bytes, which carry positions.
 const BODIES_DIGEST_FIELD: &str = "content_digest";
-
-/// The closed record families of one Loaf's installed compiler records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecordFamily {
-    Metadata,
-    Alias,
-    Partial,
-    Model,
-    Class,
-    Function,
-    Trait,
-    Enum,
-    TypeAlias,
-    Newtype,
-    Const,
-    Static,
-    MadePrivateType,
-    /// A Rust trait implementation reached from a type or trait declaration.
-    TraitImplementation,
-    Vocabulary,
-    SoftKeyword,
-    ContractMetadata,
-    Documentation,
-    /// The executable descriptor executable resolution checks a reached Loaf against.
-    ExecutableDescriptor,
-    /// Physical authority over a library's executable declaration ranges.
-    ExecutableRangeSet,
-    /// Exact byte extent and authorization of one executable declaration.
-    ExecutableRange,
-    /// The public executable identities a Loaf declares itself.
-    PublicIdentities,
-    /// The runtime callables native lowering binds by their public path.
-    RuntimeBindings,
-    /// One authenticated public runtime facade, addressed by the path selected by lowering.
-    RuntimeBinding,
-    /// Addresses of the existing declarations authored under a name, in declaration order.
-    DeclarationSource,
-    /// One public namespace of the checked API: its members, child modules and the identities of its public paths, and
-    /// what its parent namespace publishes under its name.
-    PublicNamespace,
-    /// One name an exported enum publishes at the package root beside its own: a variant or a variant alias.
-    EnumVariant,
-    /// One module's type scope: the type or trait declaration each spelling among its declarations names.
-    TypeScope,
-    /// The checked interface installed before a consumer asks for any individual layout.
-    InstallRecord,
-}
-
-impl RecordFamily {
-    /// Families selected by a published compiler record directory.
-    pub const ALL: [Self; 29] = [
-        Self::Metadata,
-        Self::Alias,
-        Self::Partial,
-        Self::Model,
-        Self::Class,
-        Self::Function,
-        Self::Trait,
-        Self::Enum,
-        Self::TypeAlias,
-        Self::Newtype,
-        Self::Const,
-        Self::Static,
-        Self::MadePrivateType,
-        Self::TraitImplementation,
-        Self::Vocabulary,
-        Self::SoftKeyword,
-        Self::ContractMetadata,
-        Self::Documentation,
-        Self::ExecutableDescriptor,
-        Self::ExecutableRangeSet,
-        Self::ExecutableRange,
-        Self::PublicIdentities,
-        Self::RuntimeBindings,
-        Self::RuntimeBinding,
-        Self::DeclarationSource,
-        Self::PublicNamespace,
-        Self::EnumVariant,
-        Self::TypeScope,
-        Self::InstallRecord,
-    ];
-
-    /// The family's spelling in record keys.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Metadata => "metadata",
-            Self::Alias => "alias",
-            Self::Partial => "partial",
-            Self::Model => "model",
-            Self::Class => "class",
-            Self::Function => "function",
-            Self::Trait => "trait",
-            Self::Enum => "enum",
-            Self::TypeAlias => "type-alias",
-            Self::Newtype => "newtype",
-            Self::Const => "const",
-            Self::Static => "static",
-            Self::MadePrivateType => "made-private-type",
-            Self::TraitImplementation => LibraryDeclarationKind::TraitImplementation.name(),
-            Self::Vocabulary => "vocabulary",
-            Self::SoftKeyword => "soft-keyword",
-            Self::ContractMetadata => "contract-metadata",
-            Self::Documentation => "documentation",
-            Self::ExecutableDescriptor => "executable-descriptor",
-            Self::ExecutableRangeSet => super::executable_ranges::HEAD,
-            Self::ExecutableRange => super::executable_ranges::RANGE,
-            Self::PublicIdentities => "public-identities",
-            Self::RuntimeBindings => "runtime-bindings",
-            Self::RuntimeBinding => "runtime-binding",
-            Self::DeclarationSource => "declaration-source",
-            Self::PublicNamespace => "public-namespace",
-            Self::EnumVariant => "enum-variant",
-            Self::TypeScope => "type-scope",
-            Self::InstallRecord => "install-record",
-        }
-    }
-
-    /// The hash of the family's value model: its schema within the record profile.
-    fn model_description_hash(self) -> String {
-        sha256_hex(format!("{COMPILER_RECORD_PROFILE}/{}/crumb-value/1", self.as_str()).as_bytes())
-    }
-}
 
 /// Read the checked registry projection alone from a compiled library's contract record.
 pub fn read_registry_metadata(
@@ -233,38 +113,9 @@ impl RecordContentVerification {
     }
 }
 
-/// One installed compiler record of a Loaf.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompilerRecord {
-    pub family: RecordFamily,
-    /// The record's position among its family's records.
-    pub index: usize,
-    /// The declaration or Loaf name the record is addressed by.
-    pub name: String,
-    /// The record's encoded value.
-    pub value: Vec<u8>,
-}
-
-impl CompilerRecord {
-    /// The record's key below its Loaf: family, ordinal and the digest of its name.
-    pub fn key(&self) -> String {
-        record_address(self.family, self.index, &self.name)
-    }
-}
-
-/// Construct the archive address for a selected family and declared name.
-pub(super) fn record_address(family: RecordFamily, index: usize, name: &str) -> String {
-    address(family.as_str(), index, name)
-}
-
 /// Address a declaration by its stable kind and identity, independently of any public alias.
 pub(crate) fn scoped_record_address(key: &LibraryDeclarationKey) -> String {
     address(key.kind.name(), REACHABLE_DECLARATION_ORDINAL, &key.identity)
-}
-
-/// Encode the common archive coordinate for a selected kind, name and publisher order.
-fn address(kind: &str, index: usize, name: &str) -> String {
-    format!("{kind}/{index:08}/{}", sha256_hex(name.as_bytes()))
 }
 
 /// The two digests of one Loaf's compiler records.
@@ -283,10 +134,6 @@ pub struct CompilerRecordSet {
     pub records: Vec<CompilerRecord>,
     pub digests: FactDigests,
 }
-
-/// Auxiliary named views use ordinary ordinals. Higher ordinals address closure-only declarations in the same
-/// record families, without making them direct package-root imports.
-pub(crate) const REACHABLE_DECLARATION_ORDINAL: usize = 1 << 31;
 
 /// A producer's indexed compiler records and the exact publication receipt that authenticates them.
 pub struct PreparedLoafFacts {
