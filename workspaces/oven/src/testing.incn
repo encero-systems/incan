@@ -509,7 +509,7 @@ def rust_inventory_output(
 ) -> Result[Output, str]:
     """Read the same governed Rust harness's inventory before starting its selected tests."""
     if let Some(launch) = selected:
-        child = launch.start(command, Stdio.null(), Stdio.piped(), Stdio.piped())?
+        child = launch.start(command, Stdio.null(), Stdio.piped(), Stdio.piped(), evidence=false)?
         return child.wait_with_output().map_err((error) => f"cannot list {binary}: {error}")
     return command.output().map_err((error) => f"cannot list {binary}: {error}")
 

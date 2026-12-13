@@ -1,6 +1,8 @@
 """Admit only the options each command applies, before a command reads its project or toolchain."""
 
 from std.fs import Path
+from command_help import UNIT_VALUE_OPTIONS
+from runner_options import RUNNER_VALUE_OPTIONS
 from intake import entry_source
 from surfaces import OVEN, invoked
 from unit import project_root_of
@@ -62,3 +64,49 @@ pub def require_command_options(command: str, options: Options) -> Result[None, 
                     if entry.name() == "lib.incn":
                         return Err("--program-entry requires an Incan program build")
     return Ok(None)
+
+
+pub model ReportRequest:
+    """The report options of a foreground command and its arguments left once they are removed."""
+
+    pub format: Option[str] = None
+    pub output: Option[str] = None
+    pub remaining: list[str] = []
+
+
+pub def parse_report(arguments: list[str]) -> Result[ReportRequest, str]:
+    """Remove `--report FORMAT` and `--report-output PATH`; JSON is the one report format."""
+    mut request = ReportRequest()
+    mut index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--":
+            request.remaining = request.remaining + arguments[index:]
+            break
+        if argument in ["--report", "--report-output"]:
+            if index + 1 >= len(arguments):
+                return Err(f"`{argument}` needs a value")
+            if argument == "--report":
+                if request.format is not None:
+                    return Err("give `--report` once")
+                request.format = Some(arguments[index + 1])
+            else:
+                if request.output is not None:
+                    return Err("give `--report-output` once")
+                request.output = Some(arguments[index + 1])
+            index += 2
+            continue
+        request.remaining.append(argument)
+        index += 1
+        if argument in UNIT_VALUE_OPTIONS or argument in RUNNER_VALUE_OPTIONS or argument in ["-c", "--command"]:
+            if index < len(arguments):
+                request.remaining.append(arguments[index])
+                index += 1
+    match request.format:
+        Some(format) =>
+            if format != "json":
+                return Err(f"`--report` is json, got `{format}`")
+        None =>
+            if request.output is not None:
+                return Err("--report-output requires --report json")
+    return Ok(request)

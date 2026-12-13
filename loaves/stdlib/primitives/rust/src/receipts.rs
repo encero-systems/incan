@@ -1,22 +1,26 @@
 //! Runtime ownership of the receipts emitted by checked provider calls.
 
 use std::cell::RefCell;
-use std::sync::Mutex;
+use std::random::{Rng, SystemRng};
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use incan_authority::authority::{OperationAuthority, host_capability};
+use incan_authority::receipt_channel::{RECEIPT_AUDIT_KEY, receive_receipt_output};
+use incan_authority::receipt_journal::ReceiptJournal;
 use incan_authority::receipts::{
     AttributeSensitivity, OperationReceipt, ReceiptAttribute, ReceiptStatus, ReplayClassification,
 };
 use incan_authority::{AuthorityDecision, AuthorityDenialReason, AuthorityMode};
 use incan_lang::lang::stdlib::HostCapability;
 
-use crate::receipt_redaction::{RECEIPT_AUDIT_KEY, protected};
+use crate::receipt_redaction::protected;
 
 thread_local! {
     static ACTIVE: RefCell<Vec<PendingReceipt>> = const { RefCell::new(Vec::new()) };
 }
 
+static JOURNAL: OnceLock<Option<ReceiptJournal>> = OnceLock::new();
 static NEXT: AtomicI64 = AtomicI64::new(1);
 static COMPLETED: Mutex<Vec<OperationReceipt>> = Mutex::new(Vec::new());
 
@@ -33,6 +37,9 @@ impl PendingReceipt {
     fn new(decision: AuthorityDecision) -> Self {
         let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
         assert!(sequence > 0, "operation receipt sequence is exhausted");
+        if let Some(journal) = journal(decision.mode) {
+            require_journal(journal.started(sequence.cast_unsigned()));
+        }
         let parent = ACTIVE.with(|active| active.borrow().last().map(|pending| pending.sequence.cast_unsigned()));
         Self {
             sequence,
@@ -65,6 +72,10 @@ impl PendingReceipt {
             Ok(receipt) => receipt,
             Err(error) => panic!("invalid runtime operation receipt: {error}"),
         };
+        if let Some(journal) = journal(receipt.authority().mode) {
+            require_journal(journal.completed(&receipt));
+            return;
+        }
         COMPLETED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -117,6 +128,34 @@ impl PendingReceipt {
         } else {
             self.attributes.push(attribute);
         }
+    }
+}
+
+/// Initialize a requested launch journal before authored code, including runs with zero operations.
+pub(crate) fn initialize(mode: AuthorityMode) {
+    if mode != AuthorityMode::Permissive {
+        journal(mode);
+    }
+}
+
+/// Bind one writer identity to the adopted descriptor, without extra work for an unreported launch.
+fn journal(mode: AuthorityMode) -> Option<&'static ReceiptJournal> {
+    JOURNAL
+        .get_or_init(|| {
+            let output = require_journal(receive_receipt_output().map_err(|error| error.to_string()))?;
+            let mut nonce = [0; 16];
+            SystemRng::default().fill_bytes(&mut nonce);
+            let process = format!("{:032x}", u128::from_be_bytes(nonce));
+            Some(require_journal(ReceiptJournal::open(output, process, mode)))
+        })
+        .as_ref()
+}
+
+/// A sink failure is an incomplete run, never an apparent successful receipt publication.
+fn require_journal<T>(result: Result<T, String>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(reason) => panic!("operation receipts are incomplete: {reason}"),
     }
 }
 

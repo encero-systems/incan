@@ -31,6 +31,7 @@ pub model Options:
     pub interop_target: str = ""
     pub authority_mode: Option[str] = None
     pub allow: list[str] = []
+    pub receipt_output: Option[str] = None
     # One CLI preparation owns its source readings, including its provider callbacks.
     pub manifests: ManifestReader = ManifestReader()
 

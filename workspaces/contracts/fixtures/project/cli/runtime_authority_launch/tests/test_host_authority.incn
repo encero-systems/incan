@@ -1,4 +1,4 @@
-from std.environ import get
+from std.environ import get, get_secret
 from std.runtime import CapabilityDenied
 from std.testing import fixture
 from std.uuid import UUID
@@ -32,3 +32,9 @@ def test_random_denied() -> Result[None, str]:
     match UUID.v4():
         Err(CapabilityDenied(_)) => return Ok(None)
         _ => return Err("ungranted randomness was not refused")
+
+
+def test_receipt_report_fixture() -> None:
+    """Exercise both a granted secret read and a handled denial in the reporting harness."""
+    _ = get_secret("INCAN_AUTHORITY_SECRET")
+    _ = get("INCAN_AUTHORITY_REFUSED")

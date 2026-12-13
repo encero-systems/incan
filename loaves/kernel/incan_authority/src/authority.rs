@@ -161,6 +161,11 @@ impl StaticAuthority {
         self
     }
 
+    /// The launch mode, independent of whether the current operation has a grant.
+    pub const fn mode(&self) -> AuthorityMode {
+        self.mode
+    }
+
     /// The capability identities common to the invocation and its host ceiling, before matching operation scope.
     pub fn effective_grants(&self) -> BTreeSet<CanonicalSymbolId> {
         self.granted

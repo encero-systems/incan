@@ -42,6 +42,7 @@ fn governed_program_keeps_read_write_and_environment_separate() -> io::Result<()
             read: vec![readable.to_string_lossy().into_owned()],
             write: vec![writable.to_string_lossy().into_owned()],
             execute: Vec::new(),
+            receipt_output: None,
             environment: vec![("INCAN_TEST_PROGRAM_FIXTURE".into(), fixture.0.as_os_str().to_owned())],
         },
         Stdio::null(),
