@@ -80,6 +80,7 @@ pub model RetainingRevision[T] with Reconstruct:
         return hexlify(self.identity)
 
 
+@derive(Eq, Hash)
 pub model PayloadRef with Reconstruct:
     """An inert local payload identity retained by a database record's checked reference field."""
 
