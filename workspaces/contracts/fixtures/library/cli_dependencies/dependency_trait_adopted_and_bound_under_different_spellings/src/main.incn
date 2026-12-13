@@ -1,4 +1,4 @@
-# behavior: a dependency's trait is one trait under every spelling a consumer uses: a consumer's model that adopts it under one spelling meets a bound that names the trait under another (the trait, an import alias, the dependency's alias and a module-bound spelling), a dependency's trait named through a module binding, as the trait or as the dependency's alias of it, is the dependency's own trait, so the dependency's model reached through the binding meets a bound on either spelling, and a trait imported under an alias or exported under one makes the dependency's model meet a bound on either spelling while a consumer's model adopts it with its own methods
+# behavior: trait bounds agree across import spellings, and a default's Self meets a transitive dependency bound (#4436)
 # expect-stdout:
 #   mine
 #   YOURS
@@ -10,6 +10,7 @@
 #   dep
 #   MINE
 #   yours
+#   inherited
 #   dep!
 #   dep
 #   MINE
