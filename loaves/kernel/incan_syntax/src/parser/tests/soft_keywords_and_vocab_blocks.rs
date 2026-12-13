@@ -60,6 +60,7 @@ const SOFT_KEYWORD_PARSE_CASES: &[ParseCase] = &[
 from std.async.time import sleep
 import std.async
 from std import async
+from std.runtime.host.model import invoke as model_invoke
 "#,
         check: |_source, program| {
             let Declaration::Import(decl) = &program.declarations[0].node else {
@@ -104,6 +105,21 @@ from std import async
             };
             assert_eq!(module.segments, vec!["std"]);
             assert_eq!(items[0].name, "async");
+
+            let Declaration::Import(model_import) = &program.declarations[3].node else {
+                return Err(vec![CompileError::new(
+                    "parser test internal error: expected model capability import".to_string(),
+                    program.declarations[3].span,
+                )]);
+            };
+            let ImportKind::From { module, items } = &model_import.kind else {
+                return Err(vec![CompileError::new(
+                    "parser test internal error: expected model from-import kind".to_string(),
+                    program.declarations[3].span,
+                )]);
+            };
+            assert_eq!(module.segments, vec!["std", "runtime", "host", "model"]);
+            assert_eq!(items[0].name, "invoke");
             Ok(())
         },
     },

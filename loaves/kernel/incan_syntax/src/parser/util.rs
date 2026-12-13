@@ -102,17 +102,10 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(name)
             }
-            TokenKind::Keyword(KeywordId::Rust) => {
+            TokenKind::Keyword(id @ (KeywordId::Rust | KeywordId::Async | KeywordId::Await | KeywordId::Model)) => {
+                let name = incan_lang::lang::keywords::as_str(*id).to_owned();
                 self.advance();
-                Ok("rust".to_string())
-            }
-            TokenKind::Keyword(KeywordId::Async) => {
-                self.advance();
-                Ok("async".to_string())
-            }
-            TokenKind::Keyword(KeywordId::Await) => {
-                self.advance();
-                Ok("await".to_string())
+                Ok(name)
             }
             _ => Err(errors::expected_identifier(
                 &format!("{:?}", self.peek().kind),
