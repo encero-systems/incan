@@ -104,6 +104,7 @@ import primitives.vocab.transport
 import reflection
 import registry
 import result
+import runtime.capabilities
 import runtime.host
 import runtime.providers
 import this

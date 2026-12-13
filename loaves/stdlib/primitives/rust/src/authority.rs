@@ -8,6 +8,10 @@ use incan_authority::authority::{
     ScopedGrant, StaticAuthority, program_current_dir, resolve_restriction,
 };
 
+mod lexical;
+
+pub use lexical::{enter_capability_scope, poll_with_capability_scope};
+
 tokio::task_local! {
     static RESTRICTIONS: AuthorityRestrictions;
 }
@@ -54,10 +58,18 @@ pub fn authority_scope_text(value: &String) -> &str {
 
 /// Bind evaluated source scopes to a checked capability for a standard dispatch boundary.
 pub fn restriction_specification(declaration: &str, values: &[&str]) -> String {
-    let result = (|| -> Result<String, Box<dyn std::error::Error>> {
+    let selected = checked_restriction(declaration, values);
+    match serde_json::to_string(&selected) {
+        Ok(value) => value,
+        Err(error) => panic!("cannot encode checked capability restriction: {error}"),
+    }
+}
+
+/// Use the same typed declaration and physical-scope resolution for value and lexical limits.
+fn checked_restriction(declaration: &str, values: &[&str]) -> ScopedGrant {
+    let result = (|| -> Result<ScopedGrant, Box<dyn std::error::Error>> {
         let declaration = serde_json::from_str(declaration)?;
-        let selected = resolve_restriction(declaration, values, &program_current_dir()?)?;
-        Ok(serde_json::to_string(&selected)?)
+        Ok(resolve_restriction(declaration, values, &program_current_dir()?)?)
     })();
     match result {
         Ok(value) => value,
@@ -101,15 +113,12 @@ impl Restriction {
 
 /// Decide a host operation under the run policy and the limits inherited by the current task.
 pub fn authorize(authority: &StaticAuthority, request: &AuthorityRequest) -> OperationAuthority {
-    match RESTRICTIONS.try_with(|limits| authority.authorize(request, limits)) {
-        Ok(authority) => authority,
-        Err(_) => authority.authorize(request, &AuthorityRestrictions::default()),
-    }
+    authority.authorize(request, &active_restrictions().unwrap_or_default())
 }
 
 /// Capture the current restriction chain at spawn, before the child can run independently.
 pub(crate) fn active_restrictions() -> Option<AuthorityRestrictions> {
-    RESTRICTIONS.try_with(AuthorityRestrictions::clone).ok()
+    lexical::extend(RESTRICTIONS.try_with(AuthorityRestrictions::clone).ok())
 }
 
 /// Run a dispatched future with its already selected limits across every poll and cancellation.
