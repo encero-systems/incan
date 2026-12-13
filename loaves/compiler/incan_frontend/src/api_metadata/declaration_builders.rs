@@ -126,6 +126,7 @@ pub(super) fn api_function(
         params: callable.params,
         return_type: callable.return_type,
         is_async: callable.is_async,
+        return_surface_type_name: checker.alias_surface_type_name(&function.return_type.node),
     }
 }
 
@@ -360,6 +361,7 @@ pub(super) fn api_type_alias(
     alias: &TypeAliasDecl,
     span: Span,
     export: &CheckedTypeAliasExport,
+    checker: &TypeChecker,
     module_path: &[String],
 ) -> ApiTypeAlias {
     ApiTypeAlias {
@@ -370,6 +372,7 @@ pub(super) fn api_type_alias(
             type_params: type_params(&export.type_params),
             target: type_ref_from_resolved(&export.target),
         },
+        target_surface_type_name: checker.alias_surface_type_name(&alias.target.node),
     }
 }
 

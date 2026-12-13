@@ -342,6 +342,11 @@ fn shape_api_function(result_dependencies: bool) -> Description {
             ModelField::new(b"\xa2\x0b\x52\xfa\xe5\x7c", "params", "list<record@5e91aed5a32f>"),
             ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
             ModelField::new(b"\x4e\x13\xcb\x86\xec\x33", "is_async", "boolean"),
+            ModelField::non_canonical(
+                b"\x3d\xc8\x21\x69\x55\x71",
+                "return_surface_type_name",
+                "option<string>",
+            ),
         ],
         result_dependencies,
     )
@@ -379,6 +384,11 @@ fn shape_api_method(reads: bool) -> Description {
             b"\x74\x5f\x56\x2a\xc4\x0d",
             "made_private",
             "option<record@aeee71bb1d3f>",
+        ),
+        ModelField::non_canonical(
+            b"\x3d\xc8\x21\x69\x55\x71",
+            "return_surface_type_name",
+            "option<string>",
         ),
     ];
     if reads {
@@ -563,6 +573,11 @@ fn shape_api_type_alias() -> Description {
             ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
             ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
             ModelField::new(b"\x28\xfc\xea\x90\x7b\x58", "type_alias", "record@2fa968c701a3"),
+            ModelField::non_canonical(
+                b"\xb9\x20\xe3\x7e\x0f\xfb",
+                "target_surface_type_name",
+                "option<string>",
+            ),
         ],
     )
 }
