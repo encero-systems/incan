@@ -6,6 +6,8 @@ use super::{
     ModelContractMetadataPackage, NativeUnionExport, SemanticSourceTargetKind, Serialize,
     legacy_library_identity_graph,
 };
+use incan_semantics_core::SymbolOrigin;
+use incan_semantics_core::authority::CapabilityGrantDeclaration;
 
 /// RFC 048 metadata persisted into `.incnlib`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -136,7 +138,39 @@ pub struct CompiledProviderMetadata {
     pub operation_descriptors: Vec<ProviderOperationMetadata>,
     /// Checked capability declarations available to selections of this artifact's provider operations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub capability_declarations: Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>,
+    pub capability_declarations: Vec<CapabilityGrantDeclaration>,
+}
+
+impl CompiledProviderMetadata {
+    /// Enumerate checked public capabilities declared in this package's exact module.
+    pub(crate) fn module_capabilities<'a>(
+        &'a self,
+        package: &str,
+        module: &[String],
+    ) -> impl Iterator<Item = &'a CapabilityGrantDeclaration> {
+        self.capability_declarations.iter().filter(move |declaration| {
+            let identity = &declaration.identity;
+            let SymbolOrigin::Package { library, module_path } = &identity.origin else {
+                return false;
+            };
+            let published = match module_path.split_first() {
+                Some((root, rest)) if root == incan_lang::lang::stdlib::STDLIB_ROOT => rest,
+                _ => module_path,
+            };
+            library == package && published == module && identity.kind == SemanticSourceTargetKind::Capability
+        })
+    }
+
+    /// Resolve a public capability by its declaration name, preserving its original identity.
+    pub(crate) fn module_capability(
+        &self,
+        package: &str,
+        module: &[String],
+        name: &str,
+    ) -> Option<&CapabilityGrantDeclaration> {
+        self.module_capabilities(package, module)
+            .find(|declaration| declaration.identity.declaration_name == name)
+    }
 }
 
 impl Default for CompiledProviderMetadata {
