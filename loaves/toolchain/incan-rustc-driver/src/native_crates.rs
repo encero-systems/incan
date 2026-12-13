@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use crate::plan::{CalleeKind, Constant, Operand, OperandKind, Plan, PlanType, RvalueKind, StatementKind};
 use incan_driver::unit::UnitLoaf;
 use incan_frontend::loaf_index::{LoafNativeClosure, NativeAnchors};
+use incan_loaf_names::native_crate_name;
 use rustc_ast::{
     self as ast,
     visit::{self, Visitor},
@@ -177,6 +178,8 @@ impl<'ast> Visitor<'ast> for MacroAttributeRoots {
 /// coherent dependency closure.
 /// Ambient standard packages contribute bindings only when the checked executable declaration closure reaches
 /// them. Explicit non-standard providers retain their existing exact-binding authority.
+/// A toolchain-provided facade can supply its own profile archive only when the checked declaration closure
+/// reaches it and the plan requires its native root. These ambient archives are omitted from the direct inputs.
 /// Each closure's anchored references resolve against the current home's `anchors`.
 pub(crate) fn link_externs(
     plan: &crate::plan::Plan,
@@ -201,11 +204,23 @@ pub(crate) fn link_externs(
         .filter(|loaf| !loaf.standard || reached.contains(&loaf.name))
         .map(|loaf| LoafNativeClosure::read(&loaf.dir, &loaf.name, anchors).map_err(|error| error.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
+    let facade_archives: Vec<_> = loaves
+        .iter()
+        .filter(|loaf| loaf.toolchain_provided && reached.contains(&loaf.name))
+        .filter_map(|loaf| {
+            let alias = native_crate_name(&loaf.name);
+            roots.contains(alias.as_str()).then(|| {
+                let artifact = loaf.dir.join(format!("lib{alias}.rlib"));
+                (alias, artifact)
+            })
+        })
+        .collect();
     let mut selected = direct.to_vec();
     for root in roots {
         let mut candidates = direct
             .iter()
             .chain(closures.iter().flat_map(|closure| &closure.externs))
+            .chain(&facade_archives)
             .filter(|(name, _)| name == root);
         let Some((_, artifact)) = candidates.next() else {
             if let Some(path) = nominal_paths(plan).find(|path| callee_root(path) == Some(root)) {
