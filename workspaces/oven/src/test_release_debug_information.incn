@@ -1,0 +1,57 @@
+"""A release library carries no debug information; a debug library keeps it for edit-time diagnostics."""
+
+from rust::std::process import Command
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, write
+from engine_endpoint import stop_engines
+from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
+
+# The section name every object format gives a compile unit's debug entries: `.debug_info` in ELF, `__debug_info` in
+# Mach-O.
+const DEBUG_SECTION: str = "debug_info"
+const LIBRARY: str = "release_debug_probe"
+
+
+pub def test_a_release_library_carries_no_debug_information() -> Result[None, str]:
+    """
+    Release executables strip the debug information of everything they link, so a release library has no reader for
+    its own and emitting it would only make the native backend carry it. The same library built for debug keeps it.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    project = root.joinpath("library")
+    make_directory(project.joinpath("src"))?
+    write(project.joinpath("loaf.toml"), f"[project]\nname = '{LIBRARY}'\nversion = '0.1.0'\n")?
+    write(project.joinpath("src/lib.incn"), "pub def answer(value: int) -> int:\n    return value * 6 + 1\n")?
+    bakery = root.joinpath("bakery")
+    outcome = debug_sections(binary, project, bakery)
+    # The builds' engine was launched by the child under its own identity, so it is stopped by the identity it
+    # recorded in the Bakery, whatever the builds' outcome.
+    _ = stop_engines(bakery).map_err((refusal) => refusal.detail)?
+    release, debug = outcome?
+    assert release == 0, f"the release library carries {release} debug sections"
+    assert debug > 0, "the debug library carries no debug sections"
+    return Ok(None)
+
+
+def debug_sections(binary: str, project: Path, bakery: Path) -> Result[tuple[int, int], str]:
+    """Build the library for both profiles and count the debug sections each profile's archive names."""
+    mut counts: list[int] = []
+    for profile in ["release", "debug"]:
+        built = Command
+            .new(binary)
+            .args(["build", project.0, "--profile", profile])
+            .current_dir(project.0)
+            .env("INCAN_BAKERY", bakery.0)
+            .output()
+            .map_err((error) => str(error))?
+        if not built.status.success():
+            diagnostic = built.stderr.decode("utf-8", "replace").map_err((error) => str(error))?
+            return Err(f"{profile} build: {diagnostic}")
+        archive = project.joinpath(f"target/incan/loaves/{LIBRARY}/{profile}/lib{LIBRARY}.rlib")
+        contents = io_result(archive.read_bytes())?.decode("utf-8", "replace").map_err((error) => str(error))?
+        counts.append(len(contents.split(DEBUG_SECTION)) - 1)
+    return Ok((counts[0], counts[1]))
