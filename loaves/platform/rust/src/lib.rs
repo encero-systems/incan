@@ -20,7 +20,9 @@ use std::io;
 use std::sync::OnceLock;
 
 pub use filesystem_status::{anonymous_input_clock, read_followed_status, read_opened_status, volume_scratch};
-pub use process_boundary::{dial_nonblocking, peer_pid, process_stamp, spawn_unmasked, wait_socket, write_socket};
+pub use process_boundary::{
+    ProcessProbe, dial_nonblocking, peer_pid, read_socket, spawn_unmasked, wait_socket, write_socket,
+};
 
 mod process_boundary;
 

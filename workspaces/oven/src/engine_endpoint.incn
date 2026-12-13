@@ -222,7 +222,8 @@ def starting_engine(selected: Borrowed[ServiceEndpoint]) -> Option[ProcessWatch]
     if let Ok(text) = start_record(selected).read_text("utf-8", "strict"):
         fields = text.strip().split("\n")
         if len(fields) == 2 and process_number(fields[0]) and process_number(fields[1]):
-            return Some(ProcessWatch(pid=int(fields[0]), stamp=int(fields[1]), role="engine"))
+            if let Ok(watch) = ProcessWatch.recorded(int(fields[0]), int(fields[1]), "engine"):
+                return Some(watch)
     return None
 
 
