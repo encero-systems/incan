@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use incan_lang::lang::keywords::LOAF_IMPORT_ROOT;
+
 use super::{Ident, Spanned, Type, Visibility};
 
 // ============================================================================
@@ -37,7 +39,7 @@ pub struct ImportDecl {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum ImportKind {
-    /// `import foo::bar::baz` or `import crate::config` - Rust-style module path
+    /// An Incan module or declaration import, such as `import foo.bar` or `import loaf.config`.
     Module(ImportPath),
     /// `from module import item1, item2` or `from ..utils import x` - Python-style multi-import
     From { module: ImportPath, items: Vec<ImportItem> },
@@ -84,12 +86,12 @@ pub enum ImportKind {
 /// A path in an import statement, supporting:
 /// - Simple paths: `models`, `utils::helpers`
 /// - Relative paths: `..common`, `super::utils`
-/// - Absolute paths: `crate::config`
+/// - Absolute paths: `loaf.config`
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ImportPath {
     /// How many parent levels to go up (0 = current/absolute, 1 = parent, 2 = grandparent, etc.)
     pub parent_levels: usize,
-    /// Whether this is an absolute path from project root (crate::...)
+    /// Whether this path starts at the Loaf's source root.
     pub is_absolute: bool,
     /// The path segments (module names)
     pub segments: Vec<Ident>,
@@ -120,26 +122,26 @@ impl ImportPath {
         }
     }
 
-    /// Convert to Rust-style path string (using ::)
-    pub fn to_rust_path(&self) -> String {
+    /// Render the canonical Incan spelling of a source import.
+    pub fn to_incan_path(&self) -> String {
         let mut parts = Vec::new();
 
         if self.is_absolute {
-            parts.push("crate".to_string());
+            parts.push(LOAF_IMPORT_ROOT);
         } else {
             for _ in 0..self.parent_levels {
-                parts.push("super".to_string());
+                parts.push("super");
             }
         }
 
-        parts.extend(self.segments.clone());
-        parts.join("::")
+        parts.extend(self.segments.iter().map(String::as_str));
+        parts.join(".")
     }
 }
 
 impl fmt::Display for ImportPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.to_rust_path())
+        f.write_str(&self.to_incan_path())
     }
 }
 

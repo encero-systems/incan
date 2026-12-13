@@ -1,0 +1,5 @@
+from loaf.outer.parent import value
+
+def test_source_root_imports() -> None:
+    """Resolve the parent directory's module through the source root."""
+    assert value() == 42

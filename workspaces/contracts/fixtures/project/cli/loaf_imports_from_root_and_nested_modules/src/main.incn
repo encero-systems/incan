@@ -1,0 +1,17 @@
+# behavior: Source-root imports resolve from the root and two directories down during check, build, and run (#4194).
+# cli-commands:
+#   check src/main.incn
+#   check src/outer/inner/entry.incn
+#   build src/main.incn
+#   build src/outer/inner/entry.incn
+#   run src/main.incn
+#   run src/outer/inner/entry.incn
+# expect-exit: 0
+
+import loaf.answer
+from loaf.outer.inner.entry import nested_answer
+
+def main() -> None:
+    """Check the answers obtained by the root and nested modules."""
+    assert answer.value() == 40
+    assert nested_answer() == 42

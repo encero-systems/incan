@@ -1,0 +1,3 @@
+pub def value() -> int:
+    """Return a value from the test module's parent directory."""
+    return 42

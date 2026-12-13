@@ -1,0 +1,9 @@
+# behavior: A deeply nested test imports a module one directory up through the source root (#4194).
+# cli-commands:
+#   test src/outer/inner/test_loaf_imports.incn --fail-on-empty
+# expect-stdout-contains:
+#   test_loaf_imports.incn::test_source_root_imports PASSED
+
+def main() -> None:
+    """Provide the project's default program."""
+    pass

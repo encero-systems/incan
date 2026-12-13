@@ -1,0 +1,10 @@
+from loaf.answer import value
+from loaf::outer::parent import adjustment
+
+pub def nested_answer() -> int:
+    """Read the root answer and the parent directory's adjustment."""
+    return value() + adjustment()
+
+def main() -> None:
+    """Check the same imports when this module is the entry point."""
+    assert nested_answer() == 42

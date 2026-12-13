@@ -1,5 +1,7 @@
 //! Member spacing, declaration dispatch, consts, statics, test modules, docstrings and imports.
 
+use incan_lang::lang::keywords::LOAF_IMPORT_ROOT;
+
 use super::{
     ConstDecl, Declaration, Formatter, ImportDecl, ImportItem, ImportKind, ImportPath, MethodAliasDecl, MethodDecl,
     MethodPartialDecl, PropertyDecl, RFC053_METHOD_BLANK_LINES, Spanned, StaticDecl, TestModuleDecl, VocabBlockStmt,
@@ -193,7 +195,7 @@ impl Formatter {
         match &import.kind {
             ImportKind::Module(path) => {
                 self.writer.write("import ");
-                self.format_import_path(path);
+                self.format_module_path(path, LOAF_IMPORT_ROOT);
                 if let Some(alias) = &import.alias {
                     self.writer.write(" as ");
                     self.writer.write(alias);
@@ -202,7 +204,7 @@ impl Formatter {
             }
             ImportKind::From { module, items } => {
                 self.writer.write("from ");
-                self.format_import_path(module);
+                self.format_module_path(module, LOAF_IMPORT_ROOT);
                 self.writer.write(" import ");
                 self.format_import_items(items);
             }
@@ -375,11 +377,11 @@ impl Formatter {
         }
     }
 
-    /// Write a module path using its namespace's canonical separators.
-    pub(super) fn format_import_path(&mut self, path: &ImportPath) {
+    /// Write a dotted module path, using the root spelling of its syntactic context.
+    pub(super) fn format_module_path(&mut self, path: &ImportPath, root: &str) {
         let mut parts: Vec<&str> = Vec::new();
         if path.is_absolute {
-            parts.push("crate");
+            parts.push(root);
         } else {
             parts.extend(std::iter::repeat_n("super", path.parent_levels));
         }
