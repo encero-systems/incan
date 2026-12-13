@@ -13,6 +13,7 @@ from rust_link_execution import compile_link_object
 from rust_link_owner import select_link_owner
 from rust_link_plan import LinkInvocation, prepare_link_invocation
 from rust_link_records import LinkRecord
+from rust_native_link import native_alias
 from rust_publisher_inputs import PublisherArchive
 from unit_freshness import fingerprint
 from unit_publication import publication
@@ -60,7 +61,7 @@ pub def materialize_archives(
 
 def plan_archive(source: Path, record: LinkRecord, restored: PreparedOut, work: Path) -> Result[PlannedArchive, str]:
     """Frame the pinned owner and exact typed source, output and dependency paths."""
-    if record.library_kind != "static" or not archive_alias(record.library):
+    if record.library_kind != "static" or not native_alias(record.library):
         return Err(f"{record.name}: the recorded link must name a supported static archive")
     selected = select_link_owner(record)?
     objects = work.joinpath("objects")
@@ -128,16 +129,6 @@ def bound_archive(directory: Path, alias: str, recipe: str, identity: str) -> Re
     if observed != identity or "sha256:" + fingerprint([recipe, digest])? != identity:
         return Err(f"{bound.0}: published native archive is not the verified indexed output")
     return Ok(PublisherArchive(alias=alias, path=bound, unit=identity, digest=digest))
-
-
-def archive_alias(value: str) -> bool:
-    """Use a single portable compiler-visible static library alias."""
-    if value == "":
-        return false
-    for character in value:
-        if character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-":
-            return false
-    return true
 
 
 def substituted_owner(plan: PlannedArchive) -> list[str]:

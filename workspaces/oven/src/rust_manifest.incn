@@ -7,6 +7,7 @@ from intake import has_explicit_incan_root, library_source, read_project, Manife
 from toml_fields import optional_string, optional_strings, required_string
 from toolchain_access import BINARY_SEPARATOR, ToolchainAccess, read_access
 from error_text import intake_result, toml_result
+from rust_native_link import native_link_arguments, read_native_links
 
 
 pub model RustFacet:
@@ -29,6 +30,8 @@ pub model RustFacet:
     pub source_root: str = ""
     # Both source roots were declared and the Rust facet is a library in the same authored unit.
     pub mixed: bool = false
+    # Exact link arguments for prebuilt native inputs declared by this Loaf.
+    pub native_links: list[str] = []
 
     pub def library_unstable(self) -> bool:
         """Whether the library crate declares unstable compiler features."""
@@ -95,6 +98,7 @@ pub def rust_facet(
     if library.is_file():
         library_path = library.0
     library_features = declared_library_features(document)?
+    links = declared_native_link_arguments(document, root, kind)?
     return Ok(
         RustFacet(
             crate_name=crate_name,
@@ -107,6 +111,7 @@ pub def rust_facet(
             version=version,
             source_root=source_root,
             mixed=source_root != "" and kind in ["lib", "rlib"] and has_explicit_incan_root(document)?,
+            native_links=links,
         ),
     )
 
@@ -136,6 +141,18 @@ def declared_library_features(document: TomlValue) -> Result[list[str], str]:
     if "lib" not in facet or facet["lib"].as_table().is_err():
         return Ok([])
     return Ok(optional_strings(facet["lib"], "unstable_features")?.unwrap_or([]))
+
+
+def declared_native_link_arguments(document: TomlValue, root: Path, kind: str) -> Result[list[str], str]:
+    """Resolve the validated authored library's native input selection."""
+    values = toml_result(document.as_table())?
+    if "rust" not in values:
+        return Ok([])
+    facet = toml_result(values["rust"].as_table())?
+    if "link" not in facet:
+        return Ok([])
+    links = intake_result(read_native_links(facet["link"], root.joinpath("loaf.toml").0))?
+    return native_link_arguments(root, kind, links)
 
 
 def read_binaries(document: TomlValue, root: Path) -> Result[list[RustBinary], str]:

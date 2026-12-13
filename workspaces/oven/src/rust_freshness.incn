@@ -20,6 +20,7 @@ from compiler_observations import CompilerObservations, captured_compiler_inputs
 from compiler_facts import rust_fact_files
 from request_environment import environment_value
 from target_selection import build_host
+from rust_native_link import native_link_files
 
 # A unit whose dependency scan is absent, or lists a file that no longer exists, as after a module is removed, has no
 # current scan. That is not an error: the scan names no identity, and the unit is scanned again before anything is
@@ -210,7 +211,10 @@ pub def reconciled_rust_key(
     collecting = collecting_compiler_observations()
     ledger.retain_file_digests = collecting
     ledger.captured_file_digests = captured_compiler_inputs()
-    sources = recorded_sources(paths, project, ledger)?
+    prebuilt = native_link_files(arguments)
+    sources = match len(prebuilt):
+        0 => recorded_sources(paths, project, ledger)?
+        _ => recorded_sources(paths + prebuilt, project, ledger)?
     identities = linked_identities(linked, arguments, content_symbols).map_err((error) => f"artifacts: {error}")?
     # 2. Only compilation facts, not output directories or manifest publication metadata, decide identity.
     command = fingerprint(invocation_facts(arguments, project, directory))?
@@ -402,7 +406,7 @@ pub def compilation_observations(
     # 1. Collect authored files, known external dependencies and installed native inputs.
     mut paths = authored_files(project, set())?
     paths.extend([toolchain.driver] + rust_fact_files(toolchain.rust_abi) + [native.path for native in toolchain.externs])
-    paths.extend(linked + extern_paths(arguments))
+    paths.extend(linked + extern_paths(arguments) + native_link_files(arguments))
     # A caller that just scanned already has the source list. A retained scan may be absent, unreadable, or stale.
     external = match scanned_sources:
         Some(sources) => Some(sources)

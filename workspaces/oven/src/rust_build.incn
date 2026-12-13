@@ -676,7 +676,7 @@ const UNSTABLE_LIBRARY_CFG: str = "incan_unstable_library"
 
 pub def library_arguments(declared: RustFacet) -> list[str]:
     """The crate selection shared by compilation and inspection; linking remains facet-owned."""
-    mut arguments = [declared.library, "--crate-name", declared.crate_name]
+    mut arguments = [declared.library, "--crate-name", declared.crate_name] + declared.native_links
     arguments = arguments + ["--crate-type", declared.kind, "--edition", declared.edition]
     if declared.kind == "dylib":
         arguments = arguments + ["-C", "prefer-dynamic"]

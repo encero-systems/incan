@@ -1,0 +1,99 @@
+"""A Rust wrapper links the exact native library named by its Loaf."""
+
+from rust::std::env::consts import OS
+from rust::std::process import Command
+from std.fs import Path
+from std.testing import fail
+from files import make_directory, write
+from registry_units import RegistryUnits
+from rust_build import RustBuild, rust_output
+from rust_target import decoded
+from rust_unit_receipts import read_receipt
+from rust_units import build_rust
+from scratch import scratch_directory
+from toolchain import load_toolchain, rust_compiler
+
+
+pub def test_rust_facet_links_declared_native_library() -> Result[None, str]:
+    """
+    1. Link and execute a C caller of a Rust wrapper backed by a declared native archive.
+    2. Replace the archive and require the consumer to observe its new code.
+    3. Link a shared input and refuse a declared input that is missing.
+    """
+    if OS not in ["macos", "linux"]:
+        return Ok(None)
+    scratch = scratch_directory()?
+    project = scratch.path()
+    make_directory(project.joinpath("src"))?
+    native = project.joinpath("native")
+    make_directory(native)?
+    source = "unsafe extern \"C\" { fn native_value() -> i32; }\n"
+    wrapper = "#[unsafe(no_mangle)] pub extern \"C\" fn wrapper() -> i32 { unsafe { native_value() } }\n"
+    write(project.joinpath("src/lib.rs"), source + wrapper)?
+    toolchain = load_toolchain()?
+    registry = RegistryUnits(units=[], search=[])
+    request = RustBuild(project=project.0, rustc=rust_compiler(toolchain), registry=registry, toolchain=Some(toolchain))
+
+    # 1. The native source belongs to the test. Oven is given only its prebuilt archive.
+    archive = native.joinpath("libfixture.a")
+    write_manifest(project, "static", "fixture")?
+    make_archive(native, archive, 17)?
+    invoke_wrapper(project, request, 17)?
+
+    # 2. No Rust source or manifest changes. The archive is a build input in its own right.
+    make_archive(native, archive, 23)?
+    invoke_wrapper(project, request, 23)?
+
+    # 3. A shared input names its own link kind and artifact.
+    write_manifest(project, "dylib", "shared_fixture")?
+    mut shared = native.joinpath("libshared_fixture.so")
+    mut flags = ["-shared"]
+    if OS == "macos":
+        shared = native.joinpath("libshared_fixture.dylib")
+        flags = ["-dynamiclib", "-install_name", shared.0]
+    c_source = native.joinpath("fixture.c")
+    command("cc", flags + [c_source.0, "-o", shared.0])?
+    invoke_wrapper(project, request, 23)?
+    write_manifest(project, "static", "missing")?
+    match build_rust(request):
+        Ok(_) => fail("a missing declared native library was accepted")
+        Err(reason) => assert "rust.link needs the physical file native/libmissing.a" in reason, reason
+    return Ok(None)
+
+
+def write_manifest(root: Path, kind: str, name: str) -> Result[None, str]:
+    """Write the wrapper's native requirement without changing its Rust sources."""
+    manifest = "[project]\nname = 'wrapper'\nversion = '1.0.0'\n[rust]\ntype = 'cdylib'\n"
+    return write(root.joinpath("loaf.toml"), manifest + f"[[rust.link]]\nkind = '{kind}'\nname = '{name}'\n")
+
+
+def make_archive(root: Path, archive: Path, value: int) -> Result[None, str]:
+    """Create one prebuilt fixture archive with a distinguishable implementation."""
+    source = root.joinpath("fixture.c")
+    object = root.joinpath("fixture.o")
+    write(source, f"int native_value(void) {{ return {value}; }}\n")?
+    command("cc", ["-c", source.0, "-o", object.0])?
+    return command("ar", ["rcs", archive.0, object.0])
+
+
+def invoke_wrapper(project: Path, request: RustBuild, expected: int) -> Result[None, str]:
+    """Run a separate C caller using the Rust artifact location from Oven's receipt."""
+    _ = build_rust(request)?
+    output = rust_output(project, request.profile)
+    receipt = read_receipt(output.joinpath("units.json"))?
+    artifact = receipt["wrapper"].artifact
+    source = output.joinpath("caller.c")
+    binary = output.joinpath("caller")
+    write(source, f"int wrapper(void); int main(void) {{ return wrapper() != {expected}; }}\n")?
+    native = project.joinpath("native")
+    runtime = [f"-Wl,-rpath,{Path(artifact).parent().0}", f"-Wl,-rpath,{native.0}"]
+    command("cc", [source.0, artifact, "-o", binary.0] + runtime)?
+    return command(binary.0, [])
+
+
+def command(program: str, arguments: list[str]) -> Result[None, str]:
+    """Capture a failing tool or consumer invocation with its diagnostics."""
+    result = Command.new(program).args(arguments).output().map_err((error) => str(error))?
+    if not result.status.success():
+        return Err(f"{program} {arguments}: {decoded(result.stderr)}")
+    return Ok(None)
