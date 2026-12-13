@@ -1,0 +1,38 @@
+def add_offset(value: int) -> int:
+    return value + 10
+
+
+pub trait Score:
+    def score(self) -> int
+
+
+pub class Parent with Score:
+    pub value: int
+
+    def adjusted(self) -> int:
+        return add_offset(self.hook())
+
+    pub def hook(self) -> int:
+        return self.value
+
+    pub property reported -> int:
+        return self.adjusted()
+
+    pub def read(self) -> int:
+        return self.reported
+
+    def score(self) -> int:
+        return self.reported
+
+    pub def with_offset(self, offset: int) -> int:
+        return self.hook() + offset
+
+    pub def with_offset(self, label: str) -> int:
+        return self.hook() + len(label)
+
+
+pub class Middle extends Parent with Score:
+    pub tag: int
+
+    pub def hook(self) -> int:
+        return self.value + self.tag
