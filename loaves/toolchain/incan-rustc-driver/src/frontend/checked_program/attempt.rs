@@ -1,6 +1,8 @@
 //! One checking attempt: collect the selected program, analyze it, reach its Loaf declarations, settle its recorded
 //! call reads and assemble its Body IR, or name the modules a changed read reopens.
 
+use internal_models_native::library_fact_archive::SignatureDocumentation;
+
 use super::{
     BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckedProgram, CheckedSourceMetadata, CompilationAnalysis,
     CompilationSession, LibraryManifest, PathBuf, PublicationFacts, RefusalReceipt, RetainedNamespaceBody, RootOrigin,
@@ -124,6 +126,12 @@ pub(super) fn checked_attempt(
         executable_capabilities(&modules, &analysis, &session)
     };
     let body_evaluations = observers.body_evaluations;
+    let mut observers = observers;
+    let signature_documentation = super::super::signature_documentation::encode(
+        std::mem::take(&mut observers.signature_documentation),
+        &restored,
+        graph_body_records,
+    )?;
     let CheckedPublication {
         cacheable_bodies,
         member_owners,
@@ -136,6 +144,7 @@ pub(super) fn checked_attempt(
         graph_body_records,
         observes_graph,
         collects_codegraph,
+        signature_documentation.as_deref(),
     )?;
     let (graph, retained_namespaces) = program.checked_retention(
         unit,
@@ -147,6 +156,21 @@ pub(super) fn checked_attempt(
         graph_body_records,
         request.resident && unit.kind == UnitKind::Program && !request.inspection,
     )?;
+    let native_documentation = if library && request.rust.local_headers.is_none() {
+        modules
+            .iter()
+            .filter_map(|module| {
+                let docs = incan_frontend::api_metadata::native_documentation_spans(&module.ast);
+                (!docs.is_empty()).then(|| {
+                    let mut spans: Vec<_> = docs.into_iter().map(|span| span.start..span.end).collect();
+                    spans.sort_unstable_by_key(|span| (span.start, span.end));
+                    (module.file_path.to_string_lossy().into_owned(), spans)
+                })
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     program.sources.extend(modules.into_iter().map(|module| module.source));
     program.complete_entry(
         unit,
@@ -155,6 +179,8 @@ pub(super) fn checked_attempt(
         runtime_binding_scopes,
     )?;
     let checked = AttemptProducts {
+        signature_documentation,
+        native_documentation,
         body_evaluations,
         cacheable_bodies,
         member_owners,
@@ -382,6 +408,7 @@ fn analyzed_attempt(
             library,
         )?,
         publication,
+        signature_documentation: SignatureDocumentation::new(),
         body_evaluations: 0,
     };
     let imports = {
@@ -578,6 +605,7 @@ impl AttemptSources<'_> {
 
 /// What observes each module as the session checks it: callable products, graph output and library publication.
 struct AttemptObservers {
+    signature_documentation: SignatureDocumentation,
     callable_products: callable_products::CallableProducts,
     graph_body_output: graph_body_output::GraphBodyOutput,
     publication: Option<PublicationFacts>,
@@ -621,6 +649,12 @@ impl AttemptObservers {
                             graph_body_records.count_contextual_statements(checked_bodies);
                         }
                         self.callable_products.observe(module, checker);
+                        super::super::signature_documentation::observe(
+                            &mut self.signature_documentation,
+                            &sources.unit.project_root,
+                            &module.file_path,
+                            checker.type_info(),
+                        );
                         if let Some(indexes) = &namespace_indexes
                             && let Some(&index) = indexes.get(module.file_path.as_path())
                         {
@@ -684,6 +718,7 @@ impl AttemptObservers {
         graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
         observes_graph: bool,
         collects_codegraph: bool,
+        signature_documentation: Option<&[u8]>,
     ) -> Result<CheckedPublication, String> {
         if !collects_codegraph {
             analysis.release_source_check_facts();
@@ -708,7 +743,7 @@ impl AttemptObservers {
         drop(settled_inputs);
         // Ordinary graph rows own their inputs. Only the optional codegraph still reads the analysis.
         let codegraph_analysis = collects_codegraph.then_some(analysis);
-        graph_body_output.publish(graph_body_records)?;
+        graph_body_output.publish(graph_body_records, signature_documentation)?;
         Ok(CheckedPublication {
             cacheable_bodies,
             member_owners,
@@ -1097,6 +1132,8 @@ fn checked_codegraph(
 
 /// What a complete attempt produced besides its Body IR modules.
 struct AttemptProducts {
+    signature_documentation: Option<Vec<u8>>,
+    native_documentation: crate::spans::NativeDocumentation,
     capabilities: Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>,
     body_evaluations: usize,
     cacheable_bodies: Vec<(incan_semantics_core::CompilerNodeId, String)>,
@@ -1123,6 +1160,8 @@ impl AttemptProducts {
                 .entered();
         complete_dependency_context(
             CheckedProgram {
+                signature_documentation: self.signature_documentation,
+                native_documentation: self.native_documentation,
                 body_evaluations: self.body_evaluations,
                 cacheable_bodies: self.cacheable_bodies,
                 member_owners: self.member_owners,

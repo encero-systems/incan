@@ -84,7 +84,7 @@ pub use records::plan_module::{
 pub use records::plan_module_reuse::{PlanModuleReference, PlanModuleReuse, PlanModuleReuseMember};
 pub use records::unit_interface::UnitTable;
 pub use shape_metadata::{ShapeDeclaration, ShapeVariant, SharedShape, StoredShape};
-pub use span_file::SpanFile;
+pub use span_file::{SpanFile, with_logical_span_paths};
 pub use types::{
     ListLeaf, PlanType, SharedPlanValue, SizedNumeric, SourceSpan, TupleElement, ZipElement, list_leaf_type,
     range_field_types, sized_plan_type, source_span, tuple_element_type,
