@@ -152,7 +152,7 @@ pub fn packed_input(
     Err("unsupported Body IR checked rest pack representation".into())
 }
 
-/// Admit scalar, list, collection and recursively callable signature components; name every other type.
+/// Admit scalar, list, collection, native validation error and recursively callable signature components.
 pub fn callable_component(ty: &IncanType) -> Result<PlanType, String> {
     match ty {
         IncanType::Primitive(primitive) => return primitive_type(primitive),
@@ -160,7 +160,7 @@ pub fn callable_component(ty: &IncanType) -> Result<PlanType, String> {
         _ => {}
     }
     if let Ok(component) = context_free_type(ty)
-        && (is_list(&component) || is_collection(&component))
+        && (is_list(&component) || is_collection(&component) || component == PlanType::ValidationError)
     {
         return Ok(component);
     }
@@ -273,9 +273,9 @@ pub fn return_representation(body: &Body, ty: PlanType) -> Result<PlanType, Stri
     Ok(ty)
 }
 
-/// Validate a closure's retained input and result storage, including shared native model references.
+/// Validate a closure's retained input and result storage, including native validation errors and shared loans.
 ///
-/// 1. Validate scalar/text inputs, owned nominals, shared model and collection views, and exclusive `mut` borrows.
+/// 1. Validate scalar/text inputs, owned nominal values, shared views, and exclusive `mut` borrows.
 /// 2. Validate the result's scalar or owned transfer carrier.
 /// 3. Return input types in their checked call order.
 pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String> {
@@ -284,7 +284,7 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
         return Err("invalid Body IR callable signature without return type".into());
     };
     for input in inputs {
-        if !closure_value_type(input) && !owned_nominal_input(input) && !borrowed_capture(input) {
+        if !closure_value_type(input) && !owned_nominal_value(input) && !borrowed_capture(input) {
             match input {
                 PlanType::ListRef(..)
                 | PlanType::SetRef(_)
@@ -299,7 +299,7 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
                 | PlanType::EnumMutRef(..) => {}
                 _ => {
                     return Err(
-                        "unsupported Body IR closure input outside scalars, text, models, collection views and borrows"
+                        "unsupported Body IR closure input outside scalars, text, nominal values, collection views and borrows"
                             .into(),
                     );
                 }
@@ -310,7 +310,7 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
     if !closure_value_type(result)
         && !is_owned_collection(result)
         && !is_generator_type(result)
-        && !owned_nominal_result(result)
+        && !owned_nominal_value(result)
     {
         return Err(
             "unsupported Body IR closure result outside scalars, owned text, collections and retained nominal values"
@@ -321,14 +321,9 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
     Ok(inputs.to_vec())
 }
 
-/// Report whether a callable input is an owned model or enum, which the call moves into the callable.
-fn owned_nominal_input(ty: &PlanType) -> bool {
-    matches!(ty, PlanType::Model(..) | PlanType::Enum(..))
-}
-
-/// Admit a retained model, newtype or enum through the owned return path; borrowed and unretained layouts stay refused.
-fn owned_nominal_result(ty: &PlanType) -> bool {
-    matches!(ty, PlanType::Model(..) | PlanType::Enum(..))
+/// Recognize a retained nominal value that can move across either side of a callable boundary.
+fn owned_nominal_value(ty: &PlanType) -> bool {
+    matches!(ty, PlanType::Model(..) | PlanType::Enum(..) | PlanType::ValidationError)
 }
 
 /// Admit numeric carriers, bool, unit, text and uninhabited slots at a boxed closure's by-value boundary.
@@ -353,7 +348,7 @@ pub fn closure_capture_type(ty: &PlanType, consumes_environment: bool) -> bool {
     }
 }
 
-/// Select a shared reference to borrowed text, a collection, a lent slice, a model, an enum, a tuple or a scalar.
+/// Recognize shared capture loans, including references to native validation errors.
 pub fn reference_capture(ty: &PlanType) -> bool {
     matches!(
         ty,
@@ -365,6 +360,7 @@ pub fn reference_capture(ty: &PlanType) -> bool {
             | PlanType::DictRef(..)
             | PlanType::ModelRef(..)
             | PlanType::EnumRef(..)
+            | PlanType::ValidationErrorRef
             | PlanType::TupleRef(_)
             | PlanType::ScalarRef(_)
     )
@@ -381,23 +377,19 @@ pub fn borrowed_capture(ty: &PlanType) -> bool {
     reference_capture(ty) || exclusive_capture(ty) || matches!(ty, PlanType::ClosureRef(_))
 }
 
-/// Select owned text, collection, callable, model, enum and zip snapshots for construction, validation and invocation.
-
-///
-/// Reusable calls clone these snapshots.
+/// Select owned snapshots for construction, validation and invocation. Reusable calls clone these snapshots.
 pub fn owned_capture(ty: &PlanType) -> bool {
-    matches!(
-        ty,
-        PlanType::String
-            | PlanType::List(..)
-            | PlanType::Set(_)
-            | PlanType::Dict(..)
-            | PlanType::Model(..)
-            | PlanType::Enum(..)
-            | PlanType::Closure(_)
-            | PlanType::NativeClosure(..)
-            | PlanType::ZipIterator(..)
-    )
+    owned_nominal_value(ty)
+        || matches!(
+            ty,
+            PlanType::String
+                | PlanType::List(..)
+                | PlanType::Set(_)
+                | PlanType::Dict(..)
+                | PlanType::Closure(_)
+                | PlanType::NativeClosure(..)
+                | PlanType::ZipIterator(..)
+        )
 }
 
 /// Function items and function pointers have no environment owner and are native Copy values.
@@ -539,11 +531,10 @@ pub fn function_assignment(
     }
 }
 
-/// The operand a forwarder passes for one input: owned text, an owned model or enum, and the exclusive borrow a `mut`
-/// input receives move on; every other input is copied.
+/// Pass owned text, nominal values and exclusive borrows by move. Copy the remaining inputs.
 fn forwarded_input(ty: &PlanType, local: i64, span: &SourceSpan) -> Operand {
     let place = plan_place(local, span);
-    let kind = if *ty == PlanType::String || is_exclusive_borrow(ty) || owned_nominal_input(ty) {
+    let kind = if *ty == PlanType::String || is_exclusive_borrow(ty) || owned_nominal_value(ty) {
         OperandKind::Move(place)
     } else {
         OperandKind::Copy(place)
