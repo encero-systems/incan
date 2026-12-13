@@ -266,6 +266,7 @@ Checks the Rust libraries of the Loaf at `PATH`, or of the Loaf at or above the 
 
 | Callable diagnostic | Condition |
 | --- | --- |
+| `INCAN-T0001` | A supplied callable fails a parameter, result, or receiver requirement of the requested signature. |
 | `INCAN-T0106` | `Fn`, `FnMut`, or `FnOnce` bounds a type parameter of a nominal declaration or type alias. |
 | `INCAN-T0146` | A removed callable trait name or an invalid `Callable` argument list was written. |
 | `INCAN-T0147` | A callable value annotation uses a bare arrow signature. |
