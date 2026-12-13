@@ -1,12 +1,14 @@
 //! Unix process and socket operations that require the unsafe OS interface forbidden by RFC 005.
 
 use std::io;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
+#[cfg(target_os = "linux")]
+use std::{fs::File, os::unix::fs::FileExt, sync::Arc};
 
 /// Start a command with an empty signal mask in the child, including when its parent is multithreaded.
 pub fn spawn_unmasked(command: &mut Command) -> io::Result<Child> {
@@ -114,11 +116,17 @@ pub fn wait_socket(stream: &UnixStream, writing: bool, milliseconds: i64) -> io:
 }
 
 /// Write the remaining borrowed slice once and report how far the nonblocking send progressed.
-pub fn write_socket(stream: &mut UnixStream, data: &[u8], offset: usize) -> io::Result<usize> {
+pub fn write_socket(stream: &UnixStream, data: &[u8], offset: usize) -> io::Result<usize> {
     let remaining = data
         .get(offset..)
         .ok_or_else(|| io::Error::other("invalid socket write offset"))?;
-    stream.write(remaining)
+    let mut writer = stream;
+    writer.write(remaining)
+}
+
+/// Append at most `remaining` immediately available bytes to `payload`. A shared socket needs no exclusive borrow.
+pub fn read_socket(stream: &UnixStream, payload: &mut Vec<u8>, remaining: u64) -> io::Result<usize> {
+    stream.take(remaining).read_to_end(payload)
 }
 
 /// Obtain the process that established this endpoint from the kernel, never from a protocol message.
@@ -169,9 +177,64 @@ pub fn peer_pid(_stream: &UnixStream) -> io::Result<i64> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "no Unix peer process probe"))
 }
 
+/// One process's kernel identity, observed for as long as the probe is held. On Linux the probe keeps the process's
+/// stat file open from the start, so a later observation opens no descriptor and still works at the descriptor limit.
+#[derive(Clone, Debug)]
+pub struct ProcessProbe {
+    #[cfg(target_os = "linux")]
+    stat: Option<Arc<File>>,
+    #[cfg(not(target_os = "linux"))]
+    pid: i64,
+}
+
+impl ProcessProbe {
+    /// Begin observing `pid`. A process that is already gone gives a probe that reports it gone.
+    #[cfg(target_os = "linux")]
+    pub fn open(pid: i64) -> io::Result<ProcessProbe> {
+        let stat = match File::open(format!("/proc/{pid}/stat")) {
+            Ok(file) => Some(Arc::new(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        Ok(ProcessProbe { stat })
+    }
+
+    /// Begin observing `pid`. The kernel answers each observation without a descriptor.
+    #[cfg(not(target_os = "linux"))]
+    pub fn open(pid: i64) -> io::Result<ProcessProbe> {
+        Ok(ProcessProbe { pid })
+    }
+
+    /// Read the process's kernel start time; None once it ended, including while it awaits reaping. The held stat
+    /// file of a reaped process reads as gone, even after its PID was reused.
+    #[cfg(target_os = "linux")]
+    pub fn stamp(&self) -> io::Result<Option<i64>> {
+        let Some(file) = &self.stat else {
+            return Ok(None);
+        };
+        let mut stat = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            match file.read_at(&mut chunk, u64::try_from(stat.len()).map_err(io::Error::other)?) {
+                Ok(0) => break,
+                Ok(count) => stat.extend_from_slice(chunk.get(..count).unwrap_or_default()),
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        stat_stamp(&String::from_utf8_lossy(&stat))
+    }
+
+    /// Read the process's kernel start time; None once it ended, including while it awaits reaping.
+    #[cfg(not(target_os = "linux"))]
+    pub fn stamp(&self) -> io::Result<Option<i64>> {
+        process_stamp(self.pid)
+    }
+}
+
 /// Read a live process's kernel start time. A dead, zombie or reused PID cannot satisfy the original stamp.
 #[cfg(target_os = "macos")]
-pub fn process_stamp(pid: i64) -> io::Result<Option<i64>> {
+fn process_stamp(pid: i64) -> io::Result<Option<i64>> {
     let pid = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
     // SAFETY: proc_bsdinfo contains only integers and byte arrays, and proc_pidinfo fills its entire structure.
     let mut info: libc::proc_bsdinfo = unsafe { zeroed() };
@@ -196,14 +259,9 @@ pub fn process_stamp(pid: i64) -> io::Result<Option<i64>> {
     Ok(Some(i64::try_from(stamp).map_err(io::Error::other)?))
 }
 
-/// Read a live process's kernel start time. Parse after the final parenthesis because comm may contain spaces.
+/// Read a process's start time from its stat line. Parse after the final parenthesis because comm may contain spaces.
 #[cfg(target_os = "linux")]
-pub fn process_stamp(pid: i64) -> io::Result<Option<i64>> {
-    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
+fn stat_stamp(stat: &str) -> io::Result<Option<i64>> {
     let (_, fields) = stat
         .rsplit_once(')')
         .ok_or_else(|| io::Error::other("malformed process stat"))?;
@@ -219,7 +277,7 @@ pub fn process_stamp(pid: i64) -> io::Result<Option<i64>> {
 
 /// Report unsupported process identity observations explicitly.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn process_stamp(_pid: i64) -> io::Result<Option<i64>> {
+fn process_stamp(_pid: i64) -> io::Result<Option<i64>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "no process start time probe",
