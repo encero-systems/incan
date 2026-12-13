@@ -209,22 +209,36 @@ pub(super) fn builtin_str_encode_receiver<'a>(
                 operation.owner(),
                 operation.member(),
             ))
-        && facts.expr_type(receiver.span) == Some(&ResolvedType::Str)
+        && reads_runtime_receiver(facts, receiver.span, &ResolvedType::Str)
         && facts.expr_type(expression.span) == Some(&ResolvedType::Bytes))
     .then_some(receiver)
 }
 
 /// Return the receiver of the compiler-selected `bytes.as_slice()` view. The retained Body IR result fact proves this
 /// is the builtin native slice projection rather than a source method with the same spelling.
-pub(super) fn byte_slice_view<'a>(facts: &TypeCheckInfo, expression: &'a Spanned<Expr>) -> Option<&'a Spanned<Expr>> {
+pub(crate) fn byte_slice_view<'a>(
+    facts: &TypeCheckInfo,
+    mut expression: &'a Spanned<Expr>,
+) -> Option<&'a Spanned<Expr>> {
+    while let Expr::Paren(inner) = &expression.node {
+        expression = inner;
+    }
     let Expr::MethodCall(receiver, _, _, arguments) = &expression.node else {
         return None;
     };
     (facts.resolved_builtin_method_call(expression.span) == Some(BuiltinMethodId::Bytes(BytesMethodId::AsSlice))
         && arguments.is_empty()
-        && facts.expr_type(receiver.span) == Some(&ResolvedType::Bytes)
+        && reads_runtime_receiver(facts, receiver.span, &ResolvedType::Bytes)
         && facts.calls.body_ir_call_result_types.contains_key(&expression.span))
     .then_some(receiver)
+}
+
+/// Check the retained receiver type of a runtime builtin read, including the same value held by a shared reference.
+fn reads_runtime_receiver(facts: &TypeCheckInfo, receiver: Span, value: &ResolvedType) -> bool {
+    match facts.expr_type(receiver) {
+        Some(ResolvedType::Ref(referent)) => referent.as_ref() == value,
+        ty => ty == Some(value),
+    }
 }
 
 /// The expression an `await` suspends on, when a surface expression is `await expression`.

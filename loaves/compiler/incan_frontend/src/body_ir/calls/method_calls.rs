@@ -855,37 +855,27 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Return the helper operation selected by a checked string-method call, or a source-span-preserving refusal.
     ///
-    /// Body IR only maps the retained [`StringMethodId`](incan_lang::lang::surface::string_methods::StringMethodId)
-    /// to a [`bir::HelperOp`]. The source registry is consulted solely to validate that an admitted spelling still
-    /// agrees with the checked identity, so a missing or corrupted fact cannot turn a raw method name into runtime
-    /// dispatch.
+    /// Body IR maps the retained identity to a [`bir::HelperOp`] and checks its receiver. A shared text reference
+    /// uses the same helper and retains its reference operand so the call reads the original storage.
     pub(super) fn checked_string_helper_for_method_call(
         &self,
         receiver: &ast::Spanned<ast::Expr>,
         span: ast::Span,
     ) -> Result<Option<bir::HelperOp>, String> {
-        let checked = match self.type_info.resolved_builtin_method_call(span) {
-            Some(BuiltinMethodId::Str(method) | BuiltinMethodId::FrozenStr(method)) => Some(method),
-            _ => None,
+        let Some(BuiltinMethodId::Str(method) | BuiltinMethodId::FrozenStr(method)) =
+            self.type_info.resolved_builtin_method_call(span)
+        else {
+            return Ok(None);
         };
-        let string_receiver = matches!(
-            self.resolve_ty(receiver.span),
-            IncanType::Primitive(IncanPrimitiveType::Str | IncanPrimitiveType::FrozenStr)
-        );
+        let receiver = self.resolve_ty(receiver.span);
+        let string_receiver = match &receiver {
+            IncanType::Ref(referent) => matches!(referent.as_ref(), IncanType::Primitive(IncanPrimitiveType::Str)),
+            IncanType::Primitive(IncanPrimitiveType::Str | IncanPrimitiveType::FrozenStr) => true,
+            _ => false,
+        };
         if !string_receiver {
-            return match checked {
-                Some(_) => Err("checked string helper identity has a non-string receiver".to_string()),
-                None => Ok(None),
-            };
+            return Err("checked string helper identity has a non-string receiver".to_string());
         }
-        match checked {
-            Some(method) => {
-                let Some(helper) = bir::HelperOp::for_selected_string_method(method) else {
-                    return Ok(None);
-                };
-                Ok(Some(helper))
-            }
-            None => Ok(None),
-        }
+        Ok(bir::HelperOp::for_selected_string_method(method))
     }
 }
