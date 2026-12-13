@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::de::{self, Visitor};
@@ -25,6 +25,8 @@ pub struct SpanFile(Arc<str>);
 thread_local! {
     /// The paths this thread decoded, so each decoded file keeps one allocation for the life of the thread.
     static DECODED: RefCell<HashSet<Arc<str>>> = RefCell::new(HashSet::new());
+    /// Publication identities use the logical source path, independent of the selected physical tree.
+    static DIGEST_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 impl SpanFile {
@@ -95,9 +97,34 @@ impl fmt::Debug for SpanFile {
     }
 }
 
+/// Serialize a native plan for its producer identity with filenames relative to its authored root.
+/// The ordinary transported plan still names the source used by the adapter.
+pub fn with_logical_span_paths<T>(root: &Path, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PathBuf>);
+
+    impl Drop for Restore {
+        /// Restore the caller's encoding, including on an error path.
+        fn drop(&mut self) {
+            DIGEST_ROOT.with(|active| active.replace(self.0.take()));
+        }
+    }
+
+    let _restore = Restore(DIGEST_ROOT.with(|active| active.replace(Some(root.to_owned()))));
+    work()
+}
+
 impl Serialize for SpanFile {
+    /// Write the physical path for a transported Plan and its logical name for a producer digest.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
+        DIGEST_ROOT.with(|root| {
+            let root = root.borrow();
+            let logical = root
+                .as_deref()
+                .and_then(|root| Path::new(&*self.0).strip_prefix(root).ok())
+                .and_then(Path::to_str)
+                .unwrap_or(&self.0);
+            serializer.serialize_str(logical)
+        })
     }
 }
 
