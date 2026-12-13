@@ -134,7 +134,7 @@ pub(crate) fn items(
 /// parameters; generic Incan bodies and open Incan nominals still have no single Rust item to name. Overload ambiguity
 /// remains the identity graph's decision. Package-owned source traits stay in checked metadata: they have no native
 /// item to reexport, even when their alias has a nominal type projection. Actual Rust traits retain their native items.
-fn public_names(manifest: &LibraryManifest) -> BTreeSet<&str> {
+pub(crate) fn public_names(manifest: &LibraryManifest) -> BTreeSet<&str> {
     let exports = &manifest.exports;
     let mut names = BTreeSet::new();
     names.extend(
