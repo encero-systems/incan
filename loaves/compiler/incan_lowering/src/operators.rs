@@ -809,8 +809,8 @@ pub fn enum_comparison_tag(builder: &mut Builder, source: &Place, span: &SourceS
     tag
 }
 
-/// Borrow checked collection storage, materializing a byte literal or an indexed or sliced operand once before its
-/// shared read. Callers classify both operands first, so only owners, projections and byte literals arrive here.
+/// Select storage for a checked shared comparison. Local projections can lend existing storage. A global read
+/// outside a comparison guard uses its ordinary value read so no loan escapes the static's storage guard.
 fn comparison_collection_place(
     builder: &mut Builder,
     value: &SourceOperand,
@@ -822,6 +822,12 @@ fn comparison_collection_place(
     };
     if read.fact != OwnershipFact::Borrow {
         return Err("unsupported Body IR collection equality without retained shared read".into());
+    }
+    if read.place.global().is_some() {
+        return match value_operand(builder, value, span)?.kind {
+            OperandKind::Copy(place) | OperandKind::Move(place) => Ok(place),
+            OperandKind::Literal(_) => Err("invalid Body IR collection comparison storage".into()),
+        };
     }
     if is_element_place(builder, &read.place)? {
         if let Some(place) = shared_element_place(builder, &read.place, span)? {
@@ -859,7 +865,13 @@ fn collection_comparison(
 ) -> Result<Option<Operand>, String> {
     let (left_type, right_type) = match inputs {
         ComparisonInputs::Source(left, right) => {
-            if !local_comparison_operand(left) || !local_comparison_operand(right) {
+            let has_collection_storage = |value: &SourceOperand| {
+                matches!(
+                    value,
+                    SourceOperand::Place(_) | SourceOperand::Constant(SourceConstant::Bytes(_))
+                )
+            };
+            if !has_collection_storage(left) || !has_collection_storage(right) {
                 return Ok(None);
             }
             (
