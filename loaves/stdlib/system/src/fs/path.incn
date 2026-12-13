@@ -36,6 +36,7 @@ pub from loaf.fs.locking import (
 from std.fs.mapping import MappedFile, map_read as map_file_read
 pub from std.fs.metadata import DirEntry, PathStat, DiskUsage
 pub from std.io import IoError
+from rust::incan_std_primitives::receipts import receipt_active, record_secret_bytes
 from std.runtime import CapabilityDenied, host
 from std.primitives.fs.path import PrimitivePath, current_directory, filesystem_capacity
 
@@ -1098,12 +1099,17 @@ def _file_operation_path(path: Path) -> Result[Path, IoError]:
 def _read_at(path: str) -> Result[bytes, Union[IoError, CapabilityDenied]]:
     """Read the physical path selected by the checked provider call."""
     file = Path(path).open("rb").map_err((error) => _as_operation(error, "read"))?
-    return file.read_bytes(-1).map_err((error) => _as_operation(error, "read"))
+    data = file.read_bytes(-1).map_err((error) => _as_operation(error, "read"))?
+    if receipt_active():
+        record_secret_bytes("result.bytes", data.as_slice())
+    return Ok(data)
 
 
 @provider_operation(host.fs.write)
 def _write_at(path: str, data: bytes) -> Result[None, Union[IoError, CapabilityDenied]]:
     """Write bytes to the physical path selected by the checked provider call."""
+    if receipt_active():
+        record_secret_bytes("input.bytes", data.as_slice())
     file = Path(path).open("wb").map_err((error) => _as_operation(error, "write"))?
     _ = file.write_bytes(data).map_err((error) => _as_operation(error, "write"))?
     return Ok(None)
