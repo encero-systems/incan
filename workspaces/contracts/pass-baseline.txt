@@ -609,6 +609,7 @@ check/refused/native_from_bound_requires_exact_argument
 check/refused/native_import_only_trait_bound
 check/refused/native_named_payload
 check/refused/native_nested_clone_obligation
+check/refused/native_owner_is_not_its_pointee
 check/refused/native_projected_and_region_obligations
 check/refused/native_sized_alias_obligation
 check/refused/native_sized_nominal_obligation
