@@ -126,6 +126,10 @@ fn directory_member_keys_keep_their_order_and_refusals() {
         member(format!("loaf/a/b/c/00000001/{D1}"), D2),
         Ok(format!("seal\tloaf/a/b/c/{D1}/00000001/{D2}"))
     );
+    assert_eq!(
+        member(format!("loaf/a/std/primitives/c/00000001/{D1}"), D2),
+        Ok(format!("seal\tloaf/a/std/primitives/c/{D1}/00000001/{D2}"))
+    );
     let ordinal = Err("invalid compiler directory ordinal".to_owned());
     assert_eq!(member(format!("loaf/a/b/c/0000001/{D1}"), D2), ordinal);
     assert_eq!(member(format!("loaf/a/b/c/0000000x/{D1}"), D2), ordinal);

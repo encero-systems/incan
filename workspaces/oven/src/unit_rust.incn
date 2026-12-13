@@ -171,6 +171,7 @@ def rebase_loaves(declared: list[UnitLoaf], providers: list[Tuple[str, str]]) ->
                 standard=loaf.standard,
                 toolchain_provided=loaf.toolchain_provided,
                 source_root=loaf.source_root,
+                registry_id=loaf.registry_id,
             ),
         )
     return result

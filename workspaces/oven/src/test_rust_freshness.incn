@@ -1044,7 +1044,7 @@ def verify_standard_package_refusal(root: Path) -> Result[None, str]:
     """A source rebuild of `std.testing` refuses its changed native facet before compiling any replacement."""
     stdlib = root.joinpath("standard-checkout/loaves/stdlib")
     testing = stdlib.joinpath("testing")
-    manifest = "[project]\nname = \"incan_stdlib_testing\"\nversion = \"0.5.0\"\nprivate = true\n"
+    manifest = "[project]\nname = \"std/testing\"\nversion = \"0.5.0\"\nprivate = true\n"
     write(
         testing.joinpath("loaf.toml"),
         manifest + "[rust]\nname = \"incan_std_testing\"\ntype = \"lib\"\nedition = \"2024\"\n[rust.source]\nroot = \"rust\"\n",

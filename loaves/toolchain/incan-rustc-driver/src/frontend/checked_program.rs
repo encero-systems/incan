@@ -11,6 +11,7 @@ use super::{
 };
 use incan_driver::diagnostics::{capture_warning_output, emit_warning_output};
 use incan_lang::lang::magic_methods::{self, MagicMethodId};
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 
 mod attempt;
 pub(super) mod executable_diagnostics;
@@ -238,7 +239,7 @@ pub(super) fn runtime_declarations(
 > {
     let mut bindings = Vec::new();
     let mut scopes = Vec::new();
-    for package in ["incan_native_runtime", "incan_stdlib_primitives"] {
+    for package in ["incan_native_runtime", STDLIB_PRIMITIVES_LOAF] {
         if let Some(local) = local.filter(|manifest| manifest.name == package) {
             bindings.extend(incan_frontend::library_manifest::executable_surface::runtime_bindings(
                 local,

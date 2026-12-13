@@ -8,6 +8,7 @@ use crate::body_ir::ContextModules;
 use crate::resolved_type_subst::{map_resolved_type_leaves, substitute_resolved_type, type_param_subst_map};
 use crate::symbols::ResolvedType;
 use incan_lang::lang::derives::{self, DeriveId};
+use incan_lang::lang::stdlib::STDLIB_ROOT;
 use incan_lang::lang::types::ownership::{self, OwnershipMode};
 use incan_semantics_core::IncanCallableParamKind;
 
@@ -379,7 +380,8 @@ fn retained_type_identities(facts: &TypeCheckInfo) -> std::collections::BTreeMap
     }
     for (name, identity) in projected {
         if let Some(identity) = identity
-            && matches!(&identity.origin, incan_semantics_core::SymbolOrigin::Package { library, .. } if library.starts_with("incan_stdlib_"))
+            && matches!(&identity.origin, incan_semantics_core::SymbolOrigin::Package { library, .. }
+                if library.split_once('/').is_some_and(|(scope, _)| scope == STDLIB_ROOT))
         {
             identities.entry(name).or_insert(identity);
         }
