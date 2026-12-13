@@ -14,7 +14,9 @@ from rust_build import ordered
 from registry_units import RegistryDemand, RegistrySelection, RegistryUnit, RegistryUnits
 from rust_registry import bind_standard_registry_facets
 from scratch import scratch_directory
+from toolchain import load_toolchain, rust_compiler
 from toolchain_native import retain_support_facet
+from toolchain_support_plan import support_facets
 from error_text import intake_result, json_result
 from pub::incan_platform.error_text import io_result
 from pub::incan_registry_contract.declared_supply import RegistryOffer
@@ -38,7 +40,7 @@ def configuration() -> TargetConfiguration:
 pub def test_local_graph_builds_a_root_macro_and_its_links_for_the_host() -> Result[None, str]:
     """
     A procedural macro runs in the compiler, so as the root it is a host unit, as it is as a dependency; its test
-    harness root stays a target executable.
+    harness root stays a target executable. The installed derive macro must also be selected for the host.
     """
     path = io_result(Path("tests/fixtures/local-test-graph/macro").resolve())?
     mut demand = LocalDemand(project=path.0, domain=DependencyDomain.Target, features=[], defaults=true)
@@ -50,6 +52,13 @@ pub def test_local_graph_builds_a_root_macro_and_its_links_for_the_host() -> Res
     for facet in local_facets(demand, configuration())?:
         if facet.project == path.0:
             assert facet.domain == DependencyDomain.Target, facet.key()
+    repository = io_result(Path("../..").resolve())?
+    derive = repository.joinpath("loaves/stdlib/derive/incan_derive")
+    rustc = rust_compiler(load_toolchain()?)
+    support = support_facets(repository, rustc, [])?
+    derives = [facet for facet in support if facet.project == derive.0]
+    assert len(derives) == 1
+    assert derives[0].domain == DependencyDomain.Host, derives[0].key()
     return Ok(None)
 
 
