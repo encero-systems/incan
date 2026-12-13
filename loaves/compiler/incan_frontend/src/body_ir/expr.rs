@@ -561,6 +561,27 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.source_place_operand(place, &ty, span)
     }
 
+    /// The declaration name of a generic function read by name with no instantiation. Such a read has no function
+    /// pointer to look its name up by, and its `__name__` is its declaration's name (RFC 107).
+    fn open_generic_function_name(&self, base: &ast::Spanned<ast::Expr>) -> Option<String> {
+        let mut receiver = base;
+        while let ast::Expr::Paren(inner) = &receiver.node {
+            receiver = inner;
+        }
+        let ast::Expr::Ident(name) = &receiver.node else {
+            return None;
+        };
+        if self.bindings.contains_key(name) {
+            return None;
+        }
+        let identity = self.type_info.resolved_identity(receiver.span)?;
+        if identity.kind != SemanticSourceTargetKind::Function {
+            return None;
+        }
+        let open = incan_semantics_core::substitute_type_parameters(&self.resolve_ty(receiver.span), &[], &[]).is_err();
+        open.then(|| identity.declaration_name.to_string())
+    }
+
     /// Lower a field's checked callable, property, enum, module or projected value before retaining ownership facts.
     fn lower_field_value(
         &mut self,
@@ -584,6 +605,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .body_ir_callable_name_reads
             .contains(&expr.span)
         {
+            if let Some(declaration) = self.open_generic_function_name(base) {
+                return bir::Operand::Constant(bir::Constant::Str(declaration));
+            }
             let value = self.lower_expr_to_operand(base, scope, out);
             return self.push_call_temp(
                 bir::Callee::Helper(bir::HelperOp::CallableName),
