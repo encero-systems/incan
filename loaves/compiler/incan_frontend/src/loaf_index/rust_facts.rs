@@ -6,6 +6,7 @@ use crate::rust_abi_cache::{
     select_rust_type, type_paths,
 };
 use incan_lang::interop::{RustItemKind, RustItemMetadata, rust_thread_safety_key};
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
@@ -55,6 +56,18 @@ pub(super) struct ResolvedRustItems {
     pub(super) projected: HashMap<String, ResolvedRustFact>,
     /// An explicit re-export keeps its producer's spelling. The selected Loaf key and path jointly name the item.
     reexports: HashMap<String, HashMap<String, Arc<RustItemMetadata>>>,
+}
+
+/// Return only a changed spelling, which lets the metadata reader keep its original text otherwise.
+fn projected_rust_type<'a>(
+    path: &'a str,
+    identity: RustTypeIdentity,
+    roots: impl Iterator<Item = (&'a str, &'a RustPublicRoot)>,
+) -> Option<String> {
+    match select_rust_type(path, identity, roots)? {
+        std::borrow::Cow::Owned(path) => Some(path),
+        std::borrow::Cow::Borrowed(_) => None,
+    }
 }
 
 impl LoafIndex {
@@ -171,10 +184,7 @@ impl LoafIndex {
 
     /// Find a public name of the exact native definition without changing its declaration identity.
     pub fn select_rust_type(&self, path: &str, identity: RustTypeIdentity) -> Option<String> {
-        select_rust_type(path, identity, self.rust_public_roots()).and_then(|path| match path {
-            std::borrow::Cow::Owned(path) => Some(path),
-            std::borrow::Cow::Borrowed(_) => None,
-        })
+        projected_rust_type(path, identity, self.rust_public_roots())
     }
 
     /// An already projected default can enter explicit storage only through roots this unit can link.
@@ -206,13 +216,30 @@ impl LoafIndex {
         );
     }
 
-    /// Read the winning checker projection and its defining signature for record publication.
-    pub fn rust_abi_record(&self, path: &str) -> Option<NativeLookup> {
-        self.resolve_rust_fact(
-            path,
-            |item| NativeLookup::from(item.clone()),
-            |cache, path| cache.get_with_type_projection(path, |path, id| self.select_rust_type(path, id), true),
-        )
+    /// Read the winning checker projections and defining signatures for one publication. The batch shares the
+    /// exact unit's public root inventory, opened when its first projected type needs a route.
+    pub fn rust_abi_records<'a>(
+        &'a self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> impl Iterator<Item = (&'a str, Option<NativeLookup>)> {
+        let roots = OnceCell::new();
+        paths.into_iter().map(move |path| {
+            let item = self.resolve_rust_fact(
+                path,
+                |item| NativeLookup::from(item.clone()),
+                |cache, path| {
+                    cache.get_with_type_projection(
+                        path,
+                        |name, id| {
+                            let roots = roots.get_or_init(|| self.rust_public_roots().collect::<Vec<_>>());
+                            projected_rust_type(name, id, roots.iter().copied())
+                        },
+                        true,
+                    )
+                },
+            );
+            (path, item)
+        })
     }
 
     /// Name the same selected Rust definition without rehydrating whole checker items after checking releases them.
