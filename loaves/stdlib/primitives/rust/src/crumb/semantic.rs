@@ -14,6 +14,8 @@ mod print;
 mod read;
 #[path = "semantic_row_entry.rs"]
 mod row_entry;
+#[path = "semantic_row_list.rs"]
+mod row_list;
 #[path = "semantic_row_request.rs"]
 mod row_request;
 #[path = "semantic_row_schemas.rs"]
@@ -24,6 +26,7 @@ mod row_set;
 mod scan;
 
 pub use row_entry::{RowAdmission, RowRequest};
+pub use row_list::IndexedRowList;
 pub use row_request::{RowWrite, RowWriteRequest};
 pub use row_set::RowRead;
 
