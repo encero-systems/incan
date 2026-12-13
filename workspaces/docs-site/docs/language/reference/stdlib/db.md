@@ -52,12 +52,26 @@ The typed family contract excludes the standard secret types `SecretStr` and `Se
 | `Snapshot.record_id[T](self, family: Family[T], identity: str) -> Result[RecordId[T], DbError]` | Bind a nonempty identity to a family in this store. |
 | `Snapshot.get[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]` | Read the scoped identity from the pinned selection. |
 | `Snapshot.observe[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[ReadTrace, DbError]` | Return evidence about an exact binding in the selected index. |
+| `Snapshot.project_bytes[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T], field: str) -> Result[Option[ProjectedBytes], DbError]` | Retain a selected binary payload. An absent or deleted record returns `None`. |
+| `Snapshot.scan_bytes[T with (Reconstruct, Walk)](self, family: Family[T], field: str) -> Result[RecordSet[ProjectedBytes, BinaryScan], DbError]` | Retain a replayable scan of one binary field on this selection in record identity order. |
 | `Snapshot.close(mut self) -> None` | Release this reader's selection. |
 | `Snapshot.fork_into(self, store_identity: str, name: str) -> Result[None, DbError]` | Register a new view of this selection under its originating store. |
 
 `RecordState[T]` is `Present(RecordVersion[T])`, `Deleted(Tombstone)`, or `Absent`. `RecordVersion[T]` has `record: RecordId[T]`, `revision: str`, and `value: T`. `Tombstone` has `revision: str`. Revisions in staged read results use the empty string.
 
 `ReadTrace` is `Present(revision: str, value_digest: str, path_digest: str)`, `Deleted(revision: str)`, or `Absent(exclusion_digest: str)`. A trace records the observed binding and holds no retention lease.
+
+Binary projection accepts a required declared `bytes` field by its current name. A missing field or a different type returns `db.codec`. The selection uses the checked stored field identity. Projection validates the stored row and retains the selected payload range without reconstructing the whole model. Batching uses `std.data` and charges the encoded row length toward the byte bound. Each projected value owns its mapping and selection lease.
+
+| Signature | Contract |
+| --- | --- |
+| `ProjectedBytes.view(self) -> Borrowed[BinaryBuffer] from self.buffer` | Lend a reference to this value's bounded payload. |
+| `ProjectedBytes.record_identity(self) -> str` | Return the selected record's identity within its family. |
+| `ProjectedBytes.revision_identity(self) -> str` | Return the selected value's immutable revision identity. |
+| `ProjectedBytes.field_name(self) -> str` | Return the requested field name. |
+| `BinaryBuffer.len(self) -> int` | Return the projected payload length. |
+| `BinaryBuffer.read_u8(self, index: int) -> Option[u8]` | Return the byte at a valid index or `None`. |
+| `BinaryBuffer.to_bytes(self) -> bytes` | Copy the projected payload into independent bytes. |
 
 ## History and compaction
 
