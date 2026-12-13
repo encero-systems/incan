@@ -309,6 +309,7 @@ pub(super) fn checked_candidates(
         for value in &module.value_enum_declarations {
             identities.insert(value.canonical.clone());
             identities.extend(value.variants.iter().map(|variant| variant.canonical.clone()));
+            identities.extend(publication::generated_value_enum_members(value));
         }
 
         // ---- Dispatch: retain actual slot identities, without completing an absent implementation body ----
@@ -804,7 +805,7 @@ pub(super) fn retain_only_satisfiable(
     }
 }
 
-/// Point each admitted type's members at their owner.
+/// Point each admitted type's members at their owner, including demanded generated value-enum methods.
 ///
 /// A field or variant is not separately addressable: it is reached through the declaration that owns it. Recording
 /// the owner lets a consumer resolve a member identity without the package publishing a fragment per member.
@@ -813,19 +814,14 @@ pub(super) fn record_type_context_members(
     declarations: &mut BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
 ) {
     let required_members: BTreeSet<_> = admitted.values().flat_map(|entry| entry.requirements.iter()).collect();
-    for entry in admitted.values() {
+    for (owner, entry) in admitted {
         let value = match &entry.declaration {
             ExecutableDeclaration::ValueEnum(value) | ExecutableDeclaration::ValueEnumWithLayout(value, _) => value,
             _ => continue,
         };
-        let crate::SymbolOrigin::Package { library, .. } = &value.canonical.origin else {
-            continue;
-        };
-        for required in &required_members {
-            if let Some(owner) =
-                publication::generated_value_enum_member_owner(required, std::slice::from_ref(value), library)
-            {
-                declarations.insert((*required).clone(), DeclarationCoverage::TypeContext { owner });
+        for member in publication::generated_value_enum_members(value) {
+            if required_members.contains(&member) {
+                declarations.insert(member, DeclarationCoverage::TypeContext { owner: owner.clone() });
             }
         }
     }
