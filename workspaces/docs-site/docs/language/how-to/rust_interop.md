@@ -163,6 +163,53 @@ Here `OutputCallbackInfo` is imported from the callback's crate. The call's chec
 
 A numeric or Boolean result from a native callback must be owned. A callback that returns its borrowed numeric or Boolean parameter has no retained output-lifetime contract and is refused while checking.
 
+## Choose a callback's invocation guarantee
+
+Import `Fn`, `FnMut`, and `FnOnce` from `std.rust` when a generic function or method should have the same invocation guarantee as a Rust callback. List the parameter types inside the brackets. The supplied callable determines the result type.
+
+```incan
+from std.rust import Fn, FnMut, FnOnce
+from std.traits.callable import Callable
+
+
+model RunningTotal with Callable[(int, int, int) -> int]:
+    value: int
+
+    def __call__(mut self, a: int, b: int, c: int) -> int:
+        self.value += a + b + c
+        println(self.value)
+        return self.value
+
+
+def print_total(a: int, b: int, c: int) -> None:
+    println(a + b + c)
+
+
+def read_twice[F with Fn[int, int, int]](callback: F) -> None:
+    callback(1, 2, 3)
+    callback(3, 2, 1)
+
+
+def update_twice[F with FnMut[int, int, int]](mut callback: F) -> None:
+    callback(1, 2, 3)
+    callback(3, 2, 1)
+
+
+def consume[F with FnOnce[int, int, int]](callback: F) -> None:
+    callback(1, 2, 3)
+
+
+def main() -> None:
+    read_twice(print_total)
+    mut counter = RunningTotal(value=0)
+    update_twice(counter)
+    consume(RunningTotal(value=10))
+```
+
+The read-only callback prints `6` twice. The mutable callback prints `6` and `12`. The consuming call prints `16`.
+
+When migrating `Callable0[R]`, `Callable1[A, R]`, or `Callable2[A, B, R]`, put the parameter list and result in one signature, such as `Callable[(A, B) -> R]`. Use that spelling for stored fields, for nominal type parameters, and when a callback's result needs to appear in the bound. [Callable reference](../reference/stdlib_traits/callable.md)
+
 ## Name a Rust-backed type
 
 Use `rusttype` for an Incan-facing name backed by a Rust type:

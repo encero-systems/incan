@@ -58,6 +58,8 @@ Use `Callable[S]` or a transparent alias in value annotations, including paramet
 
 A `Callable` application takes one signature argument. An invalid argument list, including the former `Callable[Params, R]` spelling, is refused with `INCAN-T0146`.
 
+`value.__signature__() -> SignatureInfo` returns the signature visible through the value's checked type. See [Signature reflection](stdlib_traits/callable.md#signature-reflection).
+
 ### Closure captures
 
 A closure reads each ordinary captured value as it was when the closure was constructed. A later change to the outer binding does not change that captured value. A closure that captures a writable alias borrows the original field through the closure's last call, including calls inside a qualifying function that receives it as an argument. Each write through the alias changes the original field. See [Closures](../explanation/closures.md#how-a-closure-captures-outer-locals).
