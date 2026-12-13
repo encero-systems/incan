@@ -445,20 +445,24 @@ impl Observer {
             semantic_contexts: Vec::new(),
             degraded: false,
         })];
-        let (items, bindings) = crate::rust_facts::checked_local_crate(tcx);
-        let mut digests = std::collections::HashMap::with_capacity(bindings.len());
-        for (def, path) in bindings {
-            let record = items
-                .declarations
-                .get(&path)
-                .ok_or_else(|| format!("missing Rust declaration {path}"))?;
-            let item = &items.items[&path];
-            let row = rust_signature_row(record, item).map_err(|error| error.to_string())?;
-            let digest = library_declaration_semantic_digest(&record.definition, row)?;
-            digests.insert(def, hex::encode(digest));
-        }
-        let abi = self.stage_abi(&items)?;
+        let (items, bindings) = tracing::trace_span!(
+            target: "incan::invocation", "rust_codegraph::checked_declarations",
+            krate = %tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE),
+        )
+        .in_scope(|| crate::rust_facts::checked_local_crate(tcx));
+        let digests = tracing::trace_span!(
+            target: "incan::invocation", "rust_codegraph::signature_digests", declarations = bindings.len(),
+        )
+        .in_scope(|| signature_digests(&items, bindings))?;
+        let abi = tracing::trace_span!(
+            target: "incan::invocation", "rust_codegraph::stage_abi", items = items.items.len(),
+        )
+        .in_scope(|| self.stage_abi(&items))?;
         drop(items);
+        let _graph = tracing::trace_span!(
+            target: "incan::invocation", "rust_codegraph::stage_graph",
+        )
+        .entered();
         // Identities must print identically in a defining crate and a consumer, regardless of reexports or aliases.
         with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!({
             crate::rust_graph_records::declarations(tcx, digests, &mut graph);
@@ -481,6 +485,25 @@ impl Observer {
             .map_err(|error| format!("cannot stage Rust ABI {}: {error}", staged.destination.display()))?;
         Ok(staged)
     }
+}
+
+/// Hash the checked signature for every named source declaration while its ABI projection is still available.
+fn signature_digests(
+    facts: &incan_frontend::rust_abi_cache::NativeFacts,
+    bindings: std::collections::HashMap<rustc_hir::def_id::DefId, String>,
+) -> Result<std::collections::HashMap<rustc_hir::def_id::DefId, String>, String> {
+    let mut digests = std::collections::HashMap::with_capacity(bindings.len());
+    for (def, path) in bindings {
+        let record = facts
+            .declarations
+            .get(&path)
+            .ok_or_else(|| format!("missing Rust declaration {path}"))?;
+        let item = &facts.items[&path];
+        let row = rust_signature_row(record, item).map_err(|error| error.to_string())?;
+        let digest = library_declaration_semantic_digest(&record.definition, row)?;
+        digests.insert(def, hex::encode(digest));
+    }
+    Ok(digests)
 }
 
 #[cfg(test)]
