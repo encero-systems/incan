@@ -334,7 +334,7 @@ const NUMS: FrozenList[int] = [1, 2, 3]
 
 ### Use `loaf.` for source-root imports
 
-Replace `from crate.config import setting` with `from loaf.config import setting`, or `import crate::config` with `import loaf.config`. Both examples resolve from your project's [source root](../../language/reference/imports_and_modules.md#module-paths). The `rust::` prefix still selects a Rust crate.
+Incan now refuses `crate.` and `crate::` as import roots. Replace `from crate.config import setting` with `from loaf.config import setting`, or `import crate::config` with `import loaf.config`. Both replacements resolve from your project's [source root](../../language/reference/imports_and_modules.md#module-paths).
 
 ### A Rust crate import names its version
 

@@ -179,8 +179,16 @@ pub fn decorator_path_expected(span: Span) -> CompileError {
     CompileError::syntax("Expected decorator path after '@'".to_string(), span)
 }
 
-pub fn import_path_expected_separator_after_crate(span: Span) -> CompileError {
-    CompileError::syntax("Expected '::' or '.' after 'crate'".to_string(), span)
+/// Refuse the retired Incan import root and spell the source-root path the author can use instead.
+pub fn retired_source_import_root(span: Span, path: Option<&str>) -> CompileError {
+    use incan_lang::lang::keywords::LOAF_IMPORT_ROOT;
+
+    let replacement = path.map_or_else(
+        || format!("{LOAF_IMPORT_ROOT}."),
+        |path| format!("{LOAF_IMPORT_ROOT}.{path}"),
+    );
+    CompileError::syntax("`crate` is no longer an Incan import root".to_owned(), span)
+        .with_hint(format!("Use `{replacement}` to import from the source root"))
 }
 
 pub fn import_path_expected_separator_after_super(span: Span) -> CompileError {
