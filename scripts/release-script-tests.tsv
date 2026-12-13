@@ -21,6 +21,7 @@ test_release_signer.incn	committed signer, public keys and workflow	-	-
 test_release_support.incn	installed Incan, /bin/sh, /bin/ps, /bin/kill, /bin/sleep; process groups, execution leases and optional lsof diagnostics	BSD ps start times	/proc process identities
 test_release_verifier_teardown.incn	installed Incan, /bin/sh, /bin/ps, /bin/sleep, awk, touch; Oven engines and compiler workers	BSD ps process census	/proc process census
 test_relink_driver.incn	installed Incan, Git, Ruby on PATH, chmod, /bin/sh and Unix symlinks	-	-
+test_relink_registry_paths.incn	temporary filesystem, installed registry and compiler-home fixtures	-	-
 test_relink_registry_scratch.incn	temporary filesystem and registry scratch naming	-	-
 test_rewrite_message_plumbing.incn	committed rewrite message fixtures	-	-
 test_run_examples.incn	/usr/bin/true and /usr/bin/false	-	-
