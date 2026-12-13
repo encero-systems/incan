@@ -478,8 +478,10 @@ mod texts {
 }
 
 mod lists_and_collections {
+    use crate::{borrow_mut_dict_with_key_text, get_dict_with_key_text};
+
     use super::{
-        HashSet, append_list, borrow_list_mut, borrow_mut_dict, clone_dict, clone_list, clone_set, clone_zip,
+        HashMap, HashSet, append_list, borrow_list_mut, borrow_mut_dict, clone_dict, clone_list, clone_set, clone_zip,
         concat_list, contains_dict, contains_list, contains_set, count_list, default_dict, empty_dict, empty_list,
         empty_set, equal_dict, equal_list, equal_set, extend_dict, extend_list, extend_list_set, extend_set, get_dict,
         get_list, index_list, insert_dict, insert_set, keys_dict, length_dict, length_list, length_set, nth_dict,
@@ -547,8 +549,7 @@ mod lists_and_collections {
         );
     }
 
-    /// Dictionary reads copy values out, default and optional reads cover absent keys, and a missing key raises the
-    /// quoted KeyError.
+    /// Seed lookups and formatter-bearing lookups preserve reads, writable aliases, and quoted KeyError messages.
     #[test]
     fn dictionaries_copy_values_and_report_missing_keys() {
         let mut values = empty_dict::<String, i64>();
@@ -561,7 +562,7 @@ mod lists_and_collections {
         assert_eq!(optional_dict(&values, text("a")), Some(1));
         assert_eq!(optional_dict(&values, text("zz")), None);
         *borrow_mut_dict(&mut values, text("b")) += 10;
-        assert_eq!(get_dict(&values, text("b")), 12);
+        assert_eq!(get_dict_with_key_text(&values, text("b"), String::clone), 12);
         let mut keys = keys_dict(&values);
         keys.sort();
         assert_eq!(keys, vec![text("a"), text("b")]);
@@ -579,6 +580,16 @@ mod lists_and_collections {
         let mut target = empty_dict::<String, i64>();
         extend_dict(&mut target, &values);
         assert_eq!(target, values);
+
+        let mut pairs = HashMap::from([((3, false), 1)]);
+        let format_pair = |pair: &(i64, bool)| format!("{pair:?}");
+        assert_eq!(optional_dict(&pairs, (3, false)), Some(1));
+        *borrow_mut_dict_with_key_text(&mut pairs, (3, false), format_pair) += 1;
+        assert_eq!(get_dict_with_key_text(&pairs, (3, false), format_pair), 2);
+        assert_eq!(
+            panic_message(|| get_dict_with_key_text(&pairs, (3, true), format_pair)).as_deref(),
+            Some("KeyError: '(3, true)' not found in dict")
+        );
     }
 
     /// Sets deduplicate inserts, a cursor reads in the live iteration order, and an out-of-bounds cursor raises

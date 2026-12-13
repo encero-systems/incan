@@ -15,8 +15,8 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{ArgumentElement, GlobalPlace, Operand as SourceOperand, OwnershipFact, PlaceElem};
 
 use crate::collections::{
-    collection_arguments, collection_name, collection_reference, declare_collection_runtime, is_owned_collection,
-    owned_runtime_operand, refuse_undisplayed_key,
+    collection_arguments, collection_name, collection_reference, declare_collection_runtime,
+    dictionary_index_formatter, is_owned_collection, owned_runtime_operand,
 };
 use crate::computed_statics::{
     guarded_static_call, has_native_static_cell, initialize_module_statics, is_computed_static, static_owner,
@@ -188,6 +188,18 @@ pub struct GuardedCollection {
     pub collection: PlanType,
 }
 
+impl GuardedCollection {
+    /// Borrow a dictionary that occupies the static cell itself.
+    pub(crate) fn dictionary(slot: usize, collection: PlanType) -> Self {
+        Self {
+            slot,
+            root: collection_reference(&collection, false),
+            fields: Vec::new(),
+            collection,
+        }
+    }
+}
+
 /// The guarded static a read-only collection call's receiver names: a dictionary static, or a dictionary or set field
 /// of a model static. None for any other receiver, which keeps its ordinary read.
 pub fn guarded_collection(
@@ -216,12 +228,7 @@ pub fn guarded_collection(
         if !matches!(ty, PlanType::Dict(..)) {
             return Ok(None);
         }
-        return Ok(Some(GuardedCollection {
-            slot,
-            root: collection_reference(&ty, false),
-            fields: Vec::new(),
-            collection: ty,
-        }));
+        return Ok(Some(GuardedCollection::dictionary(slot, ty)));
     }
     let PlanType::Model(index, name) = &ty else {
         return Ok(None);
@@ -256,6 +263,7 @@ pub struct GuardedOperation<'a> {
 
 /// Call one read-only operation on a guarded static collection, writing its result to `destination`. The operands
 /// are already evaluated; the accessor borrows the collection under the shared guard and only the result leaves it.
+/// Indexing initializes computed storage before evaluating its key. Method calls initialize it here.
 pub fn guarded_collection_call(
     builder: &mut Builder,
     receiver: &GuardedCollection,
@@ -265,20 +273,23 @@ pub fn guarded_collection_call(
 ) -> Result<(), String> {
     let GuardedOperation {
         operation,
-        parameters,
+        mut parameters,
         result,
         operands,
     } = request;
     if parameters.len() != operands.len() {
         return Err("unsupported Body IR guarded collection arity".into());
     }
-    refuse_undisplayed_key(builder, &receiver.collection, operation)?;
     let mut admitted = Vec::with_capacity(operands.len());
     for (operand, parameter) in operands.into_iter().zip(&parameters) {
         match owned_runtime_operand(builder, operand, parameter, span)? {
             Some(operand) => admitted.push(operand),
             None => return Err("unsupported Body IR collection runtime argument coercion".into()),
         }
+    }
+    if let Some((parameter, formatter)) = dictionary_index_formatter(builder, &receiver.collection, operation, span)? {
+        parameters.push(parameter);
+        admitted.push(formatter);
     }
     let reference = collection_reference(&receiver.collection, false);
     let mut declared = vec![reference.clone()];
@@ -293,7 +304,7 @@ pub fn guarded_collection_call(
     let accessor = collection_accessor(&name, receiver, reference, callee, &parameters, &result, span);
     builder.synthesized.push(accessor);
     let declaration = &builder.program.statics[receiver.slot];
-    if is_computed_static(declaration) {
+    if operation != "get" && is_computed_static(declaration) {
         let owner_module = static_owner(declaration);
         initialize_module_statics(builder, &owner_module, span);
     }

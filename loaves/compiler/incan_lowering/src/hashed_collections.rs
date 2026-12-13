@@ -331,14 +331,6 @@ pub fn read_dictionary_element(
     if types.len() != 2 {
         return Err("unsupported Body IR set indexing".into());
     }
-    // Legacy dictionary indexing requires Display for its missing-key diagnostic; tuples and unit lack that bound.
-    match types[0] {
-        PlanType::Tuple(_) => {
-            return Err("tuple dictionary keys cannot satisfy the lookup's Display requirement".into());
-        }
-        PlanType::Unit => return Err("unit dictionary keys cannot satisfy the lookup's Display requirement".into()),
-        _ => {}
-    }
     let PlaceElem::Index(index) = &source.projection[slot] else {
         return Err("unsupported Body IR dictionary slice or field projection".into());
     };

@@ -50,10 +50,10 @@ pub use builtins::{
 pub use carriers::{clone_carrier_payload, format_carrier};
 pub use checked_json::checked_json_result;
 pub use collections::{
-    borrow_mut_dict, clear_dict, clear_set, clone_dict, clone_set, contains_dict, contains_set, default_dict,
-    empty_dict, empty_set, equal_dict, equal_set, extend_dict, extend_list_set, extend_set, get_dict, insert_dict,
-    insert_set, keys_dict, length_dict, length_set, nth_dict, nth_set, optional_dict, unequal_dict, unequal_set,
-    values_dict,
+    borrow_mut_dict, borrow_mut_dict_with_key_text, clear_dict, clear_set, clone_dict, clone_set, contains_dict,
+    contains_set, default_dict, empty_dict, empty_set, equal_dict, equal_set, extend_dict, extend_list_set, extend_set,
+    get_dict, get_dict_with_key_text, insert_dict, insert_set, keys_dict, length_dict, length_set, nth_dict, nth_set,
+    optional_dict, unequal_dict, unequal_set, values_dict,
 };
 pub use decimals::{
     decimal_from_parts, equal_decimal, format_decimal, greater_decimal, greater_equal_decimal, less_decimal,
@@ -173,6 +173,11 @@ pub fn println_text(value: String) {
 /// Create the owned display text for an already formatted borrowed string.
 pub fn clone_text(value: &String) -> String {
     value.clone()
+}
+
+/// Own a borrowed text probe when a dictionary lookup needs its spelling for KeyError.
+pub fn clone_text_slice(value: &str) -> String {
+    value.to_owned()
 }
 
 /// Use the range constructor's error behavior before a normalized counting loop.

@@ -54,6 +54,7 @@ mod decorator_caches;
 mod defaults;
 mod derived_defaults;
 mod derived_methods;
+mod dictionary_key_text;
 mod display_methods;
 mod display_projections;
 mod element_borrows;
