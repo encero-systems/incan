@@ -1,0 +1,25 @@
+# behavior: a callable alias read as a value forwards to its declaration, so `__name__` reports the declaration name, never the alias spelling, directly and through a generic parameter (#1033; RFC 107)
+# expect-stdout:
+#   plain
+#   plain
+#   5
+
+def plain(value: int) -> int:
+    return value
+
+
+plain_alias = alias plain
+
+
+def name_of[F](func: F) -> str:
+    return func.__name__
+
+
+def apply(func: Callable[(int) -> int], value: int) -> int:
+    return func(value)
+
+
+def main() -> None:
+    println(plain_alias.__name__)
+    println(name_of(plain_alias))
+    println(apply(plain_alias, 5))
