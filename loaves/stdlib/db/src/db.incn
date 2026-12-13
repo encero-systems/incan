@@ -50,7 +50,7 @@ from crate.sequences import BinaryScan, Scan, scan as scan_records, scan_binary
 pub from crate.sequences import Table
 from crate.projections import BinarySelector
 pub from crate.rows import Family, RecordId, RecordState, RecordVersion, Tombstone
-from crate.rows import FamilyState, RecordIdState
+from crate.rows import FamilyState, checked_key, check_store, scoped_id
 from crate.row_keys import binding_key, record_prefix, schema_key
 from crate.retained_refs import EdgePublication, RevisionCoordinate, check_payload, edge_changes, payload_stage_key
 from crate.retained_refs import private_payload
@@ -1235,34 +1235,10 @@ def fresh_record_id(placement: Placement) -> Result[str, DbError]:
     return Ok(str(memory_serial))
 
 
-def scoped_id[T](identity: str, family: Family[T], key: str) -> Result[RecordId[T], DbError]:
-    """Create a scoped handle for an opaque identity."""
-    check_store(identity, family.store_identity(), "record identity", family.name())?
-    if key == "":
-        return Err(failure(DbFailure.Scope, "record identity", family.name()))
-    return Ok(RecordId.capture(RecordIdState[T](store=identity, family=family.namespace(), key=key)))
-
-
-def checked_key[T](identity: str, family: Family[T], record: RecordId[T], op: str) -> Result[str, DbError]:
-    """Refuse foreign handles before reading their key or payload."""
-    check_store(identity, family.store_identity(), op, family.name())?
-    check_store(identity, record.store_identity(), op, family.name())?
-    if record.family_identity() != family.namespace():
-        return Err(failure(DbFailure.Scope, op, family.name()))
-    return Ok(binding_key(family.namespace(), record.identity()))
-
-
 def referent_selector[T with Walk]() -> Result[bytes, DbError]:
     """Authenticate typed links by the exact target model rather than its spelling or family label alone."""
     mut budget = operation_budget().map_err((error) => codec_error("record link", "", error))?
     return model_key(ShapeInfo.of[T](), budget).map_err((error) => codec_error("record link", "", error))
-
-
-def check_store(expected: str, found: str, op: str, object: str) -> Result[None, DbError]:
-    """Require the handle's store identity to match the acquired resource."""
-    if expected != found:
-        return Err(failure(DbFailure.Scope, op, object))
-    return Ok(None)
 
 
 def check_family[T](

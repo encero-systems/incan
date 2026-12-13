@@ -3,6 +3,9 @@
 from std.primitives.crumb.descriptions import Description
 from std.primitives.reflection import ShapeInfo
 
+from crate.errors import DbError, DbFailure, failure
+from crate.row_keys import binding_key
+
 
 pub model FamilyState[M]:
     """The checked construction inputs for an acquired Family."""
@@ -113,3 +116,27 @@ pub enum RecordState[T]:
     Present(RecordVersion[T])
     Deleted(Tombstone)
     Absent
+
+
+pub def scoped_id[T](identity: str, family: Family[T], key: str) -> Result[RecordId[T], DbError]:
+    """Create a scoped handle for an opaque identity."""
+    check_store(identity, family.store_identity(), "record identity", family.name())?
+    if key == "":
+        return Err(failure(DbFailure.Scope, "record identity", family.name()))
+    return Ok(RecordId.capture(RecordIdState[T](store=identity, family=family.namespace(), key=key)))
+
+
+pub def checked_key[T](identity: str, family: Family[T], record: RecordId[T], op: str) -> Result[str, DbError]:
+    """Refuse foreign handles before reading their key or payload."""
+    check_store(identity, family.store_identity(), op, family.name())?
+    check_store(identity, record.store_identity(), op, family.name())?
+    if record.family_identity() != family.namespace():
+        return Err(failure(DbFailure.Scope, op, family.name()))
+    return Ok(binding_key(family.namespace(), record.identity()))
+
+
+pub def check_store(expected: str, found: str, op: str, object: str) -> Result[None, DbError]:
+    """Require the handle's store identity to match the acquired resource."""
+    if expected != found:
+        return Err(failure(DbFailure.Scope, op, object))
+    return Ok(None)
