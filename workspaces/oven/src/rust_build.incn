@@ -26,6 +26,7 @@ from loaf_local_graph import LocalFacet
 from preparation_evidence import PreparationEvidence
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
 from rust_activation import ActivationPurpose, DependencyDomain
+from rust_caller_receipt import CallerArtifact
 from target_link import ShippedHostUnit, cross_link, shipped_host_units
 from target_selection import cross_target, output_profile, rustc_target_arguments, toolchain_host
 from registry_units import RegistryUnits, is_dynamic_library, sole_library
@@ -63,6 +64,8 @@ pub model BuiltUnit:
     # other alias links the provider's Incan facade. Both empty for a provider without a Rust facet.
     pub native_crate: str = ""
     pub native_artifact: str = ""
+    # The Oven-selected projection of this Incan facade for the Rust units that request it.
+    pub caller: Option[CallerArtifact] = None
     # The shape member from the same immutable binding as this Incan facade's artifact.
     pub provider_call_shapes: Option[FactFile] = None
     pub provider_project: str = ""
@@ -486,7 +489,11 @@ pub def facet_search(facet: LocalFacet, built: Dict[str, BuiltUnit]) -> Result[l
         if edge.key() not in built:
             return Err(f"{facet.project} links {edge.alias}, which has no compiled library")
         unit = built[edge.key()]
-        for directory in [unit.directory] + unit.search:
+        mut locations = [unit.directory] + unit.search
+        if edge.alias.replace("-", "_") in facet.caller_aliases:
+            if let Some(carrier) = unit.caller:
+                locations.append(Path(carrier.artifact).parent().0)
+        for directory in locations:
             if directory not in directories:
                 directories.append(directory)
     return Ok(sorted(directories))
@@ -509,6 +516,14 @@ def local_bindings(facet: LocalFacet, built: Dict[str, BuiltUnit]) -> Result[lis
         mut path = unit.artifact.clone()
         if unit.native_artifact != "" and alias == unit.native_crate:
             path = unit.native_artifact
+        if alias in facet.caller_aliases:
+            carrier = match unit.caller:
+                Some(selected) => selected
+                None => return Err(
+                    f"Loaf {facet.package}: missing caller facet of {unit.loaf} for Rust alias {alias}",
+                )
+            carrier.require_callee(facet.package, unit.loaf, Path(unit.artifact))?
+            path = carrier.artifact
         bindings.append(NativeCrate(name=alias, path=path))
     return Ok(bindings)
 
