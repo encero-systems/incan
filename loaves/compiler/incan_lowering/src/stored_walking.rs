@@ -592,7 +592,8 @@ impl WalkFrame<'_> {
                 (slots::BYTES, native.clone())
             }
             PlanType::U128 => (slots::UNSIGNED, native.clone()),
-            PlanType::Float | PlanType::F32 | PlanType::F64 => (slots::FLOAT, PlanType::F64),
+            // The source spelling f64 resolves to the same checked frame carrier as float.
+            PlanType::Float | PlanType::F32 | PlanType::F64 => (slots::FLOAT, PlanType::Float),
             ref native if numeric_carrier(native) => (slots::INTEGER, PlanType::I128),
             _ => return Err(format!("stored scalar walk is unavailable for {ty}")),
         };
