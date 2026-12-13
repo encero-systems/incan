@@ -9,8 +9,8 @@ pub from std.datetime.error import DateTimeError
 pub from std.datetime.civil.intervals import TimeDelta, YearMonthInterval, DateTimeInterval
 pub from std.datetime.civil.naive import DateTime, FixedOffset
 from std.datetime.civil.naive import _parse_offset, _strptime_temporal, _strftime_datetime_inner
-pub from crate.datetime.civil.naive._fixed_offset import utc
-pub from crate.datetime.civil.naive._ordinal_bytes import (
+pub from loaf.datetime.civil.naive._fixed_offset import utc
+pub from loaf.datetime.civil.naive._ordinal_bytes import (
     ordinal_key_bytes,
     ordinal_key_signed_magnitude_i64,
     ordinal_key_read_signed_magnitude_i64,

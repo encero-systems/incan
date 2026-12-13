@@ -6,8 +6,8 @@ from rust::std::os::fd import AsFd
 from rust::std::path import Path as RustPath
 from rust::rustix::fs import FlockOperation, flock
 from rust::incan_std_primitives::locking import LockGuard as NativeLockGuard
-from crate.primitives.locking import LockGuard
-from crate.primitives.fs.path import PrimitivePath
+from loaf.primitives.locking import LockGuard
+from loaf.primitives.fs.path import PrimitivePath
 
 
 pub type FileLock = newtype LockGuard:

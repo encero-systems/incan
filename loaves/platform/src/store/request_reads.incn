@@ -1,9 +1,9 @@
 """Request-local authentication and independent measurement of immutable store frames."""
 
 from std.primitives.hex import hexlify
-from crate.store.index import Location
-from crate.store.path import StorePath as Path
-from crate.store.segment_reads import SegmentValue, begin_segment_reads, end_segment_reads
+from loaf.store.index import Location
+from loaf.store.path import StorePath as Path
+from loaf.store.segment_reads import SegmentValue, begin_segment_reads, end_segment_reads
 
 pub type FrameAddress = str
 

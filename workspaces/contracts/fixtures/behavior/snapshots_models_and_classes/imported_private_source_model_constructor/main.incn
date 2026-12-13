@@ -3,7 +3,7 @@
 #   visible
 #   sealed 7
 
-from crate.public_api import ExportedVault as PublicVault
+from loaf.public_api import ExportedVault as PublicVault
 
 
 def main() -> None:

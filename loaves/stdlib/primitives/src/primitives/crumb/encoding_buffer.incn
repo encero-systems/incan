@@ -1,9 +1,9 @@
 """Bounded owned byte assembly for binary encodings and their indexed cells."""
 
 from rust::incan_std_primitives::crumb import Buffer as NativeBuffer, indexed as native_indexed
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.framing import encode_native_unsigned
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.framing import encode_native_unsigned
 
 
 pub class EncodingBuffer:

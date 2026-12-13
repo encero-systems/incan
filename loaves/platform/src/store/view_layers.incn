@@ -1,13 +1,13 @@
 """Layered views keep their writes and borrow their base from the same committed generation."""
 
 from rust::std::rc import Rc
-from crate.store import Snapshot, begin, commit, put, snapshot, switch
-from crate.store.codec import KIND_VALUE, Write
-from crate.store.failure_kind import StoreFailure
-from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure
-from crate.store.index import Entry, Location, entries, entries_for_keys, entries_with_prefixes, find, first_stored_key
-from crate.store.manifest import check_view_key
-from crate.store.path import StorePath as Path
+from loaf.store import Snapshot, begin, commit, put, snapshot, switch
+from loaf.store.codec import KIND_VALUE, Write
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure
+from loaf.store.index import Entry, Location, entries, entries_for_keys, entries_with_prefixes, find, first_stored_key
+from loaf.store.manifest import check_view_key
+from loaf.store.path import StorePath as Path
 
 const LAYER_SEPARATOR: str = ":overlay:"
 const LAYER_REGISTRATION: str = "incan.store.layer/1"

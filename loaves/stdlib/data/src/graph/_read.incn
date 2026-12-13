@@ -1,6 +1,6 @@
 """Capability-sealed storage-independent graph reads and indexed memory graphs."""
 
-from crate.graph._ids import (
+from loaf.graph._ids import (
     EdgeId,
     GraphError,
     NodeId,

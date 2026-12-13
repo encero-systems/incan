@@ -26,7 +26,7 @@ from rust::std::rc import Rc
 from rust::std::string import String as RustString
 from rust::incan_stdlib_tempfile import Builder, NamedTempFile as RustNamedTemporaryFile, TempDir as RustTemporaryDirectory
 pub from std.io import IoError
-pub from crate.io import BytesIO
+pub from loaf.io import BytesIO
 from std.io import _BytesIO
 pub from std.fs import File, Path
 from std.fs.path import _io_error as _fs_io_error

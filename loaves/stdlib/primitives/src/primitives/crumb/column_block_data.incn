@@ -1,9 +1,9 @@
 """Retained physical indexes for one bounded column block."""
 
-from crate.primitives.crumb.encoding_index import CellIndex
-from crate.primitives.crumb.column_types import BlockEncoding
-from crate.primitives.views import MappedView
-from crate.primitives.crumb.wide_integer import WideInteger
+from loaf.primitives.crumb.encoding_index import CellIndex
+from loaf.primitives.crumb.column_types import BlockEncoding
+from loaf.primitives.views import MappedView
+from loaf.primitives.crumb.wide_integer import WideInteger
 
 
 pub model BlockData:

@@ -6,7 +6,7 @@
 #   4
 
 from std import serde
-from crate.models import Payload
+from loaf.models import Payload
 
 
 def encode[T with serde.json.Serialize](value: T) -> str:

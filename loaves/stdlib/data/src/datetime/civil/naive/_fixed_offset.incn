@@ -1,14 +1,14 @@
 """Fixed UTC offsets for `std.datetime.civil`, with offset text parsing and formatting."""
 
 from std.datetime.error import DateTimeError
-from crate.datetime.civil.naive._calendar import (
+from loaf.datetime.civil.naive._calendar import (
     _HOURS_PER_DAY,
     _MINUTES_PER_HOUR,
     _SECONDS_PER_MINUTE,
     _SECONDS_PER_HOUR,
     _SECONDS_PER_DAY,
 )
-from crate.datetime.civil.naive._format_text import _parse_number, _pad2
+from loaf.datetime.civil.naive._format_text import _parse_number, _pad2
 
 
 pub model FixedOffset:

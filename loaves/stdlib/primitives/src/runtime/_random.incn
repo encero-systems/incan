@@ -3,8 +3,8 @@
 from rust::std::default import Default
 from rust::std::random import Rng, SystemRng
 from rust::std::vec import Vec
-from crate.runtime.host import random
-from crate.runtime.prelude import CapabilityDenied
+from loaf.runtime.host import random
+from loaf.runtime.prelude import CapabilityDenied
 
 
 @provider_operation(random)

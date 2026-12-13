@@ -2,8 +2,8 @@
 # expect-stdout:
 #   42
 
-from crate.public_api import exported_calculate as compute
-from crate.public_api import label
+from loaf.public_api import exported_calculate as compute
+from loaf.public_api import label
 
 
 def main() -> None:
