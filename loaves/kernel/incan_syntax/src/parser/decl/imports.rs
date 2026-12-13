@@ -76,7 +76,7 @@ impl<'a> Parser<'a> {
             }
 
             // Regular from import
-            let module = self.import_path()?;
+            let module = self.source_import_path()?;
             self.expect_keyword(KeywordId::Import, "Expected 'import' after module path")?;
 
             // Parse import items: `ItemA, ItemB as alias` or `(ItemA, ItemB as alias,)`.
@@ -122,8 +122,7 @@ impl<'a> Parser<'a> {
             let path = self.pub_library_module_path()?;
             ImportKind::PubLibrary { library, path }
         } else {
-            // Module import: import foo::bar::baz or import super::foo or import crate::foo
-            let path = self.import_path()?;
+            let path = self.source_import_path()?;
             ImportKind::Module(path)
         };
 
@@ -235,22 +234,36 @@ impl<'a> Parser<'a> {
         levels + run.saturating_sub(1)
     }
 
-    /// Parse an import path, supporting:
+    /// Parse an Incan import path. A bare `loaf` is a module name, and a qualified `loaf` selects the source root.
+    fn source_import_path(&mut self) -> Result<ImportPath, CompileError> {
+        let at_loaf_root = matches!(&self.peek().kind, TokenKind::Ident(name) if name == LOAF_IMPORT_ROOT)
+            && matches!(
+                self.peek_next().kind,
+                TokenKind::Punctuation(PunctuationId::Dot | PunctuationId::ColonColon)
+            );
+        if at_loaf_root {
+            self.advance();
+            self.advance();
+        }
+        self.module_path(at_loaf_root)
+    }
+
+    /// Parse a module path, retaining whether the caller consumed an explicit source-root prefix.
     /// - Simple: `models`, `utils::helpers`
     /// - Relative with dots: `..common`, `...shared.utils`
     /// - Relative with super: `super::common`, `super::super::utils`
-    /// - Absolute with crate: `crate::config`
+    /// - Absolute after a source-root prefix: `loaf.config`
     /// - Dotted paths: `db.models`, `api.handlers.auth`
-    fn import_path(&mut self) -> Result<ImportPath, CompileError> {
+    fn module_path(&mut self, mut is_absolute: bool) -> Result<ImportPath, CompileError> {
         let mut parent_levels = 0;
-        let mut is_absolute = false;
         let mut segments = Vec::new();
 
-        // Leading dots climb directories (Python-style parent navigation).
-        parent_levels += self.relative_import_dot_levels();
+        if !is_absolute {
+            parent_levels = self.relative_import_dot_levels();
+        }
 
         // Check for `crate` (absolute path)
-        if parent_levels == 0 && self.match_keyword(KeywordId::Crate) {
+        if !is_absolute && parent_levels == 0 && self.match_keyword(KeywordId::Crate) {
             is_absolute = true;
             // Expect :: or . after crate
             if !self.match_punct(PunctuationId::ColonColon) && !self.match_punct(PunctuationId::Dot) {
@@ -259,7 +272,7 @@ impl<'a> Parser<'a> {
         }
 
         // Check for `super` (Rust-style parent navigation)
-        while self.match_keyword(KeywordId::Super) {
+        while !is_absolute && self.match_keyword(KeywordId::Super) {
             parent_levels += 1;
             // Expect :: or . after super
             if !self.match_punct(PunctuationId::ColonColon) && !self.match_punct(PunctuationId::Dot) {
@@ -274,18 +287,15 @@ impl<'a> Parser<'a> {
         }
 
         // Parse the actual path segments
-        // First segment
-        if let Ok(first) = self.identifier_or_import_keyword() {
-            segments.push(first);
-
-            // Continue with :: or . separators
-            loop {
-                if self.match_punct(PunctuationId::ColonColon) || self.match_punct(PunctuationId::Dot) {
+        match self.identifier_or_import_keyword() {
+            Ok(first) => {
+                segments.push(first);
+                while self.match_punct(PunctuationId::ColonColon) || self.match_punct(PunctuationId::Dot) {
                     segments.push(self.identifier_or_import_keyword()?);
-                } else {
-                    break;
                 }
             }
+            Err(error) if is_absolute => return Err(error),
+            Err(_) => {}
         }
 
         Ok(ImportPath {

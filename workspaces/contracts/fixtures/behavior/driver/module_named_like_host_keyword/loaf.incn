@@ -1,0 +1,6 @@
+"""A source module named for the contextual import prefix."""
+
+
+pub def label(value: str) -> str:
+    """Return the label printed by the entrypoint."""
+    return value
