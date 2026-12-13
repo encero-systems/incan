@@ -21,7 +21,7 @@ const ROOT_ARGUMENT: int = 2
 
 
 pub model Reexport:
-    """One `pub from std.MODULE import` or `pub from crate.MODULE import` statement and each name it binds."""
+    """One `pub from std.MODULE import` or `pub from loaf.MODULE import` statement and each name it binds."""
 
     pub line: int
     # `std` or an explicit source root.
@@ -146,7 +146,7 @@ pub def defined_functions(source: str) -> Result[list[str], str]:
 
 
 pub def reexports(source: str) -> Result[list[Reexport], str]:
-    """Each top-level `pub from std.` or `pub from crate.` import, a parenthesized list included, with its line."""
+    """Each top-level `pub from std.` or `pub from loaf.` import, a parenthesized list included, with its line."""
     lines = source_lines(source)?
     mut found: list[Reexport] = []
     mut index = 0

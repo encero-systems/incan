@@ -1,20 +1,20 @@
 """Direct RFC 173 row encoding and reconstruction under caller-supplied Crumb descriptions."""
 
 from std.derives.copying import Clone
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.description_dictionary import Dictionary, admit_dictionary, slot
-from crate.primitives.crumb.description_read import read_dictionary
-from crate.primitives.crumb.descriptions import Description, encode_entry
-from crate.primitives.crumb.encoding_buffer import EncodingBuffer
-from crate.primitives.crumb.encoding_cursor import EncodingCursor, copied
-from crate.primitives.crumb.encoding_errors import BinaryError
-from crate.primitives.crumb.typed_cells import as_crumb
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.registrations import KindRegistry
-from crate.primitives.crumb.typed_cells import TypedCellSource, TypedCellWriter, match_model_key, model_key
-from crate.primitives.crumb.typed_schema import RowCompatibility
-from crate.primitives.reflection import ShapeInfo
-from crate.primitives.views import MappedView
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.description_dictionary import Dictionary, admit_dictionary, slot
+from loaf.primitives.crumb.description_read import read_dictionary
+from loaf.primitives.crumb.descriptions import Description, encode_entry
+from loaf.primitives.crumb.encoding_buffer import EncodingBuffer
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor, copied
+from loaf.primitives.crumb.encoding_errors import BinaryError
+from loaf.primitives.crumb.typed_cells import as_crumb
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.typed_cells import TypedCellSource, TypedCellWriter, match_model_key, model_key
+from loaf.primitives.crumb.typed_schema import RowCompatibility
+from loaf.primitives.reflection import ShapeInfo
+from loaf.primitives.views import MappedView
 
 
 model TypedRowCell:

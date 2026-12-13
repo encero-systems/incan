@@ -1,6 +1,6 @@
 """The exact search profile."""
 
-from crate.search.models import (
+from loaf.search.models import (
     MAX_TOP_K,
     Candidate,
     Nomination,
@@ -8,7 +8,7 @@ from crate.search.models import (
     SearchErrorKind,
     SearchProfile,
 )
-from crate.ids import EntryId
+from loaf.ids import EntryId
 
 
 @derive(Clone)

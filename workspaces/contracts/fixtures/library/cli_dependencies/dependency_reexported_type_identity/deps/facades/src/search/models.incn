@@ -1,7 +1,7 @@
 """Models shared by the search profiles."""
 
 from std.traits.error import Error
-from crate.ids import EntryId
+from loaf.ids import EntryId
 
 pub const MAX_TOP_K: int = 8
 

@@ -1,7 +1,7 @@
 """Hex, byte and error-shaping helpers behind `std.uuid` text and byte codecs."""
 
 from std.io import BytesIO, Endian, IoError
-from crate.uuid._types import UuidError
+from loaf.uuid._types import UuidError
 
 
 pub def _discard_written_count(_count: int) -> None:

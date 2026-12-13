@@ -130,7 +130,7 @@ def verify_moved_provider_call_shape(binary: str, root: Path, warm: Path, fresh:
     lib = provider.joinpath("src/lib.incn")
     owner = read(lib)?
     store_module = provider.joinpath("src/store.incn")
-    write(lib, "pub from crate.store import value\n")?
+    write(lib, "pub from loaf.store import value\n")?
     write(store_module, FALLBACK_IMPORT + owner + INCOMPLETE_CENSUS)?
 
     trace = attempt_trace(root, "provider-move")?
@@ -139,7 +139,7 @@ def verify_moved_provider_call_shape(binary: str, root: Path, warm: Path, fresh:
     assert value_call_shape_modules(warm)? == ["store"], "the earlier provider did not publish the witness"
 
     write(provider.joinpath("src/store/pending.incn"), owner.replace(" + 3", " + 4"))?
-    write(store_module, FALLBACK_IMPORT + "pub from crate.store.pending import value\n" + INCOMPLETE_CENSUS)?
+    write(store_module, FALLBACK_IMPORT + "pub from loaf.store.pending import value\n" + INCOMPLETE_CENSUS)?
     edited = records_run(binary, app, warm, Some(trace))?
     assert value_call_shape_modules(warm)? == ["store/pending"], "the moved owner's old witness stayed selected"
     rechecked = rechecked_application_owners(

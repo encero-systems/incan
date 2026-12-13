@@ -1,5 +1,5 @@
-pub from crate.token_codec import encode, decode, write_identified
-pub from crate.previous_storage import VersionedRow as PreviousVersionedRow
+pub from loaf.token_codec import encode, decode, write_identified
+pub from loaf.previous_storage import VersionedRow as PreviousVersionedRow
 from std.primitives import copy_frozen_bytes, hexlify
 from std.primitives.reflection import FieldInfo
 

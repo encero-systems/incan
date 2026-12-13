@@ -1,6 +1,6 @@
 """Value-owned graph containers backed by RFC 166's indexed memory store."""
 
-from crate.graph._ids import (
+from loaf.graph._ids import (
     EdgeId,
     GraphError,
     NodeId,
@@ -8,7 +8,7 @@ from crate.graph._ids import (
     duplicate_edge,
     unknown_node,
 )
-from crate.graph._read import _GraphStore
+from loaf.graph._read import _GraphStore
 
 
 pub model DiGraph[T]:

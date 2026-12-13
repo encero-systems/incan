@@ -2,7 +2,7 @@
 
 from std.derives.copying import Clone
 from rust::serde import Deserialize as RustDeserialize, Serialize as RustSerialize
-from crate.primitives.vocab.transport import decode_vocab, encode_vocab
+from loaf.primitives.vocab.transport import decode_vocab, encode_vocab
 
 
 pub model ScopedSurfaceEligibility:

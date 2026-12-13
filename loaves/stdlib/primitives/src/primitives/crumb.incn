@@ -1,12 +1,12 @@
 """Canonical Crumb values and caller-bounded encoding and reconstruction."""
 
-pub from crate.primitives.crumb.budget import Budget
-pub from crate.primitives.crumb.errors import CrumbError, CrumbFailure
-pub from crate.primitives.crumb.typed_value import Crumb, EncodedCrumb, decode, encode, operation_budget
-pub from crate.primitives.crumb.framing import Reader, encode_native_signed, encode_native_unsigned, frame
-pub from crate.primitives.crumb.text_printer import print_comic
-pub from crate.primitives.crumb.text_reader import read_comic, read_comic_text
-pub from crate.primitives.crumb.text_types import (
+pub from loaf.primitives.crumb.budget import Budget
+pub from loaf.primitives.crumb.errors import CrumbError, CrumbFailure
+pub from loaf.primitives.crumb.typed_value import Crumb, EncodedCrumb, decode, encode, operation_budget
+pub from loaf.primitives.crumb.framing import Reader, encode_native_signed, encode_native_unsigned, frame
+pub from loaf.primitives.crumb.text_printer import print_comic
+pub from loaf.primitives.crumb.text_reader import read_comic, read_comic_text
+pub from loaf.primitives.crumb.text_types import (
     TextContext,
     TextDescription,
     TextDocument,

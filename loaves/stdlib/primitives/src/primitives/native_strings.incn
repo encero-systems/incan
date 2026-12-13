@@ -1,6 +1,6 @@
 """Owned native-string storage built from shared UTF-8 conversion."""
 
-from crate.primitives.text import encode_utf8
+from loaf.primitives.text import encode_utf8
 from rust::std::vec import Vec as RustVec
 
 

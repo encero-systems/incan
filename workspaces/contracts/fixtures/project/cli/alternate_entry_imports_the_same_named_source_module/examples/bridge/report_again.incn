@@ -1,4 +1,4 @@
-from crate.bridge import report
+from loaf.bridge import report
 
 def main() -> None:
     """Call the source-root function through a second source-root module."""

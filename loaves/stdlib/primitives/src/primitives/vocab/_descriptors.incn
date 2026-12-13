@@ -5,7 +5,7 @@ from rust::serde import Deserialize as RustDeserialize, Serialize as RustSeriali
 from rust::serde_json import Error as JsonError, from_str, to_string
 from rust::std::panic import panic_any
 from scoped import ScopedSurfaceDescriptor, ScopedSurfaceEligibility
-from crate.primitives.vocab._versions import VOCAB_METADATA_VERSION
+from loaf.primitives.vocab._versions import VOCAB_METADATA_VERSION
 
 
 pub enum KeywordActivation:

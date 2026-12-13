@@ -1,19 +1,19 @@
 """Single typed values encoded as canonical Crumb rows."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.descriptions import Description, DescriptionMode
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.hashes import description_hash, value_hash
-from crate.primitives.crumb.registrations import KindRegistry
-from crate.primitives.crumb.row_reader import RowSet, read_rows
-from crate.primitives.crumb.spelling import selector_spelling
-from crate.primitives.crumb.typed_cells import TypedCellSource, TypedCellWriter, as_crumb, model_key
-from crate.primitives.crumb.typed_rows import TypedRowReader, TypedRowWriter
-from crate.primitives.crumb.typed_schema import RowCompatibility, describe_field
-from crate.primitives.crumb.values import Metadata, MetadataEntry, Projection
-from crate.primitives.hex import hexlify
-from crate.primitives.reflection import FieldInfo, Reconstruct, ShapeInfo, Source, Walk, Walker
-from crate.primitives.views import MappedFile, MappedView
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.descriptions import Description, DescriptionMode
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.hashes import description_hash, value_hash
+from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.row_reader import RowSet, read_rows
+from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.typed_cells import TypedCellSource, TypedCellWriter, as_crumb, model_key
+from loaf.primitives.crumb.typed_rows import TypedRowReader, TypedRowWriter
+from loaf.primitives.crumb.typed_schema import RowCompatibility, describe_field
+from loaf.primitives.crumb.values import Metadata, MetadataEntry, Projection
+from loaf.primitives.hex import hexlify
+from loaf.primitives.reflection import FieldInfo, Reconstruct, ShapeInfo, Source, Walk, Walker
+from loaf.primitives.views import MappedFile, MappedView
 
 
 pub trait Crumb with Reconstruct:

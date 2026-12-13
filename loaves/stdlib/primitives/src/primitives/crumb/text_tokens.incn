@@ -8,11 +8,11 @@ from rust::incan_std_primitives::crumb import (
     decode_text as native_decode_text,
     scalar_text as native_scalar_text,
 )
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.text_types import TextError, TextFailure, TextPosition
-from crate.primitives.crumb.text_names import require_path
-from crate.primitives.crumb.types import ContainerKind, NominalKind, ScalarKind, TypeConstructorKind, TypeNode
-from crate.primitives.text import decode_utf8, encode_utf8
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.text_types import TextError, TextFailure, TextPosition
+from loaf.primitives.crumb.text_names import require_path
+from loaf.primitives.crumb.types import ContainerKind, NominalKind, ScalarKind, TypeConstructorKind, TypeNode
+from loaf.primitives.text import decode_utf8, encode_utf8
 
 
 const LAYOUT_CHARACTERS: FrozenSet[str] = {" ", "\t", "\r", "\n"}
