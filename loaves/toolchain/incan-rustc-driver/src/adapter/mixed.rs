@@ -307,8 +307,10 @@ where
         )
         .map_err(|error| error.to_string())?;
         self.capture = Some(crate::spans::captured_source_scope(
-            None,
-            bodies.source_texts,
+            crate::spans::CapturedSourceInput {
+                texts: bodies.source_texts,
+                ..Default::default()
+            },
             crate::spans::CapturedSourceNames::Diagnostics,
         )?);
         bindings.complete(tcx, &plan)?;

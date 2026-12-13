@@ -89,6 +89,9 @@ pub(crate) struct RustcHandoff<NativePlan = Plan> {
     /// Checked capture texts moved into an in-process native session. A fresh process uses the leased directory.
     #[serde(skip)]
     pub(crate) captured_texts: BTreeMap<String, String>,
+    /// Ordered documentation spans checked by the frontend and projected in either native worker.
+    #[serde(with = "shared_value")]
+    pub(crate) native_documentation: Arc<crate::spans::NativeDocumentation>,
     /// Fingerprints already settled by lowering. A fresh process authenticates the staged notes instead.
     #[serde(skip)]
     pub(crate) compact_definitions: Option<Vec<incan_mir_plan_native::AdmittedDefinition>>,
@@ -190,8 +193,11 @@ impl RustcHandoff {
             handoff.plan_record_report.as_deref(),
             compact,
             previous_link.as_deref(),
-            handoff.captured_sources.clone(),
-            std::mem::take(&mut handoff.captured_texts),
+            crate::spans::CapturedSourceInput {
+                directory: handoff.captured_sources.clone(),
+                texts: std::mem::take(&mut handoff.captured_texts),
+                documentation: Arc::clone(&handoff.native_documentation),
+            },
             contained,
             handoff.admitted_carriers.take(),
             admitted_objects.as_deref(),
@@ -417,6 +423,7 @@ impl<NativePlan> RustcHandoff<NativePlan> {
                 checked_sources: self.checked_sources,
                 captured_sources: self.captured_sources,
                 captured_texts: self.captured_texts,
+                native_documentation: self.native_documentation,
                 compact_definitions: self.compact_definitions,
                 macro_reach: self.macro_reach,
                 admitted_carriers: self.admitted_carriers,
@@ -696,6 +703,7 @@ mod tests {
             checked_sources: Vec::new(),
             captured_sources: None,
             captured_texts: BTreeMap::new(),
+            native_documentation: std::sync::Arc::default(),
             compact_definitions: None,
             macro_reach: None,
             admitted_carriers: None,
@@ -725,10 +733,12 @@ mod tests {
         let staged = products.join(PLAN_MODULE_SELECTION_PAGE);
         let packet = root.path().join("request.rustc-handoff");
 
-        let scalar = handoff(root.path(), None);
+        let mut scalar = handoff(root.path(), None);
+        scalar.native_documentation = std::sync::Arc::new(BTreeMap::from([("handoff.incn".into(), vec![0..14])]));
         write(&scalar, &packet)?;
-        let scalar: RustcHandoff = postcard::from_bytes(&std::fs::read(&packet)?)?;
-        assert!(scalar.read_plan_module_selection()?.is_none());
+        let detached: RustcHandoff = postcard::from_bytes(&std::fs::read(&packet)?)?;
+        assert!(detached.read_plan_module_selection()?.is_none());
+        assert_eq!(detached.native_documentation, scalar.native_documentation);
 
         let original = stage_named(&staged, selection_a)?;
         let resident = handoff(root.path(), Some(original));
