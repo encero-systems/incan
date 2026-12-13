@@ -86,13 +86,15 @@ pub const MANIFEST_INDEX_PART: int = 9
 const ENVELOPE_ENTRY_PART: int = 2
 
 
-pub def export_set(view: Snapshot, spec: SetSpec, directory: Path) -> Result[str, StoreError]:
+pub def export_set(
+    view: Snapshot, spec: SetSpec, directory: Path, limits: AdmissionLimits = AdmissionLimits(),
+) -> Result[str, StoreError]:
     """
     Export explicitly selected source records to a new transport directory and return its full content root.
 
     1. Pin the source snapshot and canonicalize the selection.
     2. Export shared value and payload files, checking their exact identities.
-    3. Write a canonical indexed base and manifest, excluding local generations and paths.
+    3. Write a canonical indexed base and manifest, then verify the transport within the supplying adapter's limits.
 
     Export is maintenance work over the selected records, not a bounded activation API. The adapter owns family
     encoding and source authority; this boundary preserves its opaque bytes and exact profile.
@@ -125,7 +127,7 @@ pub def export_set(view: Snapshot, spec: SetSpec, directory: Path) -> Result[str
     document = manifest_bytes(selected, entries, files, content_digest(index))?
     write_file(directory.joinpath("manifest.json"), document)?
     root = content_digest(document)
-    verify(directory, root, selected.profile)?
+    verify(directory, root, selected.profile, limits)?
     return Ok(root)
 
 
@@ -163,9 +165,10 @@ pub def admit_with_spec(
 
 pub def verify_content_revisions(
     directory: Path, set_root: str, supported: Profile, origin: str, producer: str,
+    limits: AdmissionLimits = AdmissionLimits(),
 ) -> Result[SetSpec, StoreError]:
     """Verify a self-contained transport whose revisions name the exact producer's value bytes."""
-    verified = verify_transport(directory, set_root, supported)?
+    verified = verify_transport(directory, set_root, supported, limits)?
     if verified.spec.origin != origin:
         return Err(failure(StoreFailure.Integrity, set_root, "sealed record origin differs from the selected origin"))
     if verified.spec.producer != producer:
