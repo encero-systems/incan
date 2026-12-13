@@ -30,22 +30,64 @@ impl TypeChecker {
         }
         self.type_info
             .record_resolved_identity(call.callee.span, identity.clone());
-        let [CallArg::Positional(capability), scope @ ..] = call.args else {
+        Some(
+            if self.check_restriction_arguments(call.type_args, call.args, call.span) {
+                ResolvedType::Named(name.clone())
+            } else {
+                ResolvedType::Unknown
+            },
+        )
+    }
+
+    /// Admit only the bundled restriction context until general context managers are available (#560).
+    pub(in crate::typechecker) fn check_restriction_context(&mut self, manager: &crate::ast::Spanned<Expr>) {
+        if let Expr::MethodCall(module, name, types, arguments) = &manager.node
+            && name == stdlib::RESTRICT_MANAGER
+            && let Some((_, path)) = self.imported_module_for_expr(module)
+            && path.iter().map(String::as_str).eq([
+                stdlib::STDLIB_ROOT,
+                stdlib::STDLIB_RUNTIME,
+                stdlib::CAPABILITIES_MODULE,
+            ])
+            && (self.owns_standard_module(&path)
+                || self
+                    .loaves
+                    .admitted_owner_of(&path)
+                    .is_some_and(|owner| owner.name == stdlib::HOST_AUTHORITY_PACKAGE))
+        {
+            self.record_module_namespace_reference(module.span, &path);
+            self.check_restriction_arguments(types, arguments, manager.span);
+            return;
+        }
+        self.errors.push(CompileError::type_error(
+            "with requires the standard capabilities.restrict context manager".into(),
+            manager.span,
+        ));
+    }
+
+    /// Bind the checked capability and scope identically for lexical scopes and restriction values.
+    fn check_restriction_arguments(
+        &mut self,
+        types: &[crate::ast::Spanned<crate::ast::Type>],
+        arguments: &[CallArg],
+        span: crate::ast::Span,
+    ) -> bool {
+        let [CallArg::Positional(capability), scope @ ..] = arguments else {
             self.errors.push(CompileError::type_error(
                 "Restriction requires a capability followed by named scope".into(),
-                call.span,
+                span,
             ));
-            return Some(ResolvedType::Unknown);
+            return false;
         };
         let Some(path) = dotted_path_segments(&capability.node) else {
             self.errors.push(CompileError::type_error(
                 "Restriction requires a checked capability reference".into(),
                 capability.span,
             ));
-            return Some(ResolvedType::Unknown);
+            return false;
         };
         let Some(identity) = self.check_capability_requirement(&path, capability.span) else {
-            return Some(ResolvedType::Unknown);
+            return false;
         };
         self.type_info
             .record_resolved_identity(capability.span, identity.clone());
@@ -54,29 +96,29 @@ impl TypeChecker {
                 "Restriction capability has no checked scope declaration".into(),
                 capability.span,
             ));
-            return Some(ResolvedType::Unknown);
+            return false;
         };
-        if !call.type_args.is_empty() || !self.check_restriction_scope(&declaration, scope, call.span) {
+        if !types.is_empty() || !self.check_restriction_scope(&declaration, scope, span) {
             self.errors.push(CompileError::type_error(
                 "invalid Restriction constructor arguments".into(),
-                call.span,
+                span,
             ));
-            return Some(ResolvedType::Unknown);
+            return false;
         }
         match serde_json::to_string(&declaration) {
             Ok(encoded) => {
                 self.type_info
                     .expressions
                     .restriction_declarations
-                    .insert(call.span, encoded);
-                Some(ResolvedType::Named(name.clone()))
+                    .insert(span, encoded);
+                true
             }
             Err(error) => {
                 self.errors.push(CompileError::type_error(
                     format!("cannot retain Restriction declaration: {error}"),
-                    call.span,
+                    span,
                 ));
-                Some(ResolvedType::Unknown)
+                false
             }
         }
     }

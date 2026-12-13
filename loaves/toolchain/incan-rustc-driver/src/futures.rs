@@ -378,7 +378,19 @@ pub(crate) fn declaration_body(function: &Function, span: Span) -> Option<Box<as
             )
         })
         .collect();
-    let future = expression(ast::ExprKind::Call(target, arguments), span);
+    let mut future = expression(ast::ExprKind::Call(target, arguments), span);
+    if matches!(&callee.kind, CalleeKind::Planned(name)
+        if name.starts_with(incan_lang::lang::stdlib::RESTRICTED_COROUTINE_PREFIX))
+    {
+        let scope = expression(
+            ast::ExprKind::Path(
+                None,
+                path(&["incan_native_runtime", "poll_with_capability_scope"], span),
+            ),
+            span,
+        );
+        future = expression(ast::ExprKind::Call(scope, thin_vec![future]), span);
+    }
     let pin = expression(
         ast::ExprKind::Path(None, path(&["std", "boxed", "Box", "pin"], span)),
         span,

@@ -184,13 +184,29 @@ pub struct AuthorityRestrictions(Option<Arc<RestrictionFrame>>);
 
 #[derive(Debug)]
 struct RestrictionFrame {
-    grants: AuthorityGrantSet,
+    grants: RestrictionGrants,
     parent: AuthorityRestrictions,
+}
+
+#[derive(Debug)]
+enum RestrictionGrants {
+    Owned(AuthorityGrantSet),
+    Shared(Arc<AuthorityGrantSet>),
 }
 
 impl AuthorityRestrictions {
     /// Derive a narrower context. An empty restriction permits no authority-bearing operations.
     pub fn restrict(&self, grants: AuthorityGrantSet) -> Self {
+        self.push(RestrictionGrants::Owned(grants))
+    }
+
+    /// Append the same immutable checked grant set when a lexical scope is active in a new poll.
+    pub fn restrict_shared(&self, grants: Arc<AuthorityGrantSet>) -> Self {
+        self.push(RestrictionGrants::Shared(grants))
+    }
+
+    /// Add one immutable frame whose parent can be shared by dispatched tasks.
+    fn push(&self, grants: RestrictionGrants) -> Self {
         Self(Some(Arc::new(RestrictionFrame {
             grants,
             parent: self.clone(),
@@ -201,7 +217,11 @@ impl AuthorityRestrictions {
     pub(super) fn allows(&self, request: &AuthorityRequest) -> bool {
         let mut scope = self;
         while let Some(frame) = scope.0.as_deref() {
-            if !frame.grants.allows(request) {
+            let grants = match &frame.grants {
+                RestrictionGrants::Owned(grants) => grants,
+                RestrictionGrants::Shared(grants) => grants.as_ref(),
+            };
+            if !grants.allows(request) {
                 return false;
             }
             scope = &frame.parent;
