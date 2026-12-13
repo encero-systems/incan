@@ -2,10 +2,10 @@
 
 from std.fs import Path
 from std.json import JsonValue
-from std.tempfile import TemporaryDirectory
 from files import io_result, json_text, make_directory, parse_json, read_bytes, write, write_bytes
 from graph_mcp_contract import check_mcp, check_mcp_definition_boundary
 from run import invoke
+from owners import private_scratch
 
 
 pub def check_context(incan: str, project: Path) -> Result[None, str]:
@@ -64,8 +64,7 @@ pub def check_context(incan: str, project: Path) -> Result[None, str]:
     fixture = project.joinpath("deps/checked")
     if not fixture.joinpath("loaf.toml").is_file():
         return Ok(None)
-    temporary = io_result(TemporaryDirectory.try_new())?
-    root = io_result(temporary.path().resolve())?
+    root = private_scratch()?
     consumer = root.joinpath("consumer")
     provider = root.joinpath("provider")
     make_directory(consumer.joinpath("src"))?

@@ -5,7 +5,7 @@ from rust::std::time import Duration
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
-from std.tempfile import TemporaryDirectory
+from owners import private_scratch
 from run import invoke
 from files import (
     items,
@@ -233,8 +233,7 @@ def workspace_module(records: list[JsonValue], source: Path) -> Result[str, str]
 
 def check_authored_relationships(incan: str, project: Path, module_id: str) -> Result[None, str]:
     """Keep the exact emitter and workspace author across ordinary cold and warm MCP relationships."""
-    scratch = io_result(TemporaryDirectory.try_new())?
-    root = io_result(scratch.path().resolve())?
+    root = private_scratch()?
     bakery = root.joinpath("bakery")
     traces = root.joinpath("traces")
     make_directory(traces)?

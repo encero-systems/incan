@@ -1,0 +1,66 @@
+"""Keep a census's resident ownership scope alive until all of its cases have settled."""
+
+from rust::std::env import current_exe
+from rust::std::process import Command, id
+from rust::std::string import String as RustString
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.resident_processes import OWNER_JOIN, OWNER_SCOPE, remove_resident_scratch, scoped_residents
+from files import io_result
+
+
+pub def run(arguments: list[str], incan: str) -> Result[i32, str]:
+    """
+    1. Start the census with its own scope so every descendant inherits the same ownership.
+    2. Wait for the cases and join the residents the census started, even when the census failed.
+    """
+    # 1. The process owns the whole run, including children started outside the contract worker pool.
+    runner = current_exe().map_err((error) => str(error))?
+    directory = io_result(TemporaryDirectory.try_new_with(f"census-{id()}-", "", None))?
+    scope = io_result(directory.path().resolve())?
+    _ = io_result(directory.persist())?
+    mut census = Command.new(runner)
+    census.args(arguments).env(OWNER_SCOPE, scope.0)
+    # 2. The child retains its ordinary streams and exit code. The scope stays live through the join.
+    ended = census.status()
+    finish(incan, scope)?
+    status = ended.map_err((error) => f"cannot wait for the census: {error}")?
+    match status.code():
+        Some(code) => return Ok(code)
+        None => return Err("the census ended by signal")
+
+
+pub def inherited() -> bool:
+    """A supervised worker leaves the join to the census that passed its scope."""
+    return get_or(OWNER_SCOPE, "") != ""
+
+
+pub def case_scratch(requested: str) -> Path:
+    """Keep automatic scratch until the parent joins its owners. Explicit scratch stays where the caller put it."""
+    if requested != "":
+        return Path(requested)
+    return Path(get_or(OWNER_SCOPE, "")).joinpath("scratch")
+
+
+pub def private_scratch() -> Result[Path, str]:
+    """Keep a case's private Bakery and endpoints available until the owning census can join them."""
+    scope = get_or(OWNER_SCOPE, "")
+    if scope == "":
+        return Err("a resident scratch directory requires a census scope")
+    directory = io_result(TemporaryDirectory.try_new_with("case-", "", Some(Path(scope))))?
+    return io_result(directory.persist())
+
+
+def finish(incan: str, scope: Path) -> Result[None, str]:
+    """
+    Join the residents started in the scope before removing its private directories. An older reference Oven
+    never starts a scoped resident. Its owning release stage still joins its residents at the stage handoff.
+    """
+    if len(scoped_residents(scope.0)?) > 0:
+        mut command = Command.new(incan)
+        command.arg(OWNER_JOIN).env(OWNER_SCOPE, scope.0)
+        output = command.output().map_err((error) => str(error))?
+        if not output.status.success():
+            return Err(RustString.from_utf8_lossy(output.stderr).into_owned().strip())
+    return remove_resident_scratch(Path(incan), scope)

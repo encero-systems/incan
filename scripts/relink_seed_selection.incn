@@ -15,15 +15,17 @@ from release_helpers import SEED_GENERATION_SOURCES, command_text, require_commi
 from pub::incan_platform.toolchain_location import selected_generation
 
 pub const SEED_SOURCE_OPTION: str = "SELFBUILD_SEED_SOURCE"
+const PLATFORM_PROJECT: str = "loaves/platform"
 
 
 model NativeSourceProof:
-    """The selected producer's project, crate, source inventory and recorded digest."""
+    """The selected producer's project, source inventory and digest."""
 
     project: str
     crate_name: str
     paths: list[str]
     digest: str
+    platform_modules: bool = false
 
 
 pub def select_seed_source(
@@ -33,18 +35,27 @@ pub def select_seed_source(
     Resolve the seed commit before any relink build.
 
     1. Honor an explicit commit, including for a same-version relink.
-    2. For a native generation rebuild, read the first helper's installed native producer proofs.
-    3. Find the nearest ancestor with the same recorded source contents within the two versions.
+    2. Read the shipped Incan platform inventory that the first helper imports.
+    3. If the installed providers differ, find the nearest ancestor matching both native and Incan sources.
     """
     # 1. An explicit commit has the same authority as a release's --seed-source.
     if explicit != "":
         return require_commit(repo, explicit, SEED_SOURCE_OPTION)
-    if not rebuild_native and (previous == "" or previous == candidate):
-        return Ok("")
-    # 2. The helper links this installation's native providers.
+    # 2. The helper links this installation's native providers and imports its shipped platform modules.
     toolchain = helper_home.joinpath(selected_generation(helper_home.0, "")?)
-    proofs = installed_proofs(repo, toolchain)?
-    # 3. Commits are provenance for the source checkout. The producer's digest decides which commit qualifies.
+    platform = installed_platform_proof(toolchain)?
+    if not rebuild_native and (previous == "" or previous == candidate):
+        match platform:
+            None => return Ok("")
+            Some(proof) =>
+                checkout = repo.joinpath(proof.project)
+                if checkout.joinpath("src").is_dir() and platform_paths(checkout)? == proof.paths:
+                    if source_digest(checkout, proof.paths)? == Some(proof.digest):
+                        return Ok("")
+    # 3. Each selected provider must match the helper's source commit.
+    mut proofs = installed_proofs(repo, toolchain)?
+    if let Some(proof) = platform:
+        proofs.append(proof)
     match matching_ancestor(repo, previous, candidate, proofs)?:
         Some(commit) => return Ok(commit)
         None =>
@@ -68,17 +79,55 @@ def read_source_proof(directory: Path) -> Result[str, str]:
 pub def native_sources_changed(repo: Path, toolchain: Path) -> Result[bool, str]:
     """Compare the candidate's actual source bytes against the installed support producers' input proofs."""
     for proof in installed_proofs(repo, toolchain, false)?:
-        project = repo.joinpath(proof.project)
-        mut facts: list[str] = []
-        for path in proof.paths:
-            source = project.joinpath(path)
-            if not source.is_file():
-                return Ok(true)
-            bytes = io_result(source.read_bytes())?
-            facts.append(f"{relative_source_binding(path)} {hexlify(sha256.digest(bytes))}")
-        if fingerprint(sorted(facts))? != proof.digest:
+        if source_digest(repo.joinpath(proof.project), proof.paths)? != Some(proof.digest):
             return Ok(true)
-    return Ok(false)
+    return Ok(False)
+
+
+def source_digest(root: Path, paths: list[str]) -> Result[Option[str], str]:
+    """Hash a source inventory in producer format, returning absence for an incomplete checkout."""
+    mut facts: list[str] = []
+    for path in paths:
+        source = root.joinpath(path)
+        if not source.is_file():
+            return Ok(None)
+        bytes = io_result(source.read_bytes())?
+        facts.append(f"{relative_source_binding(path)} {hexlify(sha256.digest(bytes))}")
+    return Ok(Some(fingerprint(sorted(facts))?))
+
+
+def installed_platform_proof(toolchain: Path) -> Result[Option[NativeSourceProof], str]:
+    """Read the Incan platform modules shipped beside the seed's native producers."""
+    platform = toolchain.joinpath("platform")
+    if not platform.is_dir():
+        return Ok(None)
+    paths = platform_paths(platform)?
+    match source_digest(platform, paths)?:
+        Some(digest) =>
+            return Ok(Some(NativeSourceProof(
+                project=PLATFORM_PROJECT, crate_name="incan_platform", paths=paths, digest=digest,
+                platform_modules=true,
+            )))
+        None => return Err(f"{platform.0}: installed platform source inventory is incomplete")
+
+
+def platform_paths(root: Path) -> Result[list[str], str]:
+    """Discover the platform manifest and authored Incan modules under its shipped source root."""
+    mut paths = ["loaf.toml"]
+    sources = root.joinpath("src")
+    if not sources.is_dir():
+        return Err(f"{sources.0}: missing platform source directory")
+    mut pending = [sources]
+    while len(pending) > 0:
+        directory = pending.pop()
+        for child in io_result(directory.iterdir())?:
+            if child.is_symlink():
+                return Err(f"{child.0}: a platform source must have a regular path")
+            if child.is_dir():
+                pending.append(child)
+            elif child.name().endswith(".incn"):
+                paths.append(child.0[len(root.0) + 1:])
+    return Ok(sorted(paths))
 
 
 def installed_proofs(repo: Path, toolchain: Path, require_all: bool = true) -> Result[list[NativeSourceProof], str]:
@@ -174,11 +223,18 @@ def commit_trees(repo: Path, commit: str, proofs: list[NativeSourceProof]) -> Re
 
 
 def matches_proofs(repo: Path, trees: list[str], proofs: list[NativeSourceProof]) -> Result[bool, str]:
-    """Compare committed raw blob bytes with the installed producer's framed source digest."""
+    """Compare committed blobs with installed source digests, sharing each project's tree membership."""
+    mut memberships: Dict[str, Dict[str, str]] = {}
     for index in range(len(proofs)):
         tree = trees[index]
         proof = proofs[index]
-        files = tree_entries(git_text(repo, ["ls-tree", "-r", "-z", tree])?, "blob")
+        if tree not in memberships:
+            memberships[tree] = tree_entries(git_text(repo, ["ls-tree", "-r", "-z", tree])?, "blob")
+        files = memberships[tree]
+        if proof.platform_modules:
+            paths = [path for path in files.keys() if path == "loaf.toml" or platform_module(path)]
+            if sorted(paths) != proof.paths:
+                return Ok(false)
         mut facts: list[str] = []
         for path in proof.paths:
             if path not in files:
@@ -188,6 +244,11 @@ def matches_proofs(repo: Path, trees: list[str], proofs: list[NativeSourceProof]
         if fingerprint(sorted(facts))? != proof.digest:
             return Ok(false)
     return Ok(true)
+
+
+def platform_module(path: str) -> bool:
+    """Identify a Git blob belonging to the shipped Incan source inventory."""
+    return path.startswith("src/") and path.endswith(".incn")
 
 
 def tree_entries(text: str, kind: str) -> Dict[str, str]:

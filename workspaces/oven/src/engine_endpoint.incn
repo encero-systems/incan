@@ -9,6 +9,7 @@ from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
 from pub::incan_platform.ipc import Connection, ProcessWatch, dial, dial_pending, dial_socket
+from pub::incan_platform.resident_processes import OWNER_SCOPE
 from core_process import Process, executable as current_executable, service_inputs, spawn_detached, terminate
 from decimal_text import digits_only
 from engine_channel import Channel, SendOutcome
@@ -18,6 +19,7 @@ from engine_wire import Refusal, RefusalKind, zero_id
 from resident_endpoints import bindable, prepare_directory, record_socket, recorded_socket, socket_prefix
 from unit_freshness import fingerprint
 from home_paths import BAKERY_OVERRIDE, home
+from request_environment import environment_value
 from files import discard_file
 from publication import publish
 from observation import reasoning_traced, trace
@@ -52,13 +54,19 @@ pub model ServiceEndpoint:
     pub record: str
     pub identity_record: str
 
-    pub def wait_for_exit(self, deadline: Instant) -> Result[None, Refusal]:
-        """Require the acknowledged engine to relinquish its lifetime lock by the caller's deadline."""
-        while not service_available(self.lock)?:
+    pub def wait_for_exit(self, deadline: Instant, owner: Option[ProcessWatch] = None) -> Result[None, Refusal]:
+        """Wait for the acknowledged lifetime, regardless of a later owner taking the lock."""
+        while self.running(owner)?:
             if Instant.now() >= deadline:
                 return Err(transport(f"an engine asked to stop still holds {self.lock} after the stop deadline"))
             sleep(Duration.from_millis(20))
         return Ok(None)
+
+    def running(self, owner: Option[ProcessWatch]) -> Result[bool, Refusal]:
+        """An exact launch stamp takes precedence over the discovery lock, which may have a successor."""
+        if let Some(watch) = owner:
+            return watch.alive().map_err(transport)
+        return service_available(self.lock).map((free) => not free)
 
 
 model EngineStart:
@@ -219,7 +227,12 @@ def start_record(selected: Borrowed[ServiceEndpoint]) -> Path:
 
 def starting_engine(selected: Borrowed[ServiceEndpoint]) -> Option[ProcessWatch]:
     """Read the recorded startup lifetime, which may have already ended."""
-    if let Ok(text) = start_record(selected).read_text("utf-8", "strict"):
+    return read_start_record(start_record(selected))
+
+
+def read_start_record(record: Path) -> Option[ProcessWatch]:
+    """Read the existing startup record for an engine or its launcher."""
+    if let Ok(text) = record.read_text("utf-8", "strict"):
         fields = text.strip().split("\n")
         if len(fields) == 2 and process_number(fields[0]) and process_number(fields[1]):
             if let Ok(watch) = ProcessWatch.recorded(int(fields[0]), int(fields[1]), "engine"):
@@ -336,6 +349,10 @@ pub def engine_environment(root: Path) -> Result[dict[str, str], str]:
         environment[name] = settings[name]
     environment[BAKERY_OVERRIDE] = root.0
     environment["INCAN_HOME"] = home()?.0
+    # Scope is attached only at launch, outside the settings that select an engine for reuse.
+    if let Some(scope) = environment_value(OWNER_SCOPE)?:
+        if scope != "":
+            environment[OWNER_SCOPE] = scope
     return Ok(environment)
 
 
@@ -431,9 +448,9 @@ pub def record_identity(record: str, identity: Identity) -> Result[None, Refusal
     return publish(Path(record), "\n".join(fields) + "\n").map_err(transport)
 
 
-pub def stop_engines(root: Path) -> Result[int, Refusal]:
+pub def stop_engines(root: Path, owned: Option[set[tuple[int, int]]] = None) -> Result[int, Refusal]:
     """
-    Stop every engine of this store, of any generation, and wait until each has exited. Returns how many stopped.
+    Stop this store's engines and return how many exited. When given an ownership selection, only stop those engines.
 
     1. Every running engine recorded its identity; one whose lifetime lock is free has exited, and its record goes.
     2. Ask each other engine, authenticated as it expects, to stop.
@@ -449,6 +466,13 @@ pub def stop_engines(root: Path) -> Result[int, Refusal]:
         # 1. An engine whose lifetime lock is free has exited; its identity record goes.
         short = record.name()[len(IDENTITY_RECORD):]
         lifetime = directory.joinpath(f"service-{short}.lock").0
+        mut owner: Option[ProcessWatch] = None
+        if let Some(lifetimes) = owned:
+            if let Some(watch) = read_start_record(directory.joinpath(f"startup-{short}.lock.process")):
+                if (watch.pid, watch.stamp) in lifetimes and watch.alive().map_err(transport)?:
+                    owner = Some(watch)
+            if owner is None:
+                continue
         if service_available(lifetime)?:
             discard_file(record)
             continue
@@ -459,12 +483,19 @@ pub def stop_engines(root: Path) -> Result[int, Refusal]:
             return Err(
                 Refusal(kind=RefusalKind.Identity, detail=f"engine identity record {record.0} names another engine"),
             )
-        ask_to_stop(selected, identity)?
+        match ask_to_stop(selected, identity, owner):
+            Ok(true) => pass
+            Ok(false) => continue
+            Err(reason) =>
+                if let Some(watch) = owner:
+                    if not watch.alive().map_err(transport)?:
+                        continue
+                return Err(reason)
         # 3. It has stopped once its lifetime lock is free.
         deadline = Instant.now().checked_add(Duration.from_secs(STOP_SECONDS)).ok_or(
             transport("cannot represent the engine stop deadline"),
         )?
-        selected.wait_for_exit(deadline)?
+        selected.wait_for_exit(deadline, owner)?
         stopped += 1
     return Ok(stopped)
 
@@ -486,12 +517,16 @@ pub def recorded_identity(root: Path, record: Path) -> Result[Identity, Refusal]
     )
 
 
-def ask_to_stop(selected: ServiceEndpoint, identity: Identity) -> Result[None, Refusal]:
+def ask_to_stop(selected: ServiceEndpoint, identity: Identity, owner: Option[ProcessWatch]) -> Result[bool, Refusal]:
     """Greet the engine where it listens and ask it to stop; it answers `Stopping` and ends after its current work."""
     mut socket = selected.socket.clone()
     if let Some(recorded) = recorded_endpoint(selected.record):
         socket = recorded
     connected = dial(socket).map_err(transport)?
+    if let Some(watch) = owner:
+        if not connected.has_peer(watch).map_err(transport)?:
+            _ = connected.close()
+            return Ok(false)
     mut channel = handshake(Channel(transport=connected), identity, selected.lock)?
     _ = channel.send(zero_id(), Message.Stop(Stop(reason="oven owner stop")))?
     answered = channel.receive()?
@@ -499,6 +534,6 @@ def ask_to_stop(selected: ServiceEndpoint, identity: Identity) -> Result[None, R
     match answered.message:
         Message.Event(event) =>
             if event.status == "Stopping":
-                return Ok(None)
+                return Ok(true)
             return Err(transport(f"the engine answered stop with {event.status}"))
         _ => return Err(transport("the engine did not answer stop"))

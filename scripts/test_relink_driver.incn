@@ -898,11 +898,12 @@ def test_a_version_step_authenticates_the_seed_before_building_its_helper() -> R
 
 
 def test_same_version_relink_detects_installed_support_source_changes() -> Result[None, str]:
-    """Source bytes select the rebuild, even when the version and committed tree stay the same."""
+    """Native edits select the rebuild. Platform-only edits select seed helper sources without a native rebuild."""
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     repo, _ = seeded_repository(root)?
-    toolchain = observed_home(root, true)?.joinpath(TOOLCHAIN_DIRECTORY)
+    home = observed_home(root, true)?
+    toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
     manifest = toolchain.joinpath("toolchain.json")
     externs = "\"externs\":[{\"name\":\"incan_lang\",\"path\":\"native/lang/libincan_lang.rlib\"}]"
     write(manifest, read(manifest)?.replace("\"externs\":[]", externs))?
@@ -913,6 +914,21 @@ def test_same_version_relink_detects_installed_support_source_changes() -> Resul
     assert native_sources_changed(repo, toolchain)?, "different support bytes must select the rebuild"
     write(repo.joinpath("loaves/kernel/incan_lang/relink-marker"), "seed")?
     assert not native_sources_changed(repo, toolchain)?, "matching support bytes must keep the short route"
+    platform = repo.joinpath("loaves/platform")
+    installed = toolchain.joinpath("platform")
+    for owner in [platform, installed]:
+        make_directory(owner.joinpath("src"))?
+        write(owner.joinpath("loaf.toml"), '[project]\nname = "incan_platform"\n[rust]\nname = "incan_platform_clock"\n')?
+        write(owner.joinpath("src/lib.incn"), 'pub const SOURCE: str = "seed"\n')?
+    _ = fixture_git(repo, ["add", "."])?
+    _ = fixture_git(repo, ["commit", "--quiet", "-m", "Record the shipped platform modules"])?
+    seed = fixture_git(repo, ["rev-parse", "HEAD"])?.strip()
+    assert select_seed_source(repo, home, "", TOOLCHAIN_VERSION)? == ""
+    write(platform.joinpath("src/new.incn"), 'pub const SOURCE: str = "candidate"\n')?
+    _ = fixture_git(repo, ["add", "loaves/platform/src/new.incn"])?
+    _ = fixture_git(repo, ["commit", "--quiet", "-m", "Add an Incan platform module"])?
+    assert not native_sources_changed(repo, toolchain)?, "an Incan-only edit requested a native rebuild"
+    assert select_seed_source(repo, home, "", TOOLCHAIN_VERSION)? == seed
     return Ok(None)
 
 

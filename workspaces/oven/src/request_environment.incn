@@ -5,6 +5,7 @@ from rust::std::ffi import OsString
 from rust::std::os::unix::ffi import OsStringExt
 from rust::std::process import Command
 from std.fs import Path
+from pub::incan_platform.resident_processes import OWNER_SCOPE
 from compiler_environment_inputs import COMPILER_REQUEST_INPUTS, RUSTC_INPUTS
 
 # The request's scratch directory selection, separate from the resident's own storage.
@@ -112,6 +113,8 @@ pub def oven_environment() -> list[EnvironmentEntry]:
             name = str(selected)
             if let Some(value) = var_os(name):
                 entries.append(EnvironmentEntry(name=name.encode(), value=value.into_vec()))
+    if let Some(scope) = var_os(str(OWNER_SCOPE)):
+        entries.append(EnvironmentEntry(name=OWNER_SCOPE.encode(), value=scope.into_vec()))
     return entries
 
 
