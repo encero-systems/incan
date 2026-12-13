@@ -177,7 +177,39 @@ impl TypeChecker {
     /// Compare canonical native carriers for trait selection. The source compatibility relation deliberately admits
     /// opaque Rust paths, so it cannot distinguish competing trait instantiations such as From<char> and From<String>.
     pub(in crate::typechecker) fn rust_trait_carriers_match(&self, left: &ResolvedType, right: &ResolvedType) -> bool {
-        self.rust_trait_comparison_type(left) == self.rust_trait_comparison_type(right)
+        let left = self.rust_trait_comparison_type(left);
+        let right = self.rust_trait_comparison_type(right);
+        self.same_rust_trait_comparison_type(&left, &right)
+    }
+
+    /// Compare normalized carriers through their selected provider instances when a source signature uses a
+    /// different published spelling from the native owner.
+    fn same_rust_trait_comparison_type(&self, left: &ResolvedType, right: &ResolvedType) -> bool {
+        if left == right {
+            return true;
+        }
+        if let (Some((left, left_args)), Some((right, right_args))) = (
+            self.public_library_type_identity_for_type(left),
+            self.public_library_type_identity_for_type(right),
+        ) {
+            return left == right
+                && left_args.len() == right_args.len()
+                && left_args
+                    .iter()
+                    .zip(right_args)
+                    .all(|(left, right)| self.same_rust_trait_comparison_type(left, right));
+        }
+        use crate::typechecker::union_member_identity::nominal_parts;
+
+        let (Some((left, left_args)), Some((right, right_args))) = (nominal_parts(left), nominal_parts(right)) else {
+            return false;
+        };
+        self.source_type_names_same_declaration(left, right)
+            && left_args.len() == right_args.len()
+            && left_args
+                .iter()
+                .zip(right_args)
+                .all(|(left, right)| self.same_rust_trait_comparison_type(left, right))
     }
 
     /// Normalize native identities for comparison without rewriting the public paths retained for executable
