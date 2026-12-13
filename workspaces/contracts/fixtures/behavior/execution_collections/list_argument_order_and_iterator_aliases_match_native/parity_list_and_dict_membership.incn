@@ -1,4 +1,7 @@
 # Former case parity_list_and_dict_membership: `in` and `not in` read whole lists and indexed list fields without changing their owners (#2256, parity corpus case 22)
+# A module decimal constant can also be the list membership probe (#TBD-decimal-const-membership).
+
+const PRICE: decimal[5, 2] = 1.50d
 
 model Labels:
     """Keep membership candidates inside a list element's field."""
@@ -26,8 +29,18 @@ def lacks_key(d: Dict[str, int], k: str) -> bool:
     return k not in d
 
 
+def decimal_membership() -> None:
+    """Probe a decimal list with a module constant."""
+    mut prices: list[decimal[5, 2]] = []
+    assert PRICE not in prices
+    prices.append(PRICE)
+    assert PRICE in prices
+    assert prices.contains(PRICE)
+
+
 pub def main() -> None:
     """Print the fixture values in the expected order."""
+    decimal_membership()
     println(has_item([1, 2], 2))
     println(lacks_key({"a": 1}, "b"))
     values = [Labels(names=["Clone", "Debug"]), Labels(names=["Default"])]
