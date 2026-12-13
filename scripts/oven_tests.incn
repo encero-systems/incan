@@ -670,7 +670,7 @@ pub def listed_tests(directory: Path) -> Result[list[Path], str]:
     return Ok(sorted_paths(found))
 
 
-def loaf_tests(loaves: Path) -> Result[list[Path], str]:
+pub def loaf_tests(loaves: Path) -> Result[list[Path], str]:
     """Every `*/*/tests/test_*.incn` file under `loaves`, in byte order of the whole path."""
     mut found: list[Path] = []
     for group in visible_directories(loaves)?:

@@ -18,6 +18,7 @@ test_release_pin.incn	Git and temporary fixture repositories	-	-
 test_release_pin_graph.incn	synthetic graph and temporary checkout fixtures	-	-
 test_release_script_tests.incn	installed Incan and /bin/sleep; process-group custody	BSD ps start times	/proc process identities
 test_release_signer.incn	committed signer, public keys and workflow	-	-
+test_release_storage.incn	temporary filesystem, installed verification paths and Unix process fixtures	-	-
 test_release_support.incn	installed Incan, /bin/sh, /bin/ps, /bin/kill, /bin/sleep; process groups, execution leases and optional lsof diagnostics	BSD ps start times	/proc process identities
 test_release_verifier_teardown.incn	installed Incan, /bin/sh, /bin/ps, /bin/sleep, awk, touch; Oven engines and compiler workers	BSD ps process census	/proc process census
 test_relink_driver.incn	installed Incan, Git, Ruby on PATH, chmod, /bin/sh and Unix symlinks	-	-

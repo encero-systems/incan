@@ -4,6 +4,9 @@ from std.fs import Path
 from release_support import positive
 
 
+pub const RECLAIM_VERIFICATION_WORK: str = "INCAN_RELEASE_RECLAIM_VERIFICATION_WORK"
+
+
 pub model VerificationOptions:
     """Installed-verification evidence directory, worker count, and per-command timeout."""
 
