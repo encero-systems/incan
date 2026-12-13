@@ -7,6 +7,7 @@ from rust::std::process import Command
 from files import make_directory, write
 from registry_units import RegistryUnits
 from rust_build import RustBuild, rust_output
+from rust_library_artifacts import native_static_links
 from rust_manifest import rust_facet
 from rust_target import decoded, run_text
 from rust_unit_receipts import read_receipt
@@ -15,8 +16,8 @@ from scratch import scratch_directory
 from toolchain import load_toolchain, rust_compiler
 
 
-pub def test_rust_facet_builds_rlib_dylib_and_cdylib() -> Result[None, str]:
-    """Build every new admitted type and find the exact output named to consumers."""
+pub def test_rust_facet_cdylib_and_staticlib() -> Result[None, str]:
+    """Build all four explicit library types and run Rust and C callers using their receipts."""
     scratch = scratch_directory()?
     project = scratch.path()
     make_directory(project.joinpath("src"))?
@@ -25,7 +26,7 @@ pub def test_rust_facet_builds_rlib_dylib_and_cdylib() -> Result[None, str]:
     toolchain = load_toolchain()?
     registry = RegistryUnits(units=[], search=[])
     request = RustBuild(project=project.0, rustc=rust_compiler(toolchain), registry=registry, toolchain=Some(toolchain))
-    for kind in ["rlib", "dylib", "cdylib"]:
+    for kind in ["rlib", "dylib", "cdylib", "staticlib"]:
         write_manifest(project, kind)?
         assert rust_facet(project.0)?.kind == kind
         assert len(build_rust(request)?) == 0
@@ -34,7 +35,10 @@ pub def test_rust_facet_builds_rlib_dylib_and_cdylib() -> Result[None, str]:
         artifact = Path(receipt["crate_types"].artifact)
         assert artifact.is_file()
         assert artifact.name().startswith("libcrate_types-")
-        if kind == "rlib":
+        if kind == "staticlib":
+            assert artifact.name().endswith(".a")
+            run_c_consumer(output, artifact)?
+        elif kind == "rlib":
             assert artifact.name().endswith(".rlib")
         elif OS == "macos":
             assert artifact.name().endswith(".dylib")
@@ -49,11 +53,10 @@ pub def test_rust_facet_excludes_an_unsupported_library_type() -> Result[None, s
     """Reject a library type outside the local envelope before invoking a compiler."""
     scratch = scratch_directory()?
     project = scratch.path()
-    for kind in ["bin", "staticlib"]:
-        write_manifest(project, kind)?
-        match rust_facet(project.0):
-            Ok(_) => fail(f"unsupported Rust library type `{kind}` was admitted")
-            Err(reason) => assert f"unsupported Rust library type `{kind}`" in reason, reason
+    write_manifest(project, "bin")?
+    match rust_facet(project.0):
+        Ok(_) => fail("unsupported Rust library type `bin` was admitted")
+        Err(reason) => assert "unsupported Rust library type `bin`" in reason, reason
     return Ok(None)
 
 
@@ -76,4 +79,16 @@ def run_rust_consumer(project: Path, rustc: str, artifact: Path, kind: str) -> R
     _ = run_text(rustc, arguments, [])?
     result = Command.new(binary.0).output().map_err((error) => str(error))?
     assert result.status.success(), decoded(result.stderr)
+    return Ok(None)
+
+
+def run_c_consumer(output: Path, archive: Path) -> Result[None, str]:
+    """Link the receipt's archive with the arguments rustc wrote while producing it, then execute the result."""
+    source = output.joinpath("caller.c")
+    binary = output.joinpath("caller")
+    links = native_static_links(archive)
+    assert links.is_file(), links.0
+    write(source, "int fixture_value(void); int main(void) { return fixture_value() != 42; }\n")?
+    _ = run_text("cc", [source.0, archive.0, f"@{links.0}", "-o", binary.0], [])?
+    _ = run_text(binary.0, [], [])?
     return Ok(None)

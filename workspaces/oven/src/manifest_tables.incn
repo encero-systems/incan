@@ -224,9 +224,9 @@ def validate_rust_library_type(kind: str, manifest: str, issued: bool) -> Result
     if issued:
         detail = f"unsupported adopted Rust type `{kind}`. Expected lib or proc-macro"
         return Err(refusal(manifest, ["rust", "type"], IntakeErrorKind.Unsupported, detail))
-    if kind in ["rlib", "dylib", "cdylib"]:
+    if kind in ["rlib", "dylib", "cdylib", "staticlib"]:
         return Ok(None)
-    detail = f"unsupported Rust library type `{kind}`. Expected lib, rlib, dylib, cdylib or proc-macro"
+    detail = f"unsupported Rust library type `{kind}`. Expected lib, rlib, dylib, cdylib, staticlib or proc-macro"
     return Err(refusal(manifest, ["rust", "type"], IntakeErrorKind.Unsupported, detail))
 
 
