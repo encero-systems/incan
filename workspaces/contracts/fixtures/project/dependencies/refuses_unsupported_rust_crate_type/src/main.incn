@@ -3,7 +3,7 @@
 #   oven build .
 # expect-stdout:
 # expect-stderr-contains:
-#   unsupported Rust library type `bin`. Expected lib, rlib, dylib, cdylib or proc-macro
+#   unsupported Rust library type `bin`. Expected lib, rlib, dylib, cdylib, staticlib or proc-macro
 # expect-exit: 1
 
 
