@@ -1,4 +1,4 @@
-# behavior: a path-dependency Loaf supplies whole derive bundles or individual pure Incan and Rust-backed traits through qualified imports (RFC 024)
+# behavior: a path-dependency Loaf supplies derive bundles and individual traits through aliases of its root and modules (RFC 024)
 # expect-stdout:
 #   yaml
 #   {"value":1}
@@ -12,12 +12,23 @@
 #   schema
 
 from std.serde import json
+import pub::caselib as root
 import pub::caselib.yaml as yaml
 import pub::caselib.schema as schema
 import pub::caselib.formats as formats
 import pub::caselib.formats as aliases
 import pub::caselib.descriptions as descriptions
 import pub::caselib.relayed_formats as relayed_formats
+
+
+@derive(root)
+model RootBundle:
+    value: int
+
+
+@derive(root.RootLabel)
+model RootMember:
+    value: int
 
 
 @derive(json, yaml)
@@ -48,6 +59,8 @@ def name[T with schema.Named](value: T) -> str:
 
 
 def main() -> None:
+    assert RootBundle(value=1).root_label() == "root"
+    assert RootMember(value=1).root_label() == "root"
     println(encode_yaml(Payload(value=1)))
     println(encode_json(Payload(value=1)))
     println(name(Schematic(value=1)))
