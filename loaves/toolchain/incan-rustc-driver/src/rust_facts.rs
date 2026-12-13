@@ -60,6 +60,7 @@ fn describe_local_crate(tcx: TyCtxt<'_>) -> (NativeFacts, HashMap<DefId, String>
             .is_some_and(|id| crate::adapter::mixed_incan_definition(tcx, id))
     });
     let paths = public_paths::LocalExportPaths::enter(tcx, &entries);
+    let _templates = item_descriptions::ImplTemplateScope::enter();
     let mut definitions = BTreeMap::new();
     let mut layouts = HashMap::new();
     let items = describe_crate_items(tcx, entries, false, &mut definitions, &mut layouts);
@@ -397,6 +398,7 @@ impl rustc_driver::Callbacks for FactsCallbacks<'_> {
         let mut layouts = HashMap::new();
         let consumer = matches!(self.scope, RustFactsScope::Paths { .. }).then_some(tcx);
         let scope = public_paths::LocalExportPaths::bounded(consumer);
+        let _templates = item_descriptions::ImplTemplateScope::enter();
         let public_roots;
         self.facts.items = match &self.scope {
             RustFactsScope::Paths {
