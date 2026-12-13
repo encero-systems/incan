@@ -229,11 +229,10 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
         )
 }
 
-/// Callable objects accept scalars of any numeric carrier, text, owned models and enums, shared model and collection
-/// views and the exclusive borrows a `mut` parameter receives as inputs; their result is a scalar, owned text, an owned
-/// list, set or dictionary, an owned model, newtype or enum, or an owned generator, which a generator expression's
-/// capturing step returns. Tuple inputs use the same recursively validated by-value layout as source function
-/// parameters, including captured generator steps over enumerate and zip items. Collection results retain their full
+/// Callable objects accept exact scalars, text, owned models, enums and validation errors, shared views, and
+/// exclusive borrows. Owned collections and generators can also cross the result slot. Tuple inputs use the
+/// same recursively validated by-value layout as source function parameters, including captured generator steps over
+/// enumerate and zip items. Collection results retain their full
 /// layout and transfer ownership to the caller; borrowed collection results remain outside this signature contract.
 /// Owned model inputs use the same recursively validated layout as ordinary by-value parameters; external metadata
 /// still checks the exact native carrier and trait bounds.
@@ -273,7 +272,7 @@ pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
         })
 }
 
-/// Admit numeric carriers, bool, unit, text and uninhabited slots at a boxed closure's by-value boundary.
+/// Admit numeric carriers, bool, unit, text, validation errors and uninhabited slots by value.
 pub(super) fn callable_object_value(ty: &Scalar) -> bool {
     matches!(
         ty,
@@ -295,6 +294,7 @@ pub(super) fn callable_object_value(ty: &Scalar) -> bool {
             | Scalar::Bool
             | Scalar::Unit
             | Scalar::String
+            | Scalar::ValidationError
             | Scalar::Never
     )
 }
