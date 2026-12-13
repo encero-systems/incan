@@ -241,6 +241,7 @@ pub const STDLIB_NAMESPACES: &[StdlibNamespace] = &[
         facet: None,
         submodules: &[
             "prelude",
+            super::CAPABILITIES_MODULE,
             "providers",
             "host",
             "host.clock",

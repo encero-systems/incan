@@ -1,0 +1,9 @@
+[project]
+name = "authority-blocks"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[tool.incan.authority]
+allow = ["host.env.read:key=INCAN_SCOPE_INNER", "host.env.read:key=INCAN_SCOPE_OUTER"]
