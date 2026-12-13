@@ -52,7 +52,7 @@ pub def debug_probe_archive(app: Path) -> Result[bytes, str]:
 
 
 pub def metadata_native_starts(
-    trace: Path, source: Path, require_source_check: bool, command: str = "tools",
+    trace: Path, source: Path, require_source_check: bool, command: str = "tools", include_checks: bool = false,
 ) -> Result[list[str], str]:
     """Name native work for an ordinary command, including one that restores its checked result."""
     physical = io_result(source.resolve())?
@@ -72,7 +72,10 @@ pub def metadata_native_starts(
         if function.endswith("::checked_modules"):
             if let Some(fields) = record.get("fields"):
                 checked = checked or json_text_is(fields, "input", physical.0)
-        if (function.endswith("::compile_unit") or "::native_compile" in function or function.endswith("::run_linker")):
+        if (
+            function.endswith("::compile_unit") or "::native_compile" in function or function.endswith("::run_linker")
+            or (include_checks and function.endswith("::check_pipeline"))
+        ):
             native.append(function)
     if not started or (require_source_check and not checked):
         return Err(f"trace did not reach {command} and its required source check: {native}")
