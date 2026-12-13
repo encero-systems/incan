@@ -195,7 +195,7 @@ def namespace_companion_references(
 
 
 pub model NamespacePlanDemand:
-    """A scalar's selected demand when its checker authority is the restored namespace."""
+    """A witnessed scalar demand that supplies a declaration's reads from its restored checked namespace."""
 
     pub module: str
     pub key: RecordKey
