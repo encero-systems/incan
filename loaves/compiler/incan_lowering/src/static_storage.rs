@@ -282,7 +282,10 @@ fn lower_literal_static(
 
 /// Whether a loaded static value owns resources its frame must drop, rather than being a plain copy.
 pub fn snapshot_owns(ty: &PlanType) -> bool {
-    if numeric_carrier(ty) || matches!(ty, PlanType::Bool | PlanType::Unit) || frozen_observation_type(ty) {
+    if numeric_carrier(ty)
+        || matches!(ty, PlanType::Bool | PlanType::Unit | PlanType::Decimal)
+        || frozen_observation_type(ty)
+    {
         return false;
     }
     !callable_copy_type(ty)
