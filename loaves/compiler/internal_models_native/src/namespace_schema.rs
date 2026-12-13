@@ -221,13 +221,16 @@ pub fn namespace_root() -> Vec<u8> {
     b"\x78\xd2\xc9\xd3\x8a\xe9\x00".to_vec()
 }
 
-/// These four reserved member selectors carry only source documentation and byte coordinates.
+/// These reserved member selectors carry only source documentation, byte coordinates and the authored spelling of a
+/// return or alias target type, which is presentation and never part of a declaration's identity.
 pub fn namespace_field_is_canonical(identity: &[u8]) -> bool {
-    const NON_CANONICAL: [&[u8]; 4] = [
+    const NON_CANONICAL: [&[u8]; 6] = [
         b"\x6e\x50\xd9\x8d\x24\x31",
         b"\xf7\xea\x2f\x6a\xdd\xd6",
         b"\xa2\xf1\xbb\x14\xfa\xae",
         b"\xe6\xb7\xae\xff\x05\xe2",
+        b"\x3d\xc8\x21\x69\x55\x71",
+        b"\xb9\x20\xe3\x7e\x0f\xfb",
     ];
     !NON_CANONICAL.contains(&identity)
 }

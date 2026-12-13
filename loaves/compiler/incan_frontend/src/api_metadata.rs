@@ -228,6 +228,9 @@ pub struct ApiFunction {
     pub params: Vec<ParamExport>,
     pub return_type: TypeRef,
     pub is_async: bool,
+    /// Authored alias-bearing spelling of the return type, retained only for presentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_surface_type_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -373,6 +376,9 @@ pub struct ApiTypeAlias {
     pub name: String,
     pub anchor: SourceAnchor,
     pub type_alias: TypeAliasExport,
+    /// Authored alias-bearing spelling of the target, retained only for presentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_surface_type_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -455,6 +461,9 @@ pub struct ApiMethod {
     pub has_body: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made_private: Option<crate::library_manifest::MadePrivateExport>,
+    /// Authored alias-bearing spelling of the return type, retained only for presentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_surface_type_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -23,9 +23,9 @@ def identity(name: str) -> u64:
 
 
 def field(name: str, value: NamespaceAtom) -> NamespaceField:
-    """Give docstrings and span endpoints their presentation identities before encoding a field."""
+    """Use the presentation identity for display-only fields before encoding them."""
     mut key = name.clone()
-    if name in ["docstring", "docstring_sections", "start", "end"]:
+    if name in ["docstring", "docstring_sections", "return_surface_type_name", "start", "end"]:
         key = "checked_namespace.presentation." + name
     return NamespaceField(identity=identity(key), value=value)
 
@@ -80,6 +80,7 @@ def function_declaration(
         field("docstring_sections", NamespaceAtom.Missing), field("decorators", NamespaceAtom.Items(decorators)),
         field("type_params", NamespaceAtom.Items([])), field("params", NamespaceAtom.Items([])),
         field("return_type", return_type), field("is_async", NamespaceAtom.Flag(false)),
+        field("return_surface_type_name", NamespaceAtom.Missing),
     ]
     if let Some(proof) = dependency:
         fields.append(field("result_dependency", proof))

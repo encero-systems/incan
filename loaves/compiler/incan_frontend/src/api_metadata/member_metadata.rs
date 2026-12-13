@@ -74,6 +74,7 @@ pub(super) fn methods(
             is_async: callable.is_async,
             has_body: checked.has_body,
             made_private: checked.made_private.as_ref().map(Into::into),
+            return_surface_type_name: checker.alias_surface_type_name(&method.node.return_type.node),
         });
     }
     for alias in ast_aliases {
@@ -153,6 +154,7 @@ fn method_without_source_body(
         is_async: checked.is_async,
         has_body: checked.has_body,
         made_private: checked.made_private.as_ref().map(Into::into),
+        return_surface_type_name: None,
     }
 }
 
