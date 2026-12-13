@@ -1,12 +1,15 @@
 //! Close checked generated type metadata against the same retained nominal declaration used for storage.
 
 use incan_mir_plan_native::{Constant, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
-use incan_semantics_core::SemanticSourceTargetKind;
-use incan_semantics_core::body_ir::{Place as SourcePlace, TypeMetadataOperation, TypeMetadataTarget};
+use incan_semantics_core::body_ir::{
+    NominalDeclaration, Place as SourcePlace, TypeMetadataOperation, TypeMetadataTarget,
+};
+use incan_semantics_core::{IncanType, SemanticSourceTargetKind};
 
 use crate::checked_values::scalar_place;
 use crate::frame::{Builder, drop_owned, literal, place_type, read_place, track_rvalue_moves};
 use crate::models::model_type;
+use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::{plan_index, table_position};
 use crate::reflection::emit_field_metadata;
 use crate::text_plan::owned_literal;
@@ -19,31 +22,16 @@ pub fn lower_type_metadata(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if target.member.kind != SemanticSourceTargetKind::Method {
-        return Err("unsupported Body IR type metadata without a generated method identity".into());
-    }
-    if !matches!(
-        target.owner.kind,
-        SemanticSourceTargetKind::GenericBinder
-            | SemanticSourceTargetKind::Model
-            | SemanticSourceTargetKind::Class
-            | SemanticSourceTargetKind::Newtype
-    ) {
-        return Err("unsupported Body IR type metadata owner".into());
-    }
-    let closed = substitute(&target.receiver_type, &builder.type_parameters, &builder.type_arguments)?;
-    let PlanType::Model(owner, _) = model_type(builder.constructors(), builder.nominals(), &closed, "")? else {
-        return Err("unsupported Body IR type metadata without a retained nominal layout".into());
-    };
+    let owner = type_metadata_owner(
+        builder.constructors(),
+        builder.nominals(),
+        target,
+        (&builder.type_parameters, &builder.type_arguments),
+    )?;
     let declaration = &builder.nominals()[table_position(owner)];
-    if !declaration.type_parameters.is_empty() {
-        return Err("unsupported Body IR type metadata on an unclosed nominal layout".into());
-    }
     let (value, result) = match target.operation {
         TypeMetadataOperation::Fields => {
-            if target.member.declaration_name != "__fields__" {
-                return Err("unsupported Body IR field metadata contract".into());
-            }
+            require_field_table(target)?;
             emit_field_metadata(builder, owner, destination, span)?;
             return Ok(());
         }
@@ -85,6 +73,44 @@ pub fn lower_type_metadata(
     builder.emit(plan_assign(output, RvalueKind::Use(value), span));
     if text {
         builder.owned.push(local);
+    }
+    Ok(())
+}
+
+/// Resolve the exact checked model owner, using the declaration's effective type bindings before code generation.
+pub(crate) fn type_metadata_owner(
+    constructors: &ConstructorIndex,
+    nominals: &[NominalDeclaration],
+    target: &TypeMetadataTarget,
+    (names, arguments): (&[String], &[IncanType]),
+) -> Result<i64, String> {
+    if target.member.kind != SemanticSourceTargetKind::Method {
+        return Err("unsupported Body IR type metadata without a generated method identity".into());
+    }
+    if !matches!(
+        target.owner.kind,
+        SemanticSourceTargetKind::GenericBinder
+            | SemanticSourceTargetKind::Model
+            | SemanticSourceTargetKind::Class
+            | SemanticSourceTargetKind::Newtype
+    ) {
+        return Err("unsupported Body IR type metadata owner".into());
+    }
+    let closed = substitute(&target.receiver_type, names, arguments)?;
+    let PlanType::Model(owner, _) = model_type(constructors, nominals, &closed, "")? else {
+        return Err("unsupported Body IR type metadata without a retained nominal layout".into());
+    };
+    let declaration = &nominals[table_position(owner)];
+    if !declaration.type_parameters.is_empty() {
+        return Err("unsupported Body IR type metadata on an unclosed nominal layout".into());
+    }
+    Ok(owner)
+}
+
+/// Check the generated member selected by the field-table operation before admitting its native layout.
+pub(crate) fn require_field_table(target: &TypeMetadataTarget) -> Result<(), String> {
+    if target.operation != TypeMetadataOperation::Fields || target.member.declaration_name != "__fields__" {
+        return Err("unsupported Body IR field metadata contract".into());
     }
     Ok(())
 }

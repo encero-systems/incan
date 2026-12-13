@@ -226,7 +226,7 @@ fn map_model_adapter(
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let name = format!("__incan_map_step_{}_{}", builder.name, builder.synthesized.len());
+    let name = format!("__incan_map_step_{}{}", builder.name, builder.helper_site_suffix());
     let pointer = PlanType::FunctionPointer(vec![element.clone(), mapped.clone()]);
     synthesize(builder, mapping_step(&name, element, mapped, &result, span));
     builder.externals.push(ExternalFunction {

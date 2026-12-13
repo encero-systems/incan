@@ -7,7 +7,8 @@
 
 use crate::ast_build::{global_path, ident, path_ty};
 use crate::declarations::{keyword_token, name_token, ty, type_tokens};
-use crate::plan::{AttributeArgument, AttributeValue, Function, NativeAttribute, Plan, PlanType};
+use crate::native_declarations::{CallableDeclaration, DeclarationInputs};
+use crate::plan::{AttributeArgument, AttributeValue, NativeAttribute, PlanType};
 use rustc_ast as ast;
 use rustc_ast::token::{Delimiter, Lit, LitKind, Token, TokenKind};
 use rustc_ast::tokenstream::{
@@ -19,11 +20,10 @@ use thin_vec::ThinVec;
 /// The outer attributes a function's selected attribute macros become, in written order.
 pub(crate) fn attributes(
     generator: &ast::attr::AttrIdGenerator,
-    function: &Function,
+    attributes: &[NativeAttribute],
     span: Span,
 ) -> Vec<ast::Attribute> {
-    function
-        .attributes
+    attributes
         .iter()
         .map(|attribute| attribute_item(generator, attribute, span))
         .collect()
@@ -176,18 +176,22 @@ fn signed_literal(negative: bool, kind: LitKind, digits: String, span: Span) -> 
 ///
 /// Native nominal aliases expose their checked public item and type arguments so a procedural macro observes the
 /// actual foreign type. The ABI remains identical to the injected alias-based AST signature.
-pub(crate) fn function_tokens(plan: &Plan, function: &Function, span: Span) -> LazyAttrTokenStream {
+pub(crate) fn function_tokens(
+    declarations: &DeclarationInputs<'_>,
+    function: &CallableDeclaration<'_>,
+    span: Span,
+) -> LazyAttrTokenStream {
     let mut tokens = vec![keyword_token("pub", span)];
     if function.is_async {
         tokens.push(keyword_token("async", span));
     }
     tokens.push(keyword_token("fn", span));
-    tokens.push(name_token(&function.name, span));
+    tokens.push(name_token(function.name, span));
     let mut parameters = Vec::new();
-    for parameter in &function.parameters {
+    for parameter in function.parameters {
         parameters.push(name_token(&parameter.name, span));
         parameters.push(punctuation(TokenKind::Colon, span));
-        parameters.extend(type_tokens(&macro_signature_type(plan, &parameter.ty, span)));
+        parameters.extend(type_tokens(&macro_signature_type(declarations, &parameter.ty, span)));
         parameters.push(punctuation(TokenKind::Comma, span));
     }
     tokens.push(group_tokens(
@@ -196,7 +200,11 @@ pub(crate) fn function_tokens(plan: &Plan, function: &Function, span: Span) -> L
         span,
     ));
     tokens.push(punctuation(TokenKind::RArrow, span));
-    tokens.extend(type_tokens(&macro_signature_type(plan, &function.return_type, span)));
+    tokens.extend(type_tokens(&macro_signature_type(
+        declarations,
+        function.return_type,
+        span,
+    )));
     let diverge = vec![
         keyword_token("loop", span),
         group_tokens(Delimiter::Brace, AttrTokenStream::new(Vec::new()), span),
@@ -207,15 +215,15 @@ pub(crate) fn function_tokens(plan: &Plan, function: &Function, span: Span) -> L
 
 /// Reify a checked external nominal for macro syntax inspection, retaining local types and ordinary ABI aliases.
 /// This copies the selected item and arguments; no macro name or source spelling determines native storage.
-fn macro_signature_type(plan: &Plan, kind: &PlanType, span: Span) -> Box<ast::Ty> {
+fn macro_signature_type(declarations: &DeclarationInputs<'_>, kind: &PlanType, span: Span) -> Box<ast::Ty> {
     let (item, arguments) = match kind {
         PlanType::Model(index, _) => usize::try_from(*index)
             .ok()
-            .and_then(|index| plan.models.get(index))
+            .and_then(|index| declarations.models.get(index))
             .map(|model| (model.library_item.as_str(), model.library_type_arguments.as_slice())),
         PlanType::Enum(index, _) => usize::try_from(*index)
             .ok()
-            .and_then(|index| plan.enums.get(index))
+            .and_then(|index| declarations.enums.get(index))
             .map(|value| (value.library_item.as_str(), value.library_type_arguments.as_slice())),
         _ => None,
     }

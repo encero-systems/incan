@@ -1,13 +1,14 @@
 //! Native future type aliases and explicit construction-time boxing at the plan boundary.
 
 use crate::declarations;
-use crate::plan::{Callee, CalleeKind, Function, PlanType};
+use crate::native_declarations::CallableDeclaration;
+use crate::plan::{Callee, CalleeKind, PlanType};
 use rustc_ast as ast;
 use rustc_span::{Ident, Span, Symbol};
 use thin_vec::{ThinVec, thin_vec};
 
 /// Visit retained future outputs and nested callable arguments before AST injection.
-fn retain_outputs(ty: &PlanType, outputs: &mut Vec<PlanType>) {
+pub(crate) fn retain_outputs(ty: &PlanType, outputs: &mut Vec<PlanType>) {
     match ty {
         PlanType::Future(arguments) => {
             if let [output] = arguments.as_slice() {
@@ -28,48 +29,6 @@ fn retain_outputs(ty: &PlanType, outputs: &mut Vec<PlanType>) {
         }
         _ => {}
     }
-}
-
-/// Collect aliases from every frame and external instantiation, including futures used only by a boxing shim.
-pub(crate) fn outputs(plan: &crate::plan::Plan) -> Vec<PlanType> {
-    let mut outputs = Vec::new();
-    for function in &plan.functions {
-        retain_outputs(&function.return_type, &mut outputs);
-        for local in &function.locals {
-            retain_outputs(&local.ty, &mut outputs);
-        }
-        if let Some(Callee {
-            kind: CalleeKind::Instantiated(_, arguments) | CalleeKind::FutureMethod(_, arguments),
-            ..
-        }) = &function.future_callee
-        {
-            for argument in arguments {
-                retain_outputs(argument, &mut outputs);
-            }
-        }
-    }
-    for external in &plan.externals {
-        retain_outputs(&external.return_type, &mut outputs);
-        for argument in external.parameters.iter().chain(&external.type_arguments) {
-            retain_outputs(argument, &mut outputs);
-        }
-    }
-    for model in &plan.models {
-        for argument in &model.library_type_arguments {
-            retain_outputs(argument, &mut outputs);
-        }
-        for field in &model.fields {
-            retain_outputs(&field.ty, &mut outputs);
-        }
-    }
-    for value in &plan.enums {
-        for variant in &value.variants {
-            for field in &variant.fields {
-                retain_outputs(field, &mut outputs);
-            }
-        }
-    }
-    outputs
 }
 
 /// Give each retained output representation one unambiguous crate-local boxed-future alias.
@@ -224,7 +183,7 @@ pub(crate) fn borrowed_parameter(ty: &PlanType) -> bool {
 }
 
 /// Count every reference input in the constructor's exact native declaration, including borrowed text and slices.
-pub(crate) fn borrowed_captures(function: &Function) -> usize {
+fn borrowed_captures(function: &CallableDeclaration<'_>) -> usize {
     function
         .parameters
         .iter()
@@ -234,7 +193,7 @@ pub(crate) fn borrowed_captures(function: &Function) -> usize {
 
 /// Give each borrowed capture its own input lifetime and require it to outlive the returned future. Independent
 /// caller loans can therefore meet at the future's lifetime without becoming one invariant reference lifetime.
-pub(crate) fn constructor_generics(function: &Function, span: Span) -> ast::Generics {
+pub(crate) fn constructor_generics(function: &CallableDeclaration<'_>, span: Span) -> ast::Generics {
     let mut generics = ast::Generics::default();
     if function.future_callee.is_none() || borrowed_captures(function) == 0 {
         return generics;
@@ -252,7 +211,7 @@ pub(crate) fn constructor_generics(function: &Function, span: Span) -> ast::Gene
 }
 
 /// Preserve a borrowed input's storage type while assigning its independent construction-time capture lifetime.
-pub(crate) fn constructor_parameter_type(function: &Function, index: usize, span: Span) -> Box<ast::Ty> {
+pub(crate) fn constructor_parameter_type(function: &CallableDeclaration<'_>, index: usize, span: Span) -> Box<ast::Ty> {
     let mut ty = declarations::ty(&function.parameters[index].ty, span);
     if function.future_callee.is_some()
         && let ast::TyKind::Ref(region, _) = &mut ty.kind
@@ -284,12 +243,12 @@ fn lifetime_parameter(name: &str, bounds: Vec<ast::GenericBound>, span: Span) ->
 }
 
 /// Bound the boxed future by all its independently borrowed captures through the constructor's explicit lifetimes.
-pub(crate) fn constructor_return_type(function: &Function, span: Span) -> Option<Box<ast::Ty>> {
-    function.future_callee.as_ref()?;
+pub(crate) fn constructor_return_type(function: &CallableDeclaration<'_>, span: Span) -> Option<Box<ast::Ty>> {
+    function.future_callee?;
     if borrowed_captures(function) == 0 {
         return None;
     }
-    let PlanType::Future(outputs) = &function.return_type else {
+    let PlanType::Future(outputs) = function.return_type else {
         return None;
     };
     let [output] = outputs.as_slice() else {
@@ -362,8 +321,8 @@ fn callee_path(callee: &Callee, span: Span) -> Option<ast::Path> {
 }
 
 /// Construct a boxed future without running its body; only this boxing shim retains native constructor MIR.
-pub(crate) fn declaration_body(function: &Function, span: Span) -> Option<Box<ast::Block>> {
-    let callee = function.future_callee.as_ref()?;
+pub(crate) fn declaration_body(function: &CallableDeclaration<'_>, span: Span) -> Option<Box<ast::Block>> {
+    let callee = function.future_callee?;
     let target = expression(ast::ExprKind::Path(None, callee_path(callee, span)?), span);
     let arguments = function
         .parameters

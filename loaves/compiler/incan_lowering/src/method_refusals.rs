@@ -87,6 +87,7 @@ impl fmt::Display for LoafLoweringRefusal {
 }
 
 /// A frame refusal retains its precise checked source offset for an imported body's producer coordinates.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct FrameRefusal {
     reason: String,
     authored: Option<HirSourceSpan>,

@@ -30,7 +30,7 @@ use crate::native_timing::Timing;
 use crate::plan::Plan;
 
 /// The selected products' independent authority, retained across an optional native handoff.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PlanRecordProducts {
     pub(crate) root: PathBuf,
     pub(crate) selection: Option<[u8; 32]>,
@@ -144,28 +144,39 @@ impl RustcHandoff {
                 .and_then(|locator| locator.parent()?.parent())
                 .map(|inputs| inputs.join("objects"))
         });
-        let defer = crate::adapter::compile(
-            Arc::clone(&self.plan),
-            &self.crate_name,
-            &self.output,
-            identity,
-            &self.externs,
-            &self.dependency_search_paths,
-            &self.rustc_args,
-            &self.access,
-            self.shared_store.as_deref(),
-            &self.installed,
-            self.kind,
-            self.overflow_checks,
-            Arc::clone(&self.library_facades),
-            self.plan_record_report.as_deref(),
+        let requirements = crate::native_requirements::NativeRequirements::from_plan(&self.plan);
+        let placement = if contained {
+            crate::adapter::NativePlacement::Governed {
+                carriers: self.admitted_carriers.take(),
+                objects: admitted_objects.as_deref(),
+                issued_output: None,
+            }
+        } else {
+            crate::adapter::NativePlacement::Local
+        };
+        let defer = crate::adapter::compile_positioned_fixture(
+            (*self.plan).clone(),
+            requirements,
+            crate::adapter::CompilationSession {
+                crate_name: &self.crate_name,
+                output: &self.output,
+                identity,
+                externs: &self.externs,
+                dependency_search_paths: &self.dependency_search_paths,
+                rustc_args: &self.rustc_args,
+                access: &self.access,
+                shared_store: self.shared_store.as_deref(),
+                installed: &self.installed,
+                kind: self.kind,
+                overflow_checks: self.overflow_checks,
+                library_facades: Arc::clone(&self.library_facades),
+                plan_record_report: self.plan_record_report.as_deref(),
+                previous_link_locator: previous_link.as_deref(),
+                captured_sources: self.captured_sources.clone(),
+                captured_texts: std::mem::take(&mut self.captured_texts),
+            },
             compact,
-            previous_link.as_deref(),
-            self.captured_sources.clone(),
-            std::mem::take(&mut self.captured_texts),
-            contained,
-            self.admitted_carriers.take(),
-            admitted_objects.as_deref(),
+            placement,
         )
         .map_err(|error| error.to_string())?;
         drop(native);
@@ -284,16 +295,81 @@ impl RustcHandoff {
         let Some(reach) = &self.macro_reach else {
             return Ok(());
         };
-        let records = self.plan_record_products.as_ref().map(|product| &product.root);
-        let carrier_request = self.shared_store.as_deref().map(|store| {
+        let requirements = crate::native_requirements::NativeRequirements::from_plan(&self.plan);
+        MacroHandoff {
+            packet,
+            checked_stage: None,
+            roots: requirements.roots().collect(),
+            source_paths: &self.source_paths,
+            kind: self.kind,
+            externs: &self.externs,
+            directories: &self.dependency_search_paths,
+            installed: &self.installed,
+            shared_store: self.shared_store.as_deref(),
+            output: &self.output,
+            unit: &self.crate_name,
+            project: &self.project_root,
+            captured_sources: self.captured_sources.as_deref(),
+            plan_record_report: self.plan_record_report.as_deref(),
+            plan_record_products: self.plan_record_products.as_ref().map(|records| records.root.as_path()),
+            body_count_report: None,
+            rustc_args: &self.rustc_args,
+        }
+        .write(identity, reach, digest)
+    }
+
+    /// Record the original packet identity with the expectation and settled outcome carried by its bytes.
+    fn record_packet(&self, role: &'static str, path: &Path, (bytes, digest): (usize, [u8; 32])) {
+        let products = self.plan_record_products.as_ref();
+        let selection = products.and_then(|products| products.selection).map(hex::encode);
+        let notes = products.and_then(|products| products.compact_notes);
+        let compact_sha = notes.map(|pin| hex::encode(pin.digest));
+        tracing::trace!(target: "incan::invocation", role,
+            packet = %path.display(), packet_size = bytes, packet_sha256 = %hex::encode(digest),
+            selection_sha256 = %selection.as_deref().unwrap_or_default(),
+            compact_count = notes.map_or(0, |pin| pin.count), compact_sha256 = %compact_sha.as_deref().unwrap_or_default(),
+            "rustc handoff packet");
+    }
+}
+
+/// Exact links and write destinations included in either input format's governed macro receipt.
+pub(crate) struct MacroHandoff<'a> {
+    pub(crate) packet: &'a Path,
+    pub(crate) checked_stage: Option<&'a Path>,
+    pub(crate) roots: std::collections::BTreeSet<&'a str>,
+    pub(crate) source_paths: &'a [String],
+    pub(crate) kind: UnitKind,
+    pub(crate) externs: &'a [(String, PathBuf)],
+    pub(crate) directories: &'a [PathBuf],
+    pub(crate) installed: &'a crate::native_shared::InstalledNative,
+    pub(crate) shared_store: Option<&'a Path>,
+    pub(crate) output: &'a Path,
+    pub(crate) unit: &'a str,
+    pub(crate) project: &'a Path,
+    pub(crate) captured_sources: Option<&'a Path>,
+    pub(crate) plan_record_report: Option<&'a Path>,
+    pub(crate) plan_record_products: Option<&'a Path>,
+    pub(crate) body_count_report: Option<&'a Path>,
+    pub(crate) rustc_args: &'a [String],
+}
+
+impl MacroHandoff<'_> {
+    /// Bind the native reach and selected carriers to the producer's exact handoff packet.
+    pub(crate) fn write(
+        self,
+        identity: &DriverIdentity,
+        reach: &NativeMacroReach,
+        digest: [u8; 32],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let carrier_request = self.shared_store.map(|store| {
             crate::native_shared::governed::for_program(
-                crate::native_crates::native_roots(&self.plan),
+                self.roots,
                 self.kind == UnitKind::Test,
-                &self.externs,
-                &self.dependency_search_paths,
-                &self.installed,
+                self.externs,
+                self.directories,
+                self.installed,
                 store,
-                &self.sysroot,
+                &identity.sysroot,
             )
         });
         let carrier_selection = carrier_request
@@ -310,40 +386,29 @@ impl RustcHandoff {
             "carrier_request": carrier_request,
             "carrier_selection": carrier_selection,
             "packet_digest": hex::encode(digest),
+            "checked_stage": self.checked_stage,
             "artifacts": reach.artifacts,
             "macros": reach.macros,
             "output": self.output,
-            "unit": self.crate_name,
-            "project_root": self.project_root,
+            "unit": self.unit,
+            "project_root": self.project,
             "source_paths": self.source_paths,
             "captured_sources": self.captured_sources,
             "plan_record_report": self.plan_record_report,
-            "plan_record_products": records,
+            "plan_record_products": self.plan_record_products,
+            "body_count_report": self.body_count_report,
             "shared_store": self.shared_store,
             "carrier_store": self.installed.store,
             "link_tools": self.installed.tools,
             "rustc_args": self.rustc_args,
             "library": self.kind == UnitKind::Library,
         });
-        let path = packet.with_extension("rustc-macro-reach");
+        let path = self.packet.with_extension("rustc-macro-reach");
         let parent = path.parent().ok_or("native handoff receipt has no parent directory")?;
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer(&mut staged, &receipt)?;
         staged.persist(path)?;
         Ok(())
-    }
-
-    /// Record the original packet identity with the expectation and settled outcome carried by its bytes.
-    fn record_packet(&self, role: &'static str, path: &Path, (bytes, digest): (usize, [u8; 32])) {
-        let products = self.plan_record_products.as_ref();
-        let selection = products.and_then(|products| products.selection).map(hex::encode);
-        let notes = products.and_then(|products| products.compact_notes);
-        let compact_sha = notes.map(|pin| hex::encode(pin.digest));
-        tracing::trace!(target: "incan::invocation", role,
-            packet = %path.display(), packet_size = bytes, packet_sha256 = %hex::encode(digest),
-            selection_sha256 = %selection.as_deref().unwrap_or_default(),
-            compact_count = notes.map_or(0, |pin| pin.count), compact_sha256 = %compact_sha.as_deref().unwrap_or_default(),
-            "rustc handoff packet");
     }
 }
 
@@ -408,6 +473,22 @@ fn compile_packet(
         return Err("this native handoff requires its selected macro compiler process".into());
     }
     let encoded = std::fs::read(path)?;
+    if crate::frontend::is_checked_native_handoff(&encoded) {
+        let worker = expected.map(|(identity, exchange, link_options)| crate::frontend::CheckedWorker {
+            identity,
+            exchange,
+            link_options,
+        });
+        return crate::frontend::compile_native_handoff(path, &encoded, worker);
+    }
+    if encoded.starts_with(crate::frontend::POSITIONED_NATIVE_HANDOFF) {
+        let worker = expected.map(|(identity, exchange, link_options)| crate::frontend::CheckedWorker {
+            identity,
+            exchange,
+            link_options,
+        });
+        return crate::frontend::compile_positioned_handoff(path, encoded, worker);
+    }
     let mut handoff: RustcHandoff = postcard::from_bytes(&encoded)?;
     if timing.observes_handoff() {
         handoff.record_packet("reader", path, (encoded.len(), Sha256::digest(&encoded).into()));
@@ -451,48 +532,13 @@ impl RustcHandoff {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let inputs = exchange.join("in");
         let outputs = exchange.join("out");
-        if let Some(published) = self.shared_store.take() {
-            self.admitted_carriers = Some(serde_json::from_reader(File::open(
-                inputs.join("native-carriers.json"),
-            )?)?);
-            self.installed.store = None;
-            let prefix = outputs.join("cache/objects");
-            let destination = published.strip_prefix("/")?;
-            self.shared_store = Some(prefix.join(destination));
-            self.rustc_args.push(format!(
-                "-Clink-arg={}{}",
-                crate::adapter::stable_link::ADMITTED_OBJECTS_ARGUMENT,
-                inputs.join("objects").display(),
-            ));
-            if cfg!(target_os = "macos") {
-                self.rustc_args.push(format!(
-                    "-Clink-arg={}{}",
-                    crate::adapter::stable_link::DEBUG_MAP_PREFIX_ARGUMENT,
-                    prefix.display(),
-                ));
-            } else if cfg!(target_os = "linux") {
-                let linker = crate::adapter::development_linker()?;
-                let cc = self
-                    .installed
-                    .tools
-                    .first()
-                    .ok_or("governed development link has no selected C driver")?;
-                self.rustc_args.extend([
-                    format!("-Clinker={}", linker.display()),
-                    "-Clinker-flavor=gcc".into(),
-                    format!(
-                        "-Clink-arg={}{}",
-                        crate::adapter::stable_link::NATIVE_LINKER_ARGUMENT,
-                        cc.display()
-                    ),
-                    format!(
-                        "-Clink-arg={}{}",
-                        crate::adapter::stable_link::STORE_ARGUMENT,
-                        prefix.join(destination).display(),
-                    ),
-                ]);
-            }
-        }
+        self.admitted_carriers = place_governed_link(
+            &inputs,
+            &outputs,
+            &mut self.shared_store,
+            &mut self.installed,
+            &mut self.rustc_args,
+        )?;
         self.output = outputs
             .join("products")
             .join(self.output.file_name().ok_or("native output has no file name")?);
@@ -511,6 +557,57 @@ impl RustcHandoff {
         self.rustc_args.extend_from_slice(link_options);
         Ok(())
     }
+}
+
+/// Admit the owner-staged carriers and remap native linking to this governed exchange.
+pub(crate) fn place_governed_link(
+    inputs: &Path,
+    outputs: &Path,
+    shared_store: &mut Option<PathBuf>,
+    installed: &mut crate::native_shared::InstalledNative,
+    rustc_args: &mut Vec<String>,
+) -> Result<Option<Vec<(String, PathBuf)>>, Box<dyn std::error::Error>> {
+    let Some(published) = shared_store.take() else {
+        return Ok(None);
+    };
+    let admitted = serde_json::from_reader(File::open(inputs.join("native-carriers.json"))?)?;
+    installed.store = None;
+    let prefix = outputs.join("cache/objects");
+    let destination = published.strip_prefix("/")?;
+    *shared_store = Some(prefix.join(destination));
+    rustc_args.push(format!(
+        "-Clink-arg={}{}",
+        crate::adapter::stable_link::ADMITTED_OBJECTS_ARGUMENT,
+        inputs.join("objects").display(),
+    ));
+    if cfg!(target_os = "macos") {
+        rustc_args.push(format!(
+            "-Clink-arg={}{}",
+            crate::adapter::stable_link::DEBUG_MAP_PREFIX_ARGUMENT,
+            prefix.display(),
+        ));
+    } else if cfg!(target_os = "linux") {
+        let linker = crate::adapter::development_linker()?;
+        let cc = installed
+            .tools
+            .first()
+            .ok_or("governed development link has no selected C driver")?;
+        rustc_args.extend([
+            format!("-Clinker={}", linker.display()),
+            "-Clinker-flavor=gcc".into(),
+            format!(
+                "-Clink-arg={}{}",
+                crate::adapter::stable_link::NATIVE_LINKER_ARGUMENT,
+                cc.display()
+            ),
+            format!(
+                "-Clink-arg={}{}",
+                crate::adapter::stable_link::STORE_ARGUMENT,
+                prefix.join(destination).display(),
+            ),
+        ]);
+    }
+    Ok(Some(admitted))
 }
 
 /// Encode the handoff into its file.
@@ -597,7 +694,7 @@ mod tests {
     /// Another valid graph selection of the same page refuses in both native placements under the original pin.
     #[test]
     fn native_handoff_refuses_a_replaced_named_plan_selection() -> Result<(), Box<dyn std::error::Error>> {
-        // Incan's plan_module_authority authored the two graph generations from the same positioned probe page.
+        // The two graph selections name the same positioned probe page.
         let selection_a = include_bytes!("../tests/fixtures/plan_module_selection/selection-a.crumb");
         let selection_b = include_bytes!("../tests/fixtures/plan_module_selection/selection-b.crumb");
         let positioned = include_bytes!("../tests/fixtures/plan_module_selection/70726f6265.incnmodule.positioned");

@@ -6,7 +6,7 @@ use incan_semantics_core::body_ir::{Block, Body, CallableTarget, Callee, Constan
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 use internal_models_native::namespace_nominal_records::FrameCarrierRead;
 
-use crate::lists::taking_iterator_locals;
+use crate::frame_storage_inputs::FrameStorageProjection;
 use crate::nominal_frames::closed_arguments;
 use crate::static_matches::pattern_locals;
 
@@ -16,6 +16,7 @@ pub(crate) enum CarrierRead<'a> {
     Argument(&'a IncanType),
     Iteration(Option<usize>),
     MatchBinding(usize),
+    StoredWalk(usize),
 }
 
 impl CarrierRead<'_> {
@@ -30,6 +31,7 @@ impl CarrierRead<'_> {
             Self::Argument(ty) => FrameCarrierRead::Argument(ty.clone()),
             Self::Iteration(item) => FrameCarrierRead::Iteration(item),
             Self::MatchBinding(local) => FrameCarrierRead::MatchBinding(local),
+            Self::StoredWalk(local) => FrameCarrierRead::StoredWalk(local),
         }
     }
 }
@@ -46,14 +48,15 @@ impl<'a> From<&'a FrameCarrierRead> for CarrierRead<'a> {
             FrameCarrierRead::Argument(ty) => Self::Argument(ty),
             FrameCarrierRead::Iteration(item) => Self::Iteration(*item),
             FrameCarrierRead::MatchBinding(local) => Self::MatchBinding(*local),
+            FrameCarrierRead::StoredWalk(local) => Self::StoredWalk(*local),
         }
     }
 }
 
 /// Capture carrier inputs without retaining a second statement tree.
-pub(crate) fn record_carrier_reads(body: &Body) -> Vec<FrameCarrierRead> {
+pub(crate) fn record_carrier_reads(body: &Body, taking: &[i64]) -> Vec<FrameCarrierRead> {
     let mut reads = Vec::new();
-    let _: Result<(), Infallible> = visit_carrier_reads(body, &mut |read| {
+    let _: Result<(), Infallible> = visit_block(&body.block, taking, &mut |read| {
         reads.push(read.record());
         Ok(())
     });
@@ -65,7 +68,7 @@ pub(crate) fn visit_carrier_reads<'a, E>(
     body: &'a Body,
     visit: &mut impl FnMut(CarrierRead<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
-    let taking = taking_iterator_locals(&body.block);
+    let taking = FrameStorageProjection::taking_slots(body);
     visit_block(&body.block, &taking, visit)
 }
 
@@ -101,6 +104,20 @@ fn visit_statement<'a, E>(
                     &call.type_args,
                     call.direct_call_id.is_none() && call.builtin.is_none(),
                 ))?;
+            }
+            if let Callee::Method(call) = callee
+                && call
+                    .canonical
+                    .as_ref()
+                    .is_some_and(crate::stored_members::is_stored_walk)
+                && let Some(Operand::Place(read)) = args.first().and_then(|argument| argument.as_one())
+                && let Some(local) = read.place.local_id()
+                && matches!(
+                    read.place.projection.as_slice(),
+                    [] | [incan_semantics_core::body_ir::PlaceElem::Deref]
+                )
+            {
+                visit(CarrierRead::StoredWalk(local.index()))?;
             }
             for argument in args {
                 if let Some(Operand::Constant(Constant::FrozenAggregate(ty, _))) = argument.as_one() {

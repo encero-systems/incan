@@ -1,10 +1,9 @@
 //! Iterate lists, text, and frozen collections.
 
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
-use incan_mir_plan_native::frozen_keys::key_is_indexed;
 use incan_mir_plan_native::{
-    BinaryOp, Constant, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
-    TerminatorKind, UnaryOp, assign as plan_assign, place as plan_place, tuple_element_type,
+    BinaryOp, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind,
+    SourceSpan, TerminatorKind, UnaryOp, assign as plan_assign, place as plan_place, tuple_element_type,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, Constant as SourceConstant, IterProtocol, Operand as SourceOperand, OwnershipFact,
@@ -12,25 +11,24 @@ use incan_semantics_core::body_ir::{
 };
 
 use crate::builtins::list_call;
-use crate::calls::instantiated_external_call;
+use crate::calls::{emit_instantiated_external, instantiated_external_call};
 use crate::checked_values::scalar_place;
 use crate::collections::{collection_arguments, is_owned_collection};
 use crate::element_borrows::{mutable_element_place, shared_iteration_place, shared_list_element};
 use crate::element_places::is_element_place;
 use crate::frame::{
-    Builder, drop_owned, exhaust_loop, external_call, forget_owned, literal, place_type, read_place, temporary,
-    value_type,
+    Builder, drop_owned, exhaust_loop, forget_owned, literal, place_type, read_place, temporary, value_type,
 };
 use crate::frozen_key_probes::{
-    borrow_dictionary_value, borrow_frozen_receiver, borrow_key_probe, contains_dictionary_key, needs_key_predicate,
+    FrozenDictionaryProbe, borrow_dictionary_value, borrow_frozen_receiver, borrow_key_probe, contains_dictionary_key,
+    frozen_dictionary_declaration, frozen_dictionary_text_key, needs_key_predicate,
 };
 use crate::frozen_plan::{frozen_collection_literal, frozen_read_type};
 use crate::generators::{generator_collect, generator_next, generator_shape};
-use crate::hashed_collections::iterable_call;
+use crate::hashed_collections::{CollectionPoll, iterable_call};
 use crate::layout_types::{collection_leaf, shared_receiver_type};
-use crate::list_methods::{
-    argument_value, call_destination, frozen_length, materialized_receiver, shared_receiver_place,
-};
+use crate::list_methods::frozen_length;
+use crate::list_methods::{argument_value, call_destination, materialized_receiver, shared_receiver_place};
 use crate::list_values::{collection_read_storage, list_base_place, list_borrow, owned_slice_element, value_operand};
 use crate::lists::{
     exclusive_reference, is_builtin_iteration, is_list, is_mutable_list_reference, list_element, list_shape,
@@ -107,15 +105,7 @@ pub fn initialize_text_iterator(
     let items = PlanType::List(ListLeaf::Str, 1);
     builder.locals[table_position(target.local)].ty = items.clone();
     let local = target.local;
-    external_call(
-        builder,
-        "incan_native_runtime::text_items",
-        vec![PlanType::StringRef],
-        items,
-        vec![reference],
-        target,
-        span,
-    );
+    crate::frame_runtime::FrameRuntimeCall::TextItems.emit(builder, vec![reference], target, span);
     builder.owned.push(local);
     let cursor = temporary(builder, PlanType::Int, span);
     builder.emit(plan_assign(
@@ -175,37 +165,26 @@ pub fn frozen_dictionary_element(
         return own_frozen_read(builder, raw, span);
     }
     let key = frozen_dictionary_key(builder, &elements[0], value, span)?;
-    frozen_dictionary_value(builder, receiver, elements, key, span)
+    frozen_dictionary_value(builder, receiver, key, span)
 }
 
 /// Convert only the selected stored value to its source read representation; other entries stay untouched.
 fn frozen_dictionary_value(
     builder: &mut Builder,
     receiver: Place,
-    elements: Vec<PlanType>,
-    probe: (Operand, PlanType, bool),
+    key: Operand,
     span: &SourceSpan,
 ) -> Result<Place, String> {
     let ty = place_type(&builder.locals, &receiver);
-    let (key, key_type, text) = probe;
-    let path = if text {
-        "incan_native_runtime::frozen_dict_str_get"
-    } else if key_is_indexed(&elements[0]) {
-        "incan_native_runtime::frozen_dict_indexed_get"
-    } else {
-        "incan_native_runtime::frozen_dict_get"
-    };
-    let value_type = elements[1].clone();
+    let declaration = frozen_dictionary_declaration(&ty, FrozenDictionaryProbe::Entry, span)
+        .ok_or("unsupported Body IR direct frozen dictionary entry")?;
+    let value_type = declaration.return_type.clone();
     let raw = temporary(builder, value_type.clone(), span);
-    instantiated_external_call(
+    emit_instantiated_external(
         builder,
-        path,
-        elements,
-        vec![ty, key_type],
-        value_type.clone(),
+        declaration,
         vec![read_place(receiver, false, span), key],
         raw.clone(),
-        span,
     )?;
     if snapshot_owns(&value_type) {
         builder.owned.push(raw.local);
@@ -238,16 +217,15 @@ fn frozen_dictionary_key(
     storage: &PlanType,
     value: &SourceOperand,
     span: &SourceSpan,
-) -> Result<(Operand, PlanType, bool), String> {
-    if matches!(storage, PlanType::StaticText | PlanType::FrozenStr) {
-        let key = borrow_str_operand(builder, value, span)?;
-        return Ok((key, PlanType::StrRef, true));
+) -> Result<Operand, String> {
+    if frozen_dictionary_text_key(storage) {
+        return borrow_str_operand(builder, value, span);
     }
     let key = value_operand(builder, value, span)?;
     if value_type(builder, &key)? != *storage {
         return Err("unsupported Body IR frozen dictionary key type".into());
     }
-    Ok((key, storage.clone(), false))
+    Ok(key)
 }
 
 /// Check frozen-key membership without reading or cloning any values.
@@ -286,29 +264,20 @@ pub fn frozen_dictionary_contains(
         }
         return Ok(());
     }
-    let (key, key_type, text) = frozen_dictionary_key(builder, &elements[0], value, span)?;
-    let path = if text {
-        "incan_native_runtime::frozen_dict_str_contains"
-    } else if key_is_indexed(&elements[0]) {
-        "incan_native_runtime::frozen_dict_indexed_contains"
-    } else {
-        "incan_native_runtime::frozen_dict_contains"
-    };
+    let key = frozen_dictionary_key(builder, &elements[0], value, span)?;
+    let declaration = frozen_dictionary_declaration(&ty, FrozenDictionaryProbe::Membership, span)
+        .ok_or("unsupported Body IR direct frozen dictionary membership")?;
     let (OperandKind::Copy(receiver) | OperandKind::Move(receiver)) = argument_value(builder, arguments, 0, span)?.kind
     else {
         return Err("invalid frozen dictionary receiver storage".into());
     };
     let receiver = collection_read_storage(builder, receiver, span)?;
     let output = call_destination(builder, destination, PlanType::Bool, span)?;
-    instantiated_external_call(
+    emit_instantiated_external(
         builder,
-        path,
-        elements.clone(),
-        vec![PlanType::FrozenCollection(name.clone(), elements.clone()), key_type],
-        PlanType::Bool,
+        declaration,
         vec![read_place(receiver, false, span), key],
         output.clone(),
-        span,
     )?;
     if negated {
         negate(builder, output, span);
@@ -343,6 +312,15 @@ pub fn frozen_list_snapshot_type(ty: &PlanType) -> Result<PlanType, String> {
 /// Materialize an ordered owned snapshot, converting static text and bytes to their owned representations.
 pub fn frozen_list_snapshot(builder: &mut Builder, value: Operand, span: &SourceSpan) -> Result<Place, String> {
     let ty = value_type(builder, &value)?;
+    let declaration = frozen_list_snapshot_declaration(ty, span)?;
+    let output = temporary(builder, declaration.return_type.clone(), span);
+    emit_instantiated_external(builder, declaration, vec![value], output.clone())?;
+    builder.owned.push(output.local);
+    Ok(output)
+}
+
+/// Declare the snapshot which converts a frozen iterable to the vector its consumers read.
+pub(crate) fn frozen_list_snapshot_declaration(ty: PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
     let snapshot = frozen_list_snapshot_type(&ty)?;
     let PlanType::FrozenCollection(name, elements) = &ty else {
         return Err("unsupported Body IR nonfrozen snapshot".into());
@@ -359,19 +337,13 @@ pub fn frozen_list_snapshot(builder: &mut Builder, value: Operand, span: &Source
         ("FrozenDict", false) => "incan_native_runtime::frozen_dict_keys",
         _ => "incan_native_runtime::frozen_list_items",
     };
-    let output = temporary(builder, snapshot.clone(), span);
-    instantiated_external_call(
-        builder,
-        path,
-        elements.clone(),
-        vec![ty.clone()],
-        snapshot,
-        vec![value],
-        output.clone(),
-        span,
-    )?;
-    builder.owned.push(output.local);
-    Ok(output)
+    Ok(ExternalFunction {
+        path: path.into(),
+        type_arguments: elements.clone(),
+        parameters: vec![ty],
+        return_type: snapshot,
+        span: span.clone(),
+    })
 }
 
 /// Snapshot frozen source items or consume an owned generator once before constructing the canonical set.
@@ -518,9 +490,7 @@ fn poll_cursor(
         iterable_call(
             builder,
             ty,
-            "length",
-            Vec::new(),
-            PlanType::Int,
+            CollectionPoll::Length,
             vec![reference],
             length.clone(),
             span,
@@ -592,9 +562,7 @@ fn bind_item(
     iterable_call(
         builder,
         ty,
-        "nth",
-        vec![PlanType::Int],
-        element,
+        CollectionPoll::Item(element),
         vec![item_reference, position],
         item.clone(),
         span,
@@ -636,26 +604,11 @@ fn bind_frozen_item(
     position: Operand,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let path = match collections::from_str(name) {
-        Some(CollectionTypeId::FrozenList) => "incan_native_runtime::frozen_list_item",
-        Some(CollectionTypeId::FrozenSet) => "incan_native_runtime::frozen_set_item",
-        Some(CollectionTypeId::FrozenDict) => "incan_native_runtime::frozen_dict_key",
-        _ => return Err("unsupported Body IR frozen loop kind".into()),
-    };
     let receiver = borrow_frozen_receiver(builder, receiver, span)?;
-    let receiver_type = value_type(builder, &receiver)?;
-    let reference = shared_receiver_type(element.clone())?;
+    let declaration = frozen_cursor_item_declaration(name, elements, &element, span)?;
+    let reference = declaration.return_type.clone();
     let item = temporary(builder, reference.clone(), span);
-    instantiated_external_call(
-        builder,
-        path,
-        elements.to_vec(),
-        vec![receiver_type, PlanType::Int],
-        reference.clone(),
-        vec![receiver, position],
-        item.clone(),
-        span,
-    )?;
+    emit_instantiated_external(builder, declaration, vec![receiver, position], item.clone())?;
     let target_type = place_type(&builder.locals, &target);
     drop_owned(builder, target.local, span);
     if target_type == reference {
@@ -690,6 +643,31 @@ fn bind_frozen_item(
     let output = read_place(owned, move_item, span);
     builder.emit(plan_assign(target, RvalueKind::Use(output), span));
     Ok(())
+}
+
+/// Declare the borrowed element or dictionary key returned by one immutable cursor read.
+pub(crate) fn frozen_cursor_item_declaration(
+    name: &str,
+    elements: &[PlanType],
+    element: &PlanType,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let path = match collections::from_str(name) {
+        Some(CollectionTypeId::FrozenList) => "incan_native_runtime::frozen_list_item",
+        Some(CollectionTypeId::FrozenSet) => "incan_native_runtime::frozen_set_item",
+        Some(CollectionTypeId::FrozenDict) => "incan_native_runtime::frozen_dict_key",
+        _ => return Err("unsupported Body IR frozen loop kind".into()),
+    };
+    Ok(ExternalFunction {
+        path: path.into(),
+        type_arguments: elements.to_vec(),
+        parameters: vec![
+            PlanType::FrozenCollectionRef(name.to_owned(), elements.to_vec()),
+            PlanType::Int,
+        ],
+        return_type: shared_receiver_type(element.clone())?,
+        span: span.clone(),
+    })
 }
 
 /// Bind a copy of a lent slice's element at the cursor, as a vector cursor's `nth` copies it.
@@ -727,7 +705,7 @@ fn slice_item(
 }
 
 /// Report whether a loop item is a shared reference to its model, source enum or text element.
-fn is_shared_item(item: &PlanType, element: &PlanType) -> bool {
+pub(crate) fn is_shared_item(item: &PlanType, element: &PlanType) -> bool {
     match (item, element) {
         (PlanType::ModelRef(owner, _), PlanType::Model(source, _)) => owner == source,
         (PlanType::EnumRef(owner, _), PlanType::Enum(source, _)) => owner == source,

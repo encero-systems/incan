@@ -2,9 +2,10 @@
 
 use crate::error::PlanError;
 use crate::identity::DriverIdentity;
-use crate::native_crates::native_roots;
+use crate::native_declarations::{DeclarationIndexes, DeclarationInputs};
 use crate::native_macro_reach::NativeMacroReach;
-use crate::plan::{CalleeKind, Carrier, Plan, PlanType, TerminatorKind};
+use crate::native_requirements::NativeRequirements;
+use crate::plan::{Carrier, Plan, PlanType};
 use crate::spans::Sources;
 use crate::{bodies, callees, declarations, types, union_debug, validation, value_enum_serde};
 use incan_driver::unit::{ToolchainAccess, UnitKind};
@@ -22,6 +23,7 @@ use std::sync::{Arc, Mutex};
 
 mod active_plan;
 mod callbacks;
+mod compilation_session;
 mod completed_codegen;
 mod development_allocator;
 mod external_verification;
@@ -39,6 +41,8 @@ mod rustc_queries;
 pub(crate) mod stable_link;
 
 pub(crate) use active_plan::PlanReader;
+pub(crate) use active_plan::checked_frames::{CheckedNativeCompilation, CheckedNativeInputs, CheckedNativeReceipt};
+pub(crate) use compilation_session::{CompilationSession, NativePlacement};
 pub(crate) use external_verification::VerifiedExternals;
 pub(crate) use late_hir::active as mixed_active;
 pub(crate) use late_hir::is_incan as mixed_incan_definition;
@@ -111,208 +115,80 @@ struct Callbacks {
     partition: bool,
     /// Record-backed definitions and tracked inputs transferred to the compiler thread at session creation.
     reader: Option<Arc<PlanReader>>,
+    /// Requirements selected before entering the compiler, shared by AST and metadata readers.
+    requirements: Arc<NativeRequirements>,
+    /// Optional refined Plan rows, published only once rustc analysis succeeds.
+    plan_report: Option<Result<crate::native_plan_report::PlanReport, String>>,
     external_verification: external_verification::VerifiedExternals,
     /// Select native macros after the synthetic root's exact extern declarations exist, before expansion.
     macro_selection: Option<MacroSelection>,
     deferred: Option<NativeMacroReach>,
+    native_trace: Option<NativeTrace>,
+}
+
+/// Keep the request's trace identity through rustc's process-placement decision.
+struct NativeTrace {
+    output: PathBuf,
+    span: tracing::Span,
 }
 
 /// Candidate bindings and the compiler identity from the same native invocation that will use them.
 struct MacroSelection {
+    retire: bool,
     externs: Vec<(String, PathBuf)>,
     search: Vec<PathBuf>,
     sysroot: PathBuf,
     host: String,
 }
 
-/// Compile a plan supplied directly by an Incan caller function into a native binary.
-///
-/// The caller supplies the exact toolchain/library identity already verified before checking. External crates are
-/// explicit rlib paths; their metadata resolves canonical callees. No generated Rust source or ambient unstable grant
-/// is used: the unstable features and toolchain libraries a unit uses are the ones its description declares (`access`).
-/// `INCAN_DIRECT_VALIDATION_REPORT` optionally records each function's first preflight refusal before normal
-/// validation. A library supplies its already checked public facades as compact aliases of canonical native items,
-/// without retaining its frontend manifest. Development executables retain debug information for edit-time
-/// diagnostics; release executables omit it, while libraries retain metadata for their downstream consumers.
-/// A development store derives shared carriers from those same native identities and records loader witnesses;
-/// ordinary builds and release compilation do not select that policy.
-/// `overflow_checks` is the unit profile's integer overflow policy, the one the lowering already applied to the plan;
-/// rustc applies the same policy to the arithmetic it compiles from Rust crates, such as inlined standard library code.
-pub fn compile(
-    plan: Arc<Plan>,
-    crate_name: &str,
-    output: &Path,
-    identity: &DriverIdentity,
-    externs: &[(String, PathBuf)],
-    dependency_search_paths: &[PathBuf],
-    rustc_args: &[String],
-    access: &ToolchainAccess,
-    shared_store: Option<&Path>,
-    installed: &crate::native_shared::InstalledNative,
-    kind: UnitKind,
-    overflow_checks: bool,
-    library_facades: Arc<Vec<crate::library_exports::LibraryFacade>>,
-    plan_record_report: Option<&Path>,
+/// Run the existing positioned preflight through the common native session while its fixture remains available.
+pub(crate) fn compile_positioned_fixture(
+    plan: Plan,
+    requirements: NativeRequirements,
+    session: CompilationSession<'_>,
     compact_definitions: Vec<incan_mir_plan_native::AdmittedDefinition>,
-    previous_link_locator: Option<&Path>,
-    captured_sources: Option<PathBuf>,
-    captured_texts: BTreeMap<String, String>,
-    contained: bool,
-    admitted_carriers: Option<Vec<(String, PathBuf)>>,
-    admitted_objects: Option<&Path>,
+    placement: NativePlacement<'_>,
 ) -> Result<Option<NativeMacroReach>, DriverError> {
     ensure_no_active_plan()?;
     let mut timing = crate::native_timing::Timing::requested();
     force_plan_failure_once()?;
-    let features = declared_features(access)?;
+    let features = declared_features(session.access)?;
 
     // ---- Validated source plan ----
-    validate_compile_plan(&plan, kind, crate_name)?;
+    let indexes = DeclarationIndexes::new(&plan.functions, &plan.externals);
+    let kind = session.kind;
+    let report = session.plan_record_report;
+    validate_compile_plan(&plan, &indexes, kind, session.crate_name)?;
     timing.mark("validated_plan");
 
-    // ---- Optional shared native dependencies ----
-    let mut compilation = COMPILATION.lock().map_err(|_| DriverError::State)?;
-    if shared_store.is_some() && kind == UnitKind::Library {
-        return Err(DriverError::Invocation(
-            "shared native linking requires a development executable".into(),
-        ));
-    }
-    let shared = match shared_store {
-        Some(_) if contained => admitted_carriers
-            .ok_or_else(|| DriverError::Invocation("governed development compile has no selected carriers".into()))?,
-        Some(store) => {
-            let mut roots = native_roots(&plan);
-            if kind == UnitKind::Test {
-                roots.insert("test");
-            }
-            let selection = NativeMacroReach::select(
-                externs
-                    .iter()
-                    .filter(|(name, _)| roots.contains(name.as_str()))
-                    .map(|(_, path)| path.clone()),
-                externs,
-                dependency_search_paths,
-                &identity.sysroot,
-                &identity.target,
-            )
-            .map_err(DriverError::Invocation)?;
-            let needs_macro_host = !selection.macros.is_empty();
-            if needs_macro_host {
-                // Carrier production itself enters rustc. First obtain the whole unit's native selection without it.
-                Vec::new()
-            } else {
-                crate::native_shared::libraries(roots, externs, dependency_search_paths, identity, store, installed)?
-            }
-        }
-        None => Vec::new(),
-    };
-    timing.mark("shared_dependencies");
-
-    // ---- Fresh rustc session and planned MIR ----
-    let _capture = crate::spans::captured_source_scope(
-        captured_sources,
-        captured_texts,
-        crate::spans::CapturedSourceNames::Files,
-    )
-    .map_err(DriverError::Invocation)?;
-    let mut reader = PlanReader::for_unit(plan, plan_record_report, compact_definitions, kind == UnitKind::Program)
-        .map_err(DriverError::Invocation)?;
-    reader.write_fingerprint_report()?;
-    *FAILURE.lock().map_err(|_| DriverError::State)? = None;
-    let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
-    let mut args = compilation_arguments(
-        crate_name,
-        output,
-        identity,
-        kind,
-        overflow_checks,
-        &all,
-        "2024",
-        SYNTHETIC_SOURCE_NAME,
-    );
-    let search = crate::native_search::dependencies(&all, dependency_search_paths);
-    let links_sysroot = access.links_sysroot() && kind != UnitKind::Library;
-    append_native_linkage(&mut args, &shared, identity, shared_store, links_sysroot)?;
-
-    args.extend_from_slice(rustc_args);
-    let private = match plan_record_report {
-        Some(report)
-            if NATIVE_INCREMENTAL_QUALIFIED
-                && kind == UnitKind::Program
-                && overflow_checks
-                && reader.has_record_inputs() =>
-        {
-            native_incremental(
-                &mut args,
-                crate_name,
-                &identity.toolchain,
-                &identity.target,
-                report,
-                &all,
-            )?
-        }
-        _ => None,
-    };
-    if private.as_ref().is_some_and(|private| private.session.is_some()) {
-        reader.issue_query_inputs().map_err(DriverError::Invocation)?;
-    }
-    let stores_objects =
-        shared_store.is_some() && (identity.target.ends_with("-apple-darwin") || admitted_objects.is_some());
-    let mut completed = native_object_products::LinkCapture::issue(
-        private.as_ref().zip(shared_store).filter(|_| stores_objects),
-        &mut args,
-        previous_link_locator,
-        admitted_objects,
-    );
-    timing.mark("native_arguments");
-    let mut callbacks = Callbacks {
-        features,
-        library_facades,
-        search,
-        shared: shared.iter().map(|(name, _)| name.clone()).collect(),
-        development: shared_store.is_some(),
-        loaded: Vec::new(),
-        timing,
-        rustc_started: std::time::Instant::now(),
-        codegen_started: None,
-        completed_objects: completed.as_mut().and_then(|capture| capture.backend_input()),
-        partition: kind == UnitKind::Program,
-        reader: Some(Arc::new(reader)),
-        external_verification: std::mem::take(&mut *compilation),
-        macro_selection: (!contained).then(|| MacroSelection {
-            externs: all,
-            search: dependency_search_paths.to_vec(),
-            sysroot: identity.sysroot.clone(),
-            host: identity.target.clone(),
-        }),
-        deferred: None,
-    };
-    let compiled = run_plan_compiler(&args, &mut callbacks);
-    *compilation = std::mem::take(&mut callbacks.external_verification);
-    compiled?;
-    if let Some(reach) = callbacks.deferred {
-        return Ok(Some(reach));
-    }
-
-    // ---- Completed loader witnesses ----
-    if let Some(held) = &private {
-        // A development link on Darwin has already stored every unit object by its content.
-        held.publish(output, stores_objects)?;
-    }
-    if let Some(store) = shared_store {
-        publish_loader_witness(output, &callbacks, &shared, store, installed, identity)?;
-    }
-    if let Some(capture) = completed {
-        capture.store_result(output);
-    }
-    callbacks.timing.mark("loader_witness");
-    Ok(None)
+    session.compile(requirements, features, timing, placement, |injected_bodies| {
+        PlanReader::for_unit(
+            plan,
+            indexes,
+            injected_bodies,
+            report,
+            compact_definitions,
+            kind == UnitKind::Program,
+        )
+        .map_err(DriverError::Invocation)
+    })
 }
 
 /// Admit the plan and the crate name before acquiring native compilation state.
-fn validate_compile_plan(plan: &Plan, kind: UnitKind, crate_name: &str) -> Result<(), DriverError> {
-    write_validation_report(plan, kind)?;
-    validation::validate(plan, kind != UnitKind::Program)?;
+fn validate_compile_plan(
+    plan: &Plan,
+    indexes: &DeclarationIndexes,
+    kind: UnitKind,
+    crate_name: &str,
+) -> Result<(), DriverError> {
+    let declarations = DeclarationInputs::from_plan(plan, indexes);
+    write_validation_report(&declarations, &plan.functions, kind)?;
+    validation::validate(&declarations, &plan.functions, kind != UnitKind::Program)?;
+    validate_crate_name(crate_name)
+}
+
+/// Check the crate spelling before it becomes part of rustc arguments or native artifact names.
+fn validate_crate_name(crate_name: &str) -> Result<(), DriverError> {
     if crate_name.is_empty() || !crate_name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
         return Err(DriverError::Invocation("crate name must be a Rust identifier".into()));
     }
@@ -340,10 +216,14 @@ fn publish_loader_witness(
 }
 
 /// Keep the optional first-refusal report ahead of the normal validation result.
-fn write_validation_report(plan: &Plan, kind: UnitKind) -> Result<(), DriverError> {
+fn write_validation_report(
+    declarations: &DeclarationInputs<'_>,
+    bodies: &[incan_mir_plan_native::FunctionSlot],
+    kind: UnitKind,
+) -> Result<(), DriverError> {
     if let Some(path) = incan_driver::invocation_inputs::setting("INCAN_DIRECT_VALIDATION_REPORT") {
         let mut report = String::new();
-        for refusal in validation::refusals(plan, kind != UnitKind::Program) {
+        for refusal in validation::refusals(declarations, bodies, kind != UnitKind::Program) {
             report.push_str(&refusal.to_string().replace('\n', " "));
             report.push('\n');
         }
@@ -743,6 +623,10 @@ pub(crate) fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIde
 }
 
 #[cfg(test)]
+#[path = "adapter/fixture_prelude.rs"]
+mod fixture_prelude;
+
+#[cfg(test)]
 mod tests {
     use super::{
         PrivateOutput, UnitKind, debuginfo, incremental_session, native_incremental, optimization_level,
@@ -750,16 +634,16 @@ mod tests {
     };
     use std::path::{Path, PathBuf};
 
-    const CALLABLE_LENDING_SOURCE: &str = r#"def twice(callback: (int) -> bool) -> bool:
+    const CALLABLE_LENDING_SOURCE: &str = r#"def twice(callback: Callable[(int) -> bool]) -> bool:
     if callback(3):
         return callback(5)
     return false
 
-pub def forward(callback: (int) -> bool) -> bool:
+pub def forward(callback: Callable[(int) -> bool]) -> bool:
     return twice(callback)
 
 pub def read(value: Borrowed[int]) -> bool:
-    show: (int) -> bool = (item) => value < item
+    show: Callable[(int) -> bool] = (item) => value < item
     if show(1):
         return true
     return twice(show)
@@ -772,12 +656,12 @@ class Cart:
 pub def add_twice(mut cart: Cart) -> None:
     """Call the same writable closure twice."""
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(item)
+    add: Callable[(str) -> None] = (item) => items.append(item)
     add("plum")
     add("fig")
     println(cart.items)
 
-def call_twice(callback: (str) -> None) -> None:
+def call_twice(callback: Callable[(str) -> None]) -> None:
     """Invoke the callback twice without retaining it."""
     callback("plum")
     callback("fig")
@@ -785,7 +669,7 @@ def call_twice(callback: (str) -> None) -> None:
 pub def forward_twice(mut cart: Cart) -> None:
     """Observe the list after the forwarded writable callable's final use."""
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(item)
+    add: Callable[(str) -> None] = (item) => items.append(item)
     call_twice(add)
     call_twice(add)
     println(cart.items)
@@ -793,12 +677,12 @@ pub def forward_twice(mut cart: Cart) -> None:
 pub def forward_in_one_arm(mut cart: Cart, flag: bool) -> None:
     """Read the owner after forwarding on one continuing arm."""
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(item)
+    add: Callable[(str) -> None] = (item) => items.append(item)
     if flag:
         call_twice(add)
         println(cart.items)
 
-def make_transform() -> (str) -> str:
+def make_transform() -> Callable[(str) -> str]:
     """Return a callable whose environment the caller owns."""
     suffix = 1
     return (item) => f"{item}-{suffix}"
@@ -815,7 +699,7 @@ pub def mixed_direct(mut cart: Cart, flag: bool) -> None:
     if flag:
         transform = make_transform()
         mut items = cart.items
-        add: (str) -> None = (item) => items.append(transform(item))
+        add: Callable[(str) -> None] = (item) => items.append(transform(item))
         add("plum")
         println(cart.items)
         after_mixed_capture()
@@ -824,7 +708,7 @@ pub def mixed_direct(mut cart: Cart, flag: bool) -> None:
 pub def mixed_forwarded(mut cart: Cart, flag: bool) -> None:
     transform = make_transform()
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(transform(item))
+    add: Callable[(str) -> None] = (item) => items.append(transform(item))
     if flag:
         call_twice(add)
         println(cart.items)
@@ -833,21 +717,21 @@ pub def mixed_forwarded(mut cart: Cart, flag: bool) -> None:
 pub def mixed_repeated(mut cart: Cart, count: int) -> None:
     transform = make_transform()
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(transform(item))
+    add: Callable[(str) -> None] = (item) => items.append(transform(item))
     for _iteration in range(count):
         call_twice(add)
     add("final")
     println(cart.items)
     after_mixed_capture()
 
-def admit_update(callback: (str) -> None) -> bool:
+def admit_update(callback: Callable[(str) -> None]) -> bool:
     callback("guard")
     return true
 
 pub def mixed_guard(mut cart: Cart, flag: bool) -> None:
     transform = make_transform()
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(transform(item))
+    add: Callable[(str) -> None] = (item) => items.append(transform(item))
     match flag:
         true if admit_update(add) => println(cart.items)
         _ => println(cart.items)
@@ -855,7 +739,7 @@ pub def mixed_guard(mut cart: Cart, flag: bool) -> None:
 
 pub def owned(limit: int) -> bool:
     """Call an erased closure that captures an owned scalar."""
-    permits: (int) -> bool = (item) => limit < item
+    permits: Callable[(int) -> bool] = (item) => limit < item
     return permits(5)
 "#;
 
@@ -879,6 +763,7 @@ pub def owned(limit: int) -> bool:
         let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
+        checker.set_loaves(super::fixture_prelude::selected()?);
         checker
             .check_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
@@ -922,7 +807,25 @@ pub def owned(limit: int) -> bool:
                 .any(|external| external.path == "incan_native_runtime::append_list"),
             "missing the native list append"
         );
-        build_callable_fixture(project)
+        let output = std::process::Command::new(native_fixture_oven()?)
+            .current_dir(project)
+            .arg("build")
+            .arg(&file)
+            .args(["--profile", "release"])
+            .output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "could not build callable fixture: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+        assert!(
+            project
+                .join("target/incan/loaves/callable_lending/release/libcallable_lending.rlib")
+                .is_file()
+        );
+        Ok(())
     }
 
     /// Identify the caller's owned payload and its copied view in the writable environment constructor.
@@ -1116,29 +1019,38 @@ pub def owned(limit: int) -> bool:
         Ok(())
     }
 
-    /// Compile the fixture through Oven so the selected native macro reach is settled before publication.
-    fn build_callable_fixture(project: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    /// Find the toolchain home of this test independently of its Oven executable.
+    pub(super) fn native_fixture_home() -> Result<PathBuf, Box<dyn std::error::Error>> {
         let selected_path = |variable| {
             std::env::var_os(variable)
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from)
         };
-        let oven = if let Some(engine) = selected_path("OVEN_ENGINE_BINARY") {
-            engine.with_file_name("oven")
-        } else {
-            let home = selected_path("INCAN_HOME")
-                .or_else(|| {
-                    ["HOME", "USERPROFILE"]
-                        .into_iter()
-                        .find_map(selected_path)
-                        .map(|home| home.join(".incan"))
-                })
-                .ok_or("no Incan home for the callable fixture")?;
-            home.join("bin").join("oven")
-        };
+        selected_path("INCAN_HOME")
+            .or_else(|| {
+                ["HOME", "USERPROFILE"]
+                    .into_iter()
+                    .find_map(selected_path)
+                    .map(|home| home.join(".incan"))
+            })
+            .ok_or_else(|| "no Incan home for the callable fixture".into())
+    }
+
+    /// Find the Oven entry that owns the test's selected installed generation.
+    pub(super) fn native_fixture_oven() -> Result<PathBuf, Box<dyn std::error::Error>> {
+        if let Some(engine) = std::env::var_os("OVEN_ENGINE_BINARY").filter(|path| !path.is_empty()) {
+            return Ok(PathBuf::from(engine).with_file_name("oven"));
+        }
+        Ok(native_fixture_home()?.join("bin/oven"))
+    }
+
+    /// Use the ordinary unit description to admit derives and runtime libraries for the fixture.
+    pub(super) fn describe_native_fixture(source: &Path, profile: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let oven = native_fixture_oven()?;
         let output = std::process::Command::new(&oven)
-            .current_dir(project)
-            .args(["build", "--profile", "release"])
+            .arg("describe-unit")
+            .arg(source)
+            .args(["--unattended", "--profile", profile])
             .output()
             .map_err(|error| format!("cannot run {} for the callable fixture: {error}", oven.display()))?;
         if !output.status.success() {
@@ -1148,13 +1060,7 @@ pub def owned(limit: int) -> bool:
             )
             .into());
         }
-        let library = project.join("target/incan/loaves/callable_lending/release/libcallable_lending.rlib");
-        assert!(
-            library.is_file(),
-            "missing callable fixture library at {}",
-            library.display()
-        );
-        Ok(())
+        Ok(output.stdout)
     }
 
     /// Check the actual native carriers and captures before compiling the fixture.
@@ -1167,7 +1073,7 @@ pub def owned(limit: int) -> bool:
             .find(|function| function.name == "twice")
             .ok_or("missing call-only helper")?;
         assert!(
-            matches!(helper.parameters.as_slice(), [parameter] if matches!(parameter.ty, PlanType::ExclusiveClosure(_)))
+            matches!(helper.parameters.as_slice(), [parameter] if matches!(parameter.ty, PlanType::LendingClosure(_)))
         );
         for owner in ["read", "forward"] {
             let constructor_prefix = format!("__incan_borrowed_callable_{owner}_");
@@ -1189,7 +1095,7 @@ pub def owned(limit: int) -> bool:
                     format!("missing {owner} lending envelope among {names:?}")
                 })?;
             assert!(
-                matches!(envelope.return_type, PlanType::ExclusiveClosure(_)),
+                matches!(envelope.return_type, PlanType::LendingClosure(_)),
                 "{} has lending carrier {:?}",
                 envelope.name,
                 envelope.return_type
@@ -1198,7 +1104,10 @@ pub def owned(limit: int) -> bool:
                 return Err(format!("{} has {} captures", envelope.name, envelope.parameters.len()).into());
             };
             assert!(
-                matches!(capture.ty, PlanType::ClosureRef(_) | PlanType::BorrowingClosureRef(_)),
+                match owner {
+                    "forward" => matches!(capture.ty, PlanType::ClosureRef(_)),
+                    _ => matches!(capture.ty, PlanType::BorrowingClosureRef(_)),
+                },
                 "{} capture is {:?}",
                 envelope.name,
                 capture.ty

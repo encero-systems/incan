@@ -465,6 +465,7 @@ const IMPORTED_OWNER_CASES: &[SourceMutRow<CanonicalSymbolId, String>] = &[
                 &[],
                 &mut BTreeMap::new(),
                 &RecordedLayouts::default(),
+                None,
             )?;
             assert_eq!(
                 retained

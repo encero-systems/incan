@@ -35,7 +35,9 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 
 mod callable_crumb;
 mod callable_products;
+pub(crate) mod checked_declaration_archive;
 pub(crate) mod checked_program;
+pub(crate) mod checked_unit_spool;
 mod declaration_validation;
 pub(crate) mod decoded_pages;
 mod graph_body_output;
@@ -43,9 +45,13 @@ mod graph_body_pages;
 mod graph_scope_access;
 mod namespace_admission;
 mod namespace_crumb;
+mod namespace_executable;
 mod namespace_layout_pages;
+mod namespace_lease;
 pub(crate) mod namespace_pages;
 mod namespace_preparation;
+mod native_checked_ranges;
+mod native_loaf_receipt;
 mod runtime_plan_records;
 mod unit_compilation;
 
@@ -57,6 +63,12 @@ use declaration_validation::{validate_module_declarations, validate_retained_sto
 use graph_body_pages::read_graph_body_records;
 use runtime_plan_records::{RuntimeCompletion, RuntimePlanRecords, same_requirements};
 use unit_compilation::compile_unit;
+#[cfg(test)]
+pub(crate) use unit_compilation::prepare_fixture_native;
+pub(crate) use unit_compilation::{
+    CheckedWorker, POSITIONED_NATIVE_HANDOFF, compile_native_handoff, compile_positioned_handoff,
+    is_checked_native_handoff,
+};
 
 /// Environment variable naming the file where the census receives every refusal of one compilation, one per line.
 ///
@@ -812,7 +824,14 @@ fn lower_compilation_plan(
             && let UnitAttempt::NeedsRuntime(preserved, requirements) = planning
         {
             program.dependencies.loaves = loaves;
-            planning = runtime_records.complete_matches(program, preserved, requirements, prepared, &completion)?;
+            planning = runtime_records.complete_matches(
+                program,
+                preserved,
+                requirements,
+                prepared,
+                &completion,
+                admissions,
+            )?;
             timing.mark("recorded_runtime_plan_finished");
         }
         match planning {
@@ -840,7 +859,8 @@ fn lower_compilation_plan(
                     .finish(&tests, linked_static_exports, published_unions)
                     .map_err(|error| {
                         receipt.deterministic();
-                        checked_program::executable_diagnostics::lowering_refusal(error, program, loaves)
+                        checked_program::executable_diagnostics::LoweringDiagnostics::from_program(program, loaves)
+                            .render(error)
                     })?;
                 if let Some(plan) = plan {
                     return Ok(plan);
@@ -889,7 +909,7 @@ fn plan_lowering_attempt(
                 package_versions: &program.dependencies.package_versions,
                 dependency_diagnostics: &program.dependencies.diagnostics,
             };
-            resume_selected_runtime_plan(preserved, &inputs)
+            resume_selected_runtime_plan(preserved, &inputs, admissions)
         }
         None => {
             let entry = program.entry.try_into()?;
@@ -917,7 +937,9 @@ fn plan_lowering_attempt(
     };
     planned.map_err(|error| {
         request.receipt.deterministic();
-        checked_program::executable_diagnostics::lowering_refusal(error, program, request.loaves).into()
+        checked_program::executable_diagnostics::LoweringDiagnostics::from_program(program, request.loaves)
+            .render(error)
+            .into()
     })
 }
 

@@ -194,10 +194,11 @@ impl Adoption {
                 .find(|&slot| tcx.def_kind(slot) == DefKind::AssocFn && tcx.item_name(slot).as_str() == method.name)
                 .ok_or_else(|| format!("Rust trait has no resolved method `{}`", method.name))?;
             let function = plan
+                .declarations_for(plan)
                 .function(&method.function)
                 .ok_or_else(|| format!("Rust trait method `{}` has no checked Incan body", method.name))?;
             let span = sources.span(&function.span).map_err(|error| error.to_string())?;
-            let mutable = crate::native_trait_bridges::receiver_access(function, model, owner)
+            let mutable = crate::native_trait_bridges::receiver_access(&function, model, owner)
                 .map_err(|error| error.to_string())?;
             if !closed_carrier(&function.return_type)
                 || !function
@@ -301,6 +302,7 @@ impl Method {
         let root = hir::ItemLocalId::ZERO;
         let plan = super::active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
         let function = plan
+            .declarations_for(&plan)
             .function(&self.function)
             .unwrap_or_else(|| tcx.dcx().fatal("the Rust trait slot has no checked Incan body"));
         let receiver = self.receiver(&mut owner, implementation);
@@ -337,7 +339,7 @@ impl Method {
             header: super::late_hir::safe_fn_header(),
             span,
         };
-        let params = owner.parameters(function, true);
+        let params = owner.parameters(&function, true);
         let value = owner.diverge(root);
         let body = tcx.arena.alloc(hir::Body { params, value });
         owner.bodies.insert(value.hir_id.local_id, body);
@@ -354,10 +356,23 @@ impl Method {
         });
         owner.nodes[root].node = hir::Node::ImplItem(item);
         let fingerprint = plan
-            .function_input(&function.name)
-            .map(|input| input.fingerprint().to_owned())
-            .map_or_else(|| incan_semantics_core::semantic_digest::semantic_digest(function), Ok)
-            .unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
+            .function_input(function.name)
+            .map_or_else(
+                || {
+                    let (position, _) = plan.query_owner(function.name).ok_or("missing adopted method owner")?;
+                    if let Some(input) = plan.checked_body_input(position, function.name)? {
+                        return Ok(input);
+                    }
+                    let positioned = plan
+                        .preflight_products()
+                        .get(position)
+                        .ok_or("missing positioned adopted method")?;
+                    incan_semantics_core::semantic_digest::semantic_digest(&**positioned)
+                        .map_err(|error| error.to_string())
+                },
+                |input| Ok(input.fingerprint().to_owned()),
+            )
+            .unwrap_or_else(|error| tcx.dcx().fatal(error));
         owner.finish_tracked(fingerprint.as_str())
     }
 
