@@ -211,8 +211,16 @@ def parameters(callable: JsonValue) -> Result[str, str]:
         if flag(parameter.get("has_default")):
             default = " = ..."
         name = text_or(parameter.get("name"), "")
-        spelled.append(f"{prefix}{name}: {type_name(field(parameter, "ty"))?}{default}")
+        spelled.append(f"{prefix}{name}: {parameter_type(parameter)?}{default}")
     return Ok(", ".join(spelled))
+
+
+def parameter_type(parameter: JsonValue) -> Result[str, str]:
+    """A parameter's type as its author spelled it when that spelling names a type alias, otherwise its checked type."""
+    authored = text_or(parameter.get("surface_type_name"), "")
+    if authored != "":
+        return Ok(authored)
+    return type_name(field(parameter, "ty"))
 
 
 def stored_callable_type(reference: JsonValue) -> Result[bool, str]:
