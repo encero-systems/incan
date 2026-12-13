@@ -16,6 +16,17 @@ A typed error returned when a provider operation is refused before execution.
 
 `Restriction(capability, **scope)` constructs a limit for a runtime dispatch boundary such as [`spawn`](async.md). The first argument names a declared capability. The optional named arguments must match declared scope dimensions and types. A limit intersects the authority already active at the boundary, including in observe and permissive modes. A spawned task inherits its parent's limits.
 
+## `capabilities.restrict`
+
+```incan
+from std.runtime import capabilities, host
+
+with capabilities.restrict(host.env.read, key="APP_MODE"):
+    read_settings()
+```
+
+The `with` suite accepts the same capability and scope arguments as `Restriction`. It intersects the active authority in observe, governed, and permissive modes. The limit persists across `await` and ends whenever control leaves the suite. A task spawned inside the suite inherits the limit for its lifetime, even if it runs after the suite has exited.
+
 ## `random_bytes`
 
 `random_bytes(count: u16) -> Result[bytes, CapabilityDenied]` produces exactly `count` bytes from the system random source. It checks `host.random` before drawing bytes. The maximum accepted count is 65,535.

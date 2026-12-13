@@ -12,6 +12,11 @@ pub(super) fn reaches_join(body: &[ast::Spanned<ast::Statement>]) -> bool {
     for statement in body {
         match &statement.node {
             ast::Statement::Return(_) | ast::Statement::Break(_) | ast::Statement::Continue => return false,
+            ast::Statement::If(suite) if suite.with_context => {
+                if !reaches_join(&suite.then_body) {
+                    return false;
+                }
+            }
             ast::Statement::If(branch) => {
                 let reaches = reaches_join(&branch.then_body)
                     || branch.elif_branches.iter().any(|(_, body)| reaches_join(body))
