@@ -176,6 +176,7 @@ impl<'a> Sources<'a> {
     }
 
     /// Map a character column into its source line's byte offset, refusing out-of-range coordinates.
+    /// The origin of an empty file is its EOF and maps to a zero-width span in that file.
     /// Published package identities have no source file; preserve that absence with a dummy span instead of loading
     /// a canonical identity as a path or attributing the declaration to the consumer.
     /// Lookups borrow the shared filename; only a new cache entry or an owned refusal copies its text.
@@ -200,7 +201,13 @@ impl<'a> Sources<'a> {
         // rustc's line table, computed once per file, locates the line; rescanning the text before it for every
         // span made span construction quadratic in the file's length.
         let starts = source.lines();
-        let offset = starts.get(line).ok_or_else(invalid)?.to_usize();
+        let Some(offset) = starts.get(line).map(Pos::to_usize) else {
+            if text.is_empty() && line == 0 && column == 0 {
+                let origin = source.start_pos;
+                return Ok(Span::new(origin, origin, SyntaxContext::root(), None));
+            }
+            return Err(invalid());
+        };
         let end = starts.get(line + 1).map_or(text.len(), Pos::to_usize);
         let text = text.get(offset..end).ok_or_else(invalid)?;
         let (within, character) = text.char_indices().nth(column).ok_or_else(invalid)?;
