@@ -1,0 +1,32 @@
+# behavior: a type token held in a local is read more than once, collected and passed on, and a `Type[T]` parameter infers `T` from a primitive or model token, written or explicit (#1033; RFC 107)
+# expect-stdout:
+#   bool
+#   bool
+#   2
+#   int
+#   Schema
+#   bool
+#   int
+
+model Schema:
+    name: str
+
+
+def describe[T](token: Type[T]) -> str:
+    return T.__class_name__()
+
+
+def flag_name(token: Type[bool]) -> str:
+    return "bool"
+
+
+def main() -> None:
+    held: Type[bool] = bool
+    println(flag_name(held))
+    println(flag_name(held))
+    tokens: list[Type[bool]] = [held, held]
+    println(len(tokens))
+    println(describe(int))
+    println(describe(Schema))
+    println(describe(held))
+    println(describe[int](int))
