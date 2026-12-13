@@ -915,7 +915,7 @@ impl TypeChecker {
         let (library, rest) = self.loaf_module(module_path)?;
         let manifest = self.loaves.manifest(&library)?;
         let public_path = std::iter::once(manifest.name.clone())
-            .chain(rest)
+            .chain(rest.iter().cloned())
             .chain(std::iter::once(item_name.to_string()))
             .collect::<Vec<_>>();
         manifest
@@ -923,26 +923,11 @@ impl TypeChecker {
             .identity_graph
             .canonical_for_public_path(&public_path)
             .or_else(|| {
-                let [_, module @ .., name] = public_path.as_slice() else {
-                    return None;
-                };
                 manifest
                     .contract_metadata
                     .provider
-                    .capability_declarations
-                    .iter()
-                    .find_map(|declaration| {
-                        let identity = &declaration.identity;
-                        let incan_semantics_core::SymbolOrigin::Package { library, module_path } = &identity.origin
-                        else {
-                            return None;
-                        };
-                        let published = module_path
-                            .strip_prefix(&[incan_lang::lang::stdlib::STDLIB_ROOT.to_owned()])
-                            .unwrap_or(module_path);
-                        (library == &manifest.name && published == module && &identity.declaration_name == name)
-                            .then(|| identity.clone())
-                    })
+                    .module_capability(&manifest.name, &rest, item_name)
+                    .map(|declaration| declaration.identity.clone())
             })
     }
 }

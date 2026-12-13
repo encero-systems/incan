@@ -7,6 +7,8 @@ use super::{
     checked_api_modules_for_public_namespace, checked_api_public_module_paths, checked_api_public_namespace,
     partial_export_from_api, resolved_type_from_manifest_type_ref,
 };
+use crate::symbols::CapabilityInfo;
+use incan_semantics_core::authority::ScopeValueKind;
 
 impl TypeChecker {
     /// Return the public source spelling for one checked API declaration.
@@ -66,6 +68,7 @@ impl TypeChecker {
             .map(|member| member.name)
             .chain(namespace.child_modules)
             .collect::<Vec<_>>();
+        names.extend(Self::module_capability_names(manifest, module_path));
         names.sort();
         names.dedup();
         names
@@ -97,7 +100,7 @@ impl TypeChecker {
             })
             .collect::<Vec<_>>();
         if matches.is_empty() {
-            return Ok(None);
+            return Ok(Self::public_capability_member(manifest, module_path, member));
         }
 
         let source_modules = matches
@@ -194,6 +197,55 @@ impl TypeChecker {
             type_alias,
             partial_projection,
         }))
+    }
+
+    /// List public capability names for the same module that a qualified capability reference uses.
+    pub(super) fn module_capability_names<'a>(
+        manifest: &'a LibraryManifest,
+        module: &'a [String],
+    ) -> impl Iterator<Item = String> + 'a {
+        manifest
+            .contract_metadata
+            .provider
+            .module_capabilities(&manifest.name, module)
+            .map(|declaration| declaration.identity.declaration_name.clone())
+    }
+
+    /// Reconstruct the compiler-only binding from the Loaf's checked capability declaration.
+    pub(super) fn public_capability_member(
+        manifest: &LibraryManifest,
+        module: &[String],
+        name: &str,
+    ) -> Option<PublicModuleMember> {
+        let declaration = manifest
+            .contract_metadata
+            .provider
+            .module_capability(&manifest.name, module, name)?;
+        let scope = declaration
+            .scope
+            .iter()
+            .map(|(name, kind)| {
+                let ty = match kind {
+                    ScopeValueKind::Text | ScopeValueKind::PhysicalPath => ResolvedType::Str,
+                    ScopeValueKind::Integer => ResolvedType::Int,
+                    ScopeValueKind::Boolean => ResolvedType::Bool,
+                };
+                (name.clone(), ty)
+            })
+            .collect();
+        Some(PublicModuleMember {
+            kind: SymbolKind::Capability(CapabilityInfo {
+                description: None,
+                scope,
+                requires: Vec::new(),
+                is_public: true,
+            }),
+            canonical: Some(declaration.identity.clone()),
+            source_module_path: module.to_vec(),
+            source_name: name.to_owned(),
+            type_alias: None,
+            partial_projection: None,
+        })
     }
 
     /// One declaration's symbol kind, or the overload set of several function declarations paired with their
