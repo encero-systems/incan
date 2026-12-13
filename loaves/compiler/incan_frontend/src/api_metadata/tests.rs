@@ -10,6 +10,7 @@ use crate::{lexer, parser, typechecker};
 
 mod documentation;
 mod public_namespaces;
+mod surface_spellings;
 mod type_names;
 
 /// Validate fixtures whose signatures contain no internal nominals.
