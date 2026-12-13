@@ -29,7 +29,7 @@ from compiler_signature_documentation import SIGNATURE_DOCUMENTATION_FILE, Signa
 from engine_native_results import stored_program, unit_record
 from engine_overlay import is_editor_view
 from engine_program_records import NativeUnit, program_key, program_view, selected_program_handle
-from files import json_text, read_bytes
+from files import json_text, make_directory, read_bytes
 from graph_read_demands import note_graph_demand
 from incan_units import Made
 from jec import begin as begin_work, record as record_work
@@ -38,6 +38,7 @@ from pub::incan_platform.store import PreparedPayload, Snapshot, Transaction
 from pub::incan_platform.trace import Operation
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_FORMAT, EXECUTABLE_GRAPH_INPUT
+from publication import place
 from selected_provider_call_shapes import ProviderCallShapeSelection
 from store_path_conversion import pin_payload
 from toolchain import Toolchain
@@ -226,6 +227,7 @@ pub def stage_program_bodies(
     mut plan_module_reuses = 0
     if produced.native_bakes == 1:
         admission_report = records.joinpath("admissions")
+        place_completed_admissions(plan_report.joinpath("admissions"), admission_report)?
         accepted = admit_program_plans(produced, graph, selected, admission_report)?
         plan_module_reuses = len(accepted.restored_modules(whole_only=true))
         admissions = Some(accepted)
@@ -272,6 +274,20 @@ pub def stage_program_bodies(
         documentation=documents,
     )?
     return Ok((bodies, checker_counts, plan_module_reuses))
+
+
+def place_completed_admissions(completed: Path, admission_report: Path) -> Result[None, str]:
+    """Join the native worker's completed notes with the checking process's original admission directory."""
+    if not completed.exists() and not completed.is_symlink():
+        return Ok(None)
+    if not completed.is_dir() or completed.is_symlink():
+        return Err("completed Plan admissions are not in their request directory")
+    make_directory(admission_report)?
+    for path in completed.iterdir().map_err((error) => f"completed Plan admissions: {error.message()}")?:
+        if not path.is_file() or path.is_symlink():
+            return Err("completed Plan admission is not an ordinary staged file")
+        place(path, admission_report.joinpath(path.name()))?
+    return Ok(None)
 
 
 def admit_program_plans(

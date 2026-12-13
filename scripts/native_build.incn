@@ -99,6 +99,14 @@ pub model PendingToolBuild:
     pub worker: BackgroundStep
 
 
+enum StandardPublisher:
+    """The publisher and callable surface selected by the standard build generation."""
+
+    Seed
+    Candidate
+    CandidateClosed
+
+
 model PreparedStandardPackage:
     """One identified standard unit whose temporary outputs remain private until compilation and publication succeed."""
 
@@ -109,7 +117,7 @@ model PreparedStandardPackage:
     staged: Path
     parent: Path
     requested_graph: bool
-    open_callables: bool
+    publisher: StandardPublisher
     temporary: TemporaryDirectory
     child: Step
 
@@ -495,10 +503,10 @@ def build_standard_package(
     profile: str,
     admitted: Path,
     phase_prefix: str,
-    open_callables: bool,
+    candidate: bool,
 ) -> Result[None, str]:
     """Describe, compile, publish, and atomically select one standard package profile."""
-    prepared = prepare_standard_package(context, helper, package, profile, admitted, phase_prefix, open_callables)?
+    prepared = prepare_standard_package(context, helper, package, profile, admitted, phase_prefix, candidate)?
     name = prepared.name
     require_native_step(context, prepared.child)?
     require_native_step(context, standard_publication(context, helper, prepared))?
@@ -514,7 +522,7 @@ def prepare_standard_package(
     profile: str,
     admitted: Path,
     phase_prefix: str,
-    open_callables: bool,
+    candidate: bool,
 ) -> Result[PreparedStandardPackage, str]:
     """Describe and identify one standard unit in a private directory without publishing partial outputs."""
     project = standard_package_root(context.repo, package)
@@ -534,16 +542,20 @@ def prepare_standard_package(
     unit = staged.joinpath(f"{stem}.unit.json")
     phase = f"{phase_prefix}std-{package}-{profile}"
     environment = {"SELFBUILD_LIBRARY_OUTPUT": staged.0, "SELFBUILD_ADMITTED_STDLIB": admitted.0}
-    prepared = helper_json(
-        context,
-        helper,
-        [context.repo.0, package, profile],
-        environment,
-        f"{phase}-describe",
-    )?
+    arguments = [context.repo.0, package, profile]
+    prepared = match candidate:
+        true => helper_json(
+            context, Path(context.builder), ["--internal-describe-standard"] + arguments, environment,
+            f"{phase}-describe",
+        )?
+        false => helper_json(context, helper, arguments, environment, f"{phase}-describe")?
     write_json(unit, prepared)?
-    selected_open = open_callables and package != "incan_platform"
-    identification = prepared_standard_step(context, helper, ["identify", unit.0], f"{phase}-identify", selected_open)
+    mut publisher = StandardPublisher.Seed
+    if candidate:
+        publisher = StandardPublisher.Candidate
+        if package == "incan_platform":
+            publisher = StandardPublisher.CandidateClosed
+    identification = prepared_standard_step(context, helper, ["identify", unit.0], f"{phase}-identify", publisher)
     require_native_step(context, identification)?
     return Ok(
         PreparedStandardPackage(
@@ -554,7 +566,7 @@ def prepare_standard_package(
             staged=staged,
             parent=parent,
             requested_graph=requested_graph,
-            open_callables=selected_open,
+            publisher=publisher,
             temporary=temporary,
             child=compile_library_step(context, driver, sysroot, unit, name, staged, phase)?,
         ),
@@ -578,7 +590,7 @@ def build_standard_wave(
     profile: str,
     admitted: Path,
     phase_prefix: str,
-    open_callables: bool,
+    candidate: bool,
 ) -> Result[None, str]:
     """
     Build one dependency-ready wave under a single installation admission.
@@ -590,7 +602,7 @@ def build_standard_wave(
     mut prepared: list[PreparedStandardPackage] = []
     for package in packages:
         prepared.append(
-            prepare_standard_package(context, helper, package, profile, admitted, phase_prefix, open_callables)?,
+            prepare_standard_package(context, helper, package, profile, admitted, phase_prefix, candidate)?,
         )
     run_standard_compiles(context, prepared, profile, phase_prefix)?
     mut completed: set[str] = set()
@@ -683,12 +695,13 @@ def compile_library(
 
 
 def prepared_standard_step(
-    context: NativeContext, helper: Path, arguments: list[str], phase: str, open_callables: bool,
+    context: NativeContext, helper: Path, arguments: list[str], phase: str, publisher: StandardPublisher,
 ) -> Step:
-    """Use the candidate Oven for open identity and publication because the seed helper predates open callables."""
-    executable, prefix = match open_callables:
-        true => (context.builder.clone(), ["--internal-standard-native"])
-        false => (helper.0.clone(), [context.repo.0])
+    """Settle each prepared handoff with the Oven that implements its compiler's receipt protocol."""
+    executable, prefix = match publisher:
+        StandardPublisher.Seed => (helper.0.clone(), [context.repo.0])
+        StandardPublisher.Candidate => (context.builder.clone(), ["--internal-standard-native"])
+        StandardPublisher.CandidateClosed => (context.builder.clone(), ["--internal-standard-native-closed"])
     return step(
         context, phase, executable, prefix + arguments,
         common_environment(context), context.repo, context.evidence.joinpath(f"{phase}.log"),
@@ -699,7 +712,7 @@ def standard_publication(context: NativeContext, helper: Path, package: Prepared
     """Settle a pending native handoff and publish the private unit under its pre-compilation identity."""
     phase = f"{package.child.name}-publish"
     return prepared_standard_step(
-        context, helper, ["publish", package.unit.0, package.staged.0], phase, package.open_callables,
+        context, helper, ["publish", package.unit.0, package.staged.0], phase, package.publisher,
     )
 
 
