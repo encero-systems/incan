@@ -252,11 +252,11 @@ def write_documentation_projects(
     """Create independent consumers so their builds share the dependency without sharing a project library."""
     make_directory(provider.joinpath("src"))?
     write(provider.joinpath("loaf.toml"), "[project]\nname = \"doc_provider\"\nversion = \"0.1.0\"\n")?
-    manifest = "[project]\nname = \"doc_consumer\"\nversion = \"0.1.0\"\n"
     scripts = "\n[project.scripts]\nmain = \"src/main.incn\"\n"
     dependency = "\n[dependencies]\ndoc_provider = { path = \"../doc_provider\" }\n"
     for consumer in [app, ordinary]:
         make_directory(consumer.joinpath("src"))?
+        manifest = f"[project]\nname = \"{consumer.name()}\"\nversion = \"0.1.0\"\n"
         write(consumer.joinpath("loaf.toml"), manifest + scripts + dependency)?
     opening = f"from pub::doc_provider import {imported}\n\ndef main() -> None:\n"
     write(ordinary.joinpath("src/main.incn"), opening + f"    println({target}())\n")?
@@ -275,9 +275,9 @@ def write_documentation_projects(
     return write(app.joinpath("src/main.incn"), opening + query + summary + details)
 
 
-def documentation_run(app: Path, store: Path, source: str, trace: Option[Path] = None) -> Result[Built, str]:
+def documentation_run(app: Path, store: Path, source: str) -> Result[Built, str]:
     """Run the retained consumer and collect both its value and the engine's work receipt."""
-    ran = run(binary(), ["run", source, "--profile", "release", "--engine-report"], app, store, trace)?
+    ran = run(binary(), ["run", source, "--profile", "release", "--engine-report"], app, store)?
     value = "|".join(ran.printed.strip().split("\n")[1:])
     return Ok(Built(report=command_proof(ran.printed.encode("utf-8"))?, value=value))
 
@@ -286,15 +286,18 @@ def assert_documentation_replay(
     app: Path, store: Path, source: str, expected: str, trace: Path,
 ) -> Result[None, str]:
     """Check that the affected provider publication kept the consumer's checker, lowering and executable reusable."""
-    replay = documentation_run(app, store, source, Some(trace))?
+    ran = run(binary(), ["run", source, "--profile", "release"], app, store, Some(trace))?
+    value = "|".join(ran.printed.strip().split("\n"))
+    assert value == expected, value
+    starts = metadata_native_starts(trace, app.joinpath(source), false, command="run", include_checks=true)?
+    assert len(starts) == 0, f"documentation-only replay started a compiler or linker: {starts}"
+    replay = documentation_run(app, store, source)?
     assert replay.value == expected, replay.value
     compile_work = [
         "native_bakes", "unit_evaluations", "body_evaluations", "body_ir_evaluations", "plan_function_evaluations",
     ]
     for counter in compile_work:
         assert proof_count(replay.report, counter)? == 0, f"{source} performed {counter} on documentation-only replay"
-    starts = metadata_native_starts(trace, app.joinpath(source), false, command="run", include_checks=true)?
-    assert len(starts) == 0, f"documentation-only replay started a compiler or linker: {starts}"
     return Ok(None)
 
 
