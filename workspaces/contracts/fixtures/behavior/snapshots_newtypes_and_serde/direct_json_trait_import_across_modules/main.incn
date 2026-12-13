@@ -2,8 +2,8 @@
 # expect-stdout:
 #   {"value":"item"}
 
-from crate.encode import encode
-from crate.models import Item
+from loaf.encode import encode
+from loaf.models import Item
 
 
 def main() -> None:

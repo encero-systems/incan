@@ -1,6 +1,6 @@
 """Insertion-ordered and sorted sets for `std.collections`."""
 
-from crate.collections._values import _value_index, _value_range
+from loaf.collections._values import _value_index, _value_range
 
 
 @derive(Clone)

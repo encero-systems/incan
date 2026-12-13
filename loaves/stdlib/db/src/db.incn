@@ -35,9 +35,9 @@ from std.primitives.hex import hexlify
 from std.primitives.reflection import Reconstruct, ShapeInfo, Walk
 from std.primitives.text import copy_frozen_bytes
 from std.primitives.views import MappedFile, MappedView
-from crate.schema import check_descriptor, descriptor_bytes
-from crate.sequences import Scan, scan as scan_records
-pub from crate.sequences import Table
+from loaf.schema import check_descriptor, descriptor_bytes
+from loaf.sequences import Scan, scan as scan_records
+pub from loaf.sequences import Table
 
 
 const FORMAT_NAME: str = "DB_FORMAT"

@@ -9,10 +9,10 @@ from rust::incan_std_primitives::crumb import (
     encode_native_unsigned as native_encode_unsigned,
     frame as native_frame,
 )
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.values import IntegerValue
-from crate.primitives.crumb.wide_integer import WideInteger
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.values import IntegerValue
+from loaf.primitives.crumb.wide_integer import WideInteger
 
 
 pub class Reader:

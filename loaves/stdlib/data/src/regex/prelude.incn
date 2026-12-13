@@ -19,5 +19,5 @@ for found in re.find_iter("one two"):
 ```
 """
 
-pub from crate.regex._core import Regex, RegexError, compile
-pub from crate.regex.types import Captures, CapturesIterator, Match, MatchIterator, SplitIterator
+pub from loaf.regex._core import Regex, RegexError, compile
+pub from loaf.regex.types import Captures, CapturesIterator, Match, MatchIterator, SplitIterator

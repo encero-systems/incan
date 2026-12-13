@@ -2,13 +2,13 @@
 
 from rust::std::rc import Rc
 from std.datetime.runtime import Duration
-from crate.store import Snapshot, begin, lease, read_manifest, snapshot, switch_history
-from crate.store.failure_kind import StoreFailure
-from crate.store.files import StoreError, ensure_directory, failure, io_failure
-from crate.store.history_state import (
+from loaf.store import Snapshot, begin, lease, read_manifest, snapshot, switch_history
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, ensure_directory, failure, io_failure
+from loaf.store.history_state import (
     HistoricalRevision, HistoryPolicy, ViewHistory, available, check_policy, history_clock, time_left,
 )
-from crate.store.path import StorePath as Path
+from loaf.store.path import StorePath as Path
 
 
 pub model HistorySelection:

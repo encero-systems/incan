@@ -6,9 +6,9 @@ from std.primitives.hash import sha256
 from std.primitives.locking import LockGuard
 from std.primitives.fs import MappedFile, Path, exclusive, map_read, try_exclusive, shared
 from std.primitives.fs import open_read, read_chunk
-from crate.durability import barrier, sync_ordered
-from crate.store.path import StoreContextRef, StorePath, StorePathOps, store_context
-from crate.store.segment_data import SegmentData
+from loaf.durability import barrier, sync_ordered
+from loaf.store.path import StoreContextRef, StorePath, StorePathOps, store_context
+from loaf.store.segment_data import SegmentData
 
 
 pub def root(value: str) -> StorePath:

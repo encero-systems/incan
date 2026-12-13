@@ -103,7 +103,7 @@ pub def test_a_warm_consumer_refuses_a_removed_helper_export() -> Result[None, s
     # 2. The helper implementation and vocabulary entry stay in place while the public spelling is withdrawn.
     exports = project.joinpath("deps/recipes/src/lib.incn")
     original = read(exports)?
-    removed = original.replace("pub from crate.facade import projected\n", "")
+    removed = original.replace("pub from loaf.facade import projected\n", "")
     assert removed != original
     write(exports, removed)?
     after = build_vocabulary_consumer(project, store)?

@@ -1,15 +1,15 @@
 """Incremental digest output with explicit bounded capture and counting modes."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.framing import encode_integer, encode_native_signed, encode_native_unsigned
-from crate.primitives.crumb.native_numbers import normalize_decimal
-from crate.primitives.crumb.ordering import absence_depth, fields_in_order, order_values, order_entries
-from crate.primitives.crumb.scalars import float64_bits
-from crate.primitives.crumb.spelling import selector_spelling
-from crate.primitives.crumb.values import MapEntry, Projection, Value, ValueField
-from crate.primitives.hash import Sha256Hasher, sha256
-from crate.primitives.text import encode_utf8
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.framing import encode_integer, encode_native_signed, encode_native_unsigned
+from loaf.primitives.crumb.native_numbers import normalize_decimal
+from loaf.primitives.crumb.ordering import absence_depth, fields_in_order, order_values, order_entries
+from loaf.primitives.crumb.scalars import float64_bits
+from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.values import MapEntry, Projection, Value, ValueField
+from loaf.primitives.hash import Sha256Hasher, sha256
+from loaf.primitives.text import encode_utf8
 
 
 pub enum OutputMode:

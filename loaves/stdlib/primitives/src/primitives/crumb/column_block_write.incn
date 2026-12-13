@@ -1,18 +1,18 @@
 """Six explicit block encodings over at most 256 logical row positions."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.column_bits import bit_length, pack
-from crate.primitives.crumb.column_value_dictionary import ColumnDictionary, code_for
-from crate.primitives.crumb.column_numbers import coefficient, numeric_type, zigzag
-from crate.primitives.crumb.column_presence import cell_type, present
-from crate.primitives.crumb.column_types import BlockEncoding
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
-from crate.primitives.crumb.cells import cell
-from crate.primitives.crumb.description_dictionary import Dictionary
-from crate.primitives.crumb.types import AbsentPolicy, TypeNode
-from crate.primitives.crumb.values import Value
-from crate.primitives.crumb.wide_integer import WideInteger
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.column_bits import bit_length, pack
+from loaf.primitives.crumb.column_value_dictionary import ColumnDictionary, code_for
+from loaf.primitives.crumb.column_numbers import coefficient, numeric_type, zigzag
+from loaf.primitives.crumb.column_presence import cell_type, present
+from loaf.primitives.crumb.column_types import BlockEncoding
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
+from loaf.primitives.crumb.cells import cell
+from loaf.primitives.crumb.description_dictionary import Dictionary
+from loaf.primitives.crumb.types import AbsentPolicy, TypeNode
+from loaf.primitives.crumb.values import Value
+from loaf.primitives.crumb.wide_integer import WideInteger
 
 
 pub def write_block(

@@ -1,6 +1,6 @@
 """Double-ended and priority queues for `std.collections`."""
 
-from crate.collections._values import _contains_value
+from loaf.collections._values import _contains_value
 
 
 pub enum PriorityOrder:

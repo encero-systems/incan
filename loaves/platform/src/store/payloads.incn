@@ -3,11 +3,11 @@
 from rust::std::process import id
 from rust::std::rc import Rc
 from std.primitives.hex import hexlify
-from crate.store import PreparedPayload, sync_durable
-from crate.store.files import StoreError, ensure_directory, failure, file_digest, io_failure, sync_directory, sync_file
-from crate.store.failure_kind import StoreFailure
-from crate.store.index import view_digest
-from crate.store.path import StorePath as Path
+from loaf.store import PreparedPayload, sync_durable
+from loaf.store.files import StoreError, ensure_directory, failure, file_digest, io_failure, sync_directory, sync_file
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.index import view_digest
+from loaf.store.path import StorePath as Path
 
 
 pub def payload_path(root: Path, digest: str) -> Path:

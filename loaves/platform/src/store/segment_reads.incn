@@ -2,7 +2,7 @@
 
 from rust::std::sync import Arc, Weak
 from std.primitives.views import MappedFile, MappedView
-from crate.store.path import StoreIoError, StorePath
+from loaf.store.path import StoreIoError, StorePath
 
 const PRUNE_INTERVAL: int = 64
 

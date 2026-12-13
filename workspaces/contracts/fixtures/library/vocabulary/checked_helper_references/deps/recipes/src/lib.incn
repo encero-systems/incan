@@ -1,6 +1,6 @@
 """Publish the ordinary callables available to the vocabulary."""
 
-pub from crate.facade import projected
+pub from loaf.facade import projected
 
 pub const marker: int = 0
 

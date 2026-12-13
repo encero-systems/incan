@@ -3,11 +3,11 @@
 from std.derives.copying import Clone
 from rust::std::primitive import f32 as RustF32, f64 as RustF64
 from rust::incan_std_primitives::crumb import binary_literal as native_binary_literal, quote_text, spaces as native_spaces
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.native_numbers import integer_spelling
-from crate.primitives.crumb.registrations import KindRegistration
-from crate.primitives.crumb.text_syntax import description_at, last_segment, type_spelling
-from crate.primitives.crumb.text_types import (
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.native_numbers import integer_spelling
+from loaf.primitives.crumb.registrations import KindRegistration
+from loaf.primitives.crumb.text_syntax import description_at, last_segment, type_spelling
+from loaf.primitives.crumb.text_types import (
     TextContext,
     TextDescription,
     TextDocument,
@@ -16,9 +16,9 @@ from crate.primitives.crumb.text_types import (
     TextPosition,
     TextRootValue,
 )
-from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, NominalKind, TypeNode, VariantShape
-from crate.primitives.crumb.values import MapEntry, Metadata, MetadataEntry, Value, ValueField
-from crate.primitives.text import decode_utf8, encode_utf8
+from loaf.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, NominalKind, TypeNode, VariantShape
+from loaf.primitives.crumb.values import MapEntry, Metadata, MetadataEntry, Value, ValueField
+from loaf.primitives.text import decode_utf8, encode_utf8
 
 
 pub def print_comic(document: TextDocument, context: TextContext, mut budget: Budget) -> Result[bytes, TextError]:

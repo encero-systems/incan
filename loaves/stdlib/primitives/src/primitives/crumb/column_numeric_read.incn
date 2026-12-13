@@ -1,15 +1,15 @@
 """Exact numeric reconstruction and canonical width/base validation."""
 
 from std.derives.copying import Clone
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.column_bits import bit_length
-from crate.primitives.crumb.column_block_data import BlockData
-from crate.primitives.crumb.column_types import BlockEncoding
-from crate.primitives.crumb.column_errors import ColumnError, ColumnFailure, failure, primitive, overflow
-from crate.primitives.crumb.column_numbers import from_coefficient, unzigzag
-from crate.primitives.crumb.column_pack_read import packed_value
-from crate.primitives.crumb.types import TypeNode
-from crate.primitives.crumb.values import Value
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.column_bits import bit_length
+from loaf.primitives.crumb.column_block_data import BlockData
+from loaf.primitives.crumb.column_types import BlockEncoding
+from loaf.primitives.crumb.column_errors import ColumnError, ColumnFailure, failure, primitive, overflow
+from loaf.primitives.crumb.column_numbers import from_coefficient, unzigzag
+from loaf.primitives.crumb.column_pack_read import packed_value
+from loaf.primitives.crumb.types import TypeNode
+from loaf.primitives.crumb.values import Value
 
 
 pub def numeric_values(block: Borrowed[BlockData], node: TypeNode, mut budget: Budget) -> Result[list[Value], ColumnError]:

@@ -3,8 +3,8 @@
 from std.primitives.hash import sha256
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
-from crate.store.path import MemoryFile, StoreContext, StoreContextRef, StorePath, StorePathOps, store_context
-from crate.store.segment_data import SegmentData
+from loaf.store.path import MemoryFile, StoreContext, StoreContextRef, StorePath, StorePathOps, store_context
+from loaf.store.segment_data import SegmentData
 
 
 static roots: int = 0

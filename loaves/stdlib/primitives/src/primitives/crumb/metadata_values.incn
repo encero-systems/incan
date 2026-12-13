@@ -1,10 +1,10 @@
 """Complete description metadata access with explicit copy budgets and exact D encoding."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.hash_stream import HashOutput, OutputMode
-from crate.primitives.crumb.metadata import emit_metadata
-from crate.primitives.crumb.values import Metadata, MetadataEntry
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.hash_stream import HashOutput, OutputMode
+from loaf.primitives.crumb.metadata import emit_metadata
+from loaf.primitives.crumb.values import Metadata, MetadataEntry
 
 
 pub def get(value: Metadata, name: str, mut budget: Budget) -> Result[Metadata, CrumbError]:

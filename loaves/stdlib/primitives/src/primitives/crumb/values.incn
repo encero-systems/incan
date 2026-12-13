@@ -1,6 +1,6 @@
 """Explicit logical values and metadata, independent of physical encodings and generated model hooks."""
 
-from crate.primitives.crumb.types import AbsentPolicy, TypeNode
+from loaf.primitives.crumb.types import AbsentPolicy, TypeNode
 
 
 pub enum Projection(str):

@@ -1,7 +1,7 @@
 """Shared COMIC type spelling and description lookup."""
 
-from crate.primitives.crumb.text_types import TextDescription, TextError, TextFailure, TextPosition
-from crate.primitives.crumb.types import ContainerKind, NominalKind, TypeNode
+from loaf.primitives.crumb.text_types import TextDescription, TextError, TextFailure, TextPosition
+from loaf.primitives.crumb.types import ContainerKind, NominalKind, TypeNode
 
 
 pub def type_spelling(value: TypeNode) -> str:

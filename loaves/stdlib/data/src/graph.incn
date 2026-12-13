@@ -5,9 +5,9 @@ RFC 047's value-owned containers remain available while RFC 166 seals their phys
 """
 
 pub from std.traits.error import Error
-pub from crate.graph._ids import EdgeId, GraphError, NodeId
-pub from crate.graph._legacy import Dag, DiGraph, MultiDiGraph
-pub from crate.graph._read import (
+pub from loaf.graph._ids import EdgeId, GraphError, NodeId
+pub from loaf.graph._legacy import Dag, DiGraph, MultiDiGraph
+pub from loaf.graph._read import (
     EdgePage,
     GraphEdgeItem,
     GraphOrdering,

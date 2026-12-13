@@ -33,9 +33,9 @@ from rust::std::string import String as RustString
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedFile, MappedView
-from crate.store.bytes import append_bytes, append_u64
-from crate.store.failure_kind import StoreFailure
-from crate.store.path import StoreIoError, StorePath as Path
+from loaf.store.bytes import append_bytes, append_u64
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.path import StoreIoError, StorePath as Path
 
 const FANOUT: int = 32
 const NAME_BYTES: int = 64

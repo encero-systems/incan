@@ -2,7 +2,7 @@
 
 from rust::std::cell import RefCell
 from rust::std::rc import Rc
-from crate.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.errors import CrumbError
 
 
 model BudgetState:
