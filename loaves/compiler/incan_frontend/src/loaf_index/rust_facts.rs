@@ -10,6 +10,7 @@ use incan_lang::interop::metadata::{
 };
 use incan_lang::interop::{RustItemKind, RustItemMetadata, rust_thread_safety_key};
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
@@ -236,13 +237,30 @@ impl LoafIndex {
         );
     }
 
-    /// Read the winning checker projection and its defining signature for record publication.
-    pub fn rust_abi_record(&self, path: &str) -> Option<NativeLookup> {
-        self.resolve_rust_fact(
-            path,
-            |item| NativeLookup::from(item.clone()),
-            |cache, path| cache.get_with_type_projection(path, |path, id| self.preferred_rust_type(path, id), true),
-        )
+    /// Read the winning checker projections and defining signatures for one publication. The batch shares the
+    /// exact unit's public root inventory, opened when its first projected type needs a route.
+    pub fn rust_abi_records<'a>(
+        &'a self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> impl Iterator<Item = (&'a str, Option<NativeLookup>)> {
+        let roots = OnceCell::new();
+        paths.into_iter().map(move |path| {
+            let item = self.resolve_rust_fact(
+                path,
+                |item| NativeLookup::from(item.clone()),
+                |cache, path| {
+                    cache.get_with_type_projection(
+                        path,
+                        |name, id| {
+                            let roots = roots.get_or_init(|| self.rust_public_roots().collect::<Vec<_>>());
+                            select_rust_type(name, id, roots.iter().copied())
+                        },
+                        true,
+                    )
+                },
+            );
+            (path, item)
+        })
     }
 
     /// Name the same selected Rust definition without rehydrating whole checker items after checking releases them.
@@ -265,10 +283,35 @@ impl LoafIndex {
         witnesses.get(selector).cloned().transpose()
     }
 
-    /// Resolve a previous graph's exact selector through the same authority and projection as a live checker read.
-    pub fn validate_rust_lookup(&self, selector: &str) -> Result<Arc<RustLookupWitness>, String> {
+    /// Revalidate exact graph selectors, sharing the bound root inventory for one preparation.
+    pub fn validate_rust_lookups<'a>(
+        &'a self,
+        selectors: impl IntoIterator<Item = &'a str>,
+    ) -> impl Iterator<Item = (&'a str, Result<Arc<RustLookupWitness>, String>)> {
+        let roots = OnceCell::new();
+        selectors.into_iter().map(move |selector| {
+            let witness = self.validate_rust_lookup(selector, |path, id| {
+                select_rust_type(
+                    path,
+                    id,
+                    roots
+                        .get_or_init(|| self.rust_public_roots().collect::<Vec<_>>())
+                        .iter()
+                        .copied(),
+                )
+            });
+            (selector, witness)
+        })
+    }
+
+    /// Resolve a previous graph's selector through the same authority and projection as a live checker read.
+    fn validate_rust_lookup(
+        &self,
+        selector: &str,
+        select: impl for<'a> Fn(&'a str, RustTypeIdentity) -> Option<Cow<'a, str>>,
+    ) -> Result<Arc<RustLookupWitness>, String> {
         if let Some(path) = rust_type_alias_owner(selector) {
-            self.read_rust_type_alias(path);
+            self.read_rust_type_alias_with(path, &select);
         } else if let Some((library, path)) = rust_reexport_owner(selector) {
             if let Some(item) = self.indexed_rust_reexport(library, path) {
                 self.read_attached_rust_item(path, &item, |_, _, _| {});
@@ -276,7 +319,7 @@ impl LoafIndex {
                 let _ = self.witness_rust_lookup(selector, || Ok(RustLookupWitness::default()));
             }
         } else {
-            self.read_rust_abi_item(selector, |_, _, _| {});
+            self.read_rust_abi_item_with(selector, |_, _, _| {}, &select);
         }
         self.observed_rust_lookup(selector)?
             .ok_or_else(|| format!("no mutable Rust witness for {selector}"))
@@ -286,9 +329,19 @@ impl LoafIndex {
     pub(crate) fn read_rust_abi_item(
         &self,
         path: &str,
-        mut observe: impl FnMut(bool, Option<&NativeDeclaration>, Option<&RustLookupWitness>),
+        observe: impl FnMut(bool, Option<&NativeDeclaration>, Option<&RustLookupWitness>),
     ) -> Option<Arc<RustItemMetadata>> {
-        let item = self.rust_abi_fact(path, |fact| {
+        self.read_rust_abi_item_with(path, observe, |path, id| self.preferred_rust_type(path, id))
+    }
+
+    /// Witness a checked read using the caller's bound name selection.
+    fn read_rust_abi_item_with(
+        &self,
+        path: &str,
+        mut observe: impl FnMut(bool, Option<&NativeDeclaration>, Option<&RustLookupWitness>),
+        select: impl for<'a> Fn(&'a str, RustTypeIdentity) -> Option<Cow<'a, str>>,
+    ) -> Option<Arc<RustItemMetadata>> {
+        let item = self.rust_abi_fact_with(path, select, |fact| {
             let witness = self.witness_rust_lookup(path, || fact.witness(path));
             observe(true, fact.declaration.as_deref(), witness.as_deref());
             Arc::clone(&fact.item)
@@ -339,7 +392,16 @@ impl LoafIndex {
 
     /// Witness the cheap alias projection without decoding any candidate methods or implementations.
     pub(crate) fn read_rust_type_alias(&self, path: &str) -> Option<crate::rust_abi_cache::RustTypeAliasLookup> {
-        let alias = self.rust_type_alias(path);
+        self.read_rust_type_alias_with(path, |path, id| self.preferred_rust_type(path, id))
+    }
+
+    /// Witness the alias projection using the caller's bound name selection.
+    fn read_rust_type_alias_with(
+        &self,
+        path: &str,
+        select: impl for<'a> Fn(&'a str, RustTypeIdentity) -> Option<Cow<'a, str>>,
+    ) -> Option<crate::rust_abi_cache::RustTypeAliasLookup> {
+        let alias = self.rust_type_alias_with(path, select);
         if self.rust_witnesses.is_some() && !rust_lookup_is_frozen(path) {
             let _ = self.witness_rust_lookup(&rust_type_alias_key(path), || RustLookupWitness::alias(alias.as_ref()));
         }
@@ -378,6 +440,16 @@ impl LoafIndex {
 
     /// Keep a found declaration and metadata together, rather than trying to infer the source of a memo hit.
     fn rust_abi_fact<T>(&self, path: &str, project: impl FnOnce(&ResolvedRustFact) -> T) -> Option<T> {
+        self.rust_abi_fact_with(path, |path, id| self.preferred_rust_type(path, id), project)
+    }
+
+    /// Resolve and memoize the ordinary native fact using the caller's bound name selection.
+    fn rust_abi_fact_with<T>(
+        &self,
+        path: &str,
+        select: impl for<'a> Fn(&'a str, RustTypeIdentity) -> Option<Cow<'a, str>>,
+        project: impl FnOnce(&ResolvedRustFact) -> T,
+    ) -> Option<T> {
         let keep_signature = self.rust_witnesses.is_some() && !rust_lookup_is_frozen(path);
         self.memo_rust_fact(
             path,
@@ -385,13 +457,7 @@ impl LoafIndex {
                 self.resolve_rust_fact(
                     path,
                     |item| NativeLookup::from(item.clone()),
-                    |cache, path| {
-                        cache.get_with_type_projection(
-                            path,
-                            |path, id| self.preferred_rust_type(path, id),
-                            keep_signature,
-                        )
-                    },
+                    |cache, path| cache.get_with_type_projection(path, &select, keep_signature),
                 )
             },
             project,

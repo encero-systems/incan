@@ -1,5 +1,6 @@
 //! Prepare the bounded native declaration set for a compiler graph activation.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -15,7 +16,7 @@ use incan_driver::sources::captured_source_options;
 use incan_driver::unit::{UnitDescription, UnitKind};
 use incan_frontend::loaf_index::{LoafIndex, RustLookupWitness};
 use incan_frontend::parsed_module::ParsedModule;
-use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts};
+use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts, select_rust_type};
 use incan_lang::interop::{RustFunctionSig, RustItemKind, RustTraitAssoc, RustVisibility, rust_thread_safety_key};
 use serde::Serialize;
 
@@ -143,13 +144,18 @@ fn extract(
         &published,
         &dependencies.externs,
     ));
-    let routes = type_route_demand(
-        session.loaves(),
-        &paths,
-        &uncovered,
-        &unit.rust_crates,
-        &dependencies.externs,
-    );
+    let routes = tracing::trace_span!(
+        target: "incan::invocation", "rust_record_export::type_route_demand", paths = paths.len(),
+    )
+    .in_scope(|| {
+        type_route_demand(
+            session.loaves(),
+            &paths,
+            &uncovered,
+            &unit.rust_crates,
+            &dependencies.externs,
+        )
+    });
     session.loaves().validate_demands()?;
     let native = if uncovered.is_empty() && routes.missing.is_empty() && routes.types.is_empty() {
         NativeFacts::new()
@@ -174,7 +180,11 @@ fn extract(
             .collect()
     });
     let payload = directory.join("facts.rustabi");
-    std::fs::write(&payload, encode_native_facts(&native)?)?;
+    let bytes = tracing::trace_span!(
+        target: "incan::invocation", "rust_record_export::encode_abi", items = native.items.len(),
+    )
+    .in_scope(|| encode_native_facts(&native))?;
+    std::fs::write(&payload, bytes)?;
     let decoded = LoafIndex::read_rust_abi_cache(&payload)?;
     Arc::make_mut(index).add_rust_fact_cache(&uncovered, decoded);
     Ok(own)
@@ -209,7 +219,8 @@ fn type_route_demand<'a>(
         };
     }
 
-    let known = index.rust_public_roots().collect::<std::collections::BTreeMap<_, _>>();
+    let roots = index.rust_public_roots().collect::<Vec<_>>();
+    let known = roots.iter().copied().collect::<std::collections::BTreeMap<_, _>>();
     types.retain(|(definition, id)| {
         !definition.split_once("::").is_some_and(|(root, _)| {
             known
@@ -230,9 +241,10 @@ fn type_route_demand<'a>(
     };
     types.retain(|(path, id)| {
         !missing.is_empty()
-            || index
-                .select_rust_type(path, *id)
-                .is_some_and(|path| index.rust_abi_item(&path).is_none())
+            || matches!(
+                select_rust_type(path, *id, roots.iter().copied()),
+                Some(Cow::Owned(selected)) if index.rust_abi_item(&selected).is_none()
+            )
     });
     TypeRouteDemand { index, types, missing }
 }
@@ -404,9 +416,8 @@ pub(crate) fn demand(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
 /// Revalidate reported selectors through the ordinary resolver and publish only their compact witnesses.
 fn validate_slots(index: &LoafIndex, paths: BTreeSet<String>, output: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut witnesses = BTreeMap::new();
-    for path in paths {
-        let witness = index.validate_rust_lookup(&path)?;
-        witnesses.insert(path, witness);
+    for (path, witness) in index.validate_rust_lookups(paths.iter().map(String::as_str)) {
+        witnesses.insert(path.to_owned(), witness?);
     }
     index.validate_demands()?;
     write_witnesses(output, &witnesses)

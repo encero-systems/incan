@@ -965,11 +965,20 @@ impl LoafIndex {
     /// A full item already resolved for another purpose remains the authority. Otherwise, encoded caches project the
     /// two alias fields directly and create no parallel memo or second metadata table.
     pub(crate) fn rust_type_alias(&self, canonical_path: &str) -> Option<RustTypeAliasLookup> {
+        self.rust_type_alias_with(canonical_path, |path, id| self.preferred_rust_type(path, id))
+    }
+
+    /// Read an alias through the same memo and lookup order using a caller-owned type projection.
+    fn rust_type_alias_with(
+        &self,
+        canonical_path: &str,
+        select: impl for<'a> Fn(&'a str, crate::rust_abi_cache::RustTypeIdentity) -> Option<std::borrow::Cow<'a, str>>,
+    ) -> Option<RustTypeAliasLookup> {
         if let Some(resolved) = self.resolved_rust_items.lock().ok()?.projected.get(canonical_path) {
             return Some(RustTypeAliasLookup::from_item(&resolved.item));
         }
         self.resolve_rust_fact(canonical_path, RustTypeAliasLookup::from_item, |cache, path| {
-            cache.get_type_alias_with_type_projection(path, |path, id| self.preferred_rust_type(path, id))
+            cache.get_type_alias_with_type_projection(path, &select)
         })
     }
 
