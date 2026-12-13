@@ -2,7 +2,7 @@
 
 use incan_mir_plan_native::{Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 use incan_semantics_core::body_ir::{
-    ArgumentElement, BinOp, Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace, PlaceElem,
+    ArgumentElement, BinOp, Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace,
 };
 
 use crate::calls::instantiated_external_call;
@@ -30,13 +30,8 @@ pub fn frozen_place(builder: &mut Builder, value: &SourceOperand, span: &SourceS
                     _ => Err("unsupported Body IR frozen element storage".into()),
                 };
             }
-            // A tuple index into a static can select a frozen field without being a collection element read.
+            // Classify all static projections before reading so a different comparison never snapshots them twice.
             if let Some(global) = read.place.global()
-                && read
-                    .place
-                    .projection
-                    .iter()
-                    .any(|projection| matches!(projection, PlaceElem::Index(_) | PlaceElem::Slice { .. }))
                 && !matches!(
                     computed_static_type(builder, &read.place, global),
                     Ok(PlanType::FrozenCollection(..))
