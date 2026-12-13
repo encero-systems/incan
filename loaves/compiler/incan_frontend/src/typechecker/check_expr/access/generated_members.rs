@@ -473,7 +473,7 @@ impl TypeChecker {
         if library != stdlib::STDLIB_PRIMITIVES_LOAF || module_path.as_slice() != stdlib::PRIMITIVE_REFLECTION_MODULE {
             return None;
         }
-        if name == stdlib::SHAPE_INFO {
+        if name == stdlib::SHAPE_INFO || name == stdlib::signature::SIGNATURE {
             self.cache_transitive_pub_export_semantics(library);
         }
         let mut path = module_path.clone();
@@ -501,7 +501,8 @@ impl TypeChecker {
         let expected_arity = match magic_methods::from_str(method) {
             Some(magic_methods::MagicMethodId::ClassName)
             | Some(magic_methods::MagicMethodId::Fields)
-            | Some(magic_methods::MagicMethodId::FieldItems) => 0,
+            | Some(magic_methods::MagicMethodId::FieldItems)
+            | Some(magic_methods::MagicMethodId::Signature) => 0,
             Some(magic_methods::MagicMethodId::FieldValue) => 1,
             _ => return,
         };

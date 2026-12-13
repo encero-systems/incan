@@ -423,7 +423,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ///
     /// This retains the existing aggregate boundary for aliases and absent declarations. Validation ingress must
     /// separately prove field types, hook identity, and failure strategy before it evaluates any supplied input.
-    pub(super) fn nominal_constructor_layout(
+    pub(in crate::body_ir) fn nominal_constructor_layout(
         &self,
         canonical: Option<&CanonicalSymbolId>,
         field_count: usize,

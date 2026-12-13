@@ -224,6 +224,9 @@ pub struct ExpressionArtifacts {
     pub local_partial_method_targets: HashMap<crate::ast::Span, String>,
     /// Methods read from already evaluated nominal values, with the receiver access their declaration requires.
     pub bound_method_values: HashMap<crate::ast::Span, BoundMethodValue>,
+    /// Callable descriptions selected by compiler-known signature queries.
+    pub(crate) signature_reflections:
+        HashMap<crate::ast::Span, crate::typechecker::signature_reflection::CheckedSignatureReflection>,
 }
 
 /// An instance method selected at a value read. Its resolved identity is retained at the same expression span.

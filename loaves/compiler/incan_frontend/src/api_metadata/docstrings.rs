@@ -25,7 +25,7 @@ pub fn validate_checked_api_docstrings<'a, E>(
 }
 
 /// Parse a source docstring into structured API documentation.
-pub(super) fn parse_docstring(docstring: Option<&str>) -> Option<ApiDocstring> {
+pub(crate) fn parse_docstring(docstring: Option<&str>) -> Option<ApiDocstring> {
     let docstring = docstring?;
     let lines = normalized_docstring_lines(docstring);
     if lines.is_empty() {

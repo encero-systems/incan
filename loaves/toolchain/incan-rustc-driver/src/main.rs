@@ -322,6 +322,7 @@ mod identity_reply_tests {
     /// The exact capability protocol belongs only to an explicitly requested, verified sysroot.
     #[test]
     fn verified_identity_emits_the_requested_plan_selection_profile() -> Result<(), Box<dyn std::error::Error>> {
+        let checker_profile = internal_models_native::CHECKER_PROFILE;
         let arguments = ["/verified/sysroot", "--capabilities", "incan.driver-capabilities/1"].map(str::to_owned);
         let verify = |path: &Path| {
             assert_eq!(path, Path::new("/verified/sysroot"));
@@ -343,11 +344,14 @@ mod identity_reply_tests {
             identity_reply(&modern, verify)
                 .as_deref()
                 .unwrap_or("rejected capability request"),
-            concat!(
-                "incan.driver-capabilities/2\naarch64-apple-darwin\n",
-                "incan.plan-module-selection-sha256/1\n",
-                "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/25\n"
+            format!(
+                concat!(
+                    "incan.driver-capabilities/2\naarch64-apple-darwin\n",
+                    "incan.plan-module-selection-sha256/1\n",
+                    "incan.library-local-compiled-body-rows/1\n",
+                    "{}\n"
+                ),
+                checker_profile
             )
         );
         let [sysroot, capability, _] = arguments;
@@ -360,12 +364,15 @@ mod identity_reply_tests {
             identity_reply(&counted, verify)
                 .as_deref()
                 .unwrap_or("rejected capability request"),
-            concat!(
-                "incan.driver-capabilities/3\naarch64-apple-darwin\n",
-                "incan.plan-module-selection-sha256/1\n",
-                "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/25\n",
-                "incan.checked-body-counts/2\n"
+            format!(
+                concat!(
+                    "incan.driver-capabilities/3\naarch64-apple-darwin\n",
+                    "incan.plan-module-selection-sha256/1\n",
+                    "incan.library-local-compiled-body-rows/1\n",
+                    "{}\n",
+                    "incan.checked-body-counts/2\n"
+                ),
+                checker_profile
             )
         );
         let paged = [
@@ -375,12 +382,15 @@ mod identity_reply_tests {
         ];
         assert_eq!(
             identity_reply(&paged, verify)?,
-            concat!(
-                "incan.driver-capabilities/4\naarch64-apple-darwin\n",
-                "incan.plan-module-selection-sha256/1\n",
-                "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/25\n",
-                "incan.checked-body-counts/2\n"
+            format!(
+                concat!(
+                    "incan.driver-capabilities/4\naarch64-apple-darwin\n",
+                    "incan.plan-module-selection-sha256/1\n",
+                    "incan.library-local-compiled-body-rows/1\n",
+                    "{}\n",
+                    "incan.checked-body-counts/2\n"
+                ),
+                checker_profile
             )
         );
         let unknown = [sysroot, capability, "incan.driver-capabilities/5".into()];

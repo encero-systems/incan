@@ -41,6 +41,7 @@ mod checked_collection;
 mod declaration_builders;
 mod decorator_metadata;
 mod docstrings;
+pub(crate) use docstrings::parse_docstring;
 mod documentation;
 mod export_conversion;
 mod member_metadata;
@@ -54,11 +55,10 @@ use declaration_builders::{
     api_class, api_const, api_enum, api_function, api_model, api_newtype, api_partial, api_trait, api_type_alias,
     checked_api_aliases_for_declaration, checked_api_ownership,
 };
-use decorator_metadata::{decorators_metadata, function_docstring, safe_value_from_const};
+pub(crate) use decorator_metadata::function_docstring;
+use decorator_metadata::{decorators_metadata, safe_value_from_const};
 pub use docstrings::validate_checked_api_docstrings;
-use docstrings::{
-    anchor, joined_non_empty, parse_docstring, parse_return_section, push_entry_line, push_prose_line, source_span,
-};
+use docstrings::{anchor, joined_non_empty, parse_return_section, push_entry_line, push_prose_line, source_span};
 pub use documentation::{ApiDocumentation, ApiDocumentationError};
 pub use export_conversion::{
     class_export_from_api, enum_export_from_api, function_export_from_api, function_export_from_api_projected,

@@ -18,6 +18,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let expected = match operation {
             bir::TypeMetadataOperation::ClassName => "__class_name__",
             bir::TypeMetadataOperation::FieldCount | bir::TypeMetadataOperation::Fields => "__fields__",
+            bir::TypeMetadataOperation::SignatureTypeDisplay => return None,
         };
         if member.declaration_name != expected {
             return None;
