@@ -1,0 +1,6 @@
+[project]
+name = "refuses_unsupported_rust_crate_type"
+version = "1.0.0"
+
+[rust]
+type = "bin"

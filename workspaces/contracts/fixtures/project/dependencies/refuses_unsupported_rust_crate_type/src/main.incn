@@ -1,0 +1,12 @@
+# behavior: Oven reports the supported Rust library types for a type outside the local envelope.
+# cli-commands:
+#   oven build .
+# expect-stdout:
+# expect-stderr-contains:
+#   unsupported Rust library type `bin`. Expected lib, rlib, dylib, cdylib, staticlib or proc-macro
+# expect-exit: 1
+
+
+def main() -> None:
+    """Remain unbuilt because manifest intake refuses the library type."""
+    pass

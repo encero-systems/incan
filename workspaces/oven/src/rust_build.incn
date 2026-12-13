@@ -894,6 +894,7 @@ pub def invoke_rustc(
     for name in sorted([key for key in environment.keys()]):
         value = environment[name]
         command.env(name, value)
+    trace(f"Rust compiler launch: unit={unit} program={rustc}")
     command.env_remove("RUSTC_BOOTSTRAP")
     if unstable or dual:
         command.env("RUSTC_BOOTSTRAP", "1")
