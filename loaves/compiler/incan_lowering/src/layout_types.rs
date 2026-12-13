@@ -656,7 +656,7 @@ fn hashed_leaf(
         }
         return Err(format!("unsupported Body IR unretained carrier hashed key {ty}"));
     }
-    hashed_element(nominals, ty)
+    hashed_element(constructors, nominals, ty)
 }
 
 /// Only Option, Result, Union and callable input presence can name a retained intrinsic carrier.
