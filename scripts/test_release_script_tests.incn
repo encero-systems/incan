@@ -15,6 +15,17 @@ def test_fixture_fails() -> None:
     println("failing fixture output")
     assert false, "refusal from the selected script test"
 """
+const LEAKING_PROJECT: str = """
+[project]
+name = "release-script-leaking-fixture"
+version = "0.1.0"
+
+[project.scripts]
+leaking = "scripts/test_leaking.incn"
+
+[tool.incan.authority.environments.test]
+mode = "permissive"
+"""
 const LEAKING: str = """
 from rust::std::process import Command, Stdio
 from std.environ import get_or
@@ -81,6 +92,7 @@ def test_a_script_that_passes_but_leaves_a_child_refuses_and_drains() -> Result[
     """A child left by an otherwise passing test is identified and stopped before the gate returns."""
     temporary = io_result(TemporaryDirectory.try_new())?
     gate = fixture(temporary.path())?
+    write(gate.root, "loaf.toml", LEAKING_PROJECT)?
     write(gate.root, "scripts/test_leaking.incn", LEAKING)?
     write_inventory(gate.root, ["test_leaking.incn"])?
     outcome = gate.run()
