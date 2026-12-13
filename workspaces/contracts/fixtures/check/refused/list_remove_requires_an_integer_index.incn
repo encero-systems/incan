@@ -1,0 +1,10 @@
+# behavior: list.remove rejects a text constant as its positional index (#TBD-list-remove-index)
+# expect-diagnostic: INCAN-T0001
+
+const INDEX: str = "tag"
+
+
+def main() -> None:
+    """Attempt to remove a list element using text as an index."""
+    mut items: list[str] = ["tag"]
+    items.remove(INDEX)

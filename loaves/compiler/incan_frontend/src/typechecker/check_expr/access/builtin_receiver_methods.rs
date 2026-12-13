@@ -481,10 +481,15 @@ impl TypeChecker {
                 );
                 ResolvedType::Bool
             }
+            list_methods::ListMethodId::Remove => {
+                if let ([CallArg::Positional(index)], [index_ty]) = (call.args, arg_types) {
+                    self.require_int_index(index_ty, index);
+                }
+                ResolvedType::Unit
+            }
             list_methods::ListMethodId::Swap
             | list_methods::ListMethodId::Reserve
             | list_methods::ListMethodId::ReserveExact
-            | list_methods::ListMethodId::Remove
             | list_methods::ListMethodId::Clear => ResolvedType::Unit,
             list_methods::ListMethodId::Count | list_methods::ListMethodId::Index => ResolvedType::Int,
         })
