@@ -11,6 +11,9 @@ use incan_semantics_core::SymbolOrigin;
 
 impl TypeChecker {
     /// Preserve the selected trait owner and receiver contract for downstream lowering.
+    ///
+    /// A published supertrait edge spells its owner as a qualified lookup key. Its dispatch uses the declaration
+    /// name and defining module, just as a direct adoption of the same trait does.
     pub(super) fn resolved_trait_dispatch(
         &self,
         trait_name: &str,
@@ -19,11 +22,22 @@ impl TypeChecker {
         implementation_type_params: Vec<ImplementationTypeParamInfo>,
         receiver_is_mutable: bool,
     ) -> crate::typechecker::ResolvedMethodDispatch {
-        let module_path = origin_module_path
-            .map(<[String]>::to_vec)
-            .or_else(|| incan_lang::lang::stdlib::trait_method_module_segments(trait_name));
+        let (trait_name, module_path) = if trait_name.starts_with(crate::typechecker::PUBLIC_LIBRARY_TYPE_PREFIX)
+            && let Some((path, name)) = self.resolve_bound_trait_path(trait_name)
+        {
+            let module = self
+                .package_trait_declaration(&path, &name)
+                .and_then(|identity| self.standard_declaring_module(&identity))
+                .unwrap_or(path);
+            (name, Some(module))
+        } else {
+            let module = origin_module_path
+                .map(<[String]>::to_vec)
+                .or_else(|| stdlib::trait_method_module_segments(trait_name));
+            (trait_name.to_owned(), module)
+        };
         crate::typechecker::ResolvedMethodDispatch::Trait {
-            trait_name: trait_name.to_string(),
+            trait_name,
             module_path,
             type_args,
             implementation_type_params,
