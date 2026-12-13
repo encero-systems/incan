@@ -101,7 +101,7 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
         (vec!["reflection".to_owned()], &facade),
     ] {
         let mut declaring = TypeChecker::new();
-        declaring.set_current_package_identity(Some("incan_stdlib_primitives".into()));
+        declaring.set_current_package_identity(Some("std/primitives".into()));
         declaring.set_current_module_path(Some(module_path.clone()));
         if module_path == owner_path {
             declaring
@@ -123,16 +123,19 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
         public_namespaces: Vec::new(),
     };
     materialize_checked_api_public_namespaces(&mut api)?;
-    let mut manifest = LibraryManifest::new("incan_stdlib_primitives", "0.6.0");
-    manifest.contract_metadata.identity_graph.extend_checked_api_exports(
-        "incan_stdlib_primitives",
-        &api,
-        &checked_exports,
-    )?;
+    let mut manifest = LibraryManifest::new("std/primitives", "0.6.0");
+    manifest
+        .contract_metadata
+        .identity_graph
+        .extend_checked_api_exports("std/primitives", &api, &checked_exports)?;
     manifest.contract_metadata.api = Some(api);
     let directory = tempfile::tempdir()?;
-    manifest.write_checked_interface(&directory.path().join("incan_stdlib_primitives.incnlib"))?;
-    let entry = LoafIndex::standard("incan_stdlib_primitives", directory.path())?;
+    manifest.write_checked_interface(
+        &directory
+            .path()
+            .join(format!("{}.incnlib", incan_loaf_names::artifact_stem("std/primitives"))),
+    )?;
+    let entry = LoafIndex::standard("std/primitives", directory.path())?;
     let mut checker = TypeChecker::new();
     checker.set_current_package_identity(Some("metadata".into()));
     checker.set_current_module_path(Some(Vec::new()));

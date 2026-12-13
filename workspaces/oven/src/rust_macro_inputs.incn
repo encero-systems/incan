@@ -108,7 +108,10 @@ def producer_closure(artifact: Path, parent: Path) -> Path:
     """Use the selected Incan library's named closure or the Rust facet's own native binding record."""
     name = artifact.name()
     if name.startswith("lib") and name.endswith(".rlib"):
-        library = name[3:len(name) - len(".rlib")]
+        mut library = name[3:len(name) - len(".rlib")]
+        package_stem = parent.parent().name()
+        if parent.parent().parent().name() == "loaves" and package_stem.startswith("__incan_loaf_"):
+            library = package_stem
         facade = parent.joinpath(f"{library}.native.json")
         if facade.is_file():
             return facade

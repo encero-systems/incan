@@ -1,5 +1,6 @@
 """Build three DD-0010 release generations and require generations two and three to be byte-identical."""
 
+from rust::incan_loaf_names import artifact_stem
 from rust::std::time import Instant
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
@@ -88,7 +89,7 @@ def named_artifacts(context: NativeContext, driver: Path) -> Result[list[Artifac
     artifact carries it; it is no longer a separate library the toolchain compiles.
     """
     runtime = runtime_library(context.home)?
-    primitives = context.home.joinpath(f"{TOOLCHAIN_DIRECTORY}/loaves/incan_stdlib_primitives/release")
+    primitives = context.home.joinpath(f"{TOOLCHAIN_DIRECTORY}/loaves/" + artifact_stem("std/primitives") + "/release")
     return Ok([
         Artifact(name="driver", path=driver),
         Artifact(name="runtime", path=runtime),

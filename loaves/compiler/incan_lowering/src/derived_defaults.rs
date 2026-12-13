@@ -6,6 +6,7 @@
 
 use crate::decls::has_derive;
 use incan_lang::lang::derives::DeriveId;
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use incan_mir_plan_native::{Constant, Operand, OperandKind, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 use incan_semantics_core::body_ir::{
     BodyIrModule, CallableParamDefault, NamedCallableTarget, Place as SourcePlace, nominal_carrier_key,
@@ -38,7 +39,7 @@ pub fn is_derived_default(target: &NamedCallableTarget) -> bool {
             path.len() == 3 && path[0] == "std" && path[1] == "derives" && path[2] == "copying"
         }
         SymbolOrigin::Package { library, module_path } => {
-            library == "incan_stdlib_primitives"
+            library == STDLIB_PRIMITIVES_LOAF
                 && module_path.len() == 2
                 && module_path[0] == "derives"
                 && module_path[1] == "copying"

@@ -7,6 +7,7 @@ description = "Incan repository checks, release production and development utili
 memory_budget = "memory_budget.incn"
 
 [dependencies]
+incan_loaf_names = { loaf = "incan_loaf_names", path = "../loaves/kernel/incan_loaf_names" }
 incan_platform = { path = "../loaves/platform" }
 incan_registry_contract = { path = "../loaves/toolchain/incan_registry_contract" }
 

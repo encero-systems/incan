@@ -6,6 +6,7 @@ use super::{
     CheckedProperty, CheckedTypeParam, DefaultPathContext, Expr, FieldInfo, HashMap, MethodInfo, PropertyInfo,
     SemanticSourceTargetKind, Spanned, SymbolOrigin, TypeChecker, Visibility, checked_param_default, resolve_type,
 };
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 
 /// Map checked field metadata into manifest order, preserving source declaration order when it is available.
 ///
@@ -284,7 +285,7 @@ pub(super) fn is_registry_description_method(info: &MethodInfo) -> bool {
     }
     match &identity.origin {
         SymbolOrigin::Package { library, module_path } => {
-            library == "incan_stdlib_primitives" && module_path.iter().map(String::as_str).eq(["registry"])
+            library == STDLIB_PRIMITIVES_LOAF && module_path.iter().map(String::as_str).eq(["registry"])
         }
         SymbolOrigin::Module(path) => path.iter().map(String::as_str).eq(["std", "registry"]),
         _ => false,

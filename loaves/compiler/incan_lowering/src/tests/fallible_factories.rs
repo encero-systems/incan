@@ -19,7 +19,7 @@ use crate::native_type_identity::ConstructorIndex;
 
 fn collection() -> SymbolOrigin {
     SymbolOrigin::Package {
-        library: "incan_stdlib_primitives".into(),
+        library: "std/primitives".into(),
         module_path: vec!["derives".into(), "collection".into()],
     }
 }

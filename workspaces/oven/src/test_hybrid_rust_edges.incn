@@ -32,7 +32,7 @@ def hybrid_provider() -> Dict[str, BuiltUnit]:
             crate_name="incan_stdlib_primitives",
             artifact="/store/facade/libincan_stdlib_primitives.rlib",
             directory="/store/facade",
-            loaf="incan_stdlib_primitives",
+            loaf="std/primitives",
             native_crate="incan_std_primitives",
             native_artifact="/store/native/libincan_std_primitives-0123.rlib",
         ),
@@ -48,7 +48,7 @@ def bound_path(alias: str) -> Result[str, str]:
 
 
 pub def test_an_edge_named_by_a_hybrid_loafs_rust_crate_binds_its_rust_facet() -> Result[None, str]:
-    """`incan_std_primitives = { loaf = "incan_stdlib_primitives", path = "../primitives" }` links the Rust facet."""
+    """`incan_std_primitives = { loaf = "std/primitives", path = "../primitives" }` links the Rust facet."""
     path = bound_path("incan_std_primitives")?
     assert path == "/store/native/libincan_std_primitives-0123.rlib", path
     return Ok(None)

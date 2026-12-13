@@ -123,7 +123,7 @@ pub class Buffer:
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = typechecker::TypeChecker::new();
-    checker.set_current_package_identity(Some("incan_stdlib_system".to_string()));
+    checker.set_current_package_identity(Some("std/system".to_string()));
     checker.set_current_module_path(Some(vec!["io".to_string()]));
     checker
         .check_test_program(&program)
@@ -146,7 +146,7 @@ pub class Buffer:
     assert_eq!(
         canonical.origin,
         crate::library_manifest::CanonicalIdentityOriginExport::Package {
-            library: "incan_stdlib_system".to_string(),
+            library: "std/system".to_string(),
             module_path: vec!["io".to_string()],
         }
     );
@@ -1123,7 +1123,7 @@ pub model Checked:
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = typechecker::TypeChecker::new();
-    checker.set_current_package_identity(Some("incan_stdlib_primitives".into()));
+    checker.set_current_package_identity(Some("std/primitives".into()));
     checker.set_current_module_path(Some(vec!["reflection".into()]));
     checker
         .check_test_program(&program)
@@ -1185,7 +1185,7 @@ fn standard_validation_fixture()
         let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
-        checker.set_current_package_identity(Some("incan_stdlib_primitives".into()));
+        checker.set_current_package_identity(Some("std/primitives".into()));
         checker.set_current_module_path(Some(path.clone()));
         if path.len() == 1 {
             checker
@@ -1208,16 +1208,19 @@ fn standard_validation_fixture()
         public_namespaces: Vec::new(),
     };
     materialize_checked_api_public_namespaces(&mut api)?;
-    let mut manifest = crate::library_manifest::LibraryManifest::new("incan_stdlib_primitives", "0.6.0");
-    manifest.contract_metadata.identity_graph.extend_checked_api_exports(
-        "incan_stdlib_primitives",
-        &api,
-        &checked_exports,
-    )?;
+    let mut manifest = crate::library_manifest::LibraryManifest::new("std/primitives", "0.6.0");
+    manifest
+        .contract_metadata
+        .identity_graph
+        .extend_checked_api_exports("std/primitives", &api, &checked_exports)?;
     manifest.contract_metadata.api = Some(api);
     let directory = tempfile::tempdir()?;
-    manifest.write_checked_interface(&directory.path().join("incan_stdlib_primitives.incnlib"))?;
-    let entry = crate::loaf_index::LoafIndex::standard("incan_stdlib_primitives", directory.path())?;
+    manifest.write_checked_interface(
+        &directory
+            .path()
+            .join(format!("{}.incnlib", incan_loaf_names::artifact_stem("std/primitives"))),
+    )?;
+    let entry = crate::loaf_index::LoafIndex::standard("std/primitives", directory.path())?;
     Ok((
         std::sync::Arc::new(crate::loaf_index::LoafIndex::new([entry])?),
         directory,

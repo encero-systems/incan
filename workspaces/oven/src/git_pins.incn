@@ -15,7 +15,9 @@ from manifest_errors import IntakeError
 from manifest_models import LocalDependency
 from observation import ObservationClock
 from overlay_location import OverlayLocation
+from request_environment import get_or
 from semver_req import parse_requirement, parse_version, requirement_matches
+from standard_manifest import is_standard_manifest
 from workspace_inheritance import WorkspaceMembers, project_placement, root_members
 from error_text import toml_result
 from pub::incan_platform.path_components import names_current_directory
@@ -243,6 +245,8 @@ pub class GitPins:
             Some(overlay) => overlay.mirrored_path(original)
             None => original
         mut in_place = self.tree_of(directory.0) is not None or installed(directory)
+        if not in_place and get_or("INCAN_STDLIB", "") != "":
+            in_place = is_standard_manifest(directory.joinpath("loaf.toml").0)
         if let Some(members) = self.members:
             in_place = in_place or members.holds(original)
         if not in_place:

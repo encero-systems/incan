@@ -1,0 +1,7 @@
+# behavior: ordinary authored project manifests cannot declare a Loaf under the toolchain's reserved std scope
+# expect-exit: 1
+# expect-stderr-contains:
+#   scope is reserved for the toolchain's standard library
+
+def main() -> None:
+    println("unreachable")

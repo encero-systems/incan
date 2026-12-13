@@ -1,5 +1,5 @@
 [project]
-name = "incan_stdlib_interop"
+name = "std/interop"
 version = "0.6.0-dev.8"
 
 [project.scripts]

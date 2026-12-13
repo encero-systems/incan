@@ -19,6 +19,7 @@
 //!
 //! The digest fields themselves are left out of the metadata value both digests cover.
 
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use std::borrow::Cow;
 
 use internal_models_native::library_declaration_rows::{
@@ -413,7 +414,7 @@ impl LibraryManifest {
         records.push(record(RecordFamily::PublicIdentities, 0, &self.name, &identities)?);
         let bindings = runtime_bindings(self);
         records.push(record(RecordFamily::RuntimeBindings, 0, &self.name, &bindings)?);
-        if matches!(self.name.as_str(), "incan_native_runtime" | "incan_stdlib_primitives") {
+        if matches!(self.name.as_str(), "incan_native_runtime" | STDLIB_PRIMITIVES_LOAF) {
             named(
                 &mut records,
                 &self.name,

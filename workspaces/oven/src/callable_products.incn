@@ -312,7 +312,7 @@ def closure_inputs(
 ) -> Result[list[str], str]:
     """Preserve native graph edges, macro bindings and search order while quotienting only witnessed Loaf profiles."""
     directory = Path(loaf.dir)
-    closure = read_json(directory.joinpath(f"{loaf.name}.native.json"))?
+    closure = read_json(directory.joinpath(f"{artifact_stem(loaf.name)}.native.json"))?
     mut inputs: list[str] = []
     for field in ["externs", "macro_externs"]:
         inputs.append(field)

@@ -2,6 +2,7 @@
 
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::magic_methods::{self, ComparisonDunderId};
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use incan_mir_plan_native::{EnumDeclaration, PlanType};
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::{
@@ -32,7 +33,7 @@ pub fn standard_comparison_slot(identity: &CanonicalSymbolId, name: &str) -> boo
     match &identity.origin {
         SymbolOrigin::Module(path) => path.iter().map(String::as_str).eq(["std", "derives", "comparison"]),
         SymbolOrigin::Package { library, module_path } => {
-            library == "incan_stdlib_primitives" && module_path.iter().map(String::as_str).eq(["derives", "comparison"])
+            library == STDLIB_PRIMITIVES_LOAF && module_path.iter().map(String::as_str).eq(["derives", "comparison"])
         }
         _ => false,
     }

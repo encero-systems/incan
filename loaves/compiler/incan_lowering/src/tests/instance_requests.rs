@@ -52,7 +52,7 @@ fn governed_instance_products_include_late_nominal_layouts() -> Result<(), Strin
         HirSourceSpan::new(0, 10),
     );
     identity.origin = SymbolOrigin::Package {
-        library: "incan_stdlib_data".into(),
+        library: "std/data".into(),
         module_path: vec!["toml".into()],
     };
     let mut template = nominal(identity, "_Decoded", &[]);
@@ -63,7 +63,7 @@ fn governed_instance_products_include_late_nominal_layouts() -> Result<(), Strin
         base: template.name.clone(),
         args: vec![IncanType::Primitive(IncanPrimitiveType::Str)],
     };
-    let mut templates = BodyIrModule::declarations_only("pub::incan_stdlib_data::toml".into());
+    let mut templates = BodyIrModule::declarations_only("pub::std/data::toml".into());
     templates.nominal_declarations.push(template);
     let template_index = constructor_index(&templates.nominal_declarations);
     let mut context = BodyIrModule::declarations_only("app".into());

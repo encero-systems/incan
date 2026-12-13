@@ -3,6 +3,7 @@
 from rust::std::fs import OpenOptions, metadata
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Command, Stdio
+from rust::incan_loaf_names import artifact_stem
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
@@ -508,10 +509,10 @@ pub def test_a_fresh_lock_records_the_declaration_selected_compiled_edge() -> Re
 
 def verify_installed_standard_registry_lock() -> Result[None, str]:
     """Prepare and lock a standard source fixture using the registry artifact its installed provider records."""
-    package = "incan_stdlib_primitives"
+    package = "std/primitives"
     loaf = "crates-io/tempfile"
     directory = standard_artifact_dir(package, "release")?
-    closure = directory.joinpath(f"{package}.native.json")
+    closure = directory.joinpath(f"{artifact_stem(package)}.native.json")
     toolchain = load_toolchain()?
     registry = read_registry_units(Path(toolchain.registry_units), use_project_lock=false)?
     entries = {unit.artifact: unit.entry for unit in registry.units if unit.loaf == loaf}

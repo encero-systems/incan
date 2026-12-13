@@ -183,7 +183,7 @@ mod tests {
             HirSourceSpan::new(1, 2),
         );
         identity.origin = SymbolOrigin::Package {
-            library: "incan_stdlib_primitives".into(),
+            library: "std/primitives".into(),
             module_path: vec!["runtime".into(), "host".into(), group.into()],
         };
         CapabilityGrantDeclaration {

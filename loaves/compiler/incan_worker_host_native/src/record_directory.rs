@@ -18,21 +18,36 @@ pub struct DirectoryAnswer {
     pub checked_bytes: i64,
 }
 
-/// Order overlays by exact named facet, then declaration ordinal, retaining the original compiler key.
+/// Order overlays by full package and facet, then declaration ordinal. The fixed tail leaves the scoped name intact.
 pub fn directory_member_key(seal: &str, key: &str, revision: &str) -> Result<String, String> {
-    let parts: Vec<&str> = key.split('/').collect();
-    if parts.len() != 6 || parts[0] != "loaf" || !valid_digest(parts[5]) || !valid_digest(revision) {
+    let mut fields = key.rsplitn(3, '/');
+    let (Some(member), Some(ordinal), Some(facet)) = (fields.next(), fields.next(), fields.next()) else {
+        return Err("invalid compiler directory member identity".to_owned());
+    };
+    if !valid_facet(facet) || !valid_digest(member) || !valid_digest(revision) {
         return Err("invalid compiler directory member identity".to_owned());
     }
-    if parts[4].len() < 8 || !parts[4].bytes().all(|byte| byte.is_ascii_digit()) {
+    if ordinal.len() < 8 || !ordinal.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("invalid compiler directory ordinal".to_owned());
     }
-    Ok(format!(
-        "{seal}\t{}/{}/{}/{revision}",
-        parts[..4].join("/"),
-        parts[5],
-        parts[4]
-    ))
+    Ok(format!("{seal}\t{facet}/{member}/{ordinal}/{revision}"))
+}
+
+/// The prefix is `loaf/profile/package/family`, and `package` may have a scope.
+fn valid_facet(facet: &str) -> bool {
+    let Some(rest) = facet.strip_prefix("loaf/") else {
+        return false;
+    };
+    let mut fields = rest.split('/');
+    let (Some(profile), Some(owner), Some(member)) = (fields.next(), fields.next(), fields.next()) else {
+        return false;
+    };
+    !profile.is_empty()
+        && !owner.is_empty()
+        && !member.is_empty()
+        && fields
+            .next()
+            .is_none_or(|family| !family.is_empty() && fields.next().is_none())
 }
 
 /// Read just the index pages containing this key range, checking the seal anchor and each traversed page.
@@ -59,7 +74,8 @@ pub fn read_directory(
         None => return Err("installed compiler directory belongs to another sealed set".to_owned()),
     }
     let mut members = Vec::new();
-    let rows = limited_entries_with_prefix(&path, &top.to_owned(), &format!("{seal}\t{prefix}"), maximum)
+    let seal_prefix = format!("{seal}\t");
+    let rows = limited_entries_with_prefix(&path, &top.to_owned(), &format!("{seal_prefix}{prefix}"), maximum)
         .map_err(|error| error.detail)?;
     for row in rows {
         match &row.location {
@@ -69,17 +85,19 @@ pub fn read_directory(
             Some(_) => {}
             None => return Err("missing installed compiler directory leaf location".to_owned()),
         }
-        let parts: Vec<&str> = row.key.get(seal.len() + 1..).unwrap_or_default().split('/').collect();
-        if parts.len() != 7 {
+        let mut fields = row.key.strip_prefix(&seal_prefix).unwrap_or_default().rsplitn(4, '/');
+        let (Some(revision), Some(ordinal), Some(member), Some(facet)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
             return Err("invalid installed compiler directory leaf".to_owned());
-        }
-        let key = format!("{}/{}/{}", parts[..4].join("/"), parts[5], parts[4]);
-        if directory_member_key(seal, &key, parts[6])? != row.key {
+        };
+        let key = format!("{facet}/{ordinal}/{member}");
+        if directory_member_key(seal, &key, revision)? != row.key {
             return Err("noncanonical installed compiler directory leaf".to_owned());
         }
         members.push(DirectoryMember {
             key,
-            revision: parts[6].to_owned(),
+            revision: revision.to_owned(),
         });
     }
     Ok(DirectoryAnswer {

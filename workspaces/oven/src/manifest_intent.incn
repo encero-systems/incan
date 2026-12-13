@@ -12,7 +12,8 @@ from std.toml import TomlValue
 from std.hash import sha256
 from rust::std::str import from_utf8
 from manifest_errors import NO_SDK_SELECTION, IntakeError, IntakeErrorKind
-from loaf_identity import crate_name, validate_project_identity, validate_registry_identity
+from loaf_identity import LOAVES_PUB_REGISTRY_ID, STANDARD_SCOPE, crate_name, validate_project_identity, validate_registry_identity
+from standard_manifest import is_standard_manifest
 from toolchain_access import BUILD_SEPARATOR, ToolchainAccess, access_keys, read_access
 from pub::incan_platform.trace import Operation
 from jec import begin, record, text_size
@@ -142,9 +143,11 @@ pub def decoded_manifest(raw: bytes, manifest: str) -> Result[ManifestSnapshot, 
     return Ok(ManifestSnapshot(evidence=evidence, parsed=document))
 
 
-pub def intent_from_snapshot(snapshot: ManifestSnapshot, issued: bool = false) -> Result[ProjectIntent, IntakeError]:
+pub def intent_from_snapshot(
+    snapshot: ManifestSnapshot, issued: bool = false, standard: bool = false,
+) -> Result[ProjectIntent, IntakeError]:
     """Validate an already parsed source generation, attaching errors to the exact bytes that produced it."""
-    return intent_from_document(snapshot.parsed, snapshot.evidence.path, issued).map_err(
+    return intent_from_document(snapshot.parsed, snapshot.evidence.path, issued, standard).map_err(
         (error) => error.with_source(snapshot.evidence.source),
     )
 
@@ -156,7 +159,7 @@ def parse_raw_intent(source: str, manifest: str) -> Result[ProjectIntent, Intake
 
 
 def intent_from_document(
-    parsed: TomlValue, manifest: str, issued: bool = false,
+    parsed: TomlValue, manifest: str, issued: bool = false, standard: bool = false,
 ) -> Result[ProjectIntent, IntakeError]:
     """Project effective intent from an existing parse without rereading or reinterpreting source bytes."""
     root = table(parsed, manifest, [])?
@@ -180,7 +183,8 @@ def intent_from_document(
     project = table(root["project"], manifest, ["project"])?
     allowed(project, list(PROJECT_KEYS), manifest, ["project"])?
     name = required(project, "name", manifest, ["project", "name"])?
-    validate_project_identity(name).map_err(
+    scoped_standard = name.starts_with(STANDARD_SCOPE + "/")
+    validate_project_identity(name, scoped_standard and (standard or is_standard_manifest(manifest))).map_err(
         (error) => refusal(manifest, ["project", "name"], IntakeErrorKind.Invalid, error),
     )?
     version = required(project, "version", manifest, ["project", "version"])?
@@ -193,6 +197,12 @@ def intent_from_document(
             (error) => refusal(manifest, ["project", "registry-id"], IntakeErrorKind.Invalid, error),
         )?
         registry_id = Some(declared_registry)
+    if scoped_standard:
+        if registry_id != None and registry_id != Some(LOAVES_PUB_REGISTRY_ID):
+            return Err(refusal(
+                manifest, ["project", "registry-id"], IntakeErrorKind.Invalid, "standard Loaves belong to loaves.pub",
+            ))
+        registry_id = Some(LOAVES_PUB_REGISTRY_ID)
     mut scripts: Dict[str, str] = {}
     if "scripts" in project:
         values = table(project["scripts"], manifest, ["project", "scripts"])?

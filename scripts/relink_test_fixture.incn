@@ -1,0 +1,31 @@
+"""Create executable and installed-manifest fixtures for the relink tests."""
+
+from rust::std::process import Command
+from std.fs import Path
+from std.json import JsonValue
+from check_support import json_result, read, required_text, write
+
+
+pub def write_manifest(toolchain: Path, text: str) -> Result[None, str]:
+    """Write an installed toolchain's `toolchain.json`."""
+    manifest = toolchain.joinpath("toolchain.json")
+    return write(manifest, text)
+
+
+pub def manifest_path(toolchain: Path, key: str) -> Result[str, str]:
+    """A path the manifest in `toolchain` names, as a builder selecting that directory reads it."""
+    text = read(toolchain.joinpath("toolchain.json"))?
+    manifest = json_result(JsonValue.parse(text))?
+    path: str = required_text(manifest, key)?
+    if path.startswith("/"):
+        return Ok(path)
+    return Ok(toolchain.joinpath(path).0)
+
+
+pub def executable(path: Path, text: str) -> Result[None, str]:
+    """Write a stub program the test runs in place of an Oven."""
+    write(path, text)?
+    status = Command.new("chmod").arg("755").arg(path.0).status().map_err((error) => error.to_string())?
+    if not status.success():
+        return Err(f"cannot make {path.0} executable")
+    return Ok(None)
