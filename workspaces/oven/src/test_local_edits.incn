@@ -206,27 +206,30 @@ def check_documentation_replay(form: DocumentationForm) -> Result[None, str]:
     root = scratch.path()
     store = root.joinpath("bakery")
     app = root.joinpath("app")
-    provider = app.joinpath("deps/doc_provider")
+    ordinary = root.joinpath("ordinary")
+    provider = root.joinpath("doc_provider")
     imported, target, file = form.target()
     source = provider.joinpath(file)
-    write_documentation_projects(app, provider, imported, target, form.has_sections())?
+    write_documentation_projects(app, ordinary, provider, imported, target, form.has_sections())?
     # A renamed re-export retains the declaration in the authored submodule.
     if file != "src/lib.incn":
         write(provider.joinpath("src/lib.incn"), "pub from authored import describe as reexported\n")?
     write(source, form.provider("The first text.", "Old neighbor."))?
     _ = run(oven(), ["lock"], app, store)?
+    _ = run(oven(), ["lock"], ordinary, store)?
     original = documentation_run(app, store, "src/main.incn")?
     assert original.value == form.report("The first text.", "one"), original.value
-    plain = documentation_run(app, store, "src/plain.incn")?
+    plain = documentation_run(ordinary, store, "src/main.incn")?
     assert plain.value == "3", plain.value
 
     write(source, form.provider("The newer text.", "Old neighbor."))?
     _ = run(oven(), ["update", "doc_provider"], app, store)?
+    _ = run(oven(), ["update", "doc_provider"], ordinary, store)?
     changed = documentation_run(app, store, "src/main.incn")?
     assert changed.value == form.report("The newer text.", "one"), f"the retained signature printed {changed.value}"
     assert proof_count(changed.report, "native_bakes")? == 1, "the native reader did not rebuild"
     assert proof_count(changed.report, "body_ir_evaluations")? > 0, "the reflected body was not replaced"
-    assert_documentation_replay(app, store, "src/plain.incn", "3", attempt_trace(root, "call-replay")?)?
+    assert_documentation_replay(ordinary, store, "src/main.incn", "3", attempt_trace(root, "call-replay")?)?
 
     write(source, form.provider("The newer text.", "New neighbor."))?
     _ = run(oven(), ["update", "doc_provider"], app, store)?
@@ -244,18 +247,19 @@ def check_documentation_replay(form: DocumentationForm) -> Result[None, str]:
 
 
 def write_documentation_projects(
-    app: Path, provider: Path, imported: str, target: str, sections: bool,
+    app: Path, ordinary: Path, provider: Path, imported: str, target: str, sections: bool,
 ) -> Result[None, str]:
-    """Create the two consumers and their one path Loaf without embedding build state in their sources."""
-    make_directory(app.joinpath("src"))?
+    """Create independent consumers so their builds share the dependency without sharing a project library."""
     make_directory(provider.joinpath("src"))?
     write(provider.joinpath("loaf.toml"), "[project]\nname = \"doc_provider\"\nversion = \"0.1.0\"\n")?
     manifest = "[project]\nname = \"doc_consumer\"\nversion = \"0.1.0\"\n"
-    scripts = "\n[project.scripts]\nmain = \"src/main.incn\"\nplain = \"src/plain.incn\"\n"
-    dependency = "\n[dependencies]\ndoc_provider = { path = \"deps/doc_provider\" }\n"
-    write(app.joinpath("loaf.toml"), manifest + scripts + dependency)?
+    scripts = "\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    dependency = "\n[dependencies]\ndoc_provider = { path = \"../doc_provider\" }\n"
+    for consumer in [app, ordinary]:
+        make_directory(consumer.joinpath("src"))?
+        write(consumer.joinpath("loaf.toml"), manifest + scripts + dependency)?
     opening = f"from pub::doc_provider import {imported}\n\ndef main() -> None:\n"
-    write(app.joinpath("src/plain.incn"), opening + f"    println({target}())\n")?
+    write(ordinary.joinpath("src/main.incn"), opening + f"    println({target}())\n")?
     query = f"    signature = {target}.__signature__()\n"
     summary = (
         "    if let Some(doc) = signature.doc:\n"

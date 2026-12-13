@@ -35,7 +35,6 @@ from bakery import (
     bind_library_fact,
     find_executable_payload,
     find_launch_executable_payload,
-    find_sole,
     view_directory,
     reached,
     seal,
@@ -627,14 +626,13 @@ def reusable_executable(
     mut selected: Option[Fact] = None
     match payload:
         Some(digest) => selected = find_executable_payload(store, identity, output.name(), digest)?
-        None => selected = find_sole(store, identity)?
+        None => selected = documentation.sole_matching_fact(unit, store, identity)?
     if let Some(fact) = selected:
         if not carriers_present(store, fact, output)?:
             trace(f"bakery {identity[:12]}: a shared carrier its executable loads is gone; linking it again")
             return Ok(None)
-        if let Some(path) = fact_file(store, fact, SIGNATURE_DOCUMENTATION_FILE):
-            if not documentation.matches(unit, read_signature_documentation(path)?)?:
-                return Ok(None)
+        if payload is not None and not documentation.matches_fact(unit, store, fact)?:
+            return Ok(None)
         return Ok(Some(fact))
     return Ok(None)
 

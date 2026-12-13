@@ -13,6 +13,8 @@ from pub::internal_models.checker_records import CHECKER_PROFILE, decode_owned_r
 from pub::internal_models.library_fact_archive import published_documentation_revisions
 from pub::internal_models.records import RecordKey, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text
+from bakery import candidate_facts, fact_member, payload_current, verify_fact
+from bakery_records import Fact
 from compiler_graph_records import REVERSE_EDGE, decode_record_key
 from compiler_source_projection import SourceFamily
 from compiler_prepared_records import PreparedBodyRecordSource
@@ -20,6 +22,7 @@ from compiler_body_projection import add_namespace_read
 from error_text import json_result
 from files import json_text, parse_json, read
 from json_fields import required_text
+from store_path_conversion import payload_path
 from unit import UnitDescription
 from unit_freshness import ArtifactIdentities
 from unit_publication import verified_payload
@@ -54,14 +57,14 @@ pub type ReadSets = Dict[str, list[SignatureDocRead]]
 model DocumentationValues:
     """Selected values are shared by graph validation, executable replay and successful publication."""
 
-    revisions: Dict[tuple[str, str], str] = {}
+    revisions: Dict[str, str] = {}
     files: ArtifactIdentities = ArtifactIdentities()
 
     def gather(mut self, unit: Borrowed[UnitDescription], keys: list[RecordKey]) -> Result[None, str]:
         """Resolve missing anchors once per provider in this request, without opening other providers."""
         mut providers: Dict[str, set[str]] = {}
         for key in keys:
-            if (key.identity, key.facet) not in self.revisions:
+            if documentation_slot(key.identity, key.facet) not in self.revisions:
                 if key.identity not in providers:
                     providers[key.identity] = set()
                 providers[key.identity].add(key.facet)
@@ -69,7 +72,7 @@ model DocumentationValues:
             anchors = sorted([anchor for anchor in providers[provider]])
             values = selected_revisions(unit, provider, anchors, self.files)?
             for index in range(len(anchors)):
-                self.revisions[(provider, anchors[index])] = values[index]
+                self.revisions[documentation_slot(provider, anchors[index])] = values[index]
         return Ok(None)
 
 
@@ -86,7 +89,7 @@ pub model SignatureDocSelection:
     pub def revision(self, key: Borrowed[RecordKey]) -> str:
         """Return the revision gathered for this exact selector."""
         held = self.state.as_ref().borrow()
-        return held.deref().revisions[(key.identity, key.facet)]
+        return held.deref().revisions[documentation_slot(key.identity, key.facet)]
 
     pub def matches(self, unit: Borrowed[UnitDescription], reads: Borrowed[ReadSets]) -> Result[bool, str]:
         """Authorize a native result or checker report only if every witnessed value is still selected."""
@@ -105,6 +108,34 @@ pub model SignatureDocSelection:
         """Require that selected artifact generations survived a selection or compilation."""
         held = self.state.as_ref().borrow()
         return held.deref().files.verify()
+
+    pub def matches_fact(self, unit: Borrowed[UnitDescription], store: Path, fact: Fact) -> Result[bool, str]:
+        """Check the selected native output's authenticated documentation member before a Bakery replay."""
+        if let Some(member) = fact_member(fact, SIGNATURE_DOCUMENTATION_FILE):
+            if not payload_current(store, member):
+                return Err("the retained signature documentation proof is damaged")
+            return self.matches(unit, read_signature_documentation(payload_path(store, member.digest))?)
+        return Ok(true)
+
+    pub def sole_matching_fact(
+        self, unit: Borrowed[UnitDescription], store: Path, identity: str,
+    ) -> Result[Option[Fact], str]:
+        """Select one current documentation variant. Multiple possible results still require a producer (RFC 124)."""
+        mut found: Option[Fact] = None
+        for fact in candidate_facts(store, identity)?:
+            if not self.matches_fact(unit, store, fact)?:
+                continue
+            if found is not None:
+                return Ok(None)
+            found = Some(fact)
+        match found:
+            Some(fact) => return Ok(Some(verify_fact(store, fact)?))
+            None => return Ok(None)
+
+
+def documentation_slot(provider: str, anchor: str) -> str:
+    """Address a revision in this request using the manifest binding before the declaration anchor."""
+    return f"{len(provider)}:{provider}{anchor}"
 
 
 def selected_revisions(
