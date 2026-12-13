@@ -77,6 +77,7 @@ pub class PreparedBodyRecordSource with RecordSource:
     rust_observed: RustWitnessValues = RustWitnessValues()
     rust_bound: set[str] = set()
     rust_owner_reads: Dict[str, list[RecordKey]] = {}
+    pub signature_documentation: Dict[str, list[RecordKey]] = {}
     positioned_bodies: Dict[str, RecordKey] = {}
     executable_scope_digests: Dict[str, str] = {}
     selected_namespace_digests: Dict[str, str] = {}

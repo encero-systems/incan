@@ -75,6 +75,7 @@ from compiler_body_projection import (
 )
 from compiler_body_keys import body_key, namespace_header_key, namespace_key, project_declaration_slot
 from compiler_rust_witnesses import checked_rust_slots, read_rust_witnesses
+from compiler_signature_documentation import SignatureDocSelection, stage_checked_documentation
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_body_values import CoveredBodyOwners, SelectedBodyRecord
 from compiler_selected_body_roots import BodyRootSelection
@@ -199,6 +200,7 @@ pub def prepare_compiled_bodies(
     provider_shapes: ProviderCallShapeSelection = ProviderCallShapeSelection(),
     ranked_methods: Dict[str, list[MethodLookup]] = {},
     ranked_rust_witnesses: str = "",
+    documentation: SignatureDocSelection = SignatureDocSelection(),
 ) -> Result[PreparedCompiledBodies, str]:
     """
     Stage one successful compiler sidecar through source projections and witnessed checker evaluations.
@@ -239,8 +241,8 @@ pub def prepare_compiled_bodies(
     record_work(Operation.EngineGraphStaging, "compiled-source-staging", staging_sources)
     order = authenticated.order
     executable, local_receipts = stage_compiled_scope_and_namespaces(
-        staged, authenticated, origin, selected, changed_sources, retained, cutoff, plan_output is not None,
-        provider_shapes,
+        staged, unit, authenticated, origin, selected, changed_sources, retained, cutoff, plan_output is not None,
+        provider_shapes, documentation,
     )?
     staging_bodies = begin_work()
     mut body_roots = BodyRootSelection(enabled=report_roots, restored=set(restored_body_ir))
@@ -309,9 +311,11 @@ pub def prepare_compiled_bodies(
 
 
 def stage_compiled_scope_and_namespaces(
-    mut staged: BorrowedMut[StagedCompiledBodySources], authenticated: Borrowed[AuthenticatedCompiledBodies],
+    mut staged: BorrowedMut[StagedCompiledBodySources], unit: Borrowed[UnitDescription],
+    authenticated: Borrowed[AuthenticatedCompiledBodies],
     origin: str, selected: Option[Snapshot], changed_sources: list[RecordKey], retained: list[SelectedBodyRecord],
     cutoff: EditCutoff, has_plan: bool, provider_shapes: Borrowed[ProviderCallShapeSelection],
+    documentation: SignatureDocSelection,
 ) -> Result[tuple[ExecutableCallInputs, PublicationLocalReceipts], str]:
     """Stage scope, namespace order and namespaces in the same transaction as their dependent bodies."""
     staging_scope = begin_work()
@@ -339,6 +343,11 @@ def stage_compiled_scope_and_namespaces(
         staged.source.add(slot, dependencies.retained[slot])
     if staged.source.rust_records:
         stage_namespace_rust_reads(staged.transaction, staged.source, authenticated, retained, origin, dependencies.modules)?
+    stage_checked_documentation(
+        staged.transaction, staged.source, unit, selected, origin,
+        [item.module for item in authenticated.outputs.namespaces],
+        authenticated.documentation, authenticated.outputs.values, dependencies.modules, documentation,
+    )?
     record_work(Operation.EngineGraphStaging, "compiled-scope-order", staging_scope)
     staging_namespaces = begin_work()
     stage_compiled_namespaces(
@@ -418,6 +427,8 @@ def stage_compiled_body_values(
                     local_reads.append(prepared_product_request(signature_scope_key(key)))
                 None => pass
         local_reads.extend([prepared_product_request(key) for key in offered])
+        signature_reads = source.signature_documentation.get(value.identity, [])
+        local_reads.extend([prepared_product_request(key) for key in signature_reads])
         if source.rust_records:
             local_reads.extend([prepared_product_request(key) for key in source.rust_reads_by_owner(value.identity)])
         local_receipt = source.receipt(scope, local_key, local_reads, position.evidence)?
@@ -923,6 +934,7 @@ def lowering_witnesses(
     mut witnessed: set[str] = set()
     add_fresh_lowering_witnesses(
         witnesses, witnessed, projections, fresh, unit, origin, project_sources, orders, scopes, provider_shapes,
+        source.signature_documentation,
     )?
     if len(retained) == 0:
         return Ok(Ok(witnesses))
@@ -977,6 +989,7 @@ def lowering_witnesses(
                         "scope-name",
                         # Only an editable dependency's declaration is a checked owner's span read.
                         "owner-span",
+                        SourceFamily.PublishedDocumentation.value(),
                     ]:
                         encoded = encode_record_key(input)?
                         value = match store_result(get(prior, encoded))?:
