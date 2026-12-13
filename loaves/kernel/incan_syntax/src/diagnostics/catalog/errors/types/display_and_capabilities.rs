@@ -49,6 +49,8 @@ pub enum UnprintableValue<'a> {
     /// A value of type `None`, such as the result of a function that returns `None` or the side of a `Result` that
     /// nothing gives another type.
     NoneValue,
+    /// A `Type[T]` token, which carries checked type evidence and no text (RFC 107).
+    TypeToken,
     /// A model, class, enum or newtype value whose type provides no `Display`.
     Nominal {
         /// The type as the checker names it.
@@ -68,6 +70,7 @@ impl UnprintableValue<'_> {
             Self::Function => "function".to_string(),
             Self::Bytes => "bytes value".to_string(),
             Self::NoneValue => "None value".to_string(),
+            Self::TypeToken => "type token".to_string(),
             Self::Nominal { type_name } => match name {
                 Some(_) => format!("{type_name} value"),
                 None => return format!("a value of type '{type_name}'"),
@@ -119,6 +122,9 @@ pub fn value_has_no_printed_form(
         }
         UnprintableValue::NoneValue => {
             "Display a value of another type; a Result side that nothing else types is None, so annotate the Result's type to give that side one".to_string()
+        }
+        UnprintableValue::TypeToken => {
+            "A `Type[T]` token is not a runtime type object; display a name the program chooses, such as `T.__class_name__()` in a generic helper".to_string()
         }
         UnprintableValue::Nominal { type_name } => {
             // Spell the structure form with the operand's own name; any other expression gets the format spec alone,

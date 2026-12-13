@@ -81,7 +81,7 @@ pub use mismatches_and_functions::{
     type_mismatch, type_name_used_as_value, type_token_operation_not_supported, unknown_derive, value_not_callable,
     yield_outside_generator,
 };
-pub use mismatches_and_functions::{binding_without_type, expression_without_type};
+pub use mismatches_and_functions::{binding_without_type, expression_without_type, trait_used_as_type_argument};
 pub use mutability::{
     MutArgumentPlace, MutParameterChange, MutParameterCopy, MutParameterLabel, ReadOnlyScrutinee, SelfMutation,
     caller_visible_mut_parameter_held, caller_visible_mut_parameter_rebinding, capturing_callable_in_function_slot,

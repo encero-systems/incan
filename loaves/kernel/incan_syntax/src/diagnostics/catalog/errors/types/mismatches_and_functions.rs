@@ -378,6 +378,16 @@ pub fn type_name_used_as_value(name: &str, span: Span) -> CompileError {
         .with_note("Type tokens are explicit API values, not general runtime type objects")
 }
 
+/// Type error for a trait written where a generic call needs a type: a trait names a contract that types adopt, and the
+/// value form of a trait is its `Type[...]` token (RFC 107).
+pub fn trait_used_as_type_argument(name: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("Cannot use trait '{name}' as a type argument"), span)
+        .with_hint(format!(
+            "Pass a type that adopts '{name}', or take the trait itself as a `Type[{name}]` token parameter"
+        ))
+        .with_note("A type argument stands for one type; a trait is a contract that types adopt")
+}
+
 /// Type error for applying an ordinary runtime operation to a compile-time type token.
 pub fn type_token_operation_not_supported(operation: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Type tokens do not support {operation}"), span)
