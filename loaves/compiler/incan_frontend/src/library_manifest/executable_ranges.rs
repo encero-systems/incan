@@ -9,8 +9,9 @@ use incan_semantics_core::{CanonicalSymbolId, encode_incan_symbol_identity};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub(crate) const HEAD: &str = "executable-range-set";
-pub(crate) const RANGE: &str = "executable-range";
+pub(crate) use internal_models_native::library_fact_families::{
+    EXECUTABLE_RANGE as RANGE, EXECUTABLE_RANGE_SET as HEAD,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct RangeHead {

@@ -24,7 +24,7 @@ use super::{
 };
 
 /// Version of the Oven library-facts sidecar, including optional independently addressed values.
-pub const LOAF_FACTS_SCHEMA: &str = "incan.loaf-facts/1";
+pub use internal_models_native::library_fact_archive::LOAF_FACTS_SCHEMA;
 
 /// Open the exact install row identified by the library publication and its authenticated record directory.
 pub fn read_published_install_record(
@@ -127,7 +127,7 @@ impl PathInstallFacts {
             let (set, _) = PublishedFactSet::open_for_read(manifest_path, digest)?;
             (None, set)
         };
-        let (lookup, digest) = set.named_lookup()?;
+        let (lookup, digest) = set.named_lookup().map_err(LibraryManifestError::Invalid)?;
         let (record, indexed_rust_reexports, rust_reexport_manifest_format) = match install {
             Some(install) if install.path_lookup_digest == digest => {
                 if install.record.schema != INSTALL_RECORD_SCHEMA {
