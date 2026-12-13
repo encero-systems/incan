@@ -618,7 +618,10 @@ impl TypeChecker {
             }
             let mut origins: Vec<(String, Span)> = Vec::new();
             for (origin, _) in filtered_entries {
-                if origins.iter().any(|(existing, _)| existing == &origin) {
+                if origins
+                    .iter()
+                    .any(|(existing, _)| existing == &origin || self.same_trait_declaration(existing, &origin))
+                {
                     continue;
                 }
                 let span = entries
@@ -647,6 +650,13 @@ impl TypeChecker {
                     .push(errors::cross_trait_method_collision(left, right, &method, *span));
             }
         }
+    }
+
+    /// Whether two obligation origins name one trait declaration, as a direct adoption's local spelling and a
+    /// supertrait's package path do for a trait imported through a facade.
+    fn same_trait_declaration(&self, left: &str, right: &str) -> bool {
+        self.trait_identity_named(left)
+            .is_some_and(|identity| self.trait_identity_named(right).as_ref() == Some(&identity))
     }
 
     /// Check the same automatic Clone exposure that nominal method lookup uses for this owner.
