@@ -7,6 +7,7 @@
 #   42
 #   five
 #   13
+#   (11, 12)
 
 from std.traits.callable import Callable
 
@@ -25,6 +26,14 @@ model Renderer:
         return self.format_row(value)
 
 
+model Sequence with Callable[() -> int]:
+    value: int
+
+    def __call__(mut self) -> int:
+        self.value += 1
+        return self.value
+
+
 def total(a: int, b: int, c: int) -> int:
     return a + b + c
 
@@ -35,6 +44,11 @@ def three[F with Callable[(int, int, int) -> int]](mut callback: F) -> int:
 
 def zero[F with Callable[() -> int]](mut callback: F) -> int:
     return callback()
+
+
+def twice[F with Callable[() -> int]](mut callback: F) -> tuple[int, int]:
+    first = callback()
+    return (first, callback())
 
 
 def five[R, F with Callable[(int, int, int, int, int) -> R]](mut callback: F) -> R:
@@ -58,3 +72,4 @@ def main() -> None:
     println(thirteen(
         (a, b, c, d, e, f, g, h, i, j, k, l, m) => a + b + c + d + e + f + g + h + i + j + k + l + m,
     ))
+    println(twice(Sequence(value=10)))
