@@ -409,6 +409,8 @@ impl TypeChecker {
     }
 
     /// Apply a callable decorator value to the decorated binding type and return the post-decoration callable type.
+    /// Retain the direct decorator's argument order as binders. Body IR closes them with the same bindings it uses
+    /// for the callable signature, including any receiver passing mode selected for a method application.
     pub(in crate::typechecker) fn apply_decorator_callable(
         &mut self,
         display: &str,
@@ -449,17 +451,14 @@ impl TypeChecker {
         if self.errors.len() != error_count {
             return ResolvedType::Unknown;
         }
-        if factory_type_args.is_empty() && !self.decorator_callable_type_params.is_empty() {
-            let ordered = self
-                .decorator_callable_type_params
+        let decorator_parameters = std::mem::take(&mut self.decorator_callable_type_params);
+        if factory_type_args.is_empty()
+            && decorator_parameters
                 .iter()
-                .map(|parameter| type_bindings.get(parameter).cloned())
-                .collect::<Option<Vec<_>>>();
-            if let Some(ordered) = ordered {
-                factory_type_args = ordered;
-            }
+                .all(|parameter| type_bindings.contains_key(parameter))
+        {
+            factory_type_args = decorator_parameters.into_iter().map(ResolvedType::TypeVar).collect();
         }
-        self.decorator_callable_type_params.clear();
         if let [param] = params.as_slice()
             && matches!(param.ty, ResolvedType::TypeVar(_))
             && param.ty == *ret
