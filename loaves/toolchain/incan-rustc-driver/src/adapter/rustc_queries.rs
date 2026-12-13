@@ -1,5 +1,6 @@
 //! Planned native types, the active plan, refusals, and the native alias, signature and MIR queries.
 
+use super::active_plan::MirSource;
 use super::{
     Arc, Body, COMPILATION, Carrier, DriverError, FAILURE, LocalDefId, PlanError, PlanReader, Steal, Ty, TyCtxt,
     bodies, callees, declarations, types,
@@ -42,18 +43,40 @@ pub(super) fn install_active_plan(reader: Arc<PlanReader>) -> Result<(), DriverE
     Ok(())
 }
 
-/// Take the Plan out of the expansion session so executable ownership can move into the MIR query table.
-pub(super) fn take_active_plan() -> Result<PlanReader, DriverError> {
-    let reader = REQUEST_PLAN
-        .with(|slot| slot.borrow_mut().take())
-        .ok_or(DriverError::State)?;
-    Arc::try_unwrap(reader).map_err(|_| DriverError::State)
+/// Switch the active query reader after native metadata refines the request's declarations.
+pub(super) fn replace_active_plan(previous: &Arc<PlanReader>, next: Arc<PlanReader>) -> Result<(), DriverError> {
+    REQUEST_PLAN.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if !slot.as_ref().is_some_and(|reader| Arc::ptr_eq(previous, reader)) {
+            return Err(DriverError::State);
+        }
+        *slot = Some(next);
+        Ok(())
+    })
+}
+
+/// Retire the last preflight body reader before analysis starts, keeping only the product provider's owner leases.
+pub(super) fn release_preflight_bodies(reader: Arc<PlanReader>) -> Result<(), DriverError> {
+    REQUEST_PLAN.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if !slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &reader)) {
+            return Err(DriverError::State);
+        }
+        drop(slot.take());
+        let mut owned = Arc::try_unwrap(reader).map_err(|_| {
+            DriverError::Invocation("the native preflight reader is still borrowed after expansion".into())
+        })?;
+        owned.release_preflight_bodies()?;
+        *slot = Some(Arc::new(owned));
+        Ok(())
+    })
 }
 
 /// Release the reader on the compiler thread after rustc leaves the global query context.
 pub(super) fn retire_active_plan() -> Result<(), DriverError> {
     REQUEST_PLAN.with(|slot| {
         let reader = slot.borrow_mut().take().ok_or(DriverError::State)?;
+        reader.finish_checked_report()?;
         drop(reader);
         Ok(())
     })
@@ -64,13 +87,19 @@ pub(crate) fn active_plan() -> Result<Arc<PlanReader>, DriverError> {
     REQUEST_PLAN.with(|slot| slot.borrow().as_ref().map(Arc::clone).ok_or(DriverError::State))
 }
 
-/// Retain a typed adapter error, then abort this rustc invocation through its diagnostic boundary.
+/// Publish the first typed adapter refusal. Remaining queries can unwind without replacing its diagnostic.
 pub(super) fn refuse(tcx: TyCtxt<'_>, error: PlanError) -> ! {
-    let message = error.to_string();
     if let Ok(mut failure) = FAILURE.lock() {
+        if failure.is_some() {
+            drop(failure);
+            rustc_span::fatal_error::FatalError.raise();
+        }
+        let message = error.to_string();
         *failure = Some(error);
+        drop(failure);
+        tcx.dcx().fatal(message);
     }
-    tcx.dcx().fatal(message)
+    tcx.dcx().fatal(error.to_string())
 }
 
 /// Supply native aliases' exact metadata types, independently of their placeholder AST declarations. Concrete
@@ -182,29 +211,27 @@ pub(super) fn native_function_signature<'tcx>(
         Ok(plan) => plan,
         Err(error) => tcx.dcx().fatal(error.to_string()),
     };
-    let function = match plan.function_at(tcx, def) {
-        Ok(function) => function,
-        Err(error) => tcx.dcx().fatal(error.to_string()),
-    };
-    if let Some(function) = function.as_deref()
-        && super::late_hir::native_signature(def, function)
+    let function = selected_function(tcx, def, &plan).map(|(_, owner)| owner);
+    if let Some(owner) = function
+        && let Some(declaration) = plan.declarations_for(&plan).function(&owner.name)
+        && super::late_hir::native_signature(def, &declaration)
     {
         super::late_hir::track_input(tcx, def);
-        let signature = super::late_closure::native_signature(tcx, function).unwrap_or_else(|error| refuse(tcx, error));
+        plan.query_inputs.track_signature(tcx, &owner.name);
+        let signature =
+            super::late_closure::native_signature(tcx, &declaration).unwrap_or_else(|error| refuse(tcx, error));
         return rustc_middle::ty::EarlyBinder::bind(tcx, signature);
     }
-    if let Some(function) = function.as_deref() {
+    if let Some(function) = function {
         plan.query_inputs.track_signature(tcx, &function.name);
     }
     (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.fn_sig)(tcx, def).map_bound(|signature| {
-        let sites = function
-            .as_deref()
-            .map_or(&[][..], |function| function.generic_loans.as_slice());
+        let sites = function.map_or(&[][..], |function| function.generic_loans.as_slice());
         let retained = match crate::generic_loans::signature(tcx, signature, sites) {
             Ok(signature) => signature,
             Err(error) => refuse(tcx, error),
         };
-        let retained = match function.as_deref() {
+        let retained = match function {
             Some(function) => {
                 match crate::retained_result_loans::signature(tcx, retained, function.retained_result_source) {
                     Ok(signature) => signature,
@@ -217,10 +244,34 @@ pub(super) fn native_function_signature<'tcx>(
     })
 }
 
-/// Supply planned MIR from the selected owner, releasing its executable after the final query consumes it.
-pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal<Body<'tcx>> {
-    use super::native_frames::MirKind;
+/// Select the admitted mixed owner or the exact declaration of an ordinary native partition.
+fn selected_function<'a>(
+    tcx: TyCtxt<'_>,
+    def: LocalDefId,
+    plan: &'a PlanReader,
+) -> Option<(usize, &'a super::active_plan::NativeQueryOwner)> {
+    if super::late_hir::active() {
+        super::late_hir::selected_owner(tcx, def, plan)
+    } else {
+        plan.function_at(tcx, def)
+    }
+}
 
+/// Get the primary compiler-injected closure or coroutine of a planned function. A nested or later closure
+/// belongs to rustc, even if its parent has the same spelling as a planned item.
+fn planned_closure_owner(tcx: TyCtxt<'_>, def: LocalDefId) -> Option<LocalDefId> {
+    let id = def.to_def_id();
+    if tcx.def_kind(id) != rustc_hir::def::DefKind::Closure {
+        return None;
+    }
+    let parent = tcx.parent(id).as_local()?;
+    let primary = super::late_hir::callback_owner(def, parent)
+        .unwrap_or_else(|| tcx.def_key(id).disambiguated_data.disambiguator == 0);
+    primary.then_some(parent)
+}
+
+/// Supply planned MIR from the selected owner. Native placeholders and generated items retain stock MIR.
+pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal<Body<'tcx>> {
     super::late_hir::track_input(tcx, def);
     if super::late_hir::owns(def) == Some(false) && super::late_hir::owns(tcx.local_parent(def)) != Some(true) {
         return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);
@@ -229,40 +280,43 @@ pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal
         Ok(plan) => plan,
         Err(error) => tcx.dcx().fatal(error.to_string()),
     };
-    let read = match plan.mir_function(tcx, def) {
-        Ok(Some(read)) => read,
-        Ok(None) => return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def),
-        Err(error) => tcx.dcx().fatal(error.to_string()),
+    let closure_owner = planned_closure_owner(tcx, def);
+    let Some((position, function)) = selected_function(tcx, closure_owner.unwrap_or(def), &plan) else {
+        return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);
     };
-    let function = read.function();
     super::query_report::evaluated(tcx, def.to_def_id(), DepKind::mir_built);
-    plan.query_inputs.track_body(tcx, &function.name);
-    let result = match read.kind() {
-        Some(MirKind::Ordinary) => bodies::body(tcx, def, function),
-        Some(MirKind::GeneratorConstructor) => crate::captured_generators::constructor(tcx, def, function),
-        Some(MirKind::Coroutine) => crate::coroutines::body(tcx, def, function),
-        Some(MirKind::GeneratorCallback) => crate::captured_generators::callback(tcx, def, function),
-        Some(MirKind::ClosureCallback) => {
-            let lifted = match crate::closures::constructor(function)
-                .map(|(name, _)| plan.function(name))
-                .transpose()
-            {
-                Ok(lifted) => lifted.flatten(),
-                Err(error) => tcx.dcx().fatal(error.to_string()),
-            };
-            crate::closures::callback(tcx, def, function, lifted.as_deref())
+    let source = function.mir_source(plan.injected_body(&function.name), closure_owner.is_some());
+    let mut lease = None;
+    let body = match source {
+        MirSource::Stock => return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def),
+        MirSource::Frame { .. } | MirSource::Coroutine => {
+            plan.query_inputs.track_body(tcx, &function.name);
+            let frame = lease.insert(
+                plan.take_body(position, function)
+                    .unwrap_or_else(|error| refuse(tcx, error)),
+            );
+            match source {
+                MirSource::Coroutine => crate::coroutines::body(tcx, def, frame),
+                MirSource::Frame {
+                    generator: Some(generator),
+                } => crate::captured_generators::constructor(tcx, def, frame, generator),
+                _ => bodies::body(tcx, def, frame),
+            }
         }
-        None => {
-            drop(read);
-            return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);
+        MirSource::GeneratorCallback(generator) => {
+            plan.query_inputs.track_callback(tcx, &function.name);
+            crate::captured_generators::callback(tcx, def, &function.name, generator)
+        }
+        MirSource::ClosureCallback(closure) => {
+            plan.query_inputs.track_callback(tcx, &function.name);
+            crate::closures::callback(tcx, def, &function.name, closure)
         }
     };
-    match result {
+    match body {
         Ok(body) => {
-            if let Err(error) = read.finish() {
-                tcx.dcx().fatal(error.to_string());
-            }
-            tcx.alloc_steal_mir(body)
+            let mir = tcx.alloc_steal_mir(body);
+            drop(lease);
+            mir
         }
         Err(error) => refuse(tcx, error),
     }

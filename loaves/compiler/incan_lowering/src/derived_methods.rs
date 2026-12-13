@@ -1,6 +1,7 @@
 //! Standard derive methods: Clone of any admitted carrier, Display and comparison dunders.
 
 use incan_lang::lang::derives::DeriveId;
+use incan_lang::lang::magic_methods::{ComparisonDunderId, comparison_from_str};
 use incan_mir_plan_native::{
     CalleeKind, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
 };
@@ -16,7 +17,7 @@ use crate::decls::{has_derive, library_enum_item};
 use crate::element_places::is_element_place;
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, track_rvalue_moves};
 use crate::list_methods::materialized_receiver;
-use crate::method_calls::is_std_primitives_method;
+use crate::method_calls::{is_std_primitives_identity, is_std_primitives_method};
 use crate::numerics::numeric_carrier;
 use crate::operators::{binary_operator, scalar_operator_operand};
 use crate::options::{carrier_payload_value, clone_tuple_operand};
@@ -63,21 +64,7 @@ fn clone_place(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let ty = place_type(&builder.locals, &source);
-    let referent = match &ty {
-        PlanType::StringRef => Some(PlanType::String),
-        PlanType::TupleRef(elements) => Some(PlanType::Tuple(elements.clone())),
-        PlanType::ListRef(leaf, depth) => Some(PlanType::List(leaf.clone(), *depth)),
-        PlanType::SetRef(leaf) => Some(PlanType::Set(leaf.clone())),
-        PlanType::DictRef(key, value) => Some(PlanType::Dict(key.clone(), value.clone())),
-        PlanType::ModelRef(owner, name) => Some(PlanType::Model(*owner, name.clone())),
-        PlanType::EnumRef(owner, name) => Some(PlanType::Enum(*owner, name.clone())),
-        PlanType::ValidationErrorRef => Some(PlanType::ValidationError),
-        PlanType::ScalarRef(elements) if matches!(elements.as_slice(), [PlanType::Parameter(..)]) => {
-            elements.first().cloned()
-        }
-        _ => None,
-    };
-    if let Some(referent) = referent {
+    if let Some(referent) = clone_referent_type(&ty) {
         return clone_referent(builder, source, referent, destination, span);
     }
     if let PlanType::ScalarRef(elements) = &ty
@@ -132,6 +119,24 @@ fn clone_place(
             clone_into(builder, source, reference, callee, ty.clone(), destination, span)
         }
         _ => clone_builtin_place(builder, source, destination, span),
+    }
+}
+
+/// The checked storage a shared Clone receiver copies from, when it lends a referent.
+pub(crate) fn clone_referent_type(ty: &PlanType) -> Option<PlanType> {
+    match ty {
+        PlanType::StringRef => Some(PlanType::String),
+        PlanType::TupleRef(elements) => Some(PlanType::Tuple(elements.clone())),
+        PlanType::ListRef(leaf, depth) => Some(PlanType::List(leaf.clone(), *depth)),
+        PlanType::SetRef(leaf) => Some(PlanType::Set(leaf.clone())),
+        PlanType::DictRef(key, value) => Some(PlanType::Dict(key.clone(), value.clone())),
+        PlanType::ModelRef(owner, name) => Some(PlanType::Model(*owner, name.clone())),
+        PlanType::EnumRef(owner, name) => Some(PlanType::Enum(*owner, name.clone())),
+        PlanType::ValidationErrorRef => Some(PlanType::ValidationError),
+        PlanType::ScalarRef(elements) if matches!(elements.as_slice(), [PlanType::Parameter(..)]) => {
+            elements.first().cloned()
+        }
+        _ => None,
     }
 }
 
@@ -289,17 +294,24 @@ fn is_std_derive_method(target: &MethodTarget, module: &str, name: &str) -> bool
 
 /// Select the operator a dunder of the standard library's Eq or Ord names, never a same-name method.
 pub fn comparison_dunder(target: &MethodTarget) -> Option<BinOp> {
-    [
-        ("__eq__", BinOp::Eq),
-        ("__ne__", BinOp::Ne),
-        ("__lt__", BinOp::Lt),
-        ("__le__", BinOp::Le),
-        ("__gt__", BinOp::Gt),
-        ("__ge__", BinOp::Ge),
-    ]
-    .into_iter()
-    .find(|(name, _)| is_std_derive_method(target, "comparison", name))
-    .map(|(_, operator)| operator)
+    comparison_dunder_identity(target.canonical.as_ref()?)
+}
+
+/// Share standard comparison identity selection between demand preparation and method emission.
+pub(crate) fn comparison_dunder_identity(identity: &CanonicalSymbolId) -> Option<BinOp> {
+    let name = &identity.declaration_name;
+    let slot = comparison_from_str(name)?;
+    if !is_std_primitives_identity(identity, "derives", "comparison", name) {
+        return None;
+    }
+    Some(match slot {
+        ComparisonDunderId::Eq => BinOp::Eq,
+        ComparisonDunderId::Ne => BinOp::Ne,
+        ComparisonDunderId::Lt => BinOp::Lt,
+        ComparisonDunderId::Le => BinOp::Le,
+        ComparisonDunderId::Gt => BinOp::Gt,
+        ComparisonDunderId::Ge => BinOp::Ge,
+    })
 }
 
 /// Lower an explicit standard comparison dunder as the operator it names, through that operator's own lowering.
@@ -479,7 +491,7 @@ fn declares_own_method(
 }
 
 /// Whether a body inside the owner's declaration, or a trait slot recorded for it, has one of `names`.
-fn owns_method(module: &BodyIrModule, owner: &CanonicalSymbolId, names: &[&str]) -> bool {
+pub(crate) fn owns_method(module: &BodyIrModule, owner: &CanonicalSymbolId, names: &[&str]) -> bool {
     let named = |name: &str| names.contains(&name);
     let declared = module.bodies.iter().any(|body| {
         body.canonical.as_ref().is_some_and(|identity| {

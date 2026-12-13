@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, DefaultComputation, SharedIdentities};
+use incan_semantics_core::body_ir::{
+    Body, BodyIrModule, CallableParamDefault, DefaultComputation, SharedIdentities, StaticInitializer,
+};
 use incan_semantics_core::executable_representation::{decode_module, encode_module, executable_owner_scopes};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolNamespace};
 use internal_models_native::namespace_nominal_records::{FrameCarrierRead, FrameMemberReceiver, NominalFrameFacts};
@@ -15,8 +17,10 @@ use super::{ExecutableScopeRecords, validate_scope_slots};
 
 const SCOPE_DIRECTORY_VERSION: u32 = 1;
 const LAYOUT_BINDINGS_VERSION: u32 = 2;
-const COMPACT_BINDINGS_VERSION: u32 = 3;
-const PLAN_ROSTER_VERSION: u32 = 4;
+const COMPACT_SCOPE_VERSION: u32 = 3;
+const DECORATED_SCOPE_VERSION: u32 = 4;
+const STATIC_ROLE_VERSION: u32 = 5;
+const PLAN_ROSTER_VERSION: u32 = 6;
 
 /// Publish the planner's frame order and layout tables under the kernel's versioned
 /// checked-module codec. Keep executable statements and full nominal environments with their own graph records.
@@ -35,19 +39,11 @@ pub fn encode_namespace_plan_roster(
     let defaults = encode_default_rows(module)?;
     let mut bytes =
         postcard::to_allocvec(&(source, &scopes.digests, &scopes.slots)).map_err(|error| error.to_string())?;
-    let bodies: Vec<_> = module
-        .bodies
-        .iter_mut()
-        .map(|body| {
-            (
-                body.take_statement_block(),
-                std::mem::take(&mut body.panic_facts),
-                std::mem::take(&mut body.scopes),
-            )
-        })
-        .collect();
+    let bodies: Vec<_> = module.bodies.iter_mut().map(take_body_execution).collect();
+    let statics: Vec<_> = computed_static_bodies(module).map(take_body_execution).collect();
+    let decorators: Vec<_> = decorated_bodies(module).map(take_body_execution).collect();
     let default_statements = take_default_statements(module);
-    // Decorator originals follow these scopes in the directory. Their executable bodies stay inline in a roster.
+    // Decorator original scope slots follow these scopes in the directory.
     let projected_scopes = compact_frame_scopes(module, nominal_frames)
         .into_iter()
         .chain(compact_layout_scopes(module));
@@ -59,10 +55,14 @@ pub fn encode_namespace_plan_roster(
     for (default, statements) in ordinary_defaults_mut(module).zip(default_statements) {
         default.stmts = statements;
     }
-    for (body, (block, panics, lexical_scopes)) in module.bodies.iter_mut().zip(bodies) {
-        body.block = block;
-        body.panic_facts = panics;
-        body.scopes = lexical_scopes;
+    for (body, execution) in module.bodies.iter_mut().zip(bodies) {
+        restore_body_execution(body, execution);
+    }
+    for (body, execution) in computed_static_bodies(module).zip(statics) {
+        restore_body_execution(body, execution);
+    }
+    for (body, execution) in decorated_bodies(module).zip(decorators) {
+        restore_body_execution(body, execution);
     }
     for (scope, original) in executable_owner_scopes(module).zip(bindings) {
         *scope = original;
@@ -74,13 +74,63 @@ pub fn encode_namespace_plan_roster(
     Ok(payload)
 }
 
+/// A body's executable fields move out while its checked declaration is encoded, then return to the producer.
+pub(super) type BodyExecution = (
+    Arc<incan_semantics_core::body_ir::Block>,
+    Vec<incan_semantics_core::body_ir::PanicFact>,
+    Vec<incan_semantics_core::body_ir::ScopeInfo>,
+);
+
+/// Move the body payload without reading or copying any statements.
+pub(super) fn take_body_execution(body: &mut Body) -> BodyExecution {
+    (
+        body.take_statement_block(),
+        std::mem::take(&mut body.panic_facts),
+        std::mem::take(&mut body.scopes),
+    )
+}
+
+/// Return the checked execution fields after the declaration writer releases its borrow.
+pub(super) fn restore_body_execution(body: &mut Body, execution: BodyExecution) {
+    (body.block, body.panic_facts, body.scopes) = execution;
+}
+
+/// Select only the static initializer bodies that have an address in the exact graph executable.
+pub(super) fn computed_static_bodies(module: &mut BodyIrModule) -> impl Iterator<Item = &mut Body> {
+    module
+        .static_declarations
+        .iter_mut()
+        .filter_map(|declaration| match &mut declaration.initial {
+            StaticInitializer::Computed(body) => Some(body.as_mut()),
+            _ => None,
+        })
+}
+
+/// Lend each original and optional initializer in the same order as the executable namespace.
+pub(super) fn decorated_bodies(module: &mut BodyIrModule) -> impl Iterator<Item = &mut Body> {
+    module
+        .decorated_bindings
+        .iter_mut()
+        .flat_map(|binding| std::iter::once(&mut binding.original_body).chain(binding.initializer.as_deref_mut()))
+}
+
+/// Prove a declaration projection has no attached executable fields.
+pub(super) fn is_projected(body: &Body) -> bool {
+    body.block.stmts.is_empty() && body.panic_facts.is_empty() && body.scopes.is_empty()
+}
+
 /// Split the versioned roster field into its checked inventory and the independently read default rows.
 fn plan_roster_payload(bytes: &[u8]) -> Result<(u32, &[u8], &[u8]), String> {
     let ((version, roster_bytes), data): ((u32, usize), _) =
         postcard::take_from_bytes(bytes).map_err(|error| error.to_string())?;
     if !matches!(
         version,
-        SCOPE_DIRECTORY_VERSION | LAYOUT_BINDINGS_VERSION | COMPACT_BINDINGS_VERSION | PLAN_ROSTER_VERSION
+        SCOPE_DIRECTORY_VERSION
+            | LAYOUT_BINDINGS_VERSION
+            | COMPACT_SCOPE_VERSION
+            | DECORATED_SCOPE_VERSION
+            | STATIC_ROLE_VERSION
+            | PLAN_ROSTER_VERSION
     ) || roster_bytes > data.len()
     {
         return Err("unsupported namespace planning roster or invalid field length".into());
@@ -135,7 +185,7 @@ fn retain_fact_bindings<'a>(facts: &'a NominalFrameFacts, mut retain: impl FnMut
         match demand {
             FrameCarrierRead::Call { arguments, .. } => arguments.iter().for_each(&mut retain),
             FrameCarrierRead::Argument(ty) => retain(ty),
-            FrameCarrierRead::Iteration(_) | FrameCarrierRead::MatchBinding(_) => {}
+            FrameCarrierRead::Iteration(_) | FrameCarrierRead::MatchBinding(_) | FrameCarrierRead::StoredWalk(_) => {}
         }
     }
     for member in &facts.demands.members {
@@ -356,6 +406,18 @@ impl NamespaceDefaultRows {
     }
 }
 
+/// Lend the immutable scope keys for a selected companion without decoding its declarations or defaults.
+pub fn namespace_plan_scope_digests(bytes: &[u8], expected_source: &str) -> Result<Vec<String>, String> {
+    let (_, bytes, _) = plan_roster_payload(bytes)?;
+    let (source, scopes, slots): (&str, Vec<Option<String>>, Vec<usize>) =
+        postcard::take_from_bytes(bytes).map_err(|error| error.to_string())?.0;
+    if source != expected_source || source.is_empty() {
+        return Err("planning scope directory belongs to another namespace".into());
+    }
+    validate_scope_slots(&scopes, &slots)?;
+    Ok(scopes.into_iter().flatten().collect())
+}
+
 /// Reopen the compact planning inputs. Ordinary free frames need just their recorded placement and layout facts.
 /// The current roster supplies resolved bindings for native preparation. The checker may ask for the full selected
 /// declarations and scope, and executable consumers recover the full scope with the selected body.
@@ -378,7 +440,7 @@ pub fn open_namespace_plan_roster(
         LAYOUT_BINDINGS_VERSION => module.bodies.len(),
         _ => 0,
     };
-    let inline_originals = if version < PLAN_ROSTER_VERSION {
+    let inline_originals = if version < DECORATED_SCOPE_VERSION {
         module.decorated_bindings.len()
     } else {
         0
@@ -387,10 +449,9 @@ pub fn open_namespace_plan_roster(
         || executable_owner_scopes(&mut module)
             .take(separate_scopes)
             .any(|scope| !scope.is_empty())
-        || module
-            .bodies
-            .iter()
-            .any(|body| !body.block.stmts.is_empty() || !body.panic_facts.is_empty() || !body.scopes.is_empty())
+        || module.bodies.iter().any(|body| !is_projected(body))
+        || (version >= STATIC_ROLE_VERSION && computed_static_bodies(&mut module).any(|body| !is_projected(body)))
+        || (version >= PLAN_ROSTER_VERSION && decorated_bodies(&mut module).any(|body| !is_projected(body)))
     {
         return Err("planning roster has conflicting executable scope ownership".into());
     }
@@ -408,7 +469,7 @@ pub fn open_namespace_plan_roster(
     };
     let (body_slots, layout_slots) = slots.split_at(module.bodies.len());
     for (body, &slot) in module.bodies.iter_mut().zip(body_slots) {
-        if declaration_use.is_some() || (version < COMPACT_BINDINGS_VERSION && !has_deferred_declaration(body)) {
+        if declaration_use.is_some() || (version < COMPACT_SCOPE_VERSION && !has_deferred_declaration(body)) {
             let reason = declaration_use.unwrap_or("generic or member planning");
             body.named_type_identities = scope(slot, reason, body.direct_call_id.path())?;
         }

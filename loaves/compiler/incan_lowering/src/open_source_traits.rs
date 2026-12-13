@@ -130,7 +130,6 @@ impl SourceTraitItems {
         declarations: &BTreeMap<CanonicalSymbolId, OpenSourceTrait>,
         constructors: &ConstructorIndex,
         module: &BodyIrModule,
-        bodies: &BTreeMap<&CanonicalSymbolId, Option<crate::open_callables::SourceBody<'_>>>,
     ) -> Result<Self, String> {
         let mut result = Self {
             traits: Vec::new(),
@@ -152,15 +151,7 @@ impl SourceTraitItems {
                 }
                 let mut output = slot.output.clone();
                 scope.qualify(&mut output);
-                // A checked value placeholder contributes a slot without an executable default.
-                let has_body = slot.default
-                    && bodies.get(&slot.canonical).is_some_and(|body| {
-                        body.is_some_and(|(body, _, _)| {
-                            body.return_type == IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Unit)
-                                || !body.block.stmts.is_empty()
-                        })
-                    });
-                let method = layout(slot, &inputs, &output, &parameters, constructors, module, has_body)
+                let method = layout(slot, &inputs, &output, &parameters, constructors, module, slot.default)
                     .map_err(|error| format!("source trait {}.{}: {error}", identity.declaration_name, slot.name))?;
                 result.slots.insert(
                     slot.canonical.clone(),
@@ -172,7 +163,7 @@ impl SourceTraitItems {
                         output,
                     }),
                 );
-                if has_body {
+                if slot.default {
                     let mut binders = vec![OpenBinder {
                         name: "__IncanSelf".into(),
                         bounds: vec![OpenSourceBound {

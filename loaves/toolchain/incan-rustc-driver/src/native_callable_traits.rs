@@ -2,7 +2,8 @@
 
 use crate::ast_build::{binding, block, expression, expression_statement, global_path, ident, inherited, local};
 use crate::declarations;
-use crate::plan::{Plan, PlanType};
+use crate::native_declarations::DeclarationInputs;
+use crate::plan::PlanType;
 use rustc_ast as ast;
 use rustc_span::{Ident, Span, Symbol, kw, respan};
 use thin_vec::{ThinVec, thin_vec};
@@ -11,11 +12,10 @@ use thin_vec::{ThinVec, thin_vec};
 pub const FEATURES: &[&str] = &["fn_traits", "unboxed_closures"];
 
 /// Determine whether the checked plan asks for a native callable bridge.
-pub fn needed(plan: &Plan) -> bool {
+pub fn needed(plan: &DeclarationInputs<'_>) -> bool {
     plan.models.iter().any(|model| !model.callable_method.is_empty())
         || plan
-            .functions
-            .iter()
+            .functions()
             .any(|function| matches!(function.return_type, PlanType::SharedCallable(_)))
 }
 

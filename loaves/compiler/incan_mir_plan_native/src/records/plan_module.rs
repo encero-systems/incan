@@ -368,7 +368,7 @@ static PLAN_MODULE_ROSTER_SCHEMA: Schema = Schema::new(&[&PLAN_MODULE_ROSTER]);
 static PLAN_MODULE_PAGE_SCHEMA: Schema = Schema::new(&[&PLAN_MODULE_PAGE_SHAPE]);
 
 /// The exact graph and producer against which Oven selected the request's module pages.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlanSelectionScope {
     pub store_root: String,
     pub placement: String,
@@ -381,7 +381,7 @@ pub struct PlanSelectionScope {
 }
 
 /// The selected output key, content, function count, placement and namespace order of one module.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlanSelectedModule {
     pub module: String,
     pub output: String,
@@ -393,7 +393,7 @@ pub struct PlanSelectedModule {
 }
 
 /// One activation's module selection, independent of the files through which the compiler reads the page bodies.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlanModuleSelectionRecord {
     pub scope: PlanSelectionScope,
     pub modules: Vec<PlanSelectedModule>,
@@ -587,7 +587,7 @@ pub(crate) static WHOLE_ADMISSION: Shape = Shape {
 static WHOLE_ADMISSION_SCHEMA: Schema = Schema::new(&[&WHOLE_ADMISSION]);
 
 /// A lowering outcome that names the entire current positioned module selected by this compile request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WholeModuleAdmission {
     pub module: String,
     pub output: String,

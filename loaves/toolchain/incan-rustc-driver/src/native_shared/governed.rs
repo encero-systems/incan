@@ -243,7 +243,7 @@ mod tests {
 
     /// A selected library link authorizes its resolved archive and leaves an unrelated archive outside the grant.
     #[test]
-    fn carrier_receipt_accepts_only_selected_archive_paths() -> io::Result<()> {
+    fn carrier_admits_the_canonical_target_of_a_selected_recipe_input() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         let archive = directory.path().join("payload");
         let link = directory.path().join("libselected.rlib");

@@ -5,21 +5,42 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 
 use incan_semantics_core::body_ir::{
-    ArgumentElement, Body, BodyIrModule, Callee, Constant, LocalOrigin, MethodTarget, Operand, PlaceElem,
-    StaticInitializer,
+    ArgumentElement, Body, BodyIrModule, Callee, Constant, DecoratedBinding, DecoratedInitialization, LocalOrigin,
+    MethodTarget, Operand, Place, PlaceElem, Statement, StaticInitializer,
 };
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
-use internal_models_native::namespace_nominal_records::{FrameMemberRead, FrameMemberReceiver, NominalFrameFacts};
+use internal_models_native::namespace_nominal_records::{
+    CloneCallFacts, CollectionCallFacts, CollectionCallKind, FrameFormatFacts, FrameMemberRead, FrameMemberReceiver,
+    FrameStorageFacts, NativeCallFacts, NominalFrameFacts, OwnedCloneFacts, StaticMethodFacts,
+};
 
+use crate::frame_runtime::FrameRuntimeCall;
+use crate::frame_typed_runtime::TypedRuntimeCall;
 use crate::native_type_identity::ConstructorIndex;
-use crate::nominal_records::RecordedLayouts;
+use crate::nominal_records::{RecordedLayouts, RecordedNominalFrame};
 use crate::type_parameters::{
     UNBOUND_TYPE_PARAMETER, indexed_associated_type_arguments, instantiated_layout_types, substitute,
 };
 
 mod calls;
+mod native_calls;
 use calls::{GenericCall, visit_nominal_calls};
+pub(crate) use native_calls::native_call;
+use native_calls::{future_result_type, selected_native_call};
+
+#[path = "nominal_frame_walk.rs"]
+mod frame_walk;
+use frame_walk::{ReachedSites, StatementSites, visit_block};
+
+#[path = "closure_frame_facts.rs"]
+pub(crate) mod closure_frames;
+
+#[path = "nominal_frame_projection.rs"]
+mod projection;
+pub use projection::namespace_nominal_frames;
+pub(crate) use projection::{evaluator_owner, model_default_owner, project_default};
 
 /// The storage and selected-member inputs of a nominal frame. Closing a generic's types does not copy its statements.
 pub enum NominalFrame<'a> {
@@ -45,13 +66,18 @@ impl<'a> NominalFrame<'a> {
     }
 
     /// Close a checked generic frame's storage while borrowing the member calls from its original block.
-    fn instantiated(body: &'a Body, arguments: &[IncanType], recorded: &'a RecordedLayouts) -> Result<Self, String> {
+    fn instantiated(
+        body: &'a Body,
+        role: CheckedBodyRole,
+        arguments: &[IncanType],
+        recorded: &'a RecordedLayouts,
+    ) -> Result<Self, String> {
         let (locals, result) = instantiated_layout_types(body, arguments)?;
         Ok(Self::Instantiated {
             template: body,
             locals,
             result,
-            facts: recorded.namespace_frame(body)?.map(|frame| frame.facts),
+            facts: selected_role(recorded, body, role)?.map(|frame| frame.facts),
         })
     }
 
@@ -109,7 +135,7 @@ impl<'a> NominalFrame<'a> {
                 }
             }
             Self::Authored(body) | Self::Instantiated { template: body, .. } => {
-                let _: Result<(), Infallible> = visit_nominal_calls(&body.block.stmts, &mut |callee, args| {
+                let _: Result<(), Infallible> = visit_nominal_calls(&body.block.stmts, &mut |callee, args, _| {
                     retain_member_call(self, callee, args, types, selected);
                     Ok(())
                 });
@@ -169,50 +195,463 @@ fn receiver_field(step: &PlaceElem) -> Option<&CanonicalSymbolId> {
     }
 }
 
-/// Keep one positioned source fact per unambiguous owner above the executable frame's statement boundary.
-pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts> {
-    let mut owners = BTreeMap::new();
-    for body in &module.bodies {
-        if records_nominal_frame(body) {
-            owners
-                .entry(body.direct_call_id.path())
-                .and_modify(|previous| *previous = None)
-                .or_insert(Some(body));
+/// Visit directly selected runtime calls while checked control flow fixes their order.
+pub(crate) fn visit_runtime_calls<'a>(
+    declarations: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
+    body: &'a Body,
+    mut visit: impl FnMut(&str, usize),
+) {
+    visit_declared_inputs(
+        declarations,
+        (body, &body.block.stmts),
+        None,
+        &FrameStorageFacts::default(),
+        None,
+        |input, start| {
+            if let DeclaredFrameInput::Runtime(path) | DeclaredFrameInput::TypedRuntime(path, _) = input {
+                visit(path, start);
+            }
+        },
+        None,
+    )
+}
+
+/// Exact checked effects that require independently injected native declarations.
+pub(crate) enum FrameNativeUse<'a> {
+    /// An admitted foreign ABI at its checked source position.
+    Foreign(&'a incan_semantics_core::body_ir::CheckedForeignCall),
+    /// A pure type-level field-table operation.
+    FieldTable(&'a incan_semantics_core::body_ir::TypeMetadataTarget),
+    /// A clone selected for a checked whole receiver.
+    Clone(&'a CloneCallFacts),
+    /// A native trait formatter selected by checked operand storage.
+    Format(&'a FrameFormatFacts),
+    /// An implicit nominal copy selected by a value boundary or pattern binding.
+    OwnedClone(&'a OwnedCloneFacts),
+    /// An actual native guard needed by a checked static method.
+    StaticMethod(&'a StaticMethodFacts),
+}
+
+/// Select foreign declarations and metadata only from their exact checked operations.
+pub(crate) fn checked_native_use<'a>(callee: &'a Callee, args: &[ArgumentElement]) -> Option<FrameNativeUse<'a>> {
+    use incan_semantics_core::body_ir::TypeMetadataOperation;
+    match callee {
+        Callee::CheckedForeign(target) => Some(FrameNativeUse::Foreign(target)),
+        Callee::TypeMetadata(target) if target.operation == TypeMetadataOperation::Fields && args.is_empty() => {
+            Some(FrameNativeUse::FieldTable(target))
         }
+        _ => None,
     }
-    owners
-        .into_iter()
-        .filter_map(|(owner, body)| {
-            let body = body?;
-            let mut generic_calls = Vec::new();
-            let mut member_reads = Vec::new();
-            let _: Result<(), Infallible> = visit_nominal_calls(&body.block.stmts, &mut |callee, args| {
-                if let Some(read) = member_read(callee, args) {
-                    member_reads.push(read);
+}
+
+/// The native linkage input selected by a reached checked statement.
+pub(crate) enum DeclaredFrameInput<'a> {
+    /// A fixed runtime signature shared by the declared and emitted operation.
+    Runtime(&'static str),
+    /// Runtime facade whose exact native signature reads one checked carrier slot.
+    TypedRuntime(&'static str, usize),
+    /// An exact checked call whose linkage can depend on its destination and argument contract.
+    Call(&'a Callee, &'a [ArgumentElement], Option<&'a Place>),
+    /// A canonical call whose checked operands and result have already been selected.
+    SelectedCall(NativeCallFacts),
+    /// Checked collection operation and the slot that determines its native declaration.
+    Collection(CollectionCallFacts),
+    /// Checked plain-local clone whose native carrier is selected after closing its receiver.
+    Clone(CloneCallFacts),
+    /// A formatting site belonging to this executable.
+    Format(FrameFormatFacts),
+    /// Stored authority for an implicit copy.
+    OwnedClone(OwnedCloneFacts),
+    /// Checked borrower of a whole static model's native guard.
+    StaticMethod(StaticMethodFacts),
+    /// Whole checked static snapshot read.
+    StaticAccess(internal_models_native::namespace_nominal_records::StaticAccessFacts),
+    /// A structural field written under the owning static cell's exclusive guard.
+    StaticWrite(internal_models_native::namespace_nominal_records::StaticFieldWriteFacts),
+    /// A shared guarded call on a dictionary or set retained by the static.
+    StaticCollectionRead(internal_models_native::namespace_nominal_records::StaticCollectionReadFacts),
+    /// Path of one directly selected, named Rust constant operand.
+    RustItem(&'a str),
+}
+
+/// Project the native dependencies selected by checked statements, including their operand preparation.
+pub(crate) fn visit_declared_inputs<'a, 'visit>(
+    declarations: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
+    (body, statements): (&'a Body, &'a [Statement]),
+    generator: Option<bool>,
+    storage: &FrameStorageFacts,
+    statics: Option<&[incan_semantics_core::body_ir::StaticDeclaration]>,
+    mut visit: impl FnMut(DeclaredFrameInput<'a>, usize),
+    reached: Option<&'visit mut StatementSites<'a, 'visit>>,
+) {
+    let generator = generator.map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from);
+    let mut reached = reached.map(|visit| ReachedSites {
+        branches: Vec::new(),
+        text_loops: Vec::new(),
+        visit,
+    });
+    let mut cursors = BTreeMap::new();
+    visit_block(
+        body,
+        statements,
+        Some(body.block.scope),
+        false,
+        &mut false,
+        &mut |statement, site| {
+            let start = statement.span.start;
+            let active_loops = site
+                .filter(|site| !site.inside_unsafe)
+                .map_or(&[] as &[(usize, usize)], |site| site.text_loops);
+            let text_loops = storage.text_loops.as_deref().unwrap_or(&[]);
+            let cached = |slot| {
+                crate::frame_text_reads::checked_string_root(body, slot)
+                    && active_loops.iter().any(|&active| {
+                        crate::text_positions::loop_roots(text_loops, active)
+                            .binary_search(&slot)
+                            .is_ok()
+                    })
+            };
+            if let incan_semantics_core::body_ir::StatementKind::Loop { body } = &statement.kind {
+                if site.is_some_and(|site| !site.inside_unsafe) {
+                    for &slot in crate::text_positions::loop_roots(text_loops, (body.scope.0 as usize, start)) {
+                        if !cached(slot) {
+                            visit(
+                                DeclaredFrameInput::TypedRuntime(crate::text_positions::CHECKPOINT_STORAGE_PATH, slot),
+                                start,
+                            );
+                        }
+                    }
                 }
-                if let Some(call) = GenericCall::from_callee(callee) {
-                    generic_calls.push(call.record());
+                return;
+            }
+
+            let guarded_match = if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site
+                && let Some(statics) = statics
+            {
+                crate::frame_static_collections::checked_match(statement, statics, position, branches)
+            } else {
+                None
+            };
+            if site.is_some() {
+                if let Some(path) = crate::patterns::match_text_use(statement) {
+                    visit(DeclaredFrameInput::Runtime(path), start);
                 }
-                Ok(())
+                crate::frame_rust_items::visit_rust_items(&statement.kind, |path| {
+                    visit(DeclaredFrameInput::RustItem(path), start);
+                });
+                crate::frame_format_uses::visit_format_uses(body, statement, |format| {
+                    visit(DeclaredFrameInput::Format(format), start);
+                });
+                crate::frame_clone_uses::visit_owned_clones(body, statement, guarded_match.is_some(), |clone| {
+                    visit(DeclaredFrameInput::OwnedClone(clone), start);
+                });
+            }
+            if let Some(guarded_match) = guarded_match {
+                visit(DeclaredFrameInput::StaticCollectionRead(guarded_match), start);
+            }
+            if let incan_semantics_core::body_ir::StatementKind::Assign {
+                rvalue: incan_semantics_core::body_ir::Rvalue::Closure { body, .. },
+                ..
+            } = &statement.kind
+                && crate::function_items::is_named_callable(body)
+            {
+                for path in crate::callable_values::callable_registration_paths() {
+                    visit(DeclaredFrameInput::Runtime(path), start);
+                }
+            }
+            if let Some(statics) = statics {
+                crate::frame_static_access::visit_checked_accesses(statement, statics, |access| {
+                    visit(DeclaredFrameInput::StaticAccess(access), start);
+                });
+                if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site {
+                    crate::frame_static_access::visit_scalar_accesses(statement, statics, position, branches, |read| {
+                        visit(DeclaredFrameInput::StaticCollectionRead(read), start);
+                    });
+                    if let Some(read) =
+                        crate::frame_static_collections::checked_text_comparison(statement, statics, position, branches)
+                            .or_else(|| {
+                                crate::frame_static_collections::checked_dictionary_write(
+                                    statement, statics, position, branches,
+                                )
+                            })
+                            .or_else(|| {
+                                crate::frame_static_collections::checked_list_write(
+                                    statement, statics, position, branches,
+                                )
+                            })
+                    {
+                        visit(DeclaredFrameInput::StaticCollectionRead(read), start);
+                    }
+                    crate::frame_static_collections::visit_value_reads(
+                        body,
+                        statement,
+                        statics,
+                        position,
+                        branches,
+                        |read| {
+                            visit(DeclaredFrameInput::StaticCollectionRead(read), start);
+                        },
+                    );
+                }
+            }
+            if let Some(method) = crate::frame_collection_methods::checked_collection_method(statement) {
+                visit(DeclaredFrameInput::Collection(method), start);
+            }
+            if let Some(read) = crate::frame_carrier_methods::checked_carrier_read(statement) {
+                visit(DeclaredFrameInput::Collection(read), start);
+            }
+            if let Some(write) = crate::frame_carrier_writes::checked_carrier_write(statement) {
+                visit(DeclaredFrameInput::Collection(write), start);
+            }
+            if let Some(comparison) = crate::frame_comparisons::checked_comparison(body, statement) {
+                visit(DeclaredFrameInput::Collection(comparison), start);
+            }
+            if let Some(builtin) = crate::frame_sequence_builtins::checked_sequence_builtin(statement)
+                .or_else(|| crate::frame_sequence_builtins::checked_enumeration(statement))
+            {
+                visit(DeclaredFrameInput::Collection(builtin), start);
+            }
+            if let Some((path, local, finite)) = crate::frame_typed_runtime::checked_arithmetic(body, statement) {
+                visit(DeclaredFrameInput::TypedRuntime(path, local), start);
+                if finite {
+                    visit(
+                        DeclaredFrameInput::Runtime(FrameRuntimeCall::ValidateFloat.path()),
+                        start,
+                    );
+                }
+            }
+            if let Some(comparison) = crate::frame_comparisons::checked_indexed_comparison(statement) {
+                visit(DeclaredFrameInput::Collection(comparison), start);
+            } else {
+                crate::frame_indexed_fields::visit_materialized_operands(statement, |value| {
+                    visit(DeclaredFrameInput::Collection(value), start);
+                });
+            }
+            if let Some(value) = crate::frame_indexed_fields::checked_indexed_value(body, statement, &storage.polls) {
+                visit(DeclaredFrameInput::Collection(value), start);
+            }
+            if let Some(write) = crate::frame_indexed_fields::checked_indexed_assignment(statement) {
+                visit(DeclaredFrameInput::Collection(write), start);
+            }
+            if let Some(alias) = crate::frame_projected_aliases::checked_index_alias(body, statement) {
+                visit(DeclaredFrameInput::Collection(alias), start);
+            } else {
+                crate::frame_sequence_reads::visit_sequence_reads(body, statement, |input| {
+                    let DeclaredFrameInput::Collection(read) = input else {
+                        visit(input, start);
+                        return;
+                    };
+                    if cached(read.local)
+                        && let CollectionCallKind::Read { fields, operation } = &read.kind
+                        && fields.is_empty()
+                        && let Some(runtime) = crate::frame_text_reads::TextRead::from_sequence_read(*operation)
+                    {
+                        visit(
+                            DeclaredFrameInput::TypedRuntime(runtime.cached_path(), read.local),
+                            start,
+                        );
+                    } else {
+                        visit(DeclaredFrameInput::Collection(read), start);
+                    }
+                });
+            }
+            let typed_literal = crate::frame_literal_spreads::checked_typed_literal(body, statement);
+            let has_typed_literal = typed_literal.is_some();
+            if let Some(call) = typed_literal.or_else(|| crate::frame_collection_uses::checked_hash_literal(statement))
+            {
+                visit(DeclaredFrameInput::Collection(call), start);
+            }
+            if let Some(input) = crate::frame_source_operands::checked_projected_return(body, statement) {
+                visit(DeclaredFrameInput::Collection(input), start);
+            }
+            crate::frame_source_operands::visit_tuple_inputs(body, statement, |input| {
+                visit(DeclaredFrameInput::Collection(input), start);
             });
-            Some(NominalFrameFacts {
-                owner: owner.to_owned(),
-                canonical: body.canonical.clone()?,
-                local_count: body.locals.len(),
-                generic_calls,
-                demands: internal_models_native::namespace_nominal_records::FrameDemandFacts {
-                    generator: body.is_generator(),
-                    receiver_aliases: crate::class_inheritance::receiver_alias_edges(body),
-                    carriers: crate::carrier_reads::record_carrier_reads(body),
-                    members: member_reads,
-                },
-            })
-        })
-        .collect()
+            if let Some(constructor) = crate::frame_source_operands::checked_constructor_inputs(body, statement)
+                .or_else(|| crate::frame_source_operands::checked_variant_inputs(statement))
+            {
+                visit(DeclaredFrameInput::SelectedCall(constructor), start);
+            }
+            if !has_typed_literal
+                && let Some(list) = crate::frame_collection_uses::checked_collection_call(
+                    body,
+                    statement,
+                    &storage.taking,
+                    &storage.polls,
+                    &mut cursors,
+                )
+            {
+                visit(DeclaredFrameInput::Collection(list), start);
+            }
+            if let incan_semantics_core::body_ir::StatementKind::Call {
+                callee,
+                args,
+                destination,
+                ..
+            } = &statement.kind
+            {
+                if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site
+                    && let Some(method) =
+                        crate::frame_static_methods::checked_static_method(callee, args, start, position, branches)
+                {
+                    visit(DeclaredFrameInput::StaticMethod(method), start);
+                }
+                if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site
+                    && let Some(statics) = statics
+                    && let Some(read) = crate::frame_static_collections::checked_read(
+                        callee,
+                        args,
+                        destination.as_ref(),
+                        statics,
+                        start,
+                        position,
+                        branches,
+                    )
+                {
+                    visit(DeclaredFrameInput::StaticCollectionRead(read), start);
+                }
+                if let Some(join) =
+                    crate::sequence_builtins::TextJoinInput::for_checked_call(body, callee, args, || {
+                        *generator.get_or_init(|| body.is_generator())
+                    })
+                {
+                    if let Some(value) = args.first().and_then(ArgumentElement::as_one) {
+                        crate::runtime_calls::visit_text_borrow_facade(body, value, &mut |path| {
+                            visit(DeclaredFrameInput::Runtime(path), start);
+                        });
+                    }
+                    visit(DeclaredFrameInput::Runtime(join.path()), start);
+                }
+                if crate::call_arguments::local_call_owns_literal_text(&declarations, callee, args) {
+                    visit(
+                        DeclaredFrameInput::Runtime(crate::frame_runtime::FrameRuntimeCall::ConcatText.path()),
+                        start,
+                    );
+                }
+                if let Some((kind, local, literals)) = TypedRuntimeCall::checked(callee, args, destination.as_ref()) {
+                    for _ in 0..literals {
+                        visit(DeclaredFrameInput::Runtime(FrameRuntimeCall::ConcatText.path()), start);
+                    }
+                    visit(DeclaredFrameInput::TypedRuntime(kind.path(), local), start);
+                }
+                if let Some(call) = crate::frame_resize::checked_resize(body, callee, args, destination.as_ref(), start)
+                    .or_else(|| {
+                        crate::frame_sequence_builtins::checked_sequence_call(
+                            body,
+                            callee,
+                            args,
+                            destination.as_ref(),
+                            start,
+                        )
+                    })
+                {
+                    visit(DeclaredFrameInput::SelectedCall(call), start);
+                }
+                if let Some((read, local)) = crate::frame_text_reads::checked_call_checkpoint(callee, args)
+                    && cached(local)
+                {
+                    visit(DeclaredFrameInput::TypedRuntime(read.cached_path(), local), start);
+                } else {
+                    crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| {
+                        visit(DeclaredFrameInput::Runtime(path), start);
+                    });
+                }
+                crate::provider_calls::visit_authority_calls(body, callee, args, destination.as_ref(), |path| {
+                    visit(DeclaredFrameInput::Runtime(path), start);
+                });
+                if let Some(clone) = crate::frame_clone_uses::checked_clone(callee, args, start) {
+                    visit(DeclaredFrameInput::Clone(clone), start);
+                }
+                let future = site.filter(|_| {
+                    destination
+                        .as_ref()
+                        .and_then(whole_slot)
+                        .is_some_and(|slot| future_result_type(&body.locals[slot].ty))
+                });
+                if let Some(frame_walk::ReachedStatement { position, branches, .. }) = future
+                    && let Some(mut call) = native_call(body, callee, args, destination.as_ref(), start)
+                    && matches!(
+                        call.target.kind,
+                        SemanticSourceTargetKind::Function
+                            | SemanticSourceTargetKind::Method
+                            | SemanticSourceTargetKind::RustItem
+                    )
+                {
+                    call.future_site = Some(internal_models_native::namespace_nominal_records::CheckedFutureSite {
+                        statement: position,
+                        branches: branches.to_vec(),
+                    });
+                    visit(DeclaredFrameInput::SelectedCall(call), start);
+                } else {
+                    visit(DeclaredFrameInput::Call(callee, args, destination.as_ref()), start);
+                }
+            } else {
+                use incan_semantics_core::body_ir::{Rvalue, StatementKind};
+                let input = match &statement.kind {
+                    StatementKind::Assign {
+                        rvalue: Rvalue::Use(input),
+                        ..
+                    }
+                    | StatementKind::Return { value: Some(input) } => Some(input),
+                    _ => None,
+                };
+                if let Some(copy) =
+                    input.and_then(|source| crate::frame_collection_uses::checked_field_clone(source, start))
+                {
+                    visit(DeclaredFrameInput::Collection(copy), start);
+                }
+                crate::runtime_calls::visit_checked_statement_facades(body, &statement.kind, &storage.polls, |path| {
+                    visit(DeclaredFrameInput::Runtime(path), start);
+                });
+                if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site
+                    && let Some(statics) = statics
+                    && let Some(write) =
+                        crate::frame_static_writer::checked_field_write(statement, statics, position, branches)
+                {
+                    visit(DeclaredFrameInput::StaticWrite(write), start);
+                }
+            }
+        },
+        reached.as_mut(),
+    );
+}
+
+/// Project the lifted evaluator's formatting uses from its own reached statements.
+pub(crate) fn closure_format_uses(owner: &Body, statements: &[Statement]) -> Vec<FrameFormatFacts> {
+    let mut formats = Vec::new();
+    visit_block(
+        owner,
+        statements,
+        None,
+        false,
+        &mut false,
+        &mut |statement, site| {
+            if site.is_some() {
+                crate::frame_format_uses::visit_format_uses(owner, statement, |format| formats.push(format));
+            }
+        },
+        None,
+    );
+    formats
+}
+
+/// Keep only a plain local's declaration index, independently of any projected storage.
+pub(crate) fn whole_slot(place: &Place) -> Option<usize> {
+    place
+        .projection
+        .is_empty()
+        .then_some(place.local_id()?)
+        .map(|local| local.index())
 }
 
 /// Capture the same selected receiver input in a form that can be resolved after specialization.
 fn member_read(callee: &Callee, args: &[ArgumentElement]) -> Option<FrameMemberRead> {
+    if let Some((target, receiver)) = crate::stored_members::checked_shape_receiver(callee, args) {
+        return Some(FrameMemberRead {
+            target: target.clone(),
+            receiver: FrameMemberReceiver::Token(receiver.clone()),
+        });
+    }
     let Callee::Method(target) = callee else { return None };
     let ArgumentElement::One(operand) = args.first()? else {
         return None;
@@ -317,6 +756,29 @@ struct ScheduledFrame<'a> {
     body: &'a Body,
     arguments: Vec<IncanType>,
     ancestors: Vec<String>,
+    decoration: Option<&'a DecoratedBinding>,
+}
+
+/// A checked callable application that needs no separate receiver or callable-storage selection.
+pub(crate) struct ClosedCallable {
+    /// The positioned template declaration selected by the checked call.
+    pub(crate) template: CanonicalSymbolId,
+    /// Arguments closed against all enclosing binders.
+    pub(crate) arguments: Vec<IncanType>,
+}
+
+impl<'a> ScheduledFrame<'a> {
+    /// A closed decorated wrapper materializes its original and one initializer under separate checked roles.
+    fn roles(&self) -> impl Iterator<Item = (&'a Body, CheckedBodyRole)> {
+        std::iter::once((self.body, CheckedBodyRole::Callable)).chain(self.decoration.into_iter().flat_map(|binding| {
+            std::iter::once((&binding.original_body, CheckedBodyRole::OriginalCallable)).chain(
+                binding
+                    .initializer
+                    .as_deref()
+                    .map(|body| (body, CheckedBodyRole::DecoratorInitializer)),
+            )
+        }))
+    }
 }
 
 /// Drain layout requests in discovery order while retaining only exact checked keys after processing.
@@ -352,58 +814,80 @@ pub(crate) fn computed_static_frames(module: &BodyIrModule) -> impl Iterator<Ite
 }
 
 /// Prepare only newly closed callable frames. Complete scheduling before the caller consumes the layout inputs.
-pub fn instantiated_nominal_frames<'a>(
+pub(crate) fn instantiated_nominal_frames<'a>(
     constructors: &ConstructorIndex,
     module: &'a BodyIrModule,
     recorded: &'a RecordedLayouts,
+    mut callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<Vec<NominalFrame<'a>>, String> {
     let mut frames = Vec::new();
     let mut pending = ScheduledFrames::default();
-    for body in &module.bodies {
-        if body.type_parameters.is_empty() {
+    for (body, role) in module.executable_roles() {
+        if role == CheckedBodyRole::StaticInitializer || body.type_parameters.is_empty() {
             schedule_frame(
                 constructors,
                 module,
                 body,
-                Some(recorded),
+                selected_role(recorded, body, role)?,
                 (&[], &[]),
                 &mut pending,
                 &[],
             )?;
         }
     }
-    for body in computed_static_frames(module) {
-        schedule_frame(constructors, module, body, None, (&[], &[]), &mut pending, &[])?;
-    }
     while let Some(request) = pending.pending.pop_front() {
-        // This inventory closes layout types only; executable callable ownership is selected by call lowering. A
-        // method or property whose owner placeholders the recorded arguments leave open grants no layout; every other
-        // instantiation failure is refused.
-        match NominalFrame::instantiated(request.body, &request.arguments, recorded) {
-            Ok(frame) => frames.push(frame),
-            Err(error) => {
-                if owner_dependent(request.body) && error.starts_with(UNBOUND_TYPE_PARAMETER) {
-                    continue;
-                }
-                return Err(error);
-            }
-        }
         let Some(identity) = &request.body.canonical else {
             return Err("unsupported Body IR nominal frame without canonical identity".into());
         };
         let mut ancestry = request.ancestors.clone();
         ancestry.push(identity.render_compact());
-        schedule_frame(
-            constructors,
-            module,
-            request.body,
-            Some(recorded),
-            (&request.body.type_parameters, &request.arguments),
-            &mut pending,
-            &ancestry,
-        )?;
+        if let Some(callables) = callables.as_deref_mut()
+            && matches!(
+                identity.kind,
+                SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method
+            )
+            && !request
+                .arguments
+                .iter()
+                .any(|ty| matches!(ty, IncanType::Function { .. }))
+        {
+            callables.push(ClosedCallable {
+                template: identity.clone(),
+                arguments: request.arguments.clone(),
+            });
+        }
+        for (body, role) in request.roles() {
+            // An unresolved owner binder contributes no layout. Every other instantiation failure is refused.
+            match NominalFrame::instantiated(body, role, &request.arguments, recorded) {
+                Ok(frame) => frames.push(frame),
+                Err(error) if owner_dependent(body) && error.starts_with(UNBOUND_TYPE_PARAMETER) => continue,
+                Err(error) => return Err(error),
+            }
+            schedule_frame(
+                constructors,
+                module,
+                body,
+                selected_role(recorded, body, role)?,
+                (&body.type_parameters, &request.arguments),
+                &mut pending,
+                &ancestry,
+            )?;
+        }
     }
     Ok(frames)
+}
+
+/// Read layout demands under the same exact executable role used for this frame's checked body lease.
+fn selected_role<'a>(
+    recorded: &'a RecordedLayouts,
+    body: &Body,
+    role: CheckedBodyRole,
+) -> Result<Option<RecordedNominalFrame<'a>>, String> {
+    if role == CheckedBodyRole::Callable {
+        recorded.namespace_frame(body)
+    } else {
+        recorded.namespace_role(body, role)
+    }
 }
 
 /// Methods and properties close their owner's placeholders through the receiver; plain functions never do.
@@ -418,7 +902,7 @@ fn schedule_frame<'a>(
     constructors: &ConstructorIndex,
     module: &'a BodyIrModule,
     body: &Body,
-    recorded: Option<&RecordedLayouts>,
+    facts: Option<RecordedNominalFrame<'_>>,
     (names, arguments): (&[String], &[IncanType]),
     pending: &mut ScheduledFrames<'a>,
     ancestors: &[String],
@@ -440,15 +924,13 @@ fn schedule_frame<'a>(
         };
         schedule_call(module, target, type_args, names, arguments, pending, ancestors)
     };
-    if let Some(recorded) = recorded
-        && let Some(frame) = recorded.namespace_frame(body)?
-    {
+    if let Some(frame) = facts {
         for call in &frame.facts.generic_calls {
             schedule(GenericCall::from_record(call), frame.rebound_calls)?;
         }
         return Ok(());
     }
-    visit_nominal_calls(&body.block.stmts, &mut |callee, _| {
+    visit_nominal_calls(&body.block.stmts, &mut |callee, _, _| {
         if let Some(call) = GenericCall::from_callee(callee) {
             schedule(call, None)?;
         }
@@ -506,8 +988,25 @@ fn schedule_call<'a>(
         body,
         arguments: closed,
         ancestors: ancestors.to_vec(),
+        decoration: per_instantiation_binding(module, identity),
     });
     Ok(())
+}
+
+/// Lend the per-instance decorator that owns the application's additional checked roles.
+pub(crate) fn per_instantiation_binding<'a>(
+    module: &'a BodyIrModule,
+    identity: &CanonicalSymbolId,
+) -> Option<&'a DecoratedBinding> {
+    per_instantiation_binding_index(module, identity).map(|index| &module.decorated_bindings[index])
+}
+
+/// Address the selected per-instance binding in the joined checked declaration roster.
+pub(crate) fn per_instantiation_binding_index(module: &BodyIrModule, identity: &CanonicalSymbolId) -> Option<usize> {
+    module.decorated_bindings.iter().position(|binding| {
+        binding.initialization == DecoratedInitialization::PerInstantiation
+            && binding.original_body.canonical.as_ref() == Some(identity)
+    })
 }
 
 /// Require closed argument trees; native carrier admission validates the remaining type forms.

@@ -11,12 +11,16 @@ use crate::classes::body_module_identity;
 
 /// Shared immutable candidate positions across ordinary, instantiated, and lifted frames; duplicates keep source
 /// order.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct BodyIndex {
+    #[serde(with = "crate::receipt_fields")]
     pub entries: Arc<BTreeMap<CanonicalSymbolId, Vec<usize>>>,
     pub count: usize,
+    #[serde(with = "crate::receipt_fields")]
     modules: Arc<BTreeMap<String, Vec<usize>>>,
+    #[serde(with = "crate::receipt_fields::maybe_shared")]
     unavailable_owner: Option<Arc<str>>,
+    #[serde(skip)]
     templates: Arc<OnceLock<BTreeMap<String, Vec<usize>>>>,
 }
 

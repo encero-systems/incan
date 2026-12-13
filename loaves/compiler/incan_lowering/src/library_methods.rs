@@ -179,7 +179,7 @@ fn library_ordinary_parameter_types(
         let parameter = substitute(&delegation.parameters[index], names, closed)?;
         require_native_union_signature(&parameter, &builder.intrinsics, native_delegation(delegation))?;
         match delegation.declaration_frame() {
-            Some(frame) => ordinary_types.push(call_parameter_type(builder, frame, &frame.params[index])?),
+            Some(frame) => ordinary_types.push(call_parameter_type(builder, frame.into(), &frame.params[index])?),
             None => ordinary_types.push(native_source_type(
                 builder.constructors(),
                 builder.nominals(),
@@ -333,23 +333,31 @@ fn library_receiver(
         receiver = dereferenced_place(&receiver, referent.clone(), span)?;
         source = referent;
     }
-    match declared {
-        IncanType::Ref(_) => {
-            let reference = temporary(builder, shared_receiver_type(source)?, span);
-            builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(receiver), span));
-            Ok(reference)
-        }
-        IncanType::RefMut(_) => match source {
-            PlanType::Model(owner, name) => {
-                let reference = temporary(builder, PlanType::ModelMutRef(owner, name), span);
-                builder.emit(plan_assign(reference.clone(), RvalueKind::MutBorrow(receiver), span));
-                Ok(reference)
-            }
-            _ => Err(format!(
-                "the mutable standard library receiver requires a nominal layout; body={}; receiver={source:?}; at={}:{}:{}",
-                builder.name, span.file, span.line, span.column
-            )),
-        },
+    let ty = library_receiver_parameter_type(declared, source, &builder.name, span)?;
+    let reference = temporary(builder, ty, span);
+    let loan = if matches!(declared, IncanType::RefMut(_)) {
+        RvalueKind::MutBorrow(receiver)
+    } else {
+        RvalueKind::Borrow(receiver)
+    };
+    builder.emit(plan_assign(reference.clone(), loan, span));
+    Ok(reference)
+}
+
+/// Declare the compiled method's receiver loan from the checked source storage after any required reborrow.
+pub(crate) fn library_receiver_parameter_type(
+    declared: &IncanType,
+    source: PlanType,
+    body: &str,
+    span: &SourceSpan,
+) -> Result<PlanType, String> {
+    match (declared, source) {
+        (IncanType::Ref(_), source) => shared_receiver_type(source),
+        (IncanType::RefMut(_), PlanType::Model(owner, name)) => Ok(PlanType::ModelMutRef(owner, name)),
+        (IncanType::RefMut(_), source) => Err(format!(
+            "the mutable standard library receiver requires a nominal layout; body={body}; receiver={source:?}; at={}:{}:{}",
+            span.file, span.line, span.column
+        )),
         _ => Err("unsupported Body IR by-value stdlib method receiver".into()),
     }
 }

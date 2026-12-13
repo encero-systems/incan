@@ -1,0 +1,308 @@
+//! Publish whole checked cell reads before their executable opens.
+
+use incan_mir_plan_native::{
+    Callee as NativeCallee, CalleeKind, EnumDeclaration, ExternalFunction, PlanType, SourceSpan,
+};
+use incan_semantics_core::body_ir::{
+    ArgumentElement, CallableTarget, Callee, FormatPart, GlobalPlace, Operand, OwnershipFact, Place, Rvalue, Statement,
+    StatementKind, StaticDeclaration,
+};
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
+use internal_models_native::namespace_nominal_records::{
+    ClosureBranch, StaticAccessFacts, StaticCollectionOperation, StaticCollectionReadFacts, StaticReceiverProjection,
+};
+
+use crate::computed_statics::{declared_static_guard, has_native_static_cell, linked_static, linked_static_item};
+use crate::decls::{ScalarCellOperation, static_slot_for};
+use crate::function_frames::FrameSelection;
+use crate::static_guards::GuardedReadSignature;
+use crate::static_storage::{linked_snapshot_declaration, linked_store_declaration, local_cell_snapshot};
+
+/// Retain scalar reads and writes by cell identity so a consumer binds them in the declaring unit.
+pub(crate) fn visit_scalar_accesses(
+    statement: &Statement,
+    statics: &[StaticDeclaration],
+    position: usize,
+    branches: &[ClosureBranch],
+    mut retain: impl FnMut(StaticCollectionReadFacts),
+) {
+    let mut read = |operand: &Operand| {
+        if let Operand::Place(operand) = operand
+            && let Some(storage) = checked_scalar_cell(&operand.place, statics, false, statement.span.start)
+        {
+            retain(scalar_access(
+                storage,
+                StaticCollectionOperation::ScalarRead,
+                position,
+                branches,
+            ));
+        }
+    };
+    match &statement.kind {
+        StatementKind::Assign { place, rvalue } => {
+            match rvalue {
+                Rvalue::Use(input) | Rvalue::UnaryOp(_, input) => read(input),
+                Rvalue::BinaryOp(_, left, right) => {
+                    read(left);
+                    read(right);
+                }
+                Rvalue::Format(parts) => {
+                    for part in parts {
+                        if let FormatPart::Expr { operand, .. } = part {
+                            read(operand);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(storage) = checked_scalar_cell(place, statics, true, statement.span.start) {
+                retain(scalar_access(
+                    storage,
+                    StaticCollectionOperation::ScalarWrite,
+                    position,
+                    branches,
+                ));
+            }
+        }
+        StatementKind::Call { args, .. } => args.iter().filter_map(ArgumentElement::as_one).for_each(read),
+        StatementKind::Return { value: Some(value) } => read(value),
+        StatementKind::If { cond, .. }
+        | StatementKind::Assert {
+            kind: incan_semantics_core::body_ir::AssertionKind::Condition { cond },
+            ..
+        } => read(cond),
+        _ => {}
+    }
+}
+
+/// Select the scalar cell whose checked type determines its runtime operation.
+fn checked_scalar_cell(
+    place: &Place,
+    statics: &[StaticDeclaration],
+    store: bool,
+    start: usize,
+) -> Option<StaticAccessFacts> {
+    if !place.projection.is_empty() {
+        return None;
+    }
+    let storage = place.global()?;
+    let slot = crate::decls::static_slot(statics, storage).ok()?;
+    let declaration = &statics[slot];
+    if storage.identity.kind != SemanticSourceTargetKind::Static || has_native_static_cell(declaration) {
+        return None;
+    }
+    let incan_semantics_core::IncanType::Primitive(carrier) = &storage.ty else {
+        return None;
+    };
+    let carrier = crate::types::primitive_type(carrier).ok()?;
+    ScalarCellOperation::select(&carrier, store).ok()?;
+    Some(StaticAccessFacts {
+        storage: storage.identity.clone(),
+        storage_type: storage.ty.clone(),
+        start,
+    })
+}
+
+/// Record a whole-cell scalar operation without a field, ordinary operand, or synthetic helper.
+fn scalar_access(
+    storage: StaticAccessFacts,
+    operation: StaticCollectionOperation,
+    statement: usize,
+    branches: &[ClosureBranch],
+) -> StaticCollectionReadFacts {
+    StaticCollectionReadFacts {
+        storage,
+        receiver: StaticReceiverProjection {
+            fields: Vec::new(),
+            statement,
+            branches: branches.to_vec(),
+        },
+        operation,
+        arity: 0,
+        result: None,
+        operands: Vec::new(),
+        match_bindings: Vec::new(),
+    }
+}
+
+/// Declare the same scalar operation the body emits against local or linked cell storage.
+pub(crate) fn declare_scalar_access(
+    storage: &StaticDeclaration,
+    ty: &PlanType,
+    store: bool,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let linked = if store {
+        linked_store_declaration(storage, ty, span)?
+    } else {
+        linked_load_declaration(storage, ty, span)?
+    };
+    match linked {
+        Some(declaration) => Ok(declaration),
+        None => Ok(ScalarCellOperation::select(ty, store)?.declare(span)),
+    }
+}
+
+/// Resolve the exact producer getter shared by scalar and decorated-callable reads.
+pub(crate) fn linked_load_declaration(
+    storage: &StaticDeclaration,
+    ty: &PlanType,
+    span: &SourceSpan,
+) -> Result<Option<ExternalFunction>, String> {
+    let Some(accessors) = linked_static(storage) else {
+        return Ok(None);
+    };
+    let path = linked_static_item(storage, &accessors.load).ok_or("linked static has no declaring Loaf")?;
+    Ok(Some(ExternalFunction {
+        path,
+        type_arguments: Vec::new(),
+        parameters: Vec::new(),
+        return_type: ty.clone(),
+        span: span.clone(),
+    }))
+}
+
+/// Retain direct snapshots selected by an assignment, result, or explicitly written source call operand.
+pub(crate) fn visit_checked_accesses(
+    statement: &Statement,
+    statics: &[StaticDeclaration],
+    mut retain: impl FnMut(StaticAccessFacts),
+) {
+    let start = statement.span.start;
+    let mut read = |operand: &Operand| {
+        if let Operand::Place(read) = operand
+            && read.place.projection.is_empty()
+            && !matches!(read.fact, OwnershipFact::Unknown | OwnershipFact::MutBorrow)
+            && let Some(storage) = read.place.global()
+            && let Some(access) = checked_access(storage, statics, start)
+        {
+            retain(access);
+        }
+    };
+    match &statement.kind {
+        StatementKind::Assign {
+            rvalue: Rvalue::Use(input),
+            ..
+        }
+        | StatementKind::Return { value: Some(input) } => read(input),
+        StatementKind::Call { callee, args, .. } => {
+            let inputs = match callee {
+                Callee::Helper(incan_semantics_core::body_ir::HelperOp::StrJoin) => args.as_slice(),
+                Callee::Method(target) if target.canonical.is_some() && target.operation.is_none() => {
+                    args.get(1..).unwrap_or_default()
+                }
+                Callee::Function(CallableTarget::Named(target))
+                    if target.builtin == Some(incan_lang::lang::builtins::BuiltinFnId::Len) =>
+                {
+                    args.as_slice()
+                }
+                Callee::Function(CallableTarget::Named(target))
+                    if target.builtin.is_none()
+                        && target.canonical.as_ref().is_some_and(|identity| {
+                            matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+                        }) =>
+                {
+                    args.as_slice()
+                }
+                _ => &[],
+            };
+            for input in inputs.iter().filter_map(ArgumentElement::as_one) {
+                read(input);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Keep only actual checked storage, independent of symbol aliases and module initialization.
+fn checked_access(storage: &GlobalPlace, statics: &[StaticDeclaration], start: usize) -> Option<StaticAccessFacts> {
+    let identity = &storage.identity;
+    if !matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }) {
+        return None;
+    }
+    let cell = crate::decls::static_slot(statics, storage)
+        .ok()
+        .map(|slot| &statics[slot]);
+    // A module publishes its readers before the joined unit places its sibling modules' cells.
+    let authored_cell = matches!(
+        identity.kind,
+        SemanticSourceTargetKind::Static | SemanticSourceTargetKind::Const
+    );
+    if let Some(declaration) = cell {
+        if !has_native_static_cell(declaration) {
+            return None;
+        }
+    } else if !authored_cell || !matches!(identity.origin, SymbolOrigin::Module(_)) {
+        return None;
+    }
+    let access = StaticAccessFacts {
+        storage: identity.clone(),
+        storage_type: storage.ty.clone(),
+        start,
+    };
+    (authored_cell || access.is_callable_cell()).then_some(access)
+}
+
+/// Resolve the selected cell and declare its local snapshot or linked producer guard.
+pub(crate) fn declare_access(
+    frame: &FrameSelection<'_>,
+    access: &StaticAccessFacts,
+    native_owner: &str,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<Option<(GuardedReadSignature, CalleeKind)>, String> {
+    let slot = static_slot_for(&frame.program.statics, &access.storage, &access.storage_type)?;
+    let declaration = &frame.program.statics[slot];
+    if !has_native_static_cell(declaration) {
+        return Ok(None);
+    }
+    if linked_static(declaration).is_none() {
+        let kind = local_cell_snapshot(declaration, slot).ok_or("checked snapshot lost its local storage")?;
+        effects.push(NativeCallee {
+            kind,
+            span: span.clone(),
+        });
+        return Ok(None);
+    }
+    let storage = crate::layout_types::native_source_type(
+        &frame.program.constructors,
+        &frame.program.nominals,
+        &frame.program.enums,
+        frame.unions,
+        &access.storage_type,
+        intrinsics,
+        frame.file,
+    )?;
+    if access.is_callable_cell() {
+        externals.push(
+            linked_load_declaration(declaration, &storage, span)?
+                .ok_or("linked callable cell has no producer getter")?,
+        );
+        return Ok(None);
+    }
+    declare_linked_snapshot(frame, slot, native_owner, &storage, span, externals).map(Some)
+}
+
+/// Declare the selected whole linked binding once its checked storage type is known.
+fn declare_linked_snapshot(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    native_owner: &str,
+    storage: &PlanType,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(GuardedReadSignature, CalleeKind), String> {
+    let declaration = &frame.program.statics[slot];
+    let (header, _) = linked_snapshot_declaration(
+        declaration,
+        &frame.program.decorated_bindings,
+        native_owner,
+        storage,
+        span,
+        externals,
+    )?;
+    let guard = declared_static_guard(declaration, slot, header.name.clone(), false)?;
+    Ok((header, guard))
+}

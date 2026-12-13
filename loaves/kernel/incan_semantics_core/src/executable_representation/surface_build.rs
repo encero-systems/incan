@@ -53,6 +53,7 @@ pub struct PreparedSurface {
 }
 
 /// Semantic evidence collected before a consumer-visible implementation is separated into an addressed body.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ExecutableDeclarationFacts {
     /// Direct declarations required to check or execute this fragment.
     pub requirements: BTreeSet<CanonicalSymbolId>,
@@ -61,6 +62,7 @@ pub struct ExecutableDeclarationFacts {
 }
 
 /// One public declaration's recorded coverage reason and its producer-side diagnostic position.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct PublicationRefusal {
     /// Public declaration that was left uncovered.
     pub identity: CanonicalSymbolId,
@@ -83,6 +85,24 @@ pub struct SurfaceFragments {
     pub linked_statics: BTreeMap<CanonicalSymbolId, crate::body_ir::LinkedStaticAccessors>,
 }
 
+/// Checked source declarations for the compiled archive, with an optional reader for already encoded bodies.
+pub struct CompiledSurfaceBodies<'a> {
+    /// The authored callable inventory, in its checked declaration scope.
+    pub modules: &'a [BodyIrModule],
+    /// Read the original checked encoding when a declaration has already released its body to an archive.
+    pub archived: &'a dyn Fn(&Body) -> Result<Option<Vec<u8>>, ExecutableRepresentationError>,
+}
+
+impl<'a> CompiledSurfaceBodies<'a> {
+    /// Publish from checked bodies that are still held by the authored modules.
+    pub fn from_modules(modules: &'a [BodyIrModule]) -> Self {
+        Self {
+            modules,
+            archived: &|_| Ok(None),
+        }
+    }
+}
+
 impl SurfaceFragments {
     /// Encode a surface for an in-memory caller, retaining the checked archive in the returned value.
     pub fn encode(
@@ -92,7 +112,7 @@ impl SurfaceFragments {
         public: &BTreeSet<CanonicalSymbolId>,
         linked_layout: Option<LinkedLayoutProducer<'_>>,
         sources: &BTreeMap<&str, PublicationSource<'_>>,
-        compiled_modules: Option<&[BodyIrModule]>,
+        compiled: Option<CompiledSurfaceBodies<'_>>,
     ) -> Result<PreparedSurface, ExecutableRepresentationError> {
         let mut archive = Vec::new();
         let mut prepared = self.encode_to(
@@ -101,7 +121,7 @@ impl SurfaceFragments {
             public,
             linked_layout,
             sources,
-            compiled_modules,
+            compiled,
             &mut archive,
         )?;
         prepared.checked_bodies = archive;
@@ -118,18 +138,21 @@ impl SurfaceFragments {
         public: &BTreeSet<CanonicalSymbolId>,
         linked_layout: Option<LinkedLayoutProducer<'_>>,
         sources: &BTreeMap<&str, PublicationSource<'_>>,
-        compiled_modules: Option<&[BodyIrModule]>,
+        compiled: Option<CompiledSurfaceBodies<'_>>,
         checked_archive: &mut dyn std::io::Write,
     ) -> Result<PreparedSurface, ExecutableRepresentationError> {
-        let mut bodies = compiled_modules
-            .map(|modules| CheckedBodies::collect(modules, library, checked_archive))
+        let mut bodies = compiled
+            .map(|compiled| {
+                CheckedBodies::collect(compiled.modules, library, checked_archive)
+                    .map(|bodies| (bodies, compiled.archived))
+            })
             .transpose()?;
         let declaration_facts = if bodies.is_some() {
             declaration_facts(&mut self.admitted)?
         } else {
             BTreeMap::new()
         };
-        if let Some(bodies) = &mut bodies {
+        if let Some((bodies, _)) = &mut bodies {
             address_implementations(bodies, &mut self.admitted, &mut self.receivers, sources)?;
         }
         let (bytes, uncovered) = encode_surface(
@@ -163,8 +186,8 @@ impl SurfaceFragments {
             )?
             .0
         };
-        if let Some(bodies) = bodies {
-            bodies.finish()?;
+        if let Some((bodies, archived)) = bodies {
+            bodies.finish(archived)?;
         }
         Ok(PreparedSurface {
             bytes,
@@ -227,7 +250,7 @@ pub fn prepare_surface(
         public,
         linked_layout,
         &BTreeMap::new(),
-        native_storage.then_some(modules),
+        native_storage.then(|| CompiledSurfaceBodies::from_modules(modules)),
     )
 }
 

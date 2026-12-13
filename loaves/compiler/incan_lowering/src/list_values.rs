@@ -10,9 +10,9 @@ use incan_semantics_core::body_ir::{
 };
 
 use crate::array_views::borrow_array_slice;
-use crate::builtins::list_call;
+use crate::builtins::{emit_list_declaration, list_call, list_declaration};
 use crate::bytes_plan::bytes_literal;
-use crate::calls::instantiated_external_call;
+use crate::calls::{emit_instantiated_external, instantiated_external_call};
 use crate::carrier_operands::{boundary_operand, element_operand};
 use crate::checked_values::{
     clone_nominal_operand, reference_value_read, scalar_operand, scalar_place, validate_callback_place,
@@ -45,7 +45,6 @@ use crate::slice_inputs::{
 };
 use crate::statements::is_nominal_type;
 use crate::static_storage::read_static;
-use crate::strings::emit_text_helper;
 use crate::text_plan::{clone_text, clone_text_reference, owned_literal};
 use crate::text_positions;
 use crate::tuple_iterators::{clone_zip, zip_shape};
@@ -169,17 +168,24 @@ pub fn cloned_list(builder: &mut Builder, source: Place, span: &SourceSpan) -> R
     )?;
     let reference = list_borrow(builder, source, false, span)?;
     let output = temporary(builder, PlanType::List(leaf.clone(), depth), span);
-    list_call(
-        builder,
+    let declaration = clone_list_declaration(leaf, depth, span);
+    emit_list_declaration(builder, declaration, vec![reference], output.clone(), span);
+    Ok(output)
+}
+
+/// Declare the native copy of a vector from its checked shared storage.
+pub(crate) fn clone_list_declaration(
+    leaf: ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> incan_mir_plan_native::ExternalFunction {
+    list_declaration(
         "clone_list",
         list_element(&leaf, depth),
         vec![PlanType::ListRef(leaf.clone(), depth)],
         PlanType::List(leaf, depth),
-        vec![reference],
-        output.clone(),
         span,
-    );
-    Ok(output)
+    )
 }
 
 /// Materialize owned list and string values using each checked read's fact.
@@ -378,14 +384,10 @@ pub fn sequence_read_storage(builder: &mut Builder, source: Place, span: &Source
         return display_plan_operand(builder, read_place(source, false, span), span);
     }
     if ty == PlanType::FrozenBytes {
-        let output = temporary(builder, PlanType::List(ListLeaf::U8, 1), span);
-        external_call(
+        let output = crate::frame_text_reads::emit_text_read(
             builder,
-            "incan_native_runtime::copy_frozen_bytes",
-            vec![ty],
-            PlanType::List(ListLeaf::U8, 1),
+            crate::frame_text_reads::copy_frozen_bytes_declaration(span),
             vec![read_place(source, false, span)],
-            output.clone(),
             span,
         );
         builder.owned.push(output.local);
@@ -461,29 +463,21 @@ fn read_native_array(
 /// Borrow retained String storage for a Unicode-scalar read, using the loop's checkpoints for invariant text.
 fn read_text_element(builder: &mut Builder, place: Place, index: Operand, span: &SourceSpan) -> Result<Place, String> {
     let cached = text_positions::borrow(builder, &place, span);
+    let declaration = crate::frame_text_reads::TextRead::Index.declare(cached.is_some(), span);
     let reference = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(place), span));
+    let mut operands = vec![read_place(reference, false, span), index];
     if let Some(positions) = cached {
-        return Ok(emit_text_helper(
+        operands.push(positions);
+        return Ok(crate::frame_text_reads::emit_text_read(
             builder,
-            "index_text_cached",
-            PlanType::String,
-            vec![PlanType::StringRef, PlanType::Int, text_positions::reference_type()],
-            vec![read_place(reference, false, span), index, positions],
+            declaration,
+            operands,
             span,
         ));
     }
     let output = temporary(builder, PlanType::String, span);
-    instantiated_external_call(
-        builder,
-        "incan_std_primitives::strings::str_index",
-        vec![PlanType::StringRef],
-        vec![PlanType::StringRef, PlanType::Int],
-        PlanType::String,
-        vec![read_place(reference, false, span), index],
-        output.clone(),
-        span,
-    )?;
+    emit_instantiated_external(builder, declaration, operands, output.clone())?;
     Ok(output)
 }
 
@@ -584,13 +578,23 @@ pub fn copy_list_range(
         &place_type(&builder.locals, &place),
         "unsupported Body IR slicing non-list",
     )?;
-    let (view, element) = shared_list_view(builder, place, span)?;
-    let result = PlanType::List(leaf, depth);
-    let output = temporary(builder, result.clone(), span);
+    let (view, _) = shared_list_view(builder, place, span)?;
+    let declaration = list_range_declaration(leaf, depth, span);
+    let output = temporary(builder, declaration.return_type.clone(), span);
     let mut operands = vec![view];
     operands.extend(bounds);
-    list_call(
-        builder,
+    emit_list_declaration(builder, declaration, operands, output.clone(), span);
+    Ok(output)
+}
+
+/// Declare the selected slice-copy ABI with its checked element type and all optional bounds.
+pub(crate) fn list_range_declaration(
+    leaf: ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> incan_mir_plan_native::ExternalFunction {
+    let element = list_element(&leaf, depth);
+    list_declaration(
         "slice_list_view",
         element.clone(),
         vec![
@@ -602,12 +606,9 @@ pub fn copy_list_range(
             PlanType::Bool,
             PlanType::Int,
         ],
-        result,
-        operands,
-        output.clone(),
+        PlanType::List(leaf, depth),
         span,
-    );
-    Ok(output)
+    )
 }
 
 /// Read a list element field, copying shared references and scalar values while cloning owned values.
@@ -833,7 +834,7 @@ pub fn list_assignment(
             }
             list_call(
                 builder,
-                "empty_list",
+                crate::builtins::EMPTY_LIST,
                 element.clone(),
                 Vec::new(),
                 ty,
@@ -892,20 +893,32 @@ pub fn append_list_value(
     depth: i64,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let element = list_element(leaf, depth);
     let reference = list_borrow(builder, output.clone(), true, span)?;
     let unit = temporary(builder, PlanType::Unit, span);
-    list_call(
+    emit_list_declaration(
         builder,
-        "append_list",
-        element.clone(),
-        vec![PlanType::ListMutRef(leaf.clone(), depth), element],
-        PlanType::Unit,
+        append_list_declaration(leaf, depth, span),
         vec![reference, value],
         unit,
         span,
     );
     Ok(())
+}
+
+/// Declare one append against a list literal's exact element and exclusive vector carrier.
+pub(crate) fn append_list_declaration(
+    leaf: &ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> incan_mir_plan_native::ExternalFunction {
+    let element = list_element(leaf, depth);
+    list_declaration(
+        crate::builtins::APPEND_LIST,
+        element.clone(),
+        vec![PlanType::ListMutRef(leaf.clone(), depth), element],
+        PlanType::Unit,
+        span,
+    )
 }
 
 /// Freeze a list literal: build the list, then keep it for the program as the frozen list's storage.
@@ -918,24 +931,35 @@ pub fn frozen_list_assignment(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let ty = place_type(&builder.locals, &target);
-    let snapshot = frozen_list_snapshot_type(&ty)?;
-    let values = temporary(builder, snapshot.clone(), span);
+    let declaration = freeze_list_declaration(&ty, span)?;
+    let values = temporary(builder, declaration.parameters[0].clone(), span);
     list_assignment(builder, values.clone(), value, span)?;
-    let PlanType::FrozenCollection(_, elements) = &ty else {
-        return Err("unsupported Body IR frozen list assignment".into());
-    };
-    instantiated_external_call(
+    emit_instantiated_external(
         builder,
-        "incan_native_runtime::freeze_list",
-        elements.clone(),
-        vec![snapshot],
-        ty.clone(),
+        declaration,
         vec![read_place(values.clone(), true, span)],
         target,
-        span,
     )?;
     forget_owned(builder, values.local);
     Ok(())
+}
+
+/// Declare the transfer of an owned list into the frozen result's program storage.
+pub(crate) fn freeze_list_declaration(
+    ty: &PlanType,
+    span: &SourceSpan,
+) -> Result<incan_mir_plan_native::ExternalFunction, String> {
+    let snapshot = frozen_list_snapshot_type(ty)?;
+    let PlanType::FrozenCollection(_, elements) = &ty else {
+        return Err("unsupported Body IR frozen list assignment".into());
+    };
+    Ok(incan_mir_plan_native::ExternalFunction {
+        path: "incan_native_runtime::freeze_list".to_owned(),
+        type_arguments: elements.clone(),
+        parameters: vec![snapshot],
+        return_type: ty.clone(),
+        span: span.clone(),
+    })
 }
 
 /// Append a `*source` spread to a list literal at its written position.
@@ -970,8 +994,24 @@ fn splice_list_spread(
     let target = list_borrow(builder, output.clone(), true, span)?;
     let reference = list_borrow(builder, place, false, span)?;
     let unit = temporary(builder, PlanType::Unit, span);
-    list_call(
+    emit_list_declaration(
         builder,
+        extend_list_declaration(leaf, depth, span),
+        vec![target, reference],
+        unit,
+        span,
+    );
+    drop_owned(builder, local, span);
+    Ok(())
+}
+
+/// Declare a list splice using the independent checked source after it becomes owned.
+pub(crate) fn extend_list_declaration(
+    leaf: &ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> incan_mir_plan_native::ExternalFunction {
+    list_declaration(
         "extend_list",
         list_element(leaf, depth),
         vec![
@@ -979,12 +1019,8 @@ fn splice_list_spread(
             PlanType::ListRef(leaf.clone(), depth),
         ],
         PlanType::Unit,
-        vec![target, reference],
-        unit,
         span,
-    );
-    drop_owned(builder, local, span);
-    Ok(())
+    )
 }
 
 /// Select a spread source that is a whole tuple local; every other source splices as a list.

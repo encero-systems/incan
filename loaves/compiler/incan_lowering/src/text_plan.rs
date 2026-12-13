@@ -2,24 +2,13 @@
 
 use incan_mir_plan_native::{Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 
-use crate::frame::{Builder, drop_owned, external_call, forget_owned, read_place, temporary, text_literal, value_type};
+use crate::frame::{Builder, drop_owned, forget_owned, read_place, temporary, text_literal, value_type};
+use crate::frame_runtime::FrameRuntimeCall;
 use crate::plan_indices::plan_index;
 
 /// Allocate an owned string from literal text, through the same runtime concatenation the legacy route uses.
 pub fn owned_literal(builder: &mut Builder, text: &str, span: &SourceSpan) -> Place {
-    let result = temporary(builder, PlanType::String, span);
-    let arguments = vec![text_literal(text, span), text_literal("", span)];
-    let path = "incan_std_primitives::strings::str_concat";
-    external_call(
-        builder,
-        path,
-        vec![PlanType::StrRef, PlanType::StrRef],
-        PlanType::String,
-        arguments,
-        result.clone(),
-        span,
-    );
-    result
+    owned_slice_text(builder, text_literal(text, span), span)
 }
 
 /// Clone a string local into a new owned string through the runtime, borrowing the original.
@@ -35,15 +24,7 @@ pub fn clone_text_reference(builder: &mut Builder, reference: Operand, span: &So
         return Err("unsupported Body IR text clone without a shared string reference".into());
     }
     let result = temporary(builder, PlanType::String, span);
-    external_call(
-        builder,
-        "incan_native_runtime::clone_text",
-        vec![PlanType::StringRef],
-        PlanType::String,
-        vec![reference],
-        result.clone(),
-        span,
-    );
+    FrameRuntimeCall::CloneText.emit(builder, vec![reference], result.clone(), span);
     Ok(result)
 }
 
@@ -96,45 +77,19 @@ pub fn format_parts(builder: &mut Builder, destination: Place, parts: &[String],
         read_place(literal_slice, false, span),
         read_place(string_slice, false, span),
     ];
-    let path = "incan_std_primitives::strings::fstring";
-    external_call(
-        builder,
-        path,
-        vec![PlanType::StrSlice, PlanType::StringSlice],
-        PlanType::String,
-        slices,
-        destination,
-        span,
-    );
+    FrameRuntimeCall::FormatText.emit(builder, slices, destination, span);
     drop_owned(builder, strings.local, span);
 }
 
 /// Materialize a retained native str view as the owned text the checked source result contract requires.
 pub fn owned_slice_text(builder: &mut Builder, value: Operand, span: &SourceSpan) -> Place {
     let result = temporary(builder, PlanType::String, span);
-    external_call(
-        builder,
-        "incan_std_primitives::strings::str_concat",
-        vec![PlanType::StrRef, PlanType::StrRef],
-        PlanType::String,
-        vec![value, text_literal("", span)],
-        result.clone(),
-        span,
-    );
+    FrameRuntimeCall::ConcatText.emit(builder, vec![value, text_literal("", span)], result.clone(), span);
     result
 }
 
 /// Copy a shared String through its native slice without calling the runtime's own clone wrapper.
 pub fn owned_borrowed_text(builder: &mut Builder, value: Operand, span: &SourceSpan) -> Place {
-    let view = temporary(builder, PlanType::StrRef, span);
-    external_call(
-        builder,
-        "alloc::string::String::as_str",
-        vec![PlanType::StringRef],
-        PlanType::StrRef,
-        vec![value],
-        view.clone(),
-        span,
-    );
-    owned_slice_text(builder, read_place(view, false, span), span)
+    let view = crate::operand_borrows::string_reference_slice(builder, value, span);
+    owned_slice_text(builder, view, span)
 }

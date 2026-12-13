@@ -1,0 +1,531 @@
+//! Declare the contextual input forwarder for a checked named function value.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use incan_mir_plan_native::{Callee, CalleeKind, EnumDeclaration, ExternalFunction, Parameter, PlanType, SourceSpan};
+use incan_semantics_core::body_ir::{
+    Body, CallableParamDefault, CallableTarget, Callee as SourceCallee, Rvalue, Statement, StatementKind,
+};
+use incan_semantics_core::{HirSourceSpan, IncanInputAccess, IncanType, SemanticSourceTargetKind};
+use internal_models_native::namespace_nominal_records::{
+    CallableItemFacts, CheckedOperandAccess, CheckedTextInput, ClosureBranch, NativeOperandFacts, OwnedCloneKind,
+};
+
+use crate::call_arguments::declare_call_parameter_type;
+use crate::callable_adapters::{InputTransfer, adapter_argument, item_adapter_name};
+use crate::callable_optionals::{OptionalAdapterHeader, optional_slot_layout};
+use crate::checked_values::indexed_location;
+use crate::closure_constructor::ClosureConstructor;
+use crate::closure_evaluator::LiftedDeclaration;
+use crate::closures::callable_signature;
+use crate::function_frames::FrameSelection;
+use crate::helper_sites::HelperSite;
+
+/// Retain the checked target of a stateless item before its input or storage boundary selects a native adapter.
+pub(crate) fn checked_named_item(
+    owner: &Body,
+    source: &Statement,
+    statement: usize,
+    branches: &[ClosureBranch],
+) -> Option<CallableItemFacts> {
+    let StatementKind::Assign {
+        place,
+        rvalue: Rvalue::Closure {
+            captured_operands,
+            body,
+            ..
+        },
+    } = &source.kind
+    else {
+        return None;
+    };
+    if !body.function_item || !captured_operands.is_empty() || !body.capture_locals.is_empty() {
+        return None;
+    }
+    let destination = crate::nominal_frames::whole_slot(place)?;
+    let IncanType::Function { .. } = owner.locals.get(destination)?.ty.callable_view_signature() else {
+        return None;
+    };
+    let [
+        Statement {
+            kind:
+                StatementKind::Call {
+                    callee: SourceCallee::Function(CallableTarget::Named(target)),
+                    ..
+                },
+            ..
+        },
+    ] = body.stmts.as_slice()
+    else {
+        return None;
+    };
+    let identity = target.canonical.as_ref()?;
+    if identity.kind != SemanticSourceTargetKind::Function || target.builtin.is_some() {
+        return None;
+    }
+    Some(CallableItemFacts {
+        target: identity.clone(),
+        arguments: target.type_args.clone(),
+        destination,
+        statement,
+        branches: branches.to_vec(),
+        start: source.span.start,
+    })
+}
+
+/// Owning model slots and the stateless environments shared by a frame's typed value boundaries.
+#[derive(Default)]
+pub(crate) struct StoredItemUses {
+    fields: BTreeMap<usize, Vec<StoredItemField>>,
+    constructors: BTreeSet<String>,
+    bound_arguments: BTreeMap<(usize, usize), PlanType>,
+    named_materializations: BTreeSet<(usize, i64, i64)>,
+}
+
+/// One storage boundary for which the checked input is a whole callable local.
+struct StoredItemField {
+    signature: Vec<PlanType>,
+    exclusive: bool,
+    span: SourceSpan,
+}
+
+impl StoredItemUses {
+    /// Keep a checked field's exact erased signature without allocating a declaration for other input kinds.
+    pub(crate) fn retain(&mut self, input: &NativeOperandFacts, expected: &PlanType, span: &SourceSpan) {
+        self.retain_view(input, owned_signature(expected), span);
+    }
+
+    /// Keep a call's owning representation, including an erased temporary lent through an inferred shared input.
+    pub(crate) fn retain_parameter(
+        &mut self,
+        input: &NativeOperandFacts,
+        expected: &PlanType,
+        access: IncanInputAccess,
+        span: &SourceSpan,
+    ) {
+        self.retain_view(
+            input,
+            materialized_signature(expected, access).map(|signature| (signature, false)),
+            span,
+        );
+    }
+
+    /// Share the ABI selected for a written generic argument with the lexical lending helper at the same call site.
+    pub(crate) fn retain_bound_parameter(
+        &mut self,
+        start: usize,
+        input: &NativeOperandFacts,
+        expected: &PlanType,
+        access: IncanInputAccess,
+        span: &SourceSpan,
+    ) {
+        self.retain_parameter(input, expected, access, span);
+        if access == IncanInputAccess::Inferred
+            && matches!(expected, PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_))
+        {
+            self.bound_arguments.insert((start, input.parameter), expected.clone());
+        }
+    }
+
+    /// Tell a call site whether its exact local item already has a stateless environment at this use.
+    pub(crate) fn has_named_materialization(&self, slot: usize, span: &SourceSpan) -> bool {
+        self.named_materializations.contains(&(slot, span.line, span.column))
+    }
+
+    /// Consume the selected generic argument ABI once at its checked lexical boundary.
+    pub(crate) fn take_bound_argument(&mut self, start: usize, slot: usize) -> Option<PlanType> {
+        self.bound_arguments.remove(&(start, slot))
+    }
+
+    /// Retain the selected constructor field ABI for a checked carrier that stores a callable.
+    pub(crate) fn retain_callable_carrier(&mut self, start: usize, slot: usize, expected: &PlanType) {
+        self.bound_arguments.insert((start, slot), expected.clone());
+    }
+
+    /// Associate the checked whole source with its selected owning ABI.
+    fn retain_view(&mut self, input: &NativeOperandFacts, view: Option<(&[PlanType], bool)>, span: &SourceSpan) {
+        let CheckedTextInput::Local { slot, .. } = input.value else {
+            return;
+        };
+        if input.access == CheckedOperandAccess::Direct
+            && input.fields.is_empty()
+            && let Some((signature, exclusive)) = view
+        {
+            self.fields.entry(slot).or_default().push(StoredItemField {
+                signature: signature.to_vec(),
+                exclusive,
+                span: span.clone(),
+            });
+        }
+    }
+
+    /// Resolve contextual forwarders and stateless owning environments while callable source facts are borrowed.
+    pub(crate) fn declare(
+        &mut self,
+        frame: &FrameSelection<'_>,
+        items: &[CallableItemFacts],
+        types: &[PlanType],
+        intrinsics: &[EnumDeclaration],
+        (owner, line_starts): (&str, &[i64]),
+        externals: &mut Vec<ExternalFunction>,
+    ) -> Result<Vec<LiftedDeclaration>, String> {
+        let mut repeated_slots = BTreeSet::new();
+        let mut slots = BTreeSet::new();
+        for item in items {
+            if self.fields.contains_key(&item.destination) && !slots.insert(item.destination) {
+                repeated_slots.insert(item.destination);
+            }
+        }
+        let mut helpers = Vec::new();
+        for item in items {
+            let target = types
+                .get(item.destination + 1)
+                .ok_or("checked named callable has no destination carrier")?;
+            let span = indexed_location(line_starts, &HirSourceSpan::new(item.start, item.start), frame.file);
+            let adapter = ItemAdapter::declare(frame, item, target, intrinsics, owner, &span, externals)?;
+            let local_view = owned_signature(target);
+            let fields = if local_view.is_none() && !repeated_slots.contains(&item.destination) {
+                self.fields.remove(&item.destination).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if local_view.is_some() || !fields.is_empty() {
+                let selected = match &adapter {
+                    Some(adapter) => Some((adapter.name.clone(), adapter.provides_defaults)),
+                    None => native_item(frame, item)?,
+                };
+                if let Some((name, has_defaults)) = selected {
+                    let actual = callable_signature(target)?;
+                    for (signature, exclusive, site, is_use) in fields
+                        .iter()
+                        .map(|field| (field.signature.as_slice(), field.exclusive, &field.span, true))
+                        .chain(local_view.map(|(s, e)| (s, e, &span, false)))
+                    {
+                        if let Some(name) = self.adapted_item(
+                            owner,
+                            &name,
+                            has_defaults,
+                            &actual,
+                            (signature, exclusive),
+                            intrinsics,
+                            site,
+                            &mut helpers,
+                        )? {
+                            self.declare_constructor(owner, &name, (signature, exclusive), site, &mut helpers);
+                            if is_use && actual == signature {
+                                self.named_materializations
+                                    .insert((item.destination, site.line, site.column));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(adapter) = adapter {
+                helpers.push(LiftedDeclaration::ItemAdapter(adapter));
+            }
+        }
+        Ok(helpers)
+    }
+
+    /// Prepare a stateless adapter only when the view changes an input to a presence slot or omits it entirely.
+    #[allow(clippy::too_many_arguments)] // The two checked signatures share one declaration owner and source site.
+    fn adapted_item(
+        &mut self,
+        owner: &str,
+        name: &str,
+        has_defaults: bool,
+        actual: &[PlanType],
+        (signature, exclusive): (&[PlanType], bool),
+        intrinsics: &[EnumDeclaration],
+        span: &SourceSpan,
+        helpers: &mut Vec<LiftedDeclaration>,
+    ) -> Result<Option<String>, String> {
+        if actual == signature || !has_defaults {
+            return Ok(Some(name.to_owned()));
+        }
+        let Some(((result, inputs), (caller_result, caller_inputs))) = actual.split_last().zip(signature.split_last())
+        else {
+            return Ok(None);
+        };
+        if result != caller_result
+            || caller_inputs.len() > inputs.len()
+            || caller_inputs.iter().zip(inputs).any(|(caller, input)| {
+                caller != input && optional_slot_layout(intrinsics, caller).is_none_or(|(_, payload)| payload != input)
+            })
+        {
+            return Ok(None);
+        }
+        let (adapter, constructor) = OptionalAdapterHeader::declare(
+            owner,
+            CalleeKind::Planned(name.to_owned()),
+            name,
+            signature,
+            exclusive,
+            span,
+        )?;
+        if self.constructors.insert(constructor.signature().name.to_owned()) {
+            helpers.extend([
+                LiftedDeclaration::OptionalAdapter(adapter),
+                LiftedDeclaration::Constructor(constructor),
+            ]);
+        }
+        Ok(None)
+    }
+
+    /// Select a stateless literal's owning constructor only for fields that accept the selected item's ABI.
+    pub(crate) fn declare_literal(
+        &mut self,
+        destination: usize,
+        carrier: &PlanType,
+        owner: &str,
+        helpers: &mut Vec<LiftedDeclaration>,
+    ) {
+        let PlanType::FunctionItem(name, actual) = carrier else {
+            return;
+        };
+        if let Some(fields) = self.fields.remove(&destination) {
+            for field in fields {
+                if &field.signature == actual {
+                    self.declare_constructor(owner, name, (&field.signature, field.exclusive), &field.span, helpers);
+                }
+            }
+        }
+    }
+
+    /// Reuse one zero-capture environment when several exact field uses select the same callback and view.
+    pub(crate) fn declare_constructor(
+        &mut self,
+        owner: &str,
+        name: &str,
+        (signature, exclusive): (&[PlanType], bool),
+        span: &SourceSpan,
+        helpers: &mut Vec<LiftedDeclaration>,
+    ) {
+        let constructor = ClosureConstructor::for_named_item(owner, name, signature, exclusive, span);
+        if self.constructors.insert(constructor.signature().name.to_owned()) {
+            helpers.push(LiftedDeclaration::Constructor(constructor));
+        }
+    }
+}
+
+/// An inferred argument may materialize an erased owner directly or before lending exact storage.
+pub(crate) fn materialized_signature(expected: &PlanType, access: IncanInputAccess) -> Option<&[PlanType]> {
+    match (access, expected) {
+        (IncanInputAccess::Inferred, PlanType::Closure(signature)) => Some(signature),
+        (IncanInputAccess::InferredShared, PlanType::ScalarRef(referent))
+            if let [PlanType::Closure(signature)] = referent.as_slice() =>
+        {
+            Some(signature)
+        }
+        _ => None,
+    }
+}
+
+/// The erased ABI for a reusable stored environment, including its receiver mode.
+fn owned_signature(ty: &PlanType) -> Option<(&[PlanType], bool)> {
+    match ty {
+        PlanType::Closure(signature) => Some((signature, false)),
+        PlanType::ExclusiveClosure(signature) => Some((signature, true)),
+        _ => None,
+    }
+}
+
+/// Name the same local callback used by function-item lowering, with its checked applied arguments.
+fn native_item(frame: &FrameSelection<'_>, item: &CallableItemFacts) -> Result<Option<(String, bool)>, String> {
+    let Some(target) = frame.module.body_for_canonical_target(&item.target).or_else(|| {
+        let position = frame.program.body_indices.unique(&item.target)?;
+        frame.module.bodies.get(position)
+    }) else {
+        return Ok(None);
+    };
+    let closed;
+    let target = if item.arguments.is_empty() {
+        target
+    } else {
+        let arguments = crate::frame_call_types::close_arguments(frame, &item.arguments)?;
+        closed = crate::type_parameters::instantiate_declaration(target, &arguments, &[])?;
+        &closed
+    };
+    let name = crate::async_::evaluator_name(frame.module, target);
+    let defaults = target
+        .params
+        .iter()
+        .any(|param| !matches!(param.default, CallableParamDefault::Required));
+    let name = if target.is_async {
+        format!("{name}__incan_future")
+    } else {
+        name
+    };
+    Ok(Some((name, defaults)))
+}
+
+/// Native signature and injected operations selected for one contextual named-item adapter.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ItemAdapter {
+    name: String,
+    parameters: Vec<Parameter>,
+    result: PlanType,
+    span: SourceSpan,
+    effects: Vec<Callee>,
+    provides_defaults: bool,
+}
+
+impl ItemAdapter {
+    /// Close the original and contextual signatures, preparing the corresponding argument transfers.
+    pub(crate) fn declare(
+        frame: &FrameSelection<'_>,
+        item: &CallableItemFacts,
+        contextual: &PlanType,
+        intrinsics: &[EnumDeclaration],
+        owner: &str,
+        span: &SourceSpan,
+        externals: &mut Vec<ExternalFunction>,
+    ) -> Result<Option<Self>, String> {
+        let Some(IncanType::Function { params: parameters, .. }) = frame
+            .body
+            .locals
+            .get(item.destination)
+            .map(|local| local.ty.callable_view_signature())
+        else {
+            return Err("checked named item lost its contextual inputs".into());
+        };
+        let target = frame.module.body_for_canonical_target(&item.target).or_else(|| {
+            if let Some(position) = frame.program.body_indices.unique(&item.target) {
+                return frame.module.bodies.get(position);
+            }
+            frame
+                .module
+                .loaf_callables
+                .iter()
+                .find(|call| call.canonical == item.target)?
+                .declaration_frame()
+        });
+        let Some(target) = target else { return Ok(None) };
+        let provides_defaults = target
+            .params
+            .iter()
+            .any(|param| !matches!(param.default, CallableParamDefault::Required));
+        if !provides_defaults
+            && !parameters.iter().any(|parameter| {
+                matches!(
+                    parameter.input_access,
+                    IncanInputAccess::Owned | IncanInputAccess::Shared | IncanInputAccess::InferredShared
+                )
+            })
+        {
+            return Ok(None);
+        }
+
+        let closed;
+        let target = if item.arguments.is_empty() {
+            target
+        } else {
+            let arguments = item
+                .arguments
+                .iter()
+                .map(|ty| crate::type_parameters::substitute(ty, &frame.body.type_parameters, frame.type_arguments))
+                .collect::<Result<Vec<_>, _>>()?;
+            closed = crate::type_parameters::instantiate_declaration(target, &arguments, &[])?;
+            &closed
+        };
+        let contextual = callable_signature(contextual)?;
+        let Some((result, provided)) = contextual.split_last() else {
+            return Err("checked named item lost its contextual return type".into());
+        };
+        if target.params.len() != provided.len() || parameters.len() != provided.len() {
+            return Ok(None);
+        }
+        let mut differs = false;
+        let mut effects = Vec::new();
+        for ((provided, parameter), source) in provided.iter().zip(parameters).zip(&target.params) {
+            let required = declare_call_parameter_type(
+                frame.program,
+                target.into(),
+                source,
+                frame.unions,
+                intrinsics,
+                frame.file,
+            )?;
+            let transfer = InputTransfer::select(provided, &required, parameter.input_access, source.input_access)?;
+            differs |= provided != &required;
+            declare_transfer(frame, transfer, provided, span, externals, &mut effects)?;
+        }
+        if !differs {
+            return Ok(None);
+        }
+        let suffix = HelperSite::closure_suffix(&item.branches, item.statement);
+        Ok(Some(Self {
+            name: item_adapter_name(owner, &suffix),
+            parameters: provided
+                .iter()
+                .enumerate()
+                .map(|(index, ty)| adapter_argument(index, ty, span))
+                .collect(),
+            result: result.clone(),
+            span: span.clone(),
+            effects,
+            provides_defaults,
+        }))
+    }
+
+    /// Lend the exact adapter header before any of the enclosing executable is authorized.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        crate::OrdinaryFrameSignature {
+            name: &self.name,
+            parameters: &self.parameters,
+            yield_parameter: None,
+            return_type: &self.result,
+            span: &self.span,
+            is_async: false,
+            attributes: &[],
+            signature_lifetimes: &[],
+            generic_loans: &[],
+            retained_result_source: -1,
+            injected_call: None,
+            native_effects: &self.effects,
+            rust_items: &[],
+            future_callee: None,
+        }
+    }
+}
+
+/// Admit the native loan or materialization of one selected forwarded argument.
+fn declare_transfer(
+    frame: &FrameSelection<'_>,
+    transfer: InputTransfer,
+    provided: &PlanType,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    match transfer {
+        InputTransfer::Direct | InputTransfer::Borrow => {}
+        InputTransfer::ViewList => {
+            let (leaf, depth) = crate::lists::list_shape(provided).ok_or("callable list view lost its carrier")?;
+            let element = crate::lists::list_element(&leaf, depth);
+            externals.push(crate::operand_borrows::list_slice_declaration(
+                PlanType::ListRef(leaf, depth),
+                &[element],
+                false,
+                span,
+            )?);
+        }
+        InputTransfer::Materialize => {
+            if let Some(copy) = crate::frame_collection_uses::declare_collection_copy(provided, span)? {
+                externals.push(copy);
+            } else if let Some(kind) = crate::frame_clone_uses::declare_copy_carrier(
+                frame,
+                provided.clone(),
+                OwnedCloneKind::Value,
+                span,
+                externals,
+            ) {
+                effects.push(Callee {
+                    kind,
+                    span: span.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}

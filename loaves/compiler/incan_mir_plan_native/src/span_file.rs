@@ -113,18 +113,21 @@ pub fn with_logical_span_paths<T>(root: &Path, work: impl FnOnce() -> T) -> T {
     work()
 }
 
+/// Lend the source's logical name under a producer digest scope.
+pub fn logical_span_path(path: &str) -> &str {
+    DIGEST_ROOT.with(|root| {
+        root.borrow()
+            .as_deref()
+            .and_then(|root| Path::new(path).strip_prefix(root).ok())
+            .and_then(Path::to_str)
+            .unwrap_or(path)
+    })
+}
+
 impl Serialize for SpanFile {
     /// Write the physical path for a transported Plan and its logical name for a producer digest.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        DIGEST_ROOT.with(|root| {
-            let root = root.borrow();
-            let logical = root
-                .as_deref()
-                .and_then(|root| Path::new(&*self.0).strip_prefix(root).ok())
-                .and_then(Path::to_str)
-                .unwrap_or(&self.0);
-            serializer.serialize_str(logical)
-        })
+        serializer.serialize_str(logical_span_path(&self.0))
     }
 }
 

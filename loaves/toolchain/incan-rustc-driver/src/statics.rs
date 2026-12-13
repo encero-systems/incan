@@ -10,8 +10,11 @@
 //! planned bodies.
 
 use crate::ast_build::{RUST_CLONE_SYMBOL, function_pointer, ident, path_ty};
-use crate::plan::{CalleeKind, Function, ListLeaf, PlanType, StaticCell, TerminatorKind, tuple_element_type};
-use crate::{declarations, error::PlanError, plan::Plan};
+use crate::native_declarations::{CallableDeclaration, DeclarationInputs};
+use crate::native_requirements::StaticGuard;
+use crate::plan::{ListLeaf, PlanType, StaticCell, tuple_element_type};
+use crate::static_native_names::StaticNativeName;
+use crate::{declarations, error::PlanError};
 use incan_mir_plan_native::plan::static_accessor_name;
 use rustc_ast as ast;
 use rustc_middle::ty::{self, Ty, TyCtxt};
@@ -35,31 +38,28 @@ pub(crate) fn unit_operand<'tcx>(tcx: TyCtxt<'tcx>, span: Span) -> rustc_middle:
     )
 }
 
-/// Name the guarded accessor for one exact storage slot and selected planned method.
-pub(crate) fn method_name(slot: i64, method: &str) -> String {
-    format!("__incan_static_method_{slot}_{method}")
-}
-
 /// Require an exact guarded cell carrier and a result that outlives the guard. List element writes take the same
 /// exclusive guard as dictionary insertions and model writes.
-pub(crate) fn method_target<'plan>(plan: &'plan Plan, slot: i64, name: &str) -> Result<&'plan Function, PlanError> {
-    let cell = cell(plan, slot)?;
+pub(crate) fn method_target<'plan>(
+    plan: &DeclarationInputs<'plan>,
+    slot: i64,
+    name: &str,
+) -> Result<CallableDeclaration<'plan>, PlanError> {
+    let cell = cell(plan.statics, slot)?;
     let method = plan
-        .functions
-        .iter()
-        .find(|method| method.name == name)
+        .function(name)
         .ok_or_else(|| PlanError::UnknownCallee(name.into()))?;
     let receiver = method.parameters.first().ok_or_else(|| PlanError::Invalid {
         function: name.into(),
         reason: "unsupported static method without receiver".into(),
     })?;
     let (carrier, _) = incan_lowering::reference_contract(&receiver.ty).map_err(|reason| PlanError::Invalid {
-        function: method.name.clone(),
+        function: method.name.to_owned(),
         reason,
     })?;
-    if cell.ty != carrier || !result_outlives_guard(plan, method, None) {
+    if cell.ty != carrier || !result_outlives_guard(plan, &method, None) {
         return Err(PlanError::Invalid {
-            function: method.name.clone(),
+            function: method.name.to_owned(),
             reason: "unsupported static method carrier or escaping result".into(),
         });
     }
@@ -68,26 +68,30 @@ pub(crate) fn method_target<'plan>(plan: &'plan Plan, slot: i64, name: &str) -> 
 
 /// Whether a guarded method's result borrows nothing from the storage its guard protects. A dictionary reader
 /// returns a clone of the value type the cell itself stores, which a static can only hold when it is owned.
-fn result_outlives_guard(plan: &Plan, method: &Function, tcx: Option<TyCtxt<'_>>) -> bool {
+fn result_outlives_guard(
+    plan: &DeclarationInputs<'_>,
+    method: &CallableDeclaration<'_>,
+    tcx: Option<TyCtxt<'_>>,
+) -> bool {
     if let Some(PlanType::DictRef(_, value)) = method.parameters.first().map(|receiver| &receiver.ty)
-        && crate::plan::list_leaf_type(&value) == method.return_type
+        && &crate::plan::list_leaf_type(&value) == method.return_type
     {
         return true;
     }
-    guard_owned_result(plan, &method.return_type, &mut BTreeSet::new(), tcx)
+    guard_owned_result(plan, method.return_type, &mut BTreeSet::new(), tcx)
         || (method
             .parameters
             .first()
             .and_then(|receiver| incan_lowering::reference_contract(&receiver.ty).ok())
-            .is_some_and(|(carrier, mutable)| !mutable && carrier == method.return_type)
-            && native_result_is_owned(tcx, &method.return_type))
+            .is_some_and(|(carrier, mutable)| !mutable && &carrier == method.return_type)
+            && native_result_is_owned(tcx, method.return_type))
 }
 
 /// Require owned source layouts and defer opaque native ownership to the exact metadata type. Preflight has no
 /// native type context; `verify_method_results` must discharge those provisional native results before MIR is built.
 /// Borrowed source fields and recursive source layouts remain refused.
 fn guard_owned_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     ty: &PlanType,
     visiting: &mut BTreeSet<(bool, i64)>,
     tcx: Option<TyCtxt<'_>>,
@@ -167,7 +171,7 @@ fn guard_owned_result(
 
 /// Recurse through each owned collection's exact element representation without accepting borrowed model fields.
 fn guard_owned_leaf(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     leaf: &ListLeaf,
     visiting: &mut BTreeSet<(bool, i64)>,
     tcx: Option<TyCtxt<'_>>,
@@ -252,23 +256,21 @@ fn native_type_is_owned(value: Ty<'_>) -> bool {
 
 /// Validate every selected static method result after native aliases resolve and before any planned MIR is built.
 /// This is the ownership half of `method_target`; a provisional opaque result is never executable without it.
-pub(crate) fn verify_method_results(tcx: TyCtxt<'_>, plan: &Plan) -> Result<(), PlanError> {
-    for function in &plan.functions {
-        for block in &function.blocks {
-            let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
-                continue;
-            };
-            let (method, name) = match &callee.kind {
-                CalleeKind::StaticMethod(slot, name) => (method_target(plan, *slot, name)?, name),
-                CalleeKind::LinkedStaticMethod(path, name) => (linked_method_target(plan, path, name)?, name),
-                _ => continue,
-            };
-            if !result_outlives_guard(plan, method, Some(tcx)) {
-                return Err(PlanError::Invalid {
-                    function: name.clone(),
-                    reason: "static method result contains a borrowed or unresolved native carrier".into(),
-                });
-            }
+pub(crate) fn verify_method_results(
+    tcx: TyCtxt<'_>,
+    plan: &DeclarationInputs<'_>,
+    guards: &[StaticGuard],
+) -> Result<(), PlanError> {
+    for guard in guards {
+        let (method, name) = match guard {
+            StaticGuard::Local(slot, name) => (method_target(plan, *slot, name)?, name),
+            StaticGuard::Linked(path, name) => (linked_method_target(plan, path, name)?, name),
+        };
+        if !result_outlives_guard(plan, &method, Some(tcx)) {
+            return Err(PlanError::Invalid {
+                function: name.clone(),
+                reason: "static method result contains a borrowed or unresolved native carrier".into(),
+            });
         }
     }
     Ok(())
@@ -276,10 +278,10 @@ pub(crate) fn verify_method_results(tcx: TyCtxt<'_>, plan: &Plan) -> Result<(), 
 
 /// Resolve a consumer helper only when its receiver mutability agrees with the producer callback operation.
 pub(crate) fn linked_method_target<'plan>(
-    plan: &'plan Plan,
+    plan: &DeclarationInputs<'plan>,
     path: &str,
     method: &str,
-) -> Result<&'plan Function, PlanError> {
+) -> Result<CallableDeclaration<'plan>, PlanError> {
     let Some((root, item)) = path.split_once("::") else {
         return Err(PlanError::UnknownCallee(path.into()));
     };
@@ -291,16 +293,14 @@ pub(crate) fn linked_method_target<'plan>(
         return Err(PlanError::UnknownCallee(path.into()));
     }
     let function = plan
-        .functions
-        .iter()
-        .find(|function| function.name == method)
+        .function(method)
         .ok_or_else(|| PlanError::UnknownCallee(method.into()))?;
     let matching_guard = function
         .parameters
         .first()
         .and_then(|parameter| incan_lowering::reference_contract(&parameter.ty).ok())
         .is_some_and(|(_, mutable)| operation.starts_with(if mutable { "with_mut_" } else { "with_ref_" }));
-    if !matching_guard || !result_outlives_guard(plan, function, None) {
+    if !matching_guard || !result_outlives_guard(plan, &function, None) {
         return Err(PlanError::Invalid {
             function: method.into(),
             reason: "invalid linked static guard or escaping result".into(),
@@ -315,40 +315,34 @@ pub(crate) fn linked_method_name(path: &str, method: &str) -> String {
 }
 
 /// Emit one forwarder per distinct producer operation and consumer helper selected by the native plan.
-pub(crate) fn linked_method_items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
-    let selected = plan
-        .functions
-        .iter()
-        .flat_map(|function| &function.blocks)
-        .filter_map(|block| {
-            let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
-                return None;
-            };
-            let CalleeKind::LinkedStaticMethod(path, method) = &callee.kind else {
-                return None;
-            };
-            Some((path.as_str(), method.as_str()))
-        })
-        .collect::<BTreeSet<_>>();
+pub(crate) fn linked_method_items(
+    plan: &DeclarationInputs<'_>,
+    selected: BTreeSet<(&str, &str)>,
+    span: Span,
+) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut items = Vec::new();
     for (accessor, method) in selected {
         let method = linked_method_target(plan, accessor, method)?;
-        items.extend(linked_method_forwarders(accessor, method, span)?);
+        items.extend(linked_method_forwarders(accessor, &method, span)?);
     }
     Ok(items)
 }
 
 /// Pass an ordinary argument tuple to the producer under its native callback ABI, then unpack it inside the guard.
-fn linked_method_forwarders(accessor: &str, method: &Function, span: Span) -> Result<[Box<ast::Item>; 2], PlanError> {
+fn linked_method_forwarders(
+    accessor: &str,
+    method: &CallableDeclaration<'_>,
+    span: Span,
+) -> Result<[Box<ast::Item>; 2], PlanError> {
     let (receiver, parameters) = method
         .parameters
         .split_first()
-        .ok_or_else(|| PlanError::UnknownCallee(method.name.clone()))?;
+        .ok_or_else(|| PlanError::UnknownCallee(method.name.to_owned()))?;
     let names = (0..parameters.len())
         .map(|position| format!("__arg_{position}"))
         .collect::<Vec<_>>();
-    let result = || Some(declarations::ty(&method.return_type, span));
-    let name = linked_method_name(accessor, &method.name);
+    let result = || Some(declarations::ty(method.return_type, span));
+    let name = linked_method_name(accessor, method.name);
     let callback = format!("{name}__callback");
     let mut forwarded = vec![path_expr(&["cell"], false, span)];
     forwarded.extend((0..names.len()).map(|position| {
@@ -375,7 +369,7 @@ fn linked_method_forwarders(accessor: &str, method: &Function, span: Span) -> Re
         &callback,
         vec![("cell", declarations::ty(&receiver.ty, span)), ("arguments", tuple_ty)],
         result(),
-        vec![tail(call_local(&method.name, forwarded, span), span)],
+        vec![tail(call_local(method.name, forwarded, span), span)],
         span,
     );
     let arguments = expression(
@@ -401,34 +395,21 @@ fn linked_method_forwarders(accessor: &str, method: &Function, span: Span) -> Re
 }
 /// Emit the cell and its selected operations. Only a snapshot call or export needs a whole-value clone.
 pub(crate) fn cell_items(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     cell: &StaticCell,
+    native: &StaticNativeName,
     exports: &BTreeSet<&str>,
+    selected_load: bool,
+    methods: Option<&BTreeSet<&str>>,
     span: Span,
 ) -> Result<Vec<Box<ast::Item>>, PlanError> {
-    let mut load = exports.contains(load_name(cell.slot).as_str());
-    let names = plan
-        .functions
-        .iter()
-        .flat_map(|function| &function.blocks)
-        .filter_map(|block| match &block.terminator.kind {
-            TerminatorKind::Call(callee, ..) => match &callee.kind {
-                CalleeKind::StaticLoad(slot) if *slot == cell.slot => {
-                    load = true;
-                    None
-                }
-                CalleeKind::StaticMethod(slot, name) if *slot == cell.slot => Some(name.as_str()),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    let mut items = storage_items(cell, load, span);
-    items.extend(callback_items(cell, exports, span));
-    for name in names {
+    let load = selected_load || exports.contains(static_accessor_name(cell.slot, "load").as_str());
+    let mut items = storage_items(cell, native, load, span);
+    items.extend(callback_items(cell, native, exports, span));
+    for name in methods.into_iter().flatten() {
         items.push(guarded_method_item(
-            cell.slot,
-            method_target(plan, cell.slot, name)?,
+            native,
+            &method_target(plan, cell.slot, name)?,
             span,
         )?);
     }
@@ -437,14 +418,18 @@ pub(crate) fn cell_items(
 
 /// Emit a normal Rust body that keeps the actual read/write guard alive throughout the selected planned method call.
 /// Only the selected method's body is replaced with planned MIR.
-fn guarded_method_item(slot: i64, method: &Function, span: Span) -> Result<Box<ast::Item>, PlanError> {
+fn guarded_method_item(
+    native: &StaticNativeName,
+    method: &CallableDeclaration<'_>,
+    span: Span,
+) -> Result<Box<ast::Item>, PlanError> {
     // ---- Parameters: the selected method's ordinary inputs ----
     let receiver = method
         .parameters
         .first()
-        .ok_or_else(|| PlanError::UnknownCallee(method.name.clone()))?;
+        .ok_or_else(|| PlanError::UnknownCallee(method.name.to_owned()))?;
     let (_, mutable) = incan_lowering::reference_contract(&receiver.ty).map_err(|reason| PlanError::Invalid {
-        function: method.name.clone(),
+        function: method.name.to_owned(),
         reason,
     })?;
     let names = method
@@ -465,7 +450,7 @@ fn guarded_method_item(slot: i64, method: &Function, span: Span) -> Result<Box<a
         ast::ExprKind::AddrOf(
             ast::BorrowKind::Ref,
             ast::Mutability::Not,
-            deref(path_expr(&[storage_name(slot).as_str()], false, span), span),
+            deref(path_expr(&[native.storage().as_str()], false, span), span),
         ),
         span,
     );
@@ -498,61 +483,26 @@ fn guarded_method_item(slot: i64, method: &Function, span: Span) -> Result<Box<a
     let mut arguments = vec![reference];
     arguments.extend(names.iter().map(|name| path_expr(&[name.as_str()], false, span)));
     Ok(function(
-        &method_name(slot, &method.name),
+        &native.method(method.name),
         parameters,
-        Some(declarations::ty(&method.return_type, span)),
-        vec![tail(call_local(&method.name, arguments, span), span)],
+        Some(declarations::ty(method.return_type, span)),
+        vec![tail(call_local(method.name, arguments, span), span)],
         span,
     ))
 }
 
-/// Name the static item that stores slot `slot`.
-fn storage_name(slot: i64) -> String {
-    format!("__INCAN_STATIC_{slot}")
-}
-
-/// Name the function that builds slot `slot`'s lock from its initializer's value.
-fn cell_name(slot: i64) -> String {
-    format!("__incan_static_cell_{slot}")
-}
-
-/// Name the accessor returning a clone of slot `slot`'s current value.
-pub(crate) fn load_name(slot: i64) -> String {
-    static_accessor_name(slot, "load")
-}
-
-/// Name the accessor replacing slot `slot`'s value.
-pub(crate) fn store_name(slot: i64) -> String {
-    static_accessor_name(slot, "store")
-}
-
-/// Name the accessor initializing slot `slot` unless it already is.
-pub(crate) fn force_name(slot: i64) -> String {
-    static_accessor_name(slot, "force")
-}
-
 /// Select the declared cell of slot `slot`.
-pub(crate) fn cell(plan: &Plan, slot: i64) -> Result<&StaticCell, PlanError> {
-    plan.statics
+pub(crate) fn cell(statics: &[StaticCell], slot: i64) -> Result<&StaticCell, PlanError> {
+    statics
         .iter()
         .find(|cell| cell.slot == slot)
         .ok_or_else(|| PlanError::UnknownCallee(format!("static slot {slot}")))
 }
 
-/// Name the completion probe for the module keyed by its first computed cell.
-pub(crate) fn initialized_name(slot: i64) -> String {
-    format!("__incan_module_initialized_{slot}")
-}
-
-/// Name the publication operation used after declaration-order initialization succeeds.
-pub(crate) fn complete_name(slot: i64) -> String {
-    format!("__incan_module_complete_{slot}")
-}
-
 /// Declare a monotonic completion flag and its acquire/release accessors. The flag never claims initialization;
 /// incomplete and reentrant calls still use the runtime's original claim protocol.
-fn completion_items(slot: i64, span: Span) -> Vec<Box<ast::Item>> {
-    let name = format!("__INCAN_MODULE_COMPLETE_{slot}");
+fn completion_items(native: &StaticNativeName, span: Span) -> Vec<Box<ast::Item>> {
+    let name = native.completion_flag();
     let atomic_type = Box::new(ast::Ty {
         id: ast::DUMMY_NODE_ID,
         kind: ast::TyKind::Path(None, path(&["std", "sync", "atomic", "AtomicBool"], true, span)),
@@ -604,7 +554,7 @@ fn completion_items(slot: i64, span: Span) -> Vec<Box<ast::Item>> {
         span,
     );
     let probe = function(
-        &initialized_name(slot),
+        &native.completion("initialized"),
         Vec::new(),
         Some(declarations::ty(&PlanType::Bool, span)),
         vec![tail(load, span)],
@@ -619,15 +569,21 @@ fn completion_items(slot: i64, span: Span) -> Vec<Box<ast::Item>> {
         ],
         span,
     );
-    let complete = function(&complete_name(slot), Vec::new(), None, vec![semi(store, span)], span);
+    let complete = function(
+        &native.completion("complete"),
+        Vec::new(),
+        None,
+        vec![semi(store, span)],
+        span,
+    );
     vec![storage, probe, complete]
 }
 
 /// Declare the storage and its initialization and replacement operations. Materialize a snapshot accessor on demand.
-fn storage_items(cell: &StaticCell, load: bool, span: Span) -> Vec<Box<ast::Item>> {
+fn storage_items(cell: &StaticCell, native: &StaticNativeName, load: bool, span: Span) -> Vec<Box<ast::Item>> {
     let value_ty = || declarations::ty(&cell.ty, span);
     let lock_ty = || std_type(&["sync", "RwLock"], value_ty(), span);
-    let storage = || path_expr(&[storage_name(cell.slot).as_str()], false, span);
+    let storage = || path_expr(&[native.storage().as_str()], false, span);
     // `&*S` is the lock inside the lazily initialized storage; reaching it initializes the storage first.
     let lock = || {
         expression(
@@ -649,13 +605,13 @@ fn storage_items(cell: &StaticCell, load: bool, span: Span) -> Vec<Box<ast::Item
     // ---- static S: LazyLock<RwLock<T>> = LazyLock::new(cell_fn) ----
     let storage_item = declarations::item(
         ast::ItemKind::Static(Box::new(ast::StaticItem {
-            ident: ident(&storage_name(cell.slot), span),
+            ident: ident(&native.storage(), span),
             ty: std_type(&["sync", "LazyLock"], lock_ty(), span),
             safety: ast::Safety::Default,
             mutability: ast::Mutability::Not,
             expr: Some(call(
                 &["std", "sync", "LazyLock", "new"],
-                vec![path_expr(&[cell_name(cell.slot).as_str()], false, span)],
+                vec![path_expr(&[native.accessor("cell").as_str()], false, span)],
                 span,
             )),
             define_opaque: None,
@@ -667,7 +623,7 @@ fn storage_items(cell: &StaticCell, load: bool, span: Span) -> Vec<Box<ast::Item
     // ---- fn cell() -> RwLock<T> { RwLock::new(initializer()) } ----
     let initializer = call_local(&cell.initializer, Vec::new(), span);
     let cell_item = function(
-        &cell_name(cell.slot),
+        &native.accessor("cell"),
         Vec::new(),
         Some(lock_ty()),
         vec![tail(
@@ -686,7 +642,7 @@ fn storage_items(cell: &StaticCell, load: bool, span: Span) -> Vec<Box<ast::Item
             span,
         );
         items.push(function(
-            &load_name(cell.slot),
+            &native.accessor("load"),
             Vec::new(),
             Some(value_ty()),
             vec![tail(
@@ -704,7 +660,7 @@ fn storage_items(cell: &StaticCell, load: bool, span: Span) -> Vec<Box<ast::Item
         span,
     );
     let store_item = function(
-        &store_name(cell.slot),
+        &native.accessor("store"),
         vec![("value", value_ty())],
         None,
         vec![semi(assignment, span)],
@@ -720,31 +676,48 @@ fn storage_items(cell: &StaticCell, load: bool, span: Span) -> Vec<Box<ast::Item
         )],
         span,
     );
-    let force_item = function(&force_name(cell.slot), Vec::new(), None, vec![semi(forced, span)], span);
+    let force_item = function(
+        &native.accessor("force"),
+        Vec::new(),
+        None,
+        vec![semi(forced, span)],
+        span,
+    );
 
     items.extend([store_item, force_item]);
     if cell.module_completion {
-        items.extend(completion_items(cell.slot, span));
+        items.extend(completion_items(native, span));
     }
     items
 }
 
 /// Emit only the producer's selected guarded callback operations. The argument pack and return type are native
 /// generics so a consumer can use a signature the producer was never asked to instantiate.
-pub(crate) fn callback_items(cell: &StaticCell, exports: &BTreeSet<&str>, span: Span) -> Vec<Box<ast::Item>> {
+fn callback_items(
+    cell: &StaticCell,
+    native: &StaticNativeName,
+    exports: &BTreeSet<&str>,
+    span: Span,
+) -> Vec<Box<ast::Item>> {
     [("with_ref", ast::Mutability::Not), ("with_mut", ast::Mutability::Mut)]
         .into_iter()
         .filter_map(|(operation, mutability)| {
             let name = static_accessor_name(cell.slot, operation);
             exports
                 .contains(name.as_str())
-                .then(|| callback_item(cell, &name, mutability, span))
+                .then(|| callback_item(cell, native, &native.accessor(operation), mutability, span))
         })
         .collect()
 }
 
 /// Run a consumer callback while this producer owns the guard. `fn(&T, A) -> R` cannot return a borrow of the guard.
-fn callback_item(cell: &StaticCell, name: &str, mutability: ast::Mutability, span: Span) -> Box<ast::Item> {
+fn callback_item(
+    cell: &StaticCell,
+    native: &StaticNativeName,
+    name: &str,
+    mutability: ast::Mutability,
+    span: Span,
+) -> Box<ast::Item> {
     let args_ty = || path_ty(path(&["A"], false, span), span);
     let result_ty = || path_ty(path(&["R"], false, span), span);
     let receiver = Box::new(ast::Ty {
@@ -764,7 +737,7 @@ fn callback_item(cell: &StaticCell, name: &str, mutability: ast::Mutability, spa
         ast::ExprKind::AddrOf(
             ast::BorrowKind::Ref,
             ast::Mutability::Not,
-            deref(path_expr(&[&storage_name(cell.slot)], false, span), span),
+            deref(path_expr(&[&native.storage()], false, span), span),
         ),
         span,
     );

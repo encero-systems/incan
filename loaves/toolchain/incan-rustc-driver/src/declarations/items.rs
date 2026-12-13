@@ -2,17 +2,18 @@
 
 use super::type_asts::return_ty;
 use super::{
-    DeriveId, Function, PlanType, Span, Symbol, ThinVec, ast, carried_output_ty, derive_attribute, derives, ident,
-    placeholder, thin_vec, tuple_element_type, ty, type_tokens, visibility,
+    DeriveId, PlanType, Span, Symbol, ThinVec, ast, carried_output_ty, derive_attribute, derives, ident, placeholder,
+    thin_vec, tuple_element_type, ty, type_tokens, visibility,
 };
+use crate::native_declarations::{CallableDeclaration, DeclarationIndexes, DeclarationInputs};
 
 /// Inject one source-named function's declaration with no authored body in the AST. Future boxing constructors tie
 /// their explicit reference inputs and boxed result to the same lifetime before rustc checks the native call; a
 /// carried view's result exposes its payload loan to the retained lifetime contract.
 pub fn function(
-    plan: &crate::plan::Plan,
-    function: &Function,
-    lifted: Option<&Function>,
+    declarations: &DeclarationInputs<'_>,
+    function: &CallableDeclaration<'_>,
+    injected: Option<&crate::native_requirements::InjectedBody>,
     span: Span,
 ) -> Result<Box<ast::Item>, crate::error::PlanError> {
     let inputs = function
@@ -25,11 +26,10 @@ pub fn function(
             pat: Box::new(ast::Pat {
                 id: ast::DUMMY_NODE_ID,
                 kind: ast::PatKind::Ident(
-                    if lifted.is_some()
-                        && matches!(
-                            crate::closures::capture_transfer(function, lifted, index),
-                            crate::closures::CaptureTransfer::BorrowOwned
-                        )
+                    if injected
+                        .and_then(|body| body.closure.as_ref())
+                        .and_then(|closure| closure.transfers.get(index))
+                        .is_some_and(|transfer| matches!(transfer, crate::closures::CaptureTransfer::BorrowOwned))
                     {
                         ast::BindingMode(ast::ByRef::No, ast::Mutability::Mut)
                     } else {
@@ -50,12 +50,22 @@ pub fn function(
         crate::closures::constructor_return_type(function, span)
             .or_else(|| crate::futures::constructor_return_type(function, span))
             .or_else(|| {
-                crate::validation::carried_output(plan, function).map(|carrier| carried_output_ty(carrier, span))
+                crate::validation::carried_output(
+                    declarations.enums,
+                    function.return_type,
+                    function.signature_lifetimes,
+                )
+                .map(|carrier| carried_output_ty(carrier, span))
             })
-            .unwrap_or_else(|| return_ty(&function.return_type, span)),
+            .unwrap_or_else(|| return_ty(function.return_type, span)),
     );
     let mut declaration = ast::FnDecl { inputs, output };
-    crate::signature_lifetimes::prepare_model_lifetimes(plan, &mut declaration, span)?;
+    crate::signature_lifetimes::prepare_model_lifetimes(
+        declarations.models,
+        declarations.enums,
+        &mut declaration,
+        span,
+    )?;
     let mut generics = crate::futures::constructor_generics(function, span);
     generics
         .params
@@ -90,18 +100,35 @@ pub fn function(
         decl: Box::new(declaration),
         span,
     };
-    let mut body = crate::captured_generators::declaration_body(function, span)
-        .or_else(|| crate::closures::declaration_body(function, lifted, span))
-        .or_else(|| crate::shared_callables::declaration_body(function, span))
+    let mut body = injected
+        .and_then(|injected| {
+            injected
+                .generator
+                .as_ref()
+                .and_then(|producer| crate::captured_generators::declaration_body(&function.parameters, producer, span))
+                .or_else(|| {
+                    let closure = injected.closure.as_ref()?;
+                    crate::closures::declaration_body(function, closure, span)
+                })
+                .or_else(|| {
+                    if injected.shared
+                        && let PlanType::SharedCallable(signature) = &function.return_type
+                    {
+                        Some(crate::shared_callables::declaration_body(signature, span))
+                    } else {
+                        None
+                    }
+                })
+        })
         .or_else(|| crate::futures::declaration_body(function, span))
         .unwrap_or_else(|| placeholder(span));
-    if !function.open_parameters.is_empty() {
-        retain_open_callees(plan, function, &mut body, span);
+    if let Some(calls) = injected.map(|injected| injected.open_callees.as_slice()) {
+        retain_open_callees(declarations, calls, &mut body, span);
     }
     Ok(item(
         ast::ItemKind::Fn(Box::new(ast::Fn {
             defaultness: ast::Defaultness::Implicit,
-            ident: ident(&function.name, span),
+            ident: ident(function.name, span),
             generics,
             sig: signature,
             contract: None,
@@ -115,31 +142,32 @@ pub fn function(
 
 /// Give rustc's source reachability query the private generic callees whose MIR downstream codegen needs.
 /// The function's executable body still comes from its checked plan.
-fn retain_open_callees(plan: &crate::plan::Plan, function: &Function, body: &mut ast::Block, span: Span) {
-    use crate::plan::{CalleeKind, TerminatorKind};
+fn retain_open_callees(
+    declarations: &DeclarationInputs<'_>,
+    calls: &[crate::plan::Callee],
+    body: &mut ast::Block,
+    span: Span,
+) {
+    use crate::plan::CalleeKind;
     let mut references = ThinVec::new();
     let mut reached = std::collections::BTreeSet::new();
-    for block in &function.blocks {
-        let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
-            continue;
-        };
+    for callee in calls {
         let CalleeKind::Instantiated(path, types) = &callee.kind else {
             continue;
         };
         let Some(name) = path.strip_prefix("crate::") else {
             continue;
         };
-        let Some(target) = plan
-            .functions
-            .iter()
-            .find(|frame| frame.name == name && !frame.open_parameters.is_empty())
+        let Some(target) = declarations
+            .function(name)
+            .filter(|frame| !frame.open_parameters.is_empty())
         else {
             continue;
         };
         if !reached.insert(name) {
             continue;
         }
-        let path = if let Some(owner) = &target.open_owner {
+        let path = if let Some(owner) = target.open_owner {
             let Some(binders) = types.get(..owner.binders) else {
                 continue;
             };
@@ -224,15 +252,27 @@ pub(crate) fn mixed_items(
     attributes: &ast::attr::AttrIdGenerator,
 ) -> Result<(), crate::error::PlanError> {
     let span = krate.spans.inner_span;
+    let indexes = DeclarationIndexes::new(&plan.functions, &plan.externals);
+    let declarations = DeclarationInputs::from_plan(plan, &indexes);
     for declaration in &plan.functions {
-        krate.items.push(function(plan, declaration, None, span)?);
+        krate.items.push(function(
+            &declarations,
+            &CallableDeclaration::from(&**declaration),
+            None,
+            span,
+        )?);
     }
     for model in &plan.models {
         krate.items.extend(model_items(plan, model, attributes, span)?);
     }
-    krate
-        .items
-        .extend(crate::library_exports::items(plan, &[], attributes, span)?);
+    let static_names = crate::static_native_names::StaticNativeNames::new(&plan.statics, &plan.exports);
+    krate.items.extend(crate::library_exports::items(
+        &plan.exports,
+        &[],
+        &static_names,
+        attributes,
+        span,
+    )?);
     krate.items.push(generated_module(span));
     Ok(())
 }

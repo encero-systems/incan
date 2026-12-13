@@ -5,7 +5,8 @@ use crate::ast_build::{
     self_value, trait_bound,
 };
 use crate::error::PlanError;
-use crate::plan::{FallibleIteratorMethods, IteratorMethods, ModelDeclaration, Plan, PlanType};
+use crate::native_declarations::{CallableDeclaration, DeclarationInputs};
+use crate::plan::{FallibleIteratorMethods, IteratorMethods, ModelDeclaration, PlanType};
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::traits::{self, TraitId};
 use rustc_ast as ast;
@@ -14,11 +15,11 @@ use thin_vec::{ThinVec, thin_vec};
 
 /// Require a concrete source layout and a unique mutable source poll function before declaring native authority.
 fn validate<'a>(
-    plan: &'a Plan,
+    plan: &DeclarationInputs<'a>,
     owner: usize,
     model: &ModelDeclaration,
     methods: &FallibleIteratorMethods,
-) -> Result<&'a crate::plan::Function, PlanError> {
+) -> Result<CallableDeclaration<'a>, PlanError> {
     let refused = || PlanError::Invalid {
         function: model.name.clone(),
         reason: "unsupported native fallible iterator bridge ABI".into(),
@@ -36,11 +37,11 @@ fn validate<'a>(
 
 /// Require a unique concrete mutable poll shared by both native iterator ABI adapters.
 fn checked_poll<'a>(
-    plan: &'a Plan,
+    plan: &DeclarationInputs<'a>,
     owner: usize,
     model: &ModelDeclaration,
     next: &str,
-) -> Result<&'a crate::plan::Function, PlanError> {
+) -> Result<CallableDeclaration<'a>, PlanError> {
     let refused = || PlanError::Invalid {
         function: model.name.clone(),
         reason: "unsupported native iterator poll ABI".into(),
@@ -49,11 +50,8 @@ fn checked_poll<'a>(
     if !model.library_item.is_empty() {
         return Err(refused());
     }
-    let mut candidates = plan.functions.iter().filter(|function| function.name == next);
-    let Some(function) = candidates.next() else {
-        return Err(refused());
-    };
-    if candidates.next().is_some()
+    let (function, unique) = plan.function_with_uniqueness(next).ok_or_else(refused)?;
+    if !unique
         || function.parameters.len() != 1
         || function.parameters[0].ty != PlanType::ModelMutRef(owner, model.name.clone())
     {
@@ -64,7 +62,7 @@ fn checked_poll<'a>(
 
 /// Forward only the Incan-selected ordinary poll; rustc checks its Option[item] result and all SDK bounds.
 fn ordinary_poll(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     owner: usize,
     model: &ModelDeclaration,
     methods: &IteratorMethods,
@@ -90,7 +88,7 @@ fn ordinary_poll(
 }
 
 /// Satisfy the ordinary SDK Iterator ABI without adding Clone or replacing the SDK-owned sum default.
-pub(crate) fn ordinary_items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
+pub(crate) fn ordinary_items(plan: &DeclarationInputs<'_>, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut result = Vec::new();
     for (owner, model) in plan.models.iter().enumerate() {
         let Some(methods) = &model.iterator else {
@@ -127,7 +125,7 @@ pub(crate) fn ordinary_items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Ite
 }
 
 /// Declare all native slots together; runtime helpers contain the default behavior and rustc checks every bound.
-pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
+pub(crate) fn items(plan: &DeclarationInputs<'_>, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut result = Vec::new();
     for (owner, model) in plan.models.iter().enumerate() {
         let Some(methods) = &model.fallible_iterator else {
@@ -148,7 +146,7 @@ pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, Plan
             true,
             ThinVec::new(),
             ThinVec::new(),
-            crate::declarations::ty(&poll.return_type, span),
+            crate::declarations::ty(poll.return_type, span),
             call(&[&methods.next], thin_vec![self_value(span)], span),
             span,
         ));

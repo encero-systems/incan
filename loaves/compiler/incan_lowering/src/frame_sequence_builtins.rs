@@ -1,0 +1,320 @@
+//! Declare the native operations of checked sequence builtins and frozen iteration.
+
+use incan_lang::lang::types::collections::CollectionTypeId;
+use incan_mir_plan_native::{Callee as NativeCallee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_semantics_core::IncanType;
+use incan_semantics_core::body_ir::{
+    ArgumentElement, Body, BuiltinFnId, CallableTarget, Callee, Constant, Operand, Place, PlaceElem, Statement,
+    StatementKind,
+};
+use internal_models_native::namespace_nominal_records::{
+    CheckedOperandAccess, CheckedSequenceBuiltin, CheckedSequenceRead, CheckedTextInput, CollectionCallFacts,
+    CollectionCallKind, FrameFieldRead, NativeCallFacts, NativeOperandFacts,
+};
+
+use crate::enumeration::Enumeration;
+use crate::frame_collection_uses::{checked_collection_fields, selected_field_type};
+use crate::frame_native_operands::{checked_operand, declare_retained_operand};
+use crate::frame_runtime::ScalarFormatter;
+use crate::frame_sequence_reads::declare_sequence_read;
+use crate::function_frames::FrameSelection;
+use crate::list_iteration::frozen_list_snapshot_declaration;
+use crate::nominal_frames::whole_slot;
+use crate::slice_inputs::{slice_copy_declaration, slice_element, viewed_list_shape};
+
+/// Retain the checked source of a frozen sequence or an indexed nested-list length.
+pub(crate) fn checked_sequence_call(
+    body: &Body,
+    callee: &Callee,
+    arguments: &[ArgumentElement],
+    destination: Option<&Place>,
+    start: usize,
+) -> Option<NativeCallFacts> {
+    let (Callee::Function(CallableTarget::Named(target)), [argument]) = (callee, arguments) else {
+        return None;
+    };
+    let builtin = target.builtin?;
+    if builtin != BuiltinFnId::Len && sequence_builtin(builtin).is_none() {
+        return None;
+    }
+    let input = argument.as_one()?;
+    let (arguments, operands) = match input {
+        Operand::Place(read) if read.place.projection.is_empty() => (vec![read.place.global()?.ty.clone()], Vec::new()),
+        Operand::Constant(Constant::FrozenAggregate(ty, _)) => (vec![ty.clone()], Vec::new()),
+        Operand::Place(read)
+            if builtin == BuiltinFnId::Len && matches!(read.place.projection.as_slice(), [PlaceElem::Index(_)]) =>
+        {
+            let local = body.locals.get(read.place.local_id()?.index())?;
+            let ty = match &local.ty {
+                IncanType::Ref(inner) | IncanType::RefMut(inner) => inner.as_ref(),
+                ty => ty,
+            };
+            let [element] = ty.collection_arguments(CollectionTypeId::List)? else {
+                return None;
+            };
+            element.collection_arguments(CollectionTypeId::List)?;
+            (Vec::new(), vec![checked_operand(0, input)?])
+        }
+        _ => return None,
+    };
+    let facts = NativeCallFacts {
+        target: target.canonical.as_ref()?.clone(),
+        arguments,
+        receiver: None,
+        trait_arguments: None,
+        future_site: None,
+        result: destination.and_then(whole_slot),
+        operands,
+        defaults: Vec::new(),
+        native_constructor: false,
+        start,
+    };
+    (facts.frozen_sequence_input().is_some() || facts.indexed_list_length().is_some()).then_some(facts)
+}
+
+/// Declare the same owned index read and inner-list length used by the builtin's shared argument lowering.
+pub(crate) fn declare_indexed_list_length(
+    frame: &FrameSelection<'_>,
+    (slot, key): (usize, CheckedTextInput),
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<(), String> {
+    let storage = selected_field_type(frame, slot, &[], intrinsics)?;
+    let (leaf, depth) = viewed_list_shape(&storage)
+        .filter(|(_, depth)| *depth > 1)
+        .ok_or("checked indexed length lost its nested-list storage")?;
+    declare_sequence_read(
+        frame,
+        slot,
+        &[],
+        CheckedSequenceRead::Index(key),
+        intrinsics,
+        span,
+        externals,
+        effects,
+    )?;
+    externals.push(crate::list_methods::list_length_declaration(leaf, depth - 1, span));
+    Ok(())
+}
+
+/// Select the runtime operation from the frozen carrier while leaving its contents in the checked body.
+pub(crate) fn declare_frozen_sequence(
+    frame: &FrameSelection<'_>,
+    (builtin, source): (BuiltinFnId, &IncanType),
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    let source = crate::frame_call_types::close_arguments(frame, std::slice::from_ref(source))?;
+    let [source] = source.as_slice() else {
+        return Err("checked frozen length lost its carrier".into());
+    };
+    let native = crate::layout_types::native_source_type(
+        &frame.program.constructors,
+        &frame.program.nominals,
+        &frame.program.enums,
+        frame.unions,
+        source,
+        intrinsics,
+        frame.file,
+    )?;
+    if builtin == BuiltinFnId::Len {
+        externals.push(
+            crate::list_methods::frozen_length_declaration(&native, span)?
+                .ok_or("checked frozen length has no immutable carrier")?,
+        );
+        return Ok(());
+    }
+    declare_sequence_operation(native, builtin, span, externals)
+}
+
+/// Recognize the checked operations that take an owned snapshot of an immutable sequence.
+fn sequence_builtin(builtin: BuiltinFnId) -> Option<CheckedSequenceBuiltin> {
+    Some(match builtin {
+        BuiltinFnId::Sorted => CheckedSequenceBuiltin::Sorted,
+        BuiltinFnId::Sum => CheckedSequenceBuiltin::Sum,
+        BuiltinFnId::Min => CheckedSequenceBuiltin::Minimum,
+        BuiltinFnId::Max => CheckedSequenceBuiltin::Maximum,
+        _ => return None,
+    })
+}
+
+/// Retain sorting, reduction or an extremum on a checked sequence.
+pub(crate) fn checked_sequence_builtin(statement: &Statement) -> Option<CollectionCallFacts> {
+    let StatementKind::Call {
+        callee: Callee::Function(CallableTarget::Named(target)),
+        args,
+        ..
+    } = &statement.kind
+    else {
+        return None;
+    };
+    let builtin = sequence_builtin(target.builtin?)?;
+    let [argument] = args.as_slice() else { return None };
+    let Operand::Place(read) = argument.as_one()? else {
+        return None;
+    };
+    Some(CollectionCallFacts {
+        local: read.place.local_id()?.index(),
+        kind: CollectionCallKind::SequenceBuiltin {
+            fields: checked_collection_fields(&read.place)?,
+            builtin,
+        },
+        start: statement.span.start,
+        text_literal: None,
+    })
+}
+
+/// Retain the checked enumeration's source and its result slot without selecting executable values.
+pub(crate) fn checked_enumeration(statement: &Statement) -> Option<CollectionCallFacts> {
+    let StatementKind::Call {
+        callee: Callee::Function(CallableTarget::Named(target)),
+        args,
+        destination: Some(destination),
+        ..
+    } = &statement.kind
+    else {
+        return None;
+    };
+    if target.builtin != Some(BuiltinFnId::Enumerate) {
+        return None;
+    }
+    let [argument] = args.as_slice() else { return None };
+    let written = argument.as_one()?;
+    let source = checked_operand(0, written).or_else(|| {
+        let Operand::Place(read) = written else { return None };
+        if read.fact != incan_semantics_core::body_ir::OwnershipFact::Copy {
+            return None;
+        }
+        let slot = read.place.local_id()?.index();
+        Some(NativeOperandFacts {
+            parameter: 0,
+            value: CheckedTextInput::Local { slot, clone: false },
+            fields: checked_collection_fields(&read.place)?,
+            access: CheckedOperandAccess::Direct,
+            indexed_field: Vec::new(),
+            payload_steps: Vec::new(),
+        })
+    })?;
+    if matches!(
+        source.access,
+        CheckedOperandAccess::Index { .. }
+            | CheckedOperandAccess::Slice
+            | CheckedOperandAccess::IndexedField { .. }
+            | CheckedOperandAccess::Payload
+    ) {
+        return None;
+    }
+    Some(CollectionCallFacts {
+        local: whole_slot(destination)?,
+        kind: CollectionCallKind::Enumerate { source },
+        start: statement.span.start,
+        text_literal: None,
+    })
+}
+
+/// Prepare the native view selected by the exact checked enumeration input.
+pub(crate) fn declare_enumeration(
+    frame: &FrameSelection<'_>,
+    source: &NativeOperandFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<(), String> {
+    let source_type = match source.value {
+        CheckedTextInput::Literal => PlanType::String,
+        CheckedTextInput::Frozen => PlanType::FrozenStr,
+        CheckedTextInput::Local { slot, .. } => selected_field_type(frame, slot, &source.fields, intrinsics)?,
+        CheckedTextInput::Other if matches!(source.access, CheckedOperandAccess::BytesLiteral { .. }) => {
+            PlanType::List(incan_mir_plan_native::ListLeaf::U8, 1)
+        }
+        CheckedTextInput::Other => return Err("unsupported Body IR checked enumeration operand".into()),
+    };
+    let selected = Enumeration::for_source(&source_type)?;
+    let declaration = selected.declare(span)?;
+    declare_retained_operand(
+        frame,
+        source,
+        &declaration.parameters[0],
+        intrinsics,
+        span,
+        externals,
+        effects,
+    )?;
+    match source_type {
+        PlanType::FrozenStr if matches!(source.value, CheckedTextInput::Local { .. }) => {
+            if let Some(formatter) = ScalarFormatter::for_type(&source_type) {
+                externals.push(formatter.declare(span));
+            }
+        }
+        PlanType::FrozenBytes => externals.push(crate::frame_text_reads::copy_frozen_bytes_declaration(span)),
+        _ => {
+            if let Some(element) = slice_element(&source_type) {
+                externals.push(slice_copy_declaration(&element, span)?);
+            }
+        }
+    }
+    externals.push(declaration);
+    Ok(())
+}
+
+/// Whether the checked iterator borrows immutable collection storage directly.
+pub(crate) fn is_frozen_cursor(body: &Body, local: usize) -> bool {
+    body.locals.get(local).is_some_and(|local| {
+        let carrier = match &local.ty {
+            IncanType::Ref(inner) | IncanType::RefMut(inner) => inner.as_ref(),
+            own => own,
+        };
+        matches!(
+            carrier.collection(),
+            Some((
+                CollectionTypeId::FrozenList | CollectionTypeId::FrozenSet | CollectionTypeId::FrozenDict,
+                _
+            ))
+        )
+    })
+}
+
+/// Capture a frozen snapshot before declaring its selected list operation.
+pub(crate) fn declare_sequence_builtin(
+    frame: &FrameSelection<'_>,
+    local: usize,
+    fields: &[FrameFieldRead],
+    builtin: BuiltinFnId,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    let storage = selected_field_type(frame, local, fields, intrinsics)?;
+    declare_sequence_operation(storage, builtin, span, externals)
+}
+
+/// Keep the same snapshot and runtime ABI for a local sequence and a frozen constant.
+fn declare_sequence_operation(
+    storage: PlanType,
+    builtin: BuiltinFnId,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    let argument_type = match storage {
+        PlanType::FrozenCollection(name, elements) | PlanType::FrozenCollectionRef(name, elements) => {
+            let declaration = frozen_list_snapshot_declaration(PlanType::FrozenCollection(name, elements), span)?;
+            let result = declaration.return_type.clone();
+            externals.push(declaration);
+            result
+        }
+        other => other,
+    };
+    if let Some(element) = slice_element(&argument_type) {
+        externals.push(slice_copy_declaration(&element, span)?);
+    }
+    if let Some((leaf, depth)) = viewed_list_shape(&argument_type) {
+        externals.push(crate::sequence_builtins::sequence_builtin_declaration(
+            builtin, leaf, depth, span,
+        )?);
+    }
+    Ok(())
+}

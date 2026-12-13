@@ -4,15 +4,19 @@
 use std::sync::Arc;
 
 use incan_mir_plan_native::{CalleeKind, Function, Local, PlanType, SourceSpan, TerminatorKind, source_span};
-use incan_semantics_core::body_ir::{BodyIrModule, StaticDeclaration, StaticInitializer};
+use incan_semantics_core::body_ir::{
+    BodyIrModule, Constant, Operand, Statement, StatementKind, StaticDeclaration, StaticInitializer,
+};
 use incan_semantics_core::{
     CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolNamespace,
     SymbolOrigin,
 };
 
 use super::bodies::empty_body;
-use crate::computed_statics::{initialize_module_statics, module_initializer, module_static_key, static_owner};
+use crate::computed_statics::{ModuleInitializer, initialize_module_statics, static_owner};
+use crate::module_initializers::ModuleInitializers;
 use crate::native_type_identity::ConstructorIndex;
+use crate::nominal_records::unit_product_nominals;
 use crate::program_context::synthetic_program_context;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 
@@ -84,7 +88,7 @@ fn planned_calls(function: &Function) -> Vec<String> {
 }
 
 #[test]
-fn a_static_added_to_another_module_keeps_a_module_s_initializer_and_its_saved_frames() {
+fn a_static_added_to_another_module_keeps_a_module_s_initializer_and_its_saved_frames() -> Result<(), String> {
     let before = vec![computed("alpha", "first", 0), computed("beta", "only", 100)];
     let after = vec![
         computed("alpha", "first", 0),
@@ -101,13 +105,56 @@ fn a_static_added_to_another_module_keeps_a_module_s_initializer_and_its_saved_f
         "a static added to another module changed this frame"
     );
     // Its entry call names the initializer the current plan defines for its module.
-    let initializer = module_initializer(&after, module_static_key(&after, &beta), &span());
-    assert_eq!(planned_calls(&saved), [initializer.name.clone()]);
-    assert_eq!(
-        initializer.name,
-        module_initializer(&before, module_static_key(&before, &beta), &span()).name
-    );
+    let before_index = ModuleInitializers::checked(&before);
+    let after_index = ModuleInitializers::checked(&after);
+    let initializer = |index: &ModuleInitializers, owner: &str| {
+        let cells = index.computed_cells(owner);
+        let key = *cells.first().ok_or("missing checked fixture module storage")?;
+        Ok::<_, String>(ModuleInitializer::checked(owner, key, cells, &span()))
+    };
+    let second = initializer(&after_index, &beta)?.lower();
+    assert_eq!(planned_calls(&saved), [second.name.clone()]);
+    assert_eq!(second.name, initializer(&before_index, &beta)?.signature().name);
     // Each module keeps its own initializer.
-    let first = module_initializer(&after, module_static_key(&after, &alpha), &span());
-    assert_ne!(first.name, initializer.name);
+    let first = initializer(&after_index, &alpha)?.lower();
+    assert_ne!(first.name, second.name);
+    Ok(())
+}
+
+/// A storage consumer sees the same checked cell from a live module and from its declaration projection.
+#[test]
+fn computed_static_storage_omits_initializer_execution() -> Result<(), String> {
+    let mut module = BodyIrModule::declarations_only("main".into());
+    module.static_declarations.push(computed("main", "readings", 4));
+    let StaticInitializer::Computed(initializer) = &mut module.static_declarations[0].initial else {
+        return Err("missing computed fixture initializer".into());
+    };
+    std::sync::Arc::make_mut(&mut initializer.block).stmts.push(Statement {
+        span: initializer.span,
+        kind: StatementKind::Return {
+            value: Some(Operand::Constant(Constant::Int(17))),
+        },
+    });
+    let mut projected = synthetic_program_context(&module, Arc::default());
+    let StaticInitializer::Computed(initializer) = &projected.statics[0].initial else {
+        return Err("checked storage lost its initializer role".into());
+    };
+    assert!(initializer.block.stmts.is_empty());
+    let storage = unit_product_nominals(&mut projected, &[]).statics;
+    assert_eq!(storage.len(), 1);
+    assert!(!storage[0].digest.is_empty());
+
+    let mut live = synthetic_program_context(&module, Arc::default());
+    live.statics = Arc::new(module.static_declarations.clone());
+    assert_eq!(unit_product_nominals(&mut live, &[]).statics, storage);
+
+    module.static_declarations[0].ty = IncanType::Primitive(IncanPrimitiveType::Float);
+    let mut changed = synthetic_program_context(&module, Arc::default());
+    assert_ne!(unit_product_nominals(&mut changed, &[]).statics, storage);
+    let mut literal = |value| {
+        module.static_declarations[0].initial = StaticInitializer::Literal(Constant::Int(value));
+        unit_product_nominals(&mut synthetic_program_context(&module, Arc::default()), &[]).statics
+    };
+    assert_ne!(literal(17), literal(23));
+    Ok(())
 }

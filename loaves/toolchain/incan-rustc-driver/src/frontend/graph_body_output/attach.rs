@@ -190,6 +190,12 @@ fn attach_namespace(
             ]);
         }
     }
+    for (owner, witness) in specialized_input_witnesses(lowered, module.call_reads.into_iter().flatten())? {
+        if retain {
+            namespace.settled_inputs.push((owner.clone(), witness.clone()));
+        }
+        inputs.push(vec![owner.path().to_owned(), witness]);
+    }
     if let Some(access) = access {
         namespace.call_contracts = Some(settled_call_contracts(namespace, module, lowered, access, values)?);
     }
@@ -206,6 +212,28 @@ fn attach_namespace(
         .sort_unstable_by(|a, b| a.0.path().cmp(b.0.path()));
     namespace.lowering_inputs = canonical_lowering_inputs(inputs)?;
     Ok(())
+}
+
+/// Issue checked execution identities for independently selected originals and storage computations.
+fn specialized_input_witnesses<'a>(
+    module: &mut incan_semantics_core::body_ir::BodyIrModule,
+    reads: impl Iterator<Item = &'a incan_frontend::body_ir::SettledCallRead>,
+) -> Result<Vec<(incan_semantics_core::CompilerNodeId, String)>, String> {
+    use incan_semantics_core::executable_representation::CheckedBodyRole;
+    use incan_semantics_core::semantic_digest::body_semantic_digest;
+
+    let mut inputs = Vec::new();
+    for (body, role) in module.executable_roles_mut() {
+        if role == CheckedBodyRole::Callable {
+            continue;
+        }
+        let owner = role.record_node(&body.direct_call_id).into_owned();
+        let digest =
+            body_semantic_digest(body).map_err(|why| format!("cannot witness checked executable {owner}: {why}"))?;
+        inputs.push((owner, format!("namespace-body:{digest}")));
+    }
+    crate::frontend::checked_program::settle_lowering_witnesses(&mut inputs, reads)?;
+    Ok(inputs)
 }
 
 /// The call contracts a namespace's bodies supply, and those its reads consume from restored providers.

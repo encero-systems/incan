@@ -2,9 +2,11 @@
 
 use crate::error::PlanError;
 use crate::identity::DriverIdentity;
-use crate::native_crates::native_roots;
+#[cfg(test)]
+use crate::native_declarations::{DeclarationIndexes, DeclarationInputs};
 use crate::native_macro_reach::NativeMacroReach;
-use crate::plan::{CalleeKind, Carrier, Plan, PlanType, TerminatorKind};
+use crate::native_requirements::NativeRequirements;
+use crate::plan::{Carrier, Plan, PlanType};
 use crate::spans::Sources;
 use crate::{bodies, callees, declarations, types, union_debug, validation, value_enum_serde};
 use incan_driver::unit::{ToolchainAccess, UnitKind};
@@ -22,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 mod active_plan;
 mod callbacks;
+mod compilation_session;
 mod completed_codegen;
 mod development_allocator;
 mod external_verification;
@@ -32,6 +35,7 @@ mod late_hir;
 mod library_inlining;
 mod library_verification;
 mod mixed;
+#[cfg(test)]
 mod native_frames;
 mod native_object_products;
 mod query_inputs;
@@ -40,6 +44,8 @@ mod rustc_queries;
 pub(crate) mod stable_link;
 
 pub(crate) use active_plan::PlanReader;
+pub(crate) use active_plan::checked_frames::{CheckedNativeCompilation, CheckedNativeInputs, CheckedNativeReceipt};
+pub(crate) use compilation_session::{CompilationSession, NativePlacement};
 pub(crate) use external_verification::{VerifiedExternals, verify_signature};
 pub(crate) use late_hir::active as mixed_active;
 pub(crate) use late_hir::is_incan as mixed_incan_definition;
@@ -111,206 +117,82 @@ struct Callbacks {
     partition: bool,
     /// Record-backed definitions and tracked inputs transferred to the compiler thread at session creation.
     reader: Option<Arc<PlanReader>>,
-    /// The optional Plan census collected while the executable frames are still available.
-    plan_census: Result<Option<crate::native_plan_report::PlanCensus>, String>,
+    /// Requirements selected before entering the compiler, shared by AST and metadata readers.
+    requirements: Arc<NativeRequirements>,
+    /// Optional refined Plan rows, published only once rustc analysis succeeds.
+    plan_report: Option<Result<crate::native_plan_report::PlanReport, String>>,
     external_verification: external_verification::VerifiedExternals,
     /// Select native macros after the synthetic root's exact extern declarations exist, before expansion.
     macro_selection: Option<MacroSelection>,
-    deferred: Option<(NativeMacroReach, Plan)>,
+    deferred: Option<NativeMacroReach>,
+    native_trace: Option<NativeTrace>,
+}
+
+/// Keep the request's trace identity through rustc's process-placement decision.
+struct NativeTrace {
+    output: PathBuf,
+    span: tracing::Span,
 }
 
 /// Candidate bindings and the compiler identity from the same native invocation that will use them.
 struct MacroSelection {
+    retire: bool,
     externs: Vec<(String, PathBuf)>,
     search: Vec<PathBuf>,
     sysroot: PathBuf,
     host: String,
 }
 
-/// Compile a plan supplied directly by an Incan caller function into a native binary.
-///
-/// The caller supplies the exact toolchain/library identity already verified before checking. External crates are
-/// explicit rlib paths; their metadata resolves canonical callees. No generated Rust source or ambient unstable grant
-/// is used: the unstable features and toolchain libraries a unit uses are the ones its description declares (`access`).
-/// `INCAN_DIRECT_VALIDATION_REPORT` optionally records each function's first preflight refusal before normal
-/// validation. A library supplies its already checked public facades as compact aliases of canonical native items,
-/// without retaining its frontend manifest. Debug-profile executables and libraries retain debug information for
-/// edit-time diagnostics; release units omit it, as every release executable strips the debug information it links.
-/// A development store derives shared carriers from those same native identities and records loader witnesses;
-/// ordinary builds and release compilation do not select that policy.
-/// `overflow_checks` is the unit profile's integer overflow policy, the one the lowering already applied to the plan;
-/// rustc applies the same policy to the arithmetic it compiles from Rust crates, such as inlined standard library code.
-pub fn compile(
+/// Run the eager positioned fixture through the common native session for the checked-session comparison.
+#[cfg(test)]
+pub(crate) fn compile_positioned_fixture(
     plan: Plan,
-    crate_name: &str,
-    output: &Path,
-    identity: &DriverIdentity,
-    externs: &[(String, PathBuf)],
-    dependency_search_paths: &[PathBuf],
-    rustc_args: &[String],
-    access: &ToolchainAccess,
-    shared_store: Option<&Path>,
-    installed: &crate::native_shared::InstalledNative,
-    kind: UnitKind,
-    overflow_checks: bool,
-    library_facades: Arc<Vec<crate::library_exports::LibraryFacade>>,
-    plan_record_report: Option<&Path>,
+    requirements: NativeRequirements,
+    session: CompilationSession<'_>,
     compact_definitions: Vec<incan_mir_plan_native::AdmittedDefinition>,
-    previous_link_locator: Option<&Path>,
-    captured_sources: crate::spans::CapturedSourceInput,
-    contained: bool,
-    admitted_carriers: Option<Vec<(String, PathBuf)>>,
-    admitted_objects: Option<&Path>,
-) -> Result<Option<(NativeMacroReach, Plan)>, DriverError> {
+    placement: NativePlacement<'_>,
+) -> Result<Option<NativeMacroReach>, DriverError> {
     ensure_no_active_plan()?;
     let mut timing = crate::native_timing::Timing::requested();
     force_plan_failure_once()?;
-    let features = declared_features(access)?;
+    let features = declared_features(session.access)?;
 
     // ---- Validated source plan ----
-    validate_compile_plan(&plan, kind, crate_name)?;
+    let indexes = DeclarationIndexes::new(&plan.functions, &plan.externals);
+    let kind = session.kind;
+    let report = session.plan_record_report;
+    validate_compile_plan(&plan, &indexes, kind, session.crate_name)?;
     timing.mark("validated_plan");
 
-    // ---- Optional shared native dependencies ----
-    let mut compilation = COMPILATION.lock().map_err(|_| DriverError::State)?;
-    if shared_store.is_some() && kind == UnitKind::Library {
-        return Err(DriverError::Invocation(
-            "shared native linking requires a development executable".into(),
-        ));
-    }
-    let shared = match shared_store {
-        Some(_) if contained => admitted_carriers
-            .ok_or_else(|| DriverError::Invocation("governed development compile has no selected carriers".into()))?,
-        Some(store) => {
-            let mut roots = native_roots(&plan);
-            if kind == UnitKind::Test {
-                roots.insert("test");
-            }
-            let selection = NativeMacroReach::select(
-                externs
-                    .iter()
-                    .filter(|(name, _)| roots.contains(name.as_str()))
-                    .map(|(_, path)| path.clone()),
-                externs,
-                dependency_search_paths,
-                &identity.sysroot,
-                &identity.target,
-            )
-            .map_err(DriverError::Invocation)?;
-            let needs_macro_host = !selection.macros.is_empty();
-            if needs_macro_host {
-                // Carrier production itself enters rustc. First obtain the whole unit's native selection without it.
-                Vec::new()
-            } else {
-                crate::native_shared::libraries(roots, externs, dependency_search_paths, identity, store, installed)?
-            }
-        }
-        None => Vec::new(),
-    };
-    timing.mark("shared_dependencies");
-
-    // ---- Fresh rustc session and planned MIR ----
-    let _capture = crate::spans::captured_source_scope(captured_sources, crate::spans::CapturedSourceNames::Files)
-        .map_err(DriverError::Invocation)?;
-    let mut reader = PlanReader::for_unit(plan, plan_record_report, compact_definitions, kind == UnitKind::Program)
-        .map_err(DriverError::Invocation)?;
-    reader.write_fingerprint_report()?;
-    *FAILURE.lock().map_err(|_| DriverError::State)? = None;
-    let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
-    let mut args = compilation_arguments(
-        crate_name,
-        output,
-        identity,
-        kind,
-        overflow_checks,
-        &all,
-        "2024",
-        SYNTHETIC_SOURCE_NAME,
-    );
-    let search = crate::native_search::dependencies(&all, dependency_search_paths);
-    let links_sysroot = access.links_sysroot() && kind != UnitKind::Library;
-    append_native_linkage(&mut args, &shared, identity, shared_store, links_sysroot)?;
-
-    args.extend_from_slice(rustc_args);
-    let private = match plan_record_report {
-        Some(report)
-            if NATIVE_INCREMENTAL_QUALIFIED
-                && kind == UnitKind::Program
-                && overflow_checks
-                && reader.has_record_inputs() =>
-        {
-            native_incremental(
-                &mut args,
-                crate_name,
-                &identity.toolchain,
-                &identity.target,
-                report,
-                &all,
-            )?
-        }
-        _ => None,
-    };
-    if private.as_ref().is_some_and(|private| private.session.is_some()) {
-        reader.issue_query_inputs().map_err(DriverError::Invocation)?;
-    }
-    let stores_objects =
-        shared_store.is_some() && (identity.target.ends_with("-apple-darwin") || admitted_objects.is_some());
-    let mut completed = native_object_products::LinkCapture::issue(
-        private.as_ref().zip(shared_store).filter(|_| stores_objects),
-        &mut args,
-        previous_link_locator,
-        admitted_objects,
-    );
-    timing.mark("native_arguments");
-    let mut callbacks = Callbacks {
-        features,
-        library_facades,
-        search,
-        shared: shared.iter().map(|(name, _)| name.clone()).collect(),
-        development: shared_store.is_some(),
-        loaded: Vec::new(),
-        timing,
-        rustc_started: std::time::Instant::now(),
-        codegen_started: None,
-        completed_objects: completed.as_mut().and_then(|capture| capture.backend_input()),
-        partition: kind == UnitKind::Program,
-        reader: Some(Arc::new(reader)),
-        plan_census: Ok(None),
-        external_verification: std::mem::take(&mut *compilation),
-        macro_selection: (!contained).then(|| MacroSelection {
-            externs: all,
-            search: dependency_search_paths.to_vec(),
-            sysroot: identity.sysroot.clone(),
-            host: identity.target.clone(),
-        }),
-        deferred: None,
-    };
-    let compiled = run_plan_compiler(&args, &mut callbacks);
-    *compilation = std::mem::take(&mut callbacks.external_verification);
-    compiled?;
-    if let Some(reach) = callbacks.deferred {
-        return Ok(Some(reach));
-    }
-
-    // ---- Completed loader witnesses ----
-    if let Some(held) = &private {
-        // A development link on Darwin has already stored every unit object by its content.
-        held.publish(output, stores_objects)?;
-    }
-    if let Some(store) = shared_store {
-        publish_loader_witness(output, &callbacks, &shared, store, installed, identity)?;
-    }
-    if let Some(capture) = completed {
-        capture.store_result(output);
-    }
-    callbacks.timing.mark("loader_witness");
-    Ok(None)
+    session.compile(requirements, features, timing, placement, |injected_bodies| {
+        PlanReader::for_unit(
+            plan,
+            indexes,
+            injected_bodies,
+            report,
+            compact_definitions,
+            kind == UnitKind::Program,
+        )
+        .map_err(DriverError::Invocation)
+    })
 }
 
-/// Admit the plan and the crate name before acquiring native compilation state.
-fn validate_compile_plan(plan: &Plan, kind: UnitKind, crate_name: &str) -> Result<(), DriverError> {
-    write_validation_report(plan, kind)?;
-    validation::validate(plan, kind != UnitKind::Program)?;
+/// Admit the fixture plan and crate name before acquiring native compilation state.
+#[cfg(test)]
+fn validate_compile_plan(
+    plan: &Plan,
+    indexes: &DeclarationIndexes,
+    kind: UnitKind,
+    crate_name: &str,
+) -> Result<(), DriverError> {
+    let declarations = DeclarationInputs::from_plan(plan, indexes);
+    write_validation_report(&declarations, &plan.functions, kind)?;
+    validation::validate(&declarations, &plan.functions, kind != UnitKind::Program)?;
+    validate_crate_name(crate_name)
+}
+
+/// Check the crate spelling before it becomes part of rustc arguments or native artifact names.
+fn validate_crate_name(crate_name: &str) -> Result<(), DriverError> {
     if crate_name.is_empty() || !crate_name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
         return Err(DriverError::Invocation("crate name must be a Rust identifier".into()));
     }
@@ -337,11 +219,16 @@ fn publish_loader_witness(
     Ok(())
 }
 
-/// Keep the optional first-refusal report ahead of the normal validation result.
-fn write_validation_report(plan: &Plan, kind: UnitKind) -> Result<(), DriverError> {
+/// Keep the fixture's optional first-refusal report ahead of the validation result.
+#[cfg(test)]
+fn write_validation_report(
+    declarations: &DeclarationInputs<'_>,
+    bodies: &[incan_mir_plan_native::FunctionSlot],
+    kind: UnitKind,
+) -> Result<(), DriverError> {
     if let Some(path) = incan_driver::invocation_inputs::setting("INCAN_DIRECT_VALIDATION_REPORT") {
         let mut report = String::new();
-        for refusal in validation::refusals(plan, kind != UnitKind::Program) {
+        for refusal in validation::refusals(declarations, bodies, kind != UnitKind::Program) {
             report.push_str(&refusal.to_string().replace('\n', " "));
             report.push('\n');
         }
@@ -739,4 +626,8 @@ pub(crate) fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIde
 #[cfg(test)]
 mod callable_fixture;
 #[cfg(test)]
-mod tests;
+#[path = "adapter/fixture_prelude.rs"]
+mod fixture_prelude;
+
+#[cfg(test)]
+pub(crate) mod tests;
