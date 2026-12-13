@@ -7,7 +7,8 @@
 | Signature | Contract |
 | --- | --- |
 | `open(path: Path) -> Database` | Describe a disk database at a `std.fs.Path`. |
-| `memory() -> Database` | Create an isolated memory placement. Copies of the descriptor identify that same placement. |
+| `memory(max_write_bytes: Option[int] = None) -> Database` | Describe an isolated memory placement. An optional nonnegative bound applies to the sum of the latest encoded payloads staged in a transaction. Acquisition refuses a negative bound. Copies of the descriptor identify the same placement. |
+| `spooled(memory_bytes: int) -> Result[Database, DbError]` | Describe an isolated temporary placement with a nonnegative owned-byte allowance. Once an encoded backing would exceed the allowance, subsequent nonempty backings use host temporary files. |
 | `Database.acquire(self) -> Result[Store, DbError]` | Open the store. Relative paths start at the current directory when acquired. A missing disk directory is provisioned. An existing directory must identify a supported database format. |
 | `Database.read(self, view: str = "home") -> ReadScope` | Describe an immutable snapshot acquisition for the named view. |
 | `Database.write(self, view: str = "home") -> WriteScope` | Describe a writer acquisition for the named view. |
@@ -16,12 +17,13 @@
 | `WriteScope.acquire(self) -> Result[Writer, DbError]` | Acquire the store and select a view for independent writes. |
 | `TransactionScope.acquire(self) -> Result[Transaction, DbError]` | Acquire the store and begin a transaction against its selected view. |
 
-`Placement` has `Disk = "disk"` and `Memory = "memory"`. Disk retains committed data across process restarts. Memory retains data for the lifetime of the placement in the invoking process.
+`Placement` has `Disk = "disk"`, `Memory = "memory"`, and `Spooled = "spooled"`. Disk retains committed data across process restarts. Both ephemeral placements retain data for the lifetime of their resource owners in the invoking process. Spilling preserves the transaction's publication boundary and the selections and byte ranges of existing readers. Spilled backings lose their temporary names after they are mapped and remain allocated until their last mapping or view is released.
 
 | Signature | Contract |
 | --- | --- |
 | `Store.format(self) -> str` | Return `"incan.std.db/1"`. |
 | `Store.storage(self) -> Placement` | Return the selected placement. |
+| `Store.spool_usage(self) -> Result[Option[SpoolUsage], DbError]` | Return spool backing admissions for an open spooled store, or `None` for another placement. |
 | `Store.close(mut self) -> None` | Release this handle. Existing snapshots retain their selections. |
 | `Store.family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]` | Bind `T` to a nonempty family name in this store. Family publication is explicit. |
 | `Store.view(self, name: str) -> Result[View, DbError]` | Open a named view, registering an empty view if the name is absent. |
@@ -29,6 +31,8 @@
 | `Store.fork(self, source: Snapshot, name: str) -> Result[View, DbError]` | Register a new view with the exact contents selected by `source`. An existing name returns `db.conflict`. |
 | `View.snapshot(self) -> Result[Snapshot, DbError]` | Pin the published selection at acquisition. |
 | `View.begin(self) -> Result[Transaction, DbError]` | Begin a transaction from the published selection. |
+
+`SpoolUsage` has `memory_bytes: int`, `temporary_bytes: int`, and `spilled: bool`. The counters include encoded staged payloads and physical store objects admitted over the spool's lifetime. They include released backings and exclude caller-held values, metadata objects, and allocator and operating-system caches. A failed staging operation leaves prior staged writes available. A memory write over its encoded payload bound returns `db.resource` and uses no temporary files.
 
 View names are nonempty. ASCII whitespace and controls and leading or trailing Unicode whitespace are refused.
 
@@ -135,6 +139,7 @@ The methods below use `T with (Reconstruct, Walk)`.
 | `Io` | `db.io` | A host operation failed. |
 | `Indeterminate` | `db.indeterminate` | Publication encountered an I/O failure and its outcome may be unknown. The error carries the transaction identity. |
 | `Codec` | `db.codec` | Crumb refused encoding, decoding or request work. The error retains the typed cause. |
+| `Resource` | `db.resource` | An explicit placement or transaction payload limit was exceeded or is invalid. |
 | `Access` | `db.access` | A parsed claim fails to match the supplied grant, or a reference is read through the wrong family or model. |
 
 ## Examples

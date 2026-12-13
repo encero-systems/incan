@@ -3,23 +3,22 @@
 from std.primitives.hash import sha256
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
-from crate.store.path import MemoryFile, StoreContext, StoreContextRef, StorePath, StorePathOps, store_context
+from crate.store.path import (
+    MemoryFile, SpoolPolicy, StoreContext, StoreContextRef, StorePath, StorePathOps,
+    record_spool_bytes, restore_context as _restore, spill_policy, spool_bytes, store_context,
+    take_context as _take,
+)
 from crate.store.segment_data import SegmentData
 
 
 static roots: int = 0
 
 
-pub def root() -> StorePath:
+pub def root(write_limit: Option[int] = None, spool: Option[SpoolPolicy] = None) -> StorePath:
     """Create an isolated memory placement without opening or naming any filesystem resource."""
     roots += 1
     placement = f"memory:{roots}"
-    return StorePath.create("", placement, _operations(), store_context())
-
-
-def _empty() -> StoreContext:
-    """Return an empty state used both for initialization and `RefCell.replace` access."""
-    return StoreContext(files={}, directories=set([""]), leases={})
+    return StorePath.create("", placement, _operations(), store_context(spool=spool, write_limit=write_limit))
 
 
 def _operations() -> StorePathOps:
@@ -53,16 +52,6 @@ def _operations() -> StorePathOps:
         try_lock_exclusive=_try_lock,
         digest=_digest,
     )
-
-
-def _take(state: StoreContextRef) -> StoreContext:
-    """Move the state out of its cell so Incan can inspect and update its fields."""
-    return state.replace(_empty())
-
-
-def _restore(state: StoreContextRef, current: StoreContext) -> None:
-    """Put a state moved out by `_take` back into its cell."""
-    _ = state.replace(current)
 
 
 def _join(_context: StoreContextRef, path: str, segment: str) -> str:
@@ -184,20 +173,39 @@ def _read_all(context: StoreContextRef, path: str) -> Result[bytes, str]:
 
 def _write_all(context: StoreContextRef, path: str, data: bytes) -> Result[None, str]:
     """Replace one complete memory object with a new immutable owner anchor."""
-    mapping = MappedFile.owned(data)?
-    mut current = _take(context.clone())
-    if _parent(context.clone(), path) not in current.directories:
-        _restore(context, current)
+    _check_parent(context.clone(), path)?
+    mapping = spool_bytes(context.clone(), data)?
+    _install_backing(context, path, mapping)
+    return Ok(None)
+
+
+def _check_parent(context: StoreContextRef, path: str) -> Result[None, str]:
+    """Require the target directory before allocating a backing object."""
+    if not _is_directory(context.clone(), _parent(context, path)):
         return Err("parent directory does not exist")
+    return Ok(None)
+
+
+def _install_backing(context: StoreContextRef, path: str, mapping: MappedFile) -> None:
+    """Publish a complete immutable backing under its logical name."""
+    mut current = _take(context.clone())
     _install(current, path, mapping)
     _restore(context, current)
-    return Ok(None)
 
 
 def _write_segment(context: StoreContextRef, path: str, data: SegmentData) -> Result[str, str]:
     """Store one immutable memory object and return the same content name as disk placement."""
+    _check_parent(context.clone(), path)?
+    if let Some(policy) = spill_policy(context.clone(), data.length):
+        write = policy.write_segment
+        backing, name = write(data)?
+        record_spool_bytes(context.clone(), data.length, true)
+        _install_backing(context, path, backing)
+        return Ok(name)
     image, name = data.materialize(true)?
-    _write_all(context, path, image)?
+    mapping = MappedFile.owned(image)?
+    record_spool_bytes(context.clone(), data.length, false)
+    _install_backing(context, path, mapping)
     return Ok(name)
 
 
