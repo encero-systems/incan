@@ -668,6 +668,7 @@ impl GraphBodyOutput {
     pub(super) fn publish(
         mut self,
         selected: &incan_frontend::checker_records::GraphBodyRecords,
+        signature_documentation: Option<&[u8]>,
     ) -> Result<(), String> {
         let Some(path) = self.path.take() else {
             return Ok(());
@@ -710,6 +711,7 @@ impl GraphBodyOutput {
             self.scope_values,
             self.project_source_modules,
             |directory| {
+                super::signature_documentation::write(directory, signature_documentation)?;
                 if !self.rust_witnesses.is_empty() {
                     crate::rust_record_export::write_witnesses(
                         &directory.join(crate::rust_record_export::RUST_READ_WITNESSES),

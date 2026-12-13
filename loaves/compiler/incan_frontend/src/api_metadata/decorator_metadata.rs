@@ -219,12 +219,17 @@ pub(super) fn safe_value_from_const(value: &ConstValue) -> SafeMetadataValue {
 
 /// Extract the leading function docstring expression, when present.
 pub(crate) fn function_docstring(body: &[Spanned<Statement>]) -> Option<String> {
-    let first = body.first()?;
-    let Statement::Expr(expr) = &first.node else {
-        return None;
-    };
-    let Expr::Literal(crate::ast::Literal::String(docstring)) = &expr.node else {
+    let literal = leading_docstring(body)?;
+    let Expr::Literal(crate::ast::Literal::String(docstring)) = &literal.node else {
         return None;
     };
     Some(docstring.clone())
+}
+
+/// The exact token that supplied the callable's checked documentation.
+pub(super) fn leading_docstring(body: &[Spanned<Statement>]) -> Option<&Spanned<Expr>> {
+    let Statement::Expr(expr) = &body.first()?.node else {
+        return None;
+    };
+    matches!(&expr.node, Expr::Literal(crate::ast::Literal::String(_))).then_some(expr)
 }

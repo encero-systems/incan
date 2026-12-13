@@ -430,6 +430,10 @@ impl CheckedUnit<'_> {
             target: "incan::invocation", "incan_rustc_driver::release_planning_context",
         )
         .entered();
+        if let Some(documentation) = self.program.signature_documentation.as_deref() {
+            let directory = self.output.parent().ok_or("native output has no staging directory")?;
+            super::signature_documentation::write(directory, Some(documentation))?;
+        }
         let body_evaluations = self.program.body_evaluations;
         let capabilities = std::mem::take(&mut self.program.capabilities);
         let captured_texts = if self.mixed_name.is_some() {
@@ -472,6 +476,9 @@ impl CheckedUnit<'_> {
 
         // Clove archives a checked binding links are found in the directories Oven compiled them into (RFC 159).
         let mut rustc_args = dependencies.rustc_args;
+        if self.kind == UnitKind::Library && self.mixed_name.is_none() {
+            crate::native_plan_report::library_metadata(&plan, &self.project_root, &mut rustc_args)?;
+        }
         rustc_args.extend(
             crate::foreign::clove_link_arguments(&plan, &self.cloves).map_err(|error| {
                 self.receipt.deterministic();

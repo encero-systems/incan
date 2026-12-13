@@ -46,6 +46,17 @@ fn whole_plan_digest(plan: &Plan) -> Result<(usize, [u8; 32]), String> {
     Ok(digest.finish())
 }
 
+/// A library's native symbol namespace follows the lowered code, including reflected literals, without mixing
+/// documentation the checked program never materialized into that namespace.
+pub(crate) fn library_metadata(plan: &Plan, root: &std::path::Path, args: &mut [String]) -> Result<(), String> {
+    let Some(metadata) = args.iter_mut().find(|arg| arg.starts_with("-Cmetadata=incan-unit-")) else {
+        return Ok(());
+    };
+    let (_, digest) = incan_mir_plan_native::with_logical_span_paths(root, || whole_plan_digest(plan))?;
+    *metadata = format!("-Cmetadata=incan-library-plan-{}", hex::encode(digest));
+    Ok(())
+}
+
 /// Count and fingerprint the bytes an existing serialization feeds to its writer.
 pub(crate) struct PlanDigest<W> {
     writer: W,
