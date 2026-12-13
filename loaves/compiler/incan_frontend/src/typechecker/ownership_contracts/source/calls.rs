@@ -888,26 +888,25 @@ impl Builder<'_> {
             && !self.checker.type_holds_native_loan(result)
     }
 
-    /// Whether the selected call at `span` returns fresh storage: an ordinary call without parameters, or an Explicit
-    /// call whose contract declares an owned result with no result source.
-    fn independent_source_call_result(&self, span: Span) -> bool {
+    /// Determine whether the selected source call produces a value that can back an invocation-local borrow.
+    /// The call itself still has to evaluate and retain all checked receiver and argument accesses.
+    fn independent_source_call_result(&self, span: Span, result: &ResolvedType) -> bool {
         self.checker
             .type_info
             .protocols
             .explicit_input_calls
             .get(&span)
             .is_some_and(|call| {
+                let Ok(contract) = self.selected_call_contract(call) else {
+                    return false;
+                };
+                let explicitly_owned = call.kind == super::super::InputCallKind::Explicit
+                    && contract.is_some_and(|contract| contract.result_source.is_none())
+                    && crate::ownership_metadata::owned_result(contract).is_ok_and(|result| result.is_some());
                 (call.kind == super::super::InputCallKind::Ordinary && call.parameters.is_empty())
-                    || (call.kind == super::super::InputCallKind::Explicit
-                        && self
-                            .selected_call_contract(call)
-                            .ok()
-                            .and_then(|contract| crate::ownership_metadata::owned_result(contract).ok())
-                            .flatten()
-                            .is_some()
-                        && self
-                            .selected_call_contract(call)
-                            .is_ok_and(|contract| contract.is_some_and(|contract| contract.result_source.is_none())))
+                    || explicitly_owned
+                    || (self.closed_source_call_result(call, contract, result)
+                        && !self.checker.type_holds_native_loan(result))
             })
     }
 
@@ -967,7 +966,7 @@ impl Builder<'_> {
             .is_some();
         let fresh_projection =
             super::call_results::call_result_projection(&self.checker.type_info, expression).is_some();
-        let independent_source_result = self.independent_source_call_result(expression.span);
+        let independent_source_result = self.independent_source_call_result(expression.span, ty);
         let independent_callable_result = self.checker.held_function_result_has_no_loan(expression.span, ty);
         let standard_path_join_result = match &expression.node {
             Expr::MethodCall(inner_receiver, _, _, inner_arguments) => self

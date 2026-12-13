@@ -75,12 +75,10 @@ fn consumer_checkers_with_package_path(
     Ok(vec![("collected", collected), ("sealed", sealed)])
 }
 
-/// Only the canonical `incan_stdlib_system::fs::path::Path.joinpath` call returns an independently owned lexical
-/// value without an explicit `Owned` source signature. Same-spelled package methods, a different receiver nominal,
-/// and a changed result nominal must retain the ordinary dependency refusal.
+/// The standard path method keeps its canonical identity. Ordinary methods with closed result types can also
+/// return storage for a later invocation, including through either imported declaration route.
 #[test]
-fn standard_path_joinpath_independent_result_requires_exact_canonical_surface() -> Result<(), Box<dyn std::error::Error>>
-{
+fn path_and_source_method_results_supply_temporary_receivers() -> Result<(), Box<dyn std::error::Error>> {
     let path_module = vec!["fs".to_string(), "path".to_string()];
     let provider = "pub type Path = newtype str:\n    pub def joinpath(self, segment: str) -> Path:\n        return Path(self.0 + segment)\n";
     let consumer = "from views import Path\n\ndef owned_child(root: Borrowed[Path]) -> Owned[Path]:\n    return root.joinpath(\"/\").joinpath(\"owned\")\n";
@@ -123,7 +121,7 @@ fn standard_path_joinpath_independent_result_requires_exact_canonical_surface() 
         }
         assert!(checker.errors.is_empty(), "{route}: {:?}", checker.errors);
     }
-    assert_lookalike_joinpaths_are_refused(provider, consumer, path_module)
+    assert_ordinary_joinpath_temporaries(provider, consumer, path_module)
 }
 
 /// The two `joinpath` calls of `owned_child`'s return, each paired with its receiver's span: the outer call's
@@ -295,9 +293,8 @@ fn assert_joinpath_identities_agree(
     Ok(())
 }
 
-/// A same-spelled `joinpath` in another package, on a different receiver nominal, or with a changed result nominal
-/// keeps the ordinary dependency refusal.
-fn assert_lookalike_joinpaths_are_refused(
+/// Check ordinary temporary receivers across package, owner and result type changes.
+fn assert_ordinary_joinpath_temporaries(
     provider: &str,
     consumer: &str,
     path_module: Vec<String>,
@@ -305,12 +302,7 @@ fn assert_lookalike_joinpaths_are_refused(
     let wrong_package =
         consumer_checkers_with_package_path(provider, consumer, Some("lookalike_system"), path_module.clone())?;
     for (route, checker) in wrong_package {
-        assert_unavailable_reason(
-            route,
-            &checker,
-            "owned_child",
-            "temporary argument needs retained dependency facts",
-        )?;
+        assert_joinpath_temporary(route, &checker)?;
     }
 
     let other_provider = "pub type Other = newtype str:\n    pub def joinpath(self, segment: str) -> Other:\n        return Other(self.0 + segment)\n";
@@ -321,12 +313,7 @@ fn assert_lookalike_joinpaths_are_refused(
         Some("incan_stdlib_system"),
         path_module.clone(),
     )? {
-        assert_unavailable_reason(
-            route,
-            &checker,
-            "owned_child",
-            "temporary argument needs retained dependency facts",
-        )?;
+        assert_joinpath_temporary(route, &checker)?;
     }
 
     let changed_result_provider = "pub type Branch = newtype str:\n    pub def joinpath(self, segment: str) -> Branch:\n        return Branch(self.0 + segment)\n\npub type Path = newtype str:\n    pub def joinpath(self, segment: str) -> Branch:\n        return Branch(self.0 + segment)\n";
@@ -337,12 +324,7 @@ fn assert_lookalike_joinpaths_are_refused(
         Some("incan_stdlib_system"),
         path_module,
     )? {
-        assert_unavailable_reason(
-            route,
-            &checker,
-            "owned_child",
-            "temporary argument needs retained dependency facts",
-        )?;
+        assert_joinpath_temporary(route, &checker)?;
     }
     Ok(())
 }
@@ -506,25 +488,30 @@ fn assert_tampered_stored_identity_is_refused(
     Ok(())
 }
 
-/// Require one named callable to remain on the expected source-flow refusal route.
-fn assert_unavailable_reason(
-    route: &str,
-    checker: &TypeChecker,
-    callable: &str,
-    expected: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+/// Confirm that a closed method result supplies its own temporary loan without retaining a receiver dependency.
+fn assert_joinpath_temporary(route: &str, checker: &TypeChecker) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(checker.errors.is_empty(), "{route}: {:?}", checker.errors);
     let state = checker
         .type_info
         .protocols
         .explicit_input_flow
         .iter()
-        .find(|(owner, _)| owner.declaration_name == callable)
+        .find(|(owner, _)| owner.declaration_name == "owned_child")
         .map(|(_, state)| state)
-        .ok_or_else(|| format!("{route}: missing {callable} flow"))?;
-    let InputFlow::Unavailable(unavailable) = state else {
-        return Err(format!("{route}: {callable} unexpectedly acquired checked flow: {state:?}").into());
+        .ok_or_else(|| format!("{route}: missing owned_child flow"))?;
+    let InputFlow::Checked { graph, .. } = state else {
+        return Err(format!("{route}: owned_child was refused: {state:?}").into());
     };
-    assert_eq!(unavailable.reason, expected, "{route}");
+    assert_eq!(graph.invocations.len(), 2, "{route}");
+    assert!(
+        graph.invocations.values().any(|invocation| {
+            invocation.receiver_dependencies.is_empty()
+                && invocation
+                    .receiver
+                    .is_some_and(|loan| matches!(graph.loans[loan.0].source.root, flow::Root::Temporary { .. }))
+        }),
+        "{route}: missing independent temporary receiver"
+    );
     Ok(())
 }
 
