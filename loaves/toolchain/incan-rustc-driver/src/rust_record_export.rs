@@ -102,12 +102,12 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
             &mut index,
         )?;
         if let Some(own) = own {
-            Arc::make_mut(&mut index).capture_rust_lookup_witnesses();
+            Arc::make_mut(&mut index).capture_rust_lookup_witnesses(&Default::default());
             validate_slots(&index, own, &directory.join("own-facet.jsonl"))?;
         }
     }
     if let Some(replay) = selection.replay {
-        Arc::make_mut(&mut index).capture_rust_lookup_witnesses();
+        Arc::make_mut(&mut index).capture_rust_lookup_witnesses(&Default::default());
         let file = std::fs::File::open(replay.demand)?;
         if file.metadata()?.len() > 16 * 1024 * 1024 {
             return Err("Rust lookup replay demand exceeds its bound".into());

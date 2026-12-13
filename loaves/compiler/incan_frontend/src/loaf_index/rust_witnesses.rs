@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use incan_lang::interop::metadata::rust_thread_safety_owner;
 use incan_lang::interop::{RustItemKind, RustItemMetadata};
@@ -13,6 +13,10 @@ use crate::rust_abi_cache::{LibraryDeclarationKey, NativeDeclaration, RustTypeAl
 
 /// Shared compact results for the current native selection, or the exact refusal from encoding a winner.
 pub(super) type RustLookupWitnesses = BTreeMap<String, Result<Arc<RustLookupWitness>, String>>;
+
+/// One compilation's lookup evidence. A checking retry shares it only while the selected Rust inputs stay fixed.
+#[derive(Clone, Debug, Default)]
+pub struct RustLookupCapture(pub(super) Arc<Mutex<RustLookupWitnesses>>);
 
 /// One lookup's semantic value and the independently addressed declaration and alias that supply it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
