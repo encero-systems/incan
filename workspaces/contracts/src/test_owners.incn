@@ -1,0 +1,115 @@
+"""A completed census joins its own residents and preserves the independent engine in its Bakery."""
+
+from rust::std::process import Command, ExitStatus, Stdio
+from rust::std::string import String as RustString
+from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.ipc import ProcessWatch
+from pub::incan_platform.resident_processes import (
+    ENGINE_ROLE, OWNER_SCOPE, ResidentProcess, process_rows, remove_resident_scratch, resident_within, worker_home,
+)
+from files import io_result, make_directory, write
+
+
+pub def test_census_joins_its_residents_and_keeps_an_independent_engine() -> Result[None, str]:
+    """
+    1. Build the ordinary census runner and give the test its own home.
+    2. Run a small census beside an independently started engine in that home's Bakery.
+    3. Check both lifetimes before retiring the test's remaining residents.
+    """
+    installed = Path(get_or("INCAN_HOME", ""))
+    incan = Path(get_or("OVEN_ENGINE_BINARY", installed.joinpath("bin/incan").0))
+    contracts = match Path("workspaces/contracts").is_dir():
+        true => io_result(Path("workspaces/contracts").resolve())?
+        false => io_result(Path(".").resolve())?
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = io_result(scratch.path().resolve())?
+    mut build = Command.new(incan.0)
+    build.args(["build", contracts.joinpath("src/main.incn").0, root.0])
+    built = build.output().map_err((error) => str(error))?
+    if not built.status.success():
+        return Err(RustString.from_utf8_lossy(built.stderr).into_owned())
+
+    _ = io_result(scratch.persist())?
+    result = census_lifetimes(incan, installed, contracts, root)
+    cleanup = remove_resident_scratch(incan, root)
+    result?
+    return cleanup
+
+
+def census_lifetimes(incan: Path, installed: Path, contracts: Path, root: Path) -> Result[None, str]:
+    """Keep the independent engine on its own trace channel so the census must launch a second engine."""
+    home = root.joinpath("home")
+    make_directory(home)?
+    io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+    source = root.joinpath("control.incn")
+    trace = root.joinpath("control-trace")
+    make_directory(trace)?
+    write(source, 'def main() -> None:\n    println("independent owner")\n')?
+    mut control = Command.new(incan.0)
+    control.args(["build", source.0, root.joinpath("control-bin").0]).current_dir(root.0)
+    control.env("INCAN_HOME", home.0).env_remove("INCAN_BAKERY").env_remove(OWNER_SCOPE)
+    control.env("INCAN_ENGINE_TRACE", trace.0)
+    started = control.output().map_err((error) => str(error))?
+    if not started.status.success():
+        return Err(RustString.from_utf8_lossy(started.stderr).into_owned())
+    before = residents_in(root)?
+    independent = [row for row in before if ENGINE_ROLE in row.command]
+    if len(independent) != 1:
+        return Err(f"expected one independent engine, found {len(independent)}")
+    watch = ProcessWatch.capture(int(independent[0].pid), "independent engine")?
+
+    baseline = set([row.pid for row in before])
+    mut census = Command.new(root.joinpath("contracts").0)
+    census.args([
+        incan.0, contracts.joinpath("fixtures").0, "--jobs", "2", "--timeout", "120",
+        "check/accepted/class_with_trait", "format/expressions/spacing",
+    ])
+    census.env("INCAN_HOME", home.0).env_remove("INCAN_BAKERY").env_remove(OWNER_SCOPE)
+    census.env_remove("INCAN_ENGINE_TRACE").env("TMPDIR", root.0).current_dir(root.0)
+    observed = observe_census(census, root, baseline)?
+    survivors = [row for row in residents_in(root)? if row.pid not in baseline]
+    if len(survivors) != 0:
+        return Err(f"census residents still live on return: {[row.command for row in survivors]}")
+    if not watch.alive()?:
+        return Err("the census stopped the independent engine")
+    println(f"census started {observed[0]} engine(s) and {observed[1]} compiler worker(s), all joined")
+    println("the same independent engine survived")
+    return Ok(None)
+
+
+def observe_census(mut census: Command, root: Path, baseline: set[str]) -> Result[tuple[int, int], str]:
+    """Observe actual launches during the census so an empty resident list alone cannot pass."""
+    census.stdin(Stdio.null())
+    mut child = census.spawn().map_err((error) => str(error))?
+    mut engines: set[str] = set()
+    mut workers: set[str] = set()
+    mut status: Option[ExitStatus] = child.try_wait().map_err((error) => str(error))?
+    while status is None:
+        match residents_in(root):
+            Err(error) =>
+                _ = child.wait()
+                return Err(error)
+            Ok(rows) =>
+                for row in rows:
+                    if row.pid not in baseline:
+                        if ENGINE_ROLE in row.command:
+                            engines.add(row.pid)
+                        elif worker_home(row.command) is not None:
+                            workers.add(row.pid)
+        sleep(Duration.from_millis(20))
+        status = child.try_wait().map_err((error) => str(error))?
+    if let Some(ended) = status:
+        if not ended.success():
+            return Err(f"the census exited {ended}")
+    if len(engines) == 0 or len(workers) == 0:
+        return Err(f"expected census launches, saw {len(engines)} engine(s) and {len(workers)} compiler worker(s)")
+    return Ok((len(engines), len(workers)))
+
+
+def residents_in(root: Path) -> Result[list[ResidentProcess], str]:
+    """Limit the process sample to the test's own home and Bakery."""
+    return Ok([row for row in process_rows()? if resident_within(row.command, root.0)])
