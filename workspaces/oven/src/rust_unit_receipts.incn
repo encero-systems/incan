@@ -10,13 +10,16 @@ from std.json import JsonValue
 from files import parse_json, read
 from json_fields import field, required_items, required_text, strings
 from rust_build import BuiltUnit
+from rust_caller_receipt import read_caller_artifact
 
 
 # The schema of the receipt a build leaves of the libraries it built.
 const RECEIPT_SCHEMA: str = "incan.rust-units/1"
 
 
-pub def receipt_document(built: Dict[str, BuiltUnit], keyed: bool) -> JsonValue:
+pub def receipt_document(
+    built: Dict[str, BuiltUnit], keyed: bool, caller_plan: Option[JsonValue] = None,
+) -> JsonValue:
     """The receipt of built libraries: each one's crate, artifact and directory, and with `keyed` its unit key."""
     mut units: list[JsonValue] = []
     for key in sorted([key for key in built.keys()]):
@@ -33,8 +36,13 @@ pub def receipt_document(built: Dict[str, BuiltUnit], keyed: bool) -> JsonValue:
         if built[key].native_artifact != "":
             fields["native_crate"] = JsonValue.string(built[key].native_crate)
             fields["native_artifact"] = JsonValue.string(built[key].native_artifact)
+        if let Some(carrier) = built[key].caller:
+            fields["caller"] = carrier.document()
         units.append(JsonValue.object(fields))
-    return JsonValue.object({"schema": JsonValue.string(RECEIPT_SCHEMA), "units": JsonValue.array(units)})
+    mut receipt = {"schema": JsonValue.string(RECEIPT_SCHEMA), "units": JsonValue.array(units)}
+    if let Some(plan) = caller_plan:
+        receipt["caller_plan"] = plan
+    return JsonValue.object(receipt)
 
 
 pub def read_receipt(path: Path, keyed: bool = false) -> Result[Dict[str, BuiltUnit], str]:
@@ -76,6 +84,9 @@ pub def receipt_units(receipt: JsonValue, path: Path, keyed: bool) -> Result[Dic
             if item.contains_key("native_artifact"):
                 native_crate = required_text(item, "native_crate")?
                 native_artifact = required_text(item, "native_artifact")?
+            caller = match field(item, "caller", []):
+                Ok(selected) => Some(read_caller_artifact(selected)?)
+                Err(_) => None
             result[key] = BuiltUnit(
                 crate_name=name,
                 artifact=artifact,
@@ -85,5 +96,6 @@ pub def receipt_units(receipt: JsonValue, path: Path, keyed: bool) -> Result[Dic
                 covered_by=covered_by,
                 native_crate=native_crate,
                 native_artifact=native_artifact,
+                caller=caller,
             )
     return Ok(result)

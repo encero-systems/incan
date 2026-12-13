@@ -879,6 +879,7 @@ project/units/bakery_concurrent_builds_bake_once
 project/units/bakery_shared_dependency_compiles_once
 project/units/minimal_program
 project/units/programs_share_one_compiled_project_library
+project/units/rust_hosted_caller
 project/units/standard_loaf_tests_use_their_own_std_sources
 project/units/worker_retires_over_footprint_bound
 testing/outcomes/test_assertions
