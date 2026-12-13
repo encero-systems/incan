@@ -380,6 +380,7 @@ model CursorPage:
     pub reference: str
     pub layout: Layout
     pub next: int
+    pub working_bytes: int = 0
 
 
 pub class IndexCursor:
@@ -390,11 +391,13 @@ pub class IndexCursor:
     lower: str
     top: str
     stack: list[CursorPage] = []
+    allowance: Option[int] = None
+    working_bytes: int = 0
 
     @staticmethod
-    pub def open(root: Path, top: str, prefix: str = "") -> Self:
+    pub def open(root: Path, top: str, prefix: str = "", allowance: Option[int] = None) -> Self:
         """Describe a cursor without opening pages until its first advancement."""
-        return IndexCursor(root=root, prefix=prefix, lower=prefix, top=top)
+        return IndexCursor(root=root, prefix=prefix, lower=prefix, top=top, allowance=allowance)
 
     @staticmethod
     pub def seek(root: Path, top: str, prefix: str, lower: str) -> Self:
@@ -410,6 +413,7 @@ pub class IndexCursor:
             last = len(self.stack) - 1
             mut parent = self.stack[last].clone()
             if parent.next >= len(parent.layout.spans.as_ref()):
+                self.working_bytes -= parent.working_bytes
                 _ = self.stack.pop()
                 continue
             span = parent.layout.spans.as_ref()[parent.next]
@@ -420,6 +424,7 @@ pub class IndexCursor:
                     (detail) => malformed_at(parent.reference, detail),
                 )?:
                     self.stack = []
+                    self.working_bytes = 0
                     return Ok(None)
                 item = entry_at(parent.layout, span).map_err((detail) => malformed_at(parent.reference, detail))?
                 return Ok(Some(item))
@@ -429,6 +434,11 @@ pub class IndexCursor:
 
     def descend(mut self, reference: str, seek: bool) -> Result[None, IndexError]:
         """Select the first child that may reach the prefix, or start a subsequent page from its first entry."""
+        mut reserved = 0
+        if let Some(ceiling) = self.allowance:
+            reserved = page_working_bytes(self.root, reference)?
+            if reserved > ceiling - self.working_bytes:
+                return Err(IndexError(kind=StoreFailure.Busy, object=reference, detail="index cursor working limit"))
         page = mapped_page(self.root, reference, false)?
         if page.level > 63:
             return Err(malformed_at(reference, "index depth exceeds its supported range"))
@@ -440,7 +450,8 @@ pub class IndexCursor:
             position = boundary
             if page.level > 0 and not exact and position > 0:
                 position -= 1
-        self.stack.append(CursorPage(reference=reference, layout=page, next=position))
+        self.working_bytes += reserved
+        self.stack.append(CursorPage(reference=reference, layout=page, next=position, working_bytes=reserved))
         if seek and page.level > 0 and position < len(page.spans.as_ref()):
             self.stack[len(self.stack) - 1].next += 1
             child = child_at(page, page.spans.as_ref()[position]).map_err((detail) => malformed_at(reference, detail))?
@@ -610,6 +621,22 @@ def selected_leaf_entries(page: Borrowed[Layout], keys: list[str]) -> Result[lis
 pub def read_page(root: Path, reference: str) -> Result[Page, IndexError]:
     """One page, checked against its content digest and decoded into owned entries, children named absolutely."""
     return decoded_page(mapped_page(root, reference)?, reference)
+
+
+pub def page_working_bytes(root: Path, reference: str) -> Result[int, IndexError]:
+    """Reserve decode space from the checked locator before opening an owned page."""
+    location = located_page(root, reference)?
+    mut length = location.length.clone()
+    if length < 0:
+        length = location.file.store_stat().map_err((error) => unreadable(location.file, error))?.length
+    if length > (9223372036854775807 - 4096) // 16:
+        return Err(IndexError(kind=StoreFailure.Busy, object=reference, detail="index page exceeds working range"))
+    return Ok(4096 + length * 16)
+
+
+pub def read_transient_page(root: Path, reference: str) -> Result[Page, IndexError]:
+    """Decode a collection page without adding it to the process's persistent page cache."""
+    return decoded_page(mapped_page(root, reference, keep=false)?, reference)
 
 
 def decoded_page(page: Layout, reference: str) -> Result[Page, IndexError]:
@@ -1021,17 +1048,19 @@ def pack_bytes(state: Borrowed[PackState]) -> bytes:
 # ---- Repacking ----
 
 
-pub def pack_usage(root: Path, tops: list[str]) -> Result[Dict[str, int], IndexError]:
+pub def pack_usage(root: Path, tops: list[str], working_bytes: int) -> Result[Dict[str, int], IndexError]:
     """The bytes of the pages reachable from `tops` that each pack holds, every page counted once."""
     mut usage: Dict[str, int] = {}
-    for reference in tree_order(root, tops)?.order:
+    for reference in tree_order(root, tops, working_bytes)?.order:
         location = located_page(root, reference)?
         if location.pack != "":
             usage[location.pack] = usage.get(location.pack, 0) + location.length
     return Ok(usage)
 
 
-pub def repacked(root: Path, top: str, writer: PageWriter, moving: set[str]) -> Result[str, IndexError]:
+pub def repacked(
+    root: Path, top: str, writer: PageWriter, moving: set[str], working_bytes: int,
+) -> Result[str, IndexError]:
     """
     The root of `top`'s index once every page that lies in a `moving` pack is placed again in `writer`'s pack, together
     with the pages above it, whose child references change. Every other page is shared and every entry is unchanged, so
@@ -1044,7 +1073,7 @@ pub def repacked(root: Path, top: str, writer: PageWriter, moving: set[str]) -> 
     """
     if top == "":
         return Ok(top)
-    tree = tree_order(root, [top])?
+    tree = tree_order(root, [top], working_bytes)?
     mut moved: Dict[str, str] = {}
     for back in range(len(tree.order)):
         reference = tree.order[len(tree.order) - 1 - back]
@@ -1069,17 +1098,22 @@ model TreeOrder:
     pages: Dict[str, Page] = {}
 
 
-def tree_order(root: Path, tops: list[str]) -> Result[TreeOrder, IndexError]:
+def tree_order(root: Path, tops: list[str], working_bytes: int) -> Result[TreeOrder, IndexError]:
     """Every page reachable from `tops`, each read once, parents before their children."""
     mut tree = TreeOrder()
     mut pending = tops.clone()
     mut position = 0
+    mut remaining = working_bytes.clone()
     while position < len(pending):
         reference = pending[position].clone()
         position += 1
         if reference == "" or reference in tree.pages:
             continue
-        page = read_page(root, reference)?
+        admitted = page_working_bytes(root, reference)?
+        if admitted > remaining:
+            return Err(IndexError(kind=StoreFailure.Busy, object=reference, detail="pack traversal working limit"))
+        remaining -= admitted
+        page = read_transient_page(root, reference)?
         tree.order.append(reference)
         if page.level > 0:
             for entry in page.entries:

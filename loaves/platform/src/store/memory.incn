@@ -6,7 +6,7 @@ from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
 from crate.store.path import (
     MemoryFile, SpoolPolicy, StoreContext, StoreContextRef, StorePath, StorePathOps,
-    record_spool_bytes, restore_context as _restore, spill_policy, spool_bytes, store_context,
+    directory_entry_bytes, record_spool_bytes, restore_context as _restore, spill_policy, spool_bytes, store_context,
     take_context as _take,
 )
 from crate.store.segment_data import SegmentData
@@ -210,21 +210,38 @@ def _write_segment(context: StoreContextRef, path: str, data: SegmentData) -> Re
     return Ok(name)
 
 
-def _children(context: StoreContextRef, path: str) -> Result[list[str], str]:
-    """Return direct logical children in deterministic name order."""
+def _children(context: StoreContextRef, path: str, maximum: int) -> Result[Option[list[str]], str]:
+    """Borrow placement state during bounded name discovery and restore it before returning."""
     current = _take(context.clone())
+    found = child_names(current, context, path, maximum)
+    _restore(context, current)
+    return found
+
+
+def child_names(
+    current: Borrowed[StoreContext], context: StoreContextRef, path: str, maximum: int,
+) -> Result[Option[list[str]], str]:
+    """Return ordered names within the allowance without collecting the backing dictionaries' keys."""
     if path not in current.directories:
-        _restore(context, current)
         return Err("directory does not exist")
-    mut found: set[str] = set()
+    mut found: list[str] = []
+    mut consumed = 0
     for candidate in current.directories:
         if candidate != path and _parent(context.clone(), candidate) == path:
-            found.add(candidate)
-    for candidate in current.files.keys():
-        if _parent(context.clone(), candidate) == path:
-            found.add(candidate)
-    _restore(context, current)
-    return Ok(sorted([candidate for candidate in found]))
+            cost = directory_entry_bytes(candidate)
+            if maximum >= 0 and cost > maximum - consumed:
+                return Ok(None)
+            consumed += cost
+            found.append(candidate)
+    for borrowed in HashMap.keys(current.files):
+        candidate = str(borrowed)
+        if candidate not in current.directories and _parent(context.clone(), candidate) == path:
+            cost = directory_entry_bytes(candidate)
+            if maximum >= 0 and cost > maximum - consumed:
+                return Ok(None)
+            consumed += cost
+            found.append(candidate)
+    return Ok(Some(sorted(found)))
 
 
 def _length(context: StoreContextRef, path: str) -> Result[int, str]:

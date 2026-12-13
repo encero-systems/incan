@@ -94,6 +94,11 @@ pub model StorePathStat:
         return Ok(self.length)
 
 
+pub def directory_entry_bytes(path: str) -> int:
+    """Charge the owned native name and its placement-neutral path and collection slots."""
+    return 1024 + len(path) * 8
+
+
 pub model StorePathOps:
     """The complete placement seam used by store paths and no higher-level store policy."""
 
@@ -108,7 +113,7 @@ pub model StorePathOps:
     pub read_all: Callable[(StoreContextRef, str) -> Result[bytes, str]]
     pub write_all: Callable[(StoreContextRef, str, bytes) -> Result[None, str]]
     pub write_segment: Callable[(StoreContextRef, str, SegmentData) -> Result[str, str]]
-    pub children: Callable[(StoreContextRef, str) -> Result[list[str], str]]
+    pub children: Callable[(StoreContextRef, str, int) -> Result[Option[list[str]], str]]
     pub length: Callable[(StoreContextRef, str) -> Result[int, str]]
     pub copy: Callable[(StoreContextRef, str, str) -> Result[None, str]]
     pub set_readonly: Callable[(StoreContextRef, str, bool) -> Result[None, str]]
@@ -238,9 +243,17 @@ pub model StorePath:
 
     pub def store_children(self) -> Result[list[StorePath], StoreIoError]:
         """Return direct child objects in placement iteration order."""
+        match self.store_children_bounded(-1)?:
+            Some(paths) => return Ok(paths)
+            None => return Err(self.io_error("unlimited directory inventory was refused"))
+
+    pub def store_children_bounded(self, maximum: int) -> Result[Option[list[StorePath]], StoreIoError]:
+        """Stop admission before a directory inventory exceeds the caller's working allowance."""
         children = self.operations.children
-        paths = children(self.context.clone(), self.value).map_err((detail) => self.io_error(detail))?
-        return Ok([self.at(path) for path in paths])
+        selected = children(self.context.clone(), self.value, maximum).map_err((detail) => self.io_error(detail))?
+        match selected:
+            Some(paths) => return Ok(Some([self.at(path) for path in paths]))
+            None => return Ok(None)
 
     pub def store_stat(self) -> Result[StorePathStat, StoreIoError]:
         """Read object metadata and retain only the length the substrate consumes."""
