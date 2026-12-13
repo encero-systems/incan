@@ -1270,7 +1270,7 @@ pub fn check(program: &Program) -> Result<(), Vec<CompileError>> {
 #[cfg(test)]
 mod appended_value_tests;
 #[cfg(test)]
-mod diagnostic_test_support;
+pub(crate) mod diagnostic_test_support;
 #[cfg(test)]
 pub(crate) mod diagnostic_types_tests;
 #[cfg(test)]

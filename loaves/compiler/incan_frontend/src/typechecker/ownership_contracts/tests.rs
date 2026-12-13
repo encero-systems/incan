@@ -66,6 +66,10 @@ fn checked(source: &str) -> Result<TypeChecker, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
+    let directory = tempfile::tempdir()?;
+    checker.set_loaves(crate::typechecker::diagnostic_test_support::callable_prelude(
+        directory.path(),
+    )?);
     if let Err(errors) = checker.check_test_program(&program) {
         checker.errors = errors;
     }

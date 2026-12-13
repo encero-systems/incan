@@ -41,6 +41,10 @@ fn body_ir_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error:
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
+    let directory = tempfile::tempdir()?;
+    checker.set_loaves(crate::typechecker::diagnostic_test_support::callable_prelude(
+        directory.path(),
+    )?);
     if let Err(errors) = checker.check_test_program(&program) {
         let errors: Vec<_> = errors
             .iter()
@@ -381,7 +385,7 @@ def count_items(mut cart: Cart) -> int:
     count: Callable[() -> int] = () => len(items)
     return count()
 "#;
-    let (_, _, module) = checked_seed(source)?;
+    let (_, _, module) = super::seed::checked_callable_seed(source)?;
     for (name, expected) in [
         ("count_items", bir::OwnershipFact::Borrow),
         ("add_twice", bir::OwnershipFact::MutBorrow),
@@ -432,7 +436,7 @@ def count_items(mut cart: Cart) -> int:
     assert!(!forwarded.contains("nsupported"), "{forwarded}");
     let helper = function(&plans, "call_twice")?;
     assert!(!helper.contains("nsupported"), "{helper}");
-    assert_eq!(helper.matches("CallExclusiveClosure").count(), 2, "{helper}");
+    assert_eq!(helper.matches("CallLendingClosure").count(), 2, "{helper}");
     let forwarded_shared = function(&plans, "show_twice")?;
     assert!(!forwarded_shared.contains("nsupported"), "{forwarded_shared}");
     let shared = function(&plans, "count_items")?;
