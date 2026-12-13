@@ -1,0 +1,71 @@
+"""Verify that Oven can bake and reuse a procedural macro host Loaf with the network disabled."""
+
+from rust::std::process import Command
+from std.environ import get_or
+from std.fs import Path
+from std.testing import platform, skipif
+from files import make_directory, write
+from pub::incan_platform.error_text import io_result
+from rust_target import decoded
+from scratch import scratch_directory
+
+const NETWORK_DISABLED: str = "(version 1) (allow default) (deny network*)"
+const PROVIDER: str = """
+[project]
+name = "offline_macro"
+version = "1.0.0"
+
+[rust]
+type = "proc-macro"
+edition = "2024"
+"""
+const SOURCE: str = """
+use proc_macro::TokenStream;
+
+/// Return the authored tokens unchanged.
+#[proc_macro]
+pub fn offline(tokens: TokenStream) -> TokenStream { tokens }
+"""
+
+
+@skipif(platform() != "macos", "uses the macOS per-process network denial")
+pub def test_a_local_macro_provider_bakes_and_reuses_without_network() -> Result[None, str]:
+    """
+    Run the provider's complete installed Oven command under the macOS network denial.
+
+    1. Start a local host macro Loaf in a new directory with an absent Bakery.
+    2. Require one compiled host provider on the first bake.
+    3. Require the exact provider to be reused in a warm bake under the same network denial.
+    """
+    # 1. The source and pinned compiler are the only authored and toolchain inputs.
+    scratch = scratch_directory()?
+    project = io_result(scratch.path().resolve())?
+    store = project.joinpath("bakery")
+    make_directory(project.joinpath("src"))?
+    write(project.joinpath("loaf.toml"), PROVIDER)?
+    write(project.joinpath("src/lib.rs"), SOURCE)?
+    assert not store.exists(), "the cold bake requires a new Bakery"
+    # 2. The network restriction applies before Oven and rustc start.
+    cold = offline_bake(project, store)?
+    assert len(cold.split("compiled offline_macro (host)")) == 2, cold
+    assert "reused offline_macro (host)" not in cold, cold
+    assert store.joinpath("CURRENT").is_file(), "the cold bake did not publish to the selected Bakery"
+    # 3. The second command inherits the same restriction and reports no provider compilation.
+    warm = offline_bake(project, store)?
+    assert len(warm.split("reused offline_macro (host)")) == 2, warm
+    assert "compiled offline_macro (host)" not in warm, warm
+    return Ok(None)
+
+
+def offline_bake(project: Path, store: Path) -> Result[str, str]:
+    """Constrain the whole macro provider bake without nesting a consumer's macro-expansion sandbox."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    child = Command.new("/usr/bin/sandbox-exec")
+        .args(["-p", NETWORK_DISABLED, binary, "build", ".", "--profile", "release"])
+        .current_dir(project.0)
+        .env("INCAN_BAKERY", store.0)
+        .output()
+        .map_err((error) => str(error))?
+    if not child.status.success():
+        return Err(f"offline macro provider bake failed: {decoded(child.stderr)}")
+    return Ok(decoded(child.stdout))
