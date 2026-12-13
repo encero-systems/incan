@@ -6,15 +6,15 @@ from pub::incan_platform.ipc import session_id
 from pub::incan_platform.store import (
     EXPECT_ABSENT, EXPECT_ANY, HOME_VIEW, BindingLookup, Lookup, PresentBinding, Snapshot as StoreSnapshot,
     begin_compared, check_format, commit_strict,
-    locate_value, lookup, lookup_binding, lookup_binding_metadata, read_frame, snapshot as snapshot_store, store_identity,
+    locate_value, lookup, lookup_binding, lookup_binding_metadata, read_frame, snapshot as snapshot_store,
+    store_identity,
 )
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write
 from pub::incan_platform.store.collection import collect_layouts, inspect_history
 pub from pub::incan_platform.store.collection import HistoryHolder, ReclaimedRevision
 from pub::incan_platform.store.compaction import COMPACTION_BYTES, compact_bounded
 from pub::incan_platform.store.disk import root as disk_root
-from pub::incan_platform.store.failure_kind import StoreFailure
-from pub::incan_platform.store.files import StoreError, place_synced
+from pub::incan_platform.store.files import place_synced
 from pub::incan_platform.store.history import acquire_revision, current_revision, set_history as set_store_history
 pub from pub::incan_platform.store.history_state import HistoryPolicy
 from pub::incan_platform.store.history_state import default_policy
@@ -23,9 +23,9 @@ pub from pub::incan_platform.store.path import SpoolUsage
 from pub::incan_platform.store.path import StorePath
 from pub::incan_platform.store.public_views import ensure_view, fork_snapshot
 from std.fs import Path
-from std.data import RecordSet
+from std.data import BatchLimits, RecordSet
 from std.datetime.runtime import Duration
-from std.primitives.crumb import Budget, CrumbError, operation_budget
+from std.primitives.crumb import Budget, Crumb, CrumbError, operation_budget
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.encoding_buffer import EncodingBuffer
 from std.primitives.crumb.encoding_cursor import EncodingCursor, copied
@@ -44,6 +44,9 @@ from crate.sequences import BinaryScan, Scan, scan as scan_records, scan_binary
 pub from crate.sequences import Table
 from crate.projections import BinarySelector
 pub from crate.projections import BinaryBuffer, ProjectedBytes
+pub from crate.binary_index import BinaryIndex
+pub from crate.errors import DbError, DbFailure, OperationError
+from crate.errors import binary_index_error, codec_error, failure, publication_error, store_error
 
 
 const FORMAT_NAME: str = "DB_FORMAT"
@@ -60,34 +63,16 @@ pub enum Placement(str):
     Spooled = "spooled"
 
 
-pub enum DbFailure(str):
-    """Stable categories of failures returned by database operations."""
-
-    Closed = "db.closed"
-    Scope = "db.scope"
-    Schema = "db.schema"
-    Format = "db.format"
-    Conflict = "db.conflict"
-    Busy = "db.busy"
-    Corruption = "db.corruption"
-    Unavailable = "db.unavailable"
-    Io = "db.io"
-    Indeterminate = "db.indeterminate"
-    Codec = "db.codec"
-    Access = "db.access"
-    Resource = "db.resource"
+__derives__ = [Record]
 
 
-pub model DbError:
-    """A stable category, its operation and the affected logical object."""
-
-    pub kind: DbFailure
-    pub operation: str
-    pub object: str
-    pub cause: Option[CrumbError] = None
+pub trait Record with Crumb:
+    """Opt a checked Crumb model into the public database record contract."""
 
 
-pub type OperationError = DbError
+pub def describe_record[T with (Record, Walk)](mut budget: Budget) -> Result[Description, CrumbError]:
+    """Describe the stored fields and canonical model identity of a derived record."""
+    return describe[T](budget)
 
 
 pub model HistoryReport:
@@ -547,7 +532,9 @@ pub model Snapshot:
         match read_frame(selected.root, key, location).map_err((error) => store_error("project bytes", error))?:
             Lookup.Found(row) =>
                 projected = selector.read(selected, row.view, record.identity(), hexlify(location.digest), budget)
-                return projected.map((value) => Some(value)).map_err((error) => codec_error("project bytes", key, error))
+                return projected.map((value) => Some(value)).map_err(
+                    (error) => codec_error("project bytes", key, error),
+                )
             _ => return Err(failure(DbFailure.Corruption, "project bytes", key))
 
     pub def scan_bytes[T with (Reconstruct, Walk)](
@@ -562,6 +549,21 @@ pub model Snapshot:
             (error) => codec_error("scan bytes", field, error),
         )?
         return Ok(scan_binary(selected, record_prefix(family.namespace()), selector))
+
+    pub def index_bytes[T with (Reconstruct, Walk)](
+        self, family: Family[T], field: str, limits: BatchLimits,
+    ) -> Result[BinaryIndex, DbError]:
+        """Build a bounded immutable equality index of one checked binary field."""
+        selected = self.selected("index bytes")?
+        check_store(self.identity, family.store_identity(), "index bytes", family.name())?
+        self.admit_family(selected, family)?
+        mut budget = operation_budget().map_err((error) => codec_error("index bytes", field, error))?
+        selector = BinarySelector.resolve(family.shape(), field, budget).map_err(
+            (error) => codec_error("index bytes", field, error),
+        )?
+        return BinaryIndex.build(selected, record_prefix(family.namespace()), selector, limits).map_err(
+            (error) => binary_index_error(field, error),
+        )
 
     pub def grant[T with (Reconstruct, Walk)](
         self, family: Family[T], record: RecordId[T], mut budget: Budget,
@@ -763,7 +765,7 @@ pub model Transaction:
                 match lookup(base, key).map_err((error) => store_error("declare", error))?:
                     Lookup.Found(value) => validate_schema(value.view, family)?
                     _ => pass
-        encoded = descriptor_bytes(family.descriptor(), budget)
+        encoded = descriptor_bytes(family.descriptor(), family.shape(), budget)
         value = encoded.map_err((error) => codec_error("declare", family.name(), error))?
         self.stage(key, KIND_VALUE, value, EXPECT_ANY)?
         return Ok(None)
@@ -1248,32 +1250,3 @@ def decode_row[T with (Reconstruct, Walk)](
     """Reconstruct one complete value using the checked model's Crumb codec."""
     mut budget = operation_budget().map_err((error) => codec_error("get", key, error))?
     return decode_view[T](data, budget, compatibility).map_err((error) => codec_error("get", key, error))
-
-
-def failure(kind: DbFailure, op: str, object: str) -> DbError:
-    """Construct a stable database failure at its operation boundary."""
-    return DbError(kind=kind, operation=op, object=object)
-
-
-def codec_error(op: str, object: str, cause: CrumbError) -> DbError:
-    """Retain the original typed Crumb failure."""
-    return DbError(kind=DbFailure.Codec, operation=op, object=object, cause=Some(cause))
-
-
-def publication_error(transaction: str, error: StoreError) -> DbError:
-    """Preserve the transaction identity if the publication outcome may be unknown."""
-    if error.kind == StoreFailure.Io:
-        return failure(DbFailure.Indeterminate, "commit", transaction)
-    return store_error("commit", error)
-
-
-def store_error(op: str, error: StoreError) -> DbError:
-    """Translate stable substrate failure categories into database failures."""
-    kind = match error.kind:
-        StoreFailure.Integrity => DbFailure.Corruption
-        StoreFailure.Format => DbFailure.Format
-        StoreFailure.Conflict => DbFailure.Conflict
-        StoreFailure.Io => DbFailure.Io
-        StoreFailure.Expired => DbFailure.Unavailable
-        StoreFailure.Busy => DbFailure.Busy
-    return failure(kind, op, error.object)

@@ -74,7 +74,9 @@ pub class Scan[T with (Reconstruct, Walk)] with RecordSource[T]:
         return Ok(SourceStep(status=SourceStatus.Item, value=Some(value), examined=examined, bytes=size))
 
 
-pub def scan_binary(view: StoreSnapshot, prefix: str, selector: BinarySelector) -> RecordSet[ProjectedBytes, BinaryScan]:
+pub def scan_binary(
+    view: StoreSnapshot, prefix: str, selector: BinarySelector,
+) -> RecordSet[ProjectedBytes, BinaryScan]:
     """Build a bounded scan yielding independently retained binary fields."""
     state = BinaryScan.open(view, prefix, selector)
     return RecordSet.from_source(state, SourceCapabilities(replayable=true, order="record-id"))

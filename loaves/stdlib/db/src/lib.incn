@@ -6,3 +6,5 @@ import sequences
 import spool
 import outcomes
 import projections
+import binary_index
+import errors
