@@ -12,13 +12,15 @@ use incan_semantics_core::{IncanPrimitiveType, IncanType, NumericTypeId};
 use crate::carrier_operands::element_plan_operand;
 use crate::decls::has_derive;
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call, value_type};
+use crate::layout_types::collection_leaf;
 use crate::lists::list_type_for_leaf;
 use crate::models::runtime_storage_marker;
 use crate::plan_indices::table_position;
 use crate::tuples::{generic_tuple_type, tuple_type};
+use crate::types::primitive_type;
 
-/// Admit primitive and uninhabited leaves, owned byte buffers and flat scalar tuple keys.
-/// Floating-point keys lack Eq and Hash.
+/// Select the canonical collection leaf for an admitted primitive carrier. Hash keys include exact-width integers
+/// and frozen bytes, and exclude floating-point carriers that lack Eq and Hash. Generators keep their current subset.
 pub fn primitive_leaf(ty: &IncanType, hashed: bool) -> Result<ListLeaf, String> {
     if let Some(PlanType::Decimal) = runtime_storage_marker(ty) {
         return Ok(ListLeaf::Decimal);
@@ -29,16 +31,20 @@ pub fn primitive_leaf(ty: &IncanType, hashed: bool) -> Result<ListLeaf, String> 
     match ty {
         IncanType::Decimal { .. } => return Ok(ListLeaf::Decimal),
         IncanType::Never => return Ok(ListLeaf::Never),
-        IncanType::Primitive(primitive) => match primitive {
-            IncanPrimitiveType::Int => return Ok(ListLeaf::Int),
-            IncanPrimitiveType::Bool => return Ok(ListLeaf::Bool),
-            IncanPrimitiveType::Str => return Ok(ListLeaf::Str),
-            IncanPrimitiveType::FrozenStr => return Ok(ListLeaf::FrozenStr),
-            IncanPrimitiveType::Bytes => return Ok(ListLeaf::List(vec![ListLeaf::U8], 1)),
-            IncanPrimitiveType::Unit => return Ok(ListLeaf::Unit),
-            IncanPrimitiveType::Float if !hashed => return Ok(ListLeaf::Float),
-            _ => {}
-        },
+        IncanType::Primitive(primitive) => {
+            let carrier = primitive_type(primitive)?;
+            let admitted = if hashed {
+                !matches!(carrier, PlanType::Float | PlanType::F32 | PlanType::F64)
+            } else {
+                !matches!(
+                    primitive,
+                    IncanPrimitiveType::FrozenBytes | IncanPrimitiveType::Numeric(_)
+                )
+            };
+            if admitted {
+                return collection_leaf(&carrier);
+            }
+        }
         IncanType::Tuple(elements) => {
             if hashed {
                 return hashed_tuple_leaf(&tuple_type(elements)?);
