@@ -230,7 +230,25 @@ pub def registry_entry_location(path: Path) -> Option[Tuple[Path, str]]:
 
 pub def import_payload(path: Path, identity: str, expected_payload: str = "") -> Result[None, str]:
     """
-    Admit an artifact whose producer identity arrived in a trusted registry closure or publication record.
+    Admit an artifact from a trusted registry closure or publication record.
+
+    An inherited extern may name a registry entry by its physical path while a candidate's own closure names it
+    through an entries link. Bind the verified generation at both spellings when they select the same entry.
+    """
+    import_payload_at(path, identity, expected_payload)?
+    if let Some((_store, entry)) = registry_entry_location(path):
+        if entry == identity:
+            physical = path.resolve().map_err((error) => f"cannot {error.message()}")?
+            if physical.0 != path.0:
+                if let Some((_seed, producer)) = registry_entry_location(physical):
+                    if producer == identity:
+                        return relocate_payload(physical, verified_payload(path)?)
+    return Ok(None)
+
+
+def import_payload_at(path: Path, identity: str, expected_payload: str) -> Result[None, str]:
+    """
+    Verify one imported payload and retain the producer's proof at the selected spelling.
 
     1. Reuse an already admitted unchanged generation without reading its bytes.
     2. Verify external changes against the retained payload digest.

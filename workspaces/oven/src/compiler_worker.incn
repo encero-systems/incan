@@ -31,7 +31,7 @@ from pub::incan_worker_host.record_protocol import (
 from observation import trace, trace_boundary
 from core_process import issuing_oven, resident_directory, set_environment, wait_for_command
 from exit_status import status_code
-from native_macro_handoff import capture_native_macro_handoff
+from native_macro_handoff import capture_native_macro_handoff, prepare_detached_native_handoff
 from pub::incan_platform.children import ChildTerminal
 from resident_endpoints import Endpoint, bindable, prepare_directory, record_socket, socket_prefix, worker_record
 from decimal_text import digits_only
@@ -369,6 +369,7 @@ def rustc_from_handoff(toolchain: Toolchain, path: str) -> Result[i32, str]:
     packet = Path(path)
     if let Some(code) = macro_handoff_status(toolchain, packet)?:
         return Ok(code)
+    prepare_detached_native_handoff(packet)?
     mut command = driver_command(toolchain)?
     command.arg("--rustc-handoff").arg(path)
     command.stdin(Stdio.null())
