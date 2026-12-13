@@ -515,6 +515,152 @@ mod embedded_fragment_tests {
         Ok(())
     }
 
+    // ---- Conformance: `examples/pro/vocab_*` end-to-end example packages parse ----
+    //
+    // These tie the real consumer `.incn` files under `examples/pro/` to compiler correctness: each fixture uses
+    // the exact keyword/descriptor shape the matching producer's `vocab_companion` crate registers (mirrored here
+    // by hand, since parser tests do not load a real manifest). The harness runs from the syntax Loaf and reads
+    // each example at test time. The compiler's source inputs stay inside the Loaf.
+
+    #[test]
+    fn vocab_styleforge_consumer_example_parses() -> Result<(), Box<dyn std::error::Error>> {
+        let source = std::fs::read_to_string("../../../examples/pro/vocab_styleforge/consumer/src/main.incn")?;
+        let mut keyword_map = KeywordMap::new();
+        keyword_map.insert(
+            "styleforge".to_string(),
+            vec![incan_vocab::KeywordRegistration {
+                activation: incan_vocab::KeywordActivation::OnImport {
+                    namespace: "styleforge".to_string(),
+                },
+                keywords: vec![
+                    incan_vocab::KeywordSpec::block("style"),
+                    incan_vocab::KeywordSpec::block("spacing"),
+                ],
+                valid_decorators: Vec::new(),
+            }],
+        );
+        let mut surface_map = SurfaceMap::new();
+        surface_map.insert(
+            "styleforge".to_string(),
+            vec![
+                incan_vocab::DslSurface::on_import("styleforge")
+                    .with_declaration(incan_vocab::DeclarationSurface::named("style"))
+                    .with_declaration(incan_vocab::DeclarationSurface::named("spacing"))
+                    .with_embedded_fragment(
+                        incan_vocab::EmbeddedFragmentDescriptor::new(
+                            "style.fragment",
+                            incan_vocab::EmbeddedFragmentSubmode::Style,
+                            "style_rules",
+                        )
+                        .in_declaration_body("style"),
+                    )
+                    .with_embedded_fragment(
+                        incan_vocab::EmbeddedFragmentDescriptor::new(
+                            "spacing.fragment",
+                            incan_vocab::EmbeddedFragmentSubmode::SelectorDeclarationValue,
+                            "spacing_value",
+                        )
+                        .in_declaration_body("spacing"),
+                    ),
+            ],
+        );
+        parse_embedded_fixture(&source, &keyword_map, &surface_map)
+            .map_err(|errs| format!("vocab_styleforge consumer example failed to parse: {errs:?}"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn vocab_markform_consumer_example_parses() -> Result<(), Box<dyn std::error::Error>> {
+        let source = std::fs::read_to_string("../../../examples/pro/vocab_markform/consumer/src/main.incn")?;
+        let mut keyword_map = KeywordMap::new();
+        keyword_map.insert(
+            "markform".to_string(),
+            vec![incan_vocab::KeywordRegistration {
+                activation: incan_vocab::KeywordActivation::OnImport {
+                    namespace: "markform".to_string(),
+                },
+                keywords: vec![incan_vocab::KeywordSpec::block("markup")],
+                valid_decorators: Vec::new(),
+            }],
+        );
+        let mut surface_map = SurfaceMap::new();
+        surface_map.insert(
+            "markform".to_string(),
+            vec![
+                incan_vocab::DslSurface::on_import("markform")
+                    .with_declaration(incan_vocab::DeclarationSurface::named("markup"))
+                    .with_embedded_fragment(
+                        incan_vocab::EmbeddedFragmentDescriptor::new(
+                            "markup.fragment",
+                            incan_vocab::EmbeddedFragmentSubmode::Markup,
+                            "markup_nodes",
+                        )
+                        .in_declaration_body("markup"),
+                    ),
+            ],
+        );
+        parse_embedded_fixture(&source, &keyword_map, &surface_map)
+            .map_err(|errs| format!("vocab_markform consumer example failed to parse: {errs:?}"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn vocab_scriptkit_consumer_example_parses() -> Result<(), Box<dyn std::error::Error>> {
+        let source = std::fs::read_to_string("../../../examples/pro/vocab_scriptkit/consumer/src/main.incn")?;
+        let mut keyword_map = KeywordMap::new();
+        keyword_map.insert(
+            "scriptkit".to_string(),
+            vec![incan_vocab::KeywordRegistration {
+                activation: incan_vocab::KeywordActivation::OnImport {
+                    namespace: "scriptkit".to_string(),
+                },
+                keywords: vec![
+                    incan_vocab::KeywordSpec::block("pattern"),
+                    incan_vocab::KeywordSpec::block("shape"),
+                    incan_vocab::KeywordSpec::block("note"),
+                ],
+                valid_decorators: Vec::new(),
+            }],
+        );
+        let mut surface_map = SurfaceMap::new();
+        surface_map.insert(
+            "scriptkit".to_string(),
+            vec![
+                incan_vocab::DslSurface::on_import("scriptkit")
+                    .with_declaration(incan_vocab::DeclarationSurface::named("pattern"))
+                    .with_declaration(incan_vocab::DeclarationSurface::named("shape"))
+                    .with_declaration(incan_vocab::DeclarationSurface::named("note"))
+                    .with_embedded_fragment(
+                        incan_vocab::EmbeddedFragmentDescriptor::new(
+                            "note.fragment",
+                            incan_vocab::EmbeddedFragmentSubmode::RawText,
+                            "note_nodes",
+                        )
+                        .in_declaration_body("note"),
+                    )
+                    .with_embedded_fragment(
+                        incan_vocab::EmbeddedFragmentDescriptor::new(
+                            "pattern.fragment",
+                            incan_vocab::EmbeddedFragmentSubmode::RegexTemplate,
+                            "pattern_nodes",
+                        )
+                        .in_declaration_body("pattern"),
+                    )
+                    .with_embedded_fragment(
+                        incan_vocab::EmbeddedFragmentDescriptor::new(
+                            "shape.fragment",
+                            incan_vocab::EmbeddedFragmentSubmode::TypePosition,
+                            "shape_node",
+                        )
+                        .in_declaration_body("shape"),
+                    ),
+            ],
+        );
+        parse_embedded_fixture(&source, &keyword_map, &surface_map)
+            .map_err(|errs| format!("vocab_scriptkit consumer example failed to parse: {errs:?}"))?;
+        Ok(())
+    }
+
     #[test]
     fn embedded_fragment_parse_cases() {
         run_embedded_cases(EMBEDDED_PARSE_CASES);

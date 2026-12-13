@@ -335,7 +335,7 @@ mod generated_tests {
 
     #[test]
     fn generated_call_artifact_schema_round_trips() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 44);
+        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 45);
         for field in CALL_ARTIFACT_SCHEMA {
             let encoded = format!("{}|{}", field.name, field.codec);
             let (name, codec) = encoded.split_once('|').ok_or("generated schema row has no separator")?;
