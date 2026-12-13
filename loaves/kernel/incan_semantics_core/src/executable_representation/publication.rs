@@ -593,26 +593,20 @@ pub(super) fn project_type_alias(
     Ok((value, audit.requirements))
 }
 
-/// Authenticate an already checked generated member through one exact retained value-enum owner. The member is
-/// addressed through its owner's layout; this does not invent a callable body or admit private source methods.
-pub(super) fn generated_value_enum_member_owner(
-    identity: &CanonicalSymbolId,
-    declarations: &[crate::body_ir::ValueEnumDeclaration],
-    library: &str,
-) -> Option<CanonicalSymbolId> {
-    let mut owners = declarations.iter().filter_map(|declaration| {
-        let mut owner = declaration.canonical.clone();
-        if let SymbolOrigin::Module(path) = &owner.origin {
-            owner.origin = SymbolOrigin::Package {
-                library: library.to_owned(),
-                module_path: path.clone(),
-            };
-        }
-        (owner.declaration_name == declaration.name && is_generated_value_enum_member(identity, &owner))
-            .then_some(owner)
-    });
-    let owner = owners.next()?;
-    owners.next().is_none().then_some(owner)
+/// The generated scalar-enum methods a checked value-enum declaration owns.
+const VALUE_ENUM_MEMBERS: [&str; 2] = ["value", "from_value"];
+
+/// Address the generated methods through the checked enum's own canonical identity.
+pub(super) fn generated_value_enum_members(
+    declaration: &crate::body_ir::ValueEnumDeclaration,
+) -> impl Iterator<Item = CanonicalSymbolId> + '_ {
+    let owner = &declaration.canonical;
+    VALUE_ENUM_MEMBERS
+        .into_iter()
+        .map(|name| owner.generated_member(name, crate::SemanticSourceTargetKind::Method))
+        .filter(move |member| {
+            owner.declaration_name == declaration.name && is_generated_value_enum_member(member, owner)
+        })
 }
 
 /// Authenticate generated scalar-enum members by their exact declaring identity at publication and index validation.
@@ -620,7 +614,7 @@ pub(super) fn generated_value_enum_member_owner(
 pub(super) fn is_generated_value_enum_member(identity: &CanonicalSymbolId, owner: &CanonicalSymbolId) -> bool {
     identity.namespace == crate::SymbolNamespace::Member
         && identity.kind == crate::SemanticSourceTargetKind::Method
-        && matches!(identity.declaration_name.as_str(), "value" | "from_value")
+        && VALUE_ENUM_MEMBERS.contains(&identity.declaration_name.as_str())
         && owner.namespace == crate::SymbolNamespace::OrdinaryLexical
         && owner.kind == crate::SemanticSourceTargetKind::Enum
         && owner.declaration_span.end > owner.declaration_span.start
@@ -701,8 +695,6 @@ struct PublicationAudit<'a> {
     eligible: &'a BTreeSet<CanonicalSymbolId>,
     nominal_types: BTreeMap<String, CanonicalSymbolId>,
     checked_nominal_types: &'a BTreeMap<String, CanonicalSymbolId>,
-    /// Checked raw-value enum layouts authenticate compiler-generated getters without widening private publication.
-    value_enum_declarations: &'a [crate::body_ir::ValueEnumDeclaration],
     nominal_declarations: &'a [crate::body_ir::NominalDeclaration],
     /// Metadata-selected native storage uses the same item inventory as executable layout planning.
     native_types: BTreeMap<String, CanonicalSymbolId>,
