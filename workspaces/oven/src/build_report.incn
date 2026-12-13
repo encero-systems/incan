@@ -18,6 +18,7 @@ from rust::std::string import String as RustString
 from home_paths import TOOLCHAIN
 from error_text import hash_result, json_result
 from pub::incan_platform.error_text import io_result
+from exit_status import waited_status
 
 
 pub model ReportRequest:
@@ -77,10 +78,7 @@ pub def reported_build(surface: str, request: ReportRequest, expected: list[str]
     printed = text_of(output.stdout)
     console(printed)
     console(text_of(output.stderr))
-    mut code: i32 = 1
-    match output.status.code():
-        Some(exited) => code = exited
-        None => pass
+    code = waited_status(output.status, "build", "the build")
     mut paths: list[str] = []
     for line in printed.split("\n"):
         if line.startswith("binary: "):

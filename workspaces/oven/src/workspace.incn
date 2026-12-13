@@ -24,6 +24,7 @@ from rust::std::env import current_exe
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Command
 from error_text import intake_result, json_result, toml_result
+from exit_status import waited_status
 
 pub const INSPECT_USAGE: str = "oven workspace inspect [--format text|json] [--workspace] [--member NAME_OR_PATH]... [--exclude NAME_OR_PATH]..."
 # 0.5.1's workspace capability report: capabilities still apply per member.
@@ -525,10 +526,7 @@ pub def run_members(surface: str, command: str, selection: Selection) -> Result[
         for argument in [command] + own + [operand] + passed:
             child.arg(argument)
         outcome = child.status().map_err((error) => f"cannot run {command} for member {member.name}: {error}")?
-        mut code: i32 = 1
-        match outcome.code():
-            Some(exited) => code = exited
-            None => pass
+        code = waited_status(outcome, command, f"workspace member {member.name}")
         if code != 0 and status == 0:
             status = code
     return Ok(status)
