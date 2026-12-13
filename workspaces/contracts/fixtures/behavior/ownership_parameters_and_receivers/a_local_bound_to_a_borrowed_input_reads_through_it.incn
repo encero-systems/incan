@@ -1,0 +1,82 @@
+# behavior: a local bound to an explicitly borrowed list, dictionary, set, text or bytes input reads, compares, iterates and passes it on as the input itself does, also through a second local and inside a loop (#TBD-borrowed-alias)
+# expect-stdout:
+#   list 2 true true
+#   again 4
+#   keyed 3 true
+#   text ab! true
+#   bytes 2
+#   passed 6
+#   copied [1, 2]
+#   rows 3
+
+
+def sum_of(values: Borrowed[list[int]]) -> int:
+    mut total = 0
+    for value in values:
+        total += value
+    return total
+
+
+def list_reads(values: Borrowed[list[int]]) -> str:
+    alias = values
+    same = alias == [1, 2]
+    holds = 2 in alias
+    return f"{len(alias)} {same} {holds}"
+
+
+def again(values: Borrowed[list[int]]) -> int:
+    first = values
+    second = first
+    return len(second) + len(first)
+
+
+def keyed(counts: Borrowed[dict[str, int]], seen: Borrowed[set[int]]) -> str:
+    table = counts
+    members = seen
+    entry = table["a"] + len(table)
+    present = 2 in members
+    return f"{entry} {present}"
+
+
+def text(word: Borrowed[str]) -> str:
+    alias = word
+    same = alias == "ab"
+    shouted = alias + "!"
+    return f"{shouted} {same}"
+
+
+def width(data: Borrowed[bytes]) -> int:
+    alias = data
+    return len(alias)
+
+
+def passed(values: Borrowed[list[int]]) -> int:
+    alias = values
+    return sum_of(alias)
+
+
+def copied(values: Borrowed[list[int]]) -> list[int]:
+    alias = values
+    return alias.clone()
+
+
+def rows(table: Borrowed[list[list[int]]]) -> int:
+    mut total = 0
+    for index in range(len(table)):
+        alias = table
+        total += len(alias[index])
+    return total
+
+
+def main() -> None:
+    println(f"list {list_reads([1, 2])}")
+    println(f"again {again([1, 2])}")
+    counts = {"a": 1, "b": 2}
+    println(f"keyed {keyed(counts, {1, 2})}")
+    word = "ab"
+    println(f"text {text(word)}")
+    data = b"ab"
+    println(f"bytes {width(data)}")
+    println(f"passed {passed([1, 2, 3])}")
+    println(f"copied {copied([1, 2])}")
+    println(f"rows {rows([[1], [2, 3]])}")
