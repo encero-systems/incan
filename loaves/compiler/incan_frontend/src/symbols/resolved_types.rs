@@ -231,7 +231,7 @@ pub enum ResolvedType {
 
 impl ResolvedType {
     /// Return the signature retained for an explicitly annotated callable storage slot.
-    pub(crate) fn stored_callable_signature(&self) -> Option<&Self> {
+    pub fn stored_callable_signature(&self) -> Option<&Self> {
         if let Self::Generic(base, arguments) = self
             && matches!(
                 base.as_str(),
