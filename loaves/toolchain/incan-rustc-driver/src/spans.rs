@@ -95,11 +95,11 @@ impl CapturedSources {
     }
 }
 
-/// Preserve code lines and columns while omitting prose from the native source map. The lowered plan still
-/// carries documentation values a signature query materialized.
+/// Mask prose without moving the native plan's source coordinates, including positions inside a docstring.
+/// The lowered plan still carries documentation values that a signature query materialized.
 fn native_source(source: String, documentation: &[Range<usize>]) -> String {
     let mut previous = 0;
-    let mut positioned = String::new();
+    let mut positioned = String::with_capacity(source.len());
     for span in documentation {
         let Some(text) = source.get(span.clone()) else {
             continue;
@@ -108,8 +108,15 @@ fn native_source(source: String, documentation: &[Range<usize>]) -> String {
             continue;
         }
         positioned.push_str(&source[previous..span.start]);
-        positioned.push_str("\"\"");
-        positioned.extend(text.chars().filter(|ch| matches!(ch, '\r' | '\n')));
+        positioned.extend(text.chars().map(|character| match character {
+            '\t' | '\r' | '\n' => character,
+            _ => match character.len_utf8() {
+                1 => ' ',
+                2 => '\u{00a0}',
+                3 => '\u{2000}',
+                _ => '\u{10000}',
+            },
+        }));
         previous = span.end;
     }
     if previous == 0 {
@@ -280,7 +287,26 @@ impl<'a> Sources<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PathBuf, checked_copy, checked_texts, retain_checked_sources};
+    use super::{PathBuf, checked_copy, checked_texts, native_source, retain_checked_sources};
+
+    /// Generated metadata can still refer to positions in leading or multiline documentation.
+    #[test]
+    fn native_documentation_mask_keeps_original_source_coordinates() {
+        let document = "\"Résumé\n文𐀀\"";
+        let code = "\nvalue = 1\n";
+        let source = format!("{document}{code}");
+        let length = source.len();
+        let coordinates: Vec<_> = source.char_indices().map(|(index, _)| index).collect();
+        let span = 0..document.len();
+        let positioned = native_source(source, std::slice::from_ref(&span));
+        assert!(positioned.ends_with(code));
+        assert_eq!(positioned.len(), length);
+        assert_eq!(
+            positioned.char_indices().map(|(index, _)| index).collect::<Vec<_>>(),
+            coordinates
+        );
+        assert!(!positioned.contains("Résumé"));
+    }
 
     /// A plan compiled in another process takes its checked texts along: recording them where nothing is recorded
     /// restores a copy with the generated entries.
