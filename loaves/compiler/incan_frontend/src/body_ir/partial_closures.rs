@@ -483,9 +483,22 @@ impl BodyBuilder<'_, '_> {
         }
 
         // ---- Declaration-owned defaults and executable identity ----
+        // A same-module callable alias names its target's declaration: the forwarding call reaches that declaration
+        // under its own name and identity, never the alias spelling (RFC 107: aliases are not wrappers).
+        let aliased = binding
+            .identity
+            .as_ref()
+            .or(selected)
+            .filter(|identity| {
+                identity.kind == SemanticSourceTargetKind::Function && identity.declaration_name != *name
+            })
+            .filter(|identity| canonical_module_identity(identity).as_deref() == Some(self.module_identity))
+            .map(|identity| identity.declaration_name.as_str());
         let source_name = constructor
             .as_ref()
-            .map_or(name.as_str(), |declaration| declaration.name.as_str());
+            .map(|declaration| declaration.name.as_str())
+            .or(aliased)
+            .unwrap_or(name.as_str());
         let direct_call_id = self
             .local_function_declarations
             .get(source_name)
