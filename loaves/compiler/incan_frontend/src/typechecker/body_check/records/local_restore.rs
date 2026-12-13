@@ -99,6 +99,18 @@ pub(super) fn restore_local(
             retain_builtin_method_identity(record_identities, builtin)?;
             local.calls.resolved_builtin_method_calls.insert(span, builtin);
         }
+        "signature-reflection" if row[2] == "checked" => {
+            let description = serde_json::from_str(next(&mut values)?)
+                .map_err(|error| NodeBindingError::InvalidField(error.to_string()))?;
+            if local
+                .expressions
+                .signature_reflections
+                .insert(span, description)
+                .is_some()
+            {
+                return Err(NodeBindingError::InvalidField("duplicate signature reflection".into()));
+            }
+        }
         "type" | "binding-type" | "parameter" | "native-value" | "native-call" | "signature" => {
             restore_type_fact(positions, local, span, row, &mut values)?;
         }
