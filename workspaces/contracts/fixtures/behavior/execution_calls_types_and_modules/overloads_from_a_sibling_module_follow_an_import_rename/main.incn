@@ -1,0 +1,13 @@
+# behavior: an overload set imported from a sibling module names its model as the importer does, so an import rename of the model selects its overload and the result assigns to the renamed annotation, as a plain function's result does (#TBD-overload-import-rename)
+# expect-stdout:
+#   picked
+#   1
+
+from kinds import pick
+from kinds import Schema as Shape
+
+
+def main() -> None:
+    picked: Shape = pick(Shape)
+    println(picked.name)
+    println(pick(int))
