@@ -355,9 +355,15 @@ impl Builder<'_> {
             return Ok((incoming, true));
         }
         let value = &assignment.value;
-        if let Some(result) = self.stored_callable_constructor(value, incoming.clone())? {
+        let stored_callables = if self.checker.type_info.calls.stored_callable_places.get(&value.span) == Some(root) {
+            Some(self.stored_callable_collection(value, incoming.clone())?)
+        } else {
+            self.stored_callable_constructor(value, incoming.clone())?
+        };
+        if let Some(result) = stored_callables {
             if !result.loans.is_empty() {
-                self.retain_dependent_local(assignment, root, result.loans, "stored callable constructor")?;
+                self.root(root, assignment.name_span)?;
+                self.retain_dependent_local(assignment, root, result.loans, "stored callable aggregate")?;
             }
             return Ok((result.incoming, true));
         }

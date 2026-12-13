@@ -110,10 +110,10 @@ impl Builder<'_> {
         })
     }
 
-    /// Validate the loans a returned closure actually retains. A borrow of a local ends at the return even if
-    /// its closure can otherwise use the destination's callable signature.
+    /// Validate the loans a returned closure actually retains. The checked Callable result can carry a closure
+    /// through either ownership profile, and any local source it borrows ends at the return.
     pub(super) fn return_closure(&mut self, closure: &Spanned<Expr>, incoming: Vec<usize>) -> Result<(), Unavailable> {
-        if !self.prospective && !self.bound_method_value(closure) {
+        if !self.prospective && !self.bound_method_value(closure) && !self.checker.returns_callable_annotation() {
             return Err(Unavailable {
                 span: closure.span,
                 reason: "a closure needs a local binding before it is called".into(),

@@ -117,7 +117,8 @@ impl Builder<'_> {
         self.carry_result(source.loans, call.span, incoming).map(Some)
     }
 
-    /// Return dependencies stored by an existing place after recording its value use.
+    /// Return dependencies stored by an existing place after recording its value use. Both a lazy result and an
+    /// aggregate of callbacks can retain loans that must survive the enclosing value's use.
     pub(super) fn stored_result(
         &mut self,
         expression: &Spanned<Expr>,
@@ -132,10 +133,10 @@ impl Builder<'_> {
         let Some(loans) = self.graph.dependent_locals.get(root).cloned() else {
             return Ok(None);
         };
-        if !loans
-            .iter()
-            .any(|loan| super::super::builtins::lazy_result_loan(&self.graph, &self.checker.type_info, *loan))
-        {
+        if !loans.iter().any(|loan| {
+            super::super::builtins::lazy_result_loan(&self.graph, &self.checker.type_info, *loan)
+                || self.graph.closures.contains_key(&self.graph.loans[loan.0].span)
+        }) {
             return Ok(None);
         }
         let incoming = self.expression(expression, incoming, false)?;

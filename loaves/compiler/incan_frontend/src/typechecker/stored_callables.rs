@@ -377,8 +377,8 @@ impl TypeChecker {
         self.check_stored_callable_input(expression, actual, expected, "return", StoredBoundary::Returned)
     }
 
-    /// Apply the same signature test at every storage boundary. Returns must own their environment, and fields
-    /// admit state changes according to the checked calls in the declaring unit.
+    /// Apply the same signature test at every storage boundary. Flow checks the source of a returned closure's
+    /// tracked alias. Fields and elements admit state changes according to the declaring unit's checked calls.
     fn check_stored_callable_input(
         &mut self,
         expression: &Spanned<Expr>,
@@ -420,12 +420,7 @@ impl TypeChecker {
             }
         }
         if matches!(boundary, StoredBoundary::Returned)
-            && let Some(origin) = self.native_closure_origin(expression)
-            && let Some(capture) = self
-                .closure_captures(origin)
-                .unwrap_or_default()
-                .iter()
-                .find(|capture| self.type_holds_borrow(&capture.ty) || self.type_holds_native_loan(&capture.ty))
+            && let Some(capture) = self.untracked_returned_capture(expression)
         {
             self.errors.push(CompileError::type_error(
                 format!("Cannot return a callable that borrows '{}'", capture.name),
@@ -493,6 +488,28 @@ impl TypeChecker {
         }
         self.capturing_callables.checked_storage_inputs.insert(expression.span);
         true
+    }
+
+    /// Refuse a retained borrow whose return is outside the graph's direct closure capture path.
+    /// For an inline closure capturing a checked exclusive alias, the graph can name the loan's actual source.
+    fn untracked_returned_capture<'a>(
+        &'a self,
+        expression: &Spanned<Expr>,
+    ) -> Option<&'a super::capturing_callables::Capture> {
+        let mut literal = expression;
+        while let Expr::Paren(inner) = &literal.node {
+            literal = inner;
+        }
+        let origin = self.native_closure_origin(expression)?;
+        self.closure_captures(origin)?.iter().find(|capture| {
+            let checked_local_loan = origin == literal.span
+                && matches!(capture.ty, ResolvedType::RefMut(_))
+                && capture
+                    .identity
+                    .as_ref()
+                    .is_some_and(|identity| self.type_info.protocols.explicit_local_modes.contains_key(identity));
+            !checked_local_loan && (self.type_holds_borrow(&capture.ty) || self.type_holds_native_loan(&capture.ty))
+        })
     }
 
     /// Keep owned callable return values and checked edges forwarding another callable result.
