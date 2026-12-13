@@ -143,14 +143,6 @@ pub fn static_type_arguments(module: &BodyIrModule, target: &NamedCallableTarget
     Ok(arguments)
 }
 
-/// Close an associated call from compact template arity authority after source declarations leave execution context.
-pub fn indexed_static_type_arguments(
-    constructors: &ConstructorIndex,
-    target: &NamedCallableTarget,
-) -> Result<Vec<IncanType>, String> {
-    indexed_associated_type_arguments(constructors, target.receiver_type.as_ref(), &target.type_args)
-}
-
 /// Validate the checked receiver and place its arguments before the call's own arguments.
 pub fn indexed_associated_type_arguments(
     constructors: &ConstructorIndex,
