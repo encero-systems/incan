@@ -4,6 +4,7 @@ use incan_mir_plan_native::{
     CalleeKind, ExternalFunction, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
     assign as plan_assign,
 };
+use incan_semantics_core::SemanticSourceTargetKind;
 use incan_semantics_core::body_ir::{
     ArgumentElement, Constant as SourceConstant, Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
     PlaceOperand,
@@ -27,7 +28,7 @@ use crate::lists::is_list;
 use crate::lists::{list_element, require_list_shape};
 use crate::numerics::numeric_carrier;
 use crate::plan_indices::plan_index;
-use crate::static_storage::read_static;
+use crate::static_storage::{read_static, snapshot_owns, static_carrier};
 use crate::strings::{emit_text_helper, text_helper_arity};
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::text_plan::{owned_literal, owned_slice_text};
@@ -377,7 +378,7 @@ fn lends_shared_referent(actual: &PlanType, referent: &PlanType) -> bool {
         && shared_receiver_type(actual.clone()).is_ok_and(|reference| reference == *referent)
 }
 
-/// Borrow checked scalar or reference-value storage in place; only shared literal loans may create an owner.
+/// Borrow checked scalar or reference-value storage in place. Shared loans can also use literal or const storage.
 pub fn borrow_scalar_operand(
     builder: &mut Builder,
     value: &SourceOperand,
@@ -493,6 +494,7 @@ fn borrow_as_trait_object(
 }
 
 /// Retain a checked shared reference as the borrowed value when the native parameter expects that reference.
+/// A computed const of the exact copyable carrier lends its existing static load result.
 fn scalar_borrow_owner(
     builder: &mut Builder,
     read: &PlaceOperand,
@@ -500,6 +502,19 @@ fn scalar_borrow_owner(
     mutable: bool,
     span: &SourceSpan,
 ) -> Result<Place, String> {
+    if !mutable
+        && !snapshot_owns(referent)
+        && read.place.projection.is_empty()
+        && let Some(global) = read.place.global()
+        && global.identity.kind == SemanticSourceTargetKind::Const
+        && static_carrier(builder, global)? == *referent
+    {
+        let value = read_static(builder, &read.place, global, OwnershipFact::Copy, span)?;
+        return match value.kind {
+            OperandKind::Copy(place) => Ok(place),
+            _ => Err("invalid Body IR const copy without a place".into()),
+        };
+    }
     if !mutable && let Some(value) = reference_value_read(builder, &read.place, read.fact, span)? {
         match value.kind {
             OperandKind::Copy(place) | OperandKind::Move(place) => {
