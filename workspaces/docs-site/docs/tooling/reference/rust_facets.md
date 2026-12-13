@@ -10,12 +10,13 @@
 | `[rust] type = "rlib"` | Rust `.rlib` | Selected target |
 | `[rust] type = "dylib"` | Rust dynamic library | Selected target |
 | `[rust] type = "cdylib"` | Dynamic library for external ABI consumers | Selected target |
+| `[rust] type = "staticlib"` | Static `.a` archive for external ABI consumers on macOS and Linux | Selected target |
 | `[rust] type = "proc-macro"` | Compiler-loaded procedural macro | Build host |
 | `[[rust.bin]]` | Executable | Selected target |
 
 Oven records library paths in `target/incan/rust/<profile>/units.json`, in each unit's `artifact` field. The filename includes the crate name and a selection suffix. The extension for a dynamic library is `.dylib` on macOS and `.so` on Linux. On macOS, the declared dynamic library's install name is `@rpath/<artifact filename>`. A consumer supplies the corresponding runtime search path. A Rust `dylib` prefers dynamic Rust dependencies and needs the matching pinned Rust runtime on the caller's search path. For a binary, Oven prints its path as `binary: PATH`. See [Project configuration](project_configuration.md#rust) for source discovery and field defaults.
 
-A registry-adopted dependency's Rust type is `lib` or `proc-macro`. A `cdylib` exports a foreign ABI. Use its exported symbols from a foreign caller.
+A registry-adopted dependency's Rust type is `lib` or `proc-macro`. A `cdylib` or `staticlib` exports symbols for foreign callers. For a `staticlib`, link `lib<crate>-<selection>.a` from the receipt, then pass the adjacent `lib<crate>-<selection>.a.native-static-libs` as a compiler response file. It contains rustc's final native link arguments in their required order and can be empty. A C caller can link with `cc caller.c ARCHIVE @ARCHIVE.native-static-libs -o caller`, substituting the receipt's `artifact` path for `ARCHIVE` in both arguments.
 
 ## Native link inputs
 
@@ -35,7 +36,7 @@ A registry publisher declares C object compilation and archive outputs as `[[rus
 
 | Input | Diagnostic or behavior |
 | --- | --- |
-| `rust.type = "staticlib"`, `"bin"`, or another library type outside the table above | `unsupported Rust library type …. Expected lib, rlib, dylib, cdylib or proc-macro`. Use `[[rust.bin]]` to declare executables. |
+| `rust.type = "bin"` or another library type outside the table above | `unsupported Rust library type …. Expected lib, rlib, dylib, cdylib, staticlib or proc-macro`. Use `[[rust.bin]]` to declare executables. |
 | A registry-issued library type other than `lib` or `proc-macro` | `unsupported adopted Rust type …. Expected lib or proc-macro`. |
 | A native link kind other than `static` or `dylib` | `unsupported native link kind …. Expected static or dylib`. |
 | A missing or symlinked native link input | `rust.link needs the physical file native/…`. A missing or symlinked `native/` directory reports `rust.link requires a physical native directory in the Loaf`. |
