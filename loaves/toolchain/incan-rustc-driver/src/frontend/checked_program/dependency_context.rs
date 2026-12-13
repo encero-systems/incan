@@ -182,10 +182,8 @@ fn bind_runtime_requirement(
     if let Some(identity) = &requirement.canonical {
         return Ok(Some(identity.clone()));
     }
-    let (package, _) = requirement
-        .path
-        .split_once("::")
-        .ok_or("runtime requirement does not name its package")?;
+    let package = incan_lowering::runtime_package(&requirement.path)
+        .ok_or("runtime requirement does not name a selected package")?;
     let binding = loaves
         .runtime_binding(package, &requirement.path)
         .map_err(|error| error.to_string())?;

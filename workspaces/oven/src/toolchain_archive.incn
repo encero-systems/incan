@@ -17,7 +17,7 @@ from std.hash import sha256
 from std.encoding.hex import hexlify
 from files import json_text, make_directory, read, read_json, remove, write
 from store_path_conversion import store_path
-from home import TOOLCHAIN, home, standard_packages
+from home import TOOLCHAIN, home, standard_library_dir, standard_packages
 from home_paths import qualify_generation
 from pub::incan_platform.toolchain_location import active_generation
 from json_fields import array_value, required_items, required_text, string_value
@@ -851,9 +851,12 @@ def stage_standard_sources(stage: Path) -> Result[None, str]:
     """Ship each standard package's sources under `stdlib/`, so an installation needs no checkout to find them."""
     for package in standard_packages()?:
         stage_source_tree(Path(package.root), stage.joinpath("stdlib").joinpath(Path(package.root).name()))?
-        if package.name == "incan_stdlib_db":
+        if package.name == "std/db":
             dependency = Path(package.root).parent().parent().joinpath("platform")
             stage_source_tree(dependency, stage.joinpath("platform"))?
+    macros = standard_library_dir()?.joinpath("derive")
+    if macros.is_dir():
+        stage_source_tree(macros, stage.joinpath("stdlib").joinpath("derive"))?
     return Ok(None)
 
 

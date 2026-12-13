@@ -1,5 +1,6 @@
 //! Complete native fallible-iterator contracts selected from checked standard slots.
 
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use incan_mir_plan_native::{EnumDeclaration, FallibleIteratorMethods, PlanType};
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{
@@ -152,7 +153,7 @@ pub fn standard_protocol(identity: &CanonicalSymbolId) -> bool {
     }
     match &identity.origin {
         SymbolOrigin::Package { library, module_path } => {
-            library == "incan_stdlib_primitives" && module_path == &["derives", "collection"]
+            library == STDLIB_PRIMITIVES_LOAF && module_path == &["derives", "collection"]
         }
         SymbolOrigin::Module(path) => path == &["std", "derives", "collection"],
         _ => false,

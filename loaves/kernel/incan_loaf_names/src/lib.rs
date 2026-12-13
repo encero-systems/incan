@@ -2,11 +2,18 @@
 
 /// Derive the native crate name while leaving the semantic package identity unchanged.
 ///
-/// Scoped names use reversible unpadded lowercase base32 of their complete UTF-8 bytes after `__incan_loaf_`.
-/// Admitted bare Loaf names start with a letter or digit, so their legacy projection cannot enter that namespace.
-/// Base32 also keeps a maximal 64/64-byte scoped name and publication suffixes within a 255-byte filename.
+/// Standard Loaves retain their established crate names. Other scoped names use reversible unpadded lowercase
+/// base32 of their complete UTF-8 bytes after `__incan_loaf_`. Admitted bare Loaf names start with a letter or digit,
+/// so their legacy projection cannot enter that namespace.
 /// Unscoped names preserve the existing lowercase, underscore and leading-digit projection.
 pub fn native_crate_name(package: &str) -> String {
+    if let Some(member) = package.strip_prefix("std/") {
+        return match member {
+            "derive" => "incan_derive".to_owned(),
+            "web-macros" => "incan_web_macros".to_owned(),
+            _ => format!("incan_stdlib_{}", member.replace('-', "_")),
+        };
+    }
     if package.contains('/') {
         return scoped_name(package);
     }
@@ -27,10 +34,10 @@ pub fn native_crate_name(package: &str) -> String {
 }
 
 /// Name the manifest, body, graph and native-closure files of a Loaf, preserving unscoped filenames.
-/// Scoped files share the native crate's exact encoding; the original name stays inside the manifest.
+/// Scoped files use the complete encoded identity, including when a standard Loaf retains a legacy crate name.
 pub fn artifact_stem(package: &str) -> String {
     if package.contains('/') {
-        native_crate_name(package)
+        scoped_name(package)
     } else {
         package.to_owned()
     }
@@ -86,6 +93,15 @@ mod tests {
         assert_eq!(native_crate_name("sample_lib"), "sample_lib");
         assert_eq!(native_crate_name("2d"), "_2d");
         assert_ne!(native_crate_name("scope/name"), native_crate_name("scope_name"));
+    }
+
+    /// Standard package identities preserve the Rust ABI and keep their scoped publication filenames.
+    #[test]
+    fn standard_loaves_retain_their_native_crate_names() {
+        assert_eq!(native_crate_name("std/primitives"), "incan_stdlib_primitives");
+        assert_eq!(native_crate_name("std/web-macros"), "incan_web_macros");
+        assert_eq!(native_crate_name("std/derive"), "incan_derive");
+        assert_eq!(artifact_stem("std/primitives"), "__incan_loaf_on2gil3qojuw22lunf3gk4y");
     }
 
     /// The longest admitted package still fits a single filename with the longest publication witness suffix.

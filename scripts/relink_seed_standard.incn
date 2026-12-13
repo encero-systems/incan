@@ -1,0 +1,47 @@
+"""Pair seed-compiled standard sources with the package names the installed compiler selects."""
+
+from std.fs import Path
+from native_build import NativeContext, build_support_tool, project_name
+from check_support import make_directory, read, write
+
+
+pub def has_unscoped_standard_names(installed: Path) -> Result[bool, str]:
+    """Recognize the installation generation that still compiled standard Loaves under their bare names."""
+    # Remove this migration once the seed bundle ships the scoped standard names.
+    return Ok("/" not in project_name(installed.joinpath("primitives/loaf.toml"))?)
+
+
+pub def build_scoped_standard_helper(context: NativeContext) -> Result[Path, str]:
+    """Build the candidate helper without replacing the seed helper's source and admitted project."""
+    mut candidate = context.clone()
+    candidate.lane = context.lane.joinpath("scoped-standard-helper")
+    candidate.evidence = context.evidence.joinpath("scoped-standard-helper")
+    make_directory(candidate.evidence)?
+    return build_support_tool(candidate, candidate.home)
+
+
+pub def match_seed_standard_names(installed: Path, source: Path, directories: list[str]) -> Result[None, str]:
+    """Keep package and path-dependency names consistent in the private seed standard source view."""
+    if not has_unscoped_standard_names(installed)?:
+        return Ok(None)
+    mut replacements: Dict[str, str] = {}
+    mut manifests: list[Path] = []
+    for directory in directories:
+        parts = directory.split("/")
+        if len(parts) != 4 or parts[3] != "src":
+            continue
+        member = parts[2]
+        seed_manifest = installed.joinpath(member).joinpath("loaf.toml")
+        manifest = source.joinpath(member).joinpath("loaf.toml")
+        if seed_manifest.is_file() and manifest.is_file():
+            old = project_name(seed_manifest)?
+            new = project_name(manifest)?
+            if old != new:
+                replacements[new] = old
+                manifests.append(manifest)
+    for manifest in manifests:
+        mut document = read(manifest)?
+        for name in sorted([name for name in replacements.keys()]):
+            document = document.replace(f'"{name}"', f'"{replacements[name]}"')
+        write(manifest, document)?
+    return Ok(None)

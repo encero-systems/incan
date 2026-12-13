@@ -15,7 +15,7 @@ fn primitive_metadata_keeps_source_ownership() -> Result<(), String> {
         crate::HirSourceSpan::new(52, 423),
     );
     sdk.origin = crate::SymbolOrigin::Package {
-        library: "incan_stdlib_primitives".into(),
+        library: "std/primitives".into(),
         module_path: vec!["primitives".into(), "reflection".into()],
     };
     assert!(super::native_nominal_item(&sdk).is_none());

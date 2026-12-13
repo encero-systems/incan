@@ -261,7 +261,7 @@ const TYPE_SCOPES_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error:
     MutRow {
         name: "ordinary_body_does_not_open_the_task_error_provider_contract",
         check: |root| {
-            let package = "incan_stdlib_primitives";
+            let package = "std/primitives";
             let manifest = LibraryManifest::new(package, "0.1.0");
             let _selection = thread_selection::select(installed_library(root.path(), &manifest)?);
             let index =

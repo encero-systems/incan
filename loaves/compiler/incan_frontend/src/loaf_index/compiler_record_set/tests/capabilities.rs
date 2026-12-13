@@ -31,7 +31,7 @@ fn compiler_contributions_are_bound_to_the_exact_package_scope() -> Result<(), B
 fn tagged_native_abi_identity_is_not_a_compiler_record_digest() -> Result<(), Box<dyn std::error::Error>> {
     use crate::library_manifest::capabilities::{CapabilityCatalog, CapabilityCatalogError};
     use internal_models_native::library_metadata::{LibraryMetadata, encode_library_metadata};
-    let name = "incan_stdlib_async";
+    let name = "std/async";
     let bytes = encode_library_metadata(LibraryMetadata {
         name: name.into(),
         version: "0.1.0".into(),

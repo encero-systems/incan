@@ -10,7 +10,7 @@ pub(super) fn assert_generic_newtype_provider_methods() -> Result<(), Box<dyn st
         "pub type Mutex[T] = newtype T:\n    pub def get(self) -> T:\n        return self.0\n",
         "@derive(Clone)\npub type Mutex[T with Clone] = newtype list[T]:\n    pub def get(self) -> list[T]:\n        return self.0\n",
     ] {
-        for package in ["application", "incan_stdlib_primitives"] {
+        for package in ["application", "std/primitives"] {
             let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
             let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
             let module_path = vec!["primitives".to_owned(), "async".to_owned(), "sync".to_owned()];
@@ -450,9 +450,9 @@ pub model MetadataFacts:
         for (package, module_parts) in [
             (None, vec!["reflection"]),
             (Some("application"), vec!["reflection"]),
-            (Some("incan_stdlib_primitives"), vec!["ordinary"]),
-            (Some("incan_stdlib_primitives"), vec!["reflection"]),
-            (Some("incan_stdlib_primitives"), vec!["primitives", "reflection"]),
+            (Some("std/primitives"), vec!["ordinary"]),
+            (Some("std/primitives"), vec!["reflection"]),
+            (Some("std/primitives"), vec!["primitives", "reflection"]),
         ] {
             let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
             let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;

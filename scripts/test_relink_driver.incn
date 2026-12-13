@@ -1,5 +1,6 @@
 """A relink re-admits every home whose installation it rewrites, so relinking into one home works any number of times."""
 
+from rust::incan_loaf_names import artifact_stem
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.encoding.hex import hexlify
@@ -647,7 +648,7 @@ def test_a_candidate_withdraws_its_seeds_providers_and_removes_no_standard_loaf(
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     seed = temporary.path().joinpath("seed").joinpath(TOOLCHAIN_DIRECTORY)
-    library = seed.joinpath("loaves/incan_stdlib_primitives/release/libincan_stdlib_primitives.rlib")
+    library = seed.joinpath("loaves/" + artifact_stem("std/primitives") + "/release/libincan_stdlib_primitives.rlib")
     make_directory(library.parent())?
     io_result(library.write_bytes(b"rlib"))?
     installed = "{\"name\":\"incan_std_primitives\",\"path\":\"native/a/libincan_std_primitives-0.rlib\"}"
@@ -673,11 +674,11 @@ def test_a_candidate_withdraws_its_seeds_providers_and_removes_no_standard_loaf(
     assert not loaves.exists() and not loaves.is_symlink(), "the candidate kept its seed's standard Loaves"
     assert io_result(library.read_bytes())? == b"rlib", "withdrawing a candidate's providers removed its seed's"
     # Standard Loaves a candidate built itself are never removed by a withdrawal.
-    make_directory(loaves.joinpath("incan_stdlib_primitives"))?
+    make_directory(loaves.joinpath(artifact_stem("std/primitives")))?
     match withdraw_seed_providers(candidate):
         Ok(_) => assert false, "a candidate's own standard Loaves were withdrawn"
         Err(reason) => assert "expected the disposable seed Loaf link" in reason, reason
-    assert loaves.joinpath("incan_stdlib_primitives").is_dir()
+    assert loaves.joinpath(artifact_stem("std/primitives")).is_dir()
     return Ok(None)
 
 
@@ -983,7 +984,7 @@ def test_a_stopped_candidate_leaves_the_home_as_it_was_and_the_next_relink_remov
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     home = observed_home(root, true)?
-    library = home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("loaves/incan_stdlib_primitives/release/lib.rlib")
+    library = home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("loaves/" + artifact_stem("std/primitives") + "/release/lib.rlib")
     make_directory(library.parent())?
     io_result(library.write_bytes(b"rlib"))?
     # The fixture driver passes the identity check and extracts an ABI; the fixture's helper is no program, so the

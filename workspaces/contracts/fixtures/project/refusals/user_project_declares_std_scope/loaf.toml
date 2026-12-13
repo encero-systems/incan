@@ -1,0 +1,7 @@
+[project]
+name = "std/interop"
+version = "0.1.0"
+private = true
+
+[project.scripts]
+main = "src/main.incn"

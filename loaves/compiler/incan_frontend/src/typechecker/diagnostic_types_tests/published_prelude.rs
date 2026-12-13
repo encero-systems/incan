@@ -64,7 +64,8 @@ pub(crate) fn published_prelude(
         &[(path, protocol_exports), (prelude, prelude_exports)],
     )?;
     manifest.contract_metadata.api = Some(api);
-    manifest.write_checked_interface(&directory.join(format!("{package}.incnlib")))?;
+    let stem = incan_loaf_names::artifact_stem(package);
+    manifest.write_checked_interface(&directory.join(format!("{stem}.incnlib")))?;
     Ok(std::sync::Arc::new(LoafIndex::deferred([(
         package.to_owned(),
         package.to_owned(),

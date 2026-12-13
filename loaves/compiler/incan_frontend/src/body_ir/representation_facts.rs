@@ -4,6 +4,7 @@
 //! proves an environment-capable parameter; a returning type-test branch removes its exact checked member from the
 //! remaining path. Assignments and unproven effects invalidate residual knowledge.
 
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use incan_lang::lang::types::UNION_TYPE_NAME;
 use incan_semantics_core::body_ir as bir;
 use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolOrigin};
@@ -152,7 +153,7 @@ fn is_callable_hook(target: &bir::MethodTarget) -> bool {
     match &identity.origin {
         SymbolOrigin::Module(path) => path.iter().map(String::as_str).eq(["std", "traits", "callable"]),
         SymbolOrigin::Package { library, module_path } => {
-            library == "incan_stdlib_primitives" && module_path.iter().map(String::as_str).eq(["traits", "callable"])
+            library == STDLIB_PRIMITIVES_LOAF && module_path.iter().map(String::as_str).eq(["traits", "callable"])
         }
         _ => false,
     }

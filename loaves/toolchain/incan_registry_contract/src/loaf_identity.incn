@@ -1,7 +1,10 @@
 """Validate Loaf package identities at the manifest boundary."""
 
-# Compatible registries may define policy for every syntactically valid scope; intake reserves none.
-pub const RESERVED_SCOPES: FrozenList[str] = []
+# RFC 125 reserves these scopes. Each registry authorizes publication within them.
+pub const RESERVED_SCOPES: FrozenList[str] = ["incan", "crates-io", "c", "std", "oven"]
+pub const STANDARD_SCOPE: str = "std"
+# RFC 165 includes the registry's root identity in persisted declarations.
+pub const LOAVES_PUB_REGISTRY_ID: str = "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90"
 # Registry-owned adoption scopes retain exact upstream package spellings, including underscores.
 const ADOPTED_SCOPES: FrozenList[str] = ["crates-io"]
 
@@ -46,7 +49,7 @@ pub def validate_loaf_identity(identity: str) -> Result[None, str]:
     return Ok(None)
 
 
-pub def validate_project_identity(identity: str) -> Result[None, str]:
+pub def validate_project_identity(identity: str, standard: bool = false) -> Result[None, str]:
     """
     Require a local project identity without applying a registry's publication-length policy to a bare root name.
 
@@ -54,7 +57,10 @@ pub def validate_project_identity(identity: str) -> Result[None, str]:
     existing long fixture and generated names, while capitals and other noncanonical characters remain refused.
     """
     if "/" in identity:
-        return validate_loaf_identity(identity)
+        validate_loaf_identity(identity)?
+        if identity.starts_with(STANDARD_SCOPE + "/") and not standard:
+            return Err(f"the `{STANDARD_SCOPE}` scope is reserved for the toolchain's standard library")
+        return Ok(None)
     if len(identity) == 0:
         return Err("Loaf identity must not be empty")
     if not ascii_lower_or_digit(identity[0]):
