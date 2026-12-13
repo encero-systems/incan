@@ -74,7 +74,6 @@ impl PendingReceipt {
         };
         if let Some(journal) = journal(receipt.authority().mode) {
             require_journal(journal.completed(&receipt));
-            return;
         }
         COMPLETED
             .lock()
@@ -143,10 +142,11 @@ fn journal(mode: AuthorityMode) -> Option<&'static ReceiptJournal> {
     JOURNAL
         .get_or_init(|| {
             let output = require_journal(receive_receipt_output().map_err(|error| error.to_string()))?;
-            let mut nonce = [0; 16];
-            SystemRng::default().fill_bytes(&mut nonce);
-            let process = format!("{:032x}", u128::from_be_bytes(nonce));
-            Some(require_journal(ReceiptJournal::open(output, process, mode)))
+            Some(require_journal(ReceiptJournal::open(
+                output,
+                process_identity().into(),
+                mode,
+            )))
         })
         .as_ref()
 }
@@ -256,6 +256,47 @@ pub fn record_environment_value(key: &str, value: &str, secret: bool) {
 pub fn with_completed_receipts<T>(visit: impl FnOnce(&[OperationReceipt]) -> T) -> T {
     let completed = COMPLETED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     visit(&completed)
+}
+
+static PROCESS_IDENTITY: OnceLock<String> = OnceLock::new();
+
+/// Select one origin shared by launcher reports and authored typed archives.
+fn process_identity() -> &'static str {
+    PROCESS_IDENTITY.get_or_init(|| {
+        let mut nonce = [0; 16];
+        SystemRng::default().fill_bytes(&mut nonce);
+        format!("{:032x}", u128::from_be_bytes(nonce))
+    })
+}
+
+/// Return the origin of completed receipts for one authored archive. Permissive has no origin.
+pub fn archive_source() -> String {
+    if crate::authority::invocation_mode() == AuthorityMode::Permissive {
+        return String::new();
+    }
+    process_identity().into()
+}
+
+/// Borrow and encode at most one bounded page of completed receipts after the recorded publication offset.
+pub fn archive_page(after: i64, limit: i64) -> Result<Vec<String>, String> {
+    let after = usize::try_from(after).map_err(|_| "invalid receipt continuation offset")?;
+    let limit = usize::try_from(limit).map_err(|_| "invalid receipt page size")?;
+    if !(1..=64).contains(&limit) {
+        return Err("invalid receipt page size".into());
+    }
+    if crate::authority::invocation_mode() == AuthorityMode::Permissive {
+        return Ok(Vec::new());
+    }
+    with_completed_receipts(|items| {
+        let retained = items
+            .get(after..)
+            .ok_or("receipt continuation goes past the published head")?;
+        retained
+            .iter()
+            .take(limit)
+            .map(|receipt| incan_authority::receipt_journal::archive_document(process_identity(), receipt))
+            .collect()
+    })
 }
 
 #[cfg(test)]

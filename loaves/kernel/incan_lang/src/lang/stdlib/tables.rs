@@ -91,7 +91,7 @@ pub const STDLIB_NAMESPACES: &[StdlibNamespace] = &[
         name: super::STDLIB_DB,
         package: Some("std/db"),
         facet: None,
-        submodules: &[],
+        submodules: &["receipts"],
         typechecker_only: false,
     },
     StdlibNamespace {

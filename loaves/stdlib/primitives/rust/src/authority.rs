@@ -23,6 +23,11 @@ pub fn initialize_invocation() {
     crate::receipts::initialize(invocation().mode());
 }
 
+/// Select the same reporting mode for an authored receipt archive as for checked dispatch.
+pub(crate) fn invocation_mode() -> incan_authority::AuthorityMode {
+    invocation().mode()
+}
+
 /// Read the launcher's immutable authority source, or use ordinary observe mode for a standalone executable.
 fn invocation() -> &'static StaticAuthority {
     INVOCATION.get_or_init(|| match std::env::var(INVOCATION_AUTHORITY_CHANNEL) {

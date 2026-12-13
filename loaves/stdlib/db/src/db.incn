@@ -71,6 +71,7 @@ pub from loaf.projections import BinaryBuffer, ProjectedBytes
 pub from loaf.binary_index import BinaryIndex
 pub from loaf.errors import DbError, DbFailure, OperationError
 from loaf.errors import binary_index_error, codec_error, failure, publication_error, store_error
+pub from loaf.db.receipts import ReceiptAnchor, ReceiptLedger, ReceiptRecord, open as open_receipts
 
 
 static memory_serial: int = 0

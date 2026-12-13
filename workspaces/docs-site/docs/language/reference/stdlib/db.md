@@ -196,6 +196,32 @@ The methods below use `T with (Reconstruct, Walk)`.
 
 Each commit examines up to 32 of the earliest scheduled deadlines and publishes tombstones for due rows unless it replaces or deletes those rows. A read scope captures an elapsed-time cutoff with its snapshot. A row due at that cutoff reads as `RecordState.Deleted` with `expired=true` and is omitted from projections and index results. Readers that acquired the row before its deadline retain their selection. The published tombstone has the same revision identity, and publication delivers the corresponding expiry `ChangeEvent`.
 
+## Runtime receipt ledgers
+
+`std.db.receipts.open(database: Database, retention: Option[Duration] = None) -> Result[ReceiptLedger, str]` selects the runtime receipt view of an acquired database. `std.db.open_receipts` names the same function. The initial family retention is 24 hours. An explicit `retention` value sets the policy for subsequent captures. Reopening without one preserves the selected policy. Opening returns a storage error if the installed provider cannot identify the record models.
+
+| Method | Contract |
+| --- | --- |
+| `ReceiptLedger.capture(self) -> Result[ReceiptAnchor, str]` | Append up to 64 completed receipts from the current invocation in publication order. The transaction commits the records, chain head and invocation progress together. A repeated capture starts after the committed progress. A permissive invocation contributes no receipts. |
+| `ReceiptLedger.changes(self, after: Option[ReceiptAnchor] = None) -> Result[RecordStream[ReceiptRecord, ReceiptStreamState], str]` | With no anchor, follow the retained suffix and subsequent publications. With an anchor, deliver only later receipts after validating it against its retained record, immediate successor or permanent head. A changed or unavailable anchor returns an error. |
+| `ReceiptLedger.maintain(self) -> Result[None, str]` | Publish one bounded maintenance transaction. Due receipts follow the database's record-retention rules. |
+| `ReceiptRecord.anchor(self) -> ReceiptAnchor` | Return the ordinal and digest suitable for a later `changes(after=...)` call. |
+| `ReceiptRecord.verify(self) -> bool` | Check the stored record's content commitment. The stream additionally verifies each predecessor link. |
+
+`ReceiptAnchor` fields are `ordinal: int` and `digest: str`. `ReceiptRecord` has `ordinal: int`, the string fields `receipt_id`, `capability`, `status`, `previous` and `digest`, and `evidence: ReceiptEvidence`. Evidence retains the original invocation and sequence, compiler operation and capability identities, authority decision and grants, source span, parent context, attributes and redaction commitments, replay classification, and execution commitments. The chain digest authenticates this typed Crumb evidence and its preceding link under the `incan-receipt-chain-v2` profile. A quiet stream returns `SourceStatus.Waiting`. Expiring a receipt leaves the subsequent link intact.
+
+| Evidence model | Fields |
+| --- | --- |
+| `ReceiptEvidence` | `schema_version: int`, `invocation: str`, `sequence_id: int`, `operation: ReceiptSymbol`, `capability: ReceiptSymbol`, `operation_kind: str`, `authority: ReceiptAuthority`, `source_span: ReceiptSpan`, `parent_context: Option[int]`, `attributes: list[ReceiptAttribute]`, `replay: str`, `execution: ReceiptExecution` |
+| `ReceiptSymbol` | `namespace: str`, `origin: ReceiptSymbolOrigin`, `declaration_name: str`, `kind: str`, `other_kind: Option[str]`, `scope_discriminant: Option[int]`, `declaration_span: ReceiptSpan` |
+| `ReceiptSymbolOrigin` | `kind: str`, `path: list[str]`, `package: Option[str] = None` |
+| `ReceiptSpan` | `start: int`, `end: int`, `expansion: Option[list[int]]` |
+| `ReceiptAuthority` | `mode: str`, `denial_reason: Option[str]`, `requested_scope: list[ReceiptScope]`, `effective_grants: list[ReceiptSymbol]`, `ceiling: Option[list[ReceiptSymbol]]`, `requesting_operation: ReceiptSymbol`, `launch_policy: Option[str]` |
+| `ReceiptScope` | `dimension: str`, `value: str` |
+| `ReceiptAttribute` | `key: str`, `value: Option[str]`, `sensitivity: str`, `commitment: Option[ReceiptRedaction]` |
+| `ReceiptRedaction` | `algorithm: str`, `key_id: str`, `tag: str` |
+| `ReceiptExecution` | `classification: str`, `normalized_inputs_commitment: str`, `result_commitment: Option[str]`, `invoked: bool` |
+
 ## Typed referents
 
 | API | Contract |

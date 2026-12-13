@@ -1,0 +1,307 @@
+"""Typed, anchored runtime receipt records in the caller's selected database."""
+
+from std.data import (
+    BatchLimits, Change, ChangeEvent, DataCause, DataError, RecordSource, RecordStream,
+    SourceCapabilities, SourceStatus, SourceStep,
+)
+from std.datetime.runtime import Duration
+from std.primitives.crumb import operation_budget
+from std.primitives.crumb.typed_value import encode_bytes
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from rust::incan_std_primitives::receipts import archive_source, archive_page
+from rust::std::cell import RefCell
+from loaf.db import DbError, DbFailure, Database, RecordRetention, Snapshot, View
+pub from loaf.db.receipt_evidence import (
+    ReceiptAttribute, ReceiptAuthority, ReceiptEvidence, ReceiptExecution, ReceiptRedaction, ReceiptScope,
+    ReceiptSpan, ReceiptSymbol, ReceiptSymbolOrigin,
+)
+from loaf.db.receipt_evidence import decode_receipt
+from loaf.rows import Family, RecordState
+from loaf.sequences import ChangeState, Table
+
+
+const HEAD: str = "head"
+const RECORD_FAMILY: str = "runtime-receipts"
+const HEAD_FAMILY: str = "runtime-receipt-head"
+const OFFSET_FAMILY: str = "runtime-receipt-offset"
+const PAGE_LIMIT: int = 64
+const VIEW: str = "runtime-receipts"
+const MAX_ORDINAL: int = 9223372036854775807
+
+
+pub model ReceiptAnchor:
+    """A stable position after one published receipt."""
+
+    pub ordinal: int = 0
+    pub digest: str = ""
+
+
+pub model ReceiptRecord:
+    """Typed fields and the validated, versioned runtime evidence for one operation."""
+
+    pub ordinal: int
+    pub receipt_id: str
+    pub capability: str
+    pub status: str
+    pub evidence: ReceiptEvidence
+    pub previous: str
+    pub digest: str
+
+    pub def anchor(self) -> ReceiptAnchor:
+        """Return the exact continuation position after this record."""
+        return ReceiptAnchor(ordinal=self.ordinal, digest=self.digest)
+
+    pub def verify(self) -> bool:
+        """Check that the receipt's typed fields and previous-link commitment have not changed."""
+        match commitment(self):
+            Ok(digest) => return self.digest == digest
+            Err(_) => return false
+
+
+pub model ReceiptOffset:
+    """The number of published runtime receipts consumed from one invocation."""
+
+    pub count: int
+
+
+pub class ReceiptLedger:
+    """One database view for typed receipts, a permanent head, and per-invocation import progress."""
+
+    view: View
+    records: Family[ReceiptRecord]
+    heads: Family[ReceiptAnchor]
+    offsets: Family[ReceiptOffset]
+
+    @staticmethod
+    pub def select(database: Database, retention: Option[Duration] = None) -> Result[ReceiptLedger, str]:
+        """Open the receipt ledger in this database with 24-hour family retention by default."""
+        store = database.acquire().map_err(db_error)?
+        view = store.view(VIEW).map_err(db_error)?
+        records = store.family[ReceiptRecord](RECORD_FAMILY).map_err(db_error)?
+        heads = store.family[ReceiptAnchor](HEAD_FAMILY).map_err(db_error)?
+        offsets = store.family[ReceiptOffset](OFFSET_FAMILY).map_err(db_error)?
+        ledger = ReceiptLedger(view=view, records=records, heads=heads, offsets=offsets)
+        selected = view.snapshot().map_err(db_error)?
+        mut create = false
+        match selected.retention(records):
+            Ok(_) =>
+                if retention is None:
+                    return Ok(ledger)
+            Err(error) =>
+                if error.kind != DbFailure.Schema or error.cause is not None:
+                    return Err(db_error(error))
+                create = true
+        mut tx = view.begin().map_err(db_error)?
+        if create:
+            tx.declare(records).map_err(db_error)?
+            tx.declare(heads).map_err(db_error)?
+            tx.declare(offsets).map_err(db_error)?
+        age = retention.unwrap_or(Duration.hours(24))
+        tx.set_retention(records, RecordRetention(expire_after=Some(age))).map_err(db_error)?
+        _ = tx.commit().map_err(db_error)?
+        return Ok(ledger)
+
+    pub def capture(self) -> Result[ReceiptAnchor, str]:
+        """
+        Publish up to 64 completed receipts from the current invocation.
+
+        1. Read the selected head and durable ingestion offset at the transaction base.
+        2. Append newly completed, validated runtime receipts in publication order.
+        3. Publish the chain head and ingestion offset together with those rows.
+        """
+        # 1. Even a failed or repeated publication uses the selected database offset.
+        selected = self.view.snapshot().map_err(db_error)?
+        head_id = selected.record_id(self.heads, HEAD).map_err(db_error)?
+        source = archive_source()
+        if source == "":
+            return self.head(selected)
+        offset_id = selected.record_id(self.offsets, source).map_err(db_error)?
+        mut tx = self.view.begin().map_err(db_error)?
+        mut head = current_anchor(tx.get(self.heads, head_id).map_err(db_error)?)?
+        offset = match tx.get(self.offsets, offset_id).map_err(db_error)?:
+            RecordState.Present(record) => record.value.count
+            _ => 0
+        # 2. A completed record has already passed the shared native redaction and receipt validation.
+        documents = archive_page(offset, PAGE_LIMIT)?
+        if len(documents) == 0:
+            return Ok(head)
+        for document in documents:
+            row = receipt_row(head, str(document))?
+            record = selected.record_id(self.records, record_key(row.ordinal)).map_err(db_error)?
+            head = row.anchor()
+            tx.put(self.records, record, row).map_err(db_error)?
+        # 3. std.db refuses a transaction whose base was replaced while these records were prepared.
+        tx.put(self.heads, head_id, head).map_err(db_error)?
+        tx.put(self.offsets, offset_id, ReceiptOffset(count=offset + len(documents))).map_err(db_error)?
+        _ = tx.commit().map_err(db_error)?
+        return Ok(head)
+
+    pub def changes(
+        self, after: Option[ReceiptAnchor] = None,
+    ) -> Result[RecordStream[ReceiptRecord, ReceiptStreamState], str]:
+        """Resume strictly after a verified chain anchor, or follow the oldest available receipt."""
+        selected = self.view.snapshot().map_err(db_error)?
+        if let Some(position) = after:
+            self.require_anchor(selected, position)?
+        table = self.view.table(self.records).map_err(db_error)?
+        return ReceiptStreamState.follow(table, after).map_err((error) => error.message())
+
+    pub def maintain(self) -> Result[None, str]:
+        """Publish the next bounded batch of due record expirations."""
+        mut tx = self.view.begin().map_err(db_error)?
+        _ = tx.commit().map_err(db_error)?
+        return Ok(None)
+
+    def head(self, selected: Snapshot) -> Result[ReceiptAnchor, str]:
+        """Read the head independently from whether its payload is still retained."""
+        record = selected.record_id(self.heads, HEAD).map_err(db_error)?
+        return current_anchor(selected.get(self.heads, record).map_err(db_error)?)
+
+    def require_anchor(self, selected: Snapshot, position: ReceiptAnchor) -> Result[None, str]:
+        """Authenticate a continuation against its live row, retained successor, or permanent head."""
+        head = self.head(selected)?
+        if position.ordinal < 0 or position.ordinal > head.ordinal:
+            return Err("receipt anchor is outside the chain")
+        if position.ordinal == head.ordinal:
+            if position.digest != head.digest:
+                return Err("receipt head does not match the saved anchor")
+            return Ok(None)
+        if position.ordinal > 0:
+            if let Some(row) = self.row_at(selected, position.ordinal)?:
+                if not row.verify() or row.digest != position.digest:
+                    return Err("receipt record does not match the saved anchor")
+                return Ok(None)
+        if let Some(successor) = self.row_at(selected, position.ordinal + 1)?:
+            if successor.verify() and successor.previous == position.digest:
+                return Ok(None)
+        return Err("receipt anchor has no verified successor in retained history")
+
+    def row_at(self, selected: Snapshot, ordinal: int) -> Result[Option[ReceiptRecord], str]:
+        """Look up one ordinal without scanning the receipt family."""
+        record = selected.record_id(self.records, record_key(ordinal)).map_err(db_error)?
+        match selected.get(self.records, record).map_err(db_error)?:
+            RecordState.Present(version) => return Ok(Some(version.value))
+            _ => return Ok(None)
+
+
+pub def open(database: Database, retention: Option[Duration] = None) -> Result[ReceiptLedger, str]:
+    """Open the receipt ledger in this database with 24-hour family retention by default."""
+    return ReceiptLedger.select(database, retention)
+
+
+def current_anchor(state: RecordState[ReceiptAnchor]) -> Result[ReceiptAnchor, str]:
+    """Select the chain head or the initial empty-chain position."""
+    match state:
+        RecordState.Present(version) => return Ok(version.value)
+        RecordState.Absent => return Ok(ReceiptAnchor())
+        RecordState.Deleted(_) => return Err("the permanent receipt head was deleted")
+
+
+def receipt_row(parent: ReceiptAnchor, transport: str) -> Result[ReceiptRecord, str]:
+    """Bind the next typed row to its predecessor and discard the transient runtime transport."""
+    if parent.ordinal == MAX_ORDINAL:
+        return Err("receipt chain sequence is exhausted")
+    selected = decode_receipt(transport).map_err((error) => error.message())?
+    mut row = ReceiptRecord(
+        ordinal=parent.ordinal + 1, receipt_id=selected.receipt_id, capability=selected.capability,
+        status=selected.status, evidence=selected.evidence, previous=parent.digest, digest="",
+    )
+    row.digest = commitment(row)?
+    return Ok(row)
+
+
+def commitment(row: ReceiptRecord) -> Result[str, str]:
+    """Commit to the exact typed Crumb evidence and predecessor under the receipt chain profile."""
+    mut budget = operation_budget().map_err((error) => error.message())?
+    encoded = encode_bytes(row.evidence, budget).map_err((error) => error.message())?
+    header = f"incan-receipt-chain-v2\n{row.ordinal}\n{row.previous}\n"
+    identity = f"{len(row.receipt_id)}:{row.receipt_id}{len(row.capability)}:{row.capability}"
+    status = f"{len(row.status)}:{row.status}"
+    mut hash = sha256.new()
+    hash.update((header + identity + status).encode())
+    hash.update(encoded)
+    return Ok(hexlify(hash.finalize_bytes()))
+
+
+def record_key(ordinal: int) -> str:
+    """Use a fixed-width ordinal so DB record order is chain order on disk and in memory."""
+    text = str(ordinal)
+    prefix = "0000000000000000000"
+    return prefix[len(text):] + text
+
+
+def db_error(error: DbError) -> str:
+    """Preserve the database's own publication or retention diagnostic."""
+    summary = f"{error.kind.value()} {error.operation}: {error.object}"
+    if let Some(cause) = error.cause:
+        return summary + ": " + cause.message()
+    return summary
+
+
+pub class ReceiptStreamState with RecordSource[ReceiptRecord]:
+    """Continue through database publications while checking the ordered receipt chain."""
+
+    source: RefCell[Option[RecordStream[ChangeEvent[str, ReceiptRecord], ChangeState[ReceiptRecord]]]]
+    after: Option[ReceiptAnchor]
+
+    @staticmethod
+    pub def follow(
+        table: Table[ReceiptRecord], after: Option[ReceiptAnchor],
+    ) -> Result[RecordStream[ReceiptRecord, ReceiptStreamState], DataError]:
+        """Follow a lease of the retained suffix and subsequent commits in chain order."""
+        source = table.snapshot_then_changes()?
+        state = ReceiptStreamState(source=RefCell.new(Some(source)), after=after)
+        return Ok(RecordStream.from_source(
+            state, SourceCapabilities(replayable=false, resumable=true, order="receipt ordinal", prefetch=1),
+        ))
+
+    def pull(mut self, remaining: int) -> Result[SourceStep[ReceiptRecord], DataError]:
+        """Advance one receipt under the caller's byte allowance, excluding expiry events."""
+        if let Some(mut source) = self.source.replace(None):
+            result = self.advance(source, remaining)
+            _ = self.source.replace(Some(source))
+            return result
+        return Err(chain_error("the receipt source is already being advanced"))
+
+    def advance(
+        mut self, mut source: RecordStream[ChangeEvent[str, ReceiptRecord], ChangeState[ReceiptRecord]], remaining: int,
+    ) -> Result[SourceStep[ReceiptRecord], DataError]:
+        """Validate one receipt after advancing the existing public table stream within the byte allowance."""
+        mut decoded = 0
+        mut examined = 0
+        while decoded < remaining:
+            match source.poll_batch(BatchLimits(records=1, bytes=remaining - decoded)):
+                Err(DataError.Limit(_)) =>
+                    return Ok(SourceStep(status=SourceStatus.NeedsBytes, examined=examined, bytes=decoded))
+                Err(error) => return Err(error)
+                Ok((None, waiting)) =>
+                    if waiting:
+                        return Ok(SourceStep(status=SourceStatus.Waiting, examined=examined, bytes=decoded))
+                    return Ok(SourceStep(status=SourceStatus.End, examined=examined, bytes=decoded))
+                Ok((Some(batch), _)) =>
+                    examined += batch.examined_records
+                    decoded += batch.decoded_bytes
+                    event = batch.records[0]
+                    match event.change:
+                        Change.Deleted(_, _) => continue
+                        Change.Updated(_, _, _) => return Err(chain_error("a receipt was replaced"))
+                        Change.Inserted(_, row) =>
+                            if let Some(previous) = self.after:
+                                if row.ordinal <= previous.ordinal:
+                                    continue
+                                if row.ordinal != previous.ordinal + 1 or row.previous != previous.digest:
+                                    return Err(chain_error("a receipt does not follow the last verified anchor"))
+                            if not row.verify():
+                                return Err(chain_error("a receipt's commitment does not match its stored fields"))
+                            self.after = Some(row.anchor())
+                            return Ok(SourceStep(
+                                status=SourceStatus.Item, value=Some(row), examined=examined,
+                                bytes=decoded, position=Some(event.position),
+                            ))
+        return Ok(SourceStep(status=SourceStatus.NeedsBytes, examined=examined, bytes=decoded))
+
+
+def chain_error(reason: str) -> DataError:
+    """Refuse a broken chain at its read boundary."""
+    return DataError.Source(DataCause(code="receipts.chain", operation="changes", object=VIEW, detail=reason))

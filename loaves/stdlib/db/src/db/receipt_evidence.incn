@@ -1,0 +1,253 @@
+"""Typed content of runtime receipts persisted by `std.db.receipts`."""
+
+from std.json import JsonError, JsonValue
+
+
+pub model ReceiptSpan:
+    """The original source range and optional vocabulary expansion identity."""
+
+    pub start: int
+    pub end: int
+    pub expansion: Option[list[int]]
+
+
+pub model ReceiptSymbolOrigin:
+    """The registry, module, package or Rust crate owning a declaration."""
+
+    pub kind: str
+    pub path: list[str]
+    pub package: Option[str] = None
+
+
+pub model ReceiptSymbol:
+    """The compiler's canonical identity of an operation or capability."""
+
+    pub namespace: str
+    pub origin: ReceiptSymbolOrigin
+    pub declaration_name: str
+    pub kind: str
+    pub other_kind: Option[str]
+    pub scope_discriminant: Option[int]
+    pub declaration_span: ReceiptSpan
+
+
+pub model ReceiptScope:
+    """An authority dimension and its requested value in declaration order."""
+
+    pub dimension: str
+    pub value: str
+
+
+pub model ReceiptAuthority:
+    """The decision, grant context and provenance behind a receipt."""
+
+    pub mode: str
+    pub denial_reason: Option[str]
+    pub requested_scope: list[ReceiptScope]
+    pub effective_grants: list[ReceiptSymbol]
+    pub ceiling: Option[list[ReceiptSymbol]]
+    pub requesting_operation: ReceiptSymbol
+    pub launch_policy: Option[str]
+
+
+pub model ReceiptRedaction:
+    """The keyed commitment for a protected attribute whose value was withheld."""
+
+    pub algorithm: str
+    pub key_id: str
+    pub tag: str
+
+
+pub model ReceiptAttribute:
+    """One named attribute with its sensitivity and its public value or redaction commitment."""
+
+    pub key: str
+    pub value: Option[str]
+    pub sensitivity: str
+    pub commitment: Option[ReceiptRedaction]
+
+
+pub model ReceiptExecution:
+    """Local execution evidence bound to the operation and status on the enclosing receipt."""
+
+    pub classification: str
+    pub normalized_inputs_commitment: str
+    pub result_commitment: Option[str]
+    pub invoked: bool
+
+
+pub model ReceiptEvidence:
+    """The validated runtime projection held as named Crumb fields."""
+
+    pub schema_version: int
+    pub invocation: str
+    pub sequence_id: int
+    pub operation: ReceiptSymbol
+    pub capability: ReceiptSymbol
+    pub operation_kind: str
+    pub authority: ReceiptAuthority
+    pub source_span: ReceiptSpan
+    pub parent_context: Option[int]
+    pub attributes: list[ReceiptAttribute]
+    pub replay: str
+    pub execution: ReceiptExecution
+
+
+pub model DecodedReceipt:
+    """The identifying fields and typed evidence decoded from a runtime receipt."""
+
+    pub receipt_id: str
+    pub capability: str
+    pub status: str
+    pub evidence: ReceiptEvidence
+
+
+pub def decode_receipt(transport: str) -> Result[DecodedReceipt, JsonError]:
+    """Project the runtime's validated transport once before persisting its typed facts."""
+    document = JsonValue.parse(transport)?
+    execution = document.require("execution_attestation")?
+    access = document.require("authority")?
+    provenance = access.require("provenance")?
+    mut attributes: list[ReceiptAttribute] = []
+    for value in document.require("attributes")?.expect_array()?:
+        attributes.append(attribute(value)?)
+    evidence = ReceiptEvidence(
+        schema_version=document.require("schema_version")?.expect_int()?,
+        invocation=text(document, "invocation")?,
+        sequence_id=document.require("sequence_id")?.expect_int()?,
+        operation=symbol(document.require("operation")?)?,
+        capability=symbol(document.require("capability")?)?,
+        operation_kind=text(document, "operation_kind")?,
+        authority=authority(access, provenance)?,
+        source_span=span(document.require("source_span")?)?,
+        parent_context=document.require("parent_context")?.as_int(),
+        attributes=attributes,
+        replay=text(document, "replay")?,
+        execution=ReceiptExecution(
+            classification=text(execution, "classification")?,
+            normalized_inputs_commitment=text(execution, "normalized_inputs_commitment")?,
+            result_commitment=execution.require("result_commitment")?.as_str(),
+            invoked=execution.require("invoked")?.expect_bool()?,
+        ),
+    )
+    return Ok(DecodedReceipt(
+        receipt_id=text(document, "receipt_id")?,
+        capability=text(provenance, "suggested_grant")?,
+        status=text(document, "status")?,
+        evidence=evidence,
+    ))
+
+
+def authority(value: JsonValue, provenance: JsonValue) -> Result[ReceiptAuthority, JsonError]:
+    """Preserve the authority grant, the optional ceiling and the request's provenance."""
+    outcome = value.require("outcome")?
+    mut denial: Option[str] = None
+    if outcome.as_str() != Some("allowed"):
+        denial = Some(text(outcome, "denied")?)
+    grant = value.require("grant")?
+    mut requested: list[ReceiptScope] = []
+    for scope in grant.require("requested_scope")?.expect_array()?:
+        requested.append(ReceiptScope(
+            dimension=scope.require_index(0)?.expect_str()?,
+            value=scope.require_index(1)?.expect_str()?,
+        ))
+    bound = grant.require("ceiling")?
+    mut ceiling: Option[list[ReceiptSymbol]] = None
+    if not bound.is_null():
+        ceiling = Some(symbols(bound)?)
+    return Ok(ReceiptAuthority(
+        mode=text(value, "mode")?,
+        denial_reason=denial,
+        requested_scope=requested,
+        effective_grants=symbols(grant.require("effective_grants")?)?,
+        ceiling=ceiling,
+        requesting_operation=symbol(provenance.require("operation")?)?,
+        launch_policy=provenance.require("invocation")?.as_str(),
+    ))
+
+
+def symbols(value: JsonValue) -> Result[list[ReceiptSymbol], JsonError]:
+    """Read the compiler identities of one selected grant set."""
+    mut result: list[ReceiptSymbol] = []
+    for entry in value.expect_array()?:
+        result.append(symbol(entry)?)
+    return Ok(result)
+
+
+def symbol(value: JsonValue) -> Result[ReceiptSymbol, JsonError]:
+    """Decode a compiler identity without deriving it again from a display path."""
+    target = value.require("kind")?
+    mut kind = "other"
+    mut other_kind: Option[str] = None
+    if let Some(name) = target.as_str():
+        kind = name
+    else:
+        other_kind = Some(text(target, "other")?)
+    return Ok(ReceiptSymbol(
+        namespace=text(value, "namespace")?,
+        origin=origin(value.require("origin")?)?,
+        declaration_name=text(value, "declaration_name")?,
+        kind=kind,
+        other_kind=other_kind,
+        scope_discriminant=value.require("scope_discriminant")?.as_int(),
+        declaration_span=span(value.require("declaration_span")?)?,
+    ))
+
+
+def origin(value: JsonValue) -> Result[ReceiptSymbolOrigin, JsonError]:
+    """Decode a canonical origin independently of its use-site spelling."""
+    if value.as_str() == Some("builtin"):
+        return Ok(ReceiptSymbolOrigin(kind="builtin", path=[]))
+    if let Some(module) = value.get("module"):
+        return Ok(ReceiptSymbolOrigin(kind="module", path=strings(module)?))
+    if let Some(crate_path) = value.get("rust_crate"):
+        return Ok(ReceiptSymbolOrigin(kind="rust_crate", path=strings(crate_path)?))
+    package = value.require("package")?
+    path = strings(package.require("module_path")?)?
+    return Ok(ReceiptSymbolOrigin(kind="package", path=path, package=Some(text(package, "library")?)))
+
+
+def strings(value: JsonValue) -> Result[list[str], JsonError]:
+    """Read a canonical path in component order."""
+    mut result: list[str] = []
+    for component in value.expect_array()?:
+        result.append(component.expect_str()?)
+    return Ok(result)
+
+
+def span(value: JsonValue) -> Result[ReceiptSpan, JsonError]:
+    """Keep the original byte offsets and compiler-generated expansion facts."""
+    marker = value.require("expansion")?
+    mut expansion: Option[list[int]] = None
+    if not marker.is_null():
+        mut octets: list[int] = []
+        for octet in marker.expect_array()?:
+            octets.append(octet.expect_int()?)
+        expansion = Some(octets)
+    return Ok(ReceiptSpan(
+        start=value.require("start")?.expect_int()?,
+        end=value.require("end")?.expect_int()?,
+        expansion=expansion,
+    ))
+
+
+def attribute(value: JsonValue) -> Result[ReceiptAttribute, JsonError]:
+    """Retain the public attribute value and any separate redaction commitment."""
+    mut commitment: Option[ReceiptRedaction] = None
+    if let Some(marker) = value.get("commitment"):
+        commitment = Some(ReceiptRedaction(
+            algorithm=text(marker, "algorithm")?,
+            key_id=text(marker, "key_id")?,
+            tag=text(marker, "tag")?,
+        ))
+    return Ok(ReceiptAttribute(
+        key=text(value, "key")?,
+        value=value.require("value")?.as_str(),
+        sensitivity=text(value, "sensitivity")?,
+        commitment=commitment,
+    ))
+
+
+def text(value: JsonValue, key: str) -> Result[str, JsonError]:
+    """Select a required string from the runtime projection."""
+    return value.require(key)?.expect_str()

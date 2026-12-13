@@ -1,0 +1,49 @@
+# behavior: A saved receipt anchor resumes strictly afterward and authenticates a retained suffix after expiry
+# fresh-project:
+# cli-commands:
+#   run src/main.incn
+# expect-stdout:
+#   receipt anchors agree
+
+from std import db
+from std.data import SourceStatus
+from std.datetime.runtime import Duration
+from std.environ import get
+
+
+def main() -> Result[None, str]:
+    receipts_changes_after_anchor()?
+    println("receipt anchors agree")
+    return Ok(None)
+
+
+def receipts_changes_after_anchor() -> Result[None, str]:
+    """Resume after a retained anchor, refuse a changed link, and verify a suffix after expiration."""
+    database = db.memory()
+    initial = db.open_receipts(database, retention=Some(Duration.seconds(0)))?
+    _ = get("INCAN_RECEIPT_STORAGE_FIRST")
+    first = initial.capture()?
+    assert first.ordinal > 0
+    # The first publication has expired. Give the successor a live deadline so it can authenticate the old anchor.
+    ledger = db.open_receipts(database, retention=Some(Duration.hours(24)))?
+    _ = get("INCAN_RECEIPT_STORAGE_SECOND")
+    second = ledger.capture()?
+    assert second.ordinal == first.ordinal + 1
+    mut changes = ledger.changes(after=Some(first))?
+    step = changes.poll().map_err((error) => error.message())?
+    row = step.read().map_err((error) => error.message())?
+    assert row.ordinal == second.ordinal and row.digest == second.digest
+    assert row.previous == first.digest
+    assert row.verify()
+    assert changes.poll().map_err((error) => error.message())?.status == SourceStatus.Waiting
+
+    broken = db.ReceiptAnchor(ordinal=first.ordinal, digest="changed")
+    assert ledger.changes(after=Some(broken)).is_err()
+    mut retained = ledger.changes()?
+    retained_step = retained.poll().map_err((error) => error.message())?
+    remaining = retained_step.read().map_err((error) => error.message())?
+    assert remaining.ordinal == second.ordinal
+    ledger.maintain()?
+    mut next = ledger.changes(after=Some(second))?
+    assert next.poll().map_err((error) => error.message())?.status == SourceStatus.Waiting
+    return Ok(None)
