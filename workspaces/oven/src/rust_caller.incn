@@ -1,0 +1,191 @@
+"""Bake a Rust caller projection from the checked provider selected by the native facet graph."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from rust::incan_loaf_names import artifact_stem
+from codegen import remap_arguments, rust_arguments, unit_metadata
+from error_text import json_result
+from files import json_text, parse_json, write
+from json_fields import field, required_text
+from loaf_local_graph import LocalFacet
+from native_references import native_anchors, rust_native_document
+from publication import publish
+from pub::incan_platform.error_text import io_result
+from rust_activation import DependencyDomain
+from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal_rust
+from rust_build import BuiltUnit, RustBuild, invoke_rustc, native_compiler_fingerprint, selected_toolchain
+from rust_caller_plan import CallerPlan, caller_driver
+from rust_caller_receipt import CALLER_ABI, CALLER_RECEIPT, CALLER_RECEIPT_SCHEMA, CallerArtifact, caller_artifact
+from rust_target import target_configuration
+from target_selection import rustc_target_arguments
+from toolchain import NativeCrate, Toolchain
+from unit_freshness import fingerprint
+from unit_publication import publication
+from view_directory import view_directory
+
+
+model CallerBake:
+    """The versioned, target-specific projection and its already selected provider inputs."""
+
+    pub key: str
+    pub facet: str
+    pub name: str
+    pub target: str
+    pub profile: str
+    pub items: list[str]
+    pub callee_identity: str
+    pub callee_payload: str
+    pub host: bool
+
+
+pub def project_callers(
+    facet: LocalFacet, plan: CallerPlan, output: Path, request: RustBuild, unit: BuiltUnit,
+) -> Result[Option[CallerArtifact], str]:
+    """
+    Provide the checked library's caller carrier when an admitted Rust unit needs it.
+
+    1. Name the library-wide caller facet and the target unit's complete input identity.
+    2. Reuse an authenticated carrier or compile the selected projection.
+    3. Admit the precise callee/receipt pairing before exposing the carrier to Rust dependents.
+    """
+    selected = match field(plan.providers, facet.key(), []):
+        Err(_) => return Ok(None)
+        Ok(items) => items
+    # 1. The callee unit and its specific payload are already known.
+    toolchain = selected_toolchain(request)?
+    bake = caller_bake(facet, sorted(selected.keys()), request, unit, toolchain)?
+    directory = output.joinpath("callers").joinpath(bake.key)
+    artifact = directory.joinpath(artifact_name(bake))
+    store = rust_store()?
+    # 2. The ordinary Bakery makes the carrier visible only after a complete bake.
+    mut reused = baked_rust(store, bake.key, directory, facet.project, bake.name)?
+    if not reused:
+        held = claim_rust(store, bake.name)?
+        reused = baked_rust(store, bake.key, directory, facet.project, bake.name)?
+        if not reused:
+            prepare_projection(store, directory, facet, selected, bake, unit, request, toolchain)?
+            println(f"compiled caller facet {facet.package} ({facet.domain.value()})")
+    if reused:
+        println(f"reused caller facet {facet.package} ({facet.domain.value()})")
+    # 3. A receipt can lend only the exact Rust artifact and callee it describes.
+    carrier = caller_artifact(artifact)?
+    carrier.require_callee(facet.package, unit.loaf, Path(unit.artifact))?
+    return Ok(Some(carrier))
+
+
+def caller_bake(
+    facet: LocalFacet, items: list[str], request: RustBuild, callee: BuiltUnit, toolchain: Toolchain,
+) -> Result[CallerBake, str]:
+    """Key the new carrier under the full, authenticated callee identity required by the pinned rustc."""
+    if callee.loaf == "":
+        return Err(f"Loaf {facet.package} has no checked Incan library for its caller facet")
+    callee_identity, callee_payload = publication(Path(callee.artifact))?
+    target = target_configuration(request.rustc)?.domain_triple(facet.domain)
+    driver = fingerprint(toolchain.compiler_facts + [toolchain.driver_observation])?
+    compiler = native_compiler_fingerprint(request.rustc)?
+    caller_facet = fingerprint([CALLER_ABI, facet.package] + items)?
+    key = fingerprint(
+        [CALLER_RECEIPT_SCHEMA, caller_facet, compiler, driver, target, facet.domain.value(), request.profile,
+         callee_identity, callee_payload] + rust_arguments(request.profile),
+    )?
+    return Ok(CallerBake(
+        key=key, facet=caller_facet, name=rust_unit_name("caller", callee.crate_name, caller_facet),
+        target=target, profile=request.profile, items=items, callee_identity=callee_identity, callee_payload=callee_payload,
+        host=facet.domain == DependencyDomain.Host,
+    ))
+
+
+def prepare_projection(
+    store: Path, directory: Path, facet: LocalFacet, sites: JsonValue, bake: CallerBake, callee: BuiltUnit,
+    request: RustBuild, toolchain: Toolchain,
+) -> Result[None, str]:
+    """
+    1. Ask the same compiler to validate the selected public declarations and supply the Rust projection.
+    2. Compile the projection against the exact admitted callee with the pinned Rust compiler.
+    3. Seal the native output, closure, and caller receipt under a single unit identity.
+    """
+    # 1. The checked Loaf publication owns export eligibility and source mapping.
+    manifest = Path(callee.directory).joinpath(f"{artifact_stem(callee.loaf)}.incnlib")
+    surface = parse_json(caller_driver(toolchain, ["--rust-caller-exports", manifest.0] + bake.items).map_err(
+        (reason) => projection_refusal(facet, sites, bake.items, reason),
+    )?)?
+    if required_text(surface, "package")? != facet.package or required_text(surface, "version")? != facet.version:
+        return Err(projection_refusal(facet, sites, bake.items, "the checked callee publication names a different Loaf"))
+    # 2. The generated source is private scratch and its bindings are admitted before it compiles.
+    generated = io_result(TemporaryDirectory.try_new_with(".caller-", "", Some(store.parent())))?
+    stage = generated.path()
+    source = stage.joinpath("caller.rs")
+    artifact = stage.joinpath(artifact_name(bake))
+    write(source, required_text(surface, "source")?)?
+    callee_binding = NativeCrate(name=required_text(surface, "callee_extern")?, path=callee.artifact)
+    search = sorted(list(set(request.registry.search + request.toolchain_search + [callee.directory] + callee.search)))
+    compile_projection(
+        bake, source, artifact, callee_binding, search, request, toolchain,
+    ).map_err((reason) => projection_refusal(facet, sites, bake.items, reason))?
+    if publication(Path(callee.artifact))? != (bake.callee_identity, bake.callee_payload):
+        return Err(projection_refusal(facet, sites, bake.items, "the callee unit changed during the bake"))
+    # 3. Retain the checked source map with the artifact and the native edge.
+    closure = stage.joinpath("native.json")
+    publish(closure, json_text(rust_native_document([callee_binding], search, native_anchors()?))?)?
+    receipt = stage.joinpath(CALLER_RECEIPT)
+    publish(receipt, json_text(projection_receipt(bake, surface)?)?)?
+    fact = seal_rust(
+        store, bake.key, bake.name, bake.key, [], stage, [artifact, receipt], [closure], facet.project, [callee.artifact],
+    )?
+    _ = view_directory(store, fact, directory)?
+    return Ok(None)
+
+
+def compile_projection(
+    bake: CallerBake, source: Path, artifact: Path, callee: NativeCrate, search: list[str], request: RustBuild,
+    toolchain: Toolchain,
+) -> Result[None, str]:
+    """Use the ordinary native Rust invocation and keep the generated crate's name distinct from its callee."""
+    mut arguments = [
+        source.0, "--crate-name", "incan_caller", "--crate-type", "rlib", "--edition", "2024",
+        "--extern", f"{callee.name}={callee.path}", "--sysroot", toolchain.sysroot,
+        "-C", unit_metadata(bake.key), "-o", artifact.0,
+    ]
+    for path in search:
+        arguments.extend(["-L", f"dependency={path}"])
+    arguments.extend(rust_arguments(bake.profile))
+    arguments.extend(rustc_target_arguments(bake.host))
+    arguments.extend(remap_arguments(source.parent().0, [], Path(request.rustc).parent().parent().0)?)
+    environment = {"CARGO_MANIFEST_DIR": source.parent().0}
+    return invoke_rustc(request.rustc, arguments, environment, false, bake.name)
+
+
+def artifact_name(bake: CallerBake) -> str:
+    """Name an rlib that can coexist with the callee and every other caller facet in the same rustc process."""
+    return "libincan_caller-" + bake.key + ".rlib"
+
+
+def projection_receipt(bake: CallerBake, surface: JsonValue) -> Result[JsonValue, str]:
+    """Name the carrier, its exact producer input, the checked source map, and compiler and target compatibility."""
+    return Ok(JsonValue.object({
+        "schema": JsonValue.string(CALLER_RECEIPT_SCHEMA),
+        "abi": JsonValue.string(CALLER_ABI),
+        "package": json_result(surface.require("package"))?,
+        "version": json_result(surface.require("version"))?,
+        "compiler": json_result(surface.require("compiler"))?,
+        "manifest_format": json_result(surface.require("manifest_format"))?,
+        "target": JsonValue.string(bake.target),
+        "profile": JsonValue.string(bake.profile),
+        "caller_facet": JsonValue.string(bake.facet),
+        "caller_unit": JsonValue.string(bake.key),
+        "callee_unit": JsonValue.string(bake.callee_identity),
+        "callee_payload": JsonValue.string(bake.callee_payload),
+        "items": JsonValue.array([JsonValue.string(item) for item in bake.items]),
+        "source_map": json_result(surface.require("source_map"))?,
+    }))
+
+
+def projection_refusal(facet: LocalFacet, sites: JsonValue, items: list[str], reason: str) -> str:
+    """Describe the selected callee and its callers in the terms of their authored Loaves and items."""
+    locations = [required_text(sites, item).unwrap_or(item) for item in items]
+    return (
+        f"Loaf {facet.package}, {facet.domain.value()} caller facet for {", ".join(items)} " +
+        f"requested by {"; ".join(locations)}: {reason.strip()}. " +
+        "Use a public Incan export with a Rust-representable signature and bake the Loaves together."
+    )

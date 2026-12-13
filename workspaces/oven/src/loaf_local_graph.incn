@@ -429,6 +429,8 @@ pub model LocalFacet:
     pub package: str = ""
     pub version: str = ""
     pub purpose: ActivationPurpose = ActivationPurpose.Normal
+    # Rust aliases that consume the checked Incan caller extension of their selected local provider.
+    pub caller_aliases: list[str] = []
 
     pub def key(self) -> str:
         """Identify the package, compilation domain, and environment that supplied its direct edges."""
