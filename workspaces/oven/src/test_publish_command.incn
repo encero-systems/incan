@@ -1,0 +1,28 @@
+"""Installed CLI checks for the local publication commands."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from closure_fixture import installed_oven
+from scratch import scratch_directory
+
+
+pub def test_yank_refuses_invalid_scope_version_and_reason() -> Result[None, str]:
+    """Malformed yank requests exit with a diagnostic and emit no request."""
+    oven = installed_oven()?
+    scratch = scratch_directory()?
+    for operands, diagnostic in [
+        (["widgets", "1.0.0", "--reason", "withdrawn"], "publication needs a scoped project name"),
+        (["crates-io/widgets", "1.0.0", "--reason", "withdrawn"], "an adoption scope does not accept"),
+        (["acme/widgets", "1.0", "--reason", "withdrawn"], "version needs major.minor.patch"),
+        (["acme/widgets", "1.0.0"], "give NAME VERSION --reason TEXT"),
+        (["acme/widgets", "1.0.0", "--reason", "   "], "give NAME VERSION --reason TEXT"),
+    ]:
+        mut command = Command.new(oven.0)
+        command.arg("yank").args(operands).current_dir(scratch.path().0)
+        result = command.output().map_err((error) => str(error))?
+        stdout = str(from_utf8(result.stdout).map_err((error) => str(error))?)
+        stderr = str(from_utf8(result.stderr).map_err((error) => str(error))?)
+        assert result.status.code().unwrap_or(-1) == 2, stderr
+        assert stdout == "", "a refused yank emitted a request"
+        assert diagnostic in stderr, stderr
+    return Ok(None)
