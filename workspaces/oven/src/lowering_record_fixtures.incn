@@ -51,15 +51,17 @@ pub def debug_probe_archive(app: Path) -> Result[bytes, str]:
     return read_bytes(archives[0])
 
 
-pub def metadata_native_starts(trace: Path, source: Path, require_source_check: bool) -> Result[list[str], str]:
-    """Name native work for one ordinary metadata command, including one that restores its checked result."""
+pub def metadata_native_starts(
+    trace: Path, source: Path, require_source_check: bool, command: str = "tools", include_checks: bool = false,
+) -> Result[list[str], str]:
+    """Name native work for an ordinary command, including one that restores its checked result."""
     physical = io_result(source.resolve())?
-    mut tools = false
+    mut started = false
     mut checked = false
     mut native: list[str] = []
     for record in engine_trace_records(trace)?:
-        if json_text_is(record, "operation", "cli_start") and json_text_is(record, "key", "tools"):
-            tools = true
+        if json_text_is(record, "operation", "cli_start") and json_text_is(record, "key", command):
+            started = true
         if json_text_is(record, "operation", "vocab_runtime"):
             native.append("vocab_runtime")
         if rust_facts_extraction(record)?:
@@ -70,10 +72,13 @@ pub def metadata_native_starts(trace: Path, source: Path, require_source_check: 
         if function.endswith("::checked_modules"):
             if let Some(fields) = record.get("fields"):
                 checked = checked or json_text_is(fields, "input", physical.0)
-        if (function.endswith("::compile_unit") or "::native_compile" in function or function.endswith("::run_linker")):
+        if (
+            function.endswith("::compile_unit") or "::native_compile" in function or function.endswith("::run_linker")
+            or (include_checks and function.endswith("::check_pipeline"))
+        ):
             native.append(function)
-    if not tools or (require_source_check and not checked):
-        return Err(f"metadata trace did not reach the ordinary command and its required source check: {native}")
+    if not started or (require_source_check and not checked):
+        return Err(f"trace did not reach {command} and its required source check: {native}")
     return Ok(native)
 
 

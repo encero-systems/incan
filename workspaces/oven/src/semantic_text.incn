@@ -34,6 +34,9 @@ class SemanticScanner:
     """A single-pass scanner over one source slice; its state never outlives the slice."""
 
     retain_text: bool = true
+    retain_statement_positions: bool = false
+    physical_line: int = 0
+    statement_start: int = 0
     mode: ScanMode = ScanMode.Code
     quote: str = ""
     triple: bool = false
@@ -49,12 +52,18 @@ class SemanticScanner:
     only_strings: bool = true
     continued: bool = false
     pub lines: list[LogicalLine] = []
+    pub statement_positions: list[tuple[int, int]] = []
     pub layout: str = ""
 
     @staticmethod
     pub def for_boundaries() -> SemanticScanner:
         """Scan statement boundaries without collecting normalized text."""
         return SemanticScanner(retain_text=false)
+
+    @staticmethod
+    pub def for_positioned_documentation() -> SemanticScanner:
+        """Track the original lines occupied by each logical statement."""
+        return SemanticScanner(retain_statement_positions=true)
 
     pub def after_line(mut self, line: str) -> bool:
         """Read one physical line and report whether its statement continues past it."""
@@ -100,6 +109,8 @@ class SemanticScanner:
             ScanMode.Opening => self.open_string(character)
             ScanMode.Text => self.string(character)
             ScanMode.Code => self.code(character)
+        if self.retain_statement_positions and character == "\n":
+            self.physical_line += 1
 
     def code(mut self, character: str) -> None:
         """Keep code, hold whitespace until more code follows on the line, and end lines outside brackets."""
@@ -177,6 +188,8 @@ class SemanticScanner:
         if not self.has_content:
             self.indentation = self.pending
             self.has_content = true
+            if self.retain_statement_positions:
+                self.statement_start = self.physical_line
         if self.retain_text:
             self.line += self.pending + character
             self.layout += self.pending + character
@@ -196,6 +209,8 @@ class SemanticScanner:
             return
         if self.retain_text and self.has_content:
             self.lines.append(LogicalLine(text=self.line, indentation=self.indentation, only_strings=self.only_strings))
+            if self.retain_statement_positions:
+                self.statement_positions.append((self.statement_start, self.physical_line))
         self.line = ""
         self.indentation = ""
         self.line_output = false
@@ -278,6 +293,21 @@ pub def positioned_source(source: str, retain_comments: bool = false) -> tuple[s
     while text.endswith("\n"):
         text = text[:len(text) - 1]
     return (text, comments)
+
+
+pub def positioned_documentation_free(source: str) -> str:
+    """Keep code in its original lines and columns while leaving out standalone documentation statements."""
+    mut scanner = SemanticScanner.for_positioned_documentation()
+    scanner.scan(source)
+    mut layout = scanner.layout.split("\n")
+    for index in range(len(scanner.lines)):
+        if scanner.lines[index].only_strings and documents(scanner.lines, index):
+            first, last = scanner.statement_positions[index]
+            for line in range(first, last + 1):
+                layout[line] = ""
+    while len(layout) > 0 and layout[len(layout) - 1] == "":
+        _ = layout.pop()
+    return "\n".join(layout)
 
 
 pub def source_comments(source: str) -> str:
