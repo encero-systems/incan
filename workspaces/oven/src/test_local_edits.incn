@@ -706,7 +706,7 @@ def run(
     mut command = Command.new(program)
     _ = command.args(arguments).current_dir(directory.0).env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
     if let Some(path) = trace:
-        _ = command.env("INCAN_TRACE_DIR", path.0)
+        _ = command.env("INCAN_ENGINE_TRACE", path.0)
     outcome = command.output().map_err((error) => str(error))?
     printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
     errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
