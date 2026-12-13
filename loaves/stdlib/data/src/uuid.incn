@@ -4,7 +4,6 @@ UUID parsing, formatting, inspection, and generation helpers.
 `UUID` stores the 128-bit value directly and exposes the common text, byte, integer, namespace, version, and variant operations expected from a UUID module. Generators cover RFC 9562 versions 1, 3, 4, 5, 6, 7, and 8.
 """
 
-from rust::rand import Rng, thread_rng
 from rust::incan_std_primitives::errors import raise_value_error
 from rust::std::string import String as RustString
 pub from std.collections import OrdinalKey, OrdinalMapError
@@ -13,7 +12,7 @@ from crate.datetime.runtime import _read_system_clock
 pub from std.hash import md5 as hash_md5, sha1 as hash_sha1
 pub from std.io import BytesIO, Endian, IoError
 from std.io import _BytesIO
-from std.runtime import CapabilityDenied, host
+from std.runtime import CapabilityDenied, random_bytes
 pub from std.traits.error import Error
 from crate.uuid._bytes import (
     _hex_value,
@@ -562,10 +561,11 @@ def _time_uuid(version: int) -> Result[UUID, Union[UuidError, CapabilityDenied]]
     Returns:
         A v1 or v6 UUID with random clock sequence and node fields.
     """
-    instant = _read_system_clock().map_err(_uuid_clock_refusal)?
+    instant = _read_system_clock().map_err(_uuid_authority_refusal)?
     timestamp = _gregorian_100ns(instant.unix_nanoseconds())
-    clock_seq = _random_int(0, 16384)?
-    node = _random_node_bytes()?
+    fields = random_bytes(8).map_err(_uuid_authority_refusal)?
+    clock_seq = ((int(fields[0]) << 8) | int(fields[1])) & 16383
+    node = _node_bytes_with_multicast(fields[2:]).map_err(_uuid_construction_failure)?
 
     match version:
         1 => return _v1_from_fields(timestamp, clock_seq, node).map_err(_uuid_construction_failure)
@@ -633,9 +633,9 @@ def _unix_time_uuid() -> Result[UUID, Union[UuidError, CapabilityDenied]]:
     Returns:
         A UUIDv7 value.
     """
-    instant = _read_system_clock().map_err(_uuid_clock_refusal)?
+    instant = _read_system_clock().map_err(_uuid_authority_refusal)?
     timestamp_ms = instant.unix_nanoseconds() // 1000000
-    random = _random_bytes(10)?
+    random = random_bytes(10).map_err(_uuid_authority_refusal)?
     return _v7_from_fields(timestamp_ms, random).map_err(_uuid_construction_failure)
 
 
@@ -669,7 +669,7 @@ def _v4_from_random() -> Result[UUID, Union[UuidError, CapabilityDenied]]:
     Returns:
         A UUIDv4 value with version and variant bits applied.
     """
-    raw = _random_bytes(16)?
+    raw = random_bytes(16).map_err(_uuid_authority_refusal)?
     return _uuid_from_versioned_bytes(raw, 4, "v4").map_err(_uuid_construction_failure)
 
 
@@ -764,52 +764,6 @@ def _gregorian_100ns(unix_nanos: int) -> u128:
     return value
 
 
-@provider_operation(host.random)
-def _random_int(low: int, high: int) -> Result[int, Union[UuidError, CapabilityDenied]]:
-    """
-    Return a random integer in a half-open range.
-
-    Args:
-        low: Inclusive lower bound.
-        high: Exclusive upper bound.
-
-    Returns:
-        A random integer where `low <= value < high`.
-    """
-    mut rng = thread_rng()
-    return Ok(rng.gen_range(low..high))
-
-
-@provider_operation(host.random)
-def _random_bytes(count: int) -> Result[bytes, Union[UuidError, CapabilityDenied]]:
-    """
-    Return random bytes for UUID generation.
-
-    Args:
-        count: Number of bytes to generate.
-
-    Returns:
-        A byte buffer of length `count`.
-    """
-    mut rng = thread_rng()
-    writer = _uuid_writer("random")
-    for _ in range(count):
-        value: u8 = rng.gen_range(0..256).wrapping_resize()
-        writer.u8(value).map_err(_uuid_construction_failure)?
-    return Ok(writer.raw())
-
-
-def _random_node_bytes() -> Result[bytes, Union[UuidError, CapabilityDenied]]:
-    """
-    Generate a random UUIDv1/v6 node field.
-
-    Returns:
-        Six node bytes with the multicast bit set.
-    """
-    raw = _random_bytes(6)?
-    return _node_bytes_with_multicast(raw).map_err(_uuid_construction_failure)
-
-
 def _node_bytes_with_multicast(raw: bytes) -> Result[bytes, UuidError]:
     """Set the multicast bit on the first byte of a generated six-byte node field."""
     writer = _uuid_writer("node")
@@ -827,8 +781,8 @@ def _uuid_construction_failure(error: UuidError) -> Union[UuidError, CapabilityD
     return error
 
 
-def _uuid_clock_refusal(error: CapabilityDenied) -> Union[UuidError, CapabilityDenied]:
-    """Preserve a clock refusal in the generator's error type."""
+def _uuid_authority_refusal(error: CapabilityDenied) -> Union[UuidError, CapabilityDenied]:
+    """Preserve a time or entropy refusal in the generator's error type."""
     return error
 
 
