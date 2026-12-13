@@ -17,6 +17,7 @@ pub mod locking;
 pub mod mapping;
 pub mod num;
 mod positions;
+pub mod receipts;
 pub mod reflection;
 pub mod strings;
 pub mod sync;
