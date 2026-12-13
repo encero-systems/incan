@@ -381,7 +381,9 @@ impl TypeChecker {
                     ));
                 }
             }
-            AssertKind::IsPattern { value, pattern } => self.check_assert_is_pattern(value, pattern),
+            AssertKind::IsPattern { value, pattern } => {
+                return self.check_assert_is_pattern(value, pattern, assert_stmt.message.as_ref());
+            }
             AssertKind::Raises { call, error_type } => {
                 self.check_expr(call);
                 if let Type::Simple(name) = &error_type.node
@@ -395,7 +397,12 @@ impl TypeChecker {
             }
         }
 
-        if let Some(message) = &assert_stmt.message {
+        self.check_assert_message(assert_stmt.message.as_ref());
+    }
+
+    /// An assertion's optional failure payload must be text.
+    fn check_assert_message(&mut self, message: Option<&Spanned<Expr>>) {
+        if let Some(message) = message {
             let msg_ty = self.check_expr(message);
             if !self.types_compatible(&msg_ty, &ResolvedType::Str) {
                 self.errors.push(errors::type_mismatch(
@@ -407,9 +414,16 @@ impl TypeChecker {
         }
     }
 
-    /// Validate the restricted RFC 018 `assert value is Some/None/Ok/Err` pattern subset.
-    pub(super) fn check_assert_is_pattern(&mut self, scrutinee: &Spanned<Expr>, pattern: &Spanned<Pattern>) {
+    /// Validate the RFC 018 carrier assertion. The failure message sees the enclosing bindings before the
+    /// successful pattern introduces its payload.
+    fn check_assert_is_pattern(
+        &mut self,
+        scrutinee: &Spanned<Expr>,
+        pattern: &Spanned<Pattern>,
+        message: Option<&Spanned<Expr>>,
+    ) {
         let scrutinee_ty = self.check_expr(scrutinee);
+        self.check_assert_message(message);
         let Some(pattern) = Self::assert_is_pattern_from_pattern(pattern) else {
             self.errors.push(errors::expected_token_message(
                 "Expected assert `is` pattern Some(name), Some(_), None, Ok(name), Ok(_), Err(name), or Err(_)",
