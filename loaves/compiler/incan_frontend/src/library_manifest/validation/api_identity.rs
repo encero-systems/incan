@@ -302,7 +302,7 @@ pub(super) fn canonical_identity_matches_path(
     identity: &CanonicalIdentityExport,
     path: &[String],
 ) -> bool {
-    // `pub from crate.public_api import PublicVault as ExportedVault` writes the package root explicitly, so the
+    // `pub from loaf.public_api import PublicVault as ExportedVault` writes the package root explicitly, so the
     // projection path it records carries a leading `crate` segment. A public path is rooted at the package name and
     // never has one, so compare the module tail the two records actually share.
     let path = match path.split_first() {

@@ -236,11 +236,22 @@ impl<'a> Parser<'a> {
 
     /// Parse an Incan import path. A bare `loaf` is a module name, and a qualified `loaf` selects the source root.
     fn source_import_path(&mut self) -> Result<ImportPath, CompileError> {
-        let at_loaf_root = matches!(&self.peek().kind, TokenKind::Ident(name) if name == LOAF_IMPORT_ROOT)
-            && matches!(
-                self.peek_next().kind,
-                TokenKind::Punctuation(PunctuationId::Dot | PunctuationId::ColonColon)
-            );
+        let separated = matches!(
+            self.peek_next().kind,
+            TokenKind::Punctuation(PunctuationId::Dot | PunctuationId::ColonColon)
+        );
+        if self.check_keyword(KeywordId::Crate) {
+            let root = self.current_span();
+            let replacement = if separated {
+                self.advance();
+                self.advance();
+                self.module_path(true).ok().map(|path| path.segments.join("."))
+            } else {
+                None
+            };
+            return Err(errors::retired_source_import_root(root, replacement.as_deref()));
+        }
+        let at_loaf_root = separated && matches!(&self.peek().kind, TokenKind::Ident(name) if name == LOAF_IMPORT_ROOT);
         if at_loaf_root {
             self.advance();
             self.advance();
@@ -254,21 +265,12 @@ impl<'a> Parser<'a> {
     /// - Relative with super: `super::common`, `super::super::utils`
     /// - Absolute after a source-root prefix: `loaf.config`
     /// - Dotted paths: `db.models`, `api.handlers.auth`
-    fn module_path(&mut self, mut is_absolute: bool) -> Result<ImportPath, CompileError> {
+    fn module_path(&mut self, is_absolute: bool) -> Result<ImportPath, CompileError> {
         let mut parent_levels = 0;
         let mut segments = Vec::new();
 
         if !is_absolute {
             parent_levels = self.relative_import_dot_levels();
-        }
-
-        // Check for `crate` (absolute path)
-        if !is_absolute && parent_levels == 0 && self.match_keyword(KeywordId::Crate) {
-            is_absolute = true;
-            // Expect :: or . after crate
-            if !self.match_punct(PunctuationId::ColonColon) && !self.match_punct(PunctuationId::Dot) {
-                return Err(errors::import_path_expected_separator_after_crate(self.current_span()));
-            }
         }
 
         // Check for `super` (Rust-style parent navigation)
