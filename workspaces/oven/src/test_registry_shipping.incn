@@ -1,18 +1,28 @@
 """A packed toolchain ships the registry units its checkout's Loaves reach and leaves carried-forward units behind."""
 
+from rust::incan_loaf_names import artifact_stem
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
+from std.json import JsonValue
 from closure_fixture import LOAVES_PUB, installed_oven, items, text
 from closure_sources import LockedSource, SourceIndex, archive_digest, stage_sources
+from compiler_record_admission import (
+    CompilerRecordPin, SHIPPED_RECORDS, compiler_record_profile, convert, installed_records, shipped_pin,
+)
 from error_text import json_result
-from files import make_directory, parse_json, read, read_bytes, read_json, write
-from source_archive_codec import read_archive
+from files import json_text, make_directory, parse_json, read, read_bytes, read_json, write
+from pub::internal_models.compiler_export import decode_compiler_export
+from pub::incan_platform.store import lease
+from sealed_set import SetSpec, admit_with_spec, mapped_value, verify
+from source_archive_codec import TarEntry, read_archive
 from source_loaf import read_source_loaf
+from toolchain import load_toolchain, toolchain_file
+from toolchain_archive import archive as pack_archive, run_command
 from unix_source_mode import set_unix_source_mode
-from pub::incan_platform.error_text import io_result
+from pub::incan_platform.error_text import io_result, store_result
 from registry_shipping import enclosing_checkout, ships, ships_search, shipped_entries
 from registry_units import RegistryUnit
 from scratch import scratch_directory
@@ -71,7 +81,7 @@ pub def test_installed_publication_binds_source_native_payload_and_graph() -> Re
     scratch = scratch_directory()?
     project = scratch.path().joinpath("publisher")
     make_directory(project.joinpath("src"))?
-    write(project.joinpath("loaf.toml"), '[project]\nname = "acme/widgets"\nversion = "1.0.0"\n')?
+    write(project.joinpath("loaf.toml"), '[project]\nname = "incan/widgets"\nversion = "1.0.0"\n')?
     write(project.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 17\n")?
     write(project.joinpath("README.md"), "# Widgets\n")?
     write(project.joinpath("LICENSE"), "Test data\n")?
@@ -81,10 +91,10 @@ pub def test_installed_publication_binds_source_native_payload_and_graph() -> Re
     report = run_publication(oven, project, ["publish", "--output", output.0])?
     assert "attestation" in report
     plan = parse_json(run_publication(oven, project, ["plan"])?)?
-    assert text(plan, "package")? == "acme/widgets"
+    assert text(plan, "package")? == "incan/widgets"
     assert text(plan, "profile")? == "release"
     receipt = read_json(output.joinpath("publication.json"))?
-    assert text(receipt, "package")? == "acme/widgets"
+    assert text(receipt, "package")? == "incan/widgets"
     assert text(receipt, "status")? == "awaiting-publisher-attestation"
     digest = text(json_result(receipt.require("source"))?, "digest")?
     source = read_source_loaf(output.joinpath("source.tar"), digest)?
@@ -106,31 +116,106 @@ pub def test_installed_publication_binds_source_native_payload_and_graph() -> Re
     entries = read_archive(archive)?
     assert len([entry for entry in entries if entry.path.endswith(".incngraph")]) == 1
     assert len([entry for entry in entries if entry.path.endswith(".incnlib")]) == 1
+    compiler = text(read_json(toolchain_file()?)?, "source_sha")?
+    assert len(compiler) == 40
     for entry in entries:
         if entry.path == "artifact.json":
             asset = parse_json(str(from_utf8(entry.data).map_err((error) => str(error))?))?
+            assert text(asset, "incan")? == f"incan@{compiler}"
             assert text(asset, "source_digest")? == digest
             assert text(asset, "unit")? == unit_identity
             assert text(asset, "lock")? == text(plan, "lock")?
             assert text(asset, "payload_digest")? == text(assets[0], "payload")?
         if entry.path == "payload":
             assert "sha256:" + hexlify(sha256.digest(entry.data)) == text(assets[0], "payload")?
-    return admit_authored_source(scratch.path(), project, output, digest)
+    admit_authored_source(scratch.path(), project, output, digest)?
+    asset_digest = text(assets[0], "digest")?
+    payload_digest = text(assets[0], "payload")?
+    println(f"registry fixture: incan/widgets 1.0.0, source {digest}, unit {unit_identity}")
+    println(f"registry asset: {asset_digest}, payload {payload_digest}")
+    return prove_record_admission(scratch.path(), entries)
+
+
+def prove_record_admission(root: Path, entries: list[TarEntry]) -> Result[None, str]:
+    """
+    Admit one published compiler record set by local export and through the bundle's frozen root.
+
+    1. Export the exact compiler records from the original publication and retain its producer receipt digest.
+    2. Admit the sealed transport into an empty Bakery and open every named revision there.
+    3. Admit the same transport through a bundle and compare its pins, membership and receipt.
+    """
+    # 1. The ordinary driver verifies the record-content receipt of the original bake before it exports any roster.
+    toolchain = load_toolchain()?
+    stage = root.joinpath("bundle-stage")
+    baked = root.joinpath("baked/loaves/widgets/release")
+    stage_baked_artifacts(baked, entries)?
+    exported = stage.joinpath(SHIPPED_RECORDS)
+    run_command(toolchain.driver, ["--compiler-records", baked.0, exported.0, "--crumb-index"])?
+    members = decode_compiler_export(read_bytes(exported.joinpath("index.crumb"))?)?
+    package = artifact_stem("incan/widgets")
+    expected_prefix = f"loaf/release/{package}/"
+    assert len([member for member in members if member.key.startswith(expected_prefix)]) > 0, "scoped records missing"
+    roster = [f"{member.key}\t{member.revision}" for member in members]
+    producer_receipt = hexlify(sha256.digest("\n".join(roster).encode("utf-8")))
+    sealed = convert(toolchain.driver, stage, stage, portable=true)?
+
+    # 2. Select every exact revision from the imported Bakery, not from its staged transport.
+    transport = stage.joinpath(sealed.root)
+    profile = compiler_record_profile()
+    view, local = store_result(admit_with_spec(root.joinpath("local-bakery"), transport, sealed.digest, profile))?
+    assert local.receipt == producer_receipt, "local admission changed the producer receipt"
+    assert [f"{record.key}\t{record.revision}" for record in local.records] == roster
+    held = store_result(lease(view))?
+    for index, record in enumerate(local.records):
+        _ = store_result(mapped_value(view, local, record, members[index].revision))?
+
+    # 3. Bundle admission uses the installed-toolchain pin and verifies the frozen record set in place.
+    bundled = bundled_record_spec(toolchain.driver, root, stage, sealed)?
+    assert bundled.receipt == producer_receipt, "bundle admission changed the producer receipt"
+    assert [f"{record.key}\t{record.revision}" for record in bundled.records] == roster
+    println(f"compiler record parity: {len(roster)} records, set {sealed.digest}, producer receipt {producer_receipt}")
+    return Ok(None)
+
+
+def stage_baked_artifacts(directory: Path, entries: list[TarEntry]) -> Result[None, str]:
+    """Provide one baked Loaf's portable members to the compiler's ordinary record export."""
+    for entry in entries:
+        if entry.path.startswith("artifacts/"):
+            path = directory.joinpath(entry.path[len("artifacts/"):])
+            make_directory(path.parent())?
+            io_result(path.write_bytes(entry.data))?
+    return Ok(None)
+
+
+def bundled_record_spec(driver: str, root: Path, stage: Path, pin: CompilerRecordPin) -> Result[SetSpec, str]:
+    """Reopen the frozen set through the same archive and compiler-record pin as bundle installation."""
+    description = JsonValue.object({"compiler_records": pin.to_json()})
+    write(stage.joinpath("toolchain.json"), json_text(description)?)?
+    bundle = root.joinpath("toolchain.tar")
+    pack_archive(stage, bundle)?
+    installation = root.joinpath("bundle-installation")
+    make_directory(installation)?
+    run_command("tar", ["-xf", bundle.0, "-C", installation.0])?
+    selected = shipped_pin(read_json(installation.joinpath("toolchain.json"))?)?
+    admitted = installed_records(driver, installation, selected)?
+    assert admitted.digest == pin.digest and admitted.root == pin.root
+    assert admitted.directory == pin.directory, "bundle admission selected a different selector"
+    return store_result(verify(installation.joinpath(admitted.root), admitted.digest, compiler_record_profile()))
 
 
 def admit_authored_source(root: Path, project: Path, output: Path, digest: str) -> Result[None, str]:
     """Stage an authored archive through the existing operator path and refuse an unrelated issued manifest."""
     mirror = root.joinpath("mirror")
     blob = mirror.joinpath(f"blobs/sha256/{digest[7:]}.tar")
-    manifest = mirror.joinpath("acme/widgets/1.0.0/loaf.toml")
-    index = mirror.joinpath("index/acme/widgets")
+    manifest = mirror.joinpath("incan/widgets/1.0.0/loaf.toml")
+    index = mirror.joinpath("index/incan/widgets")
     for directory in [blob.parent(), manifest.parent(), index.parent()]:
         make_directory(directory)?
     io_result(blob.write_bytes(read_bytes(output.joinpath("source.tar"))?))?
     write(manifest, read(project.joinpath("loaf.toml"))?)?
-    prefix = '{"name":"acme/widgets","vers":"1.0.0","publisher":"fixture","manifest":"acme/widgets/1.0.0/loaf.toml"'
+    prefix = '{"name":"incan/widgets","vers":"1.0.0","publisher":"fixture","manifest":"incan/widgets/1.0.0/loaf.toml"'
     write(index, prefix + ',"cksum":"' + digest + '"}\n')?
-    source = LockedSource(loaf="acme/widgets", version="1.0.0", issuer=LOAVES_PUB, revision=1, checksum=digest)
+    source = LockedSource(loaf="incan/widgets", version="1.0.0", issuer=LOAVES_PUB, revision=1, checksum=digest)
     selection = {source.key(): source}
     authority = SourceIndex(issuer=LOAVES_PUB, root=mirror)
     clean = root.joinpath("staged")

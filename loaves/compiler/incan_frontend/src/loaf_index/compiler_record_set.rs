@@ -36,7 +36,7 @@ mod inventory;
 mod runtime_bindings;
 #[cfg(test)]
 mod thread_selection;
-use crate::library_manifest::compiler_records::REACHABLE_DECLARATION_ORDINAL;
+use crate::library_manifest::compiler_records::{REACHABLE_DECLARATION_ORDINAL, sealed_record_package};
 use crate::library_manifest::fact_set::PublishedFactSet;
 use declaration_records::NAMED_FAMILIES;
 pub(super) use declaration_records::{names_record, read_declaration, read_scoped};
@@ -262,8 +262,9 @@ pub(super) fn range_value<T: DeserializeOwned>(
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| unreadable(dir, name, "Loaf profile is not UTF-8".into()))?;
-    let key = format!("loaf/{profile}/{name}/{}", record_key(family, member));
-    let prefix = format!("loaf/{profile}/{name}/{family}/");
+    let package = sealed_record_package(name);
+    let key = format!("loaf/{profile}/{package}/{}", record_key(family, member));
+    let prefix = format!("loaf/{profile}/{package}/{family}/");
     let hash = format!("{:x}", Sha256::digest(member.as_bytes()));
     let rows = set
         .members(&prefix, Some(&hash), 0)
@@ -370,7 +371,8 @@ fn read_surface_in(
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
-    let prefix = format!("loaf/{profile}/{name}/");
+    let package = sealed_record_package(name);
+    let prefix = format!("loaf/{profile}/{package}/");
     if let Some(found) = set.surfaces.lock().unwrap_or_else(PoisonError::into_inner).get(&prefix) {
         return Ok(Some(found.clone()));
     }
@@ -523,7 +525,8 @@ fn read_group(
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
-    let prefix = format!("loaf/{profile}/{name}/");
+    let package = sealed_record_package(name);
+    let prefix = format!("loaf/{profile}/{package}/");
     if let Some(group) = set.admitted(&prefix, projection) {
         tracing::trace!(target: "incan::invocation", phase = "reuse", loaf = name);
         return Ok(Some(group));
@@ -940,7 +943,8 @@ pub(super) fn read_vocabulary(dir: &Path, name: &str) -> Result<Option<(Arc<Voca
         .file_name()
         .and_then(|part| part.to_str())
         .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
-    let prefix = format!("loaf/{profile}/{name}/vocabulary/");
+    let package = sealed_record_package(name);
+    let prefix = format!("loaf/{profile}/{package}/vocabulary/");
     if let Some(found) = set
         .vocabularies
         .lock()

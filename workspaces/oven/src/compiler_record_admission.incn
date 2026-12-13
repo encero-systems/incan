@@ -63,7 +63,6 @@ pub def convert(
     source = temporary.path().joinpath("source")
     mut source_records = begin(store_result(snapshot(source))?)
     mut records: list[Record] = []
-    mut receipt: list[str] = []
     for member in members:
         key = member.key
         revision = member.revision
@@ -73,14 +72,13 @@ pub def convert(
             return Err(f"compiler record `{key}` differs from revision {revision}")
         stage_put(source_records, key, value)
         records.append(Record(key=key, revision=revision, payloads=[], references=[]))
-        receipt.append(f"{key}\t{revision}")
     view = store_result(commit(source_records))?
     profile = compiler_record_profile()
     spec = SetSpec(
         profile=profile,
         origin=COMPILER_RECORD_ORIGIN,
         producer=file_digest(Path(driver))?,
-        receipt=hexlify(sha256.digest("\n".join(receipt).encode("utf-8"))),
+        receipt=compiler_record_receipt(records)?,
         records=records,
         namespaces=[],
         dependencies=[],
@@ -96,6 +94,18 @@ pub def convert(
     return Ok(CompilerRecordPin(root=relative, digest=digest, directory=top))
 
 
+def compiler_record_receipt(records: list[Record]) -> Result[str, str]:
+    """Digest the ordered key and revision roster exported by the compiler."""
+    mut digest = sha256.new()
+    for index, record in enumerate(records):
+        if "\t" in record.key or "\n" in record.key:
+            return Err("compiler record key contains a receipt separator")
+        if index > 0:
+            digest.update(b"\n")
+        digest.update(f"{record.key}\t{record.revision}".encode("utf-8"))
+    return Ok(hexlify(digest.finalize_bytes()))
+
+
 def read_export(directory: Path) -> Result[list[CompilerExportMember], str]:
     """The declared typed index is authoritative. A predecessor index must name the same canonical object paths."""
     index_path = directory.joinpath("index.crumb")
@@ -104,20 +114,18 @@ def read_export(directory: Path) -> Result[list[CompilerExportMember], str]:
     index = read_json(directory.joinpath("index.json"))?
     if required_text(index, "schema")? != EXPORT_SCHEMA:
         return Err("candidate compiler returned an unsupported record export")
-    mut members: list[CompilerExportMember] = []
-    mut seen: set[str] = set()
+    mut members: Dict[str, CompilerExportMember] = {}
     for item in required_items(index, "records")?:
         key = required_text(item, "key")?
         revision = required_text(item, "revision")?
         object = required_text(item, "object")?
-        if key == "" or key in seen or len(revision) != 64 or object != f"objects/{revision}":
+        if key == "" or key in members or len(revision) != 64 or object != f"objects/{revision}":
             return Err(f"invalid legacy compiler record export membership {key} in {directory.0}")
         for digit in revision:
             if digit not in "0123456789abcdef":
                 return Err(f"invalid legacy compiler record export revision {revision} for {key}")
-        members.append(CompilerExportMember(key=key, revision=revision))
-        seen.add(key)
-    return Ok(members)
+        members[key] = CompilerExportMember(key=key, revision=revision)
+    return Ok([members[key] for key in sorted([key for key in members.keys()])])
 
 
 def publish_directory(transport: Path, digest: str, records: list[Record], portable: bool) -> Result[str, str]:
@@ -174,6 +182,8 @@ pub def installed_records(
                     AdmissionLimits(working_bytes=COMPILER_RECORD_WORK_BYTES),
                 ),
             )?
+            if spec.receipt != compiler_record_receipt(spec.records)?:
+                return Err("compiler record receipt differs from the verified membership")
             if pin.directory != "":
                 validate_directory(transport, pin, spec)?
             return Ok(pin)

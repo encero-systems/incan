@@ -9,7 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::api_metadata::ApiDeclaration;
-use crate::library_manifest::compiler_records::scoped_record_address;
+use crate::library_manifest::compiler_records::{scoped_record_address, sealed_record_package};
 
 use super::{
     LoafIndexError, RecordSet, installed, read_summary, record_failure, unreadable, validate_payload_directory,
@@ -41,8 +41,9 @@ pub(in crate::loaf_index) fn read_scoped(
         .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
     let kind = declaration.kind.name();
     let leaf = scoped_record_address(declaration);
-    let key = format!("loaf/{profile}/{name}/{leaf}");
-    let prefix = format!("loaf/{profile}/{name}/{kind}/");
+    let package = sealed_record_package(name);
+    let key = format!("loaf/{profile}/{package}/{leaf}");
+    let prefix = format!("loaf/{profile}/{package}/{kind}/");
     let hash = format!("{:x}", Sha256::digest(declaration.identity.as_bytes()));
     let fail = |reason| unreadable(dir, name, record_failure(&key, reason));
     let rows = set.members(&prefix, Some(&hash), 0).map_err(&fail)?;
@@ -103,7 +104,8 @@ pub(super) fn read_declaration_in(
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
-    let prefix = format!("loaf/{profile}/{name}/{family}/");
+    let package = sealed_record_package(name);
+    let prefix = format!("loaf/{profile}/{package}/{family}/");
     let hash = format!("{:x}", Sha256::digest(declaration.as_bytes()));
     let mut entries = set
         .members(&prefix, Some(&hash), 0)
@@ -174,7 +176,8 @@ pub(in crate::loaf_index) fn names_record(
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
-    let group = format!("loaf/{profile}/{name}/");
+    let package = sealed_record_package(name);
+    let group = format!("loaf/{profile}/{package}/");
     if record.is_none() {
         let present = set
             .present_named_families

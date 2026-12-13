@@ -1,5 +1,6 @@
 """Installation admits the compiler records a toolchain ships, without running a compiler or copying them (RFC 179)."""
 
+from rust::incan_loaf_names import artifact_stem
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import file_digest, sha256
@@ -12,8 +13,9 @@ from pub::incan_platform.store import begin, commit, stage_put
 from sealed_set import Record, SetSpec, export_set, verify
 from store_path_conversion import snapshot
 from pub::incan_worker_host.record_directory import directory_member_key, read_directory
-from error_text import hash_result
-from files import json_text
+from error_text import hash_result, json_result
+from files import json_text, read_json
+from json_fields import required_items
 from pub::incan_platform.error_text import io_result, store_result
 
 
@@ -99,7 +101,7 @@ pub def test_a_shipped_sealed_set_installs_without_converting_or_copying() -> Re
 
 
 pub def test_paged_compiler_admission_checks_origin_producer_and_content_revision_before_publication() -> Result[None, str]:
-    """A general transport can be sound while its origin, producer or value identity differs from the compiler contract."""
+    """A pinned transport still has to match the compiler's origin, producer, revisions and receipt."""
     scratch = scratch_directory()?
     installation = scratch.path().joinpath("installed")
     driver = ship_one_record(installation)?
@@ -111,21 +113,25 @@ pub def test_paged_compiler_admission_checks_origin_producer_and_content_revisio
     mut staged = begin(store_result(snapshot(scratch.path().joinpath("source")))?)
     stage_put(staged, key, value)
     source = store_result(commit(staged))?
-    for field in ["origin", "producer", "revision"]:
+    for field in ["origin", "producer", "revision", "receipt"]:
         mut origin = "installed-toolchain"
         mut producer = expected_producer.clone()
         mut revision = actual.clone()
         mut reason = "sealed record revision differs from its value digest"
+        mut receipt = hexlify(sha256.digest(f"{key}\t{actual}".encode("utf-8")))
         if field == "origin":
             origin = "different origin"
             reason = "sealed record origin differs from the selected origin"
         elif field == "producer":
             producer = other
             reason = "sealed record producer differs from the selected producer"
-        else:
+        elif field == "revision":
             revision = other
+        else:
+            reason = "compiler record receipt differs from the verified membership"
+            receipt = other
         spec = SetSpec(
-            profile=compiler_record_profile(), origin=origin, producer=producer, receipt="fixture",
+            profile=compiler_record_profile(), origin=origin, producer=producer, receipt=receipt,
             records=[Record(key=key, revision=revision, payloads=[], references=[])], namespaces=[], dependencies=[],
         )
         transport = installation.joinpath(field)
@@ -144,13 +150,16 @@ pub def test_paged_compiler_admission_checks_origin_producer_and_content_revisio
 
 
 pub def test_one_directory_proof_checks_only_the_pages_selected_by_the_facet() -> Result[None, str]:
-    """A real multi-page index proves one named record while leaving unrelated pages unopened."""
+    """A scoped Loaf's index proves one named record while skipping other pages and its bare-name neighbor."""
     scratch = scratch_directory()?
     directory = scratch.path().joinpath("directory")
     seal = hexlify(sha256.digest(directory.0.encode("utf-8")))
     mut staged = begin(store_result(snapshot(directory))?)
     stage_put(staged, "@" + seal, b"")
-    group = "loaf/debug/probe/metadata/"
+    package_stem = artifact_stem("acme/metadata")
+    group = f"loaf/debug/{package_stem}/metadata/"
+    bare = f"loaf/debug/acme/metadata/00000000/{seal}"
+    stage_put(staged, directory_member_key(seal, bare, seal)?, b"")
     mut chosen = ""
     for ordinal in range(320):
         digest = hexlify(sha256.digest(str(ordinal).encode("utf-8")))
@@ -158,19 +167,22 @@ pub def test_one_directory_proof_checks_only_the_pages_selected_by_the_facet() -
         stage_put(staged, directory_member_key(seal, key, digest)?, b"")
         if ordinal == 100:
             chosen = digest
-    scoped = "loaf/debug/std/primitives/metadata/"
-    scoped_key = scoped + "00000007/" + chosen
-    stage_put(staged, directory_member_key(seal, scoped_key, chosen)?, b"")
+    standard_group = "loaf/debug/std/primitives/metadata/"
+    standard_key = standard_group + "00000007/" + chosen
+    stage_put(staged, directory_member_key(seal, standard_key, chosen)?, b"")
     root = store_result(commit(staged))?.index
     one = read_directory(directory.0, root, seal, group + chosen + "/", 1)?
     assert len(one.members) == 1 and one.members[0].revision == chosen
+    assert one.members[0].key == group + "00000000/" + chosen
     assert one.checked_bytes > 0, "a fresh root must authenticate the pages on its first selection"
     rest = read_directory(directory.0, root, seal, group, 0)?
     assert len(rest.members) == 320
     assert rest.checked_bytes > one.checked_bytes, "the unrelated remaining pages carry more bytes than the selected path"
-    selected = read_directory(directory.0, root, seal, scoped + chosen + "/", 1)?
-    assert len(selected.members) == 1 and selected.members[0].key == scoped_key
+    selected = read_directory(directory.0, root, seal, standard_group + chosen + "/", 1)?
+    assert len(selected.members) == 1 and selected.members[0].key == standard_key
     assert selected.members[0].revision == chosen
+    neighbor = read_directory(directory.0, root, seal, "loaf/debug/acme/", 0)?
+    assert len(neighbor.members) == 1 and neighbor.members[0].key == bare
     return Ok(None)
 
 
@@ -181,11 +193,13 @@ pub def test_typed_and_predecessor_compiler_indexes_seal_the_identical_membershi
     current = scratch.path().joinpath("current")
     predecessor = ship_one_record(before)?
     driver = ship_one_record(current)?
-    old_pin = convert(predecessor.0, before, before)?
     revision = hexlify(sha256.digest(b"shipped record"))
     member = CompilerExportMember(key=f"loaf/debug/probe/metadata/00000000/{revision}", revision=revision)
-    frame = encode_compiler_export([member])?
-    assert frame[:4] == b"CRMB" and decode_compiler_export(frame)? == [member], "typed member round trip"
+    extra = CompilerExportMember(key=f"loaf/debug/probe/documentation/00000000/{revision}", revision=revision)
+    append_legacy_member(before, extra)?
+    old_pin = convert(predecessor.0, before, before)?
+    frame = encode_compiler_export([extra, member])?
+    assert frame[:4] == b"CRMB" and decode_compiler_export(frame)? == [extra, member], "typed member round trip"
     assert encode_compiler_export([member, member]).is_err(), "duplicate key accepted"
     bad = CompilerExportMember(key="key", revision="not sha256")
     assert encode_compiler_export([bad]).is_err(), "bad revision accepted"
@@ -227,6 +241,22 @@ def ship_one_record(installed: Path) -> Result[Path, str]:
     io_result(driver.parent().mkdir(true, true))?
     io_result(driver.write_bytes(b"not a program"))?
     return Ok(driver)
+
+
+def append_legacy_member(installation: Path, member: CompilerExportMember) -> Result[None, str]:
+    """Append an exact revision out of key order in a legacy index."""
+    index = installation.joinpath(SHIPPED_RECORDS).joinpath("index.json")
+    document = read_json(index)?
+    mut rows = required_items(document, "records")?
+    rows.append(JsonValue.object({
+        "key": JsonValue.string(member.key),
+        "revision": JsonValue.string(member.revision),
+        "object": JsonValue.string(f"objects/{member.revision}"),
+    }))
+    mut fields = json_result(document.expect_object())?
+    fields["records"] = JsonValue.array(rows)
+    io_result(index.write_bytes(json_text(JsonValue.object(fields))?.encode("utf-8")))?
+    return Ok(None)
 
 
 def inventory(directory: Path, prefix: str) -> Result[list[str], str]:

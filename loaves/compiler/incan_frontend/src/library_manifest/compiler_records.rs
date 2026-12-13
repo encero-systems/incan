@@ -46,6 +46,18 @@ use internal_models_native::library_fact_families::address;
 pub(super) use internal_models_native::library_fact_families::record_address;
 pub use internal_models_native::library_fact_families::{COMPILER_RECORD_PROFILE, CompilerRecord, RecordFamily};
 
+/// Project the complete Loaf name onto one sealed-record key component.
+///
+/// The publisher and installed readers share this projection so a scoped package cannot enter a bare package's
+/// selector range. The established artifact name encoding preserves bare names and keeps scoped names distinct.
+pub fn sealed_record_package(name: &str) -> Cow<'_, str> {
+    if name.contains('/') {
+        Cow::Owned(incan_loaf_names::artifact_stem(name))
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
 /// The executable descriptor's field naming the governed bodies by the digest of their bytes, which carry positions.
 const BODIES_DIGEST_FIELD: &str = "content_digest";
 

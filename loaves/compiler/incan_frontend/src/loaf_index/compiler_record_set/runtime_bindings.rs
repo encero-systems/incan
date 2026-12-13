@@ -6,6 +6,8 @@ use std::sync::{Arc, PoisonError};
 
 use incan_semantics_core::body_ir::RuntimeCallableBinding;
 
+use crate::library_manifest::compiler_records::sealed_record_package;
+
 use super::{
     LoafIndexError, RUNTIME_BINDINGS, RecordSet, installed, read_summary, record_failure, unreadable,
     validate_payload_directory,
@@ -36,7 +38,8 @@ pub(super) fn read_runtime_bindings_in(
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
-    let prefix = format!("loaf/{profile}/{name}/{RUNTIME_BINDINGS}/");
+    let package = sealed_record_package(name);
+    let prefix = format!("loaf/{profile}/{package}/{RUNTIME_BINDINGS}/");
     if let Some(found) = set.bindings.lock().unwrap_or_else(PoisonError::into_inner).get(&prefix) {
         return Ok(Some(found.clone()));
     }
