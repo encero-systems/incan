@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use incan_frontend::library_manifest::{
     capabilities::CapabilityCatalog,
-    compiler_records::{RecordContentVerification, RecordFamily},
+    compiler_records::{RecordContentVerification, RecordFamily, sealed_record_package},
     fact_set::{LibraryPublicationHeader, PublishedFactSet},
 };
 use serde::Serialize;
@@ -190,7 +190,8 @@ fn export_manifest(
     records: &mut Vec<ExportedRecord>,
     mut catalog: Option<&mut CapabilityCatalog>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let prefix = format!("loaf/{profile}/{name}");
+    let package = sealed_record_package(name);
+    let prefix = format!("loaf/{profile}/{package}");
     let (baked, receipt) = PublishedFactSet::open_for_admission(path, manifest_digest)?;
     let mut verification = RecordContentVerification::default();
     for pair in baked.into_records() {

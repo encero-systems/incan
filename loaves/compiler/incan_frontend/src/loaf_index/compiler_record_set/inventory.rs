@@ -2,6 +2,7 @@
 //! admits an installed Loaf by, read once per process before any of the Loaf's other records.
 
 use crate::library_manifest::capabilities::{self, Contributions};
+use crate::library_manifest::compiler_records::sealed_record_package;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::PoisonError;
@@ -27,7 +28,8 @@ pub(super) fn read_summary(set: &RecordSet, dir: &Path, name: &str) -> Result<Op
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
-    let prefix = format!("loaf/{profile}/{name}/metadata/");
+    let package = sealed_record_package(name);
+    let prefix = format!("loaf/{profile}/{package}/metadata/");
     if let Some(summary) = set
         .summaries
         .lock()
