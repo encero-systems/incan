@@ -69,6 +69,7 @@ fn collect_api(
                         alias,
                         decl.span,
                         export,
+                        checker,
                         &module_path,
                     )));
                 }
