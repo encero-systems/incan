@@ -72,6 +72,7 @@ from crate.store.files import (
 from crate.store.failure_kind import StoreFailure
 from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, leaf_entries
 pub from crate.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
+from crate.store.history import current_revision
 from crate.store.history_state import HistoryPolicy, ViewHistory, history_lines, with_commits
 from crate.store.manifest import MANAGED_MANIFEST_SCHEMA, MANIFEST_SCHEMA, check_view_key, checked_manifest
 pub from crate.store.manifest import manifest_path
@@ -180,6 +181,7 @@ pub model Transaction:
     pub payloads: list[PreparedPayload] = []
     # The view revision a compared publication read; it publishes only while the view still has that revision.
     pub compared: Option[str] = None
+    pub logical_base: Option[int] = None
     pub history_default: Option[HistoryPolicy] = None
 
 
@@ -878,6 +880,7 @@ pub class PublicationOrder:
         mut writes: Dict[str, list[Rc[Write]]] = {}
         mut compared: Dict[str, str] = {}
         mut defaults: dict[str, HistoryPolicy] = {}
+        mut logical_bases: dict[str, int] = {}
         for transaction in transactions:
             if (
                 transaction.root.placement != root.placement
@@ -891,6 +894,8 @@ pub class PublicationOrder:
             writes[transaction.view].extend(transaction.writes)
             if let Some(revision) = transaction.compared:
                 compared[transaction.view] = revision
+            if let Some(logical) = transaction.logical_base:
+                logical_bases[transaction.view] = logical
             if let Some(policy) = transaction.history_default:
                 defaults[transaction.view] = policy
         mut changed: Dict[str, tuple[Snapshot, list[Rc[Write]]]] = {}
@@ -898,7 +903,9 @@ pub class PublicationOrder:
             current = match view == selected_view:
                 true => latest
                 false => self.open(view)?
-            base_moved = view in compared and compared[view] != current.index
+            base_moved = match logical_bases.get(view):
+                Some(logical) => logical != current_revision(current)
+                None => view in compared and compared[view] != current.index
             if require_unchanged and base_moved:
                 return Err(revision_conflict(view))
             validate_layer_writes(current, writes[view])?

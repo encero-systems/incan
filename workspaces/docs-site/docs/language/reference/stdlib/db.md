@@ -51,10 +51,13 @@ The typed family contract excludes the standard secret types `SecretStr` and `Se
 | `Snapshot.family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]` | Check the named family's committed descriptor. |
 | `Snapshot.record_id[T](self, family: Family[T], identity: str) -> Result[RecordId[T], DbError]` | Bind a nonempty identity to a family in this store. |
 | `Snapshot.get[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]` | Read the scoped identity from the pinned selection. |
+| `Snapshot.observe[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[ReadTrace, DbError]` | Return evidence about an exact binding in the selected index. |
 | `Snapshot.close(mut self) -> None` | Release this reader's selection. |
 | `Snapshot.fork_into(self, store_identity: str, name: str) -> Result[None, DbError]` | Register a new view of this selection under its originating store. |
 
 `RecordState[T]` is `Present(RecordVersion[T])`, `Deleted(Tombstone)`, or `Absent`. `RecordVersion[T]` has `record: RecordId[T]`, `revision: str`, and `value: T`. `Tombstone` has `revision: str`. Revisions in staged read results use the empty string.
+
+`ReadTrace` is `Present(revision: str, value_digest: str, path_digest: str)`, `Deleted(revision: str)`, or `Absent(exclusion_digest: str)`. A trace records the observed binding and holds no retention lease.
 
 ## History and compaction
 
@@ -101,11 +104,15 @@ The methods below use `T with (Reconstruct, Walk)`.
 | `Writer.close(mut self) -> None` | Release the independent writer's view handle. |
 | `Transaction.family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]` | Construct a handle for the named family in the transaction's store. |
 | `Transaction.get[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]` | Read the latest staged state, then the base selection. |
+| `Transaction.ticket(self) -> Result[CommitTicket, DbError]` | Return the transaction's stable identity before committing. |
+| `Store.resolve(self, ticket: CommitTicket) -> Result[CommitOutcome, DbError]` | Resolve a ticket in its originating store through the current published manifest and its retained ancestry. |
 | `Transaction.commit(mut self) -> Result[CommitReceipt, DbError]` | Publish the staged descriptor and record changes together. |
 | `Transaction.abort(mut self) -> None` | Release unpublished changes and the base snapshot. |
 | `CommitReceipt.snapshot(self) -> Snapshot` | Return a handle to the published selection. |
 
 `CommitReceipt` exposes `transaction: str`, `base_generation: int`, `generation: int`, and `placement: Placement`.
+
+`CommitTicket` exposes `store: str`, `transaction: str`, and `base_generation: int`. The transaction identifier matches the receipt and an indeterminate error's object. `CommitOutcome.Committed(generation: int)` identifies a published generation. `NotCommitted` means the checked ancestry through the base contains no matching publication, including a successful no-op. `Unknown` means reclamation removed required ancestry. Resolution does not replay the operation.
 
 ## Typed reference claims
 

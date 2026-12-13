@@ -38,6 +38,8 @@ from std.primitives.text import copy_frozen_bytes
 from std.primitives.views import MappedFile, MappedView
 from crate.schema import check_descriptor, descriptor_bytes
 from crate.spool import policy as spool_policy
+from crate.outcomes import resolve as resolve_commit
+pub from crate.outcomes import CommitOutcome, CommitTicket, ReadTrace
 from crate.sequences import Scan, scan as scan_records
 pub from crate.sequences import Table
 
@@ -340,6 +342,14 @@ pub model Store:
         """Read a named view without registering the name if the view is absent."""
         return select_snapshot(self.open_root("snapshot")?, name, self.identity)
 
+    pub def resolve(self, ticket: CommitTicket) -> Result[CommitOutcome, DbError]:
+        """Resolve a transaction's retained publication evidence without replaying it."""
+        root = self.open_root("resolve commit")?
+        check_store(self.identity, ticket.store, "resolve commit", ticket.transaction)?
+        if ticket.transaction == "" or ticket.base_generation < 0:
+            return Err(failure(DbFailure.Scope, "resolve commit", ticket.transaction))
+        return resolve_commit(root, ticket).map_err((error) => store_error("resolve commit", error))
+
     pub def compact(self, working_bytes: int = COMPACTION_BYTES) -> Result[CompactionReport, DbError]:
         """Rewrite current views and reclaim layouts unprotected by retention or live readers."""
         root = self.open_root("compact")?
@@ -436,8 +446,9 @@ pub model View:
     pub def begin(self) -> Result[Transaction, DbError]:
         """Begin a compared transaction on the view's current selection."""
         selected = snapshot_store(self.root, self.name).map_err((error) => store_error("begin", error))?
+        transaction = fresh_record_id(self.placement)?
         return Ok(Transaction.capture(TransactionState(
-            base=Some(selected), identity=self.identity, placement=self.placement,
+            base=Some(selected), identity=self.identity, placement=self.placement, transaction="db-" + transaction,
         )))
 
 
@@ -495,6 +506,20 @@ pub model Snapshot:
         key = checked_key(self.identity, family, record, "get")?
         self.admit_family(selected, family)?
         return read_selected[T](selected, key, record, self.compatibility)
+
+    pub def observe[T with (Reconstruct, Walk)](
+        self, family: Family[T], record: RecordId[T],
+    ) -> Result[ReadTrace, DbError]:
+        """Authenticate a positive binding, a tombstone or an exact exclusion without decoding the record."""
+        selected = self.selected("observe")?
+        key = checked_key(self.identity, family, record, "observe")?
+        self.admit_family(selected, family)?
+        binding = lookup_binding_metadata(selected, key).map_err((error) => store_error("observe", error))?
+        match binding:
+            BindingLookup.Present(found) =>
+                return Ok(ReadTrace.Present(found.revision, found.semantic_digest, found.selection_digest))
+            BindingLookup.Deleted(found) => return Ok(ReadTrace.Deleted(found.revision))
+            BindingLookup.Absent(found) => return Ok(ReadTrace.Absent(found.exclusion_digest))
 
     pub def scan[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[RecordSet[T, Scan[T]], DbError]:
         """Lend this leased selection to a lazy, replayable ordered family scan."""
@@ -587,6 +612,7 @@ model TransactionState:
     pub base: Option[StoreSnapshot]
     pub identity: str
     pub placement: Placement
+    pub transaction: str
 
 
 pub model TransactionScope:
@@ -667,13 +693,21 @@ pub model Transaction:
     base: Option[StoreSnapshot]
     identity: str
     placement: Placement
+    transaction: str
     pending: dict[str, Rc[Write]] = {}
     pending_bytes: int = 0
 
     @staticmethod
     pub def capture(state: TransactionState) -> Transaction:
         """Open an empty transaction on the module's leased base selection."""
-        return Transaction(base=state.base, identity=state.identity, placement=state.placement)
+        return Transaction(
+            base=state.base, identity=state.identity, placement=state.placement, transaction=state.transaction,
+        )
+
+    pub def ticket(self) -> Result[CommitTicket, DbError]:
+        """Return the identity an application can save before attempting publication."""
+        selected = self.selected("commit ticket")?
+        return Ok(CommitTicket(store=self.identity, transaction=self.transaction, base_generation=selected.generation))
 
     pub def family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]:
         """Construct a family bound to this transaction's store."""
@@ -748,6 +782,8 @@ pub model Transaction:
         selected = self.selected("commit")?
         mut pending = begin_compared(selected)
         pending.history_default = Some(default_policy(self.placement != Placement.Disk))
+        pending.id = self.transaction
+        pending.logical_base = Some(current_revision(selected))
         for key in sorted([key for key in self.pending.keys()]):
             pending.writes.append(self.pending[key].clone())
         identity = pending.id

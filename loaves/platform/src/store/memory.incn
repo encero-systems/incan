@@ -318,15 +318,17 @@ def _try_lock(context: StoreContextRef, path: str) -> Result[Option[LockGuard], 
     entry = _lock_entry(context.clone(), path)?
     empty = MappedFile.owned(b"")?
     mut current = _take(context.clone())
-    mut anchor = LockGuard.memory()
     if entry in current.leases:
-        anchor = current.leases[entry].clone()
-        if anchor.reference_count() > 2:
+        let registered: Borrowed[LockGuard] = current.leases[entry]
+        if registered.reference_count() > 1:
             _restore(context, current)
             return Ok(None)
-    else:
-        current.leases[entry] = anchor.clone()
-        _install(current, entry, empty)
+        anchor = registered.clone()
+        _restore(context, current)
+        return Ok(Some(anchor))
+    anchor = LockGuard.memory()
+    current.leases[entry] = anchor.clone()
+    _install(current, entry, empty)
     _restore(context, current)
     return Ok(Some(anchor))
 
