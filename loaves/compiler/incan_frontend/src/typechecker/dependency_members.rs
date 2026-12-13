@@ -214,6 +214,15 @@ impl TypeChecker {
                 if let SymbolKind::Type(info) = kind {
                     self.cache_retained_nominal_layout(Some(identity), &TransitiveLayout::ready(info.clone()));
                 }
+            } else if let SymbolKind::FunctionOverloads(overloads) = kind {
+                // An overload set has no identity of its own; each member keeps its declaration's.
+                for overload in overloads.iter() {
+                    if let Some(identity) = &overload.identity {
+                        let member = SymbolKind::Function(overload.info.clone());
+                        retained_scope |= self.retain_declaration_nominal_scope(identity, &member, &scope);
+                    }
+                }
+                self.remap_symbol_kind_with_import_aliases(kind, &remapping);
             }
         }
         if retained_scope {
