@@ -614,10 +614,12 @@ mod tests {
         let staged = products.join(PLAN_MODULE_SELECTION_PAGE);
         let packet = root.path().join("request.rustc-handoff");
 
-        let scalar = handoff(root.path(), None);
+        let mut scalar = handoff(root.path(), None);
+        scalar.native_documentation = std::sync::Arc::new(BTreeMap::from([("handoff.incn".into(), vec![0..14])]));
         write(&scalar, &packet)?;
-        let scalar: RustcHandoff = postcard::from_bytes(&std::fs::read(&packet)?)?;
-        assert!(scalar.read_plan_module_selection()?.is_none());
+        let detached: RustcHandoff = postcard::from_bytes(&std::fs::read(&packet)?)?;
+        assert!(detached.read_plan_module_selection()?.is_none());
+        assert_eq!(detached.native_documentation, scalar.native_documentation);
 
         let original = stage_named(&staged, selection_a)?;
         let resident = handoff(root.path(), Some(original));
@@ -986,19 +988,16 @@ mod tests {
         .map_err(|error| error.message)
     }
 
-    /// The flushed packet retains the accepted plan selection, outcome, and native source projection.
+    /// The flushed observed packet has the ordinary bytes and the independently retained selection and outcome.
     #[test]
     fn handoff_proof_matches_the_original_flushed_bytes_and_pins() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = Fixture::new()?;
         let (selection, notes) = fixture.stage_selection(SELECTION_A)?;
         let [mut resident, _] = fixture.requests(selection, Some(notes), false)?;
         let root = fixture.root.path();
-        let captured = root.join("captured.incn");
-        resident.native_documentation =
-            std::sync::Arc::new(BTreeMap::from([(captured.to_string_lossy().into_owned(), vec![0..14])]));
         resident
             .checked_sources
-            .push((captured, "\"\"\"captured\"\"\"\n".repeat(2000)));
+            .push((root.join("captured.incn"), "captured text\n".repeat(2000)));
         let ordinary = root.join("ordinary.rustc-handoff");
         let observed = root.join("observed.rustc-handoff");
         write(&resident, &ordinary)?;
@@ -1008,7 +1007,6 @@ mod tests {
         assert!(bytes.len() > 16_384);
         assert_eq!(proof, (bytes.len(), Sha256::digest(&bytes).into()));
         let handoff: RustcHandoff = postcard::from_bytes(&bytes)?;
-        assert_eq!(handoff.native_documentation, resident.native_documentation);
         let products = handoff.plan_record_products.ok_or("lost original Plan products")?;
         assert_eq!(products.selection, Some(selection));
         assert_eq!(products.compact_notes, Some(notes));
