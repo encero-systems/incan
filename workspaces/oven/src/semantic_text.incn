@@ -60,6 +60,11 @@ class SemanticScanner:
         """Scan statement boundaries without collecting normalized text."""
         return SemanticScanner(retain_text=false)
 
+    @staticmethod
+    pub def for_positioned_documentation() -> SemanticScanner:
+        """Track the original lines occupied by each logical statement."""
+        return SemanticScanner(retain_statement_positions=true)
+
     pub def after_line(mut self, line: str) -> bool:
         """Read one physical line and report whether its statement continues past it."""
         for character in line:
@@ -292,7 +297,7 @@ pub def positioned_source(source: str, retain_comments: bool = false) -> tuple[s
 
 pub def positioned_documentation_free(source: str) -> str:
     """Keep code in its original lines and columns while leaving out standalone documentation statements."""
-    mut scanner = SemanticScanner(retain_statement_positions=true)
+    mut scanner = SemanticScanner.for_positioned_documentation()
     scanner.scan(source)
     mut layout = scanner.layout.split("\n")
     for index in range(len(scanner.lines)):
