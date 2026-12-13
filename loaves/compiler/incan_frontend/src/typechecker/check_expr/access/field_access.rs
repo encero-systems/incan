@@ -597,7 +597,10 @@ impl TypeChecker {
                     self.record_source_target(span, source, resolved.source_name, "function");
                 }
                 if !info.type_params.is_empty() {
-                    if !self.is_generic_partial_target_span(span) && self.decorator_callable_span != Some(span) {
+                    if !self.is_generic_partial_target_span(span)
+                        && self.decorator_callable_span != Some(span)
+                        && self.signature_query_receiver != Some(span)
+                    {
                         self.errors
                             .push(errors::generic_function_reference(callable.as_str(), span));
                         return Some(ResolvedType::Unknown);

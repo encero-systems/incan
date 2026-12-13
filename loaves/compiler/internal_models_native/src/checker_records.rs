@@ -22,8 +22,8 @@ use internal_models_bindings::{
 };
 use sha2::{Digest, Sha256};
 
-pub const CHECKER_SCHEMA: &str = "incan.checker-fields/12";
-pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/25";
+pub const CHECKER_SCHEMA: &str = "incan.checker-fields/13";
+pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/26";
 pub(crate) const MAX_FIELDS: usize = 4096;
 const CHECKER_SELECTOR: &[u8] = b"checkr\x00";
 const GRAPH_BODY_SELECTOR: &[u8] = b"grbody\x00";
@@ -36,7 +36,7 @@ const STORED_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam6\x00";
 const MAX_STORED_EVIDENCE_BYTES: usize = 1_048_576;
 const MAX_PROOF_BYTES: usize = 65_536;
 
-const FAMILIES: [&str; 33] = [
+const FAMILIES: &[&str] = &[
     "type",
     "type-identity",
     "identity-context",
@@ -51,6 +51,7 @@ const FAMILIES: [&str; 33] = [
     "requirement",
     "parameter",
     "signature",
+    "signature-reflection",
     "diagnostic",
     "status",
     "default",
