@@ -74,6 +74,13 @@ pub const STDLIB_NAMESPACES: &[StdlibNamespace] = &[
         typechecker_only: false,
     },
     StdlibNamespace {
+        name: "http",
+        package: Some("incan_stdlib_web"),
+        facet: Some(facets::WEB),
+        submodules: &[],
+        typechecker_only: false,
+    },
+    StdlibNamespace {
         name: super::STDLIB_DATA,
         package: Some("incan_stdlib_data"),
         facet: Some(facets::DATA),
@@ -117,6 +124,13 @@ pub const STDLIB_NAMESPACES: &[StdlibNamespace] = &[
     },
     StdlibNamespace {
         name: "environ",
+        package: Some("incan_stdlib_system"),
+        facet: None,
+        submodules: &[],
+        typechecker_only: false,
+    },
+    StdlibNamespace {
+        name: "process",
         package: Some("incan_stdlib_system"),
         facet: None,
         submodules: &[],
@@ -227,6 +241,7 @@ pub const STDLIB_NAMESPACES: &[StdlibNamespace] = &[
         facet: None,
         submodules: &[
             "prelude",
+            "providers",
             "host",
             "host.clock",
             "host.env",

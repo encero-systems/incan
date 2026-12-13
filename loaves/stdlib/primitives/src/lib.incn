@@ -105,6 +105,7 @@ import reflection
 import registry
 import result
 import runtime.host
+import runtime.providers
 import this
 import traits.callable
 import traits.convert

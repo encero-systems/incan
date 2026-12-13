@@ -17,6 +17,7 @@ capability load_policy:
 """
 
 from std.traits.error import Error
+pub from crate.runtime._random import random_bytes
 
 
 pub model Restriction:

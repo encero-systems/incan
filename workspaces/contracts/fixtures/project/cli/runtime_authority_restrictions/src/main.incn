@@ -1,4 +1,4 @@
-# behavior: Checked restrictions cross an await, are inherited by spawned tasks, never widen, and end with dispatch.
+# behavior: Checked restrictions apply to real providers across await and spawn and end with dispatch.
 # cli-commands:
 #   run src/main.incn --mode observe
 #   run src/main.incn --mode permissive
@@ -8,20 +8,41 @@
 #   host.clock.read
 # expect-exit: 0
 
-from pub::publishers import process, request, invoke_model, invoke_tool
+from rust::std::env import current_exe
 from std.async import spawn, yield_now
+from std.environ import args
+from std.fs import Path
+from std.io import IoError
+from std.process import run
 from std.runtime import CapabilityDenied, Restriction, host
+from std.runtime.providers import ModelProviders, ProviderError, ToolProviders
 from std.datetime.runtime import SystemTime
-from std.uuid import UUID
+from std.uuid import UUID, UuidError
+
+
+def echo(input: str) -> Result[str, ProviderError]:
+    """Return a value that witnesses execution of a registered provider."""
+    return Ok(f"called {input}")
+
+
+def tools() -> ToolProviders:
+    """Register two real callbacks so the restricted name distinguishes admission from lookup failure."""
+    mut providers = ToolProviders()
+    providers.register("selected", echo)
+    providers.register("outside", echo)
+    return providers
 
 
 async def inspect_children() -> bool:
     """Suspend, then verify the inherited tool limit at the actual provider operation."""
     await yield_now()
-    indirect = invoke_tool
-    assert indirect("selected").is_ok()
-    assert indirect("outside").is_err()
-    return invoke_tool("selected").is_ok() and invoke_tool("outside").is_err()
+    providers = tools()
+    match providers.invoke("selected", "tool"):
+        Ok(value) => assert value == "called tool"
+        _ => return false
+    match providers.invoke("outside", "tool"):
+        Err(CapabilityDenied(denied)) => return denied.capability == "host.tool.invoke"
+        _ => return false
 
 
 async def restricted_tool() -> bool:
@@ -37,11 +58,24 @@ async def restricted_tool() -> bool:
 
 
 async def other_providers() -> bool:
-    """Invoke the selected model and refuse the other checked host fixture operations."""
-    assert invoke_model("selected").is_ok()
-    assert invoke_model("outside").is_err()
-    assert process("fixture").is_err()
-    return request("fixture.invalid", "GET").is_err()
+    """Invoke the selected model and refuse the other registered model."""
+    mut providers = ModelProviders()
+    providers.register("selected", echo)
+    providers.register("outside", echo)
+    match providers.invoke("selected", "model"):
+        Ok(value) => assert value == "called model"
+        _ => return false
+    match providers.invoke("outside", "model"):
+        Err(CapabilityDenied(denied)) => return denied.capability == "host.model.invoke"
+        _ => return false
+
+
+async def process_attempt(executable: str, should_run: bool) -> bool:
+    """Use one real process operation for both matching and nonmatching physical executable scopes."""
+    match run(Path(executable), ["authority-child"]):
+        Ok(output) => return should_run and output.success and output.stdout == b"owned child\n"
+        Err(CapabilityDenied(denied)) => return not should_run and denied.capability == "host.process.spawn"
+        _ => return false
 
 
 async def read_clock() -> int:
@@ -56,6 +90,10 @@ async def read_clock() -> int:
 
 async def main() -> Result[None, str]:
     """Assert that authority is restored when the restricted dispatcher returns."""
+    arguments = args().map_err((error) => error.message())?
+    if len(arguments) > 1 and arguments[1] == "authority-child":
+        println("owned child")
+        return Ok(None)
     child = spawn(restricted_tool(), caps=Restriction(host.tool.invoke, name="selected"))
     match await child:
         Ok(true) => pass
@@ -64,14 +102,38 @@ async def main() -> Result[None, str]:
     match await model_task:
         Ok(true) => pass
         _ => return Err("the provider restrictions did not apply")
-    assert invoke_tool("outside").is_ok()
-    assert process("fixture").is_ok()
-    assert request("fixture.invalid", "GET").is_ok()
+    assert tools().invoke("outside", "after dispatch").is_ok()
+    native_executable = current_exe().map_err((error) => str(error))?
+    executable = str(native_executable.to_string_lossy().into_owned())
+    other_path = Path("loaf.toml").resolve().map_err((error) => error.message())?
+    refused_process = spawn(
+        process_attempt(executable, false), caps=Restriction(host.process.spawn, executable=other_path.0),
+    )
+    match await refused_process:
+        Ok(true) => pass
+        _ => return Err("process outside the executable scope was admitted")
+    allowed_process = spawn(
+        process_attempt(executable, true), caps=Restriction(host.process.spawn, executable=executable),
+    )
+    match await allowed_process:
+        Ok(true) => pass
+        _ => return Err("process inside the executable scope did not complete")
     clock = spawn(read_clock(), caps=Restriction(host.random))
     match await clock:
         Err(error) => assert error.is_panic()
         Ok(_) => return Err("ungranted clock read did not stop the task")
+    random = spawn(random_is_denied(), caps=Restriction(host.clock.read))
+    match await random:
+        Ok(true) => pass
+        _ => return Err("random source did not return a typed refusal")
     assert SystemTime.now().unix_nanoseconds() > 0
     assert UUID.v4().is_ok()
     println("restrictions held")
     return Ok(None)
+
+
+async def random_is_denied() -> bool:
+    """Observe a typed refusal from the same random source used by an unrestricted UUID."""
+    match UUID.v4():
+        Err(CapabilityDenied(denied)) => return denied.capability == "host.random"
+        _ => return false
