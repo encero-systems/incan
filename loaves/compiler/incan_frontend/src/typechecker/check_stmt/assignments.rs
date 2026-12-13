@@ -116,11 +116,12 @@ impl TypeChecker {
         let place_mode = (new_local && explicit_mode.is_none())
             .then(|| self.assignment_place_mode(assign, annotated_ty.as_ref(), &value_ty))
             .flatten();
-        // The value checks below see the referent an annotated borrow's place loan names.
-        let declared_reference =
-            place_mode.is_some() && matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)));
-        let annotated_ty = match (place_mode, annotated_ty) {
-            (Some(_), Some(ResolvedType::Ref(inner) | ResolvedType::RefMut(inner))) => Some(*inner),
+        // A fresh reference borrows an owned place. A shared alias of an existing reference keeps that type.
+        let declared_reference = place_mode.is_some()
+            && matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)))
+            && annotated_ty.as_ref() != Some(&value_ty);
+        let annotated_ty = match (declared_reference, annotated_ty) {
+            (true, Some(ResolvedType::Ref(inner) | ResolvedType::RefMut(inner))) => Some(*inner),
             (_, annotation) => annotation,
         };
         let direct_alias = new_local
@@ -158,8 +159,9 @@ impl TypeChecker {
         }
 
         // A native local borrow, of a value or of another borrow, keeps its loan for the conflict pass.
-        let local_borrow_of_value =
-            explicit_mode.is_none() && matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)));
+        let local_borrow_of_value = explicit_mode.is_none()
+            && place_mode.is_none()
+            && matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)));
         let ty = self.new_assignment_binding_type(assign, annotated_ty, value_ty);
         let ty = self.retain_qualified_assignment_binding_owner(assign, ty);
         let binding = Self::place_loan_binding(place_mode, declared_reference, &ty);
@@ -189,8 +191,9 @@ impl TypeChecker {
     /// A value conversion creates storage for the destination type. Only an annotation of the same type can alias
     /// the original storage.
     /// An annotated `Borrowed[T]` or `BorrowedMut[T]` local of an owned place borrows that place in its mode and keeps
-    /// its declared type. A value that is already a borrow, an item a Rust iterator lends say, is no owned place: the
-    /// local reborrows it on RFC 164's native reference route.
+    /// its declared type. A local that holds a shared place loan, read at the same reference type, takes a place loan
+    /// as an inferred alias does, keeping the existing loan's owner live. Any other reference, an item a Rust iterator
+    /// lends say, and a change of reference type use RFC 164's native reference route.
     fn assignment_place_mode(
         &self,
         assignment: &AssignmentStmt,
@@ -203,6 +206,11 @@ impl TypeChecker {
             return None;
         }
         match annotation {
+            Some(target @ ResolvedType::Ref(_))
+                if target == value_ty && self.holds_shared_place_loan(&assignment.value) =>
+            {
+                Some(OwnershipMode::Borrowed)
+            }
             Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_))
                 if matches!(value_ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_)) =>
             {
@@ -224,6 +232,17 @@ impl TypeChecker {
             _ if assignment.binding == BindingKind::Mutable => Some(OwnershipMode::BorrowedMut),
             _ => Some(OwnershipMode::Borrowed),
         }
+    }
+
+    /// Whether a value names a local that already borrows an owned place in shared mode, so the place graph knows the
+    /// owner a reborrow of it keeps live.
+    fn holds_shared_place_loan(&self, value: &Spanned<Expr>) -> bool {
+        matches!(value.node, Expr::Ident(_))
+            && self
+                .type_info
+                .resolved_identity(value.span)
+                .and_then(|identity| self.type_info.protocols.explicit_local_modes.get(identity))
+                .is_some_and(|mode| mode.mode == OwnershipMode::Borrowed)
     }
 
     /// Retain the requested permission at the canonical declaration. The graph proves its source and lifetime.
