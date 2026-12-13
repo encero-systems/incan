@@ -6,7 +6,7 @@ starting exporters. Full provider configuration, tracing, context propagation, s
 on this data layer.
 """
 
-pub from crate.telemetry.core import (
+pub from loaf.telemetry.core import (
     Timestamp,
     TelemetryValue,
     Attributes,

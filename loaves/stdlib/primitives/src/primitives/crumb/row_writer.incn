@@ -6,17 +6,17 @@ from rust::incan_std_primitives::crumb import (
     row_envelope as native_row_envelope,
 )
 from rust::std::borrow import ToOwned
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.hashes import start_seal, append_seal
-from crate.primitives.crumb.registrations import KindRegistry
-from crate.primitives.crumb.cells import root, scalar_record_batch
-from crate.primitives.crumb.descriptions import Description, DescriptionMode, encode_entry
-from crate.primitives.crumb.description_dictionary import admit_dictionary, slot
-from crate.primitives.crumb.metadata_values import encode
-from crate.primitives.crumb.records import RowRecord
-from crate.primitives.crumb.types import NominalKind, TypeNode
-from crate.primitives.crumb.values import IntegerValue, MapEntry, Value, ValueField
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.hashes import start_seal, append_seal
+from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.cells import root, scalar_record_batch
+from loaf.primitives.crumb.descriptions import Description, DescriptionMode, encode_entry
+from loaf.primitives.crumb.description_dictionary import admit_dictionary, slot
+from loaf.primitives.crumb.metadata_values import encode
+from loaf.primitives.crumb.records import RowRecord
+from loaf.primitives.crumb.types import NominalKind, TypeNode
+from loaf.primitives.crumb.values import IntegerValue, MapEntry, Value, ValueField
 
 
 pub def write_rows(

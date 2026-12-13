@@ -4,7 +4,7 @@ pages of mostly-dead index packs are rewritten into one new pack.
 """
 
 from rust::std::process import id
-from crate.store import (
+from loaf.store import (
     HOME_VIEW,
     Lookup,
     Snapshot,
@@ -20,17 +20,17 @@ from crate.store import (
     switch,
     sync_durable,
 )
-from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural, place_synced
+from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural, place_synced
 from std.primitives.hex import hexlify
-from crate.store.files import publication_boundary, remove_tree, sync_directory, unreadable_failure
-from crate.store.failure_kind import StoreFailure
-from crate.store.history import HistorySelection, current_revision, settle_all, settle_history
-from crate.store.history_state import HistoryPolicy
-from crate.store.index import PageWriter, install_pack, installed_reference, pack_path, pack_usage, page_directory
-from crate.store.index import entries_with_prefix, page_file, read_page, repacked
-from crate.store.path import StorePath as Path
-from crate.store.segment_reads import begin_segment_reads, end_segment_reads
-from crate.store.view_layers import layer_parent
+from loaf.store.files import publication_boundary, remove_tree, sync_directory, unreadable_failure
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.history import HistorySelection, current_revision, settle_all, settle_history
+from loaf.store.history_state import HistoryPolicy
+from loaf.store.index import PageWriter, install_pack, installed_reference, pack_path, pack_usage, page_directory
+from loaf.store.index import entries_with_prefix, page_file, read_page, repacked
+from loaf.store.path import StorePath as Path
+from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
+from loaf.store.view_layers import layer_parent
 
 # Where each part sits in a lease token `GENERATION-MANIFEST-VIEW`, as `lease_token` names a live snapshot.
 const LEASE_GENERATION_PART: int = 0

@@ -1,7 +1,7 @@
 """Typed binary refusals retain boundary context without embedding input contents."""
 
 from std.derives.copying import Clone
-from crate.primitives.crumb.errors import CrumbError, CrumbFailure
+from loaf.primitives.crumb.errors import CrumbError, CrumbFailure
 
 
 pub enum BinaryFailure(str):

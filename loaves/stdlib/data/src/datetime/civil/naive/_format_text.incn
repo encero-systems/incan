@@ -1,7 +1,7 @@
 """Text primitives behind civil `strftime` and `strptime`: directives, padded numbers, and month and weekday names."""
 
 from std.datetime.error import DateTimeError
-from crate.datetime.civil.naive._calendar import _DAYS_PER_WEEK, _MONTHS_PER_YEAR
+from loaf.datetime.civil.naive._calendar import _DAYS_PER_WEEK, _MONTHS_PER_YEAR
 
 
 pub model _ParsedNumber:

@@ -6,16 +6,16 @@ from rust::incan_std_primitives::crumb import (
     parse_float as native_parse_float,
     parse_integer as native_parse_integer,
 )
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.native_numbers import integer_compare, integer_spelling
-from crate.primitives.crumb.text_names import require_name, require_path
-from crate.primitives.crumb.text_syntax import description_at, last_segment, resolve_named, type_spelling
-from crate.primitives.crumb.text_tokens import TextToken, TextTokenKind, TextTokens
-from crate.primitives.crumb.text_types import TextDescription, TextError, TextFailure, TextPosition, TextRootValue
-from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, NominalKind, ScalarKind, TypeNode
-from crate.primitives.crumb.values import IntegerValue, MapEntry, Value, ValueField
-from crate.primitives.hex import hexlify
-from crate.primitives.text import encode_utf8
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.native_numbers import integer_compare, integer_spelling
+from loaf.primitives.crumb.text_names import require_name, require_path
+from loaf.primitives.crumb.text_syntax import description_at, last_segment, resolve_named, type_spelling
+from loaf.primitives.crumb.text_tokens import TextToken, TextTokenKind, TextTokens
+from loaf.primitives.crumb.text_types import TextDescription, TextError, TextFailure, TextPosition, TextRootValue
+from loaf.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, NominalKind, ScalarKind, TypeNode
+from loaf.primitives.crumb.values import IntegerValue, MapEntry, Value, ValueField
+from loaf.primitives.hex import hexlify
+from loaf.primitives.text import encode_utf8
 
 const STORE_KEYS: FrozenSet[str] = {"___id", "___revision", "___model_hash", "___canonical_hash", "___object_hash"}
 const BOOLEAN_SPELLINGS: FrozenSet[str] = {"true", "false"}

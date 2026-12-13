@@ -87,7 +87,7 @@ The compiler replaces the subject placeholder with the canonical checked module 
 Keep the registry and described declarations source-owned, then expose them through an ordinary public facade:
 
 ```incan title="src/catalog.incn"
-pub from crate.text import functions, normalize
+pub from loaf.text import functions, normalize
 ```
 
 The checked entry retains its original registry and subject identity. Inspection and codegraph output add the facade paths under `reexport_paths`; they do not duplicate the entry or transfer ownership to the facade.

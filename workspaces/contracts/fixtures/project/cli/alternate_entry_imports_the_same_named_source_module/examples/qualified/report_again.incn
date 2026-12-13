@@ -1,4 +1,4 @@
-import crate.report_again
+import loaf.report_again
 
 def main() -> None:
     """Call a function through the bound source-root namespace."""

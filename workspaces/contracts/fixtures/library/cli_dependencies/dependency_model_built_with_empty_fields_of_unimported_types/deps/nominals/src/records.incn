@@ -1,6 +1,6 @@
 """A card and the identifiers it holds."""
 
-from crate.ids import EvidenceId, Tag
+from loaf.ids import EvidenceId, Tag
 
 
 @derive(Clone)

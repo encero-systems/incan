@@ -133,7 +133,7 @@ def write_warning_workspace(root: Path) -> Result[Path, str]:
     write(root.joinpath("app/src/steady.incn"), shadowing_function("steady", "consumer"))?
     write(
         root.joinpath("app/src/main.incn"),
-        "from pub::leaf import label\nfrom pub::provider import provided\nfrom crate.steady import steady\n\n"
+        "from pub::leaf import label\nfrom pub::provider import provided\nfrom loaf.steady import steady\n\n"
         + "def main() -> None:\n    println(label())\n    println(provided())\n    println(steady())\n",
     )?
     return Ok(leaf)

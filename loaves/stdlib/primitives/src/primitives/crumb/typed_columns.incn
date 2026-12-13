@@ -1,25 +1,25 @@
 """Direct RFC 173 column encoding and reconstruction under caller-supplied descriptions."""
 
 from std.derives.copying import Clone
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.column_block_header import read_header
-from crate.primitives.crumb.column_data_write import block_count
-from crate.primitives.crumb.column_directory import group_index, prefix_at, read_table
-from crate.primitives.crumb.column_errors import ColumnError
-from crate.primitives.crumb.column_types import BlockEncoding
-from crate.primitives.crumb.description_dictionary import Dictionary, admit_dictionary, slot
-from crate.primitives.crumb.description_read import read_dictionary
-from crate.primitives.crumb.descriptions import Description, StoredDescription, encode_entry
-from crate.primitives.crumb.encoding_buffer import EncodingBuffer, indexed, offset_table_length, offset_width
-from crate.primitives.crumb.encoding_cursor import EncodingCursor, copied
-from crate.primitives.crumb.encoding_errors import BinaryError
-from crate.primitives.crumb.encoding_index import CellIndex, bit, rank, read_index, selected
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.registrations import KindRegistry
-from crate.primitives.crumb.typed_cells import TypedCellSource, TypedCellWriter, match_model_key, model_key
-from crate.primitives.crumb.types import AbsentPolicy, NominalKind
-from crate.primitives.reflection import ShapeInfo
-from crate.primitives.views import MappedView
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.column_block_header import read_header
+from loaf.primitives.crumb.column_data_write import block_count
+from loaf.primitives.crumb.column_directory import group_index, prefix_at, read_table
+from loaf.primitives.crumb.column_errors import ColumnError
+from loaf.primitives.crumb.column_types import BlockEncoding
+from loaf.primitives.crumb.description_dictionary import Dictionary, admit_dictionary, slot
+from loaf.primitives.crumb.description_read import read_dictionary
+from loaf.primitives.crumb.descriptions import Description, StoredDescription, encode_entry
+from loaf.primitives.crumb.encoding_buffer import EncodingBuffer, indexed, offset_table_length, offset_width
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor, copied
+from loaf.primitives.crumb.encoding_errors import BinaryError
+from loaf.primitives.crumb.encoding_index import CellIndex, bit, rank, read_index, selected
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.typed_cells import TypedCellSource, TypedCellWriter, match_model_key, model_key
+from loaf.primitives.crumb.types import AbsentPolicy, NominalKind
+from loaf.primitives.reflection import ShapeInfo
+from loaf.primitives.views import MappedView
 
 
 model TypedColumnRow:

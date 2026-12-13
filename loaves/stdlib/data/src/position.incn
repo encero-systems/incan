@@ -1,6 +1,6 @@
 """Stable JSON and Crumb metadata encodings for record source progress."""
 
-from crate.json import JsonError, JsonErrorKind, JsonValue
+from loaf.json import JsonError, JsonErrorKind, JsonValue
 from std.primitives.crumb import Budget, CrumbError
 from std.primitives.crumb.metadata_read import read_metadata
 from std.primitives.crumb.metadata_values import encode, get, text as metadata_text

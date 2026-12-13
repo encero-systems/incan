@@ -1,4 +1,4 @@
-pub from crate.inner import (
+pub from loaf.inner import (
     greet,
     Greeting,
     Tone,

@@ -2,7 +2,7 @@
 
 from rust::std::primitive import str as NativeText
 from rust::std::str import Chars
-pub from crate.primitives.io import ReadCursor as ByteView, read_cursor as byte_view
+pub from loaf.primitives.io import ReadCursor as ByteView, read_cursor as byte_view
 from std.derives.collection import Iterator, Len
 from std.derives.copying import Clone
 from std.traits.indexing import Index

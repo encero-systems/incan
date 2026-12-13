@@ -10,7 +10,7 @@ pub from std.datetime.error import DateTimeError
 pub from std.datetime.runtime import SystemTime
 pub from std.datetime.civil.intervals import TimeDelta, YearMonthInterval, DateTimeInterval
 from std.datetime.civil.intervals import _timedelta_from_nanos
-from crate.datetime.civil.naive._calendar import (
+from loaf.datetime.civil.naive._calendar import (
     _DAYS_PER_YEAR,
     _DAYS_PER_LEAP_YEAR,
     _DAYS_PER_WEEK,
@@ -30,7 +30,7 @@ from crate.datetime.civil.naive._calendar import (
     _days_before_year,
     _min_int,
 )
-from crate.datetime.civil.naive._format_text import (
+from loaf.datetime.civil.naive._format_text import (
     _read_directive,
     _expand_format_aliases,
     _parse_fixed_digits,
@@ -50,11 +50,11 @@ from crate.datetime.civil.naive._format_text import (
     _pad9,
     _parse_fractional_nanos,
 )
-from crate.datetime.civil.naive._fixed_offset import _format_offset
-from crate.datetime.civil.naive._strptime_fields import _StrptimeFields, _resolve_parsed_hour
-pub from crate.datetime.civil.naive._calendar import is_leap_year, days_in_month
-pub from crate.datetime.civil.naive._fixed_offset import FixedOffset, utc, _ParsedOffset, _parse_offset
-pub from crate.datetime.civil.naive._ordinal_bytes import (
+from loaf.datetime.civil.naive._fixed_offset import _format_offset
+from loaf.datetime.civil.naive._strptime_fields import _StrptimeFields, _resolve_parsed_hour
+pub from loaf.datetime.civil.naive._calendar import is_leap_year, days_in_month
+pub from loaf.datetime.civil.naive._fixed_offset import FixedOffset, utc, _ParsedOffset, _parse_offset
+pub from loaf.datetime.civil.naive._ordinal_bytes import (
     ordinal_key_bytes,
     ordinal_key_byte,
     ordinal_key_u32_le,

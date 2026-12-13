@@ -18,7 +18,7 @@ from rust::incan_platform_clock import (
     retain_child as native_retain,
     spawn_unmasked as native_spawn,
 )
-from crate.probes import TreeUsage, process_tree_usage
+from loaf.probes import TreeUsage, process_tree_usage
 
 pub from rust::incan_platform_clock import CompilerPipe
 

@@ -1,17 +1,17 @@
 """Typed recursive binary admission and explicit logical materialization over bounded retained cells."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.identity import closed_selector
-from crate.primitives.crumb.ordering import compare, compare_selectors
-from crate.primitives.crumb.encoding_cursor import EncodingCursor
-from crate.primitives.crumb.descriptions import StoredDescription, StoredField, StoredVariant
-from crate.primitives.crumb.description_dictionary import Dictionary, slot
-from crate.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive, in_field, in_variant
-from crate.primitives.crumb.encoding_index import CellIndex, RecordIndex, read_record_index, read_index, selected, bit
-from crate.primitives.crumb.scalar_read import scalar, decimal
-from crate.primitives.crumb.types import TypeNode, NominalKind, ContainerKind, AbsentPolicy, ScalarKind
-from crate.primitives.crumb.values import Value, ValueField, MapEntry, Projection
-from crate.primitives.views import MappedView
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.identity import closed_selector
+from loaf.primitives.crumb.ordering import compare, compare_selectors
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor
+from loaf.primitives.crumb.descriptions import StoredDescription, StoredField, StoredVariant
+from loaf.primitives.crumb.description_dictionary import Dictionary, slot
+from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive, in_field, in_variant
+from loaf.primitives.crumb.encoding_index import CellIndex, RecordIndex, read_record_index, read_index, selected, bit
+from loaf.primitives.crumb.scalar_read import scalar, decimal
+from loaf.primitives.crumb.types import TypeNode, NominalKind, ContainerKind, AbsentPolicy, ScalarKind
+from loaf.primitives.crumb.values import Value, ValueField, MapEntry, Projection
+from loaf.primitives.views import MappedView
 
 
 pub model DecodedRoot:

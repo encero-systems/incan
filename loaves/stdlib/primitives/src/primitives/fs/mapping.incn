@@ -1,8 +1,8 @@
 """Read-only file mappings exposed through placement-neutral immutable byte views."""
 
 from rust::incan_std_primitives::mapping import MappedFile as NativeMapping
-from crate.primitives.fs.path import PrimitivePath
-pub from crate.primitives.views import MappedFile, MappedView
+from loaf.primitives.fs.path import PrimitivePath
+pub from loaf.primitives.views import MappedFile, MappedView
 
 
 pub def map_read(path: PrimitivePath) -> Result[MappedFile, str]:

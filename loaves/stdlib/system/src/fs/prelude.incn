@@ -20,10 +20,10 @@ println(artifact.read_text(encoding="utf-8", errors="strict")?)
 ```
 """
 
-pub from crate.fs.path import Path
-pub from crate.fs.file import File, OpenFileMode, OpenOptions
-pub from crate.fs.locking import FileLock
-pub from crate.fs.mapping import MappedFile, MappedView
-pub from crate.fs.metadata import DirEntry, PathStat, DiskUsage
-pub from crate.fs.path import read_file, write_file
+pub from loaf.fs.path import Path
+pub from loaf.fs.file import File, OpenFileMode, OpenOptions
+pub from loaf.fs.locking import FileLock
+pub from loaf.fs.mapping import MappedFile, MappedView
+pub from loaf.fs.metadata import DirEntry, PathStat, DiskUsage
+pub from loaf.fs.path import read_file, write_file
 pub from std.io import IoError

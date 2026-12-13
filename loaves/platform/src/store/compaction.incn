@@ -2,15 +2,15 @@
 
 from rust::std::process import id
 from rust::std::rc import Rc
-from crate.store import EXPECT_ANY, Lookup, Snapshot, ViewRoot, install_segment, owned, read_frame, snapshot, switch
-from crate.store import sync_pages
-from crate.store.index import Entry, IndexCursor, Location, PageWriter, insert, install_pack
-from crate.store.index import installed_reference, page_directory
-from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, remove_tree
-from crate.store.failure_kind import StoreFailure
-from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, frame_identity, leaf_entries
-from crate.store.path import StorePath as Path
-from crate.store.segment_reads import begin_segment_reads, end_segment_reads
+from loaf.store import EXPECT_ANY, Lookup, Snapshot, ViewRoot, install_segment, owned, read_frame, snapshot, switch
+from loaf.store import sync_pages
+from loaf.store.index import Entry, IndexCursor, Location, PageWriter, insert, install_pack
+from loaf.store.index import installed_reference, page_directory
+from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, remove_tree
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, frame_identity, leaf_entries
+from loaf.store.path import StorePath as Path
+from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
 
 
 pub const COMPACTION_BYTES: int = 67108864
