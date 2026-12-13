@@ -148,7 +148,7 @@ An environment resolves through its overlay chain: the project, then `dev` unles
 
 ## `[rust]`
 
-Accepted fields are `name`, `type`, `edition`, `source`, `bin`, `lib`, `build-script` and `lints`. The `name` default is the project identity's final component after replacing each hyphen with an underscore. `type` accepts `lib` (the default) or `proc-macro`. `edition` accepts `2015`, `2018`, `2021` or `2024`, overrides `build.rust-edition` and defaults to `2024`. `build-script` is a boolean and defaults to `false`. Local intake refuses `true`, naming the Loaf identity and the absence of an exact recorded build fact.
+Accepted fields are `name`, `type`, `edition`, `source`, `bin`, `lib`, `build-script`, `link` and `lints`. The `name` default is the project identity's final component after replacing each hyphen with an underscore. `type` accepts `lib` (the default), `rlib`, `dylib`, `cdylib`, `staticlib` or `proc-macro`. `edition` accepts `2015`, `2018`, `2021` or `2024`, overrides `build.rust-edition` and defaults to `2024`. `build-script` is a boolean and defaults to `false`. Local intake refuses `true`, naming the Loaf identity and the absence of an exact recorded build fact. See [Rust facets in 0.6](rust_facets.md) for link declarations, artifacts and refusals.
 
 `[rust.source]` accepts the optional string `root`, relative to the project. The library source is `src/lib.rs` under that directory, or under the project when `root` is omitted. `rust.lib` does not override this discovery.
 
