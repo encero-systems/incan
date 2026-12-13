@@ -1,0 +1,13 @@
+# behavior: A closed generic model with Eq and Hash retains its set element layout
+# expect-stdout:
+#   set key retained
+
+@derive(Eq, Hash)
+pub model Token[T]:
+    pub key: T
+
+def main() -> None:
+    token = Token(key="value")
+    keys: set[Token[str]] = {token}
+    assert len(keys) == 1
+    println("set key retained")
