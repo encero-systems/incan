@@ -149,7 +149,7 @@ const RUST_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
     },
 ];
 
-const GENERATOR_SHA256: &str = "25136cf6882d85e73053e662a0b0ccc545c0240846169828a976972fa7647509";
+const GENERATOR_SHA256: &str = "c51e32f36146ec40b02bb8e2775a87b2bae35895616dcc16001170bd6bccffe2";
 
 /// Project the Rust-interop artifact collections this codec owns into their `artifact-rust` rows; checked calls and
 /// iteration hooks are encoded by `rust_artifact_admission`.
@@ -332,7 +332,7 @@ mod generated_tests {
     #[test]
     fn generated_rust_artifact_schema_and_values_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         use sha2::{Digest, Sha256};
-        let source = include_bytes!("../../../../../../../scripts/generate_checker_artifact_codecs.incn");
+        let source = crate::read_workspace_fixture("scripts/generate_checker_artifact_codecs.incn")?;
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
         assert_eq!(RUST_ARTIFACT_SCHEMA.len(), 34);
         let source = "def owner() -> None:

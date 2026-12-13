@@ -87,11 +87,11 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
     use crate::loaf_index::LoafIndex;
     use std::sync::Arc;
 
-    let sdk = include_str!("../../../../../stdlib/primitives/src/primitives/reflection.incn");
-    let facade = include_str!("../../../../../stdlib/primitives/src/reflection.incn");
-    let tokens = crate::lexer::lex(sdk).map_err(|errors| format!("{errors:?}"))?;
+    let sdk = crate::read_workspace_fixture("loaves/stdlib/primitives/src/primitives/reflection.incn")?;
+    let facade = crate::read_workspace_fixture("loaves/stdlib/primitives/src/reflection.incn")?;
+    let tokens = crate::lexer::lex(&sdk).map_err(|errors| format!("{errors:?}"))?;
     let declaration = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
-    let tokens = crate::lexer::lex(facade).map_err(|errors| format!("{errors:?}"))?;
+    let tokens = crate::lexer::lex(&facade).map_err(|errors| format!("{errors:?}"))?;
     let facade = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let owner_path = vec!["primitives".to_owned(), "reflection".to_owned()];
     let mut modules = Vec::new();
