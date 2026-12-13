@@ -1,33 +1,45 @@
 //! Trait dispatch, clone reads, compiler-generated member identities, value-enum methods, and reflection methods.
 
 use super::{
-    BuiltinMethodId, CallArg, CanonicalSymbolId, CollectionTypeId, Expr, FieldInfo, ImplementationTypeParamInfo,
-    ResolvedType, SemanticSourceTargetKind, Span, Spanned, SurfaceTypeId, SymbolKind, TraitId, Type, TypeChecker,
-    TypeInfo, ValueEnumGeneratedCall, collection_type_id, core_traits, errors, iterator_methods, list_ty,
-    magic_methods, option_ty, stdlib, substitute_resolved_type, surface_types, trait_bounds, type_param_subst_map,
-    union_ty,
+    BuiltinMethodId, CallArg, CanonicalSymbolId, CollectionTypeId, Expr, FieldInfo, ResolvedType,
+    SemanticSourceTargetKind, Span, Spanned, SurfaceTypeId, SymbolKind, TraitId, Type, TypeChecker, TypeInfo,
+    ValueEnumGeneratedCall, collection_type_id, core_traits, errors, iterator_methods, list_ty, magic_methods,
+    option_ty, stdlib, substitute_resolved_type, surface_types, trait_bounds, type_param_subst_map, union_ty,
 };
+use crate::typechecker::check_decl::TraitMethodEntry;
 use incan_semantics_core::SymbolOrigin;
 
 impl TypeChecker {
-    /// Preserve the selected trait owner and receiver contract for downstream lowering.
+    /// Preserve the selected trait owner and receiver contract for downstream lowering. A published supertrait
+    /// edge and a direct standard adoption name the same declaring slot under its standard module.
     pub(super) fn resolved_trait_dispatch(
         &self,
-        trait_name: &str,
-        type_args: Vec<ResolvedType>,
-        origin_module_path: Option<&[String]>,
-        implementation_type_params: Vec<ImplementationTypeParamInfo>,
-        receiver_is_mutable: bool,
+        entry: &TraitMethodEntry,
     ) -> crate::typechecker::ResolvedMethodDispatch {
-        let module_path = origin_module_path
-            .map(<[String]>::to_vec)
-            .or_else(|| incan_lang::lang::stdlib::trait_method_module_segments(trait_name));
+        let trait_name = &entry.origin_trait;
+        let standard = trait_name
+            .strip_prefix("pub::")
+            .and_then(|path| path.rsplit_once("::"))
+            .and_then(|(_, name)| {
+                let module = self.standard_declaring_module(entry.info.identity.as_ref()?)?;
+                Some((name, module))
+            });
+        let (trait_name, module_path) = match standard {
+            Some((name, module)) => (name, Some(module)),
+            None => (
+                trait_name.as_str(),
+                entry
+                    .origin_module_path
+                    .clone()
+                    .or_else(|| stdlib::trait_method_module_segments(trait_name)),
+            ),
+        };
         crate::typechecker::ResolvedMethodDispatch::Trait {
             trait_name: trait_name.to_string(),
             module_path,
-            type_args,
-            implementation_type_params,
-            receiver_is_mutable,
+            type_args: entry.origin_type_args.clone(),
+            implementation_type_params: entry.implementation_type_params.clone(),
+            receiver_is_mutable: entry.info.receiver == Some(crate::ast::Receiver::Mutable),
         }
     }
 
