@@ -423,6 +423,7 @@ model Item with Reconstruct:
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let module = crate::body_ir::build_body_ir_module(&program, &[], &facts, &context);
     let slots = module

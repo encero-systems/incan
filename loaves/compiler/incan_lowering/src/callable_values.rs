@@ -684,6 +684,18 @@ pub fn callable_view_value(
     if exclusive && matches!(&source, PlanType::Closure(held) if held == signature) {
         return unsize_callable(builder, value, source, target, span);
     }
+    let (value, source) = if matches!(&source, PlanType::FunctionItem(_, inputs) if inputs != signature) {
+        let value = crate::slice_inputs::vector_input_item(
+            builder,
+            value,
+            &PlanType::FunctionPointer(signature.to_vec()),
+            span,
+        )?;
+        let source = value_type(builder, &value)?;
+        (value, source)
+    } else {
+        (value, source)
+    };
     if let PlanType::FunctionItem(name, inputs_and_result) = &source
         && let Some(adapted) =
             crate::callable_optionals::adapt_named_item(builder, name, inputs_and_result, signature, exclusive, span)?
