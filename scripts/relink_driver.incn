@@ -27,7 +27,6 @@ from native_build import (
     build_standard_packages,
     build_support_tool,
     driver_selection_environment,
-    project_name,
     publish_support,
     readmit_build_home,
     require_unique_runtime_root,
@@ -261,7 +260,7 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     if relink.standard:
         helper = Some(build_support_tool(tools, Path(relink.helper_home))?)
     compiler_home = relink.compiler_home()
-    prepared = prepare_relink_build(relink, context, toolchain, seed_version, seed, helper, rebuild_native)?
+    prepared = prepare_relink_build(relink, context, toolchain, seed_version, helper, rebuild_native)?
     outcome = compile_relink(relink, prepared, sysroot, source, started)
     if rebuild_native:
         remove_resident_scratch(Path(builder), prepared.home)?
@@ -298,45 +297,9 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     return Ok(built)
 
 
-def source_closure_helper(
-    relink: Relink, context: NativeContext, toolchain: Path, seed: str, helper: Path,
-) -> Result[Path, str]:
-    """
-    Match the private source closure's publication reader to its producer. The seed compiler still builds that
-    closure. When it publishes JSON headers, its own helper owns those headers and the candidate helper consumes
-    only the new compiler's typed headers.
-    """
-    if seed == "":
-        return Ok(helper)
-    name = project_name(relink.repo.joinpath("loaves/stdlib/primitives/loaf.toml"))?
-    header = toolchain.joinpath(f"loaves/{name}/release/{name}.incnlib")
-    file = io_result(header.open("rb"))?
-    prefix = io_result(file.read_exact(4))?
-    if prefix == b"CRMB":
-        return Ok(helper)
-    if prefix[:1] != b"{":
-        return Err(f"unrecognized seed library header: {header.0}")
-
-    seed_lane = context.lane.joinpath("seed-support").joinpath(seed)
-    make_directory(seed_lane)?
-    source = seed_lane.joinpath("incan")
-    if not source.exists():
-        clone_relink_source(relink.repo, source, seed)?
-    revision = command_text("git", ["-C", source.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
-    changes = command_text("git", ["-C", source.0, "status", "--porcelain", "--untracked-files=no"])?.strip()
-    if revision != seed or changes != "":
-        return Err(f"source closure helper requires a clean seed checkout at {seed}: {source.0}")
-    mut tools = context.with_repo(source)
-    tools.lane = seed_lane
-    tools.stdlib = source.joinpath("loaves/stdlib").0
-    tools.evidence = context.evidence.joinpath("seed-support")
-    make_directory(tools.evidence)?
-    return build_support_tool(tools, Path(relink.helper_home))
-
-
 def prepare_relink_build(
     relink: Relink, context: NativeContext, toolchain: Path, seed_version: str,
-    seed: str, helper: Option[Path], rebuild_native: bool,
+    helper: Option[Path], rebuild_native: bool,
 ) -> Result[NativeContext, str]:
     """Prepare the current source tree with the refreshed compiler home or its private native generation."""
     if not rebuild_native:
@@ -345,22 +308,19 @@ def prepare_relink_build(
     match helper:
         None => return Err("rebuilding the native generation requires the native support builder")
         Some(support) =>
-            source_helper = source_closure_helper(relink, context, toolchain, seed, support)?
             temporary = io_result(TemporaryDirectory.try_new())?
             scratch = io_result(temporary.persist())?
             mut bootstrap = context.clone()
             bootstrap.home = scratch
             bootstrap.seed_driver_home = relink.toolchain_home.0
-            match publish_relink_providers(bootstrap, toolchain, seed_version, support, source_helper):
+            match publish_relink_providers(bootstrap, toolchain, seed_version, support):
                 Ok(_) => return Ok(bootstrap)
                 Err(reason) =>
                     remove_resident_scratch(Path(context.builder), scratch)?
                     return Err(reason)
 
 
-def publish_relink_providers(
-    context: NativeContext, seed: Path, seed_version: str, support: Path, source_helper: Path,
-) -> Result[None, str]:
+def publish_relink_providers(context: NativeContext, seed: Path, seed_version: str, support: Path) -> Result[None, str]:
     """Build the candidate's native support, then qualify the seed compiler's standard Loaf publications."""
     toolchain = context.toolchain_directory()
     seed_candidate_toolchain(seed, toolchain)?
@@ -370,7 +330,7 @@ def publish_relink_providers(
     publish_support(context, support)?
     require_unique_runtime_root(context)?
     profiles = standard_profiles(StandardGeneration.SourceClosure)
-    return build_standard_packages(context, source_helper, "relink-bootstrap-", profiles)
+    return build_standard_packages(context, support, "relink-bootstrap-", profiles)
 
 
 def compile_relink(
