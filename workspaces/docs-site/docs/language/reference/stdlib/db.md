@@ -82,6 +82,15 @@ A `BinaryIndex` retains one immutable selection. `field_identity(self) -> bytes`
 
 `BinaryBuffer.digest(self) -> bytes` and `ProjectedBytes.digest(self) -> bytes` return the SHA-256 digest of the selected bytes. `matches(self, other: bytes) -> bool` on either type compares the exact payload without copying it.
 
+## Scalar projections
+
+| API | Contract |
+| --- | --- |
+| `Snapshot.project_scalar[P with Reconstruct, T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T], field: str, projection: ScalarType[P]) -> Result[Option[ProjectedScalar[P]], DbError]` | Return the selected scalar field for a present record. Absent and deleted records return `None`. |
+| `Snapshot.scan_scalar[P with Reconstruct, T with (Reconstruct, Walk)](self, family: Family[T], field: str, projection: ScalarType[P]) -> Result[RecordSet[ProjectedScalar[P], ScalarScan[P]], DbError]` | Acquire a replayable traversal in record identity order. Each demand charges the encoded row size before decoding the field. |
+
+`ProjectedScalar[P]` owns `value: P` and exposes `record: str`, `revision: str`, and `field: str`. The supplied `ScalarType[P]` must equal the field's declared type. `scalar_int()`, `scalar_bool()`, `scalar_str()`, `scalar_bytes()` and `scalar_float()` select the corresponding Incan types. `ScalarType[P].optional(self) -> ScalarType[Option[P]]` adds one declared optional layer. A type mismatch or unsupported projection returns `db.codec`.
+
 ## Maintained binary indexes
 
 | API | Contract |
@@ -165,6 +174,17 @@ The methods below use `T with (Reconstruct, Walk)`.
 `RecordRetention(expire_after: Option[Duration] = None)` defaults to unlimited retention. A successful write assigns its override or the selected family default to the new revision. The deadline is relative to publication. A policy change applies to subsequent writes. A later write replaces the record's previous schedule. Ages must be below 1,000,000,000 seconds and the absolute nanosecond deadline must fit in an `int`.
 
 Each commit processes up to 32 earliest scheduled deadlines. A due row receives a tombstone in the same commit unless that transaction replaces or deletes the row. The `expired` field is true on its `Tombstone` and the resulting `ChangeEvent`. Retained snapshots still read the earlier revision. An idle database or a backlog may leave a due row visible until a later write publishes its expiry.
+
+## Typed referents
+
+| API | Contract |
+| --- | --- |
+| `Snapshot.link[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[LogicalRef, DbError]` | Encode the local store, declared family, model selector and logical record identity. |
+| `Snapshot.follow[T with (Reconstruct, Walk)](self, family: Family[T], link: LogicalRef) -> Result[RecordState[T], DbError]` | Resolve within the selected snapshot. Foreign store, family and model coordinates return `db.scope`. |
+| `Snapshot.observe_revision[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[Option[ObservedRevision], DbError]` | Save the exact snapshot and binding revision of a present record. |
+| `View.follow_observation[T with (Reconstruct, Walk)](self, family: Family[T], observation: ObservedRevision) -> Result[RecordVersion[T], DbError]` | Acquire the exact revision in its original view while its history is available. Released history or a changed revision identity returns `db.unavailable`. |
+
+Both coordinate types expose `to_frame(self, mut budget: Budget) -> Result[bytes, CrumbError]` and static `from_frame(data: bytes, mut budget: Budget) -> Result[Self, CrumbError]`. Store the encoded coordinates in a `bytes` field. The reader needs a matching typed family to resolve the target. A saved observation owns no retention lease.
 
 ## Typed reference claims
 

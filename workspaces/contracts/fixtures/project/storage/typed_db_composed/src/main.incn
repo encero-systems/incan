@@ -3,6 +3,7 @@
 # cli-commands:
 #   run src/main.incn -- write
 #   run src/main.incn -- read
+#   run src/main.incn -- missing
 # expect-stdout:
 #   composed rows agree
 
@@ -38,6 +39,11 @@ pub model Function:
     pub entry: Option[SourceSpan]
 
 
+pub model FunctionLinks:
+    pub current: list[bytes]
+    pub historical: bytes
+
+
 def main() -> Result[None, str]:
     """Write in one process and reconstruct under an independent database and index acquisition."""
     argv = args().map_err((error) => error.message())?
@@ -45,6 +51,8 @@ def main() -> Result[None, str]:
     if argv[1] == "write":
         write_rows(database)?
         verify_index_at_expiry()?
+    elif argv[1] == "missing":
+        refuse_missing_payload(database)?
     else:
         verify_rows(database)?
     println("composed rows agree")
@@ -88,11 +96,19 @@ def write_rows(database: db.Database) -> Result[None, str]:
         Err(error) => assert error.kind == db.DbFailure.Conflict
         Ok(_) => return Err("a unique index accepted duplicate values")
     payload = encode_bytes(source, budget).map_err((error) => error.message())?
-    digest = hexlify(sha256.digest(payload))
-    backing = Path("composition.db").joinpath("segments").joinpath(digest + ".seg")
-    stored = backing.read_bytes().map_err((error) => error.message())?
+    stored = backing_path(payload).read_bytes().map_err((error) => error.message())?
     assert stored == payload
-    ids = "\n".join([first.identity(), equal.identity(), collision.identity()])
+    selected = store.snapshot().map_err(db_error)?
+    coordinate = selected.link(family, first).map_err(db_error)?
+    observation = match selected.observe_revision(family, first).map_err(db_error)?:
+        Some(value) => value
+        None => return Err("the written record could not be observed")
+    links = store.family[FunctionLinks]("links").map_err(db_error)?
+    _ = writer_handle.declare(links).map_err(db_error)?
+    logical = coordinate.to_frame(budget).map_err((error) => error.message())?
+    historical = observation.to_frame(budget).map_err((error) => error.message())?
+    link = writer_handle.insert(links, FunctionLinks(current=[logical], historical=historical)).map_err(db_error)?
+    ids = "\n".join([first.identity(), equal.identity(), collision.identity(), link.identity()])
     return Path("identities").write_text(ids, "utf-8", "strict", None).map_err((error) => error.message())
 
 
@@ -147,7 +163,8 @@ def verify_rows(database: db.Database) -> Result[None, str]:
     assert keys.find(other) == [ids[2]]
     assert alternate.find(first) == [ids[2]]
     assert keys.find(b"missing") == []
-    return verify_maintained(database, snapshot, family, ids)
+    verify_maintained(database, snapshot, family, ids)?
+    return verify_reopened_links(store, family, ids[3])
 
 
 def verify_maintained(
@@ -180,6 +197,48 @@ def verify_maintained(
     assert sorted(after.find(other, limits).map_err(db_error)?) == sorted([ids[0], ids[2]])
     assert sorted(index.find(first, limits).map_err(db_error)?) == sorted([ids[0], ids[1]])
     return Ok(None)
+
+
+def verify_reopened_links(store: db.Store, family: db.Family[Function], identity: str) -> Result[None, str]:
+    """Resolve both retained historical evidence and a logical link written by the previous process."""
+    view = store.view("home").map_err(db_error)?
+    selected = view.snapshot().map_err(db_error)?
+    links = selected.family[FunctionLinks]("links").map_err(db_error)?
+    record = selected.record_id(links, identity).map_err(db_error)?
+    value = match selected.get(links, record).map_err(db_error)?:
+        db.RecordState.Present(row) => row.value
+        _ => return Err("the stored links disappeared after reopening")
+    mut budget = operation_budget().map_err((error) => error.message())?
+    logical = db.LogicalRef.from_frame(value.current[0], budget).map_err((error) => error.message())?
+    observed = db.ObservedRevision.from_frame(value.historical, budget).map_err((error) => error.message())?
+    match selected.follow(family, logical).map_err(db_error)?:
+        db.RecordState.Present(row) => assert row.value.key == b"attachment-121495"
+        _ => return Err("the reopened link did not resolve in the successor snapshot")
+    old = view.follow_observation(family, observed).map_err(db_error)?
+    assert old.value.key == b"attachment-115976"
+    return Ok(None)
+
+
+def refuse_missing_payload(database: db.Database) -> Result[None, str]:
+    """Return a typed integrity failure when the selected physical referent is unavailable."""
+    coordinates = Path("identities").read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n")
+    mut budget = operation_budget().map_err((error) => error.message())?
+    value = example(b"attachment-121495", b"attachment-115976")
+    payload = encode_bytes(value, budget).map_err((error) => error.message())?
+    backing_path(payload).unlink().map_err((error) => error.message())?
+    selected = database.read().acquire().map_err(db_error)?
+    family = selected.family[Function]("functions").map_err(db_error)?
+    record = selected.record_id(family, coordinates[2]).map_err(db_error)?
+    match selected.get(family, record):
+        Err(error) => assert error.kind == db.DbFailure.Corruption
+        Ok(_) => return Err("a missing shared payload did not return a typed failure")
+    return Ok(None)
+
+
+def backing_path(payload: bytes) -> Path:
+    """Locate the immutable content file in this fixture's own database."""
+    digest = hexlify(sha256.digest(payload))
+    return Path("composition.db").joinpath("segments").joinpath(digest + ".seg")
 
 
 def check_function(restored: Function) -> Result[None, str]:
