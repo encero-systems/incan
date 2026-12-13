@@ -1,4 +1,4 @@
-# behavior: Composed records survive a restart and field lookup resolves digest collisions
+# behavior: Reopened records share payload storage and maintained indexes verify typed equality across collisions
 # fresh-project:
 # cli-commands:
 #   run src/main.incn -- write
@@ -8,9 +8,11 @@
 
 from std import db
 from std.data import BatchLimits
+from std.datetime.runtime import Duration
 from std.environ import args
 from std.fs import Path
 from std.primitives.crumb import operation_budget
+from std.primitives.crumb.typed_value import encode_bytes
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 
@@ -42,6 +44,7 @@ def main() -> Result[None, str]:
     database = db.open(Path("composition.db"))
     if argv[1] == "write":
         write_rows(database)?
+        verify_index_at_expiry()?
     else:
         verify_rows(database)?
     println("composed rows agree")
@@ -78,8 +81,40 @@ def write_rows(database: db.Database) -> Result[None, str]:
     collision = writer.insert(family, example(b"attachment-121495", b"attachment-115976")).map_err(db_error)?
     _ = writer.commit().map_err(db_error)?
     assert first.identity() != equal.identity()
+    writer_handle = database.write().acquire().map_err(db_error)?
+    limits = BatchLimits(records=3, bytes=32768)
+    _ = writer_handle.create_bytes_index(family, "by attachment", "key", limits).map_err(db_error)?
+    match writer_handle.create_bytes_index(family, "unique attachment", "key", limits, unique=true):
+        Err(error) => assert error.kind == db.DbFailure.Conflict
+        Ok(_) => return Err("a unique index accepted duplicate values")
+    payload = encode_bytes(source, budget).map_err((error) => error.message())?
+    digest = hexlify(sha256.digest(payload))
+    backing = Path("composition.db").joinpath("segments").joinpath(digest + ".seg")
+    stored = backing.read_bytes().map_err((error) => error.message())?
+    assert stored == payload
     ids = "\n".join([first.identity(), equal.identity(), collision.identity()])
     return Path("identities").write_text(ids, "utf-8", "strict", None).map_err((error) => error.message())
+
+
+def verify_index_at_expiry() -> Result[None, str]:
+    """Publish a complete empty index when its source row expires during index creation."""
+    database = db.memory()
+    store = database.acquire().map_err(db_error)?
+    family = store.family[Function]("functions").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    record = writer.insert(
+        family, example(b"due", b"none"), expire_after=Some(Duration.seconds(0)),
+    ).map_err(db_error)?
+    limits = BatchLimits(records=1, bytes=32768)
+    receipt = writer.create_bytes_index(family, "with expiry", "key", limits).map_err(db_error)?
+    selected = receipt.snapshot()
+    match selected.get(family, record).map_err(db_error)?:
+        db.RecordState.Deleted(tombstone) => assert tombstone.expired
+        _ => return Err("a due row was not expired during index creation")
+    index = selected.field_index(family, "with expiry").map_err(db_error)?
+    assert index.find(b"due", limits).map_err(db_error)? == []
+    return Ok(None)
 
 
 def verify_rows(database: db.Database) -> Result[None, str]:
@@ -112,6 +147,38 @@ def verify_rows(database: db.Database) -> Result[None, str]:
     assert keys.find(other) == [ids[2]]
     assert alternate.find(first) == [ids[2]]
     assert keys.find(b"missing") == []
+    return verify_maintained(database, snapshot, family, ids)
+
+
+def verify_maintained(
+    database: db.Database, snapshot: db.Snapshot, family: db.Family[Function], ids: list[str],
+) -> Result[None, str]:
+    """Observe atomic updates, deletion and exact equality in independent index generations."""
+    first = b"attachment-115976"
+    other = b"attachment-121495"
+    limits = BatchLimits(records=3, bytes=32768)
+    index = snapshot.field_index(family, "by attachment").map_err(db_error)?
+    assert index.field_identity() == snapshot.index_bytes(family, "key", limits).map_err(db_error)?.field_identity()
+    assert sorted(index.find(first, limits).map_err(db_error)?) == sorted([ids[0], ids[1]])
+    assert index.find(other, limits).map_err(db_error)? == [ids[2]]
+    ordered = index.between(first, b"z", limits).map_err(db_error)?
+    assert sorted(ordered[:2]) == sorted([ids[0], ids[1]]) and ordered[2] == ids[2]
+    match snapshot.field_index(family, "unique attachment"):
+        Err(error) => assert error.kind == db.DbFailure.Unavailable
+        Ok(_) => return Err("the failed unique build published a partial definition")
+    one = snapshot.record_id(family, ids[0]).map_err(db_error)?
+    two = snapshot.record_id(family, ids[1]).map_err(db_error)?
+    match (snapshot.get(family, one).map_err(db_error)?, snapshot.get(family, two).map_err(db_error)?):
+        (db.RecordState.Present(left), db.RecordState.Present(right)) => assert left.revision != right.revision
+        _ => return Err("one logical identity was lost in its shared payload")
+    mut writer = database.transaction().acquire().map_err(db_error)?
+    writer.put(family, one, example(other, first)).map_err(db_error)?
+    writer.delete(family, two).map_err(db_error)?
+    _ = writer.commit().map_err(db_error)?
+    after = database.read().acquire().map_err(db_error)?.field_index(family, "by attachment").map_err(db_error)?
+    assert after.find(first, limits).map_err(db_error)? == []
+    assert sorted(after.find(other, limits).map_err(db_error)?) == sorted([ids[0], ids[2]])
+    assert sorted(index.find(first, limits).map_err(db_error)?) == sorted([ids[0], ids[1]])
     return Ok(None)
 
 

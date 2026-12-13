@@ -5,16 +5,14 @@ from rust::std::rc import Rc
 from pub::incan_platform.ipc import session_id
 from pub::incan_platform.store import (
     EXPECT_ABSENT, EXPECT_ANY, HOME_VIEW, BindingLookup, Lookup, PresentBinding, Snapshot as StoreSnapshot,
-    begin_compared, check_format, commit_strict,
+    begin_compared, commit_strict,
     locate_value, lookup, lookup_binding, lookup_binding_metadata, read_frame, snapshot as snapshot_store,
-    store_identity,
 )
-from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write
+from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, binding_revision
 from pub::incan_platform.store.collection import collect_layouts, inspect_history, registered_readers
 pub from pub::incan_platform.store.collection import HistoryHolder, ReclaimedRevision
 from pub::incan_platform.store.compaction import COMPACTION_BYTES, compact_bounded
 from pub::incan_platform.store.disk import root as disk_root
-from pub::incan_platform.store.files import place_synced
 from pub::incan_platform.store.history import acquire_revision, current_revision, set_history as set_store_history
 pub from pub::incan_platform.store.history_state import HistoryPolicy
 from pub::incan_platform.store.history_state import default_policy
@@ -37,6 +35,9 @@ from std.primitives.hex import hexlify
 from std.primitives.reflection import Reconstruct, ShapeInfo, Walk
 from std.primitives.text import copy_frozen_bytes
 from std.primitives.views import MappedFile, MappedView
+pub from crate.field_index import FieldIndex
+from crate.field_index import BinaryIndexDefinition, create as create_field_index, maintain as maintain_indexes
+from crate.open_store import absolute_root, open_disk
 from crate.schema import check_descriptor, descriptor_bytes
 from crate.spool import policy as spool_policy
 from crate.outcomes import resolve as resolve_commit
@@ -44,6 +45,8 @@ pub from crate.outcomes import CommitOutcome, CommitTicket, ReadTrace
 from crate.sequences import BinaryScan, Scan, scan as scan_records, scan_binary
 pub from crate.sequences import Table
 from crate.projections import BinarySelector
+pub from crate.rows import Family, RecordId, RecordState, RecordVersion, Tombstone
+from crate.rows import FamilyState, RecordIdState
 pub from crate.retention import RecordRetention
 from crate.retention import RetentionWrite, expired as row_expired, maintain, policy_key, policy_value, selected_policy
 pub from crate.projections import BinaryBuffer, ProjectedBytes
@@ -52,9 +55,7 @@ pub from crate.errors import DbError, DbFailure, OperationError
 from crate.errors import binary_index_error, codec_error, failure, publication_error, store_error
 
 
-const FORMAT_NAME: str = "DB_FORMAT"
 const CLAIM_PREFIX: FrozenBytes = b"DBRG\x01"
-const FORMAT_BYTES: FrozenBytes = b"incan.std.db/1\n"
 static memory_serial: int = 0
 
 
@@ -100,117 +101,6 @@ pub model CompactionReport:
     pub segments: int
     pub revisions: list[ReclaimedRevision]
     pub holders: list[HistoryHolder]
-
-
-model FamilyState[M]:
-    """The checked construction inputs for an acquired Family."""
-
-    pub store: str
-    pub label: str
-    pub prefix: str
-    pub model_descriptor: Description
-    pub model_shape: ShapeInfo
-
-
-pub model Family[T]:
-    """A family name in one store and its checked model descriptor."""
-
-    store: str
-    label: str
-    prefix: str
-    model_descriptor: Description
-    model_shape: ShapeInfo
-
-    @staticmethod
-    pub def capture(state: FamilyState[T]) -> Self:
-        """Retain the module's checked construction inputs."""
-        return Family(
-            store=state.store,
-            label=state.label,
-            prefix=state.prefix,
-            model_descriptor=state.model_descriptor,
-            model_shape=state.model_shape,
-        )
-
-    pub def store_identity(self) -> str:
-        """Return the originating store identity."""
-        return self.store
-
-    pub def name(self) -> str:
-        """Return the declared family name within the store."""
-        return self.label
-
-    pub def namespace(self) -> str:
-        """Return the store's key namespace for this family."""
-        return self.prefix
-
-    pub def descriptor(self) -> Description:
-        """Return the checked model description associated with this family handle."""
-        return self.model_descriptor
-
-    pub def shape(self) -> ShapeInfo:
-        """Return the checked model shape used to plan reconstruction for this family."""
-        return self.model_shape
-
-
-model RecordIdState[M]:
-    """The checked construction inputs for an acquired RecordId."""
-
-    pub store: str
-    pub family: str
-    pub key: str
-
-
-pub model RecordId[T]:
-    """The stable identity of one record, scoped to its originating store and family."""
-
-    store: str
-    family: str
-    key: str
-
-    @staticmethod
-    pub def capture(state: RecordIdState[T]) -> Self:
-        """Retain the module's checked construction inputs."""
-        return RecordId(
-            store=state.store,
-            family=state.family,
-            key=state.key,
-        )
-
-    pub def identity(self) -> str:
-        """Return the record identity within its family."""
-        return self.key
-
-    pub def store_identity(self) -> str:
-        """Return the scope of the record's originating store."""
-        return self.store
-
-    pub def family_identity(self) -> str:
-        """Return the originating family scope within the store."""
-        return self.family
-
-
-pub model RecordVersion[T]:
-    """A typed value and the immutable revision selected by a snapshot."""
-
-    pub record: RecordId[T]
-    pub revision: str
-    pub value: T
-
-
-pub model Tombstone:
-    """The revision that made a record absent from the live family."""
-
-    pub revision: str
-    pub expired: bool = false
-
-
-pub enum RecordState[T]:
-    """A live value, retained deletion or genuinely absent identity."""
-
-    Present(RecordVersion[T])
-    Deleted(Tombstone)
-    Absent
 
 
 pub model Database:
@@ -542,7 +432,8 @@ pub model Snapshot:
             None => return Ok(None)
         match read_frame(selected.root, key, location).map_err((error) => store_error("project bytes", error))?:
             Lookup.Found(row) =>
-                projected = selector.read(selected, row.view, record.identity(), hexlify(location.digest), budget)
+                revision = binding_revision(key, location)
+                projected = selector.read(selected, row.view, record.identity(), revision, budget)
                 return projected.map((value) => Some(value)).map_err(
                     (error) => codec_error("project bytes", key, error),
                 )
@@ -575,6 +466,12 @@ pub model Snapshot:
         return BinaryIndex.build(selected, record_prefix(family.namespace()), selector, limits).map_err(
             (error) => binary_index_error(field, error),
         )
+
+    pub def field_index[T](self, family: Family[T], name: str) -> Result[FieldIndex, DbError]:
+        """Open a named binary index whose complete generation belongs to this snapshot."""
+        selected = self.selected("open index")?
+        self.admit_family(selected, family)?
+        return FieldIndex.open(selected, family.namespace(), name)
 
     pub def grant[T with (Reconstruct, Walk)](
         self, family: Family[T], record: RecordId[T], mut budget: Budget,
@@ -699,6 +596,14 @@ pub model Writer:
         pending.declare(family)?
         return pending.commit()
 
+    pub def create_bytes_index[T with (Reconstruct, Walk)](
+        self, family: Family[T], name: str, field: str, limits: BatchLimits, unique: bool = false,
+    ) -> Result[CommitReceipt, DbError]:
+        """Publish a complete index over a required bytes field in this family."""
+        mut pending = self.begin()?
+        pending.create_bytes_index(family, name, field, limits, unique)?
+        return pending.commit()
+
     pub def set_retention[T with (Reconstruct, Walk)](
         self, family: Family[T], policy: RecordRetention,
     ) -> Result[CommitReceipt, DbError]:
@@ -755,6 +660,7 @@ pub model Transaction:
     pending: dict[str, Rc[Write]] = {}
     pending_bytes: int = 0
     retention_writes: dict[str, RetentionWrite] = {}
+    new_index: Option[BinaryIndexDefinition] = None
 
     @staticmethod
     pub def capture(state: TransactionState) -> Transaction:
@@ -790,6 +696,25 @@ pub model Transaction:
         encoded = descriptor_bytes(family.descriptor(), family.shape(), budget)
         value = encoded.map_err((error) => codec_error("declare", family.name(), error))?
         self.stage(key, KIND_VALUE, value, EXPECT_ANY)?
+        return Ok(None)
+
+    pub def create_bytes_index[T](
+        mut self, family: Family[T], name: str, field: str, limits: BatchLimits, unique: bool = false,
+    ) -> Result[None, DbError]:
+        """Stage one checked binary definition and its complete coverage for this atomic publication."""
+        if self.new_index is not None:
+            return Err(failure(DbFailure.Resource, "create index", name))
+        self.admit_family(family)?
+        base = self.selected("create index")?
+        mut budget = operation_budget().map_err((error) => codec_error("create index", name, error))?
+        selector = BinarySelector.resolve(family.shape(), field, budget).map_err(
+            (error) => codec_error("create index", name, error),
+        )?
+        definition = BinaryIndexDefinition(family=family.namespace(), name=name, selector=selector, unique=unique)
+        for write in create_field_index(base, definition, limits)?:
+            key = write.as_ref().key.clone()
+            self.pending[key] = write
+        self.new_index = Some(definition)
         return Ok(None)
 
     pub def set_retention[T with (Reconstruct, Walk)](
@@ -859,6 +784,10 @@ pub model Transaction:
         for change in maintenance:
             key = change.as_ref().key.clone()
             writes[key] = change
+        index_updates = maintain_indexes(selected, writes, self.new_index)?
+        for change in index_updates:
+            key = change.as_ref().key.clone()
+            writes[key] = change
         pending.writes = [writes[key].clone() for key in sorted([key for key in writes.keys()])]
         identity = pending.id
         self.abort()
@@ -877,6 +806,7 @@ pub model Transaction:
         self.pending = {}
         self.pending_bytes = 0
         self.retention_writes = {}
+        self.new_index = None
         self.base = None
 
     def selected(self, operation: str) -> Result[StoreSnapshot, DbError]:
@@ -893,7 +823,7 @@ pub model Transaction:
         key = checked_key(self.identity, family, record, "put")?
         mut budget = operation_budget().map_err((error) => codec_error("put", key, error))?
         data = encode_bytes(value, budget).map_err((error) => codec_error("put", key, error))?
-        self.stage(key, KIND_VALUE, data, precondition)?
+        self.stage(key, KIND_VALUE, data, precondition, shared=true)?
         self.retention_writes[key] = RetentionWrite(family=family.namespace(), expire_after=expire_after)
         return Ok(None)
 
@@ -911,7 +841,9 @@ pub model Transaction:
             return Some(self.pending[key].clone())
         return None
 
-    def stage(mut self, key: str, kind: int, value: bytes, precondition: int) -> Result[None, DbError]:
+    def stage(
+        mut self, key: str, kind: int, value: bytes, precondition: int, shared: bool = false,
+    ) -> Result[None, DbError]:
         """Admit the replacement before changing the staged state or losing an insert's precondition."""
         mut expect = precondition + 0
         mut previous_bytes = 0
@@ -928,7 +860,12 @@ pub model Transaction:
             view = backing.view(0, backing.len())
             if view is None:
                 return Err(failure(DbFailure.Corruption, "stage", key))
-            self.pending[key] = Rc.new(Write(key=key, kind=kind, value=b"", expect=expect, mapped=view))
+            self.pending[key] = Rc.new(Write(key=key, kind=kind, value=b"", expect=expect, mapped=view, shared=shared))
+        elif shared:
+            view = view_bytes(value, "stage", key)?
+            self.pending[key] = Rc.new(Write(
+                key=key, kind=kind, value=b"", expect=expect, mapped=Some(view), shared=true,
+            ))
         else:
             self.pending[key] = Rc.new(Write(key=key, kind=kind, value=value, expect=expect))
         self.pending_bytes = size
@@ -1120,50 +1057,6 @@ pub def reconstruct_grant[T with (Reconstruct, Walk)](
 ) -> Result[RevisionRef[T], DbError]:
     """Reconstruct only the exact independently granted reference."""
     return permitted.reconstruct(claim, budget)
-
-
-def absolute_root(root: StorePath) -> Result[StorePath, DbError]:
-    """Anchor a disk selection at acquisition without resolving its final component through symlinks."""
-    location = match Path(root.value).absolute():
-        Ok(path) => path
-        Err(_) => return Err(failure(DbFailure.Io, "open", root.value))
-    return Ok(root.at(location.0))
-
-
-def open_disk(root: StorePath) -> Result[str, DbError]:
-    """Provision a new directory or validate an already marked database."""
-    marker = root.joinpath(FORMAT_NAME)
-    if root.is_symlink() or marker.is_symlink():
-        return Err(failure(DbFailure.Format, "open", root.value))
-    if not root.exists():
-        if root.store_mkdir(false, false).is_err():
-            return Err(failure(DbFailure.Io, "create", root.value))
-        place_synced(marker, copy_frozen_bytes(FORMAT_BYTES)).map_err((error) => store_error("create", error))?
-    if not root.is_dir() or not marker.is_file():
-        return Err(failure(DbFailure.Format, "open", root.value))
-    check_marker(marker)?
-    check_format(root).map_err((error) => store_error("open", error))?
-    identity = store_identity(root).map_err((error) => store_error("open", error))?
-    manage_layouts(root, registered_readers).map_err((error) => store_error("open", error))?
-    return Ok(identity)
-
-
-def check_marker(marker: StorePath) -> Result[None, DbError]:
-    """Admit only the exact fixed-size format marker before copying any part of it."""
-    length = len(FORMAT_BYTES)
-    listed = match marker.store_stat():
-        Ok(stat) => stat
-        Err(_) => return Err(failure(DbFailure.Io, "open", marker.value))
-    if listed.length != length:
-        return Err(failure(DbFailure.Format, "open", marker.value))
-    contents = match marker.store_map_read():
-        Ok(view) => view
-        Err(_) => return Err(failure(DbFailure.Io, "open", marker.value))
-    if contents.len() == length:
-        if let Some(view) = contents.view(0, length):
-            if view.to_bytes() == copy_frozen_bytes(FORMAT_BYTES):
-                return Ok(None)
-    return Err(failure(DbFailure.Format, "open", marker.value))
 
 
 def family_for[T with (Reconstruct, Walk)](identity: str, name: str) -> Result[Family[T], DbError]:
