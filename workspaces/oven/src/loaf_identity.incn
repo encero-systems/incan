@@ -2,6 +2,8 @@
 
 pub from pub::incan_registry_contract.loaf_identity import (
     RESERVED_SCOPES,
+    STANDARD_SCOPE,
+    LOAVES_PUB_REGISTRY_ID,
     crate_name,
     is_adopted_scope,
     refuse_capitals,

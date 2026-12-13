@@ -23,14 +23,14 @@ use crate::types::{ListLeaf, PlanType, source_span};
 #[test]
 fn product_keeps_a_rust_external() -> Result<(), String> {
     let method = package_symbol(
-        "incan_stdlib_system",
+        "std/system",
         &["fs", "path"],
         "read_text",
         SymbolNamespace::Member,
         SemanticSourceTargetKind::Method,
     );
     let function = package_symbol(
-        "incan_stdlib_data",
+        "std/data",
         &["json"],
         "parse_jsonl",
         SymbolNamespace::OrdinaryLexical,
@@ -90,7 +90,7 @@ fn product_keeps_a_rust_external() -> Result<(), String> {
         "the Rust external did not survive its product"
     );
     let model = package_symbol(
-        "incan_stdlib_system",
+        "std/system",
         &["fs", "path"],
         "Path",
         SymbolNamespace::OrdinaryLexical,

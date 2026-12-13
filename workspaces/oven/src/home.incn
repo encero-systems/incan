@@ -12,6 +12,7 @@ standard packages come from.
 """
 
 from request_environment import get_or
+from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from intake import load_project, ManifestReader
 from manifest_intent import ProjectIntent
@@ -33,7 +34,7 @@ pub model StandardPackage:
 
 pub def standard_artifact_dir(package: str, profile: str) -> Result[Path, str]:
     """The artifact directory of the standard package `package` for `profile`, in the selected target's toolchain."""
-    return Ok(toolchain_directory()?.joinpath("loaves").joinpath(package).joinpath(profile))
+    return Ok(toolchain_directory()?.joinpath("loaves").joinpath(artifact_stem(package)).joinpath(profile))
 
 
 pub def dependency_artifact_dir(root_project: str, package: str, profile: str) -> Path:

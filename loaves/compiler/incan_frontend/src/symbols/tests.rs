@@ -28,7 +28,7 @@ fn every_builtin_function_registry_entry_has_a_canonical_identity() -> Result<()
 #[test]
 fn compiled_package_declarations_are_minted_in_the_package_origin() -> Result<(), String> {
     let mut table = SymbolTable::new();
-    table.set_package_identity(Some("incan_stdlib_system".to_string()));
+    table.set_package_identity(Some("std/system".to_string()));
     table.set_module_path(vec!["fs".to_string(), "path".to_string()]);
     let id = table.define_with_target_kind(
         Symbol {
@@ -48,7 +48,7 @@ fn compiled_package_declarations_are_minted_in_the_package_origin() -> Result<()
     assert_eq!(
         identity.origin,
         SymbolOrigin::Package {
-            library: "incan_stdlib_system".to_string(),
+            library: "std/system".to_string(),
             module_path: vec!["fs".to_string(), "path".to_string()],
         }
     );

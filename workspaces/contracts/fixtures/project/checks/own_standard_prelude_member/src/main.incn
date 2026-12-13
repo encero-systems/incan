@@ -1,4 +1,5 @@
 # behavior: Checking one file resolves methods re-exported by its Loaf's own standard namespace prelude (#4248).
+# standard-library-source:
 # cli-commands:
 #   check src/main.incn --profile release --format json
 # expect-stderr:

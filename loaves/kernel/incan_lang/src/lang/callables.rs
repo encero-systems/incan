@@ -11,7 +11,7 @@ pub const MODULE_PATH: &[&str] = &["std", "traits", "callable"];
 
 /// The package that publishes the standard callable declaration. Its identity is part of the installed native
 /// generation, so the compiler recognizes the declaration only from this package.
-pub const PACKAGE: &str = "incan_stdlib_primitives";
+pub const PACKAGE: &str = super::stdlib::STDLIB_PRIMITIVES_LOAF;
 
 /// Internal type constructor for the result of an open callable marker. Its sole argument is the checked callable
 /// type, whose retained signature supplies the result when the enclosing function or method is instantiated.

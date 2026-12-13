@@ -126,7 +126,7 @@ model ManifestStore:
         return digests
 
     pub def project(
-        mut self, root: Path, snapshot: ManifestSnapshot, issued: bool = false,
+        mut self, root: Path, snapshot: ManifestSnapshot, issued: bool = false, standard: bool = false,
     ) -> Result[LocalProject, IntakeError]:
         """Normalize an exact snapshot once within the caller-owned preparation context."""
         if root.0 in self.projects:
@@ -138,7 +138,7 @@ model ManifestStore:
             self.root = root.0
             self.git.select_workspace(root)?
             self.adopt_root_lock(root)
-        mut intent = intent_from_snapshot(snapshot, issued)?
+        mut intent = intent_from_snapshot(snapshot, issued, standard)?
         require_disjoint_sources(root, snapshot)?
         intent = self.locate_edges(root, intent, snapshot.evidence)?
         # A script that names the conventional library is ignored; the library is built as one (`manifest_tolerance`).
@@ -430,12 +430,14 @@ pub def editor_placement(reader: ManifestReader) -> Option[OverlayLocation]:
     return held.deref().git.editor_placement()
 
 
-pub def read_project(root: Path, reader: ManifestReader = ManifestReader()) -> Result[LocalProject, IntakeError]:
+pub def read_project(
+    root: Path, reader: ManifestReader = ManifestReader(), standard: bool = false,
+) -> Result[LocalProject, IntakeError]:
     """Normalize one parsed generation once, preserving its raw evidence and the independent parsed view."""
     snapshot = read_manifest_snapshot(root, reader)?
     issued = reader.admits_issued(snapshot)?
     mut held = reader.state.as_ref().borrow_mut()
-    return held.deref_mut().project(root, snapshot, issued)
+    return held.deref_mut().project(root, snapshot, issued, standard)
 
 
 def require_disjoint_sources(root: Path, snapshot: ManifestSnapshot) -> Result[None, IntakeError]:
@@ -521,9 +523,11 @@ pub def entry_selection(path: Path, reader: ManifestReader) -> Result[Option[Ent
     return Ok(None)
 
 
-pub def load_project(root: Path, reader: ManifestReader = ManifestReader()) -> Result[LocalProject, IntakeError]:
+pub def load_project(
+    root: Path, reader: ManifestReader = ManifestReader(), standard: bool = false,
+) -> Result[LocalProject, IntakeError]:
     """Validate script paths against one snapshot; conventional libraries and test-only packages need no script."""
-    project = read_project(root, reader)?
+    project = read_project(root, reader, standard)?
     intent = project.intent
     source = project.evidence.source
     manifest = root.joinpath("loaf.toml")

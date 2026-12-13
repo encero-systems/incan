@@ -1,0 +1,30 @@
+# behavior: a standard model retains its six identity bytes and supplies the selector of a consumer's list field (#2519, #2706)
+# cli-commands:
+#   run . --profile release
+# expect-stdout:
+#   df195e61bb0c
+#   list<record@df195e61bb0c>
+#   described
+
+from std.data import BatchLimits
+from std.primitives import copy_frozen_bytes, hexlify
+from std.primitives.crumb import Budget, CrumbError
+from std.primitives.crumb.typed_value import describe
+from std.reflection import ShapeInfo
+
+
+model Consumer:
+    pub items: list[BatchLimits]
+
+
+def main() -> Result[None, CrumbError]:
+    """Read the provider's persistent shape and describe an enclosing consumer model."""
+    match ShapeInfo.of[BatchLimits]().identity:
+        Some(identity) => println(hexlify(copy_frozen_bytes(identity)))
+        None => println("missing model identity")
+    match Consumer.__fields__()[0].stored_type:
+        Some(selector) => println(selector)
+        None => println("missing stored type")
+    _ = describe[Consumer](Budget.create(1024, 1024, 8)?)?
+    println("described")
+    return Ok(None)

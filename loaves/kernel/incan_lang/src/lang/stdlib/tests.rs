@@ -18,7 +18,7 @@ fn known_stdlib_modules_cover_existing_surface_paths() {
     assert!(is_known_stdlib_module(&segs(&["std", "primitives", "async"])));
     assert!(is_known_stdlib_module(&segs(&["std", "primitives", "async", "task"])));
     assert!(is_known_stdlib_module(&segs(&["std", "primitives", "vocab"])));
-    let policy = crate::lang::standard_packages::standard_package_namespace_policy("incan_stdlib_primitives");
+    let policy = crate::lang::standard_packages::standard_package_namespace_policy("std/primitives");
     assert_eq!(
         policy.map(|policy| policy.namespace_roots.as_slice()),
         Some(
@@ -39,7 +39,7 @@ fn known_stdlib_modules_cover_existing_surface_paths() {
     );
     assert_eq!(
         find_namespace("primitives").and_then(|namespace| namespace.package),
-        Some("incan_stdlib_primitives")
+        Some("std/primitives")
     );
     assert!(is_known_stdlib_module(&segs(&["std", "testing"])));
     assert!(is_known_stdlib_module(&segs(&["std", "web"])));

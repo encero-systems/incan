@@ -1,5 +1,6 @@
 //! Bind runtime operations to authenticated compiled frames or ordinary governed body instances.
 
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use std::collections::BTreeMap;
 
 use incan_mir_plan_native::{
@@ -98,8 +99,11 @@ pub fn layout_runtime_requirements(modules: &[BodyIrModule], file: &str) -> Vec<
 
 /// Request this exact path once from its admitted package. A proven native path keeps its existing ABI.
 pub fn sealed_runtime_path(module: &BodyIrModule, path: &str) -> bool {
+    let Some(owner) = runtime_package(path) else {
+        return false;
+    };
     for (package, native_paths) in &module.runtime_binding_scopes {
-        if path.starts_with(&format!("{package}::")) {
+        if package == owner {
             return !native_paths.iter().any(|native| native == path);
         }
     }
@@ -200,13 +204,18 @@ fn retain_runtime_requirement(
     }
 }
 
+/// Select the canonical Loaf that owns a compiler-introduced native runtime path.
+pub fn runtime_package(path: &str) -> Option<&'static str> {
+    match path.split_once("::")?.0 {
+        "incan_native_runtime" => Some("incan_native_runtime"),
+        "incan_stdlib_primitives" => Some(STDLIB_PRIMITIVES_LOAF),
+        _ => None,
+    }
+}
+
 /// Resolve an admitted lowering facade from its checked public export map, retaining provider ownership.
 pub fn runtime_canonical(module: &BodyIrModule, path: &str) -> Result<Option<CanonicalSymbolId>, String> {
-    let owner = if path.starts_with("incan_native_runtime::") {
-        "incan_native_runtime"
-    } else if path.starts_with("incan_stdlib_primitives::") {
-        "incan_stdlib_primitives"
-    } else {
+    let Some(owner) = runtime_package(path) else {
         return Ok(None);
     };
     let mut selected: Option<CanonicalSymbolId> = None;
@@ -250,11 +259,12 @@ pub fn runtime_body(module: &BodyIrModule, path: &str) -> Result<Option<Body>, S
 
 #[cfg(test)]
 mod tests {
+    use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
     use incan_mir_plan_native::{ExternalFunction, FunctionSlot, PlanType, source_span};
     use incan_semantics_core::body_ir::{BodyIrModule, RuntimeCallableBinding};
     use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
 
-    use super::{layout_runtime_requirements, selected_runtime_requirements};
+    use super::{layout_runtime_requirements, runtime_package, sealed_runtime_path, selected_runtime_requirements};
 
     /// The entry's runtime facade table names `initialize_binding`, but nothing in the program calls it.
     #[test]
@@ -302,6 +312,18 @@ mod tests {
         assert_eq!(retry.len(), 1);
         assert!(retry[0].path == used && retry[0].canonical.is_none());
         Ok(())
+    }
+
+    /// Ask the scoped producer for its native spelling, then do no further work for a settled external.
+    #[test]
+    fn a_scoped_runtime_package_is_selected_by_its_native_path() {
+        let mut entry = BodyIrModule::declarations_only("main".into());
+        let path = "incan_stdlib_primitives::encode_frozen_utf8";
+        assert_eq!(runtime_package(path), Some(STDLIB_PRIMITIVES_LOAF));
+        entry.runtime_binding_scopes = vec![(STDLIB_PRIMITIVES_LOAF.into(), Vec::new())];
+        assert!(sealed_runtime_path(&entry, path));
+        entry.runtime_binding_scopes[0].1.push(path.into());
+        assert!(!sealed_runtime_path(&entry, path));
     }
 }
 

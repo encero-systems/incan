@@ -156,7 +156,7 @@ fn direct_method_newtype_result(facts: &TypeCheckInfo, base: &Spanned<Expr>, slo
     call.callee.namespace == SymbolNamespace::Member
         && call.callee.origin
             == SymbolOrigin::Package {
-                library: "incan_stdlib_system".to_string(),
+                library: "std/system".to_string(),
                 module_path: vec!["fs".to_string(), "path".to_string()],
             }
         && call.callee.declaration_name == "joinpath"
@@ -169,7 +169,7 @@ fn direct_method_newtype_result(facts: &TypeCheckInfo, base: &Spanned<Expr>, slo
         && slot.declaration_name == "Path"
         && matches!(&slot.origin,
             SymbolOrigin::Package { library, module_path }
-                if library == "incan_stdlib_system"
+                if library == "std/system"
                     && module_path.iter().map(String::as_str).eq(["fs", "path"]))
 }
 

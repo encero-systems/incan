@@ -1,5 +1,6 @@
 //! Authenticate primitive-owned metadata declarations before planning generated reflection.
 
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use incan_semantics_core::body_ir::NominalDeclaration;
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 
@@ -11,7 +12,7 @@ pub fn is_field_metadata_carrier(declaration: &NominalDeclaration) -> bool {
     }
     match &identity.origin {
         SymbolOrigin::Package { library, module_path } => {
-            library == "incan_stdlib_primitives" && module_path == &["primitives", "reflection"]
+            library == STDLIB_PRIMITIVES_LOAF && module_path == &["primitives", "reflection"]
         }
         _ => false,
     }

@@ -24,7 +24,7 @@ from engine_endpoint import (
     transport,
     withdraw_endpoint,
 )
-from engine_environment import environment_order
+from engine_environment import decode_entries, environment_order
 from engine_messages import Cancel, EnvironmentPage, EnvironmentRequest
 from engine_messages import Accepted, Cancelled, Event, Message, Refused, BindingOutcome, EffectDisposition
 from engine_state import Identity, Interest, ServiceState, records_generation
@@ -50,6 +50,7 @@ from engine_wire import Refusal, RefusalKind, zero_id
 from files import discard_file
 from intake import read_project
 from observation import trace
+from request_environment import begin_environment, end_environment
 from unit import project_root_of
 from error_text import intake_result
 
@@ -887,8 +888,11 @@ def normalized(submit: Submit) -> Result[tuple[Submit, str], str]:
     mut canonical = submit.clone()
     canonical.requested_roots = source.0
     if let Some(root) = project_root_of(source):
-        project = intake_result(read_project(root))?
-        return Ok((canonical, project.intent.name))
+        # The coordinator serves different source roots. The manifest belongs to the submitted environment.
+        begin_environment(Some(decode_entries(submit.runtime_environment).map_err((error) => error.detail)?))
+        project = read_project(root)
+        end_environment()
+        return Ok((canonical, intake_result(project)?.intent.name))
     return Ok((canonical, source.stem()))
 
 
