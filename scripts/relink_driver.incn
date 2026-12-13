@@ -262,10 +262,10 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
         helper = Some(build_support_tool(tools, Path(relink.helper_home))?)
     compiler_home = relink.compiler_home()
     prepared = prepare_relink_build(relink, context, toolchain, seed_version, seed, helper, rebuild_native)?
-    outcome = compile_relink(relink, prepared, sysroot, source, started)
+    outcome = compile_relink(relink, prepared, sysroot, source, started, seed, helper)
     if rebuild_native:
         remove_resident_scratch(Path(builder), prepared.home)?
-    built, before_compile, compiled, schema, conductor = outcome?
+    built, before_compile, compiled, schema, conductor, publication_helper = outcome?
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
         return Ok(built)
     if relink.install:
@@ -277,7 +277,7 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
             sysroot=sysroot,
             schema=schema,
             conductor=conductor,
-            helper=helper,
+            helper=publication_helper,
             compiler_home=compiler_home,
             source_identity=decision.identity,
         )
@@ -286,7 +286,7 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
         # A release relinks into its own candidate home, which it finishes itself.
         driver = install_driver(toolchain, built.executable, built.companion, sysroot, standard_rust_records, schema)?
         println(f"{relink.profile} driver installed: {driver.0}")
-        finish_relink(relink, helper, compiler_home)?
+        finish_relink(relink, publication_helper, compiler_home)?
     ended = started.elapsed().as_secs_f64()
     report_relink_timing(
         relink.trace_directory,
@@ -400,7 +400,8 @@ def seed_standard_context(context: NativeContext, seed: str) -> Result[NativeCon
 
 def compile_relink(
     relink: Relink, tools: NativeContext, sysroot: str, source: Option[OvenSourceDecision], started: Instant,
-) -> Result[tuple[DriverBuild, float, float, str, Option[Path]], str]:
+    seed: str, helper: Option[Path],
+) -> Result[tuple[DriverBuild, float, float, str, Option[Path], Option[Path]], str]:
     """Build the driver and any needed Oven while their selected providers are still available."""
     mut compiler_home = relink.compiler_home()
     if tools.home.0 != relink.toolchain_home.0:
@@ -410,7 +411,7 @@ def compile_relink(
     compiled = started.elapsed().as_secs_f64()
     println(f"{relink.profile} driver built: {built.executable.0}")
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
-        return Ok((built, prepared, compiled, "", None))
+        return Ok((built, prepared, compiled, "", None, None))
     schema = driver_unit_schema(built.executable)?
     mut conductor: Option[Path] = None
     if let Some(decision) = source:
@@ -419,7 +420,26 @@ def compile_relink(
         else:
             println("building this tree's Oven: the home's source identity differs or is unavailable")
             conductor = Some(build_conductor(tools)?)
-    return Ok((built, prepared, compiled, schema, conductor))
+    publication_helper = match relink.install:
+        true => candidate_publication_helper(relink, tools, seed, helper)?
+        false => helper
+    return Ok((built, prepared, compiled, schema, conductor, publication_helper))
+
+
+def candidate_publication_helper(
+    relink: Relink, tools: NativeContext, seed: str, helper: Option[Path],
+) -> Result[Option[Path], str]:
+    """Build the candidate's publication reader while the seed's admitted source closure is still available."""
+    if seed == "" or helper is None:
+        return Ok(helper)
+    current = command_text("git", ["-C", relink.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
+    if current == seed:
+        return Ok(helper)
+    mut candidate = tools.with_repo(relink.repo)
+    candidate.lane = tools.lane.joinpath("candidate-publication")
+    candidate.evidence = tools.evidence.joinpath("candidate-publication")
+    make_directory(candidate.evidence)?
+    return Ok(Some(build_support_tool(candidate, tools.home)?))
 
 
 def finish_relink(relink: Relink, helper: Option[Path], compiler_home: Path) -> Result[None, str]:
