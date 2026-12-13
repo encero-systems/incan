@@ -138,6 +138,21 @@ fn callable_names_reach_their_declarations() -> TestResult {
     Ok(())
 }
 
+/// A callable alias read only for its name folds to its declaration's name: no function item names the alias.
+#[test]
+fn an_alias_read_for_its_name_reports_the_declaration() -> TestResult {
+    let program = parse(
+        "def plain(value: int) -> int:\n    return value\n\nplain_alias = alias plain\n\ndef main() -> None:\n    println(plain_alias.__name__)\n    println(name_of(plain_alias))\n\ndef name_of[F](func: F) -> str:\n    return func.__name__\n",
+    )?;
+    let mut checker = TypeChecker::new();
+    let result = checker.check_test_program(&program);
+    assert!(result.is_ok(), "{result:?}");
+    let rendered = body_ir(&program, checker);
+    assert!(rendered.contains("\"plain\""), "{rendered}");
+    assert!(!rendered.contains("unsupported"), "{rendered}");
+    Ok(())
+}
+
 /// An overload set imported from a sibling module names its model the way the importer does, so a value token of an
 /// import rename selects its overload and the result assigns to the renamed annotation.
 #[test]
