@@ -143,13 +143,7 @@ impl TypeChecker {
                 self.errors.push(errors::unknown_symbol(trait_name, trait_ref.span));
             }
         }
-        let derive_adoption_span = Self::first_derive_span(&en.decorators);
-        for adoption in self.collect_derive_trait_adoption_infos(derives) {
-            let Some(resolved) = self.resolve_collected_trait_adoption(&adoption, derive_adoption_span) else {
-                continue;
-            };
-            resolved_trait_adoptions.push(resolved);
-        }
+        self.append_derived_trait_adoptions(&en.name, &en.decorators, derives, &mut resolved_trait_adoptions);
         self.refuse_awaitable_adoptions(&en.name, &resolved_trait_adoptions);
         self.refuse_pub_on_trait_implementations(&en.name, &en.traits, &en.methods);
         resolved_trait_adoptions
