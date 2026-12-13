@@ -268,9 +268,12 @@ def body_edits(project: Path, store: Path) -> Result[None, str]:
     write(project.joinpath("rust/src/lib.rs"), RUST.replace("+ 2", "+ 4"))?
     expected(project, store, ["run", "."], "21\n")?
     assert declaration_witness(project, store, "from_incan", "incan")? == incan
-    write(project.joinpath("src/main.incn"), (INCAN + MAIN).replace("return 17", "return 20"))?
+    edited = (INCAN + MAIN).replace("return 17", "return 20")
+    write(project.joinpath("src/main.incn"), edited)?
     expected(project, store, ["run", "."], "24\n")?
     assert declaration_witness(project, store, "from_rust", "rust")? == native
+    expected(project, store, ["run", "."], "24\n")?
+    write(project.joinpath("src/main.incn"), edited + "# Recheck native imports after a comment edit.\n")?
     return expected(project, store, ["run", "."], "24\n")
 
 
