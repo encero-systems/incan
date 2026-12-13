@@ -10,6 +10,7 @@ from rust_registry import selected_registry
 from rust_manifest import RustBinary, rust_facet
 from toolchain_access import ToolchainAccess
 from rust_target import target_configuration
+from verification_execution_layout import verification_execution_root
 
 
 pub def build_rust_tests(request: RustBuild) -> Result[list[str], str]:
@@ -30,6 +31,9 @@ pub def build_rust_test_units(request: RustBuild, execute: bool = true) -> Resul
     prepared.rust_facet_dependencies = true
     root = Path(prepared.project).resolve().map_err((error) => f"cannot {error.message()}")?
     prepared.project = root.0
+    output = rust_output(root, prepared.profile)
+    if execute:
+        prepared.private_rust_test_views = verification_execution_root()? is not None
     declared = rust_facet(root.0)?
     # 1. Harness dependencies retain their target domain; a procedural macro's production library is a host root.
     integrations = integration_sources(declared.library)?
@@ -54,7 +58,6 @@ pub def build_rust_test_units(request: RustBuild, execute: bool = true) -> Resul
     prepared.registry = selected_registry(prepared.registry, facets, prepared.profile)?
     built = build_dependencies(prepared, facets, needs_library and declared.kind != "proc-macro")?
     library_key = production_library_key(root, facets, len(producers) > 0)?
-    output = rust_output(root, prepared.profile)
     mut programs: list[BuiltBinary] = []
     # 3. Harnesses share crate arguments, linking, environments and keys with ordinary executables.
     for facet in facets:

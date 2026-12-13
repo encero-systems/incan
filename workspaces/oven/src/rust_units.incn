@@ -923,6 +923,7 @@ def compile_local_rust_library(
     3. Otherwise compile, require unchanged inputs, and bake the library, graph and dependency evidence together.
     """
     # 1. The directory is a view; the unit's dependency evidence names what its identity covers.
+    private_test_view = request.private_rust_test_views
     directory = rust_library_view(output, facet, declared, request.profile)
     directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     dependencies = directory.joinpath("library.d")
@@ -941,10 +942,13 @@ def compile_local_rust_library(
     name = rust_unit_name("library", declared.crate_name, selected)
     # 2. One bake per name at a time, in any checkout; a waiter finds what the holder baked.
     held = claim_rust(store, name)?
-    view_prior_evidence(store, name, directory, dependencies)?
+    # A prior private view can still supply an archive for a graph-only refresh.
+    prior_lease = view_prior_evidence(store, name, directory, dependencies, private_test_view=private_test_view)?
     if let Some(native) = baked_key(facet, directory, arguments, environment, request, toolchain, declared.source_root)?:
         identity = rust_library_graph_key(native, toolchain.driver)?.digest
-        if baked_rust(store, identity, directory, facet.project, name, has_macro_grant(native))?:
+        if baked_rust(
+            store, identity, directory, facet.project, name, has_macro_grant(native), private_test_view,
+        )?:
             match library_artifact(directory, declared.crate_name, context, declared.kind)?:
                 None => pass
                 Some(artifact) =>
@@ -997,6 +1001,7 @@ def compile_local_rust_library(
             evidence,
             facet.project,
             linked,
+            private_test_view,
         )?
     elif key.refusal.startswith(RELAXED_MACRO_REFUSAL):
         record_payload(artifact, "", key.provenance, key.refusal)?
@@ -1071,6 +1076,7 @@ def refresh_baked_rust_graph(
     identity = rust_library_graph_key(native, toolchain.driver)?.digest
     portable = directory.joinpath("library.portable-inputs")
     evidence = macro_library_evidence(directory, native, portable)?
+    private_test_view = request.private_rust_test_views
     seal_rust(
         store,
         identity,
@@ -1082,9 +1088,10 @@ def refresh_baked_rust_graph(
         evidence,
         facet.project,
         linked,
+        private_test_view,
     )?
     # A refresh writes the graph beside a bound library's payload links: bind it again and describe that generation.
-    if artifact.is_symlink():
+    if not private_test_view and artifact.is_symlink():
         for member in graph_members(graph):
             _ = rebind_refreshed_file(store, member)?
         record(directory.joinpath("library.oven-inputs"), native, outputs)?

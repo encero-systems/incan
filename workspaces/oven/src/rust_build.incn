@@ -153,6 +153,8 @@ pub model RustBuild:
     pub compiler: str = ""
     # All provider callbacks share the preparation's exact source readings.
     pub manifests: ManifestReader = ManifestReader()
+    # Executing Rust facet tests in the verifier's checkout can reference immutable Bakery inputs.
+    pub private_rust_test_views: bool = false
     # Native Rust artifacts depend on the actual rustc, independently of installed Incan providers.
     pub native_compiler: str = ""
     # One name index retains ambiguity in the selected installed artifact generation.
