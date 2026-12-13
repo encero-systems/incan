@@ -76,7 +76,10 @@ pub def typed_float(kind: ScalarKind, view: MappedView, origin: int, mut budget:
     mut raw: u64 = 0u64
     for byte in wide:
         raw = (raw << 8) | byte.saturating_resize[u64]()
-    return Ok(RustF64.from_bits(raw))
+    value = RustF64.from_bits(raw)
+    if width == 32 and not value.is_finite():
+        return Err(failure(BinaryFailure.InvalidCell, origin))
+    return Ok(value)
 
 
 pub def decimal(

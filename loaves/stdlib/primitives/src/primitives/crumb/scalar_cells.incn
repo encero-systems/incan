@@ -162,6 +162,8 @@ def decimal_digits(coefficient: i128) -> int:
 
 pub def typed_float_cell(value: f64, width: int, mut budget: Budget) -> Result[bytes, CrumbError]:
     """Encode the widened walker value at the width carried by its checked declaration."""
+    if width == 32 and not value.is_finite():
+        return Err(CrumbError.invalid_input("typed binary32 requires a finite value"))
     budget.charge_bytes(8)?
     raw = RustF64.to_bits(value)
     bits: bytes = [(raw >> (8 * index)).wrapping_resize[u8]() for index in range(7, -1, -1)]
