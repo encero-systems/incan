@@ -873,11 +873,14 @@ def warn_tolerated_entries(command: str, path: Path) -> None:
                 Err(_) => return
                 Ok(source) =>
                     mut ignored: Dict[str, str] = {}
+                    mut package = ""
                     match read_project(directory):
-                        Ok(project) => ignored = project.library_scripts
+                        Ok(project) =>
+                            ignored = project.library_scripts
+                            package = project.intent.name
                         Err(_) => pass
                     mut err = stderr()
-                    for warning in tolerated_warnings(manifest.0, source, ignored):
+                    for warning in tolerated_warnings(manifest.0, source, ignored, package):
                         text = f"{invoked()} {command}: warning: {warning}\n"
                         # A closed standard error cannot be told about, so a failed write is ignored.
                         _ = err.write_all(RustString.from(text).into_bytes())

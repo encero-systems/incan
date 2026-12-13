@@ -90,6 +90,15 @@ pub def refuse_moved_tables(root: Dict[str, TomlValue], manifest: str) -> Result
     3. `[tool.incan.envs.NAME]` is `[envs.NAME]`.
     """
     # 1. Rust dependency tables.
+    if "build-dependencies" in root:
+        return rust_build_dependencies_refusal(manifest, ["build-dependencies"])
+    if "dev-dependencies" in root:
+        return Err(
+            refusal(
+                manifest, ["dev-dependencies"], IntakeErrorKind.Unsupported,
+                "use [envs.test.dependencies] for Rust test-only dependencies",
+            ),
+        )
     if "rust-dev-dependencies" in root:
         return moved_dependencies(
             root["rust-dev-dependencies"],
@@ -99,6 +108,8 @@ pub def refuse_moved_tables(root: Dict[str, TomlValue], manifest: str) -> Result
         )
     if "rust" in root:
         facet = table(root["rust"], manifest, ["rust"])?
+        if "build-dependencies" in facet:
+            return rust_build_dependencies_refusal(manifest, ["rust", "build-dependencies"])
         if "dependencies" in facet:
             return moved_dependencies(facet["dependencies"], ["rust", "dependencies"], "[dependencies]", manifest)
         if "dev-dependencies" in facet:
@@ -220,6 +231,12 @@ pub def validate_facets(
         allowed(vocab, ["entry"], manifest, ["vocab"])?
         required(vocab, "entry", manifest, ["vocab", "entry"])?
     return Ok(None)
+
+
+def rust_build_dependencies_refusal(manifest: str, field: list[str]) -> Result[None, IntakeError]:
+    """Direct build-script requirements to the registry's exact build facts (RFC 119)."""
+    detail = "Rust build dependencies are unsupported. Declare build-script requirements as recorded build facts"
+    return Err(refusal(manifest, field, IntakeErrorKind.Unsupported, detail))
 
 
 def validate_rust_library_type(kind: str, manifest: str, issued: bool) -> Result[None, IntakeError]:

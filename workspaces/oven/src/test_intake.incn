@@ -254,6 +254,11 @@ pub def test_conventional_library_script_is_ignored() -> Result[None, str]:
     warnings = tolerated_warnings(manifest.0, read(manifest)?, {})
     assert len(warnings) == 1, f"{warnings}"
     assert "loaf.toml is authoritative" in warnings[0] and scratch.path().joinpath("Cargo.toml").0 in warnings[0]
+    script = scratch.path().joinpath("build.rs")
+    write(script, "compile_error!(\"build.rs must stay inert\");\n")?
+    with_script = tolerated_warnings(manifest.0, read(manifest)?, {}, "app")
+    assert len(with_script) == 2, f"{with_script}"
+    assert "app: build script" in with_script[1] and "is inert and was ignored" in with_script[1]
     return Ok(None)
 
 
@@ -486,8 +491,6 @@ pub def test_amended_loaf_refuses_retired_grammar() -> None:
     for extra in [
         "[rust]\ncrate-name='app'\n",
         "[rust]\ncrate-type='lib'\n",
-        "[dev-dependencies]\nregex='1'\n",
-        "[build-dependencies]\nregex='1'\n",
         "[dependencies]\nregex={crate='regex', version='1'}\n",
         "[dependencies]\nregex={loaf='Acme/widgets', version='1'}\n",
         "[dependencies]\nregex={loaf='acme/widget_name', version='1'}\n",
@@ -498,6 +501,22 @@ pub def test_amended_loaf_refuses_retired_grammar() -> None:
         match parse_intent(source, "loaf.toml"):
             Ok(_) => fail("removed or noncanonical grammar was admitted")
             Err(_) => pass
+
+
+pub def test_rust_facet_build_dependency_role() -> None:
+    """Name recorded facts for build-script requirements and the test environment for development edges."""
+    for field in [["build-dependencies"], ["rust", "build-dependencies"], ["dev-dependencies"]]:
+        header = ".".join(field)
+        source = project_manifest(f"[{header}]\nhelper = {{ loaf = 'example/helper', version = '1' }}\n")
+        match parse_intent(source, "loaf.toml"):
+            Ok(_) => fail(f"admitted the unsupported {header} role")
+            Err(error) =>
+                assert error.field == field
+                assert error.kind == IntakeErrorKind.Unsupported
+                if "build-dependencies" in field:
+                    assert "recorded build facts" in error.detail
+                else:
+                    assert "[envs.test.dependencies]" in error.detail
 
 
 def project_manifest(extra: str) -> str:

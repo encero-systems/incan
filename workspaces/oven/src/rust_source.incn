@@ -50,8 +50,8 @@ pub def dependency_catalog(intent: ProjectIntent) -> RustDependencyCatalog:
     """
     Convert one admitted project intent into activation slots without reading or parsing its manifest again.
 
-    Each request retains its authored alias, Loaf identity, version, feature flags and optional target. The catalog
-    contains no Cargo roles, Git source, workspace inheritance or second dependency grammar.
+    Each request retains its authored alias, Loaf identity, version, feature flags and optional target. RFC 119
+    places build-script requirements in recorded facts. Test-only dependencies enter through the environment overlay.
     """
     return dependency_catalog_with(intent, intent.rust_inputs)
 
