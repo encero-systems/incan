@@ -1,0 +1,11 @@
+# behavior: Oven compiles a Rust workspace binary against a sibling Loaf's checked caller facet (RFC 097)
+# fresh-project:
+# environment:
+#   INCAN_BAKERY=target/case-bakery
+# cli-commands:
+#   oven build app --profile release
+# expect-stdout-contains:
+#   compiled caller facet caller_case_policy (target)
+#   compiled caller_case
+# expect-stderr:
+
