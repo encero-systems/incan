@@ -1,15 +1,15 @@
 """Finite column envelopes sharing the row codec's descriptions, values and logical seal."""
 
 from rust::incan_std_primitives::crumb import column_envelope as native_column_envelope
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.column_group_write import write_group
-from crate.primitives.crumb.column_types import GroupChoice
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.hashes import start_seal, append_seal
-from crate.primitives.crumb.registrations import KindRegistry
-from crate.primitives.crumb.descriptions import Description, encode_entry
-from crate.primitives.crumb.description_dictionary import admit_dictionary, slot
-from crate.primitives.crumb.records import RowRecord
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.column_group_write import write_group
+from loaf.primitives.crumb.column_types import GroupChoice
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.hashes import start_seal, append_seal
+from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.descriptions import Description, encode_entry
+from loaf.primitives.crumb.description_dictionary import admit_dictionary, slot
+from loaf.primitives.crumb.records import RowRecord
 
 
 pub def write_columns(

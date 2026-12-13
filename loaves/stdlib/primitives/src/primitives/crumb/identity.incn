@@ -1,12 +1,12 @@
 """Derive member and nominal identities, and frame closed selectors without consulting a registry."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.framing import encode_native_unsigned, frame
-from crate.primitives.crumb.types import TypeNode
-from crate.primitives.crumb.spelling import selector_spelling
-from crate.primitives.hash import sha256
-from crate.primitives.text import encode_utf8
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.framing import encode_native_unsigned, frame
+from loaf.primitives.crumb.types import TypeNode
+from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.hash import sha256
+from loaf.primitives.text import encode_utf8
 
 
 pub def member_identity(earliest_name: str, mut budget: Budget) -> Result[bytes, CrumbError]:

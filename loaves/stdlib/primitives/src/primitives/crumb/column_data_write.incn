@@ -1,15 +1,15 @@
 """One complete field column with a shared dictionary and bounded independently encoded blocks."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.column_block_write import write_block
-from crate.primitives.crumb.column_value_dictionary import ColumnDictionary, build_keys, encode_keys
-from crate.primitives.crumb.column_presence import cell_type, present
-from crate.primitives.crumb.column_types import BlockEncoding, ColumnChoice
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
-from crate.primitives.crumb.description_dictionary import Dictionary
-from crate.primitives.crumb.types import AbsentPolicy, TypeNode
-from crate.primitives.crumb.values import Value
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.column_block_write import write_block
+from loaf.primitives.crumb.column_value_dictionary import ColumnDictionary, build_keys, encode_keys
+from loaf.primitives.crumb.column_presence import cell_type, present
+from loaf.primitives.crumb.column_types import BlockEncoding, ColumnChoice
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
+from loaf.primitives.crumb.description_dictionary import Dictionary
+from loaf.primitives.crumb.types import AbsentPolicy, TypeNode
+from loaf.primitives.crumb.values import Value
 
 
 pub def block_count(rows: int) -> Result[int, CrumbError]:

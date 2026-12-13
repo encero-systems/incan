@@ -1,23 +1,23 @@
 """Finite column envelopes are fully admitted before any records or projections escape."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.column_directory import FixedTable, read_table, group_index, prefix_at, locate
-from crate.primitives.crumb.column_errors import ColumnError, ColumnFailure, failure, shared, primitive
-from crate.primitives.crumb.column_group_read import GroupData, read_group, group_value
-from crate.primitives.crumb.column_projection import ColumnField, project, project_value
-from crate.primitives.crumb.column_types import BlockEncoding, ColumnChoice, GroupChoice
-from crate.primitives.crumb.hashes import start_seal, append_seal
-from crate.primitives.crumb.registrations import KindRegistry
-from crate.primitives.crumb.encoding_cursor import EncodingCursor, copied
-from crate.primitives.crumb.description_read import read_dictionary
-from crate.primitives.crumb.descriptions import Description
-from crate.primitives.crumb.description_dictionary import Dictionary
-from crate.primitives.crumb.encoding_errors import BinaryFailure, failure as binary_failure
-from crate.primitives.crumb.encoding_index import selected
-from crate.primitives.crumb.metadata_values import charge_copy
-from crate.primitives.crumb.records import RowRecord
-from crate.primitives.crumb.values import Value
-from crate.primitives.views import MappedView
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.column_directory import FixedTable, read_table, group_index, prefix_at, locate
+from loaf.primitives.crumb.column_errors import ColumnError, ColumnFailure, failure, shared, primitive
+from loaf.primitives.crumb.column_group_read import GroupData, read_group, group_value
+from loaf.primitives.crumb.column_projection import ColumnField, project, project_value
+from loaf.primitives.crumb.column_types import BlockEncoding, ColumnChoice, GroupChoice
+from loaf.primitives.crumb.hashes import start_seal, append_seal
+from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor, copied
+from loaf.primitives.crumb.description_read import read_dictionary
+from loaf.primitives.crumb.descriptions import Description
+from loaf.primitives.crumb.description_dictionary import Dictionary
+from loaf.primitives.crumb.encoding_errors import BinaryFailure, failure as binary_failure
+from loaf.primitives.crumb.encoding_index import selected
+from loaf.primitives.crumb.metadata_values import charge_copy
+from loaf.primitives.crumb.records import RowRecord
+from loaf.primitives.crumb.values import Value
+from loaf.primitives.views import MappedView
 
 
 pub class ColumnSet:

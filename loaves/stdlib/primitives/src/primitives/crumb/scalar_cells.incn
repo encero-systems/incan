@@ -1,14 +1,14 @@
 """Exact typed scalar cells; physical widths never change logical numeric values."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.framing import encode_native_signed, frame
-from crate.primitives.crumb.encoding_buffer import EncodingBuffer
-from crate.primitives.crumb.native_numbers import normalize_decimal
-from crate.primitives.crumb.scalars import float64_bits
-from crate.primitives.crumb.types import ScalarKind
-from crate.primitives.crumb.values import IntegerValue, Value
-from crate.primitives.text import encode_utf8
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.framing import encode_native_signed, frame
+from loaf.primitives.crumb.encoding_buffer import EncodingBuffer
+from loaf.primitives.crumb.native_numbers import normalize_decimal
+from loaf.primitives.crumb.scalars import float64_bits
+from loaf.primitives.crumb.types import ScalarKind
+from loaf.primitives.crumb.values import IntegerValue, Value
+from loaf.primitives.text import encode_utf8
 
 pub def scalar_cell(kind: ScalarKind, value: Value, mut budget: Budget) -> Result[bytes, CrumbError]:
     """Match a declared scalar against the exact logical value; no coercion through host float/int."""

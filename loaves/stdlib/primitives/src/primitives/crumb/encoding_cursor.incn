@@ -1,11 +1,11 @@
 """Checked cursors over independently retained immutable views, with no implicit byte materialization."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
-from crate.primitives.crumb.framing import decode_native_signed
-from crate.primitives.crumb.values import Metadata, MetadataEntry
-from crate.primitives.text import decode_utf8, encode_utf8
-from crate.primitives.views import MappedView
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
+from loaf.primitives.crumb.framing import decode_native_signed
+from loaf.primitives.crumb.values import Metadata, MetadataEntry
+from loaf.primitives.text import decode_utf8, encode_utf8
+from loaf.primitives.views import MappedView
 
 
 pub class EncodingCursor:

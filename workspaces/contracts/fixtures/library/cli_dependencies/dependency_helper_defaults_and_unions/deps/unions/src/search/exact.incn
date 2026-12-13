@@ -1,6 +1,6 @@
 """The exact search profile."""
 
-from crate.search.models import Nomination
+from loaf.search.models import Nomination
 
 
 @derive(Clone)

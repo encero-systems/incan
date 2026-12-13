@@ -103,7 +103,7 @@ pub def test_a_warm_consumer_refuses_a_removed_helper_export() -> Result[None, s
     # 2. The helper implementation and vocabulary entry stay in place while the public spelling is withdrawn.
     exports = project.joinpath("deps/recipes/src/lib.incn")
     original = read(exports)?
-    removed = original.replace("pub from crate.facade import projected\n", "")
+    removed = original.replace("pub from loaf.facade import projected\n", "")
     assert removed != original
     write(exports, removed)?
     after = build_vocabulary_consumer(project, store)?
@@ -150,7 +150,7 @@ def refusal_cases() -> list[tuple[str, str, str, str]]:
 
 
 def verify_registration_readers(sandbox: Path, variant: str) -> Result[None, str]:
-    """Reuse the original registration for a provider check, Markdown, and a relocated dependent's source interface."""
+    """Build the source-root adapters and reuse the registration for the provider and a relocated dependency."""
     registration = read(fixture().joinpath(variant + ".incn"))?
     project = provider(sandbox.joinpath("native"), variant, registration)?
     store = sandbox.joinpath("bakery")
@@ -161,6 +161,11 @@ def verify_registration_readers(sandbox: Path, variant: str) -> Result[None, str
     published = vocabulary_of(project.joinpath("target/incan/loaves/queries/debug/queries.incnlib"))?
     assert published.get("metadata_version") is not None, "the library publication declared no vocabulary"
     recorded = project.joinpath("target/incan/vocabulary/registration.json")
+    mut entry = "loaf.vocab"
+    if variant == "string-expression":
+        entry = "loaf.vocabulary.registration"
+    assert f"from {entry} import library_vocab" in read(recorded.parent().joinpath("main.incn"))?
+    assert f"from {entry} import desugar" in read(recorded.parent().joinpath("worker.incn"))?
     before = read(recorded)?
     produced = parse_json(before)?
     assert produced.get("unit_identity") is not None, "published vocabulary omitted its native registration identity"

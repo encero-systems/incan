@@ -25,9 +25,9 @@ from rust::std::time import SystemTime
 from rust::incan_std_primitives::errors import raise_value_error
 pub from std.fs.file import File
 from std.fs.file import _decode_text, _encode_text, _open_file, _validate_open_options
-pub from crate.fs.glob import matches
+pub from loaf.fs.glob import matches
 pub from std.fs.locking import FileLock
-pub from crate.fs.locking import (
+pub from loaf.fs.locking import (
     exclusive as lock_exclusive,
     shared as lock_shared,
     try_exclusive as try_lock_exclusive,

@@ -1,7 +1,7 @@
 """Explicit repair of a segment store: restore a damaged selection, quarantine damage and re-admit verified payloads."""
 
 from std.primitives.hex import hexlify
-from crate.store import (
+from loaf.store import (
     PreparedPayload,
     Snapshot,
     check_format,
@@ -14,7 +14,7 @@ from crate.store import (
     snapshot,
     sync_durable,
 )
-from crate.store.files import (
+from loaf.store.files import (
     StoreError,
     failure,
     file_digest,
@@ -24,10 +24,10 @@ from crate.store.files import (
     sync_directory,
     sync_file,
 )
-from crate.store.failure_kind import StoreFailure
-from crate.store.index import entries as index_entries, find as index_find
-from crate.store.path import StorePath as Path
-from crate.store.payloads import checked_payload, payload_path, put_payload
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.index import entries as index_entries, find as index_find
+from loaf.store.path import StorePath as Path
+from loaf.store.payloads import checked_payload, payload_path, put_payload
 
 
 pub def repair_current(committed: Snapshot) -> Result[Snapshot, StoreError]:

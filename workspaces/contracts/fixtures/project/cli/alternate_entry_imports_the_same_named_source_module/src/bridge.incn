@@ -1,4 +1,4 @@
-from crate.report_again import from_source_root
+from loaf.report_again import from_source_root
 
 pub def report() -> str:
     """Call the source-root module through an import in this module."""

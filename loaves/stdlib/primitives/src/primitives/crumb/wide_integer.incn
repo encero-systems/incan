@@ -1,7 +1,7 @@
 """Small exact integers for physical column differences that can exceed a native carrier by one bit."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
 
 
 pub model WideInteger:

@@ -13,7 +13,7 @@ from rust::std::process import id
 from rust::std::thread import current
 from rust::std::time import SystemTime, UNIX_EPOCH
 from rust::incan_platform_clock import raw_uptime_ns
-pub from crate.trace.schema import Clock, Operation, WorkObserver
+pub from loaf.trace.schema import Clock, Operation, WorkObserver
 
 pub const SCHEMA: str = "incan.engine.trace/1"
 pub const MAX_TEXT: int = 4096

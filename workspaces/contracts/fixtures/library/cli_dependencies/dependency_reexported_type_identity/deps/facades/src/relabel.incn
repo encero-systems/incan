@@ -1,1 +1,1 @@
-pub from crate.renamed import salute as wave
+pub from loaf.renamed import salute as wave

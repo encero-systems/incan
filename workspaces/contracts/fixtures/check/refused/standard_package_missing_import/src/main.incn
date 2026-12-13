@@ -2,7 +2,7 @@
 # standard-library-source:
 # expect-diagnostic: INCAN-I0001
 
-from crate.helpers import exported, missing_name
+from loaf.helpers import exported, missing_name
 from std.interop.tools import tool, missing_tool
 
 

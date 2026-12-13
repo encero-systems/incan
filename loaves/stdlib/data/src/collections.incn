@@ -9,7 +9,7 @@ internally rather than Rust-backed dispatch.
 from rust::incan_std_primitives::errors import raise_key_error, raise_value_error
 pub from std.hash import xxh3_64
 pub from std.traits.error import Error
-from crate.collections._ordinal_bytes import (
+from loaf.collections._ordinal_bytes import (
     _ByteWriter,
     _compact_width,
     _ordinal_key_section,
@@ -19,10 +19,10 @@ from crate.collections._ordinal_bytes import (
     _read_u16_le,
     _read_u64_le,
 )
-pub from crate.collections._maps import _MapEntry, Counter, DefaultDict, OrderedDict, SortedDict
-pub from crate.collections._chain import ChainMap
-pub from crate.collections._sets import OrderedSet, SortedSet
-pub from crate.collections._sequences import PriorityOrder, Deque, PriorityQueue
+pub from loaf.collections._maps import _MapEntry, Counter, DefaultDict, OrderedDict, SortedDict
+pub from loaf.collections._chain import ChainMap
+pub from loaf.collections._sets import OrderedSet, SortedSet
+pub from loaf.collections._sequences import PriorityOrder, Deque, PriorityQueue
 
 const _ORDINAL_MAP_VERSION: int = 1
 const _ORDINAL_MAP_FLAGS: int = 0

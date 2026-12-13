@@ -1,10 +1,10 @@
 """Read complete D trees from bounded views, retaining all unknown properties as inert data."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.encoding_cursor import EncodingCursor
-from crate.primitives.crumb.encoding_errors import BinaryError
-from crate.primitives.crumb.values import Metadata
-from crate.primitives.views import MappedView
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor
+from loaf.primitives.crumb.encoding_errors import BinaryError
+from loaf.primitives.crumb.values import Metadata
+from loaf.primitives.views import MappedView
 
 
 pub def read_metadata(view: MappedView, origin: int, mut budget: Budget) -> Result[Metadata, BinaryError]:

@@ -1,16 +1,16 @@
 """Transpose one maximal consecutive type run without changing record order or stored field contracts."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.column_data_write import indexed_choice, write_column
-from crate.primitives.crumb.column_types import GroupChoice
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
-from crate.primitives.crumb.descriptions import StoredDescription
-from crate.primitives.crumb.description_dictionary import Dictionary
-from crate.primitives.crumb.records import RowRecord
-from crate.primitives.crumb.types import AbsentPolicy, NominalKind
-from crate.primitives.crumb.values import Value, ValueField
-from crate.primitives.hex import hexlify
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.column_data_write import indexed_choice, write_column
+from loaf.primitives.crumb.column_types import GroupChoice
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
+from loaf.primitives.crumb.descriptions import StoredDescription
+from loaf.primitives.crumb.description_dictionary import Dictionary
+from loaf.primitives.crumb.records import RowRecord
+from loaf.primitives.crumb.types import AbsentPolicy, NominalKind
+from loaf.primitives.crumb.values import Value, ValueField
+from loaf.primitives.hex import hexlify
 
 
 pub def write_group(

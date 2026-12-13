@@ -1,21 +1,21 @@
 """Exact column dictionary admission and bounded sixteen-key restart lookup."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.column_value_dictionary import dictionary_type
-from crate.primitives.crumb.column_errors import ColumnError, ColumnFailure, failure, shared, primitive, overflow
-from crate.primitives.crumb.column_numbers import numeric_type, coefficient, from_coefficient
-from crate.primitives.crumb.column_pack_read import positive_difference
-from crate.primitives.crumb.ordering import compare
-from crate.primitives.crumb.cell_read import cell
-from crate.primitives.crumb.encoding_cursor import EncodingCursor, copied
-from crate.primitives.crumb.encoding_buffer import EncodingBuffer
-from crate.primitives.crumb.description_dictionary import Dictionary
-from crate.primitives.crumb.encoding_errors import BinaryFailure, failure as binary_failure
-from crate.primitives.crumb.encoding_index import CellIndex, read_index, selected, offset_at
-from crate.primitives.crumb.types import ScalarKind, TypeNode
-from crate.primitives.crumb.values import Value, Projection
-from crate.primitives.text import encode_utf8, decode_utf8
-from crate.primitives.views import MappedView
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.column_value_dictionary import dictionary_type
+from loaf.primitives.crumb.column_errors import ColumnError, ColumnFailure, failure, shared, primitive, overflow
+from loaf.primitives.crumb.column_numbers import numeric_type, coefficient, from_coefficient
+from loaf.primitives.crumb.column_pack_read import positive_difference
+from loaf.primitives.crumb.ordering import compare
+from loaf.primitives.crumb.cell_read import cell
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor, copied
+from loaf.primitives.crumb.encoding_buffer import EncodingBuffer
+from loaf.primitives.crumb.description_dictionary import Dictionary
+from loaf.primitives.crumb.encoding_errors import BinaryFailure, failure as binary_failure
+from loaf.primitives.crumb.encoding_index import CellIndex, read_index, selected, offset_at
+from loaf.primitives.crumb.types import ScalarKind, TypeNode
+from loaf.primitives.crumb.values import Value, Projection
+from loaf.primitives.text import encode_utf8, decode_utf8
+from loaf.primitives.views import MappedView
 
 
 pub model ColumnKeys:

@@ -2,17 +2,17 @@
 
 from rust::std::cell import RefCell
 from rust::std::rc import Rc
-from crate.primitives.crumb.admission import AdmissionError, FieldPlan, RecordShape, allows_absence, plan_adaptation
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.descriptions import Description, StoredDescription
-from crate.primitives.crumb.errors import CrumbError, CrumbFailure
-from crate.primitives.crumb.identity import closed_selector
-from crate.primitives.crumb.metadata_values import charge_copy
-from crate.primitives.crumb.selectors import parse_type
-from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, NominalKind, TypeNode
-from crate.primitives.hex import hexlify
-from crate.primitives.reflection import FieldInfo, ShapeInfo
-from crate.primitives.text import copy_frozen_bytes
+from loaf.primitives.crumb.admission import AdmissionError, FieldPlan, RecordShape, allows_absence, plan_adaptation
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.descriptions import Description, StoredDescription
+from loaf.primitives.crumb.errors import CrumbError, CrumbFailure
+from loaf.primitives.crumb.identity import closed_selector
+from loaf.primitives.crumb.metadata_values import charge_copy
+from loaf.primitives.crumb.selectors import parse_type
+from loaf.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, NominalKind, TypeNode
+from loaf.primitives.hex import hexlify
+from loaf.primitives.reflection import FieldInfo, ShapeInfo
+from loaf.primitives.text import copy_frozen_bytes
 
 
 pub type FieldPlans = Rc[dict[str, FieldPlan]]
