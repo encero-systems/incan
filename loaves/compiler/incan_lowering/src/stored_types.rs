@@ -1,5 +1,6 @@
 //! Canonical stored-type selectors from checked types and their retained producer declarations.
 
+use incan_lang::lang::stdlib::{self, stored_value as slots};
 use incan_lang::lang::surface::constructors::{self, ConstructorId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::body_ir::{BodyIrModule, EnumDeclaration, NominalDeclaration, nominal_carrier_key};
@@ -188,6 +189,10 @@ fn nominal_selector(
     let Some(selection) = stored_nominal(module, constructors, base, arguments) else {
         return Err(StoredTypeUnavailable::Unsupported);
     };
+    if let Some(referent) = reference_referent(&selection) {
+        let target = type_selector(module, constructors, referent.as_ref(), unwrapping)?;
+        return Ok(format!("ref<{target}>"));
+    }
     match selection {
         StoredNominal::Fields(declaration, arguments)
             if declaration.canonical.kind == SemanticSourceTargetKind::Newtype =>
@@ -227,6 +232,27 @@ fn nominal_selector(
 pub(super) enum StoredNominal<'a> {
     Fields(&'a NominalDeclaration, &'a [IncanType]),
     Enum(&'a EnumDeclaration, &'a [IncanType]),
+}
+
+/// Return the referent named by the standard database's closed reference carrier. A local model with the same
+/// source name still follows the ordinary nominal selector route.
+pub(super) fn reference_referent<'a>(nominal: &StoredNominal<'a>) -> Option<Cow<'a, IncanType>> {
+    let StoredNominal::Fields(declaration, arguments) = nominal else {
+        return None;
+    };
+    let SymbolOrigin::Package { library, module_path } = &declaration.canonical.origin else {
+        return None;
+    };
+    if module_path.as_slice() != slots::DB_REFERENCE_MODULE
+        || stdlib::find_namespace(stdlib::STDLIB_DB)?.package != Some(library.as_str())
+    {
+        return None;
+    }
+    match (declaration.canonical.declaration_name.as_str(), *arguments) {
+        (slots::RETAINING_REVISION, [referent]) => Some(Cow::Borrowed(referent)),
+        (slots::PAYLOAD_REF, []) => Some(Cow::Owned(IncanType::Primitive(IncanPrimitiveType::Bytes))),
+        _ => None,
+    }
 }
 
 /// Find exact closed and template layouts without resolving diagnostic or consumer-facing type names.
