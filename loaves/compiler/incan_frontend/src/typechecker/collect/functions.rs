@@ -5,6 +5,7 @@ use super::{
     SemanticSourceTargetKind, Span, Symbol, SymbolId, SymbolKind, TypeBoundInfo, TypeChecker, TypeParam, errors,
     overloaded_function_emitted_name,
 };
+use incan_semantics_core::SymbolOrigin;
 
 impl TypeChecker {
     /// Register a top-level function declaration.
@@ -197,17 +198,26 @@ impl TypeChecker {
                     tp.name.clone(),
                     tp.bounds
                         .iter()
-                        .map(|bound| TypeBoundInfo {
-                            name: self.resolve_generic_bound_name(&bound.name, Span::default()),
-                            source_name: self.trait_bound_source_name(&bound.name),
-                            type_args: bound
-                                .type_args
-                                .iter()
-                                .map(|type_arg| self.resolve_type_checked(type_arg))
-                                .collect(),
-                            module_path: self.trait_bound_module_path(&bound.name),
-                            implementation_type_params: Vec::new(),
-                            inferred: false,
+                        .map(|bound| {
+                            let (module_path, source_name) = match self.project_type_bound_declaration(&bound.name) {
+                                Some((module_path, name)) => (Some(module_path), Some(name)),
+                                None => (
+                                    self.trait_bound_module_path(&bound.name),
+                                    self.trait_bound_source_name(&bound.name),
+                                ),
+                            };
+                            TypeBoundInfo {
+                                name: self.resolve_generic_bound_name(&bound.name, Span::default()),
+                                source_name,
+                                type_args: bound
+                                    .type_args
+                                    .iter()
+                                    .map(|type_arg| self.resolve_type_checked(type_arg))
+                                    .collect(),
+                                module_path,
+                                implementation_type_params: Vec::new(),
+                                inferred: false,
+                            }
                         })
                         .collect(),
                 )
@@ -215,6 +225,25 @@ impl TypeChecker {
             .collect();
 
         (type_param_bounds, type_param_bound_details)
+    }
+
+    /// The declaring module and declaration name of a project model, class, enum or newtype a bound names, so a
+    /// caller can match the bound by declaration through an import rename (#1033).
+    fn project_type_bound_declaration(&self, name: &str) -> Option<(Vec<String>, String)> {
+        let identity = self.named_type_reference_identity(name)?;
+        if !matches!(
+            identity.kind,
+            SemanticSourceTargetKind::Model
+                | SemanticSourceTargetKind::Class
+                | SemanticSourceTargetKind::Enum
+                | SemanticSourceTargetKind::Newtype
+        ) {
+            return None;
+        }
+        match identity.origin {
+            SymbolOrigin::Module(module_path) => Some((module_path, identity.declaration_name)),
+            _ => None,
+        }
     }
 }
 
