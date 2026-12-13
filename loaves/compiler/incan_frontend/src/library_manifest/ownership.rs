@@ -656,7 +656,7 @@ mod tests {
         };
 
         const TARGET: &str = "pub enum Notice:\n    Empty\n    One(int)\n    Three(int, int, int)\npub def view(value: Borrowed[str], marker: Owned[int] = 0) -> Borrowed[str] from value:\n    return value\n";
-        const FACADE: &str = "pub from crate.views import Notice, view as forwarded_view\n";
+        const FACADE: &str = "pub from loaf.views import Notice, view as forwarded_view\n";
 
         let target_tokens = lexer::lex(TARGET).map_err(|errors| format!("{errors:?}"))?;
         let target_program = parser::parse(&target_tokens).map_err(|errors| format!("{errors:?}"))?;

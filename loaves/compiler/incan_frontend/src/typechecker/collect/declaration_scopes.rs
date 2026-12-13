@@ -1,7 +1,7 @@
 //! How a consumer reads the type names in a compiled library's published declarations.
 //!
 //! A published field, parameter or return type names a type the way its declaring module spells it: through the
-//! module's own declarations and its imports, private ones included (`from crate.search.models import Nomination` in
+//! module's own declarations and its imports, private ones included (`from loaf.search.models import Nomination` in
 //! `search/exact.incn`). The consumer resolves most of those spellings through the package root's public names, which
 //! is right exactly when the root publishes the same declaration under the same name. The declaration scopes here
 //! cover every other spelling: a type only a submodule or facade publishes, and a root name that names a different

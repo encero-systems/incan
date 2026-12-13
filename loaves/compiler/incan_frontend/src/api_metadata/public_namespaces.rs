@@ -319,8 +319,8 @@ pub(super) fn declaration_path(module_path: &[String], name: &str) -> Vec<String
 ///
 /// - a bare name names a declaration of the owning module -- `pub run = alias helper` inside `provider` records
 ///   `["helper"]` for `["provider", "helper"]`;
-/// - a `crate.` path starts at the package root -- `pub from crate.inner import greet` records `["crate", "inner",
-///   "greet"]` for `["inner", "greet"]`.
+/// - an explicit `loaf.` path starts at the package root. `pub from loaf.inner import greet` records `["crate",
+///   "inner", "greet"]` for `["inner", "greet"]`, using the manifest's existing root marker.
 ///
 /// Any other path is read from the package root as written, the reading a consumer of the published manifest applies
 /// to the same target. The alias projections and the manifest's check that a namespace alias backs its identity-graph

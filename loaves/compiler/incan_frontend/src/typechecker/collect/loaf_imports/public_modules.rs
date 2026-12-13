@@ -445,7 +445,7 @@ impl TypeChecker {
     }
 
     /// A directory namespace exposes its entrypoint's declarations and its source-file children's, so a facade that
-    /// re-exports a child's declaration (`pkg/mod.incn` holding `pub from crate.pkg.inner import Greeting`) puts the
+    /// re-exports a child's declaration (`pkg/mod.incn` holding `pub from loaf.pkg.inner import Greeting`) puts the
     /// name there twice. Each source module publishes the member at its own namespace path, and the identity graph
     /// records the canonical declarations there; when every module's set is the same, the spellings name one
     /// declaration and nothing is ambiguous. The declaring module's match is preferred, so the member keeps its

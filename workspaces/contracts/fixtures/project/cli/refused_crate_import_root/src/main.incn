@@ -1,0 +1,10 @@
+# behavior: Both retired Incan import roots point to the source-root replacement (#4194)
+# cli-commands:
+#   check src/main.incn
+#   check alternate/colon.incn
+# expect-stderr-contains:
+#   `crate` is no longer an Incan import root
+#   Use `loaf.config.nested` to import from the source root
+# expect-exit: 1
+
+import crate.config.nested
