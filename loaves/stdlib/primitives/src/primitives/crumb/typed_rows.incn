@@ -12,6 +12,7 @@ from crate.primitives.crumb.encoding_errors import BinaryError
 from crate.primitives.crumb.typed_cells import as_crumb
 from crate.primitives.crumb.errors import CrumbError
 from crate.primitives.crumb.registrations import KindRegistry
+from crate.primitives.crumb.reference_fields import ReferenceInventory
 from crate.primitives.crumb.typed_cells import TypedCellSource, TypedCellWriter, match_model_key, model_key
 from crate.primitives.crumb.typed_schema import RowCompatibility
 from crate.primitives.reflection import ShapeInfo
@@ -56,13 +57,13 @@ pub class TypedRowWriter:
             TypedRowWriter(dictionary=Rc.new(dictionary), rows=[], budget=owned_budget),
         )
 
-    pub def root(self, shape: ShapeInfo) -> Result[TypedCellWriter, CrumbError]:
+    pub def root(self, shape: ShapeInfo, references: Option[ReferenceInventory] = None) -> Result[TypedCellWriter, CrumbError]:
         """Return a Walker bound to one exact caller-supplied root description."""
         mut budget = self.budget.clone()
         key = model_key(shape, budget)?
         description = slot(self.dictionary.as_ref(), key, budget)?
         selected = self.dictionary.as_ref().entries[description]
-        return Ok(TypedCellWriter.create_root(selected, budget, self.dictionary.clone()))
+        return Ok(TypedCellWriter.create_root(selected, budget, self.dictionary.clone(), references))
 
     pub def append(mut self, writer: TypedCellWriter) -> Result[None, CrumbError]:
         """Retain one completed root walker after rechecking its key against this dictionary."""

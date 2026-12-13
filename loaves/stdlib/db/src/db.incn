@@ -27,15 +27,17 @@ from std.datetime.runtime import Duration
 from std.primitives.crumb import Budget, Crumb, CrumbError, operation_budget
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.encoding_buffer import EncodingBuffer
-from std.primitives.crumb.encoding_cursor import EncodingCursor, copied
-from std.primitives.crumb.typed_cells import as_crumb, model_key
+from std.primitives.crumb.typed_cells import model_key
 from std.primitives.crumb.typed_schema import RowCompatibility
-from std.primitives.crumb.typed_value import describe, descriptor_hash, encode_bytes
+from std.primitives.crumb.reference_fields import StoredReference
+from std.primitives.crumb.typed_value import describe, descriptor_hash, encode_with_references
+from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.reflection import Reconstruct, ShapeInfo, Walk
 from std.primitives.text import copy_frozen_bytes
 from std.primitives.views import MappedView
 pub from crate.field_index import FieldIndex
+pub from crate.writer import Writer
 from crate.field_index import BinaryIndexDefinition, create as create_field_index, maintain as maintain_indexes
 from crate.open_store import absolute_root, open_disk
 from crate.schema import check_descriptor, descriptor_bytes
@@ -47,6 +49,13 @@ pub from crate.sequences import Table
 from crate.projections import BinarySelector
 pub from crate.rows import Family, RecordId, RecordState, RecordVersion, Tombstone
 from crate.rows import FamilyState, RecordIdState
+from crate.row_keys import binding_key, record_prefix, schema_key
+from crate.retained_refs import EdgePublication, RevisionCoordinate, check_payload, edge_changes, payload_stage_key
+from crate.retained_refs import private_payload
+from crate.retained_refs import require_value as retained_value
+pub from crate.retained_refs import PayloadRef, PayloadView, RetainingRevision
+from crate.reference_claims import CLAIM_PREFIX
+pub from crate.reference_claims import ReferenceClaim, read_claim
 from crate.row_reads import decode_binding, decode_row, read_selected, view_bytes
 pub from crate.scalars import (
     ProjectedScalar, ScalarType, scalar_bool, scalar_bytes, scalar_float, scalar_int, scalar_str,
@@ -62,7 +71,6 @@ pub from crate.errors import DbError, DbFailure, OperationError
 from crate.errors import binary_index_error, codec_error, failure, publication_error, store_error
 
 
-const CLAIM_PREFIX: FrozenBytes = b"DBRG\x01"
 static memory_serial: int = 0
 
 
@@ -570,6 +578,43 @@ pub model Snapshot:
                 )))
             _ => return Ok(None)
 
+    pub def follow_retained[T with (Reconstruct, Walk), P](
+        self, owner_family: Family[P], owner: RecordId[P], family: Family[T], reference: RetainingRevision[T],
+    ) -> Result[RecordVersion[T], DbError]:
+        """Resolve the exact retained revision only through its authenticated owning record."""
+        selected, binding = self.retaining_owner(owner_family, owner)?
+        mut budget = operation_budget().map_err((error) => codec_error("revision reference", binding, error))?
+        target = reference.coordinate(budget).map_err((error) => codec_error("revision reference", binding, error))?
+        check_store(self.identity, target.store, "revision reference", binding)?
+        if target.family != family.namespace():
+            return Err(failure(DbFailure.Scope, "revision reference", binding))
+        record = scoped_id(self.identity, family, target.record)?
+        bytes = retained_value(selected, reference.edge(binding), "revision reference")?
+        value = decode_row[T](bytes, binding, self.compatibility)?
+        return Ok(RecordVersion(record=record, revision=target.revision, value=value))
+
+    pub def open_payload[P](
+        self, owner_family: Family[P], owner: RecordId[P], reference: PayloadRef,
+    ) -> Result[PayloadView, DbError]:
+        """Retain the authenticated bytes reachable from this exact owning record."""
+        selected, binding = self.retaining_owner(owner_family, owner)?
+        mut budget = operation_budget().map_err((error) => codec_error("payload reference", binding, error))?
+        store, digest = reference.coordinate(budget).map_err((error) => codec_error("payload reference", binding, error))?
+        check_store(self.identity, store, "payload reference", binding)?
+        bytes = retained_value(selected, reference.edge(binding), "payload reference")?
+        return Ok(PayloadView.retain(check_payload(bytes, digest)?, selected))
+
+    def retaining_owner[P](self, family: Family[P], owner: RecordId[P]) -> Result[tuple[StoreSnapshot, str], DbError]:
+        """Check the parent scope and availability before opening an authenticated edge."""
+        selected = self.selected("retaining reference")?
+        self.admit_family(selected, family)?
+        binding = checked_key(self.identity, family, owner, "retaining reference")?
+        if self.horizon.due(selected, binding)?:
+            return Err(failure(DbFailure.Unavailable, "retaining reference", binding))
+        match lookup_binding_metadata(selected, binding).map_err((error) => store_error("retaining reference", error))?:
+            BindingLookup.Present(_) => return Ok((selected, binding))
+            _ => return Err(failure(DbFailure.Unavailable, "retaining reference", binding))
+
     pub def field_index[T](self, family: Family[T], name: str) -> Result[FieldIndex, DbError]:
         """Open a named binary index whose complete generation belongs to this snapshot."""
         selected = self.selected("open index")?
@@ -593,7 +638,7 @@ pub model Snapshot:
                     store=self.identity, family=family.namespace(), record=record.identity(),
                     revision=binding.revision, selector=account,
                 )
-                return Ok(RevisionRef[T](permit=RevisionPermit.capture(coordinates, selected)))
+                return Ok(RevisionRef[T].capture(RevisionPermit.capture(coordinates, selected)))
             _ => return Err(failure(DbFailure.Unavailable, "grant", key))
 
     pub def fork_into(self, store_identity: str, name: str) -> Result[None, DbError]:
@@ -654,7 +699,7 @@ pub model WriteScope:
     pub def acquire(self) -> Result[Writer, DbError]:
         """Open the database and retain the view for future operations."""
         store = self.database.acquire()?
-        return Ok(Writer.capture(WriterState(selected=Some(store.view(self.view)?))))
+        return Ok(Writer.capture(store.view(self.view)?))
 
 
 model TransactionState:
@@ -679,84 +724,6 @@ pub model TransactionScope:
         return store.view(self.view)?.begin()
 
 
-model WriterState:
-    """The checked construction inputs for an acquired Writer."""
-
-    pub selected: Option[View]
-
-
-pub model Writer:
-    """A view selector whose successful modifying operations each publish independently."""
-
-    selected: Option[View]
-
-    @staticmethod
-    pub def capture(state: WriterState) -> Writer:
-        """Retain the module's checked construction inputs."""
-        return Writer(
-            selected=state.selected,
-        )
-
-    pub def declare[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[CommitReceipt, DbError]:
-        """Commit one family declaration."""
-        mut pending = self.begin()?
-        pending.declare(family)?
-        return pending.commit()
-
-    pub def create_bytes_index[T with (Reconstruct, Walk)](
-        self, family: Family[T], name: str, field: str, limits: BatchLimits, unique: bool = false,
-    ) -> Result[CommitReceipt, DbError]:
-        """Publish a complete index over a required bytes field in this family."""
-        mut pending = self.begin()?
-        pending.create_bytes_index(family, name, field, limits, unique)?
-        return pending.commit()
-
-    pub def set_retention[T with (Reconstruct, Walk)](
-        self, family: Family[T], policy: RecordRetention,
-    ) -> Result[CommitReceipt, DbError]:
-        """Publish the default age assigned to subsequent writes to a family."""
-        mut pending = self.begin()?
-        pending.set_retention(family, policy)?
-        return pending.commit()
-
-    pub def insert[T with (Reconstruct, Walk)](
-        self, family: Family[T], value: T, expire_after: Option[Duration] = None,
-    ) -> Result[RecordId[T], DbError]:
-        """Publish one new record and return its stable identity."""
-        mut pending = self.begin()?
-        record = pending.insert(family, value, expire_after)?
-        _ = pending.commit()?
-        return Ok(record)
-
-    pub def put[T with (Reconstruct, Walk)](
-        self, family: Family[T], record: RecordId[T], value: T, expire_after: Option[Duration] = None,
-    ) -> Result[CommitReceipt, DbError]:
-        """Publish one replacement revision."""
-        mut pending = self.begin()?
-        pending.put(family, record, value, expire_after)?
-        return pending.commit()
-
-    pub def delete[T with (Reconstruct, Walk)](
-        self,
-        family: Family[T],
-        record: RecordId[T],
-    ) -> Result[CommitReceipt, DbError]:
-        """Publish one tombstone."""
-        mut pending = self.begin()?
-        pending.delete(family, record)?
-        return pending.commit()
-
-    pub def close(mut self) -> None:
-        """Release the writer and its database acquisition."""
-        self.selected = None
-
-    def begin(self) -> Result[Transaction, DbError]:
-        """Acquire the current base for one operation."""
-        match self.selected:
-            Some(view) => return view.begin()
-            None => return Err(failure(DbFailure.Closed, "write", ""))
-
-
 pub model Transaction:
     """One staged set of writes against a leased base selection."""
 
@@ -768,6 +735,8 @@ pub model Transaction:
     pending: dict[str, Rc[Write]] = {}
     pending_bytes: int = 0
     retention_writes: dict[str, RetentionWrite] = {}
+    references: dict[str, list[StoredReference]] = {}
+    retained_grants: RetainingInputs
     new_index: Option[BinaryIndexDefinition] = None
 
     @staticmethod
@@ -775,13 +744,31 @@ pub model Transaction:
         """Open an empty transaction on the module's leased base selection."""
         return Transaction(
             base=state.base, identity=state.identity, placement=state.placement, transaction=state.transaction,
-            horizon=state.horizon,
+            horizon=state.horizon, retained_grants=RetainingInputs.open(),
         )
 
     pub def ticket(self) -> Result[CommitTicket, DbError]:
         """Return the identity an application can save before attempting publication."""
         selected = self.selected("commit ticket")?
         return Ok(CommitTicket(store=self.identity, transaction=self.transaction, base_generation=selected.generation))
+
+    pub def prepare_payload(mut self, data: bytes) -> Result[PayloadRef, DbError]:
+        """Stage a payload whose bytes publish only if a checked record field in this transaction retains it."""
+        digest = hexlify(sha256.digest(data))
+        mut budget = operation_budget().map_err((error) => codec_error("prepare payload", digest, error))?
+        reference = PayloadRef.capture(self.identity, digest, budget).map_err(
+            (error) => codec_error("prepare payload", digest, error),
+        )?
+        self.stage(payload_stage_key(digest), KIND_VALUE, data, EXPECT_ANY, shared=true)?
+        return Ok(reference)
+
+    pub def retain_revision[T with (Reconstruct, Walk)](
+        mut self, grant: RevisionRef[T],
+    ) -> Result[RetainingRevision[T], DbError]:
+        """Keep a live grant during staging even when policy has released the grant's snapshot."""
+        _ = self.selected("retain revision")?
+        mut budget = operation_budget().map_err((error) => codec_error("retain revision", "", error))?
+        return grant.stage(self.identity, self.retained_grants, budget)
 
     pub def family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]:
         """Construct a family bound to this transaction's store."""
@@ -894,11 +881,17 @@ pub model Transaction:
         for change in maintenance:
             key = change.as_ref().key.clone()
             writes[key] = change
+        attached = self.retained_grants.publish(selected, self.identity, writes, self.references)?
+        pending.snapshot_pins = [attached.pins[key] for key in attached.pins.keys()]
+        for change in attached.writes:
+            key = change.as_ref().key.clone()
+            writes[key] = change
         index_updates = maintain_indexes(selected, writes, self.new_index)?
         for change in index_updates:
             key = change.as_ref().key.clone()
             writes[key] = change
-        pending.writes = [writes[key].clone() for key in sorted([key for key in writes.keys()])]
+        keys = sorted([key for key in writes.keys() if not private_payload(key)])
+        pending.writes = [writes[key].clone() for key in keys]
         identity = pending.id
         self.abort()
         published = commit_strict(pending).map_err((error) => publication_error(identity, error))?
@@ -918,6 +911,8 @@ pub model Transaction:
         self.pending = {}
         self.pending_bytes = 0
         self.retention_writes = {}
+        self.references = {}
+        self.retained_grants.clear()
         self.new_index = None
         self.base = None
 
@@ -934,9 +929,10 @@ pub model Transaction:
         self.admit_family(family)?
         key = checked_key(self.identity, family, record, "put")?
         mut budget = operation_budget().map_err((error) => codec_error("put", key, error))?
-        data = encode_bytes(value, budget).map_err((error) => codec_error("put", key, error))?
+        data, references = encode_with_references(value, budget).map_err((error) => codec_error("put", key, error))?
         self.stage(key, KIND_VALUE, data, precondition, shared=true)?
         self.retention_writes[key] = RetentionWrite(family=family.namespace(), expire_after=expire_after)
+        self.references[key] = references
         return Ok(None)
 
     def admit_family[T](self, family: Family[T]) -> Result[None, DbError]:
@@ -1022,24 +1018,6 @@ pub model CommitReceipt:
         return self.selection
 
 
-pub model ReferenceClaim[T]:
-    """Untrusted coordinates for one typed revision."""
-
-    pub selector: bytes
-    pub store: str
-    pub family: str
-    pub record: str
-    pub revision: str
-
-    pub def identity(self) -> str:
-        """Return the record identity claimed by the input."""
-        return self.record
-
-    pub def revision_identity(self) -> str:
-        """Return the revision identity claimed by the input."""
-        return self.revision
-
-
 model GrantCoordinates:
     """Coordinates admitted independently of the untrusted claim's contents."""
 
@@ -1048,6 +1026,32 @@ model GrantCoordinates:
     pub record: str
     pub revision: str
     pub selector: bytes
+
+
+class RetainingInputs:
+    """Unpublished store leases held by an active transaction's typed references."""
+
+    grants: dict[str, StoreSnapshot]
+
+    @staticmethod
+    pub def open() -> Self:
+        """Start without retaining any additional historical selections."""
+        return RetainingInputs(grants={})
+
+    pub def remember(mut self, key: str, selected: StoreSnapshot) -> None:
+        """Keep an exact proof available until the owning record publishes its edges."""
+        self.grants[key] = selected
+
+    pub def publish(
+        self, selected: StoreSnapshot, identity: str, writes: Borrowed[dict[str, Rc[Write]]],
+        references: Borrowed[dict[str, list[StoredReference]]],
+    ) -> Result[EdgePublication, DbError]:
+        """Adopt only live permits that correspond to checked fields of staged records."""
+        return edge_changes(selected, identity, writes, references, self.grants)
+
+    pub def clear(mut self) -> None:
+        """Release staging leases on abort or once publication retains its own pins."""
+        self.grants = {}
 
 
 class RevisionPermit:
@@ -1113,14 +1117,44 @@ class RevisionPermit:
         return output.finish(budget)
 
 
+    pub def stage[T](
+        self, identity: str, mut budget: Budget,
+    ) -> Result[tuple[RetainingRevision[T], StoreSnapshot], DbError]:
+        """Authorize a same-store reference and preserve the selecting lease until publication."""
+        coordinates = self.coordinates
+        check_store(identity, coordinates.store, "retain revision", coordinates.record)?
+        selected = self.snapshot
+        target = RevisionCoordinate(
+            store=coordinates.store, family=coordinates.family, record=coordinates.record,
+            view=selected.view, revision=coordinates.revision, snapshot=current_revision(selected),
+        )
+        reference = RetainingRevision[T].capture(target, budget).map_err(
+            (error) => codec_error("retain revision", coordinates.record, error),
+        )?
+        return Ok((reference, selected))
+
+
 pub model RevisionRef[T with (Reconstruct, Walk)]:
     """A locally granted reference holding the exact revision's snapshot lease."""
 
-    pub permit: RevisionPermit
+    permit: RevisionPermit
+
+    @staticmethod
+    pub def capture(permit: RevisionPermit) -> Self:
+        """Keep the internal proof produced by the granting snapshot."""
+        return RevisionRef(permit=permit)
 
     pub def read(self, family: Family[T]) -> Result[RecordVersion[T], DbError]:
         """Read the exact retained revision under this grant."""
         return self.permit.read(family)
+
+    pub def stage(
+        self, identity: str, mut retained: RetainingInputs, mut budget: Budget,
+    ) -> Result[RetainingRevision[T], DbError]:
+        """Authorize a same-store field and place its lease in the transaction's private inventory."""
+        reference, selected = self.permit.stage[T](identity, budget)?
+        retained.remember(reference.selection_key(), selected)
+        return Ok(reference)
 
     pub def reconstruct(self, claim: ReferenceClaim[T], mut budget: Budget) -> Result[RevisionRef[T], DbError]:
         """Return this grant after verifying every coordinate of the supplied claim."""
@@ -1130,38 +1164,6 @@ pub model RevisionRef[T with (Reconstruct, Walk)]:
     pub def claim_bytes(self, mut budget: Budget) -> Result[bytes, CrumbError]:
         """Encode the reference's portable coordinates in a canonical claim frame."""
         return self.permit.claim_bytes(budget)
-
-
-pub def read_claim[T with (Reconstruct, Walk)](data: bytes, mut budget: Budget) -> Result[ReferenceClaim[T], DbError]:
-    """Decode one complete canonical claim with the caller's allowance."""
-    budget.charge_bytes(len(data)).map_err((error) => codec_error("read claim", "", error))?
-    view = view_bytes(data, "read claim", "")?
-    return decode_claim[T](view, budget).map_err((error) => codec_error("read claim", "", error))
-
-
-def decode_claim[T with (Reconstruct, Walk)](
-    view: MappedView,
-    mut budget: Budget,
-) -> Result[ReferenceClaim[T], CrumbError]:
-    """Validate the typed model selector and each coordinate without resolving a stored reference."""
-    mut cursor = EncodingCursor.create(view).map_err(as_crumb)?
-    header = cursor.take(len(CLAIM_PREFIX), budget).map_err(as_crumb)?
-    if copied(header, 0, budget).map_err(as_crumb)? != copy_frozen_bytes(CLAIM_PREFIX):
-        return Err(CrumbError.invalid_input("reference claim profile"))
-    target = cursor.frame(budget).map_err(as_crumb)?
-    selector = copied(target, cursor.absolute() - target.len(), budget).map_err(as_crumb)?
-    if selector != model_key(ShapeInfo.of[T](), budget)?:
-        return Err(CrumbError.invalid_input("reference claim model identity"))
-    store = cursor.text(budget).map_err(as_crumb)?
-    family = cursor.text(budget).map_err(as_crumb)?
-    record = cursor.text(budget).map_err(as_crumb)?
-    revision = cursor.text(budget).map_err(as_crumb)?
-    cursor.finished().map_err(as_crumb)?
-    if store == "" or family == "" or record == "" or revision == "":
-        return Err(CrumbError.invalid_input("empty reference claim coordinate"))
-    return Ok(ReferenceClaim[T](
-        selector=selector, store=store, family=family, record=record, revision=revision,
-    ))
 
 
 pub def reconstruct_grant[T with (Reconstruct, Walk)](
@@ -1182,11 +1184,6 @@ def family_for[T with (Reconstruct, Walk)](identity: str, name: str) -> Result[F
         store=identity, label=name, prefix=hexlify(name.encode("utf-8")),
         model_descriptor=descriptor, model_shape=shape,
     )))
-
-
-def schema_key(prefix: str) -> str:
-    """Return the key of a family's declaration in one selected view."""
-    return "schema:" + prefix
 
 
 def fresh_record_id(placement: Placement) -> Result[str, DbError]:
@@ -1213,16 +1210,6 @@ def checked_key[T](identity: str, family: Family[T], record: RecordId[T], op: st
     if record.family_identity() != family.namespace():
         return Err(failure(DbFailure.Scope, op, family.name()))
     return Ok(binding_key(family.namespace(), record.identity()))
-
-
-def binding_key(family: str, identity: str) -> str:
-    """Encode the family and record coordinates for one exact binding lookup."""
-    return record_prefix(family) + hexlify(identity.encode("utf-8"))
-
-
-def record_prefix(family: str) -> str:
-    """Select only the bindings of one family in the shared index."""
-    return "record:" + family + ":"
 
 
 def referent_selector[T with Walk]() -> Result[bytes, DbError]:

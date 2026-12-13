@@ -32,6 +32,7 @@ import primitives.crumb.names
 import primitives.crumb.text_names
 import primitives.crumb.hashes
 import primitives.crumb.registrations
+import primitives.crumb.reference_fields
 import primitives.crumb.encoding_buffer
 import primitives.crumb.selectors
 import primitives.crumb.scalar_cells

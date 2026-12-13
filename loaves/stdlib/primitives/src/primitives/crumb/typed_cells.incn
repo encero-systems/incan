@@ -16,7 +16,8 @@ from crate.primitives.crumb.errors import CrumbError, CrumbFailure
 from crate.primitives.crumb.framing import frame
 from crate.primitives.crumb.identity import closed_selector
 from crate.primitives.crumb.ordering import compare, order_values
-from crate.primitives.crumb.scalar_cells import integer_cell, decimal_native_cell
+from crate.primitives.crumb.reference_fields import ReferenceField, ReferenceInventory, ReferenceKind
+from crate.primitives.crumb.scalar_cells import integer_cell, decimal_native_cell, scalar_cell
 from crate.primitives.crumb.scalar_read import typed_integer, typed_boolean, typed_text, typed_bytes, typed_decimal
 from crate.primitives.crumb.typed_schema import (
     FieldPlans, RowCompatibility, describe_field, nominal_key, prepare_fields, prepare_variant,
@@ -88,18 +89,29 @@ pub class TypedCellWriter with Walker[CrumbError]:
     field_seen: list[bool] = []
     model_begun: bool = false
     model_finished: bool = false
+    references: Option[ReferenceInventory] = None
 
     @staticmethod
-    pub def create(node: TypeNode, budget: Budget, dictionary: Rc[Dictionary]) -> Self:
+    pub def create(
+        node: TypeNode, budget: Budget, dictionary: Rc[Dictionary], references: Option[ReferenceInventory] = None,
+    ) -> Self:
         """Create one empty writer over the enclosing row's admitted descriptions."""
-        return TypedCellWriter(node=node, budget=budget, dictionary=dictionary)
+        return TypedCellWriter(node=node, budget=budget, dictionary=dictionary, references=references)
 
     @staticmethod
-    pub def create_root(description: StoredDescription, budget: Budget, dictionary: Rc[Dictionary]) -> Self:
+    pub def create_root(
+        description: StoredDescription, budget: Budget, dictionary: Rc[Dictionary],
+        references: Option[ReferenceInventory] = None,
+    ) -> Self:
         """Create one root writer whose model shape comes from an admitted caller description."""
         return TypedCellWriter(
             node=description.selector, budget=budget, description=Some(description), dictionary=dictionary,
+            references=references,
         )
+
+    def child(self, node: TypeNode) -> TypedCellWriter:
+        """Inherit the reference inventory while walking any supported nested cell."""
+        return TypedCellWriter.create(node, self.budget, self.dictionary.clone(), self.references)
 
     pub def finish(self) -> Result[bytes, CrumbError]:
         """Return the one complete cell produced by the typed walk."""
@@ -166,6 +178,18 @@ pub class TypedCellWriter with Walker[CrumbError]:
         self.result = Some(frame(payload.to_vec(), self.budget)?)
         return Ok(None)
 
+    def retained_reference(mut self, kind: FrozenStr, identity: ByteView) -> Result[None, CrumbError]:
+        """Encode one inert reference under its checked target and enumerate it during the same walk."""
+        field = describe_reference(self.node, kind, self.budget)?
+        payload = identity.as_slice()
+        self.budget.charge_bytes(int(payload.len()))?
+        data = payload.to_vec()
+        if let Some(references) = self.references:
+            references.add(field, data, self.budget)?
+        cell = Value.Reference(field.declaration, data)
+        self.result = Some(scalar_cell(ScalarKind.Reference, cell, self.budget)?)
+        return Ok(None)
+
     def integer(mut self, value: i128) -> Result[None, CrumbError]:
         """Range-check and encode one signed fixed-width integer."""
         match self.node:
@@ -221,7 +245,7 @@ pub class TypedCellWriter with Walker[CrumbError]:
         match self.node:
             TypeNode.Container(ContainerKind.Option, arguments) =>
                 if len(arguments) == 1:
-                    mut child = TypedCellWriter.create(arguments[0], self.budget, self.dictionary.clone())
+                    mut child = self.child(arguments[0])
                     value.__walk__(child)?
                     mut output = EncodingBuffer.create()
                     output.octet(1, self.budget)?
@@ -248,7 +272,7 @@ pub class TypedCellWriter with Walker[CrumbError]:
     def element[V with Walk](mut self, value: V) -> Result[None, CrumbError]:
         """Encode one sequence element through its statically selected child type."""
         node = self.sequence_element(self.position)?
-        mut child = TypedCellWriter.create(node, self.budget, self.dictionary.clone())
+        mut child = self.child(node)
         value.__walk__(child)?
         self.slots.append(child.finish()?)
         self.position += 1
@@ -285,9 +309,9 @@ pub class TypedCellWriter with Walker[CrumbError]:
         """Encode one map entry without constructing an untyped key or value node."""
         match self.node:
             TypeNode.Container(ContainerKind.Map, arguments) =>
-                mut key_writer = TypedCellWriter.create(arguments[0], self.budget, self.dictionary.clone())
+                mut key_writer = self.child(arguments[0])
                 key.__walk__(key_writer)?
-                mut value_writer = TypedCellWriter.create(arguments[1], self.budget, self.dictionary.clone())
+                mut value_writer = self.child(arguments[1])
                 value.__walk__(value_writer)?
                 self.slots.append(key_writer.finish()?)
                 self.slots.append(value_writer.finish()?)
@@ -381,9 +405,7 @@ pub class TypedCellWriter with Walker[CrumbError]:
             return Err(CrumbError.invalid_input("typed root field identity"))
         if info.canonical != fields[selected_field].shape.canonical:
             return Err(CrumbError.invalid_input("typed root field contract"))
-        mut child = TypedCellWriter.create(
-            fields[selected_field].shape.storage_type, self.budget, self.dictionary.clone(),
-        )
+        mut child = self.child(fields[selected_field].shape.storage_type)
         value.__walk__(child)?
         match child.stored_field(fields[selected_field].shape.absent)?:
             Some(cell) =>
@@ -866,6 +888,17 @@ pub class TypedCellSource with Source[CrumbError]:
         """Reference reconstruction waits for its admitted target selector mapping."""
         return Err(CrumbError.invalid_input("typed reference unavailable"))
 
+    def retained_reference(mut self, kind: FrozenStr) -> Result[bytes, CrumbError]:
+        """Reconstruct only the identity whose declared target matches this selected reference cell."""
+        field = describe_reference(self.node, kind, self.budget)?
+        data = read_cell(self.node, self.view, self.origin, self.dictionary, self.budget).map_err(as_crumb)?
+        match data:
+            Value.Reference(declaration, identity) =>
+                if declaration == field.declaration:
+                    return Ok(identity)
+            _ => pass
+        return Err(CrumbError.invalid_input("stored reference target differs from its checked field"))
+
     def missing(mut self, info: FieldInfo) -> CrumbError:
         """Create one stable missing-field failure."""
         return CrumbError.invalid_input("missing typed field " + str(info.name))
@@ -986,6 +1019,13 @@ def reorder_cells(
             current = next
         order[current] = current
     return Ok(None)
+
+
+def describe_reference(node: TypeNode, kind: FrozenStr, mut budget: Budget) -> Result[ReferenceField, CrumbError]:
+    """Match the typed protocol's retention mode to the declared Crumb reference field."""
+    match ReferenceKind.from_value(str(kind)):
+        Some(profile) => return ReferenceField.check(node, profile, budget)
+        None => return Err(CrumbError.invalid_input("unsupported retained reference kind"))
 
 
 pub def as_crumb(error: BinaryError) -> CrumbError:

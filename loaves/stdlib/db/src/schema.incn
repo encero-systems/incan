@@ -53,3 +53,23 @@ pub def check_descriptor(
             source = admit(Description(metadata=metadata, mode=DescriptionMode.Inline), registry, budget)?
             _ = compatibility.prepare(source, expected, budget)?
     return Ok(None)
+
+
+def family_descriptions(written: MappedView, mut budget: Budget) -> Result[list[Description], CrumbError]:
+    """Read the root description followed by any nested declarations under the named schema profile."""
+    metadata = read_metadata(written, 0, budget).map_err(as_crumb)?
+    if let Metadata.List(members) = metadata:
+        if len(members) < 3 or members[0] != Metadata.Text(COMPOSED_DESCRIPTOR):
+            return Err(CrumbError.invalid_input("composed family descriptor version"))
+        return Ok([Description(metadata=member, mode=DescriptionMode.Inline) for member in members[1:]])
+    return Ok([Description(metadata=metadata, mode=DescriptionMode.Inline)])
+
+
+pub def check_selector(written: MappedView, expected: bytes, mut budget: Budget) -> Result[None, CrumbError]:
+    """Authenticate a retaining reference's closed target against the committed family root."""
+    definitions = family_descriptions(written, budget)?
+    registry = KindRegistry.create([], budget)?
+    source = admit(definitions[0], registry, budget)?
+    if source.key != expected:
+        return Err(CrumbError.invalid_input("retaining reference target differs from the declared model"))
+    return Ok(None)

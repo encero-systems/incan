@@ -12,6 +12,7 @@ from crate.store.path import StorePath as Path
 from crate.store.release_state import Reference, ReleaseState, load_reference, release_directory, settle, tracked
 from crate.store.release_state import recover_legacy
 from crate.store.relocated_frames import EvacuationCursor, frame_key, segment_for_extent, segment_path
+from crate.store.retention_roots import selected_root
 from crate.store.view_layers import inherited_index
 
 # A step handles one view, page, physical file, or evacuation frame.
@@ -279,6 +280,8 @@ def retain(root: Path, mut graph: ReleaseState, key: str) -> Result[None, StoreE
     mut edges: list[str] = []
     if key.startswith("p:"):
         edges = page_edges(root, key[2:])?
+    elif key.startswith("v:"):
+        return Err(failure(StoreFailure.Expired, key, "retaining edge needs an already admitted selection"))
     elif key.startswith("x:"):
         segment = segment_for_extent(key)
         source = "s:" + segment
@@ -350,6 +353,10 @@ def page_edges(root: Path, reference: str) -> Result[list[str], StoreError]:
             edges.add("p:" + entry.child)
         else:
             match entry.location:
-                Some(location) => edges.add(frame_key(location))
+                Some(location) =>
+                    edges.add(frame_key(location))
+                    if not location.tombstone:
+                        if let Some(target) = selected_root(entry.key)?:
+                            edges.add("v:" + target.token)
                 None => return Err(failure(StoreFailure.Integrity, reference, "index leaf has no location"))
     return Ok(sorted([edge for edge in edges]))

@@ -184,6 +184,7 @@ pub model Transaction:
     pub id: str
     pub writes: list[Rc[Write]]
     pub payloads: list[PreparedPayload] = []
+    pub snapshot_pins: list[Snapshot] = []
     # The view revision a compared publication read; it publishes only while the view still has that revision.
     pub compared: Option[str] = None
     pub logical_base: Option[int] = None

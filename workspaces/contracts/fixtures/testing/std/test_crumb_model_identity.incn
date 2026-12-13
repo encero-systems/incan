@@ -8,6 +8,7 @@ from std.primitives.crumb.descriptions import Description, DescriptionMode
 from std.primitives.crumb.registrations import KindRegistry
 from std.primitives.crumb.typed_columns import TypedColumnReader, TypedColumnWriter
 from std.primitives.crumb.typed_rows import TypedRowReader, TypedRowWriter
+from std.primitives.crumb.typed_schema import describe_field
 from std.primitives.crumb.values import Metadata, MetadataEntry
 from std.primitives.reflection import FieldInfo, ShapeInfo, VariantInfo
 from std.primitives.text import copy_frozen_bytes
@@ -25,6 +26,7 @@ const OTHER_REGISTRY_SELECTOR: FrozenStr = "record@29b4bc8dbddd"
 const NO_RENAMES: FrozenList[FrozenStr] = []
 const NO_FIELDS: FrozenList[FieldInfo] = []
 const NO_VARIANTS: FrozenList[VariantInfo] = []
+const NO_EXTRA: FrozenDict[FrozenStr, FrozenStr] = {}
 
 
 def test_typed_rows_require_the_written_model() -> Result[None, str]:
@@ -47,7 +49,8 @@ def test_typed_rows_require_the_written_model() -> Result[None, str]:
     mut source = crumb_result(reader.source(0, shape(Some(ROOT_ID), Some(ROOT_SELECTOR))))?
     refuses(source.begin_model(shape(Some(OTHER_SCOPE_ID), Some(OTHER_SCOPE_SELECTOR))), CrumbFailure.ModelIdentityMismatch)?
     crumb_result(source.begin_model(shape(Some(ROOT_ID), Some(ROOT_SELECTOR))))?
-    return crumb_result(source.end_model())
+    crumb_result(source.end_model())?
+    return unsupported_field_path()
 
 
 def test_typed_columns_require_the_written_model() -> Result[None, str]:
@@ -67,6 +70,22 @@ def test_typed_columns_require_the_written_model() -> Result[None, str]:
         refuses(reader.source(0, shape(Some(identity), Some(selector))), CrumbFailure.ModelIdentityMismatch)?
     refuses(reader.source(0, shape(None, None)), CrumbFailure.MissingModelIdentity)?
     _ = crumb_result(reader.source(0, shape(Some(ROOT_ID), Some(ROOT_SELECTOR))))?
+    return Ok(None)
+
+
+def unsupported_field_path() -> Result[None, str]:
+    """Name an unsupported declared field and its type without encoding process state."""
+    mut budget = crumb_result(Budget.create(1048576, 1048576, 64))?
+    field = FieldInfo(
+        name="session", identity=ROOT_ID, canonical=true, renamed_from=NO_RENAMES, renamed_from_lifecycle=None,
+        position=0, default_is_empty=false, stored_type=None, alias=None, description=None, wire_name="session",
+        type_name="LiveSession", has_default=false, extra=NO_EXTRA,
+    )
+    match describe_field(field, budget, "Envelope.rows"):
+        Err(error) =>
+            assert error.kind == CrumbFailure.UnsupportedStoredField
+            assert error.detail == "Envelope.rows.session of type LiveSession"
+        Ok(_) => return Err("a live session acquired a stored selector")
     return Ok(None)
 
 

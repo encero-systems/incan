@@ -32,6 +32,7 @@ from crate.store.index import IndexCursor, Location, page_file, page_working_byt
 from crate.store.path import StorePath as Path, directory_entry_bytes
 from crate.store.releases import recover_releases
 from crate.store.relocated_frames import fragment_path, frame_key
+from crate.store.retention_roots import RetainedRoot, selected_root
 from crate.store.view_layers import layer_parent
 from crate.store.work_budget import COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes
 
@@ -135,6 +136,7 @@ model Marked:
 
     work: WorkBudget
     roots: set[str] = set()
+    discovered_roots: set[str] = set()
     files: set[str] = set()
     pages: set[str] = set()
     payloads: set[str] = set()
@@ -353,7 +355,27 @@ def mark_snapshot(
     references: Callable[(str, bytes) -> Result[list[str], StoreError]],
     payloads: bool = true,
 ) -> Result[None, StoreError]:
-    """Trace the view's own frames and the exact parent root promised to a live layered reader."""
+    """Trace local and retained roots iteratively within the shared mark allowance."""
+    mut roots = [MarkSelection(view=view)]
+    while len(roots) > 0:
+        selected = roots.pop()
+        mark_selection(marked, selected.view, references, payloads, roots)?
+        marked.work.release(selected.bytes)?
+    return Ok(None)
+
+
+model MarkSelection:
+    """One selected root and the working reservation held until its pages are marked."""
+
+    view: Snapshot
+    bytes: int = 0
+
+
+def mark_selection(
+    mut marked: Marked, view: Snapshot, references: Callable[(str, bytes) -> Result[list[str], StoreError]],
+    payloads: bool, mut roots: list[MarkSelection],
+) -> Result[None, StoreError]:
+    """Trace one owning selection and admit its exact view dependencies."""
     token = lease_token(view)
     if token in marked.roots:
         return Ok(None)
@@ -364,7 +386,9 @@ def mark_snapshot(
     parent = layer_parent(view)
     if parent != "":
         base = admit_manifest(view.root, view.generation, view.digest, parent, Some(view))?
-        mark_snapshot(marked, base, references, payloads)?
+        bytes = inventory_bytes(parent)
+        marked.work.reserve(bytes, "inherited view mark")?
+        roots.append(MarkSelection(view=base, bytes=bytes))
     mut pending: list[str] = []
     push_page(marked.work, pending, view.index)?
     while len(pending) > 0:
@@ -387,6 +411,11 @@ def mark_snapshot(
                     Some(location) =>
                         if payloads:
                             mark_payloads(marked, view, entry.key, location, references)?
+                        if view.root.managed_layouts and not location.tombstone:
+                            if let Some(target) = selected_root(entry.key)?:
+                                if target.token not in marked.roots and target.token not in marked.discovered_roots:
+                                    retain_name(marked.work, marked.discovered_roots, target.token)?
+                                    roots.append(read_retained_root(view.root, target, marked.work)?)
                         original = view.root.joinpath(f"segments/{location.segment}.seg")
                         if view.root.managed_layouts and not location.is_shared():
                             independent = fragment_path(view.root, frame_key(location))
@@ -397,6 +426,16 @@ def mark_snapshot(
                         retain_name(marked.work, marked.files, original.value)?
         marked.work.release(scratch)?
     return Ok(None)
+
+
+def read_retained_root(root: Path, target: RetainedRoot, work: WorkBudget) -> Result[MarkSelection, StoreError]:
+    """Authenticate the selected manifest and reuse its inventory when finding the scoped root."""
+    manifest, bytes = read_marked_manifest(root, target.generation, target.digest, HOME_VIEW, work)?
+    for view in manifest.views.as_ref():
+        candidate = admit_manifest(root, target.generation, target.digest, view.view, Some(manifest))?
+        if lease_token(candidate) == target.token:
+            return Ok(MarkSelection(view=candidate, bytes=bytes))
+    return Err(failure(StoreFailure.Integrity, target.token, "retaining edge names no view in its manifest"))
 
 
 def push_page(work: WorkBudget, mut pending: list[str], reference: str) -> Result[None, StoreError]:

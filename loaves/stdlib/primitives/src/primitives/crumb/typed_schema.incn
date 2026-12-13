@@ -146,11 +146,15 @@ pub def nominal_key(shape: Borrowed[ShapeInfo], mut budget: Budget) -> Result[tu
         _ => return Err(CrumbError.invalid_input("model selector"))
 
 
-pub def describe_field(info: FieldInfo, mut budget: Budget) -> Result[FieldShape, CrumbError]:
+pub def describe_field(info: FieldInfo, mut budget: Budget, owner: str = "") -> Result[FieldShape, CrumbError]:
     """Build the reader's field contract from checked identity and declared type."""
     spelling = match info.stored_type:
         Some(value) => str(value)
-        None => return Err(CrumbError.invalid_input("field has no stored type " + str(info.name)))
+        None =>
+            name = match owner == "":
+                true => str(info.name)
+                false => owner + "." + str(info.name)
+            return Err(CrumbError.unsupported_field(name, str(info.type_name)))
     kind = parse_type(spelling, budget)?
     mut absent = AbsentPolicy.Required
     match kind:
