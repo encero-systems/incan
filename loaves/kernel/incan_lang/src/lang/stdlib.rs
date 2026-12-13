@@ -162,6 +162,14 @@ pub const HOST_AUTHORITY_PACKAGE: &str = "incan_stdlib_primitives";
 pub const CAPABILITY_DENIED_TYPE_NAME: &str = "CapabilityDenied";
 /// A checked source capability restriction value, applied by a standard dispatch boundary.
 pub const RESTRICTION_TYPE_NAME: &str = "Restriction";
+/// The standard namespace that owns the lexical restriction surface.
+pub const CAPABILITIES_MODULE: &str = "capabilities";
+/// The checked context manager in the standard capabilities namespace.
+pub const RESTRICT_MANAGER: &str = "restrict";
+/// The internal local carrying a lexical restriction for the duration of its scope.
+pub const RESTRICTION_GUARD_TYPE: &str = "incan_native_runtime::RestrictionGuard";
+/// The native evaluator prefix for coroutines whose polls carry lexical authority state.
+pub const RESTRICTED_COROUTINE_PREFIX: &str = "__incan_async_restricted_body_";
 /// Dynamic JSON value type exported by `std.json`.
 pub const JSON_VALUE_TYPE_NAME: &str = "JsonValue";
 /// Runtime Rust path carried by `std.json.JsonValue`.
