@@ -70,7 +70,7 @@ pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[Segmen
         order = fingerprint(key) + "\t" + frame_identity(write.key, digest, write.kind == KIND_TOMBSTONE)
         mut length = len(prefix)
         if write.kind == KIND_VALUE:
-            length += len(write.value)
+            length += write.payload_length()
         entries[order] = SegmentEntry(position=position, prefix=prefix, digest=digest, length=length)
 
     ordered = sorted([order for order in entries.keys()])
@@ -115,7 +115,7 @@ pub def matches_value_frame(write: Borrowed[Write], location: Location) -> Resul
     if location.tombstone or write.kind != KIND_VALUE:
         return Ok(false)
     key = write.key.encode("utf-8")
-    if location.length != 8 + len(key) + len(write.value):
+    if location.length != 8 + len(key) + write.payload_length():
         return Ok(false)
     return Ok(frame_digest(frame_prefix(key)?, write) == location.digest)
 
@@ -133,7 +133,9 @@ def frame_digest(prefix: bytes, write: Borrowed[Write]) -> bytes:
     mut hasher = sha256.new()
     hasher.update(prefix)
     if write.kind == KIND_VALUE:
-        hasher.update(write.value)
+        match write.mapped:
+            Some(view) => hasher.update_view(view)
+            None => hasher.update(write.value)
     return hasher.finalize_bytes()
 
 

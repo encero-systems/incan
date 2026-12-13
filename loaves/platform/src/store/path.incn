@@ -15,6 +15,22 @@ pub model MemoryFile:
     pub generation: int
 
 
+pub model SpoolPolicy:
+    """Supply private temporary backing after an ephemeral store exhausts its owned-buffer allowance."""
+
+    pub threshold: int
+    pub write_bytes: Callable[(bytes) -> Result[MappedFile, str]]
+    pub write_segment: Callable[(SegmentData) -> Result[tuple[MappedFile, str], str]]
+
+
+pub model SpoolUsage:
+    """Cumulative owned and temporary-backed payload bytes admitted by one spool."""
+
+    pub memory_bytes: int = 0
+    pub temporary_bytes: int = 0
+    pub spilled: bool = false
+
+
 pub class StoreContext:
     """Shared placement state carried explicitly by every path instead of hidden in a captured callback."""
 
@@ -22,14 +38,38 @@ pub class StoreContext:
     pub directories: set[str]
     pub leases: dict[str, LockGuard]
     pub file_generation: int = 0
+    pub usage: SpoolUsage = SpoolUsage()
 
 
-pub type StoreContextRef = Rc[RefCell[StoreContext]]
+@derive(Clone)
+pub model StoreContextRef:
+    """Shared mutable storage with immutable placement settings."""
+
+    pub state: Rc[RefCell[StoreContext]]
+    pub spool: Option[SpoolPolicy]
+    pub write_limit: Option[int]
 
 
-pub def store_context() -> StoreContextRef:
+pub def store_context(
+    spool: Option[SpoolPolicy] = None, write_limit: Option[int] = None,
+) -> StoreContextRef:
     """Create an empty shared context; disk placements retain it only to keep one operation signature."""
-    return Rc.new(RefCell.new(StoreContext(files={}, directories=set([""]), leases={})))
+    return StoreContextRef(state=Rc.new(RefCell.new(empty_context())), spool=spool, write_limit=write_limit)
+
+
+def empty_context() -> StoreContext:
+    """Return a vacant cell value while the authoritative state is moved out."""
+    return StoreContext(files={}, directories=set([""]), leases={})
+
+
+pub def take_context(state: StoreContextRef) -> StoreContext:
+    """Move placement state out of its cell for field access."""
+    return state.state.replace(empty_context())
+
+
+pub def restore_context(state: StoreContextRef, current: StoreContext) -> None:
+    """Restore the authoritative state before returning or invoking a placement operation."""
+    _ = state.state.replace(current)
 
 
 pub model StoreIoError:
@@ -104,6 +144,25 @@ pub model StorePath:
     pub def create(value: str, placement: str, operations: StorePathOps, context: StoreContextRef) -> StorePath:
         """Create a path for one placement implementation."""
         return StorePath(value=value, placement=placement, operations=operations, context=context)
+
+    pub def spool_usage(self) -> Option[SpoolUsage]:
+        """Return the admission counters when this path belongs to a spool."""
+        if self.context.spool is None:
+            return None
+        current = take_context(self.context.clone())
+        usage = current.usage
+        restore_context(self.context.clone(), current)
+        return Some(usage)
+
+    pub def admits_write(self, bytes: int) -> bool:
+        """Check the encoded payload limit of one transaction, when configured."""
+        match self.context.write_limit:
+            Some(limit) => return bytes <= limit
+            None => return true
+
+    pub def stage_bytes(self, data: bytes) -> Result[MappedFile, StoreIoError]:
+        """Anchor an unpublished row using this placement's backing policy."""
+        return spool_bytes(self.context.clone(), data).map_err((detail) => self.io_error(detail))
 
     pub def at(self, value: str) -> StorePath:
         """Return another logical object in the same placement."""
@@ -267,3 +326,45 @@ pub model StorePath:
     def io_error(self, detail: str) -> StoreIoError:
         """Attach a placement failure to this logical object."""
         return StoreIoError(path=self.value, detail=detail)
+
+
+pub def spool_bytes(context: StoreContextRef, data: bytes) -> Result[MappedFile, str]:
+    """Own small payloads or write larger ones through the placement's temporary allocator."""
+    size = len(data)
+    if let Some(policy) = spill_policy(context.clone(), size):
+        write = policy.write_bytes
+        mapping = write(data)?
+        record_spool_bytes(context, size, true)
+        return Ok(mapping)
+    mapping = MappedFile.owned(data)?
+    record_spool_bytes(context, size, false)
+    return Ok(mapping)
+
+
+pub def spill_policy(context: StoreContextRef, size: int) -> Option[SpoolPolicy]:
+    """Protect already issued views by charging owned buffers until the spool changes placement."""
+    if let Some(policy) = context.spool:
+        current = take_context(context.clone())
+        spilled = current.usage.spilled or size > policy.threshold - current.usage.memory_bytes
+        restore_context(context, current)
+        if size > 0 and spilled:
+            return Some(policy)
+    return None
+
+
+pub def record_spool_bytes(context: StoreContextRef, size: int, temporary: bool) -> None:
+    """Account only backing successfully allocated, without freeing any older borrow."""
+    if context.spool is None:
+        return
+    mut current = take_context(context.clone())
+    if temporary:
+        current.usage = SpoolUsage(
+            memory_bytes=current.usage.memory_bytes, temporary_bytes=current.usage.temporary_bytes + size,
+            spilled=true,
+        )
+    else:
+        current.usage = SpoolUsage(
+            memory_bytes=current.usage.memory_bytes + size, temporary_bytes=current.usage.temporary_bytes,
+            spilled=current.usage.spilled,
+        )
+    restore_context(context, current)

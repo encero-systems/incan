@@ -19,6 +19,7 @@ from pub::incan_platform.store.history import acquire_revision, current_revision
 pub from pub::incan_platform.store.history_state import HistoryPolicy
 from pub::incan_platform.store.history_state import default_policy
 from pub::incan_platform.store.memory import root as memory_root
+pub from pub::incan_platform.store.path import SpoolUsage
 from pub::incan_platform.store.path import StorePath
 from pub::incan_platform.store.public_views import ensure_view, fork_snapshot
 from std.fs import Path
@@ -36,6 +37,7 @@ from std.primitives.reflection import Reconstruct, ShapeInfo, Walk
 from std.primitives.text import copy_frozen_bytes
 from std.primitives.views import MappedFile, MappedView
 from crate.schema import check_descriptor, descriptor_bytes
+from crate.spool import policy as spool_policy
 from crate.sequences import Scan, scan as scan_records
 pub from crate.sequences import Table
 
@@ -51,6 +53,7 @@ pub enum Placement(str):
 
     Disk = "disk"
     Memory = "memory"
+    Spooled = "spooled"
 
 
 pub enum DbFailure(str):
@@ -68,6 +71,7 @@ pub enum DbFailure(str):
     Indeterminate = "db.indeterminate"
     Codec = "db.codec"
     Access = "db.access"
+    Resource = "db.resource"
 
 
 pub model DbError:
@@ -217,7 +221,7 @@ pub enum RecordState[T]:
 
 
 pub model Database:
-    """A lazy disk or memory database acquisition."""
+    """A lazy database acquisition with one selected storage placement."""
 
     root: StorePath
     placement: Placement
@@ -228,19 +232,27 @@ pub model Database:
         return Database(root=disk_root(path.0), placement=Placement.Disk)
 
     @staticmethod
-    pub def in_memory() -> Database:
-        """Create an isolated memory placement."""
-        return Database(root=memory_root(), placement=Placement.Memory)
+    pub def in_memory(max_write_bytes: Option[int] = None) -> Database:
+        """Create an isolated memory placement with an optional encoded transaction bound."""
+        return Database(root=memory_root(write_limit=max_write_bytes), placement=Placement.Memory)
+
+    @staticmethod
+    pub def with_spool(memory_bytes: int) -> Result[Database, DbError]:
+        """Create an ephemeral placement with a nonnegative owned-buffer allowance."""
+        if memory_bytes < 0:
+            return Err(failure(DbFailure.Resource, "spooled", str(memory_bytes)))
+        return Ok(Database(root=memory_root(spool=Some(spool_policy(memory_bytes))), placement=Placement.Spooled))
 
     pub def acquire(self) -> Result[Store, DbError]:
         """Open this store and validate its format before admitting operations."""
-        root = match self.placement:
-            Placement.Disk => absolute_root(self.root)?
-            Placement.Memory => self.root
-        identity = match self.placement:
-            Placement.Disk => open_disk(root)?
-            Placement.Memory => root.placement
-        return Ok(Store.capture(StoreState(root=Some(root), identity=identity, placement=self.placement)))
+        if self.placement == Placement.Disk:
+            root = absolute_root(self.root)?
+            identity = open_disk(root)?
+            return Ok(Store.capture(StoreState(root=Some(root), identity=identity, placement=self.placement)))
+        root = self.root
+        if not root.admits_write(0):
+            return Err(failure(DbFailure.Resource, "open", root.placement))
+        return Ok(Store.capture(StoreState(root=Some(root), identity=root.placement, placement=self.placement)))
 
     pub def read(self, view: str = HOME_VIEW) -> ReadScope:
         """Select a lazy acquisition of one immutable read snapshot."""
@@ -260,9 +272,14 @@ pub def open(path: Path) -> Database:
     return Database.at_path(path)
 
 
-pub def memory() -> Database:
-    """Describe an isolated store whose records reside in memory."""
-    return Database.in_memory()
+pub def memory(max_write_bytes: Option[int] = None) -> Database:
+    """Describe an isolated store with an optional encoded transaction payload limit."""
+    return Database.in_memory(max_write_bytes)
+
+
+pub def spooled(memory_bytes: int) -> Result[Database, DbError]:
+    """Describe an ephemeral store that may allocate temporary backing past its owned-byte allowance."""
+    return Database.with_spool(memory_bytes)
 
 
 model StoreState:
@@ -297,6 +314,11 @@ pub model Store:
         """Return this handle's placement."""
         return self.placement
 
+    pub def spool_usage(self) -> Result[Option[SpoolUsage], DbError]:
+        """Inspect cumulative backing admissions for an open spooled store."""
+        root = self.open_root("spool usage")?
+        return Ok(root.spool_usage())
+
     pub def close(mut self) -> None:
         """Release this root handle."""
         self.root = None
@@ -310,7 +332,7 @@ pub model Store:
         """Open a named view, initially empty when it has published nothing."""
         root = self.open_root("view")?
         selected = snapshot_store(root, name).map_err((error) => store_error("view", error))?
-        policy = default_policy(self.placement == Placement.Memory)
+        policy = default_policy(self.placement != Placement.Disk)
         ensure_view(selected, Some(policy)).map_err((error) => store_error("view", error))?
         return Ok(View.capture(ViewState(root=root, identity=self.identity, placement=self.placement, name=name)))
 
@@ -375,7 +397,7 @@ pub model View:
 
     pub def snapshot_at(self, revision: int) -> Result[Snapshot, DbError]:
         """Acquire a new lease on an available logical revision of this view."""
-        policy = default_policy(self.placement == Placement.Memory)
+        policy = default_policy(self.placement != Placement.Disk)
         owned = acquire_revision(self.root, self.name, revision, policy).map_err(
             (error) => store_error("snapshot at", error),
         )?
@@ -387,7 +409,7 @@ pub model View:
 
     pub def history(self) -> Result[HistoryReport, DbError]:
         """Inspect the view's currently available history and released revisions still held by readers."""
-        policy = default_policy(self.placement == Placement.Memory)
+        policy = default_policy(self.placement != Placement.Disk)
         selected, footprint = inspect_history(self.root, self.name, policy).map_err(
             (error) => store_error("history", error),
         )?
@@ -408,7 +430,7 @@ pub model View:
         source = self.identity + ":" + hexlify(self.name.encode("utf-8")) + ":" + family.namespace() + ":" + shape
         return Ok(Table.bind(
             self.root, self.name, record_prefix(family.namespace()), source,
-            default_policy(self.placement == Placement.Memory),
+            default_policy(self.placement != Placement.Disk),
         ))
 
     pub def begin(self) -> Result[Transaction, DbError]:
@@ -646,6 +668,7 @@ pub model Transaction:
     identity: str
     placement: Placement
     pending: dict[str, Rc[Write]] = {}
+    pending_bytes: int = 0
 
     @staticmethod
     pub def capture(state: TransactionState) -> Transaction:
@@ -665,7 +688,7 @@ pub model Transaction:
         mut budget = operation_budget().map_err((error) => codec_error("declare", family.name(), error))?
         match self.staged(key):
             Some(prior) =>
-                raw = view_bytes(prior.as_ref().value, "declare", family.name())?
+                raw = staged_view(prior.as_ref(), "declare", family.name())?
                 validate_schema(raw, family)?
             None =>
                 match lookup(base, key).map_err((error) => store_error("declare", error))?:
@@ -673,7 +696,7 @@ pub model Transaction:
                     _ => pass
         encoded = descriptor_bytes(family.descriptor(), budget)
         value = encoded.map_err((error) => codec_error("declare", family.name(), error))?
-        self.stage(key, KIND_VALUE, value, EXPECT_ANY)
+        self.stage(key, KIND_VALUE, value, EXPECT_ANY)?
         return Ok(None)
 
     pub def insert[T with (Reconstruct, Walk)](mut self, family: Family[T], value: T) -> Result[RecordId[T], DbError]:
@@ -700,7 +723,7 @@ pub model Transaction:
         """Stage a tombstone visible to subsequent reads in this transaction."""
         self.admit_family(family)?
         key = checked_key(self.identity, family, record, "delete")?
-        self.stage(key, KIND_TOMBSTONE, b"", EXPECT_ANY)
+        self.stage(key, KIND_TOMBSTONE, b"", EXPECT_ANY)?
         return Ok(None)
 
     pub def get[T with (Reconstruct, Walk)](
@@ -714,7 +737,7 @@ pub model Transaction:
         if let Some(staged) = self.staged(key):
             if staged.as_ref().kind == KIND_TOMBSTONE:
                 return Ok(RecordState.Deleted(Tombstone(revision="")))
-            raw = view_bytes(staged.as_ref().value, "get", key)?
+            raw = staged_view(staged.as_ref(), "get", key)?
             value = decode_row[T](raw, key, RowCompatibility.create())?
             return Ok(RecordState.Present(RecordVersion(record=record, revision="", value=value)))
         selected = self.selected("get")?
@@ -724,7 +747,7 @@ pub model Transaction:
         """Publish every staged operation together if this view's base is still current."""
         selected = self.selected("commit")?
         mut pending = begin_compared(selected)
-        pending.history_default = Some(default_policy(self.placement == Placement.Memory))
+        pending.history_default = Some(default_policy(self.placement != Placement.Disk))
         for key in sorted([key for key in self.pending.keys()]):
             pending.writes.append(self.pending[key].clone())
         identity = pending.id
@@ -741,6 +764,7 @@ pub model Transaction:
     pub def abort(mut self) -> None:
         """Release the unpublished operations and the base snapshot."""
         self.pending = {}
+        self.pending_bytes = 0
         self.base = None
 
     def selected(self, operation: str) -> Result[StoreSnapshot, DbError]:
@@ -757,7 +781,7 @@ pub model Transaction:
         key = checked_key(self.identity, family, record, "put")?
         mut budget = operation_budget().map_err((error) => codec_error("put", key, error))?
         data = encode_bytes(value, budget).map_err((error) => codec_error("put", key, error))?
-        self.stage(key, KIND_VALUE, data, precondition)
+        self.stage(key, KIND_VALUE, data, precondition)?
         return Ok(None)
 
     def admit_family[T](self, family: Family[T]) -> Result[None, DbError]:
@@ -765,7 +789,7 @@ pub model Transaction:
         base = self.selected("family")?
         check_store(self.identity, family.store_identity(), "family", family.name())?
         if let Some(staged) = self.staged(schema_key(family.namespace())):
-            return validate_schema(view_bytes(staged.as_ref().value, "family", family.name())?, family)
+            return validate_schema(staged_view(staged.as_ref(), "family", family.name())?, family)
         return check_family(base, family)
 
     def staged(self, key: str) -> Option[Rc[Write]]:
@@ -774,13 +798,28 @@ pub model Transaction:
             return Some(self.pending[key].clone())
         return None
 
-    def stage(mut self, key: str, kind: int, value: bytes, precondition: int) -> None:
-        """Keep exactly one operation per key while preserving an insert's absent precondition."""
+    def stage(mut self, key: str, kind: int, value: bytes, precondition: int) -> Result[None, DbError]:
+        """Admit the replacement before changing the staged state or losing an insert's precondition."""
         mut expect = precondition + 0
+        mut previous_bytes = 0
         if let Some(prior) = self.staged(key):
+            previous_bytes = prior.as_ref().payload_length()
             if prior.as_ref().expect == EXPECT_ABSENT:
                 expect = EXPECT_ABSENT
-        self.pending[key] = Rc.new(Write(key=key, kind=kind, value=value, expect=expect))
+        size = self.pending_bytes - previous_bytes + len(value)
+        base = self.selected("stage")?
+        if not base.root.admits_write(size):
+            return Err(failure(DbFailure.Resource, "stage", key))
+        if self.placement == Placement.Spooled:
+            backing = base.root.stage_bytes(value).map_err((_) => failure(DbFailure.Io, "stage", key))?
+            view = backing.view(0, backing.len())
+            if view is None:
+                return Err(failure(DbFailure.Corruption, "stage", key))
+            self.pending[key] = Rc.new(Write(key=key, kind=kind, value=b"", expect=expect, mapped=view))
+        else:
+            self.pending[key] = Rc.new(Write(key=key, kind=kind, value=value, expect=expect))
+        self.pending_bytes = size
+        return Ok(None)
 
 
 model CommitReceiptState:
@@ -1029,13 +1068,11 @@ def schema_key(prefix: str) -> str:
 
 def fresh_record_id(placement: Placement) -> Result[str, DbError]:
     """Mint a durable random or process-local memory record identifier."""
-    match placement:
-        Placement.Disk =>
-            nonce = session_id().map_err((_) => failure(DbFailure.Io, "record identity", ""))?
-            return Ok(hexlify(nonce))
-        Placement.Memory =>
-            memory_serial += 1
-            return Ok(str(memory_serial))
+    if placement == Placement.Disk:
+        nonce = session_id().map_err((_) => failure(DbFailure.Io, "record identity", ""))?
+        return Ok(hexlify(nonce))
+    memory_serial += 1
+    return Ok(str(memory_serial))
 
 
 def scoped_id[T](identity: str, family: Family[T], key: str) -> Result[RecordId[T], DbError]:
@@ -1089,6 +1126,13 @@ def validate_schema[T](
     return check_descriptor(data, family.shape(), budget, compatibility).map_err(
         (error) => DbError(kind=DbFailure.Schema, operation="family", object=family.name(), cause=Some(error)),
     )
+
+
+def staged_view(write: Borrowed[Write], op: str, key: str) -> Result[MappedView, DbError]:
+    """Read an unpublished row using its existing backing when it has one."""
+    match write.mapped:
+        Some(view) => return Ok(view)
+        None => return view_bytes(write.value, op, key)
 
 
 def view_bytes(data: bytes, op: str, key: str) -> Result[MappedView, DbError]:
