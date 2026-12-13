@@ -276,7 +276,7 @@ fn absent_policy(absent: char) -> &'static str {
 }
 
 /// A read's result from its outcome and the allowance it used.
-fn finish(result: Positioned<RowRead>, allowance: (u64, u64), budget: &Budget) -> RowRead {
+pub(super) fn finish(result: Positioned<RowRead>, allowance: (u64, u64), budget: &Budget) -> RowRead {
     let (bytes_left, elements_left) = budget.left();
     let charged = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
     let mut read = result.unwrap_or_else(refused);
@@ -308,6 +308,13 @@ fn items(items: Vec<Item>) -> RowRead {
     }
 }
 
+/// Project a decoded typed cell into the carrier shared with ordinary row field reads.
+pub(super) fn cell_items(storage: &Node, value: &Value, dictionary: &[Stored], origin: usize) -> Positioned<RowRead> {
+    let mut nodes = Vec::new();
+    flatten(storage, value, dictionary, &mut nodes).place(origin)?;
+    Ok(items(nodes))
+}
+
 /// A refused read.
 fn refused(refusal: Refusal) -> RowRead {
     let mut read = items(Vec::new());
@@ -319,7 +326,7 @@ fn refused(refusal: Refusal) -> RowRead {
 }
 
 /// A budget of the caller's remaining allowance; a negative amount is none.
-fn allowance(bytes: i64, elements: i64, depth: i64) -> ((u64, u64), Budget) {
+pub(super) fn allowance(bytes: i64, elements: i64, depth: i64) -> ((u64, u64), Budget) {
     let amount = |value: i64| u64::try_from(value).unwrap_or(0);
     let (bytes, elements) = (amount(bytes), amount(elements));
     ((bytes, elements), Budget::new(bytes, elements, amount(depth)))
@@ -403,9 +410,7 @@ impl RowAdmission {
             let (entry, raw) = (&rows.dictionary[record.slot], self.raw(record));
             let selected = select_field(entry, raw, record.origin, &identity, &mut budget)?;
             let value = read_selected(&selected, &identity, &rows.dictionary, &mut budget)?;
-            let mut nodes = Vec::new();
-            flatten(&selected.field.storage, &value, &rows.dictionary, &mut nodes).place(record.origin)?;
-            Ok(items(nodes))
+            cell_items(&selected.field.storage, &value, &rows.dictionary, record.origin)
         });
         finish(result, limits, &budget)
     }
