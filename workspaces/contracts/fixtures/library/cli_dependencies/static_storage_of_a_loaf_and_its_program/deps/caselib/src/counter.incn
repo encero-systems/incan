@@ -1,6 +1,9 @@
+from steps import Step
+
 static count: int = 0
+static increment: int = Step.One.value()
 
 
 pub def bump() -> int:
-    count = count + 1
+    count = count + increment
     return count
