@@ -9,7 +9,8 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::body_ir::{EnumDeclaration as SourceEnumDeclaration, NominalDeclaration};
 use incan_semantics_core::{
-    IncanCallableParam, IncanCallableParamKind, IncanType, RuntimeBuiltinType, SemanticSourceTargetKind,
+    IncanCallableParam, IncanCallableParamKind, IncanPrimitiveType, IncanType, RuntimeBuiltinType,
+    SemanticSourceTargetKind,
 };
 
 use crate::closures::semantic_input;
@@ -557,7 +558,7 @@ fn numeric_newtype_iterator(
     None
 }
 
-/// Admit an enum set element or dictionary key only when its retained layout hashes.
+/// Reuse the checked key's native layout and retain the derive evidence required by nominal keys.
 fn hashed_leaf(
     constructors: &ConstructorIndex,
     nominals: &[NominalDeclaration],
@@ -565,6 +566,21 @@ fn hashed_leaf(
     ty: &IncanType,
     intrinsics: &[EnumDeclaration],
 ) -> Result<ListLeaf, String> {
+    let structural = match ty {
+        IncanType::Tuple(_)
+        | IncanType::Primitive(IncanPrimitiveType::Numeric(_) | IncanPrimitiveType::FrozenBytes) => true,
+        IncanType::Generic { base, .. } => {
+            matches!(
+                collection_type(base),
+                Some(CollectionTypeId::Tuple | CollectionTypeId::List)
+            )
+        }
+        _ => false,
+    };
+    if structural {
+        let native = native_source_type(constructors, nominals, enums, &[], ty, intrinsics, "")?;
+        return collection_leaf(&native);
+    }
     if let Some(found) = enum_type(enums, ty) {
         return match found {
             PlanType::Enum(index, name) => {

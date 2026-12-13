@@ -1,22 +1,20 @@
 //! Hashed collection layouts, primitive leaves and their runtime wrappers.
 
-use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_mir_plan_native::{
     CalleeKind, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
-    TupleElement, assign as plan_assign, list_leaf_type,
+    assign as plan_assign, list_leaf_type,
 };
 use incan_semantics_core::body_ir::{ArgumentElement, Operand as SourceOperand, OwnershipFact};
 use incan_semantics_core::{IncanPrimitiveType, IncanType, NumericTypeId};
 
 use crate::carrier_operands::element_plan_operand;
-use crate::decls::has_derive;
+use crate::dictionary_key_text::dictionary_key_text;
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call, value_type};
-use crate::layout_types::collection_leaf;
+use crate::layout_types::{collection_leaf, shared_receiver_type};
 use crate::lists::list_type_for_leaf;
 use crate::models::runtime_storage_marker;
 use crate::plan_indices::table_position;
-use crate::tuples::{generic_tuple_type, tuple_type};
 use crate::types::primitive_type;
 
 /// Select the canonical collection leaf for an admitted primitive carrier. Hash keys include exact-width integers
@@ -45,16 +43,6 @@ pub fn primitive_leaf(ty: &IncanType, hashed: bool) -> Result<ListLeaf, String> 
                 return collection_leaf(&carrier);
             }
         }
-        IncanType::Tuple(elements) => {
-            if hashed {
-                return hashed_tuple_leaf(&tuple_type(elements)?);
-            }
-        }
-        IncanType::Generic { .. } => {
-            if hashed && let Ok(tuple_ty) = generic_tuple_type(ty) {
-                return hashed_tuple_leaf(&tuple_ty);
-            }
-        }
         _ => {}
     }
     Err(format!("unsupported Body IR collection leaf {ty}"))
@@ -70,19 +58,6 @@ fn native_byte_buffer(ty: &IncanType) -> bool {
             )
         }
         _ => false,
-    }
-}
-
-/// Keep tuple keys flat and exclude floats before selecting the runtime's Eq and Hash bounds.
-fn hashed_tuple_leaf(ty: &PlanType) -> Result<ListLeaf, String> {
-    match ty {
-        PlanType::Tuple(elements) => {
-            if elements.contains(&TupleElement::Float) {
-                return Err("unsupported Body IR floating-point tuple hash key".into());
-            }
-            Ok(ListLeaf::Tuple(elements.clone()))
-        }
-        _ => Err("unsupported Body IR hash tuple representation".into()),
     }
 }
 
@@ -135,11 +110,13 @@ pub fn collection_arguments(ty: &PlanType) -> Vec<PlanType> {
     }
 }
 
-/// A typed runtime wrapper, only after collection layout admission.
+/// Name the typed runtime wrapper after collection layout admission. Dictionary indexing supplies a formatter, so
+/// it uses a distinct symbol from the two-argument lookup in seed compiler plans.
 pub fn collection_name(ty: &PlanType, operation: &str) -> Result<String, String> {
-    match collection_owned(ty) {
-        PlanType::Set(_) => Ok(format!("{operation}_set")),
-        PlanType::Dict(..) => Ok(format!("{operation}_dict")),
+    match (collection_owned(ty), operation) {
+        (PlanType::Set(_), _) => Ok(format!("{operation}_set")),
+        (PlanType::Dict(..), "get" | "borrow_mut") => Ok(format!("{operation}_dict_with_key_text")),
+        (PlanType::Dict(..), _) => Ok(format!("{operation}_dict")),
         _ => Err("unsupported Body IR noncollection runtime operation".into()),
     }
 }
@@ -158,7 +135,7 @@ pub fn collection_call(
     builder: &mut Builder,
     ty: &PlanType,
     operation: &str,
-    parameters: Vec<PlanType>,
+    mut parameters: Vec<PlanType>,
     result: PlanType,
     operands: Vec<Operand>,
     destination: Place,
@@ -167,13 +144,16 @@ pub fn collection_call(
     if parameters.len() != operands.len() {
         return Err("unsupported Body IR collection runtime arity".into());
     }
-    refuse_undisplayed_key(builder, ty, operation)?;
     let mut admitted = Vec::with_capacity(operands.len());
     for (operand, parameter) in operands.into_iter().zip(&parameters) {
         match owned_runtime_operand(builder, operand, parameter, span)? {
             Some(operand) => admitted.push(operand),
             None => return Err("unsupported Body IR collection runtime argument coercion".into()),
         }
+    }
+    if let Some((parameter, formatter)) = dictionary_index_formatter(builder, ty, operation, span)? {
+        parameters.push(parameter);
+        admitted.push(formatter);
     }
     let owned_result = result == PlanType::String || is_owned_collection(&result);
     let local = destination.local;
@@ -185,15 +165,22 @@ pub fn collection_call(
     Ok(())
 }
 
-/// Refuse a keyed dictionary lookup whose missing-key diagnostic cannot display its key.
-pub fn refuse_undisplayed_key(builder: &Builder, ty: &PlanType, operation: &str) -> Result<(), String> {
-    let kind = undisplayed_key(builder, ty, operation);
-    if kind.is_empty() {
-        return Ok(());
+/// Supply the same missing-key formatter for ordinary indexing and indexing under a static guard.
+pub(crate) fn dictionary_index_formatter(
+    builder: &mut Builder,
+    collection: &PlanType,
+    operation: &str,
+    span: &SourceSpan,
+) -> Result<Option<(PlanType, Operand)>, String> {
+    let (PlanType::Dict(key, _) | PlanType::DictRef(key, _) | PlanType::DictMutRef(key, _)) = collection else {
+        return Ok(None);
+    };
+    if !matches!(operation, "get" | "borrow_mut") {
+        return Ok(None);
     }
-    Err(format!(
-        "unsupported Body IR keyed lookup in a dictionary with {kind} keys"
-    ))
+    let key = leaf_type(key);
+    let reference = shared_receiver_type(key.clone())?;
+    Ok(Some(dictionary_key_text(builder, &key, reference, span)))
 }
 
 /// Declare one hashed runtime operation with exactly its checked generic instantiation, and name it as a callee.
@@ -230,26 +217,6 @@ pub fn owned_runtime_operand(
     }
     let operand = element_plan_operand(builder, operand, parameter, span)?;
     Ok((value_type(builder, &operand)? == *parameter).then_some(operand))
-}
-
-/// Name a nominal key kind that cannot satisfy the dictionary runtime's Display bound.
-fn undisplayed_key(builder: &Builder, ty: &PlanType, operation: &str) -> &'static str {
-    if !["get", "borrow_mut", "optional", "values", "default", "extend"].contains(&operation) {
-        return "";
-    }
-    let key = match ty {
-        PlanType::Dict(key, _) | PlanType::DictRef(key, _) | PlanType::DictMutRef(key, _) => key,
-        _ => return "",
-    };
-    match key {
-        ListLeaf::Model(index, _)
-            if !has_derive(&builder.nominals()[table_position(*index)].derives, DeriveId::Display) =>
-        {
-            "model"
-        }
-        ListLeaf::Enum(..) => "enum",
-        _ => "",
-    }
 }
 
 /// Borrow owners, a model's collection field among them, and reborrow parameters, never copying an exclusive reference.
