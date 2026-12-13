@@ -347,17 +347,24 @@ fn check_bound_signatures(
         )?;
         let encoded = encode_native_facts(&facts)?;
         index.add_rust_fact_cache(&BTreeSet::new(), Arc::new(RustAbiCache::decode_owned(encoded)?));
-        let selected = index.rust_abi_record(path).ok_or("missing selected Rust record")?;
-        assert_eq!(selected.declaration, raw.declaration);
-        assert_eq!(
-            selected.signature_row()?.ok_or("missing selected signature")?.signature,
-            raw.signature_row()?.ok_or("missing defining signature")?.signature,
-        );
-        let incan_lang::interop::RustItemKind::Function(function) = selected.item.kind else {
-            return Err("bound carrier is not a Rust function".into());
+        let absent = "provider_native::Missing";
+        let selected = index.rust_abi_records([path, absent, path]).collect::<Vec<_>>();
+        let [(first_path, Some(first)), (absent_path, None), (last_path, Some(last))] = selected.as_slice() else {
+            return Err("selected Rust records lost a row or admitted the absent path".into());
         };
-        assert_eq!(function.return_type, expected);
-        assert_eq!(function.params[0].type_display, expected);
+        assert_eq!((*first_path, *absent_path, *last_path), (path, absent, path));
+        for selected in [first, last] {
+            assert_eq!(selected.declaration, raw.declaration);
+            assert_eq!(
+                selected.signature_row()?.ok_or("missing selected signature")?.signature,
+                raw.signature_row()?.ok_or("missing defining signature")?.signature,
+            );
+            let RustItemKind::Function(function) = &selected.item.kind else {
+                return Err("bound carrier is not a Rust function".into());
+            };
+            assert_eq!(function.return_type, expected);
+            assert_eq!(function.params[0].type_display, expected);
+        }
     }
     Ok(())
 }
