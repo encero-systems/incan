@@ -861,6 +861,7 @@ project/refusals/unknown_default_feature
 project/storage/qualified_record_preserves_stored_bounds
 project/storage/stored_float_walker_uses_checked_callback
 project/storage/typed_db_composed
+project/storage/typed_db_float_index
 project/storage/typed_db_placements
 project/storage/typed_db_projections
 project/storage/typed_db_reopen

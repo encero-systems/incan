@@ -1,5 +1,4 @@
 # behavior: A maintained floating-point index distinguishes signed zero in point and range queries
-# pending: issue-stored-float-walker.md
 # fresh-project:
 # cli-commands:
 #   run src/main.incn
