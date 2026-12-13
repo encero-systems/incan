@@ -1,0 +1,3 @@
+pub def value() -> int:
+    """Give the adjacent module a different answer from the root module."""
+    return 99

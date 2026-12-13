@@ -1,5 +1,7 @@
 //! Source module import resolution, source roots, and logical module paths.
 
+use incan_lang::lang::keywords::LOAF_IMPORT_ROOT;
+
 use super::{
     Declaration, ImportDecl, ImportKind, ImportPath, MissingSourceModule, Path, PathBuf, Program,
     ResolvedProgramSourceImport, SourceModuleImportResolution, SourceModuleRef, stdlib,
@@ -9,7 +11,7 @@ use super::{
 ///
 /// `base_dir` is the directory of `program`'s source file. `source_root` is optional but should be supplied by CLI and
 /// test-runner flows that already resolved the project source root; when it is absent, manifest/layout discovery is
-/// used as a fallback for crate-root imports and source-root fallback behavior.
+/// used for explicit source-root imports and as a fallback for bare imports.
 ///
 /// `from std.<namespace> import <item>, ...` depends on each item that is a stdlib submodule, and on the namespace's
 /// own module only when some item is not a submodule. An import of submodules alone reads nothing from the namespace's
@@ -207,7 +209,7 @@ pub(super) fn is_zen_import(import: &ImportDecl) -> bool {
 /// Describe a source import that resolved in none of `bases`, the directories it resolves from in resolution order.
 pub(super) fn missing_source_module(path: &ImportPath, bases: &[PathBuf]) -> MissingSourceModule {
     let mut spelling = if path.is_absolute {
-        "crate.".to_string()
+        format!("{LOAF_IMPORT_ROOT}.")
     } else if path.parent_levels > 0 {
         ".".repeat(path.parent_levels + 1)
     } else {
