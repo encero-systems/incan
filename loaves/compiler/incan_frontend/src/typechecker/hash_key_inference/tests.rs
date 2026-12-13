@@ -45,15 +45,15 @@ fn influence_facts_match_fresh_legacy_inference() -> Result<(), Box<dyn std::err
         assert!(counters.iterations > 0);
         assert_cold_check(source)?;
     }
-    assert_cold_check(include_str!(
-        "../../../../../../workspaces/contracts/fixtures/behavior/ownership_numerics_and_bounds/generic_functions_hash_through_dict_and_set_types.incn"
-    ))?;
-    assert_cold_check(include_str!(
-        "../../../../../../workspaces/contracts/fixtures/behavior/cli_values_and_calls/capturing_closures_in_function_types.incn"
-    ))?;
-    assert_cold_check(include_str!(
-        "../../../../../../workspaces/contracts/fixtures/behavior/codegen_functions_and_aliases/decorated_generic_closed_signatures.incn"
-    ))?;
+    assert_cold_check(&crate::read_workspace_fixture(
+        "workspaces/contracts/fixtures/behavior/ownership_numerics_and_bounds/generic_functions_hash_through_dict_and_set_types.incn",
+    )?)?;
+    assert_cold_check(&crate::read_workspace_fixture(
+        "workspaces/contracts/fixtures/behavior/cli_values_and_calls/capturing_closures_in_function_types.incn",
+    )?)?;
+    assert_cold_check(&crate::read_workspace_fixture(
+        "workspaces/contracts/fixtures/behavior/codegen_functions_and_aliases/decorated_generic_closed_signatures.incn",
+    )?)?;
     assert_body_local_matrix()?;
     TypeChecker::assert_declaration_expression_owners()?;
     TypeChecker::assert_body_edit_reuse()?;
@@ -361,21 +361,21 @@ fn assert_environment_matrix() -> Result<(), Box<dyn std::error::Error>> {
         assert_cold_check(source)?;
     }
     for source in [
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/snapshots_traits_and_generics/trait_supertraits.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/snapshots_functions_and_projections/user_defined_decorators.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/codegen_functions_and_aliases/decorated_type_bound_overloads.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/cli_values_and_calls/capturing_closures_in_function_types.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/codegen_functions_and_aliases/decorated_generic_closed_signatures.incn"
-        ),
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/snapshots_traits_and_generics/trait_supertraits.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/snapshots_functions_and_projections/user_defined_decorators.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/codegen_functions_and_aliases/decorated_type_bound_overloads.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/cli_values_and_calls/capturing_closures_in_function_types.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/codegen_functions_and_aliases/decorated_generic_closed_signatures.incn",
+        )?,
     ] {
         assert_environment_source(source)?;
         assert_cold_check(source)?;
@@ -629,27 +629,27 @@ fn assert_body_local_matrix() -> Result<(), Box<dyn std::error::Error>> {
         "def touch(mut items: list[int]) -> None:\n    pass\ndef write(mut items: list[int]) -> None:\n    items.append(2)\ndef caller() -> None:\n    mut action = touch\n    action = write\n    items = [1]\n    action(items)\n",
         "def factory[T]() -> list[T]:\n    return []\ndef use() -> list[int]:\n    values = factory()\n    values.append(1)\n    return values\ndef sibling() -> list[str]:\n    values = factory()\n    values.append(\"x\")\n    return values\n",
         "def valid() -> int:\n    return 1\ndef unreachable() -> int:\n    return \"wrong\"\n",
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/cli_values_and_calls/mut_marked_callable_value_changes_the_argument.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/cli_refusals/refused_kept_dict_lookup_of_a_generator.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/ownership_parameters_and_receivers/dict_lookups_through_a_mutable_parameter.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/cli_values_and_calls/capturing_closures_in_function_types.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/cli_values_and_calls/mut_parameter_changed_through_trait_dispatch_reaches_the_caller.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/cli_refusals_mutation/refused_immutable_argument_to_trait_dispatched_mut_parameter.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/snapshots_models_and_classes/computed_properties.incn"
-        ),
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/cli_values_and_calls/mut_marked_callable_value_changes_the_argument.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/cli_refusals/refused_kept_dict_lookup_of_a_generator.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/ownership_parameters_and_receivers/dict_lookups_through_a_mutable_parameter.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/cli_values_and_calls/capturing_closures_in_function_types.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/cli_values_and_calls/mut_parameter_changed_through_trait_dispatch_reaches_the_caller.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/cli_refusals_mutation/refused_immutable_argument_to_trait_dispatched_mut_parameter.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/snapshots_models_and_classes/computed_properties.incn",
+        )?,
         "def sum_items(values: list[int]) -> int:\n    return values.iter().sum()\n",
         "def numbers() -> Generator[int]:\n    yield 1\ndef probe(streams: dict[str, Generator[int]], key: str) -> bool:\n    match streams.get(key):\n        Some(value) => return true\n        None => return false\n",
         "model Item:\n    value: int = 5\nclass Other:\n    value: int = 6\nconst seed: int = 3\nstatic total: int = 4\ndef defaults(value: int = seed + 1) -> int:\n    return value\n",

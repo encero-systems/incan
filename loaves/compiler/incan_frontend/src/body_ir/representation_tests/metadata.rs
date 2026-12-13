@@ -88,15 +88,15 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
     use crate::loaf_index::LoafIndex;
     use std::sync::Arc;
 
-    let sdk = include_str!("../../../../../stdlib/primitives/src/primitives/reflection.incn");
-    let facade = include_str!("../../../../../stdlib/primitives/src/reflection.incn");
-    let tokens = crate::lexer::lex(sdk).map_err(|errors| format!("{errors:?}"))?;
+    let sdk = crate::read_workspace_fixture("loaves/stdlib/primitives/src/primitives/reflection.incn")?;
+    let facade = crate::read_workspace_fixture("loaves/stdlib/primitives/src/reflection.incn")?;
+    let tokens = crate::lexer::lex(&sdk).map_err(|errors| format!("{errors:?}"))?;
     let mut declaration = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let is_metadata = |name: &str| matches!(name, "FieldInfo" | "LifecycleInfo");
     declaration
         .declarations
         .retain(|declaration| crate::typechecker::declaration_name(declaration).is_some_and(is_metadata));
-    let tokens = crate::lexer::lex(facade).map_err(|errors| format!("{errors:?}"))?;
+    let tokens = crate::lexer::lex(&facade).map_err(|errors| format!("{errors:?}"))?;
     let mut facade = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     for declaration in &mut facade.declarations {
         if let crate::ast::Declaration::Import(import) = &mut declaration.node

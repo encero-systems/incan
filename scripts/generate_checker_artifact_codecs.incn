@@ -334,12 +334,13 @@ mod generated_tests {
     use super::{CALL_ARTIFACT_SCHEMA, GENERATOR_SHA256};
 
     #[test]
-    fn generated_call_artifact_schema_is_fresh() {
+    fn generated_call_artifact_schema_is_fresh() -> std::io::Result<()> {
         use sha2::{Digest, Sha256};
 
-        let source = include_bytes!("../../../../../../../scripts/generate_checker_artifact_codecs.incn");
+        let source = crate::read_workspace_fixture("scripts/generate_checker_artifact_codecs.incn")?;
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
         assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 44);
+        Ok(())
     }
 
     #[test]
@@ -610,7 +611,7 @@ mod generated_tests {
     #[test]
     fn generated_rust_artifact_schema_and_values_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         use sha2::{Digest, Sha256};
-        let source = include_bytes!("../../../../../../../scripts/generate_checker_artifact_codecs.incn");
+        let source = crate::read_workspace_fixture("scripts/generate_checker_artifact_codecs.incn")?;
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
         assert_eq!(RUST_ARTIFACT_SCHEMA.len(), 34);
         let source = "def owner() -> None:\n    pass\n";
@@ -816,7 +817,7 @@ mod generated_tests {
     #[test]
     fn generated_protocol_artifact_schema_and_values_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         use sha2::{Digest, Sha256};
-        let source = include_bytes!("../../../../../../../scripts/generate_checker_artifact_codecs.incn");
+        let source = crate::read_workspace_fixture("scripts/generate_checker_artifact_codecs.incn")?;
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
         assert_eq!(PROTOCOL_ARTIFACT_SCHEMA.len(), 14);
         let source = "def owner(value: int) -> bool:\n    return bool(value)\n";

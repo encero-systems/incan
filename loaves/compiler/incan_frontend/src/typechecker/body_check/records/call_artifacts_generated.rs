@@ -191,7 +191,7 @@ const CALL_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
     },
 ];
 
-const GENERATOR_SHA256: &str = "25136cf6882d85e73053e662a0b0ccc545c0240846169828a976972fa7647509";
+const GENERATOR_SHA256: &str = "c51e32f36146ec40b02bb8e2775a87b2bae35895616dcc16001170bd6bccffe2";
 
 /// Project every call-artifact collection, in schema order, into its record rows.
 pub(super) fn project(
@@ -815,12 +815,13 @@ mod generated_tests {
     use super::{CALL_ARTIFACT_SCHEMA, GENERATOR_SHA256};
 
     #[test]
-    fn generated_call_artifact_schema_is_fresh() {
+    fn generated_call_artifact_schema_is_fresh() -> std::io::Result<()> {
         use sha2::{Digest, Sha256};
 
-        let source = include_bytes!("../../../../../../../scripts/generate_checker_artifact_codecs.incn");
+        let source = crate::read_workspace_fixture("scripts/generate_checker_artifact_codecs.incn")?;
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
         assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 44);
+        Ok(())
     }
 
     #[test]
