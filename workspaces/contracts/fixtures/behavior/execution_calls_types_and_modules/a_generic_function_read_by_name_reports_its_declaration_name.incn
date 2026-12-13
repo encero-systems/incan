@@ -1,8 +1,13 @@
-# behavior: `__name__` of a generic function read by name, with no instantiation, reports its declaration name, as a plain function's does (#1033; RFC 107)
+# behavior: `__name__` of a decorated generic function read by name, with no instantiation, reports its declaration name, as a plain function's does (#1033; RFC 107)
 # expect-stdout:
 #   identity
 #   plain
 
+def keep[F](func: F) -> F:
+    return func
+
+
+@keep
 def identity[T](value: T) -> T:
     return value
 
