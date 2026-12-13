@@ -871,6 +871,15 @@ impl<'a> Builder<'a> {
         if self
             .checker
             .type_info
+            .expressions
+            .signature_reflections
+            .contains_key(&expression.span)
+        {
+            return Ok(incoming);
+        }
+        if self
+            .checker
+            .type_info
             .held_function_call_target(expression.span)
             .is_some()
         {

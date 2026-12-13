@@ -1209,11 +1209,12 @@ def describe_try_error_routing() -> Description:
     ])
 
 def describe_type_metadata_operation() -> Description:
-    """Distinguish type metadata queries for a class name, field count, or field list."""
+    """Distinguish nominal metadata queries and specialized callable type descriptions."""
     return enum_schema(b"\x08\xb4\x6c\x68\xca\xb8\x00", "incan.graph.executable/1/TypeMetadataOperation", [
         variant_schema(b"\x44\xf6\x4e\xda\xc6\x26", "ClassName", []),
         variant_schema(b"\xa7\x8a\xcb\x8e\xeb\xb4", "FieldCount", []),
         variant_schema(b"\x61\x6f\x48\xc1\xdb\x19", "Fields", []),
+        variant_schema(b"\x42\xb0\x6f\x7c\xc6\xd5", "SignatureTypeDisplay", []),
     ])
 
 def describe_type_metadata_target() -> Description:

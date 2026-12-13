@@ -124,6 +124,26 @@ pub struct TypeMetadataTarget {
     pub operation: TypeMetadataOperation,
 }
 
+impl TypeMetadataTarget {
+    /// Authenticate the SDK owner and generated member before describing a specialized signature component.
+    pub fn is_signature_type_display(&self) -> bool {
+        use incan_lang::lang::magic_methods::{MagicMethodId, as_str};
+        use incan_lang::lang::stdlib;
+
+        self.operation == TypeMetadataOperation::SignatureTypeDisplay
+            && self.owner.kind == crate::SemanticSourceTargetKind::Model
+            && self.owner.declaration_name == stdlib::signature::SIGNATURE
+            && matches!(&self.owner.origin, crate::SymbolOrigin::Package { library, module_path }
+                if library == stdlib::STDLIB_PRIMITIVES_LOAF
+                    && module_path.as_slice() == stdlib::PRIMITIVE_REFLECTION_MODULE)
+            && self.member
+                == self.owner.generated_member(
+                    as_str(MagicMethodId::Signature),
+                    crate::SemanticSourceTargetKind::Method,
+                )
+    }
+}
+
 /// Metadata operations with no source-value receiver evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TypeMetadataOperation {
@@ -133,6 +153,8 @@ pub enum TypeMetadataOperation {
     FieldCount,
     /// The immutable table of reflection-visible field metadata for the concrete nominal type.
     Fields,
+    /// The display name of a checked signature type, after the enclosing callable's binders close.
+    SignatureTypeDisplay,
 }
 
 impl Callee {
@@ -149,6 +171,7 @@ impl Callee {
                     TypeMetadataOperation::ClassName => "class_name",
                     TypeMetadataOperation::FieldCount => "field_count",
                     TypeMetadataOperation::Fields => "fields",
+                    TypeMetadataOperation::SignatureTypeDisplay => "signature_type_display",
                 },
                 target.receiver_type
             ),

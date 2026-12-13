@@ -59,6 +59,7 @@ from relink_source import (
 const DRIVER_LOAF: str = "loaves/toolchain/incan-rustc-driver"
 const LOCAL_RUNTIME_CACHE: str = "cache/installed-rust"
 const RUST_SYSROOT: str = "sysroot"
+const PAGED_DRIVER_CAPABILITIES: str = "incan.driver-capabilities/4"
 # Where a home relink builds its next generation, inside the home and beside its installation.
 pub const CANDIDATE_HOME: str = "relink-candidate"
 # The candidate's packed toolchain, which its own home installs first and the commit installs into the home.
@@ -262,10 +263,10 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
         helper = Some(build_support_tool(tools, Path(relink.helper_home))?)
     compiler_home = relink.compiler_home()
     prepared = prepare_relink_build(relink, context, toolchain, seed_version, seed, helper, rebuild_native)?
-    outcome = compile_relink(relink, prepared, sysroot, source, started)
+    outcome = compile_relink(relink, prepared, sysroot, source, started, helper)
     if rebuild_native:
         remove_resident_scratch(Path(builder), prepared.home)?
-    built, before_compile, compiled, schema, conductor = outcome?
+    built, before_compile, compiled, schema, conductor, installed_helper = outcome?
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
         return Ok(built)
     if relink.install:
@@ -277,7 +278,7 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
             sysroot=sysroot,
             schema=schema,
             conductor=conductor,
-            helper=helper,
+            helper=installed_helper,
             compiler_home=compiler_home,
             source_identity=decision.identity,
         )
@@ -400,7 +401,8 @@ def seed_standard_context(context: NativeContext, seed: str) -> Result[NativeCon
 
 def compile_relink(
     relink: Relink, tools: NativeContext, sysroot: str, source: Option[OvenSourceDecision], started: Instant,
-) -> Result[tuple[DriverBuild, float, float, str, Option[Path]], str]:
+    helper: Option[Path],
+) -> Result[tuple[DriverBuild, float, float, str, Option[Path], Option[Path]], str]:
     """Build the driver and any needed Oven while their selected providers are still available."""
     mut compiler_home = relink.compiler_home()
     if tools.home.0 != relink.toolchain_home.0:
@@ -410,7 +412,7 @@ def compile_relink(
     compiled = started.elapsed().as_secs_f64()
     println(f"{relink.profile} driver built: {built.executable.0}")
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
-        return Ok((built, prepared, compiled, "", None))
+        return Ok((built, prepared, compiled, "", None, None))
     schema = driver_unit_schema(built.executable)?
     mut conductor: Option[Path] = None
     if let Some(decision) = source:
@@ -419,7 +421,30 @@ def compile_relink(
         else:
             println("building this tree's Oven: the home's source identity differs or is unavailable")
             conductor = Some(build_conductor(tools)?)
-    return Ok((built, prepared, compiled, schema, conductor))
+    installed_helper = match (relink.install, helper):
+        (true, Some(seed)) => Some(candidate_support_helper(relink, tools, seed, built.executable, sysroot)?)
+        (_, selected) => selected
+    return Ok((built, prepared, compiled, schema, conductor, installed_helper))
+
+
+def candidate_support_helper(
+    relink: Relink, tools: NativeContext, seed: Path, driver: Path, sysroot: str,
+) -> Result[Path, str]:
+    """Match the helper to the candidate's paged checker contract and let admission handle earlier replies."""
+    reply = command_text(driver.0, ["--identity", sysroot, "--capabilities", str(PAGED_DRIVER_CAPABILITIES)])
+    candidate = reply.unwrap_or("")
+    if not candidate.startswith(PAGED_DRIVER_CAPABILITIES + "\n"):
+        return Ok(seed)
+    installed = installed_toolchain(Path(relink.helper_home))?
+    manifest = read_manifest(installed)?
+    seed_driver = absolute(manifest_text(manifest, "driver")?, installed.0)
+    seed_sysroot = absolute(manifest_text(manifest, "sysroot")?, installed.0)
+    seed_reply = command_text(seed_driver, ["--identity", seed_sysroot, "--capabilities", str(PAGED_DRIVER_CAPABILITIES)])
+    if let Ok(reply) = seed_reply:
+        if reply == candidate:
+            return Ok(seed)
+    println("building a candidate support helper for the changed driver capabilities")
+    return build_support_tool(tools, tools.home)
 
 
 def finish_relink(relink: Relink, helper: Option[Path], compiler_home: Path) -> Result[None, str]:
