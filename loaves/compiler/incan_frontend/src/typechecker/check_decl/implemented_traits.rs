@@ -258,7 +258,7 @@ impl TypeChecker {
     }
 
     /// The checked declaration of the trait an obligation names.
-    fn trait_identity_named(&self, name: &str) -> Option<CanonicalSymbolId> {
+    pub(super) fn trait_identity_named(&self, name: &str) -> Option<CanonicalSymbolId> {
         if name.starts_with("pub::") {
             let (path, member) = self.resolve_bound_trait_path(name)?;
             return self.package_trait_declaration(&path, &member);
