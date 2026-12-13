@@ -1,0 +1,15 @@
+# behavior: a trait written as an explicit type argument is refused by the checker with the trait's name, since a type parameter stands for one type; the trait's value form stays its `Type[Trait]` token (#1033; RFC 107)
+# expect-stderr-contains:
+#   Cannot use trait 'Renderable' as a type argument
+# expect-exit: 1
+
+trait Renderable:
+    def render(self) -> str: ...
+
+
+def plain[T]() -> str:
+    return "plain"
+
+
+def main() -> None:
+    println(plain[Renderable]())
