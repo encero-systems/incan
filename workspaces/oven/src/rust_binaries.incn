@@ -101,7 +101,7 @@ pub def compile_binary(
     if link.refusal == "" and not dependencies.is_file():
         prior = io_result(TemporaryDirectory.try_new_with(".rust-dependencies-", "", Some(directory)))?
         proposed = prior.path().joinpath(f"prior-{dependencies.name()}")
-        view_prior_evidence(store, unit_name, prior.path(), proposed, Some(output_name))?
+        _ = view_prior_evidence(store, unit_name, prior.path(), proposed, Some(output_name))?
         discovery_scratch = Some(prior)
     mut inputs = binary_key(directory, proposed, facet, request, arguments, link, selected_binary)?
     link.require_current(name)?
