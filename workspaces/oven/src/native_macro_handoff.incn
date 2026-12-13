@@ -17,7 +17,7 @@ from bakery_records import claim_file, staging_root
 from codegen import DARWIN_UUID_SALT
 from compiler_environment_inputs import NATIVE_FINGERPRINT_REPORT, NATIVE_PLAN_REPORT
 from apple_sdk_receipt import SdkCapture, SdkReceipt, compiler_dependency_paths
-from compiler_plan_frames import stage_native_plan_frames
+from compiler_plan_frames import stage_checked_ranges, stage_native_plan_frames
 from compiler_runtime import compiler_executables
 from core_process import CompilerContainment, CompilerGrant, CompilerOutput, set_environment
 from files import discard_file, json_text, make_directory, open_stream, read_bytes, read_json
@@ -32,7 +32,7 @@ from observation import file_digest, query_status, trace
 from pub::incan_platform.children import ChildTerminal, CompilerPipe
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.ipc import session_id
-from publication import place, publish
+from publication import place, publish, publish_binary
 from request_directory import working_directory
 from request_environment import environment_value
 from retained_readings import installed_digest_observation
@@ -48,6 +48,8 @@ const ENGINE_TRACE: str = "INCAN_ENGINE_TRACE"
 const NATIVE_TIMING: str = "INCAN_NATIVE_TIMING"
 const SDK_LINK_REPORT: str = "sdk-link-dependencies"
 const SDK_COMPILE_REPORT: str = "sdk-compile-dependencies"
+const LEGACY_TRACE: str = "OVEN_TRACE"
+const LEGACY_TRACE_FILE: str = "native-worker.oven-trace"
 
 
 model Handoff:
@@ -59,8 +61,10 @@ model Handoff:
     unit: str
     output: Path
     sources: str
+    checked_stage: str
     records: str
     report: str
+    body_count_report: str
     carriers: str
     carrier_selection: JsonValue
     carrier_request: JsonValue
@@ -82,6 +86,7 @@ model NativeDiagnostics:
 
     reports: dict[str, str]
     trace_directory: str
+    legacy_trace: str
     timing: Option[str]
 
     def identity(self) -> list[str]:
@@ -90,6 +95,8 @@ model NativeDiagnostics:
         mut facts = [f"{name}={self.reports[name]}" for name in names]
         if self.trace_directory != "":
             facts.append(f"{ENGINE_TRACE}={self.trace_directory}")
+        if self.legacy_trace != "":
+            facts.append(f"{LEGACY_TRACE}={self.legacy_trace}")
         if let Some(timing) = self.timing:
             facts.append(f"{NATIVE_TIMING}={timing}")
         return facts
@@ -102,6 +109,8 @@ model NativeDiagnostics:
             traces = outputs.joinpath("trace")
             make_directory(traces)?
             command.env(ENGINE_TRACE, traces.0)
+        if self.legacy_trace != "":
+            command.env(LEGACY_TRACE, outputs.joinpath(LEGACY_TRACE_FILE).0)
         if let Some(timing) = self.timing:
             command.env(NATIVE_TIMING, timing)
         return Ok(None)
@@ -118,6 +127,17 @@ model NativeDiagnostics:
                 _ = copy_stream(report, sink).map_err((error) => f"{destination}: {error}")?
         return Ok(None)
 
+    def publish_legacy_trace(self, outputs: Path) -> Result[None, str]:
+        """Append this request's legacy observations to the caller's trace from the parent settlement."""
+        source = outputs.joinpath(LEGACY_TRACE_FILE)
+        if self.legacy_trace == "" or not source.is_file():
+            return Ok(None)
+        verify_native_product(source)?
+        mut trace_file = File.open(source.0).map_err((error) => str(error))?
+        mut sink = open_stream(self.legacy_trace)?
+        _ = copy_stream(trace_file, sink).map_err((error) => str(error))?
+        return Ok(None)
+
 
 def native_diagnostics() -> Result[NativeDiagnostics, str]:
     """Select only native report and timing settings from the invocation and its tracing service."""
@@ -126,9 +146,18 @@ def native_diagnostics() -> Result[NativeDiagnostics, str]:
         if let Some(value) = environment_value(name)?:
             reports[name] = Path(working_directory()?).joinpath(value).0
     mut trace_directory = get_or(ENGINE_TRACE, "")
+    mut legacy_trace = ""
     if trace_directory != "":
         trace_directory = Path(working_directory()?).joinpath(trace_directory).0
-    return Ok(NativeDiagnostics(reports=reports, trace_directory=trace_directory, timing=get_optional(NATIVE_TIMING)))
+    else:
+        legacy = get_or(LEGACY_TRACE, "")
+        if legacy != "" and legacy != "-":
+            legacy_trace = Path(working_directory()?).joinpath(legacy).0
+    return Ok(
+        NativeDiagnostics(
+            reports=reports, trace_directory=trace_directory, legacy_trace=legacy_trace, timing=get_optional(NATIVE_TIMING),
+        ),
+    )
 
 
 model Worker:
@@ -163,6 +192,8 @@ model Worker:
         if handoff.diagnostics.trace_directory != "":
             if let Err(reason) = self.export_trace(outputs, Path(handoff.diagnostics.trace_directory)):
                 trace(f"native compiler trace incomplete: {reason}")
+        if let Err(reason) = handoff.diagnostics.publish_legacy_trace(outputs):
+            trace(f"native compiler trace incomplete: {reason}")
         stdout = diagnostics(outputs.joinpath("compiler.stdout"))?
         stderr = diagnostics(outputs.joinpath("compiler.stderr"))?
         mut containment: Option[CompilerContainment] = None
@@ -414,6 +445,8 @@ def read_handoff(receipt: Path, packet: Path, mut inputs: BorrowedMut[GrantInput
         packet=packet, digest=digest, project=project, unit=required_text(data, "unit")?,
         output=output, sources=optional_path(data, "captured_sources"),
         records=optional_path(data, "plan_record_products"), report=optional_path(data, "plan_record_report"),
+        body_count_report=optional_path(data, "body_count_report"),
+        checked_stage=read_checked_stage(data, packet)?,
         carriers=carriers, objects=optional_path(data, "shared_store"),
         carrier_selection=data.get("carrier_selection").unwrap_or(JsonValue.null()),
         carrier_request=data.get("carrier_request").unwrap_or(JsonValue.null()),
@@ -423,6 +456,40 @@ def read_handoff(receipt: Path, packet: Path, mut inputs: BorrowedMut[GrantInput
         linked_archives=text_items(data, "linked_archives")?, tools=text_items(data, "link_tools")?,
         library=required_flag(data, "library")?, publication_stage=publication_stage, diagnostics=native_diagnostics()?,
     ))
+
+
+def read_checked_stage(data: JsonValue, packet: Path) -> Result[str, str]:
+    """Admit only the request's own checked staging directory beside its authenticated packet."""
+    name = optional_path(data, "checked_stage")
+    if name == "":
+        return Ok("")
+    directory = Path(name)
+    if directory.parent().0 != packet.parent().0 or not directory.name().startswith("checked-unit-"):
+        return Err("native macro handoff names checked files outside its request directory")
+    if not directory.is_dir() or directory.is_symlink():
+        return Err("native macro handoff has no private checked staging directory")
+    return Ok(name)
+
+
+pub def prepare_detached_native_handoff(packet: Path) -> Result[None, str]:
+    """Stage selected extents beside the prepared receipt before starting its ordinary fresh process."""
+    manifest = packet.parent().joinpath(packet.stem() + ".rustc-checked-stage")
+    if not manifest.is_file():
+        return Ok(None)
+    data = read_json(manifest)?
+    if required_text(data, "schema")? != "incan.oven.native-checked-stage/1":
+        return Err("unsupported detached native staging manifest")
+    if required_text(data, "packet_digest")? != file_digest(packet)?:
+        return Err("detached native staging manifest does not identify its original packet")
+    selected = read_checked_stage(data, packet)?
+    if selected == "":
+        return Err("detached native receipt has no checked staging directory")
+    staging = Path(selected)
+    segments = staging.joinpath("checked-frames").joinpath("segments")
+    make_directory(segments)?
+    stage_checked_ranges(staging, segments)?
+    discard_file(manifest)
+    return Ok(None)
 
 
 def text_items(data: JsonValue, name: str) -> Result[list[str], str]:
@@ -554,6 +621,7 @@ def launch_worker(
     inputs = root.joinpath("in")
     outputs = root.joinpath("out")
     make_directory(inputs.joinpath("frames"))?
+    make_directory(inputs.joinpath("checked-frames").joinpath("segments"))?
     make_directory(inputs.joinpath("objects"))?
     for member in ["tmp", "products", "report"]:
         make_directory(outputs.joinpath(member))?
@@ -620,15 +688,24 @@ def start_pipe(
 
 
 def prepare_exchange(handoff: Handoff, inputs: Path, outputs: Path) -> Result[None, str]:
-    """Populate the existing exchange whose directory objects the worker's grant names."""
+    """Stage selected checked contributions in the resident worker's existing exchange."""
     place(handoff.packet, inputs.joinpath("request.rustc-handoff"))?
+    if handoff.checked_stage != "":
+        checked = Path(handoff.checked_stage)
+        verify_native_product(checked)?
+        place(checked, inputs.joinpath("checked"))?
+    stage_checked_ranges(inputs.joinpath("checked"), inputs.joinpath("checked-frames").joinpath("segments"))?
     for source, target in [
         (handoff.sources, inputs.joinpath("sources")), (handoff.records, inputs.joinpath("records")),
         (handoff.report, outputs.joinpath("report")),
     ]:
         if source != "":
             _ = io_result(Path(source).copy(target, follow_symlinks=true, preserve_metadata=true))?
-    stage_native_plan_frames(inputs.joinpath("records"), inputs.joinpath("frames"))?
+    selected_pages = inputs.joinpath("checked").joinpath("native-pages.list")
+    prepared = match selected_pages.is_file():
+        true => Some(selected_pages)
+        false => None
+    stage_native_plan_frames(inputs.joinpath("records"), inputs.joinpath("frames"), prepared)?
     if handoff.publication_stage != "":
         stage = handoff.output.parent().joinpath(handoff.publication_stage)
         place(stage, outputs.joinpath("products").joinpath(handoff.publication_stage))?
@@ -637,7 +714,7 @@ def prepare_exchange(handoff: Handoff, inputs: Path, outputs: Path) -> Result[No
 
 def finish_exchange(inputs: Path, outputs: Path, handoff: Handoff) -> Result[None, str]:
     """Discard this turn's files after publication, leaving only the resident child's grant and reusable inputs."""
-    clear_exchange(inputs, retained=["frames", "objects"])?
+    clear_exchange(inputs, retained=["frames", "objects", "checked-frames"])?
     for member in ["tmp", "products", "report"]:
         directory = outputs.joinpath(member)
         if directory.is_symlink():
@@ -646,7 +723,10 @@ def finish_exchange(inputs: Path, outputs: Path, handoff: Handoff) -> Result[Non
             clear_exchange(directory)?
         else:
             make_directory(directory)?
-    for stream in ["compiler.stdout", "compiler.stderr", SDK_COMPILE_REPORT, SDK_LINK_REPORT]:
+    for stream in [
+        "compiler.stdout", "compiler.stderr", SDK_COMPILE_REPORT, SDK_LINK_REPORT,
+        "checked-body-counts.crumb", LEGACY_TRACE_FILE,
+    ]:
         discard_file(outputs.joinpath(stream))
     for name in handoff.diagnostics.reports.keys():
         discard_file(outputs.joinpath(name))
@@ -683,9 +763,13 @@ def publish_exchange(handoff: Handoff, inputs: Path, outputs: Path) -> Result[No
     for path in io_result(products.iterdir())?:
         verify_native_product(path)?
         place(path, handoff.output.parent().joinpath(path.name()))?
+    body_count = outputs.joinpath("checked-body-counts.crumb")
+    if handoff.body_count_report != "" and body_count.is_file():
+        verify_native_product(body_count)?
+        publish_binary(Path(handoff.body_count_report), read_bytes(body_count)?)?
     if handoff.report != "":
         for path in io_result(outputs.joinpath("report").iterdir())?:
-            if path.is_file():
+            if path.is_file() or path.name() == "admissions":
                 verify_native_product(path)?
                 place(path, Path(handoff.report).joinpath(path.name()))?
     return Ok(None)
