@@ -6,6 +6,7 @@ from crate.store.failure_kind import StoreFailure
 from crate.store.files import StoreError, ensure_directory, failure, io_failure, natural, place_synced, read_text
 from crate.store.files import sync_directory
 from crate.store.path import StorePath as Path
+from crate.store.relocated_frames import fragment_path, valid_extent
 
 const SCHEMA: str = "incan.store.releases/1"
 
@@ -93,7 +94,12 @@ pub class ReleaseState:
 
 pub def release_directory(root: Path) -> Path:
     """The managed database's layout reference journal, separate from the provider's layout."""
-    return root.joinpath("releases")
+    return root.joinpath("releases-v2")
+
+
+pub def recover_legacy(root: Path, coordinate: str) -> Result[None, StoreError]:
+    """Finish an older whole-file release transaction before admitting the frame graph."""
+    return settle_at(root, root.joinpath("releases"), coordinate)
 
 
 pub def tracked(root: Path) -> bool:
@@ -114,7 +120,11 @@ pub def load_reference(directory: Path, key: str) -> Result[Option[Reference], S
 
 pub def settle(root: Path, coordinate: str) -> Result[None, StoreError]:
     """Replay the matching mutation idempotently or discard a publication that never selected it."""
-    directory = release_directory(root)
+    return settle_at(root, release_directory(root), coordinate)
+
+
+def settle_at(root: Path, directory: Path, coordinate: str) -> Result[None, StoreError]:
+    """Settle a release journal before the next layout operation uses its reference rows."""
     journal = directory.joinpath("pending")
     if not journal.is_file():
         return Ok(None)
@@ -251,11 +261,15 @@ def unlink(path: Path) -> Result[None, StoreError]:
 
 def valid_key(key: str) -> bool:
     """Refuse path separators, whitespace, and unexpected object kinds in a persisted key."""
-    if len(key) < 3 or key[1] != ":" or key[0] not in "vpmifs":
+    if len(key) < 3 or key[1] != ":" or key[0] not in "vpmifsxe":
         return false
     for character in key[2:]:
         if character not in "0123456789abcdef-:.":
             return false
+    if key.startswith("x:"):
+        return valid_extent(key)
+    if key.startswith("e:"):
+        return len(key) == 66
     return true
 
 
@@ -270,6 +284,8 @@ def layout_path(root: Path, key: str) -> Result[Path, StoreError]:
             return Ok(root.joinpath("snapshots").joinpath(name + ".manifest"))
     if key[0] == "s" and len(name) == 64:
         return Ok(root.joinpath("segments").joinpath(name + ".seg"))
+    if key[0] == "x":
+        return Ok(fragment_path(root, key))
     if key[0] == "i" and len(name) == 64:
         return Ok(root.joinpath("indexes").joinpath(name + ".pack"))
     if key[0] == "f" and len(name) == 64:

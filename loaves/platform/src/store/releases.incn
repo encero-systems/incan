@@ -2,15 +2,19 @@
 
 from rust::std::mem import drop
 from crate.store import Snapshot, ViewRoot, lease_coordinates, lease_token, read_manifest, snapshot, sync_durable
+from crate.store import marked_current, store_format
 from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure
 from crate.store.files import publication_boundary, read_text
+from crate.store.files import place_synced, sync_directory
 from crate.store.failure_kind import StoreFailure
 from crate.store.index import REFERENCE_PACK_PART, read_page
 from crate.store.path import StorePath as Path
 from crate.store.release_state import Reference, ReleaseState, load_reference, release_directory, settle, tracked
+from crate.store.release_state import recover_legacy
+from crate.store.relocated_frames import EvacuationCursor, frame_key, segment_for_extent, segment_path
 from crate.store.view_layers import inherited_index
 
-# A step handles one view, page, or physical file. A page's own fan-out bounds its dependency changes.
+# A step handles one view, page, physical file, or evacuation frame.
 pub const RELEASE_STEPS: int = 128
 static last_steps: int = 0
 
@@ -19,19 +23,20 @@ pub def manage_layouts(
     root: Path, live: Callable[(Path) -> Result[list[Snapshot], StoreError]],
 ) -> Result[None, StoreError]:
     """Admit the starting graph once, preserving selections already leased by earlier installations."""
-    if tracked(root):
+    if tracked(root) and (marked_current(root)? or not root.joinpath("CURRENT").exists()):
         return Ok(None)
     locks = root.joinpath("locks")
     ensure_directory(locks)?
     writer = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
-    if tracked(root):
+    if tracked(root) and (marked_current(root)? or not root.joinpath("CURRENT").exists()):
         return Ok(None)
     latest = snapshot(root)?
     gate = locks.joinpath("lifecycle").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
     selected = coordinate(latest)
+    recover_legacy(root, selected)?
     settle(root, selected)?
     if tracked(root):
-        return Ok(None)
+        return mark_layout_format(root)
     mut graph = ReleaseState.open(root)?
     graph.initialize = true
     roots = retained(latest)
@@ -43,7 +48,16 @@ pub def manage_layouts(
             add_selection(graph, view)?
             release(graph, key)?
     graph.prepare(selected)?
-    return settle(root, selected)
+    settle(root, selected)?
+    return mark_layout_format(root)
+
+
+def mark_layout_format(root: Path) -> Result[None, StoreError]:
+    """Fence old whole-file readers before a committed store starts evacuating extents."""
+    if not root.joinpath("CURRENT").is_file() or marked_current(root)?:
+        return Ok(None)
+    place_synced(root.joinpath("FORMAT"), f"{store_format(root)}\n".encode("utf-8"))?
+    return sync_directory(root)
 
 
 pub def prepare_publication(latest: Snapshot, following: Snapshot) -> Result[None, StoreError]:
@@ -113,9 +127,14 @@ pub def advance_releases(current: Snapshot) -> Result[None, StoreError]:
     locks = current.root.joinpath("locks")
     gate = locks.joinpath("lifecycle").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
     for _step in range(count):
+        if last_steps == RELEASE_STEPS:
+            break
         key = graph.dequeue()?
-        reclaim_one(current.root, graph, key)?
-        last_steps += 1
+        if key.startswith("e:"):
+            last_steps += evacuate(current.root, graph, key, RELEASE_STEPS - last_steps)?
+        else:
+            reclaim_one(current.root, graph, key)?
+            last_steps += 1
     graph.prepare(coordinate(current))?
     publication_boundary("release-queue-prepared")
     return settle(current.root, coordinate(current))
@@ -142,6 +161,44 @@ def reclaim_one(root: Path, mut graph: ReleaseState, key: str) -> Result[None, S
     for edge in item.edges:
         release(graph, edge)?
     return Ok(None)
+
+
+def evacuate(root: Path, mut graph: ReleaseState, job: str, allowance: int) -> Result[int, StoreError]:
+    """Use the remaining steps to move live extents, persisting the next directory position."""
+    segment = job[2:]
+    source = "s:" + segment
+    mut position = match graph.reference(job)?:
+        Some(item) => item.count
+        None => return Ok(1)
+    if not segment_path(root, segment).is_file():
+        graph.set_reference(job, None)
+        return Ok(1)
+    if not occupied(graph, source)?:
+        graph.set_reference(job, None)
+        return Ok(1)
+    cursor = EvacuationCursor.open(root, segment)?
+    for step in range(allowance):
+        match cursor.at(position)?:
+            None =>
+                graph.set_reference(job, None)
+                return Ok(step + 1)
+            Some(frame) =>
+                if let Some(extent) = graph.reference(frame.key)?:
+                    if extent.count > 0 and len(extent.edges) > 0:
+                        frame.install(root)?
+                        graph.set_reference(frame.key, Some(Reference(count=extent.count)))
+                        release(graph, source)?
+                position += 1
+    graph.set_reference(job, Some(Reference(count=position)))
+    graph.enqueue(job)
+    return Ok(allowance)
+
+
+def occupied(graph: ReleaseState, source: str) -> Result[bool, StoreError]:
+    """Whether at least one referenced extent still needs its original backing."""
+    match graph.reference(source)?:
+        Some(item) => return Ok(item.count > 0)
+        None => return Ok(false)
 
 
 model Selection:
@@ -215,14 +272,42 @@ def add_selection(mut graph: ReleaseState, view: Snapshot) -> Result[None, Store
 def retain(root: Path, mut graph: ReleaseState, key: str) -> Result[None, StoreError]:
     """Account for one incoming edge, discovering direct edges once per authenticated page."""
     if let Some(item) = graph.reference(key)?:
+        if key.startswith("x:"):
+            restore_extent(root, graph, key, item)?
         graph.set_reference(key, Some(Reference(count=item.count + 1, edges=item.edges)))
         return Ok(None)
     mut edges: list[str] = []
     if key.startswith("p:"):
         edges = page_edges(root, key[2:])?
+    elif key.startswith("x:"):
+        segment = segment_for_extent(key)
+        source = "s:" + segment
+        if not segment_path(root, segment).is_file():
+            return Err(failure(StoreFailure.Integrity, key, "new frame has no source segment"))
+        edges = [source]
+        # A reinstalled extent can precede the cursor; visit the directory again in that case.
+        job = "e:" + segment
+        if graph.reference(job)? is not None:
+            graph.set_reference(job, Some(Reference(count=0)))
     graph.set_reference(key, Some(Reference(count=1, edges=edges)))
     for edge in edges:
         retain(root, graph, edge)?
+    return Ok(None)
+
+
+def restore_extent(root: Path, mut graph: ReleaseState, key: str, extent: Reference) -> Result[None, StoreError]:
+    """Revisit an extent revived after release, and retire duplicate backing after a reinstall."""
+    segment = segment_for_extent(key)
+    source = "s:" + segment
+    if len(extent.edges) > 0 and extent.count == 0:
+        job = "e:" + segment
+        if graph.reference(job)? is None:
+            graph.enqueue(job)
+        graph.set_reference(job, Some(Reference(count=0)))
+    elif len(extent.edges) == 0:
+        if segment_path(root, segment).is_file() and graph.reference(source)? is None:
+            graph.set_reference(source, Some(Reference(count=0)))
+            graph.enqueue(source)
     return Ok(None)
 
 
@@ -234,8 +319,21 @@ def release(mut graph: ReleaseState, key: str) -> Result[None, StoreError]:
             graph.set_reference(key, Some(Reference(count=remaining, edges=item.edges)))
             if remaining == 0:
                 graph.enqueue(key)
+                if key.startswith("x:") and len(item.edges) == 1:
+                    schedule_evacuation(graph, segment_for_extent(key), item.edges[0])?
             return Ok(None)
     return Err(failure(StoreFailure.Integrity, key, "unbalanced layout release"))
+
+
+def schedule_evacuation(mut graph: ReleaseState, segment: str, source: str) -> Result[None, StoreError]:
+    """Schedule a single cursor when releasing an extent may leave other extents on its backing."""
+    job = "e:" + segment
+    if graph.reference(job)? is None:
+        if let Some(segment_ref) = graph.reference(source)?:
+            if segment_ref.count > 1:
+                graph.set_reference(job, Some(Reference(count=0)))
+                graph.enqueue(job)
+    return Ok(None)
 
 
 def page_edges(root: Path, reference: str) -> Result[list[str], StoreError]:
@@ -252,6 +350,6 @@ def page_edges(root: Path, reference: str) -> Result[list[str], StoreError]:
             edges.add("p:" + entry.child)
         else:
             match entry.location:
-                Some(location) => edges.add("s:" + location.segment)
+                Some(location) => edges.add(frame_key(location))
                 None => return Err(failure(StoreFailure.Integrity, reference, "index leaf has no location"))
     return Ok(sorted([edge for edge in edges]))

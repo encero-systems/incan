@@ -30,6 +30,7 @@ from crate.store.index import PageWriter, install_pack, installed_reference, pac
 from crate.store.index import entries_with_prefix, page_file, read_page, repacked
 from crate.store.path import StorePath as Path
 from crate.store.releases import recover_releases
+from crate.store.relocated_frames import fragment_path, frame_key
 from crate.store.segment_reads import begin_segment_reads, end_segment_reads
 from crate.store.view_layers import layer_parent
 
@@ -374,7 +375,14 @@ def mark_snapshot(
                                             ))
                                         marked.payloads.add(digest)
                                 _ => pass
-                        marked.files.add(view.root.joinpath(f"segments/{location.segment}.seg").value)
+                        original = view.root.joinpath(f"segments/{location.segment}.seg")
+                        if view.root.managed_layouts and not location.is_shared():
+                            independent = fragment_path(view.root, frame_key(location))
+                            if independent.is_file():
+                                marked.files.add(independent.value)
+                                if not original.is_file():
+                                    continue
+                        marked.files.add(original.value)
     return Ok(None)
 
 
@@ -382,7 +390,7 @@ def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed
     """Unlink only unmarked immutable layouts after descriptor expiry; deletion errors preserve an honest failure."""
     mut result = Reclaimed()
     mut removed: dict[str, ReclaimedRevision] = {}
-    for name in ["snapshots", "indexes", "segments"]:
+    for name in ["snapshots", "indexes", "segments", "evacuated"]:
         directory = root.joinpath(name)
         if not directory.is_dir():
             continue
@@ -394,6 +402,8 @@ def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed
                 suffix = ".page"
             elif name == "snapshots":
                 suffix = ".manifest"
+            elif name == "evacuated":
+                suffix = ".frame"
             # An index directory holds packs, and page files from a store written before packs.
             layout_file = path.name().endswith(suffix) or (name == "indexes" and path.name().endswith(".pack"))
             if not layout_file or path.is_symlink():

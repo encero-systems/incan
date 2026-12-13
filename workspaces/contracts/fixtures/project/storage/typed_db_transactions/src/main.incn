@@ -35,6 +35,7 @@ def main() -> Result[None, str]:
     check_interruption("release-queue-prepared", true)?
     check_interrupted_compaction()?
     check_incremental_reclamation()?
+    check_partial_segment()?
     check_retention().map_err(db_error)?
     check_current_only(db.memory()).map_err(db_error)?
     temporary = db.spooled(0).map_err(db_error)?
@@ -166,6 +167,50 @@ def check_incremental_reclamation() -> Result[None, str]:
         files = path.joinpath(layout).iterdir().map_err((error) => error.message())?
         assert len(files) < 16, f"{layout} grew with every released revision"
     return Ok(None)
+
+
+def check_partial_segment() -> Result[None, str]:
+    """Keep more than one write's allowance of live expiry metadata on a segment with a released frame."""
+    path = Path("partial-segment")
+    database = db.open(path)
+    store = database.acquire().map_err(db_error)?
+    view = store.view("home").map_err(db_error)?
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0)))).map_err(db_error)?
+    family = store.family[Entry]("entries").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    mut staged = database.transaction().acquire().map_err(db_error)?
+    _ = staged.insert(family, Entry(value=1), expire_after=Some(Duration.seconds(0))).map_err(db_error)?
+    mut survivor = staged.insert(family, Entry(value=2), expire_after=Some(Duration.days(7))).map_err(db_error)?
+    for _item in range(144):
+        survivor = staged.insert(family, Entry(value=2), expire_after=Some(Duration.days(7))).map_err(db_error)?
+    _ = staged.commit().map_err(db_error)?
+    original = metadata_segment(path)?
+    changed = writer.insert(family, Entry(value=3)).map_err(db_error)?
+    retained = view.snapshot().map_err(db_error)?
+    assert original.is_file()
+    for edit in range(24):
+        receipt = writer.put(family, changed, Entry(value=edit)).map_err(db_error)?
+        assert receipt.reclaimed_steps <= 128
+    assert not original.is_file(), "released expiry metadata kept the original segment"
+    assert present(retained.get(family, survivor).map_err(db_error)?) == 2
+    # This point update authenticates the surviving reverse schedule entry from the evacuated backing.
+    _ = writer.put(family, survivor, Entry(value=4)).map_err(db_error)?
+    assert present(view.snapshot().map_err(db_error)?.get(family, survivor).map_err(db_error)?) == 4
+    return Ok(None)
+
+
+def metadata_segment(path: Path) -> Result[Path, str]:
+    """Find the only segment large enough to hold the transaction's 292 scheduled metadata frames."""
+    mut selected: Option[Path] = None
+    for candidate in path.joinpath("segments").iterdir().map_err((error) => error.message())?:
+        info = candidate.stat().map_err((error) => error.message())?
+        if info.size().map_err((error) => error.message())? > 16000:
+            assert selected is None, "more than one segment holds the scheduled batch"
+            selected = Some(candidate)
+    match selected:
+        Some(found) => return Ok(found)
+        None => return Err("the scheduled batch did not produce its expected source segment")
 
 
 def publish_concurrently(root: str, identity: str) -> Result[None, str]:

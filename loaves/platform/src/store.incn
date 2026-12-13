@@ -80,9 +80,10 @@ from crate.store.path import StorePath as Path
 from crate.store.payloads import store_ordered_payloads
 from crate.store.pending import pending_writes
 from crate.store.repair import readmit_ordered_payload
+from crate.store.relocated_frames import open_frame
 from crate.store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
 pub from crate.store.segment_reads import SegmentValue
-from crate.store.segment_reads import begin_segment_reads, end_segment_reads, open_segment
+from crate.store.segment_reads import begin_segment_reads, end_segment_reads
 from crate.store.view_layers import (
     first_visible_key, inherited_index, revision, validate_layer_writes, visible_entries, visible_location,
     visible_prefix_entries,
@@ -96,6 +97,7 @@ from crate.store.releases import advance_releases, check_selection, finish_publi
 from crate.store.releases import prepare_publication, recover_releases
 
 const FORMAT: str = "incan.segment-store/4"
+const MANAGED_FORMAT: str = "incan.segment-store/5"
 # A store written before index packs; this version reads its page files, and its first commit marks it with `FORMAT`.
 const PAGE_FILE_FORMAT: str = "incan.segment-store/3"
 const STORE_ID_LENGTH: int = 32
@@ -397,19 +399,28 @@ pub def check_format(root: Path) -> Result[None, StoreError]:
             return Err(failure(StoreFailure.Format, marker.value, "a committed store has no format descriptor"))
         return Ok(None)
     text = read_text(marker)?
+    if text.strip() == MANAGED_FORMAT and root.managed_layouts:
+        return Ok(None)
     if text.strip() != FORMAT and text.strip() != PAGE_FILE_FORMAT:
         detail = f"unsupported store format {text.strip()}; this version reads {FORMAT} and {PAGE_FILE_FORMAT}"
         return Err(failure(StoreFailure.Format, marker.value, f"{detail}: remove the store to have it rebuilt"))
     return Ok(None)
 
 
-def marked_current(root: Path) -> Result[bool, StoreError]:
+pub def marked_current(root: Path) -> Result[bool, StoreError]:
     """Whether the store's `FORMAT` marker already names this version's format."""
     marker = root.joinpath("FORMAT")
     if not marker.is_file():
         return Ok(false)
     text = read_text(marker)?
-    return Ok(text.strip() == FORMAT)
+    return Ok(text.strip() == store_format(root))
+
+
+pub def store_format(root: Path) -> str:
+    """Return the layout profile selected for this placement."""
+    if root.managed_layouts:
+        return MANAGED_FORMAT
+    return FORMAT
 
 
 pub def read_manifest(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
@@ -580,8 +591,7 @@ pub def read_frame(root: Path, key: str, location: Location) -> Result[Lookup, S
     address = frame_address(path, key, location)
     if let Some(selected) = requested_frame(address):
         return Ok(selected)
-    offset = location.physical_offset()
-    mapped = open_segment(path, offset, location.length).map_err((error) => unreadable_failure(path, error))?
+    mapped, offset = open_frame(root, path, location)?
     frame = part(path, mapped.as_ref().view(offset, location.length), "frame runs past its segment")?
     selected = read_placed_frame(path, frame, key, location, mapped)?
     retain_frame(address, selected)
@@ -711,16 +721,31 @@ pub def verify_segments(view: Snapshot) -> list[StoreError]:
     """
     mut damaged: list[StoreError] = []
     mut reached: list[str] = []
+    mut evacuated: set[str] = set()
     match segments(view):
         Ok(names) => reached = names
         Err(error) => damaged.append(error)
     for digest in reached:
         path = view.root.joinpath("segments").joinpath(f"{digest}.seg")
+        if view.root.managed_layouts and not path.exists():
+            evacuated.add(digest)
+            continue
         match file_digest(path, "sha256"):
             Err(error) => damaged.append(unreadable_failure(path, error))
             Ok(found) =>
                 if hexlify(found) != digest:
                     damaged.append(failure(StoreFailure.Integrity, path.value, "segment does not match its digest"))
+    if len(evacuated) > 0:
+        for root in view.views.as_ref():
+            match index_entries(view.root, root.root):
+                Err(error) => damaged.append(index_failure(error))
+                Ok(leaves) =>
+                    for leaf in leaves:
+                        if let Some(location) = leaf.location:
+                            if location.segment in evacuated:
+                                match read_frame(view.root, leaf.key, location):
+                                    Err(error) => damaged.append(error)
+                                    Ok(_) => pass
     return damaged
 
 
@@ -1111,7 +1136,7 @@ def publish_switch(
     # The manifest is the pin's durable descriptor; its live OS lock precedes visibility.
     pinned = pinned_publication(selected, execution_view, publishing=true)?
     # FORMAT names packs before CURRENT names a graph holding one; a first commit places both under the readers' gate.
-    marker = (marked_current(root)?, f"{FORMAT}\n".encode("utf-8"))
+    marker = (marked_current(root)?, f"{store_format(root)}\n".encode("utf-8"))
     place_selection(root, latest.generation == 0, marker, f"{following} {digest}\n".encode("utf-8"))?
     sync_durable(root.joinpath("CURRENT"))?
     publication_boundary("current-durable")
