@@ -2,7 +2,7 @@
 
 from rust::std::io import Cursor, Read, Seek, SeekFrom, Write
 from rust::std::slice import Iter
-from crate.primitives.errors import Error
+from loaf.primitives.errors import Error
 
 
 @derive(Clone)

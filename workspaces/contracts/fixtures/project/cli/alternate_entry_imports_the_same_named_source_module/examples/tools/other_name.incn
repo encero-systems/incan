@@ -1,4 +1,4 @@
-import crate::report_again::from_source_root
+import loaf.report_again::from_source_root
 
 def main() -> None:
     """Call the source-root function through an item-style import."""

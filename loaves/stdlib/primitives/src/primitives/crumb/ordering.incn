@@ -1,16 +1,16 @@
 """Stored comparison and bounded merge ordering over already validated logical values."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.values import MapEntry, Projection, Value, ValueField
-from crate.primitives.crumb.types import AbsentPolicy, TypeNode, NominalKind
-from crate.primitives.crumb.native_numbers import compare_decimals, integer_compare
-from crate.primitives.crumb.scalars import float64_bits
-from crate.primitives.crumb.spelling import selector_spelling
-from crate.primitives.crumb.identity import closed_selector
-from crate.primitives.hash import sha256
-from crate.primitives.hex import hexlify
-from crate.primitives.text import encode_utf8
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.values import MapEntry, Projection, Value, ValueField
+from loaf.primitives.crumb.types import AbsentPolicy, TypeNode, NominalKind
+from loaf.primitives.crumb.native_numbers import compare_decimals, integer_compare
+from loaf.primitives.crumb.scalars import float64_bits
+from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.identity import closed_selector
+from loaf.primitives.hash import sha256
+from loaf.primitives.hex import hexlify
+from loaf.primitives.text import encode_utf8
 
 
 pub def omitted(field: Borrowed[ValueField], projection: Projection) -> bool:

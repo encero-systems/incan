@@ -3,7 +3,7 @@
 from rust::incan_std_primitives::file import File as NativeFile
 from rust::std::cell import RefCell
 from rust::std::rc import Rc
-from crate.primitives.fs.path import PrimitivePath
+from loaf.primitives.fs.path import PrimitivePath
 
 
 pub class FileHandle:

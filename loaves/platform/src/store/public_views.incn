@@ -1,11 +1,11 @@
 """Create empty views and fork exact retained selections under the shared publication order."""
 
 from rust::std::rc import Rc
-from crate.store import Snapshot, ViewRoot, begin, snapshot, switch, switch_history
-from crate.store.failure_kind import StoreFailure
-from crate.store.files import StoreError, ensure_directory, failure, io_failure
-from crate.store.history_state import HistoryPolicy, ViewHistory, check_policy
-from crate.store.manifest import check_view_key
+from loaf.store import Snapshot, ViewRoot, begin, snapshot, switch, switch_history
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, ensure_directory, failure, io_failure
+from loaf.store.history_state import HistoryPolicy, ViewHistory, check_policy
+from loaf.store.manifest import check_view_key
 
 
 pub def ensure_view(selected: Snapshot, policy: Option[HistoryPolicy] = None) -> Result[None, StoreError]:

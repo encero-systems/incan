@@ -1,9 +1,9 @@
 """The revision policy and exact historical roots encoded in a managed store manifest."""
 
 from std.datetime.runtime import Duration, SystemTime
-from crate.store.failure_kind import StoreFailure
-from crate.store.files import StoreError, failure, natural
-from crate.store.manifest import check_view_key
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure, natural
+from loaf.store.manifest import check_view_key
 
 const NANOS_PER_SECOND: int = 1000000000
 const MAX_STAMP: int = 9223372036854775807

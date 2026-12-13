@@ -1,8 +1,8 @@
 """Canonical structural and nominal spellings with finite recursion and shared request budgets."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.types import (
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.types import (
     AbsentPolicy,
     ContainerKind,
     FieldShape,
@@ -11,9 +11,9 @@ from crate.primitives.crumb.types import (
     TypeNode,
     VariantShape,
 )
-from crate.primitives.hash import sha256
-from crate.primitives.hex import hexlify
-from crate.primitives.text import encode_utf8
+from loaf.primitives.hash import sha256
+from loaf.primitives.hex import hexlify
+from loaf.primitives.text import encode_utf8
 
 
 pub def selector_spelling(node: TypeNode, mut budget: Budget) -> Result[str, CrumbError]:

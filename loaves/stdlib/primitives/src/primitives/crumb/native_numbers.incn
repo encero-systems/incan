@@ -1,9 +1,9 @@
 """Native logical integer and decimal operations shared by all Crumb representations."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.values import IntegerValue
-from crate.primitives.crumb.wide_integer import WideInteger
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.values import IntegerValue
+from loaf.primitives.crumb.wide_integer import WideInteger
 
 
 pub def integer_wide(value: IntegerValue) -> WideInteger:
