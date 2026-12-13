@@ -45,6 +45,7 @@ pub(crate) use docstrings::parse_docstring;
 mod documentation;
 mod export_conversion;
 mod member_metadata;
+mod native_source_docs;
 mod partial_defaults;
 mod public_namespaces;
 mod type_names;
@@ -68,6 +69,7 @@ pub use export_conversion::{
 use member_metadata::{
     canonical_identity_export, field, fields_in_source_order, methods, properties, type_bound, type_params,
 };
+pub use native_source_docs::native_documentation_spans;
 pub use partial_defaults::{manifest_partial_with_target_defaults, partial_export_with_target_defaults};
 pub use public_namespaces::{
     api_declaration_public_name, checked_api_declaration_is_public_namespace_member,

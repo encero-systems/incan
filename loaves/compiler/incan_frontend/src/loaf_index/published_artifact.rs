@@ -3,6 +3,7 @@
 use std::{path::Path, sync::Arc};
 
 use incan_loaf_names::artifact_stem;
+use internal_models_native::library_fact_archive::{SignatureDocumentationRead, documentation_revision};
 
 use super::{
     LIBRARY_MANIFEST_EXTENSION, LoafArtifact, LoafIndex, LoafIndexError, LoafNamespace, compiler_record_set,
@@ -10,27 +11,45 @@ use super::{
 };
 use crate::library_manifest::{LibraryManifest, fact_set::FACT_SET_EXTENSION};
 
+/// Parsed text and the mutable publication observation it came from, if any.
+pub(crate) struct ReflectedDocstring {
+    pub(crate) doc: Option<crate::api_metadata::ApiDocstring>,
+    pub(crate) read: Option<SignatureDocumentationRead>,
+}
+
 impl LoafIndex {
     /// Open only the documentation fact named by a checked declaration's anchor.
-    pub(crate) fn reflected_docstring(
-        &self,
-        key: &str,
-        anchor: &str,
-    ) -> Result<Option<crate::api_metadata::ApiDocstring>, LoafIndexError> {
+    pub(crate) fn reflected_docstring(&self, key: &str, anchor: &str) -> Result<ReflectedDocstring, LoafIndexError> {
         let Some(entry) = self.demand(key)? else {
-            return Ok(None);
+            return Ok(ReflectedDocstring { doc: None, read: None });
         };
         let artifact = &entry.artifact;
-        if matches!(entry.namespace, LoafNamespace::Standard { .. }) && compiler_record_set::configured() {
-            compiler_record_set::installed_docstring(&artifact.dir, &artifact.name, anchor)
+        let standard = matches!(entry.namespace, LoafNamespace::Standard { .. });
+        let sections = if standard && compiler_record_set::configured() {
+            compiler_record_set::installed_docstring(&artifact.dir, &artifact.name, anchor)?
         } else {
             let digest = artifact
                 .identity
                 .digest
                 .strip_prefix("sha256:")
                 .unwrap_or(&artifact.identity.digest);
-            compiler_record_set::published_docstring(&artifact.manifest_path(), &artifact.name, digest, anchor)
-        }
+            compiler_record_set::published_docstring(&artifact.manifest_path(), &artifact.name, digest, anchor)?
+        };
+        // The installed compiler generation already binds its own immutable standard records.
+        let read = (!standard).then(|| SignatureDocumentationRead {
+            provider: entry.key.clone(),
+            anchor: anchor.to_owned(),
+            revision: documentation_revision(sections.as_deref()),
+        });
+        let doc = sections
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|error| LoafIndexError::Unreadable {
+                path: artifact.manifest_path(),
+                reason: format!("invalid checked docstring sections: {error}"),
+            })?;
+        Ok(ReflectedDocstring { doc, read })
     }
 }
 
