@@ -3,4 +3,4 @@ name = "incan_semantics_core"
 version = "0.1.0"
 
 [dependencies]
-incan_authority = { loaf = "incan_authority", path = "../incan_authority" }
+incan_authority = { loaf = "symbol_namespace_fixture", path = "../incan_authority" }
