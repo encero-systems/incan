@@ -11,7 +11,7 @@ description = "Stable codegraph facts for Incan tooling and agent context"
 license = "Apache-2.0"
 name = "incan_codegraph"
 private = true
-version = "0.6.0-dev.15"
+version = "0.6.0-dev.16"
 
 [rust]
 edition = "2024"
