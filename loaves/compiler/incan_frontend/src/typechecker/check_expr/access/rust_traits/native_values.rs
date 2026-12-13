@@ -6,6 +6,8 @@ use super::{
 };
 use crate::symbols::{SymbolId, SymbolKind};
 
+use crate::symbols::render_rust_signature_argument;
+
 impl TypeChecker {
     /// Keep a metadata-selected result item's identity before source scalar and collection projection, normalizing
     /// token-printer spacing before the exact metadata lookup.
@@ -489,7 +491,7 @@ impl TypeChecker {
             other => other.clone(),
         };
         if path == "[]" {
-            return self.native_rust_signature_type(&render_resolved_type_as_rust_arg(&owner), "");
+            return self.native_rust_signature_type(&render_rust_signature_argument(&owner), "");
         }
         if let Some(mut arguments) = self.rust_owner_type_args(&owner, path)
             && self.complete_rust_owner_arguments(info, &mut arguments)
@@ -499,7 +501,7 @@ impl TypeChecker {
             }
             let arguments = arguments
                 .iter()
-                .map(render_resolved_type_as_rust_arg)
+                .map(render_rust_signature_argument)
                 .collect::<Vec<_>>()
                 .join(", ");
             let display = format!("{path}<{arguments}>");
@@ -546,7 +548,7 @@ impl TypeChecker {
         }
         let arguments = arguments
             .iter()
-            .map(render_resolved_type_as_rust_arg)
+            .map(render_rust_signature_argument)
             .collect::<Vec<_>>()
             .join(", ");
         self.resolved_type_from_rust_display(&format!("{path}<{arguments}>"))

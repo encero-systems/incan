@@ -1,6 +1,10 @@
 """Walk a model that adopts Reconstruct through a library's generic Walk bound."""
 
+from rust::std::rc import Rc
+
 from std.primitives.crumb import Budget, CrumbError
+from std.primitives.crumb.description_dictionary import admit_dictionary
+from std.primitives.crumb.registrations import KindRegistry
 from std.primitives.crumb.typed_cells import TypedCellWriter
 from std.primitives.crumb.types import ContainerKind, ScalarKind, TypeNode
 from std.primitives.reflection import FieldInfo, Reconstruct, ShapeInfo, Source, VariantInfo, Walker
@@ -44,8 +48,12 @@ model TypedI8 with Reconstruct:
 def encode_value() -> Result[bytes, CrumbError]:
     """Run the standard Walk slot through a compiled generic body."""
     mut budget = Budget.create(bytes=1024, elements=16, depth=4)?
+    registry = KindRegistry.create([], budget)?
+    admitted = admit_dictionary([], registry, budget)?
+    dictionary = Rc.new(admitted)
+    assert Rc.strong_count(dictionary) == 1usize
     node = TypeNode.Container(ContainerKind.Option, [TypeNode.Scalar(ScalarKind.I8)])
-    mut writer = TypedCellWriter.create(node, budget)
+    mut writer = TypedCellWriter.create(node, budget, dictionary)
     writer.some(TypedI8(value=7i128))?
     return writer.finish()
 

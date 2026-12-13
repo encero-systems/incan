@@ -5,8 +5,10 @@ use incan_lang::interop::RustCollectionFamily;
 use super::{
     Arc, CollectionTypeId, Expr, HashMap, ResolvedType, RustFunctionSig, RustImportBindingKind, RustItemKind,
     RustItemMetadata, Spanned, SymbolKind, TypeChecker, TypeInfo, collection_type_id, numerics,
-    render_resolved_type_as_rust_arg, substitute_resolved_type, surface_types, type_param_subst_map,
+    substitute_resolved_type, surface_types, type_param_subst_map,
 };
+
+use crate::symbols::render_rust_signature_argument;
 
 impl TypeChecker {
     /// Return the receiver's Rust item path, keeping instantiated arguments on the checked receiver type.
@@ -416,7 +418,7 @@ impl TypeChecker {
         let count = earlier.len().min(index).min(owner.type_params.len());
         let displays = earlier[..count]
             .iter()
-            .map(render_resolved_type_as_rust_arg)
+            .map(render_rust_signature_argument)
             .collect::<Vec<_>>();
         let displays = displays.iter().map(String::as_str).collect::<Vec<_>>();
         let default = Self::substitute_rust_display_params(default, &owner.type_params[..count], &displays);
@@ -438,7 +440,7 @@ impl TypeChecker {
                 "{rust_path}<{}>",
                 type_args
                     .iter()
-                    .map(render_resolved_type_as_rust_arg)
+                    .map(render_rust_signature_argument)
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -446,7 +448,7 @@ impl TypeChecker {
         let substitutions = type_params
             .iter()
             .zip(type_args)
-            .map(|(param, arg)| (param.as_str(), render_resolved_type_as_rust_arg(arg)))
+            .map(|(param, arg)| (param.as_str(), render_rust_signature_argument(arg)))
             .collect::<HashMap<_, _>>();
         self.rust_signature_projections(Self::specialize_rust_signature(
             sig,
@@ -467,7 +469,7 @@ impl TypeChecker {
             .iter()
             .zip(type_args)
             .filter(|(_, arg)| !matches!(arg, ResolvedType::CallSiteInfer | ResolvedType::Unknown))
-            .map(|(param, arg)| (param.as_str(), render_resolved_type_as_rust_arg(arg)))
+            .map(|(param, arg)| (param.as_str(), render_rust_signature_argument(arg)))
             .collect::<HashMap<_, _>>();
         Self::specialize_rust_signature(sig, &substitutions, rust_path)
     }

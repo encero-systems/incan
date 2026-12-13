@@ -223,7 +223,14 @@ where
 {
     if let Some(info) = native {
         if rust_generic_preserves_nominal_ir(info)
-            || resolved_args.iter().any(|arg| source_nominal_argument(arg, symbols))
+            || resolved_args.iter().any(|argument| {
+                source_nominal_argument(argument, &|name| {
+                    symbols
+                        .module_type_identity(name)
+                        .and_then(incan_semantics_core::body_ir::nominal_carrier_key)
+                        .is_some()
+                })
+            })
         {
             // Source facades keep their wrapped-field contract; other native containers keep their canonical path.
             let source_surface =
@@ -322,36 +329,31 @@ pub(super) fn rust_generic_preserves_nominal_ir(info: &RustItemInfo) -> bool {
     incan_lang::interop::is_box_carrier_path(definition)
 }
 
-/// Keep source-owned generic arguments structural while their declaring symbols still establish their identities.
-pub(super) fn source_nominal_argument(ty: &ResolvedType, symbols: &SymbolTable) -> bool {
+/// Look for a source nominal in a native argument using the caller's checked naming scope.
+pub(crate) fn source_nominal_argument(ty: &ResolvedType, owns: &impl Fn(&str) -> bool) -> bool {
+    let nested = |argument| source_nominal_argument(argument, owns);
     match ty {
-        ResolvedType::Named(name) => symbols
-            .module_type_identity(name)
-            .and_then(incan_semantics_core::body_ir::nominal_carrier_key)
-            .is_some(),
-        ResolvedType::Generic(name, arguments) => {
-            symbols
-                .module_type_identity(name)
-                .and_then(incan_semantics_core::body_ir::nominal_carrier_key)
-                .is_some()
-                || arguments.iter().any(|ty| source_nominal_argument(ty, symbols))
-        }
-        ResolvedType::Tuple(elements) => elements.iter().any(|ty| source_nominal_argument(ty, symbols)),
+        ResolvedType::Named(name) => owns(name),
+        ResolvedType::Generic(name, arguments) => owns(name) || arguments.iter().any(nested),
+        ResolvedType::Tuple(elements) => elements.iter().any(nested),
         ResolvedType::Ref(inner)
         | ResolvedType::RefMut(inner)
         | ResolvedType::FrozenList(inner)
         | ResolvedType::FrozenSet(inner)
-        | ResolvedType::TypeToken(inner) => source_nominal_argument(inner, symbols),
-        ResolvedType::FrozenDict(key, value) => {
-            source_nominal_argument(key, symbols) || source_nominal_argument(value, symbols)
-        }
+        | ResolvedType::TypeToken(inner) => nested(inner),
+        ResolvedType::FrozenDict(key, value) => nested(key) || nested(value),
         _ => false,
     }
 }
 
 /// Render one checked type as a Rust generic argument without retaining source-only collection spellings.
 pub fn render_resolved_type_as_rust_arg(ty: &ResolvedType) -> String {
-    render_rust_arg_with_nominal_names(ty, None)
+    render_rust_arg(ty, None, false)
+}
+
+/// Render checked signature substitutions without dropping a selected provider's qualified spelling.
+pub(crate) fn render_rust_signature_argument(ty: &ResolvedType) -> String {
+    render_rust_arg(ty, None, true)
 }
 
 /// Render the Rust shape while allowing diagnostics to name retained declarations at nominal leaves.
@@ -359,7 +361,16 @@ pub(crate) fn render_rust_arg_with_nominal_names<'a>(
     ty: &'a ResolvedType,
     names: Option<&dyn Fn(&'a str) -> &'a str>,
 ) -> String {
-    let nested = |ty| render_rust_arg_with_nominal_names(ty, names);
+    render_rust_arg(ty, names, false)
+}
+
+/// Render nominal leaves in the naming scope chosen by the signature or diagnostic consumer.
+fn render_rust_arg<'a>(
+    ty: &'a ResolvedType,
+    names: Option<&dyn Fn(&'a str) -> &'a str>,
+    preserve_provider: bool,
+) -> String {
+    let nested = |ty| render_rust_arg(ty, names, preserve_provider);
     let nominal = |name| names.map_or(name, |spell| spell(name));
     match ty {
         ResolvedType::Never => "!".to_string(),
@@ -379,6 +390,7 @@ pub(crate) fn render_rust_arg_with_nominal_names<'a>(
         ),
         ResolvedType::FrozenSet(inner) => format!("incan_std_primitives::frozen::FrozenSet<{}>", nested(inner)),
         ResolvedType::Unit => "()".to_string(),
+        ResolvedType::Named(name) if preserve_provider => name.clone(),
         ResolvedType::Named(name) => {
             let name = nominal(name);
             name.strip_prefix("pub::").unwrap_or(name).to_owned()

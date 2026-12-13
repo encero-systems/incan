@@ -6,6 +6,8 @@ use super::{
     map_resolved_type_leaves, numerics, render_resolved_type_as_rust_arg, substitute_resolved_type,
 };
 
+use crate::symbols::render_rust_signature_argument;
+
 impl TypeChecker {
     /// Return every callable-local Rust inference binder without treating a const value as a type argument.
     pub(in crate::typechecker::check_expr) fn rust_signature_inference_parameters(
@@ -574,7 +576,7 @@ impl TypeChecker {
         let substitutions = bound
             .iter()
             .filter(|(_, ty)| !matches!(ty, ResolvedType::Unknown | ResolvedType::CallSiteInfer))
-            .map(|(name, ty)| (name.as_str(), render_resolved_type_as_rust_arg(ty)))
+            .map(|(name, ty)| (name.as_str(), render_rust_signature_argument(ty)))
             .collect();
         self.rust_signature_projections(Self::specialize_rust_signature(sig, &substitutions, owner))
     }
@@ -595,10 +597,12 @@ impl TypeChecker {
     /// `&T` instantiated with source text borrows its owned String carrier instead of being reclassified as an
     /// unsized string.
     ///
-    /// A display that names a nominal carrier key resolves through the active module's bindings, which the cache key
-    /// does not hold, so it bypasses the cache.
+    /// Displays naming a nominal carrier or a qualified provider resolve through the active module's bindings.
+    /// The cache key does not identify that scope, so those displays bypass the cache.
     pub(crate) fn native_rust_signature_type(&self, display: &str, owner: &str) -> ResolvedType {
-        if display.contains(incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX) {
+        if display.contains(incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX)
+            || display.contains(crate::typechecker::PUBLIC_LIBRARY_TYPE_PREFIX)
+        {
             return self.resolve_native_rust_signature_type(display, owner);
         }
         let key = (display.to_owned(), owner.to_owned());
