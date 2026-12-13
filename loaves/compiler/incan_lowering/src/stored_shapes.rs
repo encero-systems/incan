@@ -318,7 +318,7 @@ fn shape_nominal<'a>(
 }
 
 /// Read the checked elements of a structural container without treating a nominal's binders as its fields.
-fn composite(ty: &IncanType) -> Option<(&'static str, &[IncanType])> {
+pub(super) fn composite(ty: &IncanType) -> Option<(&'static str, &[IncanType])> {
     match ty {
         IncanType::Tuple(elements) => Some(("tuple", elements)),
         IncanType::Generic { args, .. } if ty.is_union() => Some(("union", args)),

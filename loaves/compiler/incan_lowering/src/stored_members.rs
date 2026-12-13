@@ -13,7 +13,7 @@ use crate::layout_types::native_source_type;
 use crate::list_methods::call_destination;
 use crate::owner_implementations::owner_implementation;
 use crate::plan_indices::plan_index;
-use crate::stored_shapes::stored_shape;
+use crate::stored_shapes::{composite, stored_shape};
 use crate::stored_types::stored_type;
 use crate::traits::instantiate_type;
 use crate::type_parameters::substitute;
@@ -40,16 +40,14 @@ pub(super) fn lower_stored_shape(
         return Ok(false);
     };
     let receiver = closed_receiver(builder, receiver)?;
-    let owner = native_source_type(
-        builder.constructors(),
-        builder.nominals(),
-        builder.enums(),
-        &builder.unions,
+    if !selects_stored_shape(
+        module,
+        builder,
         &receiver,
-        &builder.intrinsics,
-        "",
-    )?;
-    if !selects_generated_member(module, &owner, identity, member, target.trait_arguments.as_deref())? {
+        identity,
+        member,
+        target.trait_arguments.as_deref(),
+    )? {
         return Ok(false);
     }
     if !arguments.is_empty() || !target.type_args.is_empty() {
@@ -59,6 +57,31 @@ pub(super) fn lower_stored_shape(
     let destination = call_destination(builder, destination, output.clone(), span)?;
     emit_shape(module, builder, &receiver, destination, output, span)?;
     Ok(true)
+}
+
+/// Structural containers select the standard Walk slot even when no value layout has been requested.
+/// A nominal receiver still needs dispatch to distinguish generated metadata from an authored body.
+fn selects_stored_shape(
+    module: &BodyIrModule,
+    builder: &Builder,
+    receiver: &IncanType,
+    identity: &CanonicalSymbolId,
+    member: &str,
+    slot_arguments: Option<&[IncanType]>,
+) -> Result<bool, String> {
+    if composite(receiver).is_some() {
+        return Ok(primitive_reflection_identity(identity));
+    }
+    let owner = native_source_type(
+        builder.constructors(),
+        builder.nominals(),
+        builder.enums(),
+        &builder.unions,
+        receiver,
+        &builder.intrinsics,
+        "",
+    )?;
+    selects_generated_member(module, &owner, identity, member, slot_arguments)
 }
 
 /// Find the exact primitive carrier, which checking retains even if the caller uses a facade or an alias.
