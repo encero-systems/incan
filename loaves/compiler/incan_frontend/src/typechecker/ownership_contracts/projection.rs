@@ -18,6 +18,7 @@ mod call_evaluation;
 mod calls;
 mod locals;
 mod operations;
+mod storage_ends;
 mod transfers;
 pub(crate) use calls::{CheckedInputInvocation, CheckedInputSource};
 
@@ -27,6 +28,8 @@ pub(crate) struct CheckedInputBody<'a> {
     owner: CanonicalSymbolId,
     pub(super) facts: &'a TypeCheckInfo,
     pub(super) graph: &'a flow::Graph,
+    /// Checked storage-end candidates indexed by original source coordinates.
+    storage_ends: storage_ends::StorageEnds<'a>,
     snapshot_captures: &'a BTreeSet<flow::LoanId>,
     /// Reads whose owner remains visible through a local alias after the read.
     aliased_reads: BTreeSet<HirSourceSpan>,
@@ -722,6 +725,7 @@ impl TypeCheckInfo {
             owner: owner.clone(),
             facts: self,
             graph,
+            storage_ends: storage_ends::StorageEnds::new(graph, analysis),
             snapshot_captures: &analysis.snapshot_captures,
             aliased_reads: aliased_reads(graph, analysis),
             handed_over: analysis
