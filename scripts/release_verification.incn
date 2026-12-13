@@ -5,8 +5,34 @@ from std.json import JsonValue
 from reference_cache import CensusInputs
 from release_helpers import command_text, manifest_string, read_json
 from release_run import ReleasePaths
-from release_support import digest, verification_toolchain
+from release_support import ReleaseOptions, digest, verification_toolchain
 from check_support import io_result
+
+
+pub def packed_build_scratch(
+    paths: ReleasePaths, options: ReleaseOptions, verifier_bakery: Option[str],
+) -> list[Path]:
+    """
+    Select packed build products whose last reader has finished. Fixed point still uses the qualified source,
+    compiler views, build home, and published helper. Installed verification may use the build Bakery, so the build
+    home stays whenever the verifier selects it or an override.
+    """
+    if options.keep_trees or options.verified_bundle != "":
+        return []
+    lsp_target = paths.source.joinpath("loaves/toolchain/incan-lsp/target")
+    if options.prove_fixed_point:
+        return [lsp_target, paths.lane.joinpath("support-build")]
+    mut scratch = [
+        lsp_target,
+        paths.lane,
+        paths.source.joinpath("workspaces/oven/target"),
+        paths.source.joinpath("workspaces/contracts/target"),
+        paths.source.joinpath("loaves/toolchain/incan-rustc-driver/target"),
+        paths.source.joinpath("loaves/compiler/incan_native_runtime/target"),
+    ]
+    if verifier_bakery is None or verifier_bakery == Some(paths.output.joinpath("verification-home/bakery").0):
+        scratch.append(paths.home)
+    return scratch
 
 
 pub def verified_installation(
