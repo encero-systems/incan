@@ -1,7 +1,8 @@
-"""Compiled provider entrypoint for Incan environment, I/O, filesystem, locking, and temporary-file support."""
+"""Compiled provider entrypoint for Incan environment, process, I/O, filesystem, locking, and temporary files."""
 
 import environ
 import io
+import process
 import tempfile
 import fs.file
 import fs.glob
