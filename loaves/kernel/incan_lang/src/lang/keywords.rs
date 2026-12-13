@@ -22,6 +22,9 @@
 
 use super::registry::{Example, RFC, RfcId, Since, Stability, same_spelling};
 
+/// Contextual source-root prefix before a separator at the head of an Incan import path.
+pub const LOAF_IMPORT_ROOT: &str = "loaf";
+
 /// Stable identifier for every reserved keyword.
 ///
 /// ## Notes

@@ -178,6 +178,17 @@ fn test_format_import_bare_short_unchanged() -> Result<(), FormatError> {
     Ok(())
 }
 
+/// Format root-qualified imports with dots and preserve a bare `loaf` module or qualified decorator name.
+#[test]
+fn test_format_loaf_import_root() -> Result<(), FormatError> {
+    let source = "from loaf::config import setting\nimport loaf\n\n\n@loaf.decorator\ndef main() -> None:\n    pass\n";
+    let expected = source.replace("loaf::config", "loaf.config");
+    let formatted = format_source_with_config(source, FormatConfig::new())?;
+    assert_eq!(formatted, expected);
+    assert_eq!(format_source_with_config(&formatted, FormatConfig::new())?, expected);
+    Ok(())
+}
+
 /// A long multi-item import that exceeds the line length should be wrapped.
 #[test]
 fn test_format_import_long_wraps_to_parens() -> Result<(), FormatError> {

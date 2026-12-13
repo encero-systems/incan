@@ -105,6 +105,10 @@ fn loaf_imports_complete_and_hover_from_the_engine_index() -> Result<(), Box<dyn
     assert!(hover.is_some_and(|markdown| markdown.contains("def shout")));
     let module = loaves::import_module_hover(&ast, 6, &index).unwrap_or_default();
     assert!(module.contains("`stdlib_text` 1.0.0"), "{module}");
+    let source = "from loaf.std.text import shout\n";
+    let tokens = incan_syntax::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let ast = incan_syntax::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    assert!(loaves::import_module_hover(&ast, 16, &index).is_none());
     Ok(())
 }
 

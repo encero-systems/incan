@@ -859,7 +859,7 @@ pub fn module_key_index(modules: &[ParsedModule]) -> HashMap<String, usize> {
 /// Public signatures in a directly imported module may reference types from that module's own imports, so the
 /// typechecker needs the transitive source-module dependency closure rather than just the immediate import list. This
 /// helper preserves stable module ordering by returning dependencies in collected-module index order. Bare sibling
-/// paths and absolute `crate.*` paths are both local source-module edges and must contribute to the same closure.
+/// paths and absolute `loaf.*` paths are both local source-module edges and must contribute to the same closure.
 ///
 /// A standard package (`own_standard_package`) also reaches its own modules through their `std.*` spelling. Use this
 /// inside per-module loops to avoid rebuilding the module key map on every iteration.
@@ -918,7 +918,7 @@ fn reachable_imports<I: Iterator<Item = usize>>(
         .collect()
 }
 
-/// Collect immediate local source dependencies for one collected module from bare and absolute `crate.*` imports.
+/// Collect immediate local source dependencies for one collected module from bare and absolute `loaf.*` imports.
 /// The owning closure walk supplies the same collected-module index and filters its own back edges.
 fn direct_local_dep_indexes(
     modules: &[ParsedModule],

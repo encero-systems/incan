@@ -5,7 +5,7 @@ impl<'a> Parser<'a> {
         let mut decorators = Vec::new();
         while self.match_punct(PunctuationId::At) {
             let start = self.tokens[self.pos - 1].span.start;
-            let path = self.import_path()?;
+            let path = self.module_path(false)?;
             let name = path
                 .segments
                 .last()

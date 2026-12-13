@@ -482,17 +482,13 @@ impl<'a> Parser<'a> {
     fn activate_soft_keywords_for_declaration(&mut self, decl: &Declaration) {
         if let Declaration::Import(import) = decl {
             match &import.kind {
-                ImportKind::Module(path) => {
+                ImportKind::Module(path) | ImportKind::From { module: path, .. }
+                    if !path.is_absolute && path.parent_levels == 0 =>
+                {
                     for kw in incan_lang::lang::stdlib::soft_keywords_for_import(&path.segments) {
                         self.active_soft_keywords.insert(kw);
                     }
                     self.activate_imported_keywords_for_import_path(&path.segments);
-                }
-                ImportKind::From { module, .. } => {
-                    for kw in incan_lang::lang::stdlib::soft_keywords_for_import(&module.segments) {
-                        self.active_soft_keywords.insert(kw);
-                    }
-                    self.activate_imported_keywords_for_import_path(&module.segments);
                 }
                 ImportKind::PubLibrary { library, path } => {
                     let segments: Vec<String> = std::iter::once(library.clone()).chain(path.iter().cloned()).collect();
