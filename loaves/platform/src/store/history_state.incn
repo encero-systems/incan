@@ -33,6 +33,7 @@ pub model ViewHistory:
     pub head: int
     pub policy: HistoryPolicy
     pub previous: list[HistoricalRevision] = []
+    pub published_at: int = 0
 
 
 pub def history_clock(root: Path, checkpoint: bool = false) -> Result[int, StoreError]:
@@ -107,6 +108,7 @@ pub def with_commits(
                 revision=state.head, generation=generation, digest=digest, replaced_at=replaced_at,
             ))
         state.head = generation + 1
+        state.published_at = now
         state.previous = available(state, now)
         histories[name] = state
     for name in known.keys():
@@ -114,6 +116,7 @@ pub def with_commits(
             let previous: Borrowed[ViewHistory] = known[name]
             histories[name] = ViewHistory(
                 head=previous.head, policy=previous.policy, previous=available(previous, now),
+                published_at=previous.published_at,
             )
     return Ok(histories)
 
@@ -126,7 +129,11 @@ pub def history_lines(known: Borrowed[dict[str, ViewHistory]]) -> list[str]:
         age = match state.policy.expire_after:
             Some(duration) => str(duration.total_nanoseconds())
             None => "-"
-        lines.append(f"history {name} {state.head} {state.policy.keep_last} {age}")
+        stamp = state.published_at
+        published_seconds = stamp // NANOS_PER_SECOND
+        published_fraction = stamp % NANOS_PER_SECOND
+        cutoff = f"{published_seconds} {published_fraction}"
+        lines.append(f"history {name} {state.head} {state.policy.keep_last} {age} {cutoff}")
         for item in state.previous:
             seconds = item.replaced_at // NANOS_PER_SECOND
             fraction = item.replaced_at % NANOS_PER_SECOND
@@ -138,7 +145,7 @@ pub def add_history_line(
     mut known: dict[str, ViewHistory], fields: list[str], manifest: int,
 ) -> Result[None, StoreError]:
     """Decode one managed manifest entry, refusing unordered or incomplete history."""
-    if len(fields) == 5 and fields[0] == "history":
+    if len(fields) in [5, 7] and fields[0] == "history":
         name = fields[1]
         check_view_key(name)?
         head = history_number(fields[2])?
@@ -148,7 +155,12 @@ pub def add_history_line(
         age = match fields[4] == "-":
             true => None
             false => Some(Duration.nanoseconds(history_number(fields[4])?))
-        known[name] = ViewHistory(head=head, policy=HistoryPolicy(expire_after=age, keep_last=count))
+        published = match len(fields) == 7:
+            true => history_stamp(fields[5], fields[6])?
+            false => 0
+        known[name] = ViewHistory(
+            head=head, policy=HistoryPolicy(expire_after=age, keep_last=count), published_at=published,
+        )
     elif len(fields) == 7 and fields[0] in ["revision", "revision-age"] and fields[1] in known:
         name = fields[1]
         revision = history_number(fields[2])?

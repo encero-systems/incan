@@ -12,8 +12,9 @@ from std.primitives.crumb.typed_schema import RowCompatibility, describe_field
 from std.primitives.crumb.types import ContainerKind, ScalarKind, TypeNode
 from std.primitives.reflection import FieldInfo, Reconstruct, ShapeInfo
 from std.primitives.views import MappedView
+from crate.retention import ExpiryHorizon
 from crate.sequences import (
-    live, next_live, operation_failure, payload_bytes, record_error, record_identity, store_error,
+    live, next_visible, operation_failure, payload_bytes, record_error, record_identity, store_error,
 )
 
 
@@ -112,10 +113,10 @@ pub model ScalarSelector:
 
 
 pub def scan_scalar[P with Reconstruct](
-    selection: StoreSnapshot, prefix: str, selector: ScalarSelector,
+    selection: StoreSnapshot, prefix: str, selector: ScalarSelector, horizon: ExpiryHorizon,
 ) -> RecordSet[ProjectedScalar[P], ScalarScan[P]]:
     """Acquire an independently retained traversal whose projected values own their field data."""
-    scan: ScalarScan[P] = ScalarScan.open(selection, prefix, selector)
+    scan: ScalarScan[P] = ScalarScan.open(selection, prefix, selector, horizon)
     return RecordSet.from_source(scan, SourceCapabilities(replayable=true, order="record-id"))
 
 
@@ -125,26 +126,30 @@ pub class ScalarScan[P with Reconstruct] with RecordSource[ProjectedScalar[P]]:
     selection: StoreSnapshot
     prefix: str
     selector: ScalarSelector
+    horizon: ExpiryHorizon
     cursor: IndexCursor
     pending: Option[Entry] = None
     ordinal: int = 0
+    examined: int = 0
 
     @staticmethod
-    pub def open(selection: StoreSnapshot, prefix: str, selector: ScalarSelector) -> Self:
+    pub def open(selection: StoreSnapshot, prefix: str, selector: ScalarSelector, horizon: ExpiryHorizon) -> Self:
         """Retain the selected layout and position the first demand without reading rows."""
         return ScalarScan(
-            selection=selection, prefix=prefix, selector=selector,
+            selection=selection, prefix=prefix, selector=selector, horizon=horizon,
             cursor=IndexCursor.open(selection.root, selection.index, prefix),
         )
 
     def replay(self) -> Result[Self, DataError]:
         """Restart traversal at the same immutable selection."""
-        return Ok(ScalarScan.open(self.selection, self.prefix, self.selector))
+        return Ok(ScalarScan.open(self.selection, self.prefix, self.selector, self.horizon))
 
     def pull(mut self, remaining: int) -> Result[SourceStep[ProjectedScalar[P]], DataError]:
         """Check the encoded row's cost before restoring its selected field."""
         if self.pending is None:
-            self.pending = next_live(self.cursor)?
+            found, examined = next_visible(self.cursor, self.selection, self.horizon)?
+            self.pending = found
+            self.examined = examined
         match self.pending:
             None => return Ok(SourceStep(status=SourceStatus.End))
             Some(entry) =>
@@ -154,7 +159,7 @@ pub class ScalarScan[P with Reconstruct] with RecordSource[ProjectedScalar[P]]:
                 self.ordinal += 1
                 projected = self.project(entry)?
                 self.pending = None
-                return Ok(SourceStep(status=SourceStatus.Item, value=Some(projected), bytes=size, examined=1))
+                return Ok(SourceStep(status=SourceStatus.Item, value=Some(projected), bytes=size, examined=self.examined))
 
     def project(self, entry: Entry) -> Result[ProjectedScalar[P], DataError]:
         """Read one authenticated frame without constructing the model that holds the selected field."""

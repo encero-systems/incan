@@ -5,6 +5,7 @@ from std.data import BatchLimits, DataError, SourceStatus
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from crate.projections import BinarySelector, ProjectedBytes
+from crate.retention import ExpiryHorizon
 from crate.sequences import BinaryScan
 
 const CANDIDATE_BYTES: int = 4
@@ -19,7 +20,7 @@ pub class BinaryIndex:
 
     @staticmethod
     pub def build(
-        selection: StoreSnapshot, prefix: str, selector: BinarySelector, limits: BatchLimits,
+        selection: StoreSnapshot, prefix: str, selector: BinarySelector, limits: BatchLimits, horizon: ExpiryHorizon,
     ) -> Result[BinaryIndex, DataError]:
         """
         1. Admit only complete projected rows within the caller's record and byte limits.
@@ -27,7 +28,7 @@ pub class BinaryIndex:
         """
         if limits.records <= 0 or limits.bytes <= 0:
             return Err(DataError.Limit(limits))
-        mut source = BinaryScan.open(selection, prefix, selector)
+        mut source = BinaryScan.open(selection, prefix, selector, horizon)
         mut index = BinaryIndex(selection=selection, selector=selector)
         mut remaining = limits.bytes.clone()
 

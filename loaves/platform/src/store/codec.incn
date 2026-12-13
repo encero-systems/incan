@@ -121,6 +121,12 @@ pub def binding_revision(key: str, location: Location) -> str:
     return hexlify(sha256.digest(("incan.store.shared-revision/1:" + hexlify(location.digest) + key).encode("utf-8")))
 
 
+pub def tombstone_revision(key: str) -> Result[str, StoreError]:
+    """Identify a tombstone before writing its exact canonical key frame."""
+    prefix = frame_prefix(key.encode("utf-8"))?
+    return Ok(hexlify(sha256.digest(prefix)))
+
+
 pub def matches_value_frame(write: Borrowed[Write], location: Location) -> Result[bool, StoreError]:
     """Whether a staged value supplies the exact full key and bytes authenticated in this live index location."""
     if location.tombstone or location.is_shared() or write.shared or write.kind != KIND_VALUE:

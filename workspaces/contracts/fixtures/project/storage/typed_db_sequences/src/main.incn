@@ -109,6 +109,7 @@ def assert_record_expiry() -> Result[None, str]:
     mut pending = view.begin().map_err(describe_db)?
     first = pending.insert(family, Page(name="default", number=1)).map_err(describe_db)?
     later = pending.insert(family, Page(name="override", number=2), Some(Duration.days(1))).map_err(describe_db)?
+    _ = pending.insert(family, Page(name="other", number=3), Some(Duration.days(1))).map_err(describe_db)?
     receipt = pending.commit().map_err(describe_db)?
     initial = receipt.snapshot()
     policy = initial.retention(family).map_err(describe_db)?
@@ -117,22 +118,33 @@ def assert_record_expiry() -> Result[None, str]:
         None => return Err("the declared expiry bound was lost")
     table = view.table(family).map_err(describe_db)?
     mut changes = table.snapshot_then_changes().map_err((error) => error.message())?
-    for _ in range(2):
-        item = changes.poll().map_err((error) => error.message())?
-        assert item.status == SourceStatus.Item
+    head = match changes.poll().map_err((error) => error.message())?.value:
+        Some(event) => event
+        None => return Err("the initial live records were not delivered")
+    assert_live_insertion(head.change, first.identity())?
+    assert not head.ends_transaction
+    mut resumed = table.changes(head.position)
+    match resumed.poll().map_err((error) => error.message())?.value:
+        Some(event) =>
+            assert_live_insertion(event.change, first.identity())?
+            assert event.ends_transaction
+        None => return Err("initial continuation lost a live record")
+    _ = changes.poll().map_err((error) => error.message())?
+    assert changes.poll().map_err((error) => error.message())?.status == SourceStatus.Waiting
     # Even a transaction with no explicit row writes advances due entries.
     mut maintenance = view.begin().map_err(describe_db)?
     _ = maintenance.commit().map_err(describe_db)?
     selected = view.snapshot().map_err(describe_db)?
-    match selected.get(family, first).map_err(describe_db)?:
-        db.RecordState.Deleted(tombstone) => assert tombstone.expired
+    published = match selected.get(family, first).map_err(describe_db)?:
+        db.RecordState.Deleted(tombstone) => tombstone
         _ => return Err("a due record has no expiry tombstone")
+    assert published.expired
     match selected.get(family, later).map_err(describe_db)?:
         db.RecordState.Present(version) => assert version.value.number == 2
         _ => return Err("per-write retention did not override the family default")
     match initial.get(family, first).map_err(describe_db)?:
-        db.RecordState.Present(version) => assert version.value.number == 1
-        _ => return Err("expiry rewrote a retained revision")
+        db.RecordState.Deleted(tombstone) => assert tombstone.expired and tombstone.revision == published.revision
+        _ => return Err("the original read and the published expiry selected different states")
     match changes.poll().map_err((error) => error.message())?.value:
         Some(event) =>
             assert event.expired and event.ends_transaction
@@ -140,6 +152,15 @@ def assert_record_expiry() -> Result[None, str]:
                 Change.Deleted(key, Some(previous)) => assert key == first.identity() and previous.number == 1
                 _ => return Err("expiry did not deliver the deleted record")
         None => return Err("expiry did not deliver a change")
+    return Ok(None)
+
+
+def assert_live_insertion(change: Change[str, Page], due: str) -> Result[None, str]:
+    """Keep already-due rows out of both initial and resumed snapshots."""
+    match change:
+        Change.Inserted(key, value) =>
+            assert key != due and value.number in [2, 3]
+        _ => return Err("the initial live record was not an insertion")
     return Ok(None)
 
 

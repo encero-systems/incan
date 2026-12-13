@@ -1,11 +1,13 @@
 """Schedule record expiry in the selected view and publish expiry tombstones with ordinary writes."""
 
+from rust::std::cell import RefCell
 from rust::std::rc import Rc
 from pub::incan_platform.store import EXPECT_ANY, Lookup, Snapshot as StoreSnapshot, lookup, owned
 from pub::incan_platform.store.codec import KIND_REMOVE, KIND_TOMBSTONE, KIND_VALUE, Write
 from pub::incan_platform.store.files import StoreError, decode_text
 from pub::incan_platform.store.history_state import history_clock
 from pub::incan_platform.store.index import IndexCursor
+from pub::incan_platform.store.path import StorePath
 from std.datetime.runtime import Duration
 from crate.errors import DbError, DbFailure, failure, store_error
 
@@ -29,6 +31,57 @@ pub model RetentionWrite:
 
     pub family: str
     pub expire_after: Option[Duration]
+
+
+pub model ExpiryHorizon:
+    """The elapsed age selected along with a read scope and shared by its projections."""
+
+    age: int
+    durable: Rc[RefCell[bool]]
+
+    @staticmethod
+    pub def capture(root: StorePath) -> Result[ExpiryHorizon, DbError]:
+        """Bind one clock reading to every operation on a current selection."""
+        return Ok(ExpiryHorizon.at(retention_age(root)?))
+
+    @staticmethod
+    pub def at(age: int, ordered: bool = false) -> ExpiryHorizon:
+        """Bind a supplied age, including a durable age from a historical publication."""
+        return ExpiryHorizon(age=age, durable=Rc.new(RefCell.new(ordered)))
+
+    pub def cutoff(self) -> int:
+        """Return the exact elapsed age selected by this read."""
+        return self.age
+
+    @staticmethod
+    pub def restore(cutoff: str) -> Result[ExpiryHorizon, DbError]:
+        """Restore the durably captured age carried by an initial stream position."""
+        return Ok(ExpiryHorizon.at(number(cutoff, "stream expiry cutoff")?, ordered=true))
+
+    pub def due(self, selected: StoreSnapshot, binding: str) -> Result[bool, DbError]:
+        """Hide a due value even while its tombstone awaits the bounded publication queue."""
+        if let Some(deadline) = text_at(selected, scheduled_key(binding))?:
+            stamp, recorded = parse_deadline(deadline)?
+            if recorded != binding:
+                return Err(failure(DbFailure.Corruption, "record expiry", binding))
+            if stamp <= self.age:
+                return self.confirm(selected.root)
+        return Ok(false)
+
+    pub def confirm(self, root: StorePath) -> Result[bool, DbError]:
+        """Keep a reported expiry final if the next acquisition follows a host reboot."""
+        if self.durable.replace(true):
+            return Ok(true)
+        match history_clock(root, checkpoint=true):
+            Ok(_) => return Ok(true)
+            Err(error) =>
+                _ = self.durable.replace(false)
+                return Err(store_error("record expiry", error))
+
+
+pub def retention_age(root: StorePath) -> Result[int, DbError]:
+    """Read the database's elapsed clock in the database error channel."""
+    return history_clock(root).map_err((error) => store_error("record retention", error))
 
 
 pub def policy_key(family: str) -> str:
@@ -60,6 +113,7 @@ pub def expired(selected: StoreSnapshot, binding: str) -> Result[bool, StoreErro
 
 pub def maintain(
     selected: StoreSnapshot, pending: Borrowed[dict[str, Rc[Write]]], ages: Borrowed[dict[str, RetentionWrite]],
+    now: int,
 ) -> Result[list[Rc[Write]], DbError]:
     """
     Prepare all retention metadata in the same commit as the new row bindings.
@@ -67,7 +121,6 @@ pub def maintain(
     1. Read the bounded oldest-deadline prefix and expire due rows not replaced by this transaction.
     2. Remove obsolete schedules and install one deadline for each finite new revision.
     """
-    now = history_clock(selected.root).map_err((error) => store_error("record retention", error))?
     mut writes: list[Rc[Write]] = []
     # 1. A direct replacement or deletion wins over its old deadline in the same publication.
     examined = due_writes(selected, pending, DEADLINES, now, EXPIRY_STEPS, writes)?
@@ -77,7 +130,9 @@ pub def maintain(
     for binding in sorted([key for key in ages.keys()]):
         updated = ages[binding]
         if let Some(previous) = text_at(selected, scheduled_key(binding))?:
-            _ = parse_deadline(previous)?
+            _, recorded = parse_deadline(previous)?
+            if recorded != binding:
+                return Err(failure(DbFailure.Corruption, "record expiry", binding))
             writes.append(change(previous, KIND_REMOVE, b""))
             writes.append(change(scheduled_key(binding), KIND_REMOVE, b""))
         if expired(selected, binding).map_err((error) => store_error("record retention", error))?:

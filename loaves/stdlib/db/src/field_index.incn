@@ -13,6 +13,7 @@ from std.encoding.hex import unhexlify
 from std.primitives.views import MappedFile, MappedView
 from crate.errors import DbError, DbFailure, codec_error, failure, store_error
 from crate.projections import BinarySelector
+from crate.retention import ExpiryHorizon
 
 const PROFILE: str = "incan.db.binary-field-index/1"
 const MAX_INDEXES: int = 16
@@ -49,13 +50,16 @@ pub class FieldIndex:
 
     selection: StoreSnapshot
     definition: BinaryIndexDefinition
+    horizon: ExpiryHorizon
 
     @staticmethod
-    pub def open(selection: StoreSnapshot, family: str, name: str) -> Result[FieldIndex, DbError]:
+    pub def open(
+        selection: StoreSnapshot, family: str, name: str, horizon: ExpiryHorizon,
+    ) -> Result[FieldIndex, DbError]:
         """Open a named index only when its complete definition is published in this selection."""
         key = definitions(family) + label(name)
         definition = load_definition(selection, family, key)?
-        return Ok(FieldIndex(selection=selection, definition=definition))
+        return Ok(FieldIndex(selection=selection, definition=definition, horizon=horizon))
 
     pub def profile(self) -> str:
         """Return the version that specifies typed byte equality and unsigned lexicographic order."""
@@ -77,6 +81,8 @@ pub class FieldIndex:
                 None => return Ok(result)
                 Some(entry) =>
                     binding = entry.key[len(prefix):]
+                    if self.horizon.due(self.selection, binding)?:
+                        continue
                     row = selected_row(self.selection, binding, remaining)?
                     remaining -= row.len()
                     projected = projected_value(self.definition, row)?
@@ -95,16 +101,19 @@ pub class FieldIndex:
         mut cursor = IndexCursor.seek(self.selection.root, self.selection.index, prefix, start)
         mut result: list[str] = []
         mut remaining = limits.bytes.clone()
+        mut examined = 0
         while let Some(entry) = next_entry(cursor)?:
             if entry.key >= stop:
                 break
-            if len(result) == limits.records or len(entry.key) > remaining:
+            if examined == limits.records or len(entry.key) > remaining:
                 return Err(failure(DbFailure.Resource, "index range", self.definition.name))
             parts = entry.key[len(prefix):].split("!")
             if len(parts) != 2:
                 return Err(failure(DbFailure.Corruption, "index range", entry.key))
-            result.append(identity(self.definition.family, parts[1])?)
+            examined += 1
             remaining -= len(entry.key)
+            if not self.horizon.due(self.selection, parts[1])?:
+                result.append(identity(self.definition.family, parts[1])?)
         return Ok(result)
 
 

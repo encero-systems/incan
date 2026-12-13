@@ -51,6 +51,7 @@ def main() -> Result[None, str]:
     if argv[1] == "write":
         write_rows(database)?
         verify_index_at_expiry()?
+        verify_expiry_backlog()?
     elif argv[1] == "missing":
         refuse_missing_payload(database)?
     else:
@@ -123,13 +124,62 @@ def verify_index_at_expiry() -> Result[None, str]:
         family, example(b"due", b"none"), expire_after=Some(Duration.seconds(0)),
     ).map_err(db_error)?
     limits = BatchLimits(records=1, bytes=32768)
+    idle = database.read().acquire().map_err(db_error)?
+    mut due = ""
+    match idle.get(family, record).map_err(db_error)?:
+        db.RecordState.Deleted(tombstone) =>
+            assert tombstone.expired
+            due = tombstone.revision
+        _ => return Err("the idle database exposed a due row")
+    match idle.observe(family, record).map_err(db_error)?:
+        db.ReadTrace.Deleted(revision) => assert revision == due
+        _ => return Err("the due row was not observed as deleted")
+    assert idle.project_bytes(family, record, "key").map_err(db_error)? is None
     receipt = writer.create_bytes_index(family, "with expiry", "key", limits).map_err(db_error)?
     selected = receipt.snapshot()
     match selected.get(family, record).map_err(db_error)?:
-        db.RecordState.Deleted(tombstone) => assert tombstone.expired
+        db.RecordState.Deleted(tombstone) =>
+            assert tombstone.expired
+            assert tombstone.revision == due
         _ => return Err("a due row was not expired during index creation")
     index = selected.field_index(family, "with expiry").map_err(db_error)?
     assert index.find(b"due", limits).map_err(db_error)? == []
+    return Ok(None)
+
+
+def verify_expiry_backlog() -> Result[None, str]:
+    """Keep more than the 32-key publication allowance invisible through two read selections."""
+    database = db.memory()
+    store = database.acquire().map_err(db_error)?
+    family = store.family[Function]("functions").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    limits = BatchLimits(records=64, bytes=131072)
+    _ = writer.create_bytes_index(family, "all keys", "key", limits).map_err(db_error)?
+    mut transaction = database.transaction().acquire().map_err(db_error)?
+    mut expired: list[db.RecordId[Function]] = []
+    for _slot in range(34):
+        record = transaction.insert(
+            family, example(b"backlog", b"none"), expire_after=Some(Duration.seconds(0)),
+        ).map_err(db_error)?
+        expired.append(record)
+    _ = transaction.commit().map_err(db_error)?
+    assert_due_rows(database.read().acquire().map_err(db_error)?, family, expired, limits)?
+    _ = writer.insert(family, example(b"unrelated", b"present")).map_err(db_error)?
+    return assert_due_rows(database.read().acquire().map_err(db_error)?, family, expired, limits)
+
+
+def assert_due_rows(
+    selected: db.Snapshot, family: db.Family[Function], expired: list[db.RecordId[Function]], limits: BatchLimits,
+) -> Result[None, str]:
+    """Point, projection and maintained index reads agree while some expiries are still unpublished."""
+    for record in expired:
+        match selected.get(family, record).map_err(db_error)?:
+            db.RecordState.Deleted(tombstone) => assert tombstone.expired
+            _ => return Err("an expiry in the backlog remained visible")
+    index = selected.field_index(family, "all keys").map_err(db_error)?
+    assert index.find(b"backlog", limits).map_err(db_error)? == []
+    assert index.between(b"backlog", b"backlog\x01", limits).map_err(db_error)? == []
     return Ok(None)
 
 

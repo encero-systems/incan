@@ -173,7 +173,7 @@ The methods below use `T with (Reconstruct, Walk)`.
 
 `RecordRetention(expire_after: Option[Duration] = None)` defaults to unlimited retention. A successful write assigns its override or the selected family default to the new revision. The deadline uses the same elapsed clock as history. A policy change applies to subsequent writes. A later write replaces the record's previous schedule. Ages must be below 1,000,000,000 seconds and the elapsed nanosecond deadline must fit in an `int`.
 
-Each commit processes up to 32 earliest scheduled deadlines. A due row receives a tombstone in the same commit unless that transaction replaces or deletes the row. The `expired` field is true on its `Tombstone` and the resulting `ChangeEvent`. Retained snapshots still read the earlier revision. An idle database or a backlog may leave a due row visible until a later write publishes its expiry.
+Each commit examines up to 32 of the earliest scheduled deadlines and publishes tombstones for due rows unless it replaces or deletes those rows. A read scope captures an elapsed-time cutoff with its snapshot. A row due at that cutoff reads as `RecordState.Deleted` with `expired=true` and is omitted from projections and index results. Readers that acquired the row before its deadline retain their selection. The published tombstone has the same revision identity, and publication delivers the corresponding expiry `ChangeEvent`.
 
 ## Typed referents
 
