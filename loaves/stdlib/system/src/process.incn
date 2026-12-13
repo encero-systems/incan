@@ -1,0 +1,48 @@
+"""Start an executable directly and capture its terminal result and output."""
+
+from rust::std::process import Command, Stdio
+from std.fs import Path
+from std.io import IoError
+from std.runtime import CapabilityDenied, host
+
+
+pub model ProcessOutput:
+    """The terminal status and captured bytes of one directly launched process."""
+
+    pub success: bool
+    pub code: Option[int]
+    pub stdout: bytes
+    pub stderr: bytes
+
+
+pub def run(executable: Path, arguments: list[str] = []) -> Result[ProcessOutput, Union[IoError, CapabilityDenied]]:
+    """
+    Resolve an executable path and run it with the supplied argument vector and closed standard input.
+
+    Relative paths are resolved against the working directory. Failure to resolve the path or start the process
+    returns `IoError`. Refusal returns `CapabilityDenied` before the process is started.
+    """
+    selected = executable.resolve().map_err(_process_io_error)?
+    return _run_at(selected.0, arguments)
+
+
+@provider_operation(host.process.spawn)
+def _run_at(executable: str, arguments: list[str]) -> Result[ProcessOutput, Union[IoError, CapabilityDenied]]:
+    """Check the physical executable that the native launcher will use."""
+    mut command = Command.new(executable)
+    command.stdin(Stdio.null())
+    for argument in arguments:
+        command.arg(argument)
+    match command.output():
+        Ok(output) =>
+            code = output.status.code().map((value) => int(value))
+            return Ok(
+                ProcessOutput(success=output.status.success(), code=code, stdout=output.stdout, stderr=output.stderr),
+            )
+        Err(error) =>
+            return Err(IoError(kind="process", operation="run", path=Some(executable), detail=str(error)))
+
+
+def _process_io_error(error: IoError) -> Union[IoError, CapabilityDenied]:
+    """Preserve path resolution errors alongside typed launch refusals."""
+    return error
