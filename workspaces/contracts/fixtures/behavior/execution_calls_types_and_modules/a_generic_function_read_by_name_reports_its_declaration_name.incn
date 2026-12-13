@@ -1,0 +1,16 @@
+# behavior: `__name__` of a generic function read by name, with no instantiation, reports its declaration name, as a plain function's does (#1033; RFC 107)
+# expect-stdout:
+#   identity
+#   plain
+
+def identity[T](value: T) -> T:
+    return value
+
+
+def plain(value: int) -> int:
+    return value
+
+
+def main() -> None:
+    println(identity.__name__)
+    println(plain.__name__)
