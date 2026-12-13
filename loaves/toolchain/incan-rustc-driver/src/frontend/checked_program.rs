@@ -859,7 +859,7 @@ mod tests {
         modules[4].loaf_callables = callables;
         let mut program = CheckedProgram {
             signature_documentation: None,
-            native_documentation: BTreeMap::new(),
+            native_documentation: Default::default(),
             body_evaluations: 0,
             rebound_calls: Default::default(),
             retained_namespaces: vec![
