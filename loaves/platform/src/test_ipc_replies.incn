@@ -1,0 +1,60 @@
+"""
+A watched read takes an answer its peer sent before ending, and still reports a peer that ended without one.
+
+Each peer stops this test's process while it waits for bytes, acts after the wait's poll has run out, and has a
+helper of its own resume the process. On macOS, the poll then returns quiet with the answer already waiting, so the
+read reaches its liveness check exactly as a client that loses the processor between the two does.
+"""
+
+from rust::std::os::fd import OwnedFd
+from rust::std::os::unix::net import UnixStream
+from rust::std::process import Child, Command, Stdio, id
+from rust::std::time import Instant
+from ipc import Connection, padded
+
+
+pub def test_a_read_takes_the_answer_of_a_peer_that_ended_after_a_quiet_poll() -> Result[None, str]:
+    """The answer was written before the peer ended, so the read returns it instead of reporting the peer gone."""
+    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    mut client = Connection.from_stream(receiver)?
+    mut peer = stopping_peer(keeper.try_clone().map_err((error) => str(error))?, f"printf {padded(2)}ok")?
+    client.watch_process(int(peer.id()), "compiler worker")?
+    received = client.receive()
+    _ = peer.wait().map_err((error) => str(error))?
+    assert Connection.from_stream(keeper)?.descriptor() >= 0
+    match received:
+        Ok(answer) => assert answer == b"ok", "the read returned another frame"
+        Err(reason) => return Err(f"the waiting answer was dropped: {reason}")
+    return Ok(None)
+
+
+pub def test_a_read_reports_a_peer_that_ended_without_answering_after_a_quiet_poll() -> Result[None, str]:
+    """With nothing waiting and the socket still open elsewhere, the same wait reports the peer gone at once."""
+    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    mut client = Connection.from_stream(receiver)?
+    mut peer = stopping_peer(keeper.try_clone().map_err((error) => str(error))?, ":")?
+    client.watch_process(int(peer.id()), "compiler worker")?
+    began = Instant.now()
+    received = client.receive()
+    _ = peer.wait().map_err((error) => str(error))?
+    assert Connection.from_stream(keeper)?.descriptor() >= 0
+    match received:
+        Ok(_) => return Err("a peer that ended without answering answered")
+        Err(reason) => assert "compiler worker" in reason and "exited or was replaced" in reason, reason
+    assert began.elapsed().as_secs() < 5, "the read waited past the peer's end"
+    return Ok(None)
+
+
+def stopping_peer(socket: UnixStream, answer: str) -> Result[Child, str]:
+    """
+    Start a peer on `socket` that stops this process during its first poll, runs `answer` once that poll's time is
+    up, and ends. A helper that holds no end of the socket resumes this process after the peer has ended.
+    """
+    test = id()
+    script = (
+        f"sleep 0.05; kill -STOP {test}; sleep 0.4; {answer}; "
+        + f"(sleep 0.2; kill -CONT {test}) </dev/null >/dev/null 2>&1 & exit 0"
+    )
+    mut command = Command.new("/bin/sh")
+    command.args(["-c", script]).stdin(Stdio.null()).stdout(Stdio.from(OwnedFd.from(socket)))
+    return command.spawn().map_err((error) => str(error))
