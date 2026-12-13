@@ -152,7 +152,7 @@ fn field_cell(
 }
 
 /// Decode one typed cell under the shared depth allowance.
-fn cell(
+pub(super) fn cell(
     node: &Node,
     view: &[u8],
     origin: usize,
