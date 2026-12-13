@@ -34,6 +34,7 @@ pub(in crate::frontend) fn checked_source_metadata(
         resident: false,
         receipt: &receipt,
         graph_body_output: None,
+        rust_lookup_capture: None,
         collect_codegraph: true,
         inspection,
         checked_metadata: true,
