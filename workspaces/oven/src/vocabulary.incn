@@ -145,16 +145,15 @@ def registration_unit(unit: UnitDescription, toolchain: Toolchain) -> Result[Reg
 
 def vocabulary_import_module(unit: UnitDescription, entry: str) -> str:
     """Name an entry in the authored source root there, or an external entry in the generated adapter's root."""
-    # The 0.6.0-dev.14 seed's driver resolves `crate` imports only in the source root. While a release still selects
-    # it, the adapter's source root is the project, as `registration_unit` sets it, and names the entry from there.
-    # From dev.16 on, once the dev.15 bundle is the seed, this goes.
+    # A release still selecting the dev.14 driver sets the adapter's source root to the project in `registration_unit`.
+    # Use the project-relative entry for that driver.
     if seed_driver_selected():
         return entry
     relative = entry.replace(".", "/")
     path = Path(unit.project_root).joinpath(relative).0
     if path.startswith(unit.source_root + "/"):
-        return "crate." + path[len(unit.source_root) + 1:].replace("/", ".")
-    return "crate." + entry
+        return "loaf." + path[len(unit.source_root) + 1:].replace("/", ".")
+    return "loaf." + entry
 
 
 def host_registration(described: UnitDescription) -> Result[UnitDescription, str]:
