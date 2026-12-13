@@ -2,6 +2,7 @@
 
 from std.fs import Path
 from compiler_rust_witnesses import RUST_READ_WITNESSES
+from compiler_signature_documentation import SIGNATURE_DOCUMENTATION_FILE
 from pub::internal_models.namespace_order import (
     IMPORT_ORDER_FILE, LIBRARY_OWNER_OUTPUT_SUFFIX, NamespaceOrder, certified_namespace_order, ranked_output_suffix, read_import_closures,
 )
@@ -130,6 +131,7 @@ pub def read_compiled_body_rows(path: Path) -> Result[CompiledBodyRows, str]:
         path.0.endswith(ranked_output_suffix()) or path.0.endswith(LIBRARY_OWNER_OUTPUT_SUFFIX)
     )
     rust_witness_file = path.joinpath(RUST_READ_WITNESSES).0
+    documentation_file = path.joinpath(SIGNATURE_DOCUMENTATION_FILE).0
     member_file = path.joinpath(LOOKUP_FILE).0
     has_members = path.0.endswith(method_lookup_suffix()) and member_file in entries
     project_modules_file = path.joinpath(PROJECT_SOURCE_MODULES_FILE).0
@@ -142,7 +144,7 @@ pub def read_compiled_body_rows(path: Path) -> Result[CompiledBodyRows, str]:
     mut previous_value = ""
     mut previous_fallback = ""
     for entry in entries:
-        if entry == rust_witness_file or (has_order and entry == order_file) or (
+        if entry in [rust_witness_file, documentation_file] or (has_order and entry == order_file) or (
             has_members and entry == member_file
         ):
             continue
