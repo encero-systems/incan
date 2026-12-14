@@ -333,9 +333,10 @@ pub fn bind_read_value(builder: &mut Builder, local: i64, value: Operand, span: 
 pub fn track_rvalue_moves(builder: &mut Builder, value: &RvalueKind) {
     match value {
         RvalueKind::Use(operand) => forget_moved_arguments(builder, std::slice::from_ref(operand)),
-        RvalueKind::Tuple(operands) | RvalueKind::Model(_, operands) | RvalueKind::Enum(_, _, operands) => {
-            forget_moved_arguments(builder, operands)
-        }
+        RvalueKind::Tuple(operands)
+        | RvalueKind::Model(_, operands)
+        | RvalueKind::OpenModel(_, operands)
+        | RvalueKind::Enum(_, _, operands) => forget_moved_arguments(builder, operands),
         _ => {}
     }
 }

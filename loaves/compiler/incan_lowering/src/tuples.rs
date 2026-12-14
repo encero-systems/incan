@@ -91,6 +91,8 @@ pub fn tuple_element(ty: &PlanType, source: &IncanType) -> Result<TupleElement, 
         return Ok(TupleElement::Numeric(kind));
     }
     Ok(match ty {
+        PlanType::Parameter(index, name) => TupleElement::Parameter(*index, name.clone()),
+        PlanType::Applied(path, args) => TupleElement::Applied(path.clone(), args.clone()),
         PlanType::Int => TupleElement::Int,
         PlanType::Float => TupleElement::Float,
         PlanType::Bool => TupleElement::Bool,
@@ -218,6 +220,8 @@ pub fn owned_carrier(ty: &PlanType) -> bool {
     matches!(
         ty,
         PlanType::ValidationError
+            | PlanType::Parameter(..)
+            | PlanType::Applied(..)
             | PlanType::List(..)
             | PlanType::Dict(..)
             | PlanType::Set(_)
@@ -237,6 +241,8 @@ pub fn element_has_owner(element: &TupleElement) -> bool {
         | TupleElement::Model(..)
         | TupleElement::Enum(..)
         | TupleElement::Closure(_)
+        | TupleElement::Parameter(..)
+        | TupleElement::Applied(..)
         | TupleElement::ExclusiveClosure(_) => true,
         TupleElement::Tuple(elements) => elements.iter().any(element_has_owner),
         _ => false,
