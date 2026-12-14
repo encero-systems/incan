@@ -145,7 +145,7 @@ pub model RustBuild:
     # The Incan unit orchestrator supplies its compiler without a reverse module dependency.
     pub incan_compiler: Option[
         Callable[(str, str, list[str], str, list[Tuple[str, str]], list[Tuple[str, str]], list[str], Toolchain, str,
-         ManifestReader, bool, Option[bool], Option[PreparationEvidence]) -> Result[PreparedUnitCompletion, str]]
+         ManifestReader, bool, Option[bool], Option[PreparationEvidence], list[str]) -> Result[PreparedUnitCompletion, str]]
     ] = None
     # A requested Records proof collects successful provider work in this preparation only.
     pub provider_body_work: Option[ProviderBodyWork] = None
@@ -924,3 +924,15 @@ pub def invoke_rustc(
             if not result.exited():
                 return Err(f"rustc interrupted for {unit} ({result.terminal.describe()}):\n{diagnostic}")
             return Err(f"rustc failed for {unit}:\n{diagnostic}")
+
+
+pub def with_own_native(facade: Option[BuiltUnit], native: Option[BuiltUnit]) -> Option[BuiltUnit]:
+    """A hybrid provider's facade, carrying the provider's own Rust facet for the edges that name that crate."""
+    match facade:
+        None => return None
+        Some(unit) =>
+            mut carried = unit.clone()
+            if let Some(own) = native:
+                carried.native_crate = own.crate_name
+                carried.native_artifact = own.artifact
+            return Some(carried)
