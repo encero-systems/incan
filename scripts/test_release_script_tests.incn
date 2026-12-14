@@ -3,6 +3,7 @@
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
+from rust::std::env::consts import OS
 from pub::incan_platform.probes import process_table
 from check_support import io_result, make_directory, read
 from check_test_support import write
@@ -50,6 +51,29 @@ def test_the_script_inventory_refuses_unlisted_and_missing_files() -> Result[Non
     assert "missing inventory entries for test_unlisted.incn" in message, message
     assert "inventory entries name no test file: test_missing.incn" in message, message
     assert not gate.evidence.joinpath(GATE).exists(), "an invalid inventory launched a test"
+    return Ok(None)
+
+
+
+def test_the_gate_names_absent_prerequisites_before_launching_tests() -> Result[None, str]:
+    """Check a shared program and each host column without altering the caller's PATH."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    gate = fixture(temporary.path())?
+    source = "test_fixture.incn"
+    write(gate.root, "scripts/" + source, PASSING)?
+    absent = gate.root.joinpath("missing-tool").0
+    shared = "tool:" + absent
+    host = "file:missing-checkout-fixture"
+    write(gate.root, "scripts/" + INVENTORY, f"{source}\t{shared}\t-\t-\n")?
+    shared_message = refusal(gate.run())
+    assert source in shared_message and shared in shared_message, shared_message
+    columns = match OS:
+        "macos" => [host, "wrong-platform"]
+        _ => ["wrong-platform", host]
+    write(gate.root, "scripts/" + INVENTORY, f"{source}\t-\t{columns[0]}\t{columns[1]}\n")?
+    host_message = refusal(gate.run())
+    assert source in host_message and host in host_message, host_message
+    assert not gate.evidence.joinpath(GATE).exists(), "a missing prerequisite launched a test"
     return Ok(None)
 
 

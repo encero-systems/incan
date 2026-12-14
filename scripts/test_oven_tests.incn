@@ -7,7 +7,9 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from check_support import io_result, json_result, make_directory, read, repository_root, required_int, required_text
+from check_support import (
+    io_result, json_result, make_directory, read, repository_from_working_directory, required_int, required_text,
+)
 from check_test_support import write
 from pub::incan_platform.probes import process_table
 from pub::incan_platform.resident_processes import remove_resident_scratch
@@ -210,7 +212,7 @@ def test_only_the_installed_oven_step_prepares_the_settled_protocol() -> Result[
     remove_worker_projects(planned)?
 
     # The native package build leaves this invocation to installed verification.
-    scripts = repository_root()?.joinpath("scripts")
+    scripts = repository_from_working_directory()?.joinpath("scripts")
     assert "oven_test_library_step" not in read(scripts.joinpath("release.incn"))?
     assert "oven-test-library" not in read(scripts.joinpath("native_build.incn"))?
     return Ok(None)

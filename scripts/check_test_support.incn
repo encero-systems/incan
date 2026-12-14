@@ -4,7 +4,7 @@ from rust::std::env import var
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
-from check_support import filesystem_error, repository_root
+from check_support import filesystem_error, repository_from_working_directory
 
 
 pub model Outcome:
@@ -31,7 +31,7 @@ pub def run_check(script: str, root: Path, arguments: list[str] = []) -> Result[
     """
     # 1. Select the installed toolchain command and the source script.
     executable: str = var("INCAN").unwrap_or("incan")
-    source = repository_root()?.joinpath(f"scripts/{script}.incn")
+    source = repository_from_working_directory()?.joinpath(f"scripts/{script}.incn")
     mut command = Command.new(executable)
     # 2. Select the isolated input tree.
     command.arg("run").arg(source.0).arg("--").arg("--root").arg(root.0)

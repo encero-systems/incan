@@ -5,7 +5,9 @@ from rust::std::process import exit
 from rust::std::string import String as RustString
 from std.fs import Path
 from std.regex import Regex
-from check_support import compile_pattern, filesystem_error, git, read, repository_root, source_lines, write_stderr
+from check_support import (
+    compile_pattern, filesystem_error, git, read, repository_from_working_directory, source_lines, write_stderr,
+)
 from english_spellings import spellings
 
 const USAGE: str = """usage: incan run scripts/check_us_english.incn -- [-h] [--root ROOT] [--allow ALLOW] [--fix]
@@ -28,7 +30,7 @@ options:
 model Options:
     """The repository, exception file, rewrite flag and tracked-file selection."""
 
-    root: Path
+    root: Option[Path] = None
     allow: str = ""
     fix: bool = false
     paths: list[str] = []
@@ -73,7 +75,9 @@ def run() -> Result[int, str]:
     # 1. Select inputs and validate configuration.
     arguments: list[str] = [argument for argument in args()]
     options = command_options(arguments[1:])
-    root = options.root.resolve().map_err(filesystem_error)?
+    root = match options.root:
+        Some(selected) => selected.resolve().map_err(filesystem_error)?
+        None => repository_from_working_directory()?
     mut allow_path = root.joinpath("scripts/check_us_english.allow")
     if options.allow != "":
         allow_path = Path(options.allow)
@@ -128,7 +132,7 @@ def command_options(arguments: list[str]) -> Options:
 
 def parse_options(arguments: list[str]) -> Result[Options, str]:
     """Read --root, --allow, --fix and the optional tracked-file paths."""
-    mut options = Options(root=repository_root()?)
+    mut options = Options()
     mut index = 0
     mut positional = false
     while index < len(arguments):
@@ -145,11 +149,11 @@ def parse_options(arguments: list[str]) -> Result[Options, str]:
             if index >= len(arguments):
                 return Err(f"argument {argument}: expected one argument")
             if argument == "--root":
-                options.root = Path(arguments[index])
+                options.root = Some(Path(arguments[index]))
             else:
                 options.allow = arguments[index]
         elif not positional and argument.startswith("--root="):
-            options.root = Path(argument[len("--root="):])
+            options.root = Some(Path(argument[len("--root="):]))
         elif not positional and argument.startswith("--allow="):
             options.allow = argument[len("--allow="):]
         elif not positional and argument.startswith("-"):
