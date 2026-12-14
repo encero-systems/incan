@@ -584,17 +584,18 @@ fn library_publication(
     publish_native_unions(&mut manifest, published_unions).map_err(|error| error.to_string())?;
     let directory = output.parent().ok_or("library output has no directory")?;
     let closure = closure(&manifest);
-    let loaves = &program.dependencies.loaves;
+    let loaves = std::mem::take(&mut program.dependencies.loaves);
     let graph = program.graph.take();
     let authored_sources = std::mem::take(&mut program.authored_declaration_sources);
     if authored_sources.is_empty() && !program.native_documentation.is_empty() {
         return Err("compiled Loaf declaration positions require Oven's authored source inputs".into());
     }
     let mut checker = incan_frontend::typechecker::TypeChecker::new();
-    checker.set_loaves(Arc::clone(loaves));
+    checker.set_loaves(Arc::clone(&loaves));
     let install = checker.loaf_install_record(&manifest.name, &manifest);
     drop(checker);
     loaves.validate_demands().map_err(|error| error.to_string())?;
+    drop(loaves);
     let position_records = program
         .native_documentation
         .iter()
