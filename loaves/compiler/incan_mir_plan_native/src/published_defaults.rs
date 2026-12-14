@@ -10,8 +10,8 @@ use crate::body::{Callee, FieldMetadata, FieldProjection, ForeignFunction};
 use crate::nominal::{NominalReference, NominalRemap, ProductNominal, UnitNominals};
 use crate::plan::{
     Carrier, EnumDeclaration, ExternalFunction, FallibleIteratorMethods, Function, GenericEnumDeclaration, GenericLoan,
-    GenericModelDeclaration, IteratorMethods, ModelDeclaration, NativeAttribute, NativeTraitAdoption, Plan, PlanExport,
-    StaticCell, ZipCarrier,
+    GenericModelDeclaration, IteratorMethods, ModelDeclaration, NativeAttribute, NativeTraitAdoption, OpenOwner,
+    OpenParameter, OpenTrait, Plan, PlanExport, StaticCell, ZipCarrier,
 };
 use crate::positions::{PositionChange, WirePositions};
 use crate::record_types::CheckedType;
@@ -53,6 +53,8 @@ published_defaults!(Function {
     __incan_default_signature_lifetimes -> Vec<Vec<String>> = Vec::new(),
     __incan_default_generic_loans -> Vec<GenericLoan> = Vec::new(),
     __incan_default_retained_result_source -> i64 = -1,
+    __incan_default_open_parameters -> Vec<OpenParameter> = Vec::new(),
+    __incan_default_open_owner -> Option<OpenOwner> = None,
 });
 
 published_defaults!(Plan {
@@ -63,6 +65,7 @@ published_defaults!(Plan {
     __incan_default_programs -> Vec<String> = Vec::new(),
     __incan_default_generic_models -> Vec<GenericModelDeclaration> = Vec::new(),
     __incan_default_generic_enums -> Vec<GenericEnumDeclaration> = Vec::new(),
+    __incan_default_open_traits -> Vec<OpenTrait> = Vec::new(),
 });
 
 published_defaults!(StaticCell {

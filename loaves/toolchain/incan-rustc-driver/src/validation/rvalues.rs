@@ -78,6 +78,9 @@ pub(super) fn rvalue(
         RvalueKind::Tuple(elements) => tuple_aggregate_result(plan, function, elements, expected),
         RvalueKind::Range(elements) => range_aggregate_result(plan, function, elements, expected),
         RvalueKind::Model(index, elements) => model_aggregate_result(plan, function, *index, elements, expected),
+        RvalueKind::OpenModel(path, elements) => {
+            super::open_layouts::constructed(plan, function, path, elements, expected)
+        }
         RvalueKind::RawAddressOf(value, mutable) => {
             Ok(Scalar::RawPointer(*mutable, vec![place(plan, function, value)?]))
         }

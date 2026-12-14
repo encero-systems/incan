@@ -373,6 +373,9 @@ fn store_nominal_rvalue(value: &RvalueKind, remap: &mut NominalRemap) -> Result<
             let slot = remap.slot(NominalKind::Model, *owner, "")?;
             StoredRvalue::Model(slot.index, store_operands(operands, remap)?)
         }
+        RvalueKind::OpenModel(path, operands) => {
+            StoredRvalue::OpenModel(path.clone(), store_operands(operands, remap)?)
+        }
         RvalueKind::Tuple(operands) => StoredRvalue::Tuple(store_operands(operands, remap)?),
         RvalueKind::Range(operands) => StoredRvalue::Range(store_operands(operands, remap)?),
         RvalueKind::MutBorrow(place) => StoredRvalue::MutBorrow(store_place(place, remap)?),
@@ -435,6 +438,9 @@ fn restore_nominal_rvalue(value: &StoredRvalue, remap: &mut NominalRemap) -> Res
         StoredRvalue::Model(ordinal, operands) => {
             let slot = remap.slot(NominalKind::Model, *ordinal, "")?;
             RvalueKind::Model(slot.index, restore_operands(operands, remap)?)
+        }
+        StoredRvalue::OpenModel(path, operands) => {
+            RvalueKind::OpenModel(path.clone(), restore_operands(operands, remap)?)
         }
         StoredRvalue::Tuple(operands) => RvalueKind::Tuple(restore_operands(operands, remap)?),
         StoredRvalue::Range(operands) => RvalueKind::Range(restore_operands(operands, remap)?),

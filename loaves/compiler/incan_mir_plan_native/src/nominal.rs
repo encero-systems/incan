@@ -286,6 +286,7 @@ pub fn remap_type(ty: &PlanType, remap: &mut NominalRemap) -> Result<PlanType, S
     let model = |remap: &mut NominalRemap, index: i64, name: &str| remap.slot(NominalKind::Model, index, name);
     let enumeration = |remap: &mut NominalRemap, index: i64, name: &str| remap.slot(NominalKind::Enum, index, name);
     Ok(match ty {
+        PlanType::Applied(path, args) => PlanType::Applied(path.clone(), remap_types(args, remap)?),
         PlanType::Model(index, name) => {
             model(remap, *index, name).map(|slot| PlanType::Model(slot.index, slot.name))?
         }

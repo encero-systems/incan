@@ -45,6 +45,7 @@ pub(crate) struct PlanReader {
     plan: Arc<Plan>,
     original: Option<Arc<Plan>>,
     by_name: HashMap<String, usize>,
+    open_methods: HashMap<String, HashMap<String, usize>>,
     function_inputs: HashMap<String, DefinitionInput>,
     alias_inputs: HashMap<String, DefinitionInput>,
     named_items: OnceLock<HashMap<String, DefId>>,
@@ -116,13 +117,21 @@ impl PlanReader {
         alias_inputs: HashMap<String, DefinitionInput>,
     ) -> Self {
         let mut by_name = HashMap::new();
+        let mut open_methods = HashMap::<_, HashMap<_, _>>::new();
         for (position, function) in plan.functions.iter().enumerate() {
             by_name.entry(function.name.to_string()).or_insert(position);
+            if let Some(owner) = &function.open_owner {
+                open_methods
+                    .entry(owner.item.clone())
+                    .or_default()
+                    .insert(owner.method.clone(), position);
+            }
         }
         Self {
             plan,
             original: None,
             by_name,
+            open_methods,
             function_inputs,
             alias_inputs,
             named_items: OnceLock::new(),
@@ -408,6 +417,9 @@ impl PlanReader {
     /// Select only the owner emitted for this Plan function. The process dispatcher and macro-generated items
     /// may have the same spelling without owning the record.
     pub(super) fn function_at(&self, tcx: TyCtxt<'_>, def: LocalDefId) -> Option<&crate::plan::Function> {
+        if tcx.def_kind(def) == DefKind::AssocFn && !self.open_methods.is_empty() {
+            return self.open_method_at(tcx, def);
+        }
         if tcx.def_kind(def) != DefKind::Fn {
             return None;
         }
@@ -433,6 +445,24 @@ impl PlanReader {
         self.function(name.as_str())
     }
 
+    /// Resolve a driver-injected inherent item's checked body by its exact local nominal and method.
+    fn open_method_at(&self, tcx: TyCtxt<'_>, def: LocalDefId) -> Option<&crate::plan::Function> {
+        let implementation = tcx.impl_of_assoc(def.to_def_id())?;
+        if !matches!(tcx.def_kind(implementation), DefKind::Impl { of_trait: false }) {
+            return None;
+        }
+        let owner = tcx.type_of(implementation).instantiate_identity().skip_normalization();
+        let rustc_middle::ty::Adt(owner, _) = owner.kind() else {
+            return None;
+        };
+        if !owner.did().is_local() {
+            return None;
+        }
+        let methods = self.open_methods.get(tcx.item_name(owner.did()).as_str())?;
+        let position = methods.get(tcx.item_name(def.to_def_id()).as_str())?;
+        self.plan.functions.get(*position).map(|function| &**function)
+    }
+
     /// The authenticated record input of the active function `name`, when the report supplied one.
     pub(super) fn function_input(&self, name: &str) -> Option<&DefinitionInput> {
         self.function_inputs.get(name)
@@ -456,6 +486,22 @@ impl PlanReader {
     pub(crate) fn item(&self, tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
         if super::late_hir::active() {
             return super::late_hir::item(name);
+        }
+        if let Some(function) = self.function(name)
+            && let Some(owner) = &function.open_owner
+        {
+            let native = crate::callees::native_type_item(tcx, &format!("crate::{}", owner.item)).ok()?;
+            return tcx
+                .inherent_impls(native)
+                .iter()
+                .flat_map(|implementation| tcx.associated_item_def_ids(*implementation))
+                .copied()
+                .filter_map(DefId::as_local)
+                .find(|method| {
+                    self.open_method_at(tcx, *method)
+                        .is_some_and(|frame| frame.name == name)
+                })
+                .map(LocalDefId::to_def_id);
         }
         self.named_items
             .get_or_init(|| {

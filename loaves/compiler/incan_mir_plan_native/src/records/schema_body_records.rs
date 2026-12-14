@@ -1,6 +1,16 @@
 //! Referenced descriptions of the native-plan profile's `body_records` shapes.
 
-use crate::wire::{Shape, ShapeBody, field, variant};
+use crate::wire::{Shape, ShapeBody, ShapeVariant, field, variant};
+
+/// Open aggregates extend only records carrying this operation.
+pub(crate) const OPEN_MODEL_VARIANTS: &[ShapeVariant] = &[variant(
+    b"j\xb5\xcb\xd4O)",
+    "OpenModel",
+    &[
+        field(b"_\xec\xebf\xff\xc8", "0", "string"),
+        field(b"k\x86\xb2s\xff4", "1", "list<record@5993b825e223>"),
+    ],
+)];
 
 pub(crate) static SHAPE_BODY_RECORDS_STORED_CONSTANT: Shape = Shape {
     selector: b"\xbc\x85PCe\xc3\x00",

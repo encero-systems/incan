@@ -50,6 +50,8 @@ fn declaration(plan: &Plan, signature: Vec<PlanType>, span: Span) -> Result<Box<
         signature_lifetimes: Vec::new(),
         generic_loans: Vec::new(),
         retained_result_source: -1,
+        open_parameters: Vec::new(),
+        open_owner: None,
         attributes: Vec::new(),
     };
     let mut item = crate::declarations::function(plan, &function, None, span)?;

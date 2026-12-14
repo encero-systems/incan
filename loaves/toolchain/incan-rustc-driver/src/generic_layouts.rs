@@ -400,24 +400,29 @@ pub(crate) fn layout_type(layout: &GenericLayoutType, span: Span) -> Box<ast::Ty
             span,
             tokens: None,
         }),
-        GenericLayoutType::Applied(name, arguments) => {
-            let mut segments = name.split("::");
-            let mut path = ast::Path::from_ident(ident(segments.next().unwrap_or_default(), span));
-            for segment in segments {
-                path.segments.push(ast::PathSegment::from_ident(ident(segment, span)));
-            }
-            if let Some(last) = path.segments.last_mut() {
-                last.args = Some(Box::new(ast::GenericArgs::AngleBracketed(ast::AngleBracketedArgs {
-                    span,
-                    args: arguments
-                        .iter()
-                        .map(|argument| ast::AngleBracketedArg::Arg(ast::GenericArg::Type(layout_type(argument, span))))
-                        .collect(),
-                })));
-            }
-            path_ty(path, span)
-        }
+        GenericLayoutType::Applied(name, arguments) => path_ty(
+            applied_path(name, arguments.iter().map(|value| layout_type(value, span)), span),
+            span,
+        ),
     }
+}
+
+/// Apply native type arguments to the last segment of the selected declaration's path.
+pub(crate) fn applied_path(name: &str, arguments: impl Iterator<Item = Box<ast::Ty>>, span: Span) -> ast::Path {
+    let mut segments = name.split("::");
+    let mut path = ast::Path::from_ident(ident(segments.next().unwrap_or_default(), span));
+    for segment in segments {
+        path.segments.push(ast::PathSegment::from_ident(ident(segment, span)));
+    }
+    if let Some(last) = path.segments.last_mut() {
+        last.args = Some(Box::new(ast::GenericArgs::AngleBracketed(ast::AngleBracketedArgs {
+            span,
+            args: arguments
+                .map(|ty| ast::AngleBracketedArg::Arg(ast::GenericArg::Type(ty)))
+                .collect(),
+        })));
+    }
+    path
 }
 
 /// Clone authored fields and recreate the zero-sized marker without requiring unused parameters to implement Clone.

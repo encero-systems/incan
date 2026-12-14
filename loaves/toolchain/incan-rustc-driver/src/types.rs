@@ -83,6 +83,8 @@ pub(crate) fn native_trait_object<'tcx>(
 /// List references preserve source parameter borrowing; checked pairs and other shared references are body-internal.
 pub fn native_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, PlanError> {
     Ok(match ty {
+        PlanType::Parameter(index, name) => Ty::new_param(tcx, *index, rustc_span::Symbol::intern(name)),
+        PlanType::Applied(path, args) => linked_layout_type(tcx, path, args, rustc_hir::def::DefKind::Struct)?,
         PlanType::CChar => c_char_type(tcx)?,
         PlanType::RawPointer(mutable, elements) => raw_pointer_type(tcx, *mutable, elements)?,
         PlanType::Boxed(elements) => boxed_type(tcx, elements)?,
@@ -536,7 +538,7 @@ fn bound_callable_inputs<'tcx>(
 
 /// Recover the standard callable object through rustc's higher-ranked signature lowering.
 pub fn callable_object_type<'tcx>(tcx: TyCtxt<'tcx>, signature: &[PlanType]) -> Result<Ty<'tcx>, PlanError> {
-    if crate::adapter::mixed_active() {
+    if crate::adapter::mixed_active() || signature.iter().any(PlanType::uses_open_parameter) {
         return bounded_callable_object_type(
             tcx,
             signature,
@@ -912,6 +914,21 @@ fn collection_leaf_type<'tcx>(tcx: TyCtxt<'tcx>, leaf: &ListLeaf) -> Result<Ty<'
 
 /// Resolve an injected source enum or concrete standard-carrier alias by its validated plan declaration name.
 pub fn enum_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanError> {
+    if name.starts_with(incan_mir_plan_native::OPEN_CARRIER_PREFIX)
+        && let Ok(plan) = crate::adapter::active_plan()
+        && let Some(carrier) = plan
+            .enums
+            .iter()
+            .find(|carrier| carrier.name == name && carrier.carrier != crate::plan::Carrier::Declared)
+    {
+        let (segments, types) = crate::declarations::standard_carrier(carrier);
+        return linked_layout_type(
+            tcx,
+            &format!("std::{}", segments.join("::")),
+            &types,
+            rustc_hir::def::DefKind::Enum,
+        );
+    }
     if let Some(layout) = crate::adapter::mixed_layout_type(tcx, name) {
         return layout;
     }

@@ -165,6 +165,7 @@ pub fn body<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, function: &Function) -> Re
         })
         .collect::<Result<Vec<_>, PlanError>>()?;
     let mut locals = IndexVec::from_raw(locals);
+    let open_owner = (!function.open_parameters.is_empty()).then_some(def);
     let blocks = function
         .blocks
         .iter()
@@ -175,7 +176,13 @@ pub fn body<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, function: &Function) -> Re
             }
             Ok(mir::BasicBlockData::new_stmts(
                 statements,
-                Some(terminators::terminator(tcx, &sources, function, &block.terminator)?),
+                Some(terminators::terminator(
+                    tcx,
+                    &sources,
+                    function,
+                    &block.terminator,
+                    open_owner,
+                )?),
                 block.cleanup,
             ))
         })

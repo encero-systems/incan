@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{self, GenericArgsRef, Ty, TyCtxt};
+use rustc_middle::ty::{self, GenericArgsRef, Ty, TyCtxt, TypeVisitableExt};
 use sha2::{Digest, Sha256};
 
 use super::{PlanError, callees, has_opaque_return_abi};
@@ -201,8 +201,11 @@ fn verify_signature<'tcx>(
     {
         verify_borrowed_callback(tcx, def, external)?;
     }
-    callees::verify_bounds(tcx, def, args)?;
-    callees::verify_return_abi(tcx, def, args, &external.return_type, &external.path)?;
+    // The MIR owner verifies its open call against its own parameter environment.
+    if !args.has_param() {
+        callees::verify_bounds(tcx, def, args)?;
+        callees::verify_return_abi(tcx, def, args, &external.return_type, &external.path)?;
+    }
     let signature = tcx
         .fn_sig(def)
         .instantiate(tcx, args)

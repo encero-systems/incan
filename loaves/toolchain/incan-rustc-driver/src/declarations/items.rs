@@ -63,6 +63,28 @@ pub fn function(
     generics
         .params
         .extend(crate::signature_lifetimes::apply(function, &mut declaration, span)?.params);
+    generics.params.extend(function.open_parameters.iter().map(|parameter| {
+        ast::GenericParam {
+            id: ast::DUMMY_NODE_ID,
+            ident: ident(&parameter.name, span),
+            attrs: ThinVec::new(),
+            bounds: parameter
+                .bounds
+                .iter()
+                .map(|path| {
+                    let path = if path.starts_with("crate::") {
+                        crate::generic_layouts::applied_path(path, std::iter::empty(), span)
+                    } else {
+                        crate::ast_build::global_path(&path.split("::").collect::<Vec<_>>(), span)
+                    };
+                    crate::ast_build::trait_bound(path, span)
+                })
+                .collect(),
+            is_placeholder: false,
+            kind: ast::GenericParamKind::Type { default: None },
+            colon_span: None,
+        }
+    }));
     let signature = ast::FnSig {
         header: ast::FnHeader {
             coroutine_kind: function.is_async.then_some(ast::CoroutineKind::Async {
@@ -75,6 +97,14 @@ pub fn function(
         decl: Box::new(declaration),
         span,
     };
+    let mut body = crate::captured_generators::declaration_body(function, span)
+        .or_else(|| crate::closures::declaration_body(function, lifted, span))
+        .or_else(|| crate::shared_callables::declaration_body(function, span))
+        .or_else(|| crate::futures::declaration_body(function, span))
+        .unwrap_or_else(|| placeholder(span));
+    if !function.open_parameters.is_empty() {
+        retain_open_callees(plan, function, &mut body, span);
+    }
     Ok(item(
         ast::ItemKind::Fn(Box::new(ast::Fn {
             defaultness: ast::Defaultness::Implicit,
@@ -83,17 +113,71 @@ pub fn function(
             sig: signature,
             contract: None,
             define_opaque: None,
-            body: Some(
-                crate::captured_generators::declaration_body(function, span)
-                    .or_else(|| crate::closures::declaration_body(function, lifted, span))
-                    .or_else(|| crate::shared_callables::declaration_body(function, span))
-                    .or_else(|| crate::futures::declaration_body(function, span))
-                    .unwrap_or_else(|| placeholder(span)),
-            ),
+            body: Some(body),
             eii_impls: ThinVec::new(),
         })),
         span,
     ))
+}
+
+/// Give rustc's source reachability query the private generic callees whose MIR downstream codegen needs.
+/// The function's executable body still comes from its checked plan.
+fn retain_open_callees(plan: &crate::plan::Plan, function: &Function, body: &mut ast::Block, span: Span) {
+    use crate::plan::{CalleeKind, TerminatorKind};
+    let mut references = ThinVec::new();
+    let mut reached = std::collections::BTreeSet::new();
+    for block in &function.blocks {
+        let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
+            continue;
+        };
+        let CalleeKind::Instantiated(path, types) = &callee.kind else {
+            continue;
+        };
+        let Some(name) = path.strip_prefix("crate::") else {
+            continue;
+        };
+        let Some(target) = plan
+            .functions
+            .iter()
+            .find(|frame| frame.name == name && !frame.open_parameters.is_empty())
+        else {
+            continue;
+        };
+        if !reached.insert(name) {
+            continue;
+        }
+        let path = if let Some(owner) = &target.open_owner {
+            let Some(binders) = types.get(..owner.binders) else {
+                continue;
+            };
+            let mut receiver = crate::generic_layouts::applied_path(
+                &format!("crate::{}", owner.item),
+                binders.iter().map(|ty| self::ty(ty, span)),
+                span,
+            );
+            let member = crate::generic_layouts::applied_path(
+                &owner.method,
+                types[owner.binders..].iter().map(|ty| self::ty(ty, span)),
+                span,
+            );
+            receiver.segments.extend(member.segments);
+            receiver
+        } else {
+            crate::generic_layouts::applied_path(path, types.iter().map(|ty| self::ty(ty, span)), span)
+        };
+        references.push(crate::ast_build::expression(ast::ExprKind::Path(None, path), span));
+    }
+    if !references.is_empty() {
+        let expression = crate::ast_build::expression(ast::ExprKind::Tup(references), span);
+        body.stmts.insert(
+            0,
+            ast::Stmt {
+                id: ast::DUMMY_NODE_ID,
+                span,
+                kind: ast::StmtKind::Semi(expression),
+            },
+        );
+    }
 }
 
 /// Build an item without source tokens; rustc assigns node identities after injection.

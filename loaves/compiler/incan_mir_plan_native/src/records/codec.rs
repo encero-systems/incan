@@ -6,7 +6,9 @@ use super::interface_tables::{
     read_generic_enum, read_generic_model, read_span, read_static, read_text_list, text_list, wire_generic_enum,
     wire_generic_model, wire_span, wire_static,
 };
-use super::wire_schema::NATIVE_INTERFACE_SCHEMA;
+use super::open_headers::{read_open_headers, wire_open_headers};
+use super::open_traits::{read_open_trait, wire_open_trait};
+use super::wire_schema::{NATIVE_INTERFACE_SCHEMA, OPEN_INTERFACE_SCHEMA};
 use crate::nominal::{NominalKind, NominalReference, ProductNominal};
 use crate::plan::{Plan, PlanExport};
 use crate::records::function::{decode_noted_product, decode_noted_runtime, encode_interface_function, encode_runtime};
@@ -21,11 +23,13 @@ use crate::wire::{
 /// The root selector of a unit's native interface.
 const PLAN_ROOT: &[u8] = b"mirpln\0";
 
-/// The unit interface preserves all plan tables, their slots and the plan's diagnostic span.
-pub(super) static NATIVE_PLAN: Shape = Shape {
-    selector: PLAN_ROOT,
-    path: "incan.native-plan/6",
-    body: ShapeBody::Record(&[
+/// Keep the closed unit's wire identity. The open profile adds the Rust binder data that only its frames read.
+macro_rules! native_interface {
+    ($shape:ident, $version:literal $(, $extra:expr)*) => {
+        pub(super) static $shape: Shape = Shape {
+            selector: PLAN_ROOT,
+            path: $version,
+            body: ShapeBody::Record(&[
         field(b"enums_", "enums", "list<binary>"),
         field(b"export", "exports", "list<tuple<string,string>>"),
         field(b"functs", "functions", "list<binary>"),
@@ -51,8 +55,27 @@ pub(super) static NATIVE_PLAN: Shape = Shape {
         ),
         field(b"tests_", "tests", "list<string>"),
         field(b"zipcar", "zip_carriers", "list<binary>"),
-    ]),
-};
+                $($extra,)*
+            ]),
+        };
+    };
+}
+
+native_interface!(NATIVE_PLAN, "incan.native-plan/6");
+native_interface!(
+    OPEN_PLAN,
+    "incan.native-plan/7",
+    field(
+        b"opcall",
+        "open_callables",
+        "list<tuple<i64,list<tuple<string,list<string>>>,option<tuple<string,string,i64,boolean,boolean>>>>"
+    ),
+    field(
+        b"optrai",
+        "open_traits",
+        "list<tuple<string,list<string>,list<string>,list<tuple<string,option<boolean>,list<enum@67656e747970>,enum@67656e747970,option<string>>>,list<tuple<enum@67656e747970,list<enum@67656e747970>,list<tuple<string,string>>>>>>"
+    )
+);
 
 /// A seed interface predating the five unit tables.
 static SEED_PLAN: Shape = Shape {
@@ -98,26 +121,31 @@ pub fn encode_record_plan(plan: &Plan) -> Result<Vec<u8>, String> {
 
 /// Store the exact unit inventories with the supplied function payloads.
 fn write_plan(plan: &Plan, functions: Vec<Wire>, references: Vec<Wire>) -> Result<Vec<u8>, String> {
-    write_wire(
-        PLAN_ROOT,
-        &NATIVE_INTERFACE_SCHEMA,
-        Wire::Record(vec![
-            required(b"enums_", binary_list(encode_enums(&plan.enums)?)),
-            required(b"export", list(&plan.exports, wire_export)?),
-            required(b"functs", Wire::List(functions)),
-            required(b"genenu", list(&plan.generic_enums, wire_generic_enum)?),
-            required(b"genmod", list(&plan.generic_models, wire_generic_model)?),
-            required(b"models", binary_list(encode_models(&plan.models)?)),
-            required(b"progra", text_list(&plan.programs)),
-            required(b"refers", Wire::List(references)),
-            required(b"runtim", binary_list(encode_runtime(&plan.externals)?)),
-            required(b"span__", wire_span(&plan.span)),
-            required(b"static", list(&plan.statics, wire_static)?),
-            required(b"tests_", text_list(&plan.tests)),
-            required(b"zipcar", binary_list(encode_zip_carriers(&plan.zip_carriers)?)),
-        ]),
-    )
-    .map_err(|error| format!("encode native interface tables: {error}"))
+    let mut fields = vec![
+        required(b"enums_", binary_list(encode_enums(&plan.enums)?)),
+        required(b"export", list(&plan.exports, wire_export)?),
+        required(b"functs", Wire::List(functions)),
+        required(b"genenu", list(&plan.generic_enums, wire_generic_enum)?),
+        required(b"genmod", list(&plan.generic_models, wire_generic_model)?),
+        required(b"models", binary_list(encode_models(&plan.models)?)),
+        required(b"progra", text_list(&plan.programs)),
+        required(b"refers", Wire::List(references)),
+        required(b"runtim", binary_list(encode_runtime(&plan.externals)?)),
+        required(b"span__", wire_span(&plan.span)),
+        required(b"static", list(&plan.statics, wire_static)?),
+        required(b"tests_", text_list(&plan.tests)),
+        required(b"zipcar", binary_list(encode_zip_carriers(&plan.zip_carriers)?)),
+    ];
+    let open = wire_open_headers(plan)?;
+    let schema = if open.is_empty() && plan.open_traits.is_empty() {
+        &NATIVE_INTERFACE_SCHEMA
+    } else {
+        fields.push(required(b"opcall", Wire::List(open)));
+        fields.push(required(b"optrai", list(&plan.open_traits, wire_open_trait)?));
+        &OPEN_INTERFACE_SCHEMA
+    };
+    write_wire(PLAN_ROOT, schema, Wire::Record(fields))
+        .map_err(|error| format!("encode native interface tables: {error}"))
 }
 
 /// Restore one exact native plan without resolving names or lowering a body. A unit replaying an interface uses
@@ -144,11 +172,21 @@ fn decode_noted_record_plan(encoded: &[u8]) -> Result<(Plan, Vec<String>), Strin
         Ok(value) => value,
         Err(current) => match read_wire(encoded, PLAN_ROOT, &SEED_SCHEMA) {
             Ok(Wire::Record(fields)) => Wire::Record(add_seed_tables(fields)?),
-            _ => return Err(current),
+            _ => read_wire(encoded, PLAN_ROOT, &OPEN_INTERFACE_SCHEMA).map_err(|_| current)?,
         },
     };
-    let Wire::Record(fields) = wire else {
+    let Wire::Record(mut fields) = wire else {
         return Err("native interface requires a record".to_owned());
+    };
+    let (open, traits) = if fields.len() == 15 {
+        let trait_table = fields.remove(7);
+        let header = fields.remove(6);
+        if header.identity != b"opcall" || trait_table.identity != b"optrai" {
+            return Err("native plan has no open callable header table".into());
+        }
+        (Some(header.value), read_list(&trait_table.value, read_open_trait)?)
+    } else {
+        (None, Vec::new())
     };
     let [
         enums,
@@ -179,6 +217,9 @@ fn decode_noted_record_plan(encoded: &[u8]) -> Result<(Plan, Vec<String>), Strin
         functions.push(function);
         crates.extend(named);
     }
+    if let Some(open) = open {
+        read_open_headers(&open, &mut functions)?;
+    }
     let (externals, named) = decode_noted_runtime(&read_binary_list(runtime.value)?)?;
     crates.extend(named);
     let mut plan = Plan::new(
@@ -191,6 +232,7 @@ fn decode_noted_record_plan(encoded: &[u8]) -> Result<(Plan, Vec<String>), Strin
     plan.exports = read_list(&exports.value, read_export)?;
     plan.generic_enums = read_list(&generic_enums.value, read_generic_enum)?;
     plan.generic_models = read_list(&generic_models.value, read_generic_model)?;
+    plan.open_traits = traits;
     plan.programs = read_text_list(&programs.value)?;
     plan.statics = read_list(&statics.value, read_static)?;
     plan.tests = read_text_list(&tests.value)?;

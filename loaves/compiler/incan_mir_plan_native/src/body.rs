@@ -183,6 +183,8 @@ pub enum RvalueKind {
     PointerOffset(Operand, Operand),
     /// Observe an address for a null guard without permitting integer-to-pointer construction.
     PointerAddress(Operand),
+    /// Construct the defining generic struct at the destination's checked type arguments.
+    OpenModel(String, Vec<Operand>),
 }
 
 /// Effect-free static data in source order. A nested aggregate retains its exact plan carrier.
