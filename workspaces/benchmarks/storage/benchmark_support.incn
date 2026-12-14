@@ -1,0 +1,97 @@
+"""Account for the owned values and buffers that cross the layout benchmark's boundaries."""
+
+from std.db import DbError
+from std.fs import IoError
+from std.primitives.crumb import CrumbError, operation_budget
+from std.primitives.crumb.typed_value import decode_view, encode_bytes
+from std.primitives.reflection import Reconstruct, Walk
+from std.primitives.views import MappedFile, MappedView
+
+
+pub model WorkCounts:
+    """One case's logical value, buffer and checkpoint work totals."""
+
+    pub written: int = 0
+    pub read: int = 0
+    pub allocations: int = 0
+    pub copies: int = 0
+    pub copied_bytes: int = 0
+    pub encodes: int = 0
+    pub decodes: int = 0
+    pub checkpoint_writes: int = 0
+    pub checkpoint_reads: int = 0
+    pub checkpoint_bytes_written: int = 0
+    pub checkpoint_bytes_read: int = 0
+    pub stored_bytes: int = 0
+    pub held_bytes: int = 0
+    pub peak_bytes: int = 0
+
+    pub def hold(mut self, size: int) -> None:
+        """Add inline or buffer bytes when the layout takes responsibility for them."""
+        self.held_bytes += size
+        if self.held_bytes > self.peak_bytes:
+            self.peak_bytes = self.held_bytes
+
+    pub def release(mut self, size: int) -> None:
+        """Drop accounted bytes after their final use by the layout."""
+        self.held_bytes -= size
+
+    pub def allocate(mut self, size: int) -> None:
+        """Count a newly owned typed payload buffer or encoded byte buffer."""
+        self.allocations += 1
+        self.hold(size)
+
+    pub def copy(mut self, size: int) -> None:
+        """Count a deep payload copy and its new backing."""
+        self.copies += 1
+        self.copied_bytes += size
+        self.allocate(size)
+
+    pub def encode[T with Walk](mut self, value: T) -> Result[bytes, str]:
+        """Account for the completed canonical buffer returned by the Crumb encoder."""
+        mut budget = operation_budget().map_err(crumb_error)?
+        data = encode_bytes(value, budget).map_err(crumb_error)?
+        self.encodes += 1
+        self.allocate(len(data))
+        return Ok(data)
+
+    pub def decode[T with Reconstruct](mut self, view: MappedView) -> Result[T, str]:
+        """Count a typed reconstruction from an existing view without copying that view."""
+        mut budget = operation_budget().map_err(crumb_error)?
+        value = decode_view[T](view, budget).map_err(crumb_error)?
+        self.decodes += 1
+        return Ok(value)
+
+    pub def columns(self, disk_bytes: int) -> list[str]:
+        """Render the numeric columns in TSV header order."""
+        return [
+            str(self.written), str(self.read), str(self.allocations), str(self.copies), str(self.copied_bytes),
+            str(self.encodes), str(self.decodes), str(self.stored_bytes), str(self.peak_bytes), str(self.held_bytes),
+            str(self.checkpoint_writes), str(self.checkpoint_reads), str(self.checkpoint_bytes_written),
+            str(self.checkpoint_bytes_read), str(disk_bytes),
+        ]
+
+
+pub def retain(data: bytes) -> Result[MappedView, str]:
+    """Move an already counted byte buffer into an immutable view."""
+    backing = MappedFile.owned(data)?
+    match backing.view(0, backing.len()):
+        Some(view) => return Ok(view)
+        None => return Err("cannot select the complete owned Crumb buffer")
+
+
+pub def db_error(error: DbError) -> str:
+    """Preserve the database operation and its typed failure details."""
+    if let Some(cause) = error.cause:
+        return f"{error.operation} {error.kind.value()} {error.object} ({cause.message()})"
+    return f"{error.operation} {error.kind.value()} {error.object}"
+
+
+pub def io_error(error: IoError) -> str:
+    """Preserve the filesystem operation and path from a failed benchmark I/O."""
+    return error.message()
+
+
+def crumb_error(error: CrumbError) -> str:
+    """Preserve the encoding or reconstruction error from a measured operation."""
+    return error.message()

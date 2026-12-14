@@ -1,0 +1,7 @@
+[project]
+name = "benchmarks/storage"
+version = "0.1.0"
+registry-id = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[project.scripts]
+main = "run.incn"
