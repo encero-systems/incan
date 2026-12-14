@@ -19,6 +19,7 @@ from std.primitives.crumb.typed_value import encode_bytes
 from std.primitives.crumb.values import IntegerValue, MapEntry, Projection, Value
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
+from function_links import FunctionLinks as TypedFunctionLinks
 
 
 pub model SourceSpan:
@@ -46,14 +47,12 @@ const LEGACY_LINKS: str = "links"
 const TYPED_LINKS: str = "links-v2"
 
 
-pub model LegacyFunctionLinks:
+pub model FunctionLinks:
+    """Preserve the exact model identity of the legacy links family."""
+
     pub current: list[bytes]
     pub historical: bytes
 
-
-pub model FunctionLinks:
-    pub current: list[db.LogicalRef]
-    pub historical: db.ObservedRevision
 
 
 @derive(db)
@@ -74,6 +73,8 @@ def main() -> Result[None, str]:
         verify_expiry_backlog()?
         verify_order_profile()?
         write_ordered_indexes()?
+    elif argv[1] == "migrate":
+        migrate_original_store(database)?
     elif argv[1] == "missing":
         refuse_missing_payload(database)?
     else:
@@ -243,10 +244,10 @@ def write_rows(database: db.Database) -> Result[None, str]:
     observation = match selected.observe_revision(family, first).map_err(db_error)?:
         Some(value) => value
         None => return Err("the written record could not be observed")
-    links = store.family[FunctionLinks](TYPED_LINKS).map_err(db_error)?
+    links = store.family[TypedFunctionLinks](TYPED_LINKS).map_err(db_error)?
     _ = writer_handle.declare(links).map_err(db_error)?
     link = writer_handle.insert(
-        links, FunctionLinks(current=[coordinate], historical=observation),
+        links, TypedFunctionLinks(current=[coordinate], historical=observation),
     ).map_err(db_error)?
     legacy = write_legacy_links(database, store, coordinate, observation, budget)?
     ids = "\n".join([first.identity(), equal.identity(), collision.identity(), link.identity()] + legacy)
@@ -396,7 +397,7 @@ def verify_reopened_links(store: db.Store, family: db.Family[Function], identity
     """Resolve both retained historical evidence and a logical link written by the previous process."""
     view = store.view("home").map_err(db_error)?
     selected = view.snapshot().map_err(db_error)?
-    links = selected.family[FunctionLinks](TYPED_LINKS).map_err(db_error)?
+    links = selected.family[TypedFunctionLinks](TYPED_LINKS).map_err(db_error)?
     record = selected.record_id(links, identity).map_err(db_error)?
     value = match selected.get(links, record).map_err(db_error)?:
         db.RecordState.Present(row) => row.value
@@ -413,7 +414,7 @@ def verify_claim_authority(store: db.Store, family: db.Family[Function], identit
     """Refuse a reconstructed claim outside its store or after its revision is released."""
     view = store.view("home").map_err(db_error)?
     selected = view.snapshot().map_err(db_error)?
-    links = selected.family[FunctionLinks](TYPED_LINKS).map_err(db_error)?
+    links = selected.family[TypedFunctionLinks](TYPED_LINKS).map_err(db_error)?
     record = selected.record_id(links, identity).map_err(db_error)?
     value = match selected.get(links, record).map_err(db_error)?:
         db.RecordState.Present(row) => row.value
@@ -438,18 +439,35 @@ def verify_claim_authority(store: db.Store, family: db.Family[Function], identit
     return Ok(None)
 
 
+def migrate_original_store(database: db.Database) -> Result[None, str]:
+    """Migrate the original fixture's saved link identity and resolve its typed successor."""
+    input = Path("identities").read_text("utf-8", "strict").map_err((error) => error.message())?
+    identity = input.split("\n")[3]
+    store = database.acquire().map_err(db_error)?
+    view = store.view("home").map_err(db_error)?
+    selected = view.snapshot().map_err(db_error)?
+    family = selected.family[Function]("functions").map_err(db_error)?
+    source = selected.family[FunctionLinks](LEGACY_LINKS).map_err(db_error)?
+    legacy = selected.record_id(source, identity).map_err(db_error)?
+    migrate_links(view, [identity])?
+    match selected.get(source, legacy).map_err(db_error)?:
+        db.RecordState.Present(row) => assert len(row.value.current) == 1
+        _ => return Err("the original leased link disappeared")
+    return verify_reopened_links(store, family, identity)
+
+
 def write_legacy_links(
     database: db.Database, store: db.Store, coordinate: db.LogicalRef, observation: db.ObservedRevision,
     mut budget: Budget,
 ) -> Result[list[str], str]:
     """Seed the exact legacy schema and one malformed frame before the process reopens the store."""
-    family = store.family[LegacyFunctionLinks](LEGACY_LINKS).map_err(db_error)?
+    family = store.family[FunctionLinks](LEGACY_LINKS).map_err(db_error)?
     logical = coordinate.to_frame(budget).map_err((error) => error.message())?
     historical = observation.to_frame(budget).map_err((error) => error.message())?
     mut transaction = database.transaction().acquire().map_err(db_error)?
     transaction.declare(family).map_err(db_error)?
-    valid = transaction.insert(family, LegacyFunctionLinks(current=[logical], historical=historical)).map_err(db_error)?
-    invalid = transaction.insert(family, LegacyFunctionLinks(current=[logical], historical=b"broken")).map_err(db_error)?
+    valid = transaction.insert(family, FunctionLinks(current=[logical], historical=historical)).map_err(db_error)?
+    invalid = transaction.insert(family, FunctionLinks(current=[logical], historical=b"broken")).map_err(db_error)?
     _ = transaction.commit().map_err(db_error)?
     return Ok([valid.identity(), invalid.identity()])
 
@@ -458,8 +476,8 @@ def migrate_links(view: db.View, identities: list[str]) -> Result[None, str]:
     """Move the application's complete link inventory to its typed family in one publication."""
     selected = view.snapshot().map_err(db_error)?
     mut transaction = view.begin().map_err(db_error)?
-    source = transaction.family[LegacyFunctionLinks](LEGACY_LINKS).map_err(db_error)?
-    target = transaction.family[FunctionLinks](TYPED_LINKS).map_err(db_error)?
+    source = transaction.family[FunctionLinks](LEGACY_LINKS).map_err(db_error)?
+    target = transaction.family[TypedFunctionLinks](TYPED_LINKS).map_err(db_error)?
     transaction.declare(target).map_err(db_error)?
     mut budget = operation_budget().map_err((error) => error.message())?
     for identity in identities:
@@ -478,21 +496,21 @@ def migrate_links(view: db.View, identities: list[str]) -> Result[None, str]:
     return Ok(None)
 
 
-def decode_legacy_links(value: LegacyFunctionLinks, mut budget: Budget) -> Result[FunctionLinks, str]:
+def decode_legacy_links(value: FunctionLinks, mut budget: Budget) -> Result[TypedFunctionLinks, str]:
     """Decode both legacy profiles before admitting typed coordinates, without acquiring a grant."""
     mut links: list[db.LogicalRef] = []
     for frame in value.current:
         links.append(db.LogicalRef.from_frame(frame, budget).map_err((error) => error.message())?)
     observed = db.ObservedRevision.from_frame(value.historical, budget).map_err((error) => error.message())?
-    return Ok(FunctionLinks(current=links, historical=observed))
+    return Ok(TypedFunctionLinks(current=links, historical=observed))
 
 
 def verify_legacy_migration(store: db.Store, identities: list[str]) -> Result[None, str]:
     """Require rollback on a bad frame, then verify the successor and the leased legacy selection."""
     view = store.view("home").map_err(db_error)?
     old = view.snapshot().map_err(db_error)?
-    source = old.family[LegacyFunctionLinks](LEGACY_LINKS).map_err(db_error)?
-    target = store.family[FunctionLinks](TYPED_LINKS).map_err(db_error)?
+    source = old.family[FunctionLinks](LEGACY_LINKS).map_err(db_error)?
+    target = store.family[TypedFunctionLinks](TYPED_LINKS).map_err(db_error)?
     first = old.record_id(source, identities[0]).map_err(db_error)?
     second = old.record_id(source, identities[1]).map_err(db_error)?
     match migrate_links(view, identities):
@@ -520,7 +538,7 @@ def verify_legacy_migration(store: db.Store, identities: list[str]) -> Result[No
 
 
 def assert_migrated_row(
-    after: db.Snapshot, source: db.Family[LegacyFunctionLinks], target: db.Family[FunctionLinks], identity: str,
+    after: db.Snapshot, source: db.Family[FunctionLinks], target: db.Family[TypedFunctionLinks], identity: str,
 ) -> Result[None, str]:
     """Require the successor to retire the old binding and publish the typed binding together."""
     old = after.record_id(source, identity).map_err(db_error)?
