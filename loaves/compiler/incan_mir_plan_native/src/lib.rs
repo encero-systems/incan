@@ -38,7 +38,7 @@ pub use plan::{
     AttributeArgument, AttributeValue, Carrier, EnumDeclaration, EnumVariant, ExternalFunction,
     FallibleIteratorMethods, Function, FunctionSlot, GenericEnumDeclaration, GenericEnumVariant, GenericLayoutField,
     GenericLayoutType, GenericLoan, GenericModelDeclaration, IteratorMethods, ModelDeclaration, NativeAttribute,
-    NativeTraitAdoption, NativeTraitMethod, OpenOwner, OpenParameter, OpenTrait, OpenTraitImplementation,
+    NativeTraitAdoption, NativeTraitMethod, OpenBound, OpenOwner, OpenParameter, OpenTrait, OpenTraitImplementation,
     OpenTraitMethod, Plan, PlanExport, StaticCell, ZipCarrier, semantic_type_matches,
 };
 pub use positions::{PositionChange, WirePositions};

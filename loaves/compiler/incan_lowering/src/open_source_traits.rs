@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use incan_mir_plan_native::{OpenParameter, OpenTrait, OpenTraitMethod, PlanExport};
+use incan_mir_plan_native::{OpenBound, OpenTrait, OpenTraitMethod, PlanExport};
 use incan_semantics_core::body_ir::{BodyIrModule, TraitTypeArgument};
 use incan_semantics_core::{CanonicalSymbolId, IncanCallableParam, IncanType, encode_incan_symbol_identity};
 
 use crate::generic_layouts::{generic_callable_input, generic_field_type};
 use crate::native_type_identity::ConstructorIndex;
-use crate::open_callables::{OpenDeclaration, OpenSelf, item_name};
+use crate::open_callables::{OpenBinder, OpenDeclaration, OpenSelf, item_name};
 use crate::traits::instantiate_type;
 
 /// A source trait whose checked signature defines the native contract.
@@ -18,9 +18,45 @@ pub struct OpenSourceTrait {
     /// Ordered trait binders after Self.
     pub parameters: Vec<String>,
     /// Exact native identities of the directly extended traits.
-    pub supertraits: Vec<String>,
+    pub supertraits: Vec<OpenSourceBound>,
     /// Checked associated functions and methods in declaration order.
     pub slots: Vec<OpenSourceSlot>,
+}
+
+/// One checked trait bound before its argument types are placed in the native binder scope.
+#[derive(Clone, Debug)]
+pub struct OpenSourceBound {
+    /// The canonical native trait destination.
+    pub path: String,
+    /// Explicit arguments from the checked source contract.
+    pub arguments: Vec<IncanType>,
+}
+
+impl OpenSourceBound {
+    /// Qualify nominal arguments in their authored module and project the checked native type terms.
+    pub(crate) fn native(
+        &self,
+        scope: Option<&NominalScope<'_>>,
+        constructors: &ConstructorIndex,
+        module: &BodyIrModule,
+        names: &[String],
+    ) -> Result<OpenBound, String> {
+        let arguments = self
+            .arguments
+            .iter()
+            .map(|argument| {
+                let mut argument = argument.clone();
+                if let Some(scope) = scope {
+                    scope.qualify(&mut argument);
+                }
+                generic_field_type(constructors, module, &argument, names)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(OpenBound {
+            path: self.path.clone(),
+            arguments,
+        })
+    }
 }
 
 /// A checked associated callable before its native layout is selected.
@@ -115,11 +151,14 @@ impl SourceTraitItems {
                     }),
                 );
                 if has_body {
-                    let mut binders = vec![OpenParameter {
+                    let mut binders = vec![OpenBinder {
                         name: "__IncanSelf".into(),
-                        bounds: vec![path.clone()],
+                        bounds: vec![OpenSourceBound {
+                            path: path.clone(),
+                            arguments: declaration.parameters.iter().cloned().map(IncanType::TypeVar).collect(),
+                        }],
                     }];
-                    binders.extend(declaration.parameters.iter().cloned().map(|name| OpenParameter {
+                    binders.extend(declaration.parameters.iter().cloned().map(|name| OpenBinder {
                         name,
                         bounds: Vec::new(),
                     }));
@@ -137,7 +176,11 @@ impl SourceTraitItems {
             result.traits.push(OpenTrait {
                 name,
                 parameters: declaration.parameters.clone(),
-                supertraits: declaration.supertraits.clone(),
+                supertraits: declaration
+                    .supertraits
+                    .iter()
+                    .map(|bound| bound.native(Some(&scope), constructors, module, &parameters))
+                    .collect::<Result<_, _>>()?,
                 methods,
                 implementations: Vec::new(),
             });
@@ -155,13 +198,13 @@ impl SourceTraitItems {
 }
 
 /// Source-local API type spellings resolve in the owning trait's checked module.
-struct NominalScope<'a> {
+pub(crate) struct NominalScope<'a> {
     keys: BTreeMap<&'a str, Option<String>>,
 }
 
 impl<'a> NominalScope<'a> {
     /// Bind source names to the exact stable carrier from that module. Collisions grant no native type.
-    fn checked(owner: &CanonicalSymbolId, module: &'a BodyIrModule) -> Self {
+    pub(crate) fn checked(owner: &CanonicalSymbolId, module: &'a BodyIrModule) -> Self {
         let mut keys = BTreeMap::<_, Option<_>>::new();
         let entries = module
             .nominal_declarations
