@@ -40,16 +40,23 @@ pub(crate) struct NativeInputs {
     pub(crate) manifests: Vec<PathBuf>,
 }
 
+/// Exact archives reached by the pinned Rust signature inspection for a caller carrier.
+pub(crate) type LoadedCrates = BTreeMap<String, BTreeSet<PathBuf>>;
+
 impl NativeInputs {
     /// Ask pinned rustc for the abbreviated headers of the emitted native items under their exact selected bindings.
-    pub(crate) fn describe(&self, paths: BTreeSet<String>) -> Result<NativeFacts, Box<dyn std::error::Error>> {
+    pub(crate) fn describe(
+        &self,
+        paths: BTreeSet<String>,
+        loaded: &mut LoadedCrates,
+    ) -> Result<NativeFacts, Box<dyn std::error::Error>> {
         use crate::rust_facts::{RustFactsRequest, RustFactsScope, TypeRouteDemand};
         let roots = paths
             .iter()
             .filter_map(|path| path.split_once("::").map(|(root, _)| root.to_owned()))
             .collect::<BTreeSet<_>>();
         let index = LoafIndex::new([])?;
-        Ok(crate::rust_facts::extract(RustFactsRequest {
+        let request = RustFactsRequest {
             sysroot: &self.sysroot,
             target: Some(&self.target),
             externs: &self.externs,
@@ -64,7 +71,47 @@ impl NativeInputs {
                     missing: BTreeSet::new(),
                 },
             },
-        })?)
+        };
+        Ok(crate::rust_facts::extract_caller_facts(request, loaded)?)
+    }
+
+    /// Make a loaded transitive crate directly nameable only when the rendered carrier refers to its root.
+    pub(crate) fn named_transitives(
+        &self,
+        source: &str,
+        loaded: &LoadedCrates,
+    ) -> Result<BTreeMap<String, PathBuf>, Box<dyn std::error::Error>> {
+        let direct = self
+            .externs
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<BTreeSet<_>>();
+        let tokens = rust_tokens(source);
+        let mut selected = BTreeMap::new();
+        for (index, window) in tokens.windows(5).enumerate() {
+            let [":", ":", name, ":", ":"] = window else {
+                continue;
+            };
+            if direct.contains(name) || matches!(*name, "std" | "core" | "alloc") {
+                continue;
+            }
+            let previous = index.checked_sub(1).map(|previous| tokens[previous]);
+            if previous.is_some_and(|token| {
+                token != "as" && token != "use" && token.ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+            }) {
+                continue;
+            }
+            let Some(paths) = loaded.get(*name) else {
+                continue;
+            };
+            if paths.len() != 1 {
+                return Err(format!("Rust caller signature names ambiguous native crate `{name}`").into());
+            }
+            if let Some(path) = paths.first() {
+                selected.entry((*name).to_owned()).or_insert_with(|| path.clone());
+            }
+        }
+        Ok(selected)
     }
 }
 
@@ -96,9 +143,14 @@ pub(crate) fn exports(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         source_map.insert(name, canonical);
     }
     let native: NativeInputs = serde_json::from_slice(&fs::read(selection)?)?;
-    let signatures = carrier_signatures(&surface, names, crate_name, &native)?;
+    let mut loaded = LoadedCrates::new();
+    let signatures = carrier_signatures(&surface, names, crate_name, &native, &mut loaded)?;
     let authorities = provider_authorities(&surface, &source_map, &native)?;
     let source = carrier_source(&surface, &source_map, &signatures, &authorities, receipt)?;
+    let native_externs = native
+        .named_transitives(&source, &loaded)?
+        .into_iter()
+        .collect::<Vec<_>>();
     println!(
         "{}",
         json!({
@@ -110,6 +162,7 @@ pub(crate) fn exports(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
             "exports": export_metadata(&surface, names, &authorities, &signatures)?,
             "types": nominal_metadata(&surface, names)?,
             "source": source,
+            "native_externs": native_externs,
             "callee_extern": CALLEE_CRATE,
         })
     );
@@ -122,6 +175,7 @@ fn carrier_signatures(
     names: &[String],
     crate_name: &str,
     inputs: &NativeInputs,
+    loaded: &mut LoadedCrates,
 ) -> Result<BTreeMap<String, RustFunctionSig>, Box<dyn std::error::Error>> {
     let functions = names.iter().filter(|name| surface.function(name).is_some());
     let paths = functions
@@ -131,7 +185,7 @@ fn carrier_signatures(
     if paths.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let mut native = inputs.describe(paths)?;
+    let mut native = inputs.describe(paths, loaded)?;
     let mut selected = BTreeMap::new();
     for name in functions {
         let path = format!("{crate_name}::{name}");
@@ -1005,10 +1059,10 @@ impl CallerSurface<'_> {
     }
 }
 
-/// Select direct paths and nested use trees under the reserved caller module.
-fn collect_references(source: &str, file: &str, references: &mut BTreeMap<String, BTreeMap<String, String>>) {
+/// Read Rust tokens without granting strings or comments the authority to name a native item.
+fn rust_tokens(source: &str) -> Vec<&str> {
     let mut rest = source;
-    let tokens = rustc_lexer::tokenize(source, FrontmatterAllowed::No)
+    rustc_lexer::tokenize(source, FrontmatterAllowed::No)
         .filter_map(|token| {
             let (text, next) = rest.split_at(token.len as usize);
             rest = next;
@@ -1019,7 +1073,12 @@ fn collect_references(source: &str, file: &str, references: &mut BTreeMap<String
                 _ => Some(text),
             }
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// Select direct paths and nested use trees under the reserved caller module.
+fn collect_references(source: &str, file: &str, references: &mut BTreeMap<String, BTreeMap<String, String>>) {
+    let tokens = rust_tokens(source);
     for (index, token) in tokens.iter().copied().enumerate() {
         if token == "use" {
             visit_use_tree(&mut &tokens[index + 1..], &mut Vec::new(), file, references);

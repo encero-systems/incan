@@ -301,6 +301,23 @@ pub(crate) fn extract_profiled(
     request: RustFactsRequest<'_>,
     timed: bool,
 ) -> Result<(NativeFacts, Option<RustFactsTimings>), String> {
+    extract_in_session(request, timed, None)
+}
+
+/// Read a caller signature and the archive paths resolved by that same rustc metadata session.
+pub(crate) fn extract_caller_facts(
+    request: RustFactsRequest<'_>,
+    loaded: &mut BTreeMap<String, BTreeSet<PathBuf>>,
+) -> Result<NativeFacts, String> {
+    extract_in_session(request, false, Some(loaded)).map(|(facts, _)| facts)
+}
+
+/// Run one metadata session, recording only the optional outputs requested by its consumer.
+fn extract_in_session(
+    request: RustFactsRequest<'_>,
+    timed: bool,
+    loaded: Option<&mut BTreeMap<String, BTreeSet<PathBuf>>>,
+) -> Result<(NativeFacts, Option<RustFactsTimings>), String> {
     let roots = request.scope.roots();
     // A cross extraction names a procedural macro by its host and its target build; any other root has one artifact.
     let cross = request
@@ -359,6 +376,7 @@ pub(crate) fn extract_profiled(
         stub,
         scope: request.scope,
         facts: NativeFacts::new(),
+        loaded,
         timings: timed.then(|| RustFactsTimings {
             started: Instant::now(),
             rustc_load: Duration::ZERO,
@@ -376,6 +394,7 @@ struct FactsCallbacks<'a> {
     stub: String,
     scope: RustFactsScope<'a>,
     facts: NativeFacts,
+    loaded: Option<&'a mut BTreeMap<String, BTreeSet<PathBuf>>>,
     timings: Option<RustFactsTimings>,
 }
 
@@ -445,6 +464,16 @@ impl rustc_driver::Callbacks for FactsCallbacks<'_> {
         });
         declarations::project(tcx, &mut self.facts, definitions, layouts);
         self.facts.type_names = scope.type_names(public_roots);
+        if let Some(loaded) = &mut self.loaded {
+            for &krate in tcx.crates(()) {
+                if let Some(archive) = tcx.used_crate_source(krate).rlib.as_deref() {
+                    loaded
+                        .entry(tcx.crate_name(krate).to_string())
+                        .or_default()
+                        .insert(archive.to_owned());
+                }
+            }
+        }
         if let (Some(timings), Some(projected)) = (&mut self.timings, projected) {
             timings.declarations = projected.elapsed();
         }
