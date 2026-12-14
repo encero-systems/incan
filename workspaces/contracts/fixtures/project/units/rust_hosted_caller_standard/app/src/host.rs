@@ -23,3 +23,9 @@ fn main() -> Result<(), CallerError> {
     println!("ordinal map visible: {}", std::mem::size_of::<OrdinalMap<String>>() > 0);
     Ok(())
 }
+
+/// Run the Rust host against the installed standard caller facade.
+#[test]
+fn installed_standard_caller() -> Result<(), CallerError> {
+    main()
+}
