@@ -1,0 +1,7 @@
+from std.logging import get_logger
+
+
+pub def record_warning() -> None:
+    """Emit a warning using the host's chosen logging configuration."""
+    logger = get_logger(Some("rust-host"))
+    logger.warning("caller logging uses the stream selected by Rust")

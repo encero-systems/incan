@@ -1,2 +1,2 @@
 [workspace]
-members = ["app"]
+members = ["app", "policy"]
