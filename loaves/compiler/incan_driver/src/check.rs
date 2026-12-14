@@ -231,7 +231,7 @@ fn check_report_observed(
         Err(error) => return Ok(import_failure(error)),
     };
     if records.ranked_admission().is_some() && unit.graph_rust_records.is_some() {
-        session.capture_rust_lookup_witnesses();
+        session.capture_rust_lookup_witnesses(incan_frontend::loaf_index::RustLookupWitnessSet::default());
     }
     session.set_graph_body_records(records);
     let modules = match collect_modules_detailed_with_session(unit.source.clone(), &session) {

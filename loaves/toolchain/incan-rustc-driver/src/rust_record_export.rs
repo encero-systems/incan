@@ -14,7 +14,7 @@ use incan_driver::modules::{
 use incan_driver::session::{CompilationSession, RustFactsSetup};
 use incan_driver::sources::captured_source_options;
 use incan_driver::unit::{UnitDescription, UnitKind};
-use incan_frontend::loaf_index::{LoafIndex, RustLookupWitness};
+use incan_frontend::loaf_index::{LoafIndex, RustLookupWitness, RustLookupWitnessSet};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts, select_rust_type};
 use incan_lang::interop::{RustFunctionSig, RustItemKind, RustTraitAssoc, RustVisibility, rust_thread_safety_key};
@@ -103,12 +103,12 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
             &mut index,
         )?;
         if let Some(own) = own {
-            Arc::make_mut(&mut index).capture_rust_lookup_witnesses();
+            Arc::make_mut(&mut index).capture_rust_lookup_witnesses(RustLookupWitnessSet::default());
             validate_slots(&index, own, &directory.join("own-facet.jsonl"))?;
         }
     }
     if let Some(replay) = selection.replay {
-        Arc::make_mut(&mut index).capture_rust_lookup_witnesses();
+        Arc::make_mut(&mut index).capture_rust_lookup_witnesses(RustLookupWitnessSet::default());
         let file = std::fs::File::open(replay.demand)?;
         if file.metadata()?.len() > 16 * 1024 * 1024 {
             return Err("Rust lookup replay demand exceeds its bound".into());

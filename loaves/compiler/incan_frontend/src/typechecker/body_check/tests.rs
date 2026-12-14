@@ -57,7 +57,7 @@ fn rust_record_reads_stay_with_each_checked_owner() -> Result<(), Box<dyn std::e
     loaves.add_rust_abi_cache(super::Arc::new(RustAbiCache::decode_owned(encode_native_facts(
         &facts,
     )?)?));
-    loaves.capture_rust_lookup_witnesses();
+    loaves.capture_rust_lookup_witnesses(crate::loaf_index::RustLookupWitnessSet::default());
     let mut checker = TypeChecker::new();
     checker.set_loaves(super::Arc::new(loaves));
     checker

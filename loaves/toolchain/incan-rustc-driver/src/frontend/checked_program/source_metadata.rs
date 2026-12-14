@@ -7,6 +7,7 @@ use incan_driver::loaf_publication::PublicationFacts;
 use incan_driver::session::{CompilationAnalysis, CompilationSession, RustFactsSetup};
 use incan_driver::unit::UnitDescription;
 use incan_frontend::library_manifest::LibraryManifest;
+use incan_frontend::loaf_index::RustLookupWitnessSet;
 use incan_frontend::parsed_module::ParsedModule;
 
 use super::attempt::source_metadata_attempt;
@@ -37,6 +38,7 @@ pub(in crate::frontend) fn checked_source_metadata(
         collect_codegraph: true,
         inspection,
         checked_metadata: true,
+        rust_witnesses: RustLookupWitnessSet::default(),
     };
     source_metadata_attempt(&request)
 }

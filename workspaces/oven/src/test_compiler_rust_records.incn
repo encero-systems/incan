@@ -115,6 +115,47 @@ pub def test_rust_edits_reach_only_the_owners_that_read_the_items() -> Result[No
     return stop_example_engine(binary, store)
 
 
+pub def test_a_reopened_check_keeps_the_rust_witnesses_of_owners_it_restores() -> Result[None, str]:
+    """
+    A moved overload provider reopens its caller after the edited reader was checked. The reader's new field read is
+    absent from Rust and from the previous graph, so its witness is the one the earlier attempt observed.
+    """
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("retry-readers")
+    store = scratch.path().joinpath("bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    make_directory(project.joinpath("src"))?
+    make_directory(project.joinpath("rust/src"))?
+    manifest = "[project]\nname = 'retry_readers'\nversion = '0.1.0'\n[project.scripts]\nmain = 'src/main.incn'\n"
+    facet = "[rust]\nname = 'retry_readers_native'\ntype = 'lib'\nbuild-script = false\n[rust.source]\nroot = 'rust'\n"
+    write(project.joinpath("loaf.toml"), manifest + facet)?
+    write(
+        project.joinpath("rust/src/lib.rs"),
+        "pub struct Holder {\n    pub value: i64,\n    pub other: i64,\n}\n\n"
+        + "pub fn make() -> Holder {\n    Holder { value: 4, other: 5 }\n}\n",
+    )?
+    overloads = (
+        "pub def convert(value: int) -> int:\n    return value\n\n"
+        + "pub def convert(value: str) -> str:\n    return value\n"
+    )
+    provider = project.joinpath("src/provider.incn")
+    reader = project.joinpath("src/reader.incn")
+    read_value = "from rust::retry_readers_native import make\n\npub def held() -> int:\n    holder = make()\n"
+    write(provider, overloads)?
+    write(reader, read_value + "    return holder.value\n")?
+    main = project.joinpath("src/main.incn")
+    write(
+        main,
+        "from provider import convert\nfrom reader import held\n\n"
+        + "def main() -> None:\n    println(convert(10))\n    println(convert(\"ten\"))\n    println(held())\n",
+    )?
+    _ = lowering_example_run(binary, main, store, "10\nten\n4")?
+    write(provider, '"""Move the overload provider coordinates."""\n\n' + overloads)?
+    write(reader, read_value + "    return holder.value + holder.other\n")?
+    _ = lowering_example_run(binary, main, store, "10\nten\n9")?
+    return stop_example_engine(binary, store)
+
+
 def staged_selector(store: Path, item: str) -> Result[bool, str]:
     """Observe the committed selector at the fixture's graph address."""
     graph = store_result(snapshot(store))?

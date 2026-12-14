@@ -10,6 +10,7 @@ use super::{
     retained_generated_member_owners, retained_namespace_bodies, runtime_declarations, settle_lowering_witnesses,
     validate_module_declarations,
 };
+use incan_frontend::loaf_index::RustLookupWitnessSet;
 
 pub(super) enum CheckedAttempt {
     Complete(CheckedProgram),
@@ -31,6 +32,9 @@ pub(super) struct AttemptRequest<'a> {
     pub(super) inspection: bool,
     /// Check the library's sources for its checked metadata only: no Rust facts and no native verification.
     pub(super) checked_metadata: bool,
+    /// The Rust lookup witnesses of this unit's compilation. A reopened attempt restores the owners an earlier attempt
+    /// checked, so every attempt collects into this one set.
+    pub(super) rust_witnesses: RustLookupWitnessSet,
 }
 
 /// Check the selected program and collect the current imports, physical owners and Body IR for this attempt.
@@ -354,7 +358,7 @@ fn analyzed_attempt(
     };
     let library = unit.kind == UnitKind::Library;
     if request.graph_body_output.is_some() && !library && unit.graph_rust_records.is_some() {
-        session.capture_rust_lookup_witnesses();
+        session.capture_rust_lookup_witnesses(request.rust_witnesses.clone());
     }
     let mut observers = AttemptObservers {
         callable_products: callable_products::CallableProducts::prepare(unit, &mut session),

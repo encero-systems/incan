@@ -1,6 +1,6 @@
 //! Rust facts admitted by this unit's bounded extractions.
 
-use super::{LoafIndex, LoafIndexError, LoafNamespace, RustLookupWitness};
+use super::{LoafIndex, LoafIndexError, LoafNamespace, RustLookupWitness, RustLookupWitnessSet};
 use crate::rust_abi_cache::{
     LibraryDeclarationKey, NativeDeclaration, NativeLookup, RustAbiCache, RustPublicRoot, RustTypeIdentity,
     select_rust_type, type_paths,
@@ -268,9 +268,10 @@ impl LoafIndex {
         self.resolve_rust_fact(path, |_| None, RustAbiCache::declaration_identity)?
     }
 
-    /// Enable publication for a single activation before any checked metadata is resolved.
-    pub fn capture_rust_lookup_witnesses(&mut self) {
-        self.rust_witnesses = Some(Arc::default());
+    /// Enable publication into `witnesses` before any checked metadata is resolved. Each attempt of one compilation
+    /// passes the same set: an owner an earlier attempt checked keeps its witnesses when a later attempt restores it.
+    pub fn capture_rust_lookup_witnesses(&mut self, witnesses: RustLookupWitnessSet) {
+        self.rust_witnesses = Some(witnesses);
         self.forget_resolved_rust_items();
     }
 
@@ -279,7 +280,7 @@ impl LoafIndex {
         let Some(witnesses) = &self.rust_witnesses else {
             return Ok(None);
         };
-        let witnesses = witnesses.lock().map_err(|_| "Rust lookup witness set is unavailable")?;
+        let witnesses = witnesses.lock().ok_or("Rust lookup witness set is unavailable")?;
         witnesses.get(selector).cloned().transpose()
     }
 
@@ -417,7 +418,7 @@ impl LoafIndex {
         if rust_lookup_is_frozen(selector) {
             return None;
         }
-        let mut witnesses = self.rust_witnesses.as_ref()?.lock().ok()?;
+        let mut witnesses = self.rust_witnesses.as_ref()?.lock()?;
         if let Some(retained) = witnesses.get(selector) {
             return retained.as_ref().ok().cloned();
         }

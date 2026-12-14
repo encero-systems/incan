@@ -10,6 +10,7 @@ use super::{
     validate_module_declarations,
 };
 use incan_driver::diagnostics::{capture_warning_output, emit_warning_output};
+use incan_frontend::loaf_index::RustLookupWitnessSet;
 
 mod attempt;
 pub(super) mod executable_diagnostics;
@@ -344,6 +345,7 @@ pub(super) fn collect_mixed_sources(
             collect_codegraph: false,
             inspection: false,
             checked_metadata: false,
+            rust_witnesses: RustLookupWitnessSet::default(),
         },
         graph_body_records,
     )
@@ -371,6 +373,7 @@ pub(super) fn check_collected_modules(
         collect_codegraph,
         inspection,
         checked_metadata: false,
+        rust_witnesses: RustLookupWitnessSet::default(),
     };
     let mut prior_body_evaluations = 0usize;
     let mut collected = collected.map(|sources| sources.bind_local_headers(rust));
