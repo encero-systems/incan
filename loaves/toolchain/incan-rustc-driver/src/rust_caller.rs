@@ -21,6 +21,8 @@ use rustc_lexer::{FrontmatterAllowed, TokenKind};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::rust_caller_result::CallResult;
+
 const CALLER_MODULE: &str = "caller";
 const INCAN_MODULE: &str = "incan";
 const CALLEE_CRATE: &str = "__incan_callee";
@@ -529,12 +531,13 @@ fn carrier_source(
     let mut source = format!(
         "extern crate alloc;\npub use {CALLEE_CRATE}::*;\npub mod {CALLER_MODULE} {{\n    pub mod {INCAN_MODULE} {{\n",
     );
+    let mut errors = String::new();
     for (name, anchor) in names {
         if let Some(function) = surface.function(name) {
             let native = signatures
                 .get(name.as_str())
                 .ok_or_else(|| format!("no admitted native signature for caller export `{name}`"))?;
-            source.push_str(&function_source(
+            let (wrapper, error) = function_source(
                 surface,
                 name,
                 anchor,
@@ -542,13 +545,18 @@ fn carrier_source(
                 native,
                 authorities.get(name.as_str()),
                 receipt,
-            )?);
+            )?;
+            source.push_str(&wrapper);
+            if let Some(error) = error {
+                errors.push_str(&format!("pub mod r#{name} {{ {error} }}\n"));
+            }
         } else {
             source.push_str(&format!("        pub use {CALLEE_CRATE}::r#{name};\n"));
         }
     }
     source.push_str(&format!(
-        "    }}\n    pub use ::{SUPPORT_CRATE}::errors::caller::{{CallerError, CallerErrorKind, CallerSite, VERSION as SUPPORT_VERSION}};\n\
+        "    }}\n    pub mod errors {{ {errors} }}\n\
+        pub use ::{SUPPORT_CRATE}::errors::caller::{{CallerError, CallerErrorKind, CallerSite, VERSION as SUPPORT_VERSION}};\n\
         const _: () = assert!(SUPPORT_VERSION.as_bytes().len() == 1 && SUPPORT_VERSION.as_bytes()[0] == b'1');\n\
         pub const RECEIPT_ID: &str = {receipt:?};\n\
         pub const METADATA: &str = include_str!(\"caller.json\");\n}}\n"
@@ -556,7 +564,7 @@ fn carrier_source(
     Ok(source)
 }
 
-/// Compose native parameters and the declared domain result with the shared boundary result.
+/// Preserve the checked native slots and generate the wrapper and its optional domain/boundary error enum.
 fn function_source(
     surface: &CallerSurface<'_>,
     name: &str,
@@ -565,7 +573,7 @@ fn function_source(
     native: &RustFunctionSig,
     authority: Option<&ProviderAuthority>,
     receipt: &str,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let mut parameters = Vec::new();
     let mut arguments = Vec::new();
     if function.params.len() != native.params.len() {
@@ -608,9 +616,16 @@ fn function_source(
     let call = format!("::{CALLEE_CRATE}::r#{name}({})", arguments.join(", "));
     let check = authority.map_or_else(String::new, |authority| authority.guard(&site));
     let (mode, body) = boundary_call(&site, &call, function.is_async);
-    Ok(format!(
-        "pub {mode}fn r#{name}{lifetime}({}) -> ::core::result::Result<{result}, super::CallerError> {{ {check}{body} }}\n",
-        parameters.join(", "),
+    let result = CallResult::new(&result);
+    let error_module = format!("super::errors::r#{name}");
+    Ok((
+        format!(
+            "pub {mode}fn r#{name}{lifetime}({}) -> {} {{ {check}{} }}\n",
+            parameters.join(", "),
+            result.signature(&error_module),
+            result.body(&body, &error_module),
+        ),
+        result.error_declaration(&public_path),
     ))
 }
 
@@ -695,6 +710,8 @@ fn export_metadata(
         }
         let result = surface.rust_type(&function.return_type)?;
         borrowed |= result.starts_with('&');
+        let public_result = public_type(&result, &function.return_type)?;
+        let (success, domain) = CallResult::new(&public_result).slots();
         exports.insert(
             name,
             json!({
@@ -704,7 +721,13 @@ fn export_metadata(
                 "ownership": if borrowed { "borrowed" } else { "owned" },
                 "host_capability": authorities.get(name).map(|authority| &authority.capability),
                 "parameters": parameters,
-                "return": public_type(&result, &function.return_type)?,
+                "return": success,
+                "domain_error": domain,
+                "error": if domain.is_some() {
+                    format!("{CALLER_MODULE}::errors::{name}::CallError")
+                } else {
+                    format!("{CALLER_MODULE}::CallerError")
+                },
             }),
         );
     }
