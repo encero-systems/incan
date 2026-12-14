@@ -4,12 +4,9 @@ from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue, parse
-from engine_client import service_generation, service_identity
-from engine_endpoint import connect_with
-from engine_messages import Message, Stop
 from engine_protocol_fixtures import linked_home, owner_stop
-from engine_wire import zero_id
 from files import json_text, parse_json, write
+from lowering_record_fixtures import stop_example_engine
 from json_fields import required_flag, required_int, required_items, required_text
 from rust_target import decoded
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
@@ -35,7 +32,7 @@ pub def test_an_overlay_is_answered_by_a_check_alone() -> Result[None, str]:
     answered = overlay(binary, source, buffer, store)
     repeated = overlay(binary, source, buffer, store)
     if store.exists():
-        stop_engine(binary, store)?
+        stop_example_engine(binary, store)?
     answer = answered?
     text = json_text(answer)?
     work = answer.require("work").map_err((error) => f"{error.message()}: {text}")?
@@ -69,7 +66,7 @@ pub def test_a_saved_buffer_runs_on_its_build_overlays_work() -> Result[None, st
     built = overlay_with(binary, source, source, store, ["--build"])
     ran = records_run(binary, source, store)
     if store.exists():
-        stop_engine(binary, store)?
+        stop_example_engine(binary, store)?
     answer = built?
     text = json_text(answer)?
     assert required_flag(answer, "ok")?, text
@@ -95,7 +92,7 @@ pub def test_a_hover_answers_an_imported_signature_from_the_editor_views_records
     imported = overlay_with(binary, source, source, store, ["--hover", "5:17"])
     own = overlay_with(binary, source, source, store, ["--hover", "4:5"])
     if store.exists():
-        stop_engine(binary, store)?
+        stop_example_engine(binary, store)?
     _ = ran?
     imported_answer = imported?
     own_answer = own?
@@ -138,7 +135,7 @@ pub def test_a_hover_reads_a_callable_from_a_compiled_path_dependency() -> Resul
     ran = records_run(binary, source, store, profile="release")
     hovered = overlay_with(binary, source, source, store, ["--profile", "release", "--hover", "4:18"])
     if store.exists():
-        stop_engine(binary, store)?
+        stop_example_engine(binary, store)?
     _, stdout = ran?
     assert stdout == "1999\n", stdout
     answer = hovered?
@@ -158,7 +155,7 @@ pub def test_a_keystroke_checks_only_the_function_it_edits() -> Result[None, str
     ran = records_run(binary, source, store)
     answered = overlay(binary, helper, buffer, store)
     if store.exists():
-        stop_engine(binary, store)?
+        stop_example_engine(binary, store)?
     baseline, _ = ran?
     baseline_text = json_text(baseline)?
     assert count(baseline, "all_declarations")? == 3, baseline_text
@@ -188,7 +185,7 @@ def linked_project_editor(root: Path, binary: str) -> Result[None, str]:
     saved = overlay_with(binary, helper, helper, store, ["--build"])
     checked = overlay(binary, helper, buffer, store)
     if store.exists():
-        stop_engine(binary, store)?
+        stop_example_engine(binary, store)?
     report, _ = linked?
     native_work = json_text(report)?
     assert count(report, "all_declarations")? == 1, native_work
@@ -220,7 +217,7 @@ pub def test_a_keystroke_writes_no_page_an_earlier_keystroke_wrote() -> Result[N
     first = overlay(binary, helper, first_buffer, store)
     second = overlay(binary, helper, second_buffer, store)
     if store.exists():
-        stop_engine(binary, store)?
+        stop_example_engine(binary, store)?
     _ = ran?
     first_text = json_text(first?)?
     answer = second?
@@ -289,7 +286,7 @@ pub def test_a_keystroke_after_a_save_writes_only_the_pages_the_save_changed() -
     built = overlay_with(binary, helper, helper, store, ["--build"])
     second = overlay(binary, helper, second_buffer, store)
     if store.exists():
-        stop_engine(binary, store)?
+        stop_example_engine(binary, store)?
     _ = ran?
     _ = wrote?
     first_text = json_text(first?)?
@@ -366,19 +363,6 @@ def records_run(
 def count(value: JsonValue, name: str) -> Result[int, str]:
     """Read one required integer field."""
     return required_int(value, name)
-
-
-def stop_engine(binary: str, store: Path) -> Result[None, str]:
-    """Stop the private store's engine after the request."""
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    mut channel = connect_with(store, identity, binary).map_err((refusal) => refusal.detail)?
-    channel
-        .send(zero_id(), Message.Stop(Stop(reason="overlay request test completed")))
-        .map_err((refusal) => refusal.detail)?
-    _ = channel.receive().map_err((refusal) => refusal.detail)?
-    _ = channel.transport.close()
-    return Ok(None)
 
 
 @test_fixture(autouse=true)

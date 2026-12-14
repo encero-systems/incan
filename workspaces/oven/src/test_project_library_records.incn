@@ -3,8 +3,8 @@
 from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
-from engine_protocol_fixtures import stop_engine
 from files import make_directory, read_bytes, write
+from lowering_record_fixtures import stop_example_engine
 from home import dependency_artifact_dir
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
@@ -24,7 +24,7 @@ pub def test_a_library_edit_replaces_the_selected_project_program() -> Result[No
     mut stopped: Result[None, str] = Ok(None)
     for store in [bakery, fresh_bakery]:
         if store.joinpath("CURRENT").is_file():
-            match stop_engine(store, binary):
+            match stop_example_engine(binary, store):
                 Ok(_) => pass
                 Err(reason) => stopped = Err(reason)
     exercised?

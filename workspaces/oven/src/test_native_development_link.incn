@@ -8,8 +8,14 @@ from std.fs import Path
 from std.json import JsonValue
 from files import parse_json, read, write
 from observation import file_digest
-from engine_protocol_fixtures import json_text_is, stop_engine
-from lowering_record_fixtures import FINGERPRINT_NAME_COLUMN, FINGERPRINT_VALUE_COLUMN, command_proof, proof_count
+from engine_protocol_fixtures import json_text_is
+from lowering_record_fixtures import (
+    FINGERPRINT_NAME_COLUMN,
+    FINGERPRINT_VALUE_COLUMN,
+    command_proof,
+    proof_count,
+    stop_example_engine,
+)
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from error_text import json_result
@@ -52,7 +58,7 @@ pub def test_development_link_does_not_rehash_an_unchanged_regular_object() -> R
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     outcome = exercise_development_link(root, binary)
     if root.joinpath("bakery/CURRENT").is_file():
-        stop_engine(root.joinpath("bakery"), binary)?
+        stop_example_engine(binary, root.joinpath("bakery"))?
     return outcome
 
 

@@ -8,15 +8,15 @@ from rust::std::thread import sleep
 from rust::std::time import Duration
 from std.environ import get_or
 from std.fs import Path
-from engine_client import service_generation, service_identity
+from engine_client import service_generation
 from std.json import JsonValue
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.ipc import Connection, dial
 from engine_channel import Channel
-from engine_endpoint import connect_with, endpoint, handshake
-from engine_messages import Message, Release, Stop
+from engine_endpoint import endpoint, handshake
+from engine_messages import Message, Release
 from engine_state import Identity
-from engine_wire import Refusal, zero_id
+from engine_wire import Refusal
 from std.encoding.hex import hexlify
 
 
@@ -60,22 +60,6 @@ pub def json_text_is(document: JsonValue, key: str, expected: str) -> bool:
             match value.as_str():
                 None => return false
                 Some(found) => return found == expected
-
-
-pub def stop_engine(store: Path, binary: str) -> Result[None, str]:
-    """Stop the records engine serving `store`, and require its acknowledgment."""
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    mut channel = connect_with(store, identity, binary).map_err(detail)?
-    channel.send(zero_id(), Message.Stop(Stop(reason="execution collection proof completed"))).map_err(detail)?
-    stopped = channel.receive().map_err(detail)?
-    match stopped.message:
-        Message.Event(value) =>
-            assert value.status == "Stopping"
-        _ => return Err("execution collection proof did not stop its engine")
-    # Stop is acknowledged; peer withdrawal may race the local shutdown.
-    _ = channel.transport.close()
-    return Ok(None)
 
 
 pub def await_exit(mut child: Process, expected_success: bool) -> Result[None, str]:
