@@ -36,7 +36,8 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
         ],
     )?;
     verify_indexed_list_entry(&native)?;
-    verify_body_externals(&native, "retain_workspace", &["core::clone::Clone::clone"])
+    verify_body_externals(&native, "retain_workspace", &["core::clone::Clone::clone"])?;
+    verify_body_externals(&native, "display_carrier", &["incan_native_runtime::format_carrier"])
 }
 
 /// Demand one checked function and verify the exact native call paths it requested.

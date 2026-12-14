@@ -314,6 +314,7 @@ fn declare_direct_operand(
             source,
             !input.fields.is_empty(),
             incan_semantics_core::body_ir::FormatStyle::Display,
+            intrinsics,
             span,
             externals,
         )? {

@@ -464,6 +464,7 @@ pub(crate) fn declare_read(
             root,
             selected,
             fields,
+            intrinsics,
             span,
             externals,
         )?;
@@ -521,6 +522,7 @@ fn value_read_signature(
     root: PlanType,
     selected: PlanType,
     fields: &[internal_models_native::namespace_nominal_records::FrameFieldRead],
+    intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<Option<GuardedReadSignature>, String> {
@@ -540,10 +542,14 @@ fn value_read_signature(
                     externals.push(formatter.declare(span));
                     None
                 } else {
-                    crate::frame_format_uses::declare_format_carrier(frame, selected, true, style, span, externals)?
+                    crate::frame_format_uses::declare_format_carrier(
+                        frame, selected, true, style, intrinsics, span, externals,
+                    )?
                 }
             }
-            _ => crate::frame_format_uses::declare_format_carrier(frame, selected, true, style, span, externals)?,
+            _ => crate::frame_format_uses::declare_format_carrier(
+                frame, selected, true, style, intrinsics, span, externals,
+            )?,
         };
         if let Some(kind) = effect {
             signature.native_effects.push(NativeCallee {

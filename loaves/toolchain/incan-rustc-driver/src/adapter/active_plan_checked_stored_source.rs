@@ -384,4 +384,8 @@ pub def retain_workspace(path: Path) -> Result[Option[tuple[Path, Dict[str, str]
     if found is not None:
         return Ok(found)
     return Ok(None)
+
+
+pub def display_carrier(status: Option[i32]) -> str:
+    return f"status={status}"
 "#;

@@ -1,7 +1,9 @@
 //! Select injected formatting helpers from checked source storage.
 
 use incan_lang::lang::derives::DeriveId;
-use incan_mir_plan_native::{CalleeKind, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_mir_plan_native::{
+    CalleeKind, Carrier, EnumDeclaration, ExternalFunction, PlanType, SourceSpan, carrier_position, is_carrier_index,
+};
 use incan_semantics_core::body_ir::{
     AssertionKind, Body, BuiltinFnId, CallableTarget, Callee, Constant, FormatPart, FormatStyle, Operand, PlaceElem,
     Rvalue, Statement, StatementKind,
@@ -105,7 +107,15 @@ pub(crate) fn declare_format_use(
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<Option<CalleeKind>, String> {
     let ty = selected_field_type(frame, usage.local, &usage.fields, intrinsics)?;
-    declare_format_carrier(frame, ty, !usage.fields.is_empty(), usage.style, span, externals)
+    declare_format_carrier(
+        frame,
+        ty,
+        !usage.fields.is_empty(),
+        usage.style,
+        intrinsics,
+        span,
+        externals,
+    )
 }
 
 /// Use checked storage that has already been resolved at a native value boundary.
@@ -114,6 +124,7 @@ pub(crate) fn declare_format_carrier(
     ty: PlanType,
     projected: bool,
     style: FormatStyle,
+    intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<Option<CalleeKind>, String> {
@@ -153,6 +164,14 @@ pub(crate) fn declare_format_carrier(
             }
         }
         PlanType::Enum(owner, name) | PlanType::EnumRef(owner, name) => {
+            if !debug
+                && is_carrier_index(*owner)
+                && let Some(carrier) = intrinsics.get(crate::plan_indices::table_position(carrier_position(*owner)))
+                && carrier.carrier != Carrier::Declared
+            {
+                externals.push(carrier_display_declaration(*owner, &carrier.name, span));
+                return Ok(None);
+            }
             let declaration = usize::try_from(*owner)
                 .ok()
                 .and_then(|owner| frame.module.enum_declarations.get(owner));
@@ -204,4 +223,15 @@ pub(crate) fn declare_format_carrier(
         _ => None,
     };
     Ok(native.map(|argument| CalleeKind::FormatValue(argument, debug)))
+}
+
+/// Declare the standard carrier display routine using the same shared enum loan as emission.
+pub(crate) fn carrier_display_declaration(owner: i64, name: &str, span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "incan_native_runtime::format_carrier".into(),
+        type_arguments: vec![PlanType::Enum(owner, name.to_owned())],
+        parameters: vec![PlanType::EnumRef(owner, name.to_owned())],
+        return_type: PlanType::String,
+        span: span.clone(),
+    }
 }

@@ -1060,16 +1060,8 @@ pub fn none_operand(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> 
 /// Render a retained standard carrier through legacy Debug formatting, without moving the source.
 pub fn format_carrier(builder: &mut Builder, source: Place, span: &SourceSpan) -> Result<Place, String> {
     let (owner, declaration) = carrier_layout(builder, &place_type(&builder.locals, &source))?;
-    let ty = PlanType::Enum(owner, declaration.name.clone());
-    Ok(borrowed_native_value(
-        builder,
-        "incan_native_runtime::format_carrier",
-        source,
-        ty,
-        PlanType::EnumRef(owner, declaration.name),
-        PlanType::String,
-        span,
-    ))
+    let display = crate::frame_format_uses::carrier_display_declaration(owner, &declaration.name, span);
+    Ok(emit_borrowed_native_value(builder, source, display, span))
 }
 
 /// Transfer active payload owners before replacing and tracking one concrete carrier destination.
