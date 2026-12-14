@@ -47,7 +47,7 @@ from std.primitives.views import MappedFile, MappedView
 from loaf.trace.schema import Clock, Operation
 from loaf.ipc import session_id
 from loaf.store.files import file_digest
-from loaf.store.index import Location, entries as index_entries
+from loaf.store.index import Location
 from loaf.store.index import read_page as index_page, search as index_search
 from loaf.store.index import copied_index_bytes, page_directory, page_path, page_checked_bytes, page_reads, pages_checked, view_digest
 from loaf.store.index import PageWriter, install_pack, installed_reference
@@ -78,12 +78,14 @@ from loaf.store.manifest import MANAGED_MANIFEST_SCHEMA, MANIFEST_SCHEMA, check_
 pub from loaf.store.manifest import manifest_path
 from loaf.store.path import StorePath as Path
 from loaf.store.payloads import store_ordered_payloads
-from loaf.store.pending import pending_writes
+from loaf.store.pending import PendingWrites, pending_writes
+from loaf.store.record_journal import RecordObservation, RecordObservations
 from loaf.store.repair import readmit_ordered_payload
 from loaf.store.relocated_frames import open_frame
 from loaf.store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
 pub from loaf.store.segment_reads import SegmentValue
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
+pub from loaf.store.segment_verification import segments, verify_segments
 from loaf.store.view_layers import (
     first_visible_key, inherited_index, revision, validate_layer_writes, visible_entries, visible_location,
     visible_prefix_entries,
@@ -185,6 +187,8 @@ pub model Transaction:
     pub writes: list[Rc[Write]]
     pub payloads: list[PreparedPayload] = []
     pub snapshot_pins: list[Snapshot] = []
+    # Requested change feeds derive their before and after revisions from this commit's selected frames.
+    pub observations: list[RecordObservation] = []
     # The view revision a compared publication read; it publishes only while the view still has that revision.
     pub compared: Option[str] = None
     pub logical_base: Option[int] = None
@@ -698,58 +702,6 @@ pub def revisions_with_prefix(view: Snapshot, prefix: str) -> Result[list[str], 
     return Ok(live)
 
 
-pub def segments(view: Snapshot) -> Result[list[str], StoreError]:
-    """
-    The segments the generation's views reach, sorted: each segment one of their indexes locates a frame in.
-
-    A manifest does not list them, so the manifest a commit writes does not grow with the generations; verification
-    and tests walk the indexes instead, and collection already marks segments by that walk.
-    """
-    mut found: set[str] = set()
-    for entry in view.views.as_ref():
-        if entry.root == "":
-            continue
-        for leaf in index_entries(view.root, entry.root).map_err(index_failure)?:
-            if let Some(location) = leaf.location:
-                found.add(location.segment)
-    return Ok(sorted([name for name in found]))
-
-
-pub def verify_segments(view: Snapshot) -> list[StoreError]:
-    """
-    Read every byte of every segment the generation's views reach and report content-name damage, and each segment
-    that is there but could not be read.
-    """
-    mut damaged: list[StoreError] = []
-    mut reached: list[str] = []
-    mut evacuated: set[str] = set()
-    match segments(view):
-        Ok(names) => reached = names
-        Err(error) => damaged.append(error)
-    for digest in reached:
-        path = view.root.joinpath("segments").joinpath(f"{digest}.seg")
-        if view.root.managed_layouts and not path.exists():
-            evacuated.add(digest)
-            continue
-        match file_digest(path, "sha256"):
-            Err(error) => damaged.append(unreadable_failure(path, error))
-            Ok(found) =>
-                if hexlify(found) != digest:
-                    damaged.append(failure(StoreFailure.Integrity, path.value, "segment does not match its digest"))
-    if len(evacuated) > 0:
-        for root in view.views.as_ref():
-            match index_entries(view.root, root.root):
-                Err(error) => damaged.append(index_failure(error))
-                Ok(leaves) =>
-                    for leaf in leaves:
-                        if let Some(location) = leaf.location:
-                            if location.segment in evacuated:
-                                match read_frame(view.root, leaf.key, location):
-                                    Err(error) => damaged.append(error)
-                                    Ok(_) => pass
-    return damaged
-
-
 # ---- Segments ----
 
 
@@ -917,6 +869,7 @@ pub class PublicationOrder:
         mut compared: Dict[str, str] = {}
         mut defaults: dict[str, HistoryPolicy] = {}
         mut logical_bases: dict[str, int] = {}
+        mut observations: Dict[str, RecordObservations] = {}
         for transaction in transactions:
             if (
                 transaction.root.placement != root.placement
@@ -927,6 +880,7 @@ pub class PublicationOrder:
             check_view_key(transaction.view)?
             if transaction.view not in writes:
                 writes[transaction.view] = []
+                observations[transaction.view] = RecordObservations()
             writes[transaction.view].extend(transaction.writes)
             if let Some(revision) = transaction.compared:
                 compared[transaction.view] = revision
@@ -934,7 +888,9 @@ pub class PublicationOrder:
                 logical_bases[transaction.view] = logical
             if let Some(policy) = transaction.history_default:
                 defaults[transaction.view] = policy
-        mut changed: Dict[str, tuple[Snapshot, list[Rc[Write]]]] = {}
+            if len(transaction.observations) > 0:
+                observations[transaction.view].add(transaction.observations)
+        mut changed: Dict[str, tuple[Snapshot, PendingWrites]] = {}
         for view in sorted([name for name in writes.keys()]):
             current = match view == selected_view:
                 true => latest
@@ -945,8 +901,9 @@ pub class PublicationOrder:
             if require_unchanged and base_moved:
                 return Err(revision_conflict(view))
             validate_layer_writes(current, writes[view])?
-            remaining = pending_writes(current, writes[view])?
-            if len(remaining) > 0:
+            let observed: Borrowed[RecordObservations] = observations[view]
+            remaining = pending_writes(current, writes[view], observed.keys)?
+            if len(remaining.writes) > 0:
                 if base_moved:
                     return Err(revision_conflict(view))
                 changed[view] = (current, remaining)
@@ -963,7 +920,8 @@ pub class PublicationOrder:
             directory = staged.joinpath(hexlify(sha256.digest(name.encode("utf-8"))))
             change = changed[name]
             current, remaining = change
-            staged_roots[name] = stage_view(root, current, remaining, directory, writer)?
+            let observed: Borrowed[RecordObservations] = observations[name]
+            staged_roots[name] = stage_view(root, current, remaining, observed, directory, writer)?
         installing = begin_work()
         pages = staged.joinpath("pages")
         ensure_directory(page_directory(root))?
