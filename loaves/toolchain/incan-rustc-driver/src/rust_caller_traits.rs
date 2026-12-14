@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use incan_frontend::api_metadata::ApiDeclaration;
 use incan_frontend::library_manifest::{
-    LibraryManifest, ParamExport, ParamKindExport, ReceiverExport, TypeBoundExport, TypeRef,
+    LibraryManifest, ParamExport, ParamKindExport, ReceiverExport, TypeBoundExport, TypeRef, VisitTypeRefs,
     resolved_type_from_manifest_type_ref,
 };
 use incan_frontend::typechecker::semantic_type_from_resolved;
@@ -228,7 +228,17 @@ fn input(parameter: &ParamExport) -> Option<IncanCallableParam> {
     })
 }
 
-/// Decode the checked signature with the same semantic types the compiler imported from the manifest.
+/// Convert dependency bindings into canonical Body IR carriers before decoding a checked caller signature.
 pub(crate) fn semantic_type(reference: &TypeRef) -> IncanType {
-    semantic_type_from_resolved(&resolved_type_from_manifest_type_ref(reference))
+    let mut native = reference.clone();
+    native.visit_type_refs(&mut |leaf| {
+        if let TypeRef::Named { name, origin } | TypeRef::Applied { name, origin, .. } = leaf
+            && let Some(identity) = origin.as_ref().and_then(|origin| origin.canonical.hydrate())
+            && let Some(carrier) = incan_semantics_core::body_ir::nominal_carrier_key(&identity)
+        {
+            *name = carrier;
+            *origin = None;
+        }
+    });
+    semantic_type_from_resolved(&resolved_type_from_manifest_type_ref(&native))
 }
