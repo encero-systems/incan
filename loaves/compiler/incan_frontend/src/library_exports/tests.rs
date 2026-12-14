@@ -84,7 +84,11 @@ fn projected_callable_alias_retains_provider_default_flags() -> Result<(), Strin
     };
     let projected = checked_projected_function_export("basic_config", &SymbolKind::Function(info))
         .ok_or_else(|| "expected projected function".to_string())?;
-    let manifest = crate::library_manifest::function_export_from_checked("demo", &projected);
+    let manifest = crate::library_manifest::function_export_from_checked(
+        "demo",
+        &projected,
+        crate::library_manifest::ParameterDefaults::Public,
+    );
     assert_eq!(manifest.params.len(), 1);
     assert!(manifest.params[0].has_default);
     Ok(())
