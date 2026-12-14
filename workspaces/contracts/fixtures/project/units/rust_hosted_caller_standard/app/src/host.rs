@@ -1,3 +1,4 @@
+use incan::caller::errors::std::{environ, toml};
 use incan::caller::{CallerError, CallerErrorKind, METADATA, RECEIPT_ID};
 use incan::std::{collections::OrdinalMap, environ::get, r#async::yield_now, toml::parse};
 use std::future::Future;
@@ -7,16 +8,16 @@ fn host_owns_future(future: impl Future<Output = Result<(), CallerError>>) {
     drop(future);
 }
 
-fn main() -> Result<(), CallerError> {
-    assert!(parse("ready = true".to_owned())?.is_ok());
-    assert!(parse("ready = ".to_owned())?.is_err());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _parsed = parse("ready = true".to_owned())?;
+    assert!(matches!(parse("ready = ".to_owned()), Err(toml::parse::CallError::Domain(_))));
     host_owns_future(yield_now());
     match get("INCAN_CALLER_FIXTURE".to_owned()) {
-        Err(failure) => {
+        Err(environ::get::CallError::Boundary(failure)) => {
             assert_eq!(failure.kind, CallerErrorKind::Capability);
             assert_eq!(failure.site.path, "incan::std::environ::get");
         }
-        Ok(_) => panic!("the governed Rust host admitted an environment read without a grant"),
+        _ => return Err("expected a host capability refusal".into()),
     }
     assert!(METADATA.contains(RECEIPT_ID));
     assert!(METADATA.contains("std::toml::parse"));
@@ -26,6 +27,6 @@ fn main() -> Result<(), CallerError> {
 
 /// Run the Rust host against the installed standard caller facade.
 #[test]
-fn installed_standard_caller() -> Result<(), CallerError> {
+fn installed_standard_caller() -> Result<(), Box<dyn std::error::Error>> {
     main()
 }

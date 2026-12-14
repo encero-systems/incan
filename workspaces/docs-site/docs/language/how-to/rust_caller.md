@@ -35,15 +35,13 @@ path = "src/main.rs"
 use policy::caller::incan::evaluate;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    match evaluate(7)? {
-        Ok(score) => println!("{score}"),
-        Err(reason) => eprintln!("{reason}"),
-    }
+    let score = evaluate(7)?;
+    println!("{score}");
     Ok(())
 }
 ```
 
-Run `oven build app` from the workspace. Oven infers the workspace dependency from the Rust item path and prints the executable it built. The outer Rust `Result` carries a caller failure. The inner `Result<i64, String>` is the outcome declared by `evaluate`. A Rust host polls a projected Incan `async def` through the host's own async context.
+Run `oven build app` from the workspace. Oven infers the workspace dependency from the Rust item path and prints the executable it built. The `?` returns either failure from `evaluate`. To handle them separately, match `policy::caller::errors::evaluate::CallError::Domain(reason)` for the Incan `String` and `CallError::Boundary(error)` for the shared `CallerError`. A Rust host polls a projected Incan `async def` through the host's own async context.
 
 Run `incan inspect caller policy` before writing an import to see the library's checked eligible exports and any ineligible signatures. For a build that uses the library, the caller metadata is available through `policy::caller::METADATA`. Its receipt identity and source map link a runtime failure to the build and export.
 
