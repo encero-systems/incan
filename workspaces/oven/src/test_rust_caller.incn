@@ -26,9 +26,6 @@ path = "src/main.rs"
 [[rust.bin]]
 name = "caller_other"
 path = "src/other.rs"
-
-[dependencies]
-caller_policy = { path = "../policy" }
 """
 
 const POLICY: str = """
@@ -40,16 +37,18 @@ version = "1.0.0"
 const FIRST_CALLER: str = """
 use caller_policy::caller::incan::evaluate;
 
-fn main() {
-    println!("{}", evaluate(19));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("{}", evaluate(19)?);
+    Ok(())
 }
 """
 
 const SECOND_CALLER: str = """
-use caller_policy::{caller::incan::{size as count}};
+use ::caller_policy::{caller::incan::{size as count}};
 
-fn main() {
-    println!("{}", count());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("{}", count()?);
+    Ok(())
 }
 """
 
@@ -60,7 +59,7 @@ pub def test_a_rust_bake_selects_one_caller_facet_and_admits_its_callee() -> Res
 
     1. Bake a workspace whose two Rust binaries reference separate public items of a sibling Incan library.
     2. Require one compiled carrier and retain its exact callee identity and source map.
-    3. Reuse the unchanged bake, rebuild for a shape edit, and refuse a stale artifact pairing.
+    3. Reuse the unchanged bake, then rebuild for body and shape edits and refuse a stale artifact pairing.
     """
     scratch = scratch_directory()?
     root = io_result(scratch.path().resolve())?
@@ -95,17 +94,31 @@ def verify_caller_bake(root: Path, store: Path) -> Result[None, str]:
     assert [string_value(item)? for item in required_items(carrier.receipt, "items")?] == ["evaluate", "size"]
     assert sorted(nested(carrier.receipt, "source_map").keys()) == ["evaluate", "size"]
     carrier.require_callee("caller_trial", loaf, Path(callee))?
-    # 3. The next bake keeps both Rust executables, and a shape edit makes the previous pair inadmissible.
+    plan = caller_plan(app)?
+    assert text(carrier.receipt, "caller_unit") in plan
+    assert text(carrier.receipt, "callee_unit") in plan
+    assert "\"source_map\"" in plan
+    # 3. A body edit changes the native unit even though its caller ABI stays the same on the pinned rustc.
     warm = bake(app, store)?
     assert len(warm.split("reused caller facet caller_policy (target)")) == 2, warm
     assert "compiled caller facet" not in warm and "compiled caller_trial" not in warm and "compiled caller_other" not in warm
+    write(source, provider("int", "requested + 1"))?
+    body = bake(app, store)?
+    assert len(body.split("compiled caller facet caller_policy (target)")) == 2, body
+    assert len(body.split("compiled caller_trial")) == 2 and len(body.split("compiled caller_other")) == 2, body
+    run_binary(body, "caller_trial", "20\n")?
+    _body_loaf, _body_callee, changed_body = selection(output)?
+    assert text(carrier.receipt, "caller_unit") != text(changed_body.receipt, "caller_unit")
+    assert text(carrier.receipt, "caller_abi_version") == text(changed_body.receipt, "caller_abi_version")
+
+    # 4. A changed signature also changes the caller ABI and makes the old pair inadmissible.
     write(source, provider("str", 'str(requested) + " changed signature"'))?
     edited = bake(app, store)?
     assert len(edited.split("compiled caller facet caller_policy (target)")) == 2, edited
     assert len(edited.split("compiled caller_trial")) == 2 and len(edited.split("compiled caller_other")) == 2, edited
     run_binary(edited, "caller_trial", "19 changed signature\n")?
     current_loaf, current_callee, projected = selection(output)?
-    assert text(carrier.receipt, "caller_unit") != text(projected.receipt, "caller_unit")
+    assert text(changed_body.receipt, "caller_abi_version") != text(projected.receipt, "caller_abi_version")
     assert text(carrier.receipt, "callee_unit") != text(projected.receipt, "callee_unit")
     match carrier.require_callee("caller_trial", current_loaf, Path(current_callee)):
         Ok(_) => return Err("bake admitted a Rust caller carrier paired with the wrong Incan library")
@@ -113,6 +126,54 @@ def verify_caller_bake(root: Path, store: Path) -> Result[None, str]:
             assert "Loaf caller_trial, Rust unit calling caller_policy::caller::incan (items evaluate, size)" in reason
             assert text(carrier.receipt, "callee_unit") in reason and text(projected.receipt, "callee_unit") in reason
             assert "Bake the caller and callee together" in reason
+    return Ok(None)
+
+
+pub def test_a_rust_caller_refuses_a_workspace_member_without_an_incan_library() -> Result[None, str]:
+    """Distinguish a known ineligible provider from a missing crate or a failure compiling its body."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    store = root.joinpath("bakery")
+    app = root.joinpath("app")
+    policy = root.joinpath("policy")
+    make_directory(app.joinpath("src"))?
+    make_directory(policy.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), '[workspace]\nmembers = ["app", "policy"]\n')?
+    write(app.joinpath("loaf.toml"), CALLER)?
+    write(app.joinpath("src/main.rs"), FIRST_CALLER)?
+    write(app.joinpath("src/other.rs"), SECOND_CALLER)?
+    write(policy.joinpath("loaf.toml"), POLICY)?
+    write(policy.joinpath("src/lib.rs"), "pub fn evaluate(x: i64) -> i64 { x }\n")?
+    refused = bake(app, store)
+    if store.joinpath("CURRENT").is_file():
+        _ = stop_engines(store).map_err((error) => error.detail)?
+    match refused:
+        Ok(_) => return Err("bake admitted a Rust-only Loaf as an Incan caller provider")
+        Err(reason) =>
+            assert "caller_policy::caller::incan is ineligible" in reason, reason
+            assert "has no checked Incan library facet" in reason, reason
+    return Ok(None)
+
+
+pub def test_caller_inspection_lists_unreferenced_exports_and_refuses_callable_parameters() -> Result[None, str]:
+    """Discover the full checked public API without a Rust consumer or a native caller artifact."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), POLICY)?
+    write(root.joinpath("src/lib.incn"), provider("int", "requested") + """
+
+pub def capture(callback: Callable[(int) -> int]) -> int:
+    \"\"\"Use a caller-ineligible function value.\"\"\"
+    return callback(1)
+""")?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    answer = Command.new(binary).args(["inspect", "caller", root.0]).output().map_err((error) => str(error))?
+    assert answer.status.success(), decoded(answer.stderr)
+    output = decoded(answer.stdout)
+    assert "\"unused\"" in output
+    assert "parameter `callback`: Incan callable values have no public Rust boundary representation" in output
+    assert not root.joinpath("target/incan/rust/debug/callers").exists()
     return Ok(None)
 
 
@@ -144,6 +205,16 @@ def bake(project: Path, store: Path) -> Result[str, str]:
         .env("INCAN_BAKERY", store.0)
         .output()
         .map_err((error) => str(error))?
+    if not result.status.success():
+        return Err(decoded(result.stderr))
+    return Ok(decoded(result.stdout))
+
+
+def caller_plan(project: Path) -> Result[str, str]:
+    """Read the actual selected caller plan through the normal Oven inspection entry point."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = Command.new(binary).args(["inspect", "caller-plan", project.0, "--profile", "release"])
+        .output().map_err((error) => str(error))?
     if not result.status.success():
         return Err(decoded(result.stderr))
     return Ok(decoded(result.stdout))

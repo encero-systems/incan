@@ -18,12 +18,19 @@ from json_fields import required_text
 from scratch import scratch_directory
 from cli_help import render
 from graph_dependencies import prepare_metadata_unit
+from graph_bindings import read_graph_bindings
+from graph_incan import inspect_prepared, interface_directory
 from intake import ManifestReader, entry_source
+from loaf_local_graph import LocalDemand, local_facets
 from registry_inspection import inspect_registry
+from retained_readings import file_reading
+from rust_activation import DependencyDomain
+from rust_caller_graph import CallerIntake, caller_driver, can_supply_caller
 from rust_metadata_admission import write_metadata_unit
-from toolchain import load_toolchain
+from rust_target import target_configuration
+from toolchain import Toolchain, load_toolchain, rust_compiler
 from error_text import json_result
-from unit import UnitDescription, describe
+from unit import UnitDescription, describe, project_root_of
 from unit_compiler import run_compiler
 from unit_rust import toolchain_for
 from vocabulary import read_vocabulary
@@ -228,22 +235,9 @@ def checked_source(path: Path, include_vocabulary: bool) -> Result[CheckedSource
     2. Read the checked source interface from this invocation's private directory.
     3. Read the selected producer's descriptors from the resulting manifest.
     """
-    # 1. Every declaration a library would export is checked exactly as a dependent sees it.
-    unit = described_library(path, "debug")?
-    toolchain = toolchain_for(unit)?
-    prepared = prepare_metadata_unit(unit, toolchain)?
-    ready = match include_vocabulary:
-        true => read_vocabulary(prepared.unit, toolchain)?
-        false => prepared.unit
-    # 2. Keep the description, its admitted facts and its checked interface together until the metadata has been read.
     temporary = io_result(TemporaryDirectory.try_new())?
     directory = temporary.path()
-    description = write_metadata_unit(ready, toolchain, directory, prepared.reads_rust_facts)?
-    check = ["--source-interface", description.0, toolchain.sysroot, directory.0, "--checked-metadata", "--inspection"]
-    code = run_compiler(toolchain, check)?
-    if code != 0:
-        return Err(f"{unit.source}: the compiler could not check the source interface (exit {code})")
-    # 3. Native publication and source metadata use the same validated descriptor record.
+    ready = checked_interface(path, include_vocabulary, directory)?
     manifest_path = directory.joinpath(f"{artifact_stem(ready.package)}.metadata.json")
     manifest = read_json(manifest_path)?
     return Ok(CheckedSource(
@@ -251,6 +245,91 @@ def checked_source(path: Path, include_vocabulary: bool) -> Result[CheckedSource
         unit=ready,
         registration=manifest.get("vocab"),
     ))
+
+
+pub def inspect_caller(arguments: list[str]) -> Result[i32, str]:
+    """Print the full checked caller eligibility of one library without building any carrier."""
+    if arguments == ["--help"]:
+        println("Usage: incan inspect caller PATH")
+        return Ok(0)
+    if len(arguments) != 1 or arguments[0].startswith("-"):
+        return Err("caller expects an Incan library path")
+    println(json_result(caller_document(Path(arguments[0]), "debug")?.to_pretty_json())?)
+    return Ok(0)
+
+
+pub def caller_for_document(document: Path, library: str, profile: str) -> Result[JsonValue, str]:
+    """Resolve a workspace caller completion through exactly the same crate-name table used by Oven planning."""
+    project = match project_root_of(document):
+        Some(root) => io_result(root.resolve())?
+        None => return Err(f"{document.0}: no workspace project for a Rust caller")
+    toolchain = load_toolchain()?
+    reader = ManifestReader()
+    demand = LocalDemand(project=project.0, domain=DependencyDomain.Target, features=[], defaults=true)
+    graph = local_facets(demand, target_configuration(rust_compiler(toolchain))?, {}, reader)?
+    for facet in graph:
+        if facet.key() != demand.key():
+            continue
+        for edge in facet.local:
+            if edge.alias.replace("-", "_") == library:
+                if not can_supply_caller(edge.project, reader)?:
+                    return Err(f"`{library}` has no checked Incan library facet")
+                return caller_document(Path(edge.project), profile)
+        if library in [alias.replace("-", "_") for alias in facet.registry_aliases]:
+            return Err(f"`{library}` is a registry dependency, outside the local caller graph")
+    mut intake = CallerIntake(root=project, profile=profile)
+    candidates = intake.candidates(project.0, library, reader)?
+    if len(candidates) != 1:
+        return Err(f"`{library}` does not identify a unique Incan library in the caller's workspace")
+    return caller_document(Path(candidates[0]), profile)
+
+
+def caller_document(path: Path, profile: str) -> Result[JsonValue, str]:
+    """Project the current checked eligibility for CLI and editor consumers without producing a native artifact."""
+    if path.is_file() and path.name().endswith(".incnlib"):
+        return checked_caller_facts(path, load_toolchain()?)
+    graph_reads = read_graph_bindings()?
+    unit = described_library(path, profile)?
+    toolchain = toolchain_for(unit)?
+    prepared = prepare_metadata_unit(unit, toolchain)?
+    ready = prepared.unit
+    entry = inspect_prepared(ready, toolchain, metadata_only=true, reads_rust_facts=prepared.reads_rust_facts)?
+    manifest = interface_directory(entry).joinpath(f"{artifact_stem(ready.package)}.incnlib")
+    return checked_caller_facts(manifest, toolchain)
+
+
+def checked_caller_facts(manifest: Path, toolchain: Toolchain) -> Result[JsonValue, str]:
+    """Reuse the caller eligibility projection for the checked semantic-facts generation."""
+    mut reading = file_reading(manifest, f"caller-eligibility/1:{toolchain.driver_observation}")?
+    if let Some(value) = reading.recalled():
+        if let Some(encoded) = value.as_str():
+            return parse_json(encoded)
+    reading.before_read()
+    output = caller_driver(toolchain, ["--rust-caller-eligibility", manifest.0])?
+    eligible = parse_json(output)?
+    reading.retain(JsonValue.string(output))
+    return Ok(eligible)
+
+
+def checked_interface(
+    path: Path, include_vocabulary: bool, directory: Path, profile: str = "debug",
+) -> Result[UnitDescription, str]:
+    """Write the selected library's checked interface and graph while the caller owns the scratch lifetime."""
+    graph_reads = read_graph_bindings()?
+    # 1. Every declaration a library would export is checked exactly as a dependent sees it.
+    unit = described_library(path, profile)?
+    toolchain = toolchain_for(unit)?
+    prepared = prepare_metadata_unit(unit, toolchain)?
+    ready = match include_vocabulary:
+        true => read_vocabulary(prepared.unit, toolchain)?
+        false => prepared.unit
+    # 2. Keep the description, its admitted facts and its checked interface together until the metadata has been read.
+    description = write_metadata_unit(ready, toolchain, directory, prepared.reads_rust_facts)?
+    check = ["--source-interface", description.0, toolchain.sysroot, directory.0, "--checked-metadata", "--inspection"]
+    code = run_compiler(toolchain, check)?
+    if code != 0:
+        return Err(f"{unit.source}: the compiler could not check the source interface (exit {code})")
+    return Ok(ready)
 
 
 def described_library(path: Path, profile: str) -> Result[UnitDescription, str]:
