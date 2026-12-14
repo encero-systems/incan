@@ -29,6 +29,7 @@ from incan_units import Made, ProgramLaunch, make_unit, program_binary, report_d
 from unit_compiler import crate_name, run_compiler
 from rust_units import build_rust, scheduled_unit
 from rust_caller_standard import install_standard_caller
+from standard_native_publication import publish_prepared as publish_standard_native
 from rust_unit_receipts import inspect_caller_plan
 from rust_worker_reply import publish_worker_reply
 from rust_lint import lint_rust
@@ -310,6 +311,11 @@ def dispatch_internal_command(command: str, rest: list[str]) -> bool:
         return true
     if command == "--internal-standard-caller":
         finish(command, install_standard_caller(rest))
+        return true
+    if command == "--internal-standard-native":
+        match publish_standard_native(rest, open_callables=true):
+            Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
+            Ok(_) => return true
         return true
     if command == "--internal-reopened-peers":
         match supply_reopened_peers(rest):
