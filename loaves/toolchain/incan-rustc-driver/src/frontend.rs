@@ -239,6 +239,10 @@ pub(crate) struct Dependencies {
     graph_body_output: Option<PathBuf>,
     /// The native library activation's private checked-body count companion.
     compile_body_count_report: Option<PathBuf>,
+    /// Enable declaring-library publication of open native callables.
+    open_native_callables: bool,
+    /// Cold-library paths to match against the checked declarations in the same compiler activation.
+    caller_activation: Option<crate::rust_caller_demand::Activation>,
     /// Request-local directory for actual plan-function producer evaluations and reuses.
     plan_record_report: Option<PathBuf>,
     /// Bakery-selected plan-function products; private target caches are never record authority.
@@ -322,6 +326,8 @@ fn parse_dependencies(
     let mut graph_body_directory = None;
     let mut graph_body_output = None;
     let mut compile_body_count_report = None;
+    let mut open_native_callables = false;
+    let mut caller_activation = None;
     let mut plan_record_report = None;
     let mut plan_record_products = None;
     let mut plan_module_selection = None;
@@ -340,9 +346,17 @@ fn parse_dependencies(
             collect_codegraph = false;
             continue;
         }
+        if option == "--open-native-callables" && !checking {
+            open_native_callables = true;
+            continue;
+        }
         let value = remaining.next().ok_or_else(|| format!("missing value for {option}"))?;
         match option.as_str() {
             "--rustc-arg" => rustc_args.push(value.clone()),
+            "--rust-caller-activation" if allow_provider_body_count && caller_activation.is_none() => {
+                caller_activation =
+                    Some(serde_json::from_str(value).map_err(|error| format!("invalid caller activation: {error}"))?);
+            }
             "--mixed-rust" if mixed_rust.is_none() => {
                 mixed_rust =
                     Some(serde_json::from_str(value).map_err(|error| format!("invalid mixed Rust source: {error}"))?);
@@ -381,6 +395,9 @@ fn parse_dependencies(
     if plan_module_selection.is_some() && (plan_record_products.is_none() || plan_record_report.is_none()) {
         return Err("plan module selection requires both native report and products directories".into());
     }
+    if caller_activation.is_some() && (open_native_callables || !library && unit.kind != UnitKind::Library) {
+        return Err("caller activation requires an Incan library whose native identity is still open".into());
+    }
     if shared_native.is_some() && (unit.profile != "debug" || unit.kind == UnitKind::Library || library) {
         return Err("shared native linking requires a debug executable".into());
     }
@@ -410,6 +427,8 @@ fn parse_dependencies(
         namespace_pages,
         graph_body_output,
         compile_body_count_report,
+        open_native_callables,
+        caller_activation,
         plan_record_report,
         plan_record_products: plan_record_products.map(|root| PlanRecordProducts {
             root,
@@ -772,6 +791,7 @@ fn lower_compilation_plan(
     admissions: &mut PlanAdmissions,
     records: &incan_frontend::checker_records::GraphBodyRecords,
     externs: &[(String, PathBuf)],
+    open_callables: &mut crate::rust_caller_open::OpenCallables,
 ) -> Result<crate::plan::Plan, Box<dyn std::error::Error>> {
     tracing::debug!(target: "incan::invocation", modules = program.modules.len(),
         module_body_entries = program.modules.iter().map(|module| module.bodies.len()).sum::<usize>(),
@@ -844,7 +864,14 @@ fn lower_compilation_plan(
                 timing.mark("runtime_requirements_resolved");
                 continuation = Some(preserved);
             }
-            UnitAttempt::Ready(ready) => {
+            UnitAttempt::Ready(mut ready) => {
+                let own = program.own..;
+                open_callables.lower(
+                    &mut ready,
+                    &program.modules[own.clone()],
+                    &program.sources[own.clone()],
+                    &program.files[own],
+                )?;
                 program.dependencies.retire_runtime_resolver(program.manifest.is_some());
                 if program.manifest.is_none() {
                     checked_program::return_retained_namespaces(program, records);
