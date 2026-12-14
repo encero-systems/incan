@@ -194,7 +194,7 @@ def test_release_driver_build_uses_the_readmitted_predecessor() -> Result[None, 
 
 
 def require_handoff_driver(relink: Relink, toolchain: Path, manifest: JsonValue, generation: str) -> Result[None, str]:
-    """Give each driver a distinct observable path and build fresh source through the release relink entry point."""
+    """Build fresh source through the release relink and check which driver launches as its compiler worker."""
     root = relink.repo
     driver = root.joinpath(generation)
     executable(driver, HANDOFF_DRIVER.replace("GENERATION", generation))?
@@ -212,15 +212,16 @@ def require_handoff_driver(relink: Relink, toolchain: Path, manifest: JsonValue,
     assert "handoff probe built" in log, log
     compiler = relink.toolchain_home.joinpath("compiler-build").joinpath(TOOLCHAIN_DIRECTORY)
     assert manifest_path(compiler, "driver")? == driver.0
-    used = read(root.joinpath("used"))?
-    assert used.strip() == generation, f"expected {generation} from the admitted page, saw {used}"
+    used = read(root.joinpath("used"))?.strip()
+    assert used != "", f"expected worker {generation} from the admitted page"
+    for selected in used.split("\n"):
+        assert selected == generation, f"expected worker {generation} from the admitted page, saw {selected}"
     return Ok(None)
 
 
 const HANDOFF_BUILDER: str = """#!/bin/sh
 root=$(dirname "$0")
 if [ "$1" = --internal-readmit ]; then exec "$root/oven" "$@"; fi
-export HANDOFF_OBSERVATION="$root/used"
 OVEN_ENGINE_BINARY="$root/oven" "$root/oven" build "$root/probe.incn" --profile release || exit 1
 echo 'handoff probe built'
 exit 1
@@ -228,8 +229,9 @@ exit 1
 
 
 const HANDOFF_DRIVER: str = """#!/bin/sh
-if [ -n "$HANDOFF_OBSERVATION" ]; then printf '%s\n' GENERATION > "$HANDOFF_OBSERVATION"; fi
-exec "$(dirname "$0")/real-driver" "$@"
+root=${0%/*}
+if [ "$1" = --resident ]; then printf '%s\n' GENERATION >> "$root/used"; fi
+exec "$root/real-driver" "$@"
 """
 
 
