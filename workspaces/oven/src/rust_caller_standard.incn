@@ -17,7 +17,7 @@ from publication import publish
 from registry_units import is_dynamic_library
 from rust_bakery import baked_rust, claim_rust, rust_store, seal_rust
 from rust_build import native_compiler_fingerprint
-from rust_caller import CallerNativeSelection, caller_native_document, compile_caller
+from rust_caller import CallerNativeSelection, caller_native_document, compile_caller, projection_bindings
 from rust_caller_graph import caller_driver
 from rust_caller_receipt import (
     CALLER_ABI, CALLER_RECEIPT, CALLER_RECEIPT_SCHEMA, STANDARD_CALLER_CRATE, STANDARD_CALLER_LOAF,
@@ -55,7 +55,7 @@ pub def install_standard_caller(arguments: list[str]) -> Result[i32, str]:
         return Ok(0)
     held = claim_rust(store, name)?
     if not baked_rust(store, key, destination, directory.0, name)?:
-        selected = CallerNativeSelection(
+        mut selected = CallerNativeSelection(
             crate_name=STANDARD_CALLER_CRATE, key=key, profile=profile, bindings=inputs.bindings, search=inputs.search,
         )
         materialize_standard(store, destination, directory, name, target, inputs, selected, rustc, toolchain)?
@@ -120,7 +120,7 @@ def standard_inputs(directory: Path, profile: str, toolchain: Toolchain) -> Resu
 
 def materialize_standard(
     store: Path, destination: Path, directory: Path, name: str, target: str, inputs: StandardInputs,
-    selected: CallerNativeSelection, rustc: str, toolchain: Toolchain,
+    mut selected: CallerNativeSelection, rustc: str, toolchain: Toolchain,
 ) -> Result[None, str]:
     """
     1. Ask the same compiler to project checked standard declarations onto existing Rust identities.
@@ -171,12 +171,15 @@ def materialize_standard(
         + "}\n"
     )
     write(source, required_text(surface, "source")? + metadata)?
+    named = projection_bindings(surface)?
+    selected.bindings.extend(named)
     compile_caller(selected, source, artifact, rustc, toolchain)?
     # 3. The packer restates this native closure relative to the installed standard Loaves.
     closure = stage.joinpath(f"{STANDARD_CALLER_CRATE}.native.json")
-    publish(closure, json_text(rust_native_document(inputs.link_inputs, selected.search, native_anchors()?))?)?
+    link_inputs = inputs.link_inputs + named
+    publish(closure, json_text(rust_native_document(link_inputs, selected.search, native_anchors()?))?)?
     _ = seal_rust(
         store, selected.key, name, selected.key, [], destination, [artifact, receipt, closure], [], directory.0,
-        [binding.path for binding in inputs.link_inputs],
+        [binding.path for binding in link_inputs],
     )?
     return Ok(None)
