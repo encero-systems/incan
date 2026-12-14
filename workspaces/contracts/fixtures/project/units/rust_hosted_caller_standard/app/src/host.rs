@@ -22,3 +22,8 @@ fn main() -> Result<(), CallerError> {
     println!("ordinal map visible: {}", std::mem::size_of::<OrdinalMap<String>>() > 0);
     Ok(())
 }
+
+#[test]
+fn installed_standard_caller() -> Result<(), CallerError> {
+    main()
+}

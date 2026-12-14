@@ -1,0 +1,2 @@
+pub def hidden_function_type(callback: Callable[(int) -> int]) -> int:
+    return callback(1)

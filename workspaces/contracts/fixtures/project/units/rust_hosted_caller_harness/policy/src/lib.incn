@@ -1,0 +1,2 @@
+pub def evaluate(requested: int) -> int:
+    return requested + 1

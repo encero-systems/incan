@@ -5,7 +5,7 @@
 # cli-commands:
 #   inspect caller src/lib.incn
 # expect-stdout-contains:
-#   "unused"
-#   "hidden_function_type"
-#   Incan callable values have no public Rust boundary representation
+#   {
+#       "unused": {
+#       "hidden_function_type": "parameter `callback`: Incan callable values have no public Rust boundary representation"
 # expect-stderr:

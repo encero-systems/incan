@@ -45,3 +45,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("domain, runtime, provenance, async, capability");
     Ok(())
 }
+
+#[test]
+fn checked_boundary() -> Result<(), Box<dyn std::error::Error>> {
+    main()
+}

@@ -1,0 +1,10 @@
+# behavior: Oven refuses a selected public export when an Incan callable value crosses its Rust caller boundary (RFC 097)
+# fresh-project:
+# environment:
+#   INCAN_BAKERY=target/case-bakery
+# cli-commands:
+#   oven build app --profile release
+# expect-exit: 1
+# expect-stderr-contains:
+#   cannot project `hidden_function_type`
+#   parameter `callback`: Incan callable values have no public Rust boundary representation
