@@ -16,6 +16,22 @@ pub def evaluate(request: Request) -> Result[Option[int], str]:
     return Ok(Some(request.value))
 
 
+pub model Packet[T]:
+    """Keep the original generic packet layout in both host instantiations."""
+
+    pub value: T
+
+
+pub def number_packet(value: int) -> Packet[int]:
+    """Keep an integer in the producer's packet."""
+    return Packet[int](value=value)
+
+
+pub def text_packet(value: str) -> Packet[str]:
+    """Keep a string in the producer's packet."""
+    return Packet[str](value=value)
+
+
 pub def ratio(denominator: int) -> int:
     """Divide in the Incan integer result domain."""
     return 12 // denominator

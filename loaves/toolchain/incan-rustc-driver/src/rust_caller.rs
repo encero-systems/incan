@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use incan_frontend::library_manifest::{
     CanonicalIdentityExport, CanonicalIdentityOriginExport, FunctionExport, LibraryManifest, MemberVisibilityExport,
-    NominalTypeOriginExport, OwnershipExport, ProviderOperationMetadata, TypeRef,
+    ModelExport, NominalTypeOriginExport, OwnershipExport, ProviderOperationMetadata, TypeRef,
 };
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::ownership_metadata::SourceSlot;
@@ -203,7 +203,7 @@ impl<'a> CallerSurface<'a> {
             .ok_or_else(|| "no unique checked public Incan export has that name".to_owned())?;
         if let Some(function) = self.function(name) {
             if !function.type_params.is_empty() {
-                return Err("generic Incan functions require a concrete Rust-representable export".into());
+                return Err(self.generic_function_refusal(function));
             }
             for parameter in &function.params {
                 self.rust_type(&parameter.ty)
@@ -214,7 +214,7 @@ impl<'a> CallerSurface<'a> {
         } else {
             self.nominal_type(name)?;
         }
-        if !self.native_names.contains(name) {
+        if !self.native_names.contains(name) && self.generic_model(name).is_none() {
             return Err("the checked Incan export has no native Rust item".into());
         }
         Ok(canonical)
@@ -232,6 +232,47 @@ impl<'a> CallerSurface<'a> {
         })
     }
 
+    /// Identify an open model layout already emitted by the declaring Loaf under its canonical native name.
+    fn generic_model(&self, name: &str) -> Option<&'a ModelExport> {
+        self.manifest
+            .exports
+            .models
+            .iter()
+            .find(|model| model.name == name && !model.type_params.is_empty())
+    }
+
+    /// Diagnose a source-only trait bound before reporting the missing open executable body.
+    fn generic_function_refusal(&self, function: &FunctionExport) -> String {
+        let graph = &self.manifest.contract_metadata.identity_graph;
+        for bound in function.type_params.iter().flat_map(|parameter| &parameter.bounds) {
+            if graph.canonical_for_public_name(&bound.name).is_some_and(|identity| {
+                identity.kind == incan_semantics_core::SemanticSourceTargetKind::Trait
+                    && matches!(identity.origin, incan_semantics_core::SymbolOrigin::Package { .. })
+            }) {
+                let name = bound.source_name.as_deref().unwrap_or(&bound.name);
+                return format!("bound `{name}` has no Rust trait the host can name");
+            }
+        }
+        "the checked generic function has no open native executable body; the compiler emits only closed instances"
+            .into()
+    }
+
+    /// Name the producer's one public generic layout without adding a facade to Incan-only builds.
+    fn generic_model_path(&self, model: &ModelExport) -> Result<String, String> {
+        if let Some(bound) = model.type_params.iter().flat_map(|parameter| &parameter.bounds).next() {
+            let name = bound.source_name.as_deref().unwrap_or(&bound.name);
+            return Err(format!("bound `{name}` is not enforced by the native generic layout"));
+        }
+        let canonical = self
+            .manifest
+            .contract_metadata
+            .identity_graph
+            .canonical_for_public_name(&model.name)
+            .ok_or("generic model has no canonical native declaration")?;
+        let native = incan_semantics_core::encode_incan_symbol_identity(&canonical);
+        Ok(format!("::{CALLEE_CRATE}::{native}"))
+    }
+
     /// Match a checked provider policy by its declaration identity, which remains the same through a public alias.
     fn operation(&self, anchor: &CanonicalIdentityExport) -> Option<&'a ProviderOperationMetadata> {
         let identity = anchor.hydrate()?;
@@ -246,6 +287,9 @@ impl<'a> CallerSurface<'a> {
     /// Keep a nominal type's native identity. A native alias is admitted only through its checked backing type.
     fn nominal_type(&self, name: &str) -> Result<String, String> {
         let exports = &self.manifest.exports;
+        if let Some(model) = self.generic_model(name) {
+            return self.generic_model_path(model);
+        }
         if let Some(item) = exports
             .newtypes
             .iter()
@@ -293,7 +337,7 @@ impl<'a> CallerSurface<'a> {
             }
             TypeRef::RustPath { path } => host_rust_type(path),
             TypeRef::Function { .. } => Err("Incan callable values have no public Rust boundary representation".into()),
-            TypeRef::TypeParam { name } => Err(format!("type parameter `{name}` needs a concrete specialization")),
+            TypeRef::TypeParam { name } => Ok(name.clone()),
             TypeRef::Named {
                 origin: Some(origin), ..
             } => foreign_nominal(origin),
@@ -321,6 +365,15 @@ impl<'a> CallerSurface<'a> {
             ) =>
             {
                 return Err("Incan callable values have no public Rust boundary representation".into());
+            }
+            _ if let Some(model) = self.generic_model(name)
+                && model.type_params.len() == arguments.len() =>
+            {
+                return Ok(format!(
+                    "{}<{}>",
+                    self.generic_model_path(model)?,
+                    self.types(arguments)?
+                ));
             }
             _ => {
                 return Err(format!(
@@ -550,6 +603,9 @@ fn carrier_source(
             if let Some(error) = error {
                 errors.push_str(&format!("pub mod r#{name} {{ {error} }}\n"));
             }
+        } else if let Some(model) = surface.generic_model(name) {
+            let path = surface.generic_model_path(model)?;
+            source.push_str(&format!("        pub use {path} as r#{name};\n"));
         } else {
             source.push_str(&format!("        pub use {CALLEE_CRATE}::r#{name};\n"));
         }
@@ -706,11 +762,11 @@ fn export_metadata(
         for parameter in &function.params {
             let ty = surface.rust_type(&parameter.ty)?;
             borrowed |= ty.starts_with('&') || parameter.is_mut;
-            parameters.push(json!({"name": parameter.name, "type": public_type(&ty, &parameter.ty)?}));
+            parameters.push(json!({"name": parameter.name, "type": surface.public_type(&ty, &parameter.ty)?}));
         }
         let result = surface.rust_type(&function.return_type)?;
         borrowed |= result.starts_with('&');
-        let public_result = public_type(&result, &function.return_type)?;
+        let public_result = surface.public_type(&result, &function.return_type)?;
         let (success, domain) = CallResult::new(&public_result).slots();
         exports.insert(
             name,
@@ -758,6 +814,16 @@ fn collect_nominals(
 ) -> Result<(), String> {
     match ty {
         TypeRef::Named { name, origin: None } => collect_nominal(surface, name, shapes)?,
+        TypeRef::Applied {
+            name,
+            args,
+            origin: None,
+        } if surface.generic_model(name).is_some() => {
+            collect_nominal(surface, name, shapes)?;
+            for argument in args {
+                collect_nominals(surface, argument, shapes)?;
+            }
+        }
         TypeRef::Applied { args, .. } | TypeRef::Tuple { elements: args } => {
             for argument in args {
                 collect_nominals(surface, argument, shapes)?;
@@ -784,21 +850,29 @@ fn collect_nominal(
     let model = exports.models.iter().find(|item| item.name == name);
     let class = exports.classes.iter().find(|item| item.name == name);
     let record = model
-        .map(|item| (&item.fields, &item.derives))
-        .or_else(|| class.map(|item| (&item.fields, &item.derives)));
-    if let Some((fields, derives)) = record {
+        .map(|item| (&item.fields, &item.derives, &item.type_params))
+        .or_else(|| class.map(|item| (&item.fields, &item.derives, &item.type_params)));
+    if let Some((fields, derives, parameters)) = record {
         let public = fields
             .iter()
             .filter(|field| field.visibility == MemberVisibilityExport::Public);
         let slots = public
             .clone()
             .map(|field| {
-                Ok(json!({"name": field.name, "type": public_type(&surface.rust_type(&field.ty)?, &field.ty)?}))
+                Ok(json!({
+                    "name": field.name,
+                    "type": surface.public_type(&surface.rust_type(&field.ty)?, &field.ty)?,
+                }))
             })
             .collect::<Result<Vec<_>, String>>()?;
         shapes.insert(
             name.to_owned(),
-            json!({"fields": slots, "derives": derives, "constructible": slots.len() == fields.len()}),
+            json!({
+                "fields": slots,
+                "derives": derives,
+                "type_parameters": parameters,
+                "constructible": parameters.is_empty() && slots.len() == fields.len(),
+            }),
         );
         for field in public {
             collect_nominals(surface, &field.ty, shapes)?;
@@ -811,7 +885,7 @@ fn collect_nominal(
                 let slots = variant
                     .fields
                     .iter()
-                    .map(|ty| public_type(&surface.rust_type(ty)?, ty))
+                    .map(|ty| surface.public_type(&surface.rust_type(ty)?, ty))
                     .collect::<Result<Vec<_>, String>>()?;
                 Ok(json!({"name": variant.name, "value": variant.value, "fields": slots}))
             })
@@ -826,7 +900,7 @@ fn collect_nominal(
             }
         }
     } else if let Some(item) = exports.newtypes.iter().find(|item| item.name == name) {
-        let carrier = public_type(&surface.rust_type(&item.underlying)?, &item.underlying)?;
+        let carrier = surface.public_type(&surface.rust_type(&item.underlying)?, &item.underlying)?;
         let validated = !item.constraints.is_empty() || item.checked_constructor.is_some();
         shapes.insert(
             name.to_owned(),
@@ -837,42 +911,49 @@ fn collect_nominal(
     Ok(())
 }
 
-/// Name foreign types by their checked public declarations. Native linkage and generated symbols are private.
-fn public_type(native: &str, ty: &TypeRef) -> Result<String, String> {
-    let mut display = native.replace(&format!("::{CALLEE_CRATE}::r#"), "caller::incan::");
-    public_type_origins(ty, &mut display)?;
-    Ok(display)
-}
+impl CallerSurface<'_> {
+    /// Name types by their checked public declarations without exposing private native carrier symbols.
+    fn public_type(&self, native: &str, ty: &TypeRef) -> Result<String, String> {
+        let mut display = native.replace(&format!("::{CALLEE_CRATE}::r#"), "caller::incan::");
+        self.public_type_origins(ty, &mut display)?;
+        Ok(display)
+    }
 
-/// Keep every nested foreign argument under its declaring package and public name, including native aliases.
-fn public_type_origins(ty: &TypeRef, display: &mut String) -> Result<(), String> {
-    if let TypeRef::Named {
-        origin: Some(origin), ..
-    }
-    | TypeRef::Applied {
-        origin: Some(origin), ..
-    } = ty
-        && let CanonicalIdentityOriginExport::Package { library, module_path } = &origin.canonical.origin
-    {
-        let name = std::iter::once(library.as_str())
-            .chain(module_path.iter().map(String::as_str))
-            .chain(std::iter::once(origin.canonical.declaration_name.as_str()))
-            .collect::<Vec<_>>()
-            .join("::");
-        *display = display.replace(&foreign_nominal(origin)?, &name);
-    }
-    match ty {
-        TypeRef::Applied { args, .. } | TypeRef::Tuple { elements: args } => {
-            for argument in args {
-                public_type_origins(argument, display)?;
+    /// Recover authored names throughout the signature, including owner-defined generic layouts and foreign aliases.
+    fn public_type_origins(&self, ty: &TypeRef, display: &mut String) -> Result<(), String> {
+        if let TypeRef::Applied { name, origin: None, .. } = ty
+            && let Some(model) = self.generic_model(name)
+        {
+            *display = display.replace(&self.generic_model_path(model)?, &format!("caller::incan::{name}"));
+        }
+        if let TypeRef::Named {
+            origin: Some(origin), ..
+        }
+        | TypeRef::Applied {
+            origin: Some(origin), ..
+        } = ty
+            && let CanonicalIdentityOriginExport::Package { library, module_path } = &origin.canonical.origin
+        {
+            let name = std::iter::once(library.as_str())
+                .chain(module_path.iter().map(String::as_str))
+                .chain(std::iter::once(origin.canonical.declaration_name.as_str()))
+                .collect::<Vec<_>>()
+                .join("::");
+            *display = display.replace(&foreign_nominal(origin)?, &name);
+        }
+        match ty {
+            TypeRef::Applied { args, .. } | TypeRef::Tuple { elements: args } => {
+                for argument in args {
+                    self.public_type_origins(argument, display)?;
+                }
             }
+            TypeRef::Ref { inner } | TypeRef::MutParam { inner } | TypeRef::Ownership { inner, .. } => {
+                self.public_type_origins(inner, display)?;
+            }
+            _ => {}
         }
-        TypeRef::Ref { inner } | TypeRef::MutParam { inner } | TypeRef::Ownership { inner, .. } => {
-            public_type_origins(inner, display)?;
-        }
-        _ => {}
+        Ok(())
     }
-    Ok(())
 }
 
 /// Select direct paths and nested use trees under the reserved caller module.
