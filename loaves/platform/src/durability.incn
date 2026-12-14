@@ -1,9 +1,18 @@
 """Thin filesystem synchronization for ordering staged writes before a batched durable publication."""
 
+from rust::std::env::consts import ARCH, OS
 from rust::std::fs import File
 from rust::std::os::fd import AsFd
 from rust::rustix::fs import fsync
 from rust::incan_platform_clock import barrier_sync
+from rust::incan_platform_clock import writable_local_apfs
+
+
+pub def admits_local_durability(directory: str) -> Result[bool, str]:
+    """Report whether a directory is on a writable local filesystem with a qualified host profile."""
+    if OS != "macos" or ARCH != "aarch64":
+        return Ok(false)
+    return writable_local_apfs(directory).map_err((error) => f"{directory}: {error}")
 
 
 pub def sync_ordered(path: str) -> Result[None, str]:

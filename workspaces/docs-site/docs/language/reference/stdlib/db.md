@@ -12,7 +12,7 @@
 | `Database.at_path(path: Path) -> Database` | Equivalent to `open(path)`. |
 | `Database.in_memory(max_write_bytes: Option[int] = None) -> Database` | Equivalent to `memory(max_write_bytes)`. |
 | `Database.with_spool(memory_bytes: int) -> Result[Database, DbError]` | Equivalent to `spooled(memory_bytes)`. |
-| `Database.acquire(self) -> Result[Store, DbError]` | Open the store. Relative paths start at the current directory when acquired. A missing disk directory is provisioned. An existing directory must identify a supported database format. |
+| `Database.acquire(self) -> Result[Store, DbError]` | Open the store. Relative paths start at the current directory when acquired. A missing disk directory is provisioned on a qualified filesystem. An existing directory must identify a supported database format. An unqualified disk profile returns `db.format` before provisioning. |
 | `Database.read(self, view: str = "home") -> ReadScope` | Describe an immutable snapshot acquisition for the named view. |
 | `Database.write(self, view: str = "home") -> WriteScope` | Describe a writer acquisition for the named view. |
 | `Database.transaction(self, view: str = "home") -> TransactionScope` | Describe acquisition of one read/write transaction for the named view. |
@@ -21,6 +21,15 @@
 | `TransactionScope.acquire(self) -> Result[Transaction, DbError]` | Acquire the store and begin a transaction against its selected view. |
 
 `Placement` has `Disk = "disk"`, `Memory = "memory"`, and `Spooled = "spooled"`. Reacquiring a disk database by its path opens the same committed data, including after process restart. The path must name the same database directory. Reacquiring memory or spooled storage uses the same `Database` descriptor or a copy of it within the process. Each call to `memory` or `spooled` creates an independent store. Both ephemeral placements preserve atomic publication and retained readers for the lifetime of their resource owners. Spooling uses temporary storage and has the same lifetime as memory storage.
+
+| Host and filesystem | Disk acquisition |
+| --- | --- |
+| macOS on Apple silicon, writable local APFS | Acquires a local-durable store. A successful disk commit survives process interruption and loss of power under the filesystem's synchronization guarantees. Store files and directories must remain on the selected filesystem. |
+| macOS, other targets or mounts | Returns `db.format`. |
+| Linux, all filesystems | Returns `db.format`. |
+| Windows and other hosts, all filesystems | Returns `db.format`. |
+
+A disk publication orders the file data, index, manifest and their directory entries before it selects a new generation. It synchronizes the directory entry for the new selection and requests the device flush before acknowledging success. A reopened store exposes a complete generation.
 
 | Signature | Contract |
 | --- | --- |
@@ -231,7 +240,7 @@ A family declared with byte-framed references retains its byte fields. Publishin
 | `Closed` | `db.closed` | The requested handle has been released. |
 | `Scope` | `db.scope` | Empty required identifier or a foreign store or family. |
 | `Schema` | `db.schema` | An absent or incompatible family descriptor. |
-| `Format` | `db.format` | The opened directory or selected format is unsupported. |
+| `Format` | `db.format` | The opened directory, disk durability profile, or selected format is unsupported. |
 | `Conflict` | `db.conflict` | Publication lost its base or a view name already exists. |
 | `Busy` | `db.busy` | Store coordination deferred the operation. |
 | `Corruption` | `db.corruption` | Required stored data failed integrity checks. |

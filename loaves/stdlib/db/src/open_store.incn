@@ -1,6 +1,9 @@
 """Validate and provision the typed disk database's store directory."""
 
+from rust::std::env::consts import OS
+from pub::incan_platform.durability import admits_local_durability
 from pub::incan_platform.store import check_format, store_identity
+from pub::incan_platform.store.age_clock import boot_session
 from pub::incan_platform.store.collection import registered_readers
 from pub::incan_platform.store.files import place_synced
 from pub::incan_platform.store.path import StorePath
@@ -23,14 +26,27 @@ pub def absolute_root(root: StorePath) -> Result[StorePath, DbError]:
 
 pub def open_disk(root: StorePath) -> Result[str, DbError]:
     """Provision a new directory or validate an already marked database."""
+    if OS == "windows":
+        _ = boot_session().map_err((error) => store_error("open", error))?
     marker = root.joinpath(FORMAT_NAME)
     if root.is_symlink() or marker.is_symlink():
         return Err(failure(DbFailure.Format, "open", root.value))
-    if not root.exists():
+    exists = root.exists()
+    if exists and not root.is_dir():
+        return Err(failure(DbFailure.Format, "open", root.value))
+    volume = match exists:
+        true => root
+        false => root.parent()
+    supported = match admits_local_durability(volume.value):
+        Ok(found) => found
+        Err(_) => return Err(failure(DbFailure.Io, "open", root.value))
+    if not supported:
+        return Err(failure(DbFailure.Format, "open", root.value))
+    if not exists:
         if root.store_mkdir(false, false).is_err():
             return Err(failure(DbFailure.Io, "create", root.value))
         place_synced(marker, copy_frozen_bytes(FORMAT_BYTES)).map_err((error) => store_error("create", error))?
-    if not root.is_dir() or not marker.is_file():
+    if not marker.is_file():
         return Err(failure(DbFailure.Format, "open", root.value))
     check_marker(marker)?
     check_format(root).map_err((error) => store_error("open", error))?

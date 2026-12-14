@@ -141,7 +141,7 @@ def checkpoint_age(root: Path, path: Path) -> Result[int, StoreError]:
     return Ok(next.elapsed)
 
 
-def boot_session() -> Result[str, StoreError]:
+pub def boot_session() -> Result[str, StoreError]:
     """Read the kernel's current boot identity without consulting a wall clock."""
     mut session = ""
     if str(OS) == "linux":

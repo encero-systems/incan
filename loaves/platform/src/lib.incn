@@ -22,6 +22,7 @@ import store.repair
 import store.releases
 import store.retention_roots
 import store.work_budget
+import durability
 import probes
 import file_limits
 import heap
