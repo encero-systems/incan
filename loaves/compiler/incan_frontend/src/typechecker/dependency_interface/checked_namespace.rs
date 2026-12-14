@@ -103,7 +103,7 @@ impl CheckedNamespaceInterface {
         }) {
             return Ok(None);
         }
-        let mut api = crate::api_metadata::collect_checked_api_metadata(program, checker, module_path.to_vec());
+        let mut api = crate::api_metadata::collect_checked_namespace_api(program, checker, module_path.to_vec());
         api.declarations.retain(
             |declaration| !matches!(declaration, crate::api_metadata::ApiDeclaration::Alias(alias) if !alias.is_public),
         );

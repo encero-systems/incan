@@ -38,7 +38,7 @@ mod manifest_impls;
 mod provider_metadata;
 mod type_exports;
 
-pub(crate) use checked_conversion::function_export_from_checked;
+pub(crate) use checked_conversion::{ParameterDefaults, function_export_from_checked};
 use checked_conversion::{
     alias_export_from_checked, class_export_from_checked, const_export_from_checked, enum_export_from_checked,
     export_identity_from_checked, model_export_from_checked, newtype_export_from_checked, partial_export_from_checked,
