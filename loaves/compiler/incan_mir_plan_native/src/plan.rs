@@ -333,7 +333,8 @@ pub struct NativeTraitAdoption {
 
 /// Checked field layout and implicit derives for one concrete source nominal layout.
 ///
-/// A newtype has exactly one public field named `0`, emitted as a tuple slot; named model fields retain their names.
+/// A newtype has exactly one field named `0`, emitted as a tuple slot. Validated newtypes keep this slot private.
+/// Named model fields retain their declared names and visibility.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelDeclaration {
     pub name: String,
