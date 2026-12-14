@@ -323,6 +323,14 @@ fn external_with_signature(
     path: &str,
     external: Option<&crate::plan::ExternalFunction>,
 ) -> Result<DefId, PlanError> {
+    if let Some(name) = path.strip_prefix("crate::")
+        && let Ok(plan) = crate::adapter::active_plan()
+        && plan
+            .function(name)
+            .is_some_and(|function| !function.open_parameters.is_empty())
+    {
+        return planned(tcx, name);
+    }
     // A public primitive alias names the primitive itself; scalar buckets resolve first, text and slices below.
     let primitive = path
         .strip_prefix("std::primitive::")
@@ -849,14 +857,22 @@ pub fn verify_bounds<'tcx>(
     def: DefId,
     args: rustc_middle::ty::GenericArgsRef<'tcx>,
 ) -> Result<(), PlanError> {
+    verify_bounds_in(tcx, def, args, ty::TypingEnv::fully_monomorphized())
+}
+
+/// Check a native call against the caller's declared predicates when its arguments retain open binders.
+pub(crate) fn verify_bounds_in<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: DefId,
+    args: ty::GenericArgsRef<'tcx>,
+    environment: ty::TypingEnv<'tcx>,
+) -> Result<(), PlanError> {
     use rustc_infer::infer::TyCtxtInferExt;
     use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
-    let (infcx, param_env) = tcx
-        .infer_ctxt()
-        .build_with_typing_env(rustc_middle::ty::TypingEnv::fully_monomorphized());
+    let (infcx, param_env) = tcx.infer_ctxt().build_with_typing_env(environment);
     for (clause, _) in tcx.predicates_of(def).instantiate(tcx, args) {
         let predicate = tcx
-            .try_normalize_erasing_regions(rustc_middle::ty::TypingEnv::fully_monomorphized(), clause)
+            .try_normalize_erasing_regions(environment, clause)
             .map_err(|error| PlanError::Unsupported {
                 function: tcx.def_path_str(def),
                 reason: format!("callee bound has no concrete native projection; arguments {args:?}; {error:?}"),
