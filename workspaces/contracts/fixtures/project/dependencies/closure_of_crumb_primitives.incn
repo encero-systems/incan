@@ -1,4 +1,4 @@
-# behavior: A Crumb-only consumer resolves the primitives and native runtime Loaves, without database, query or compiler Loaves
+# behavior: A Crumb-only consumer resolves only the primitives and native runtime Loaves
 # cli-commands:
 #   oven inspect dependencies src/main.incn
 # expect-stdout-contains:
