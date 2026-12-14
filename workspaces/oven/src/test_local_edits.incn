@@ -711,8 +711,8 @@ def run(
     printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
     errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
     if not outcome.status.success():
-        command = " ".join([program] + arguments)
-        return Err(f"{command} failed: {printed}{errors}")
+        invocation = " ".join([program] + arguments)
+        return Err(f"{invocation} failed: {printed}{errors}")
     return Ok(Ran(printed=printed, errors=errors))
 
 
