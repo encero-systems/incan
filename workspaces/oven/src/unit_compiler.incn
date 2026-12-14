@@ -35,6 +35,7 @@ from std.json import JsonValue, parse
 from std.primitives.text import copy_frozen_bytes
 from driver_command import driver_command
 from codegen import compiled_arguments
+from rust_caller_demand import CallerActivation
 from c_interop import archive_arguments
 from mixed_rust_inputs import mixed_rust_arguments, verify_mixed_rust
 from darwin_executable import normalize_release_executable
@@ -138,6 +139,7 @@ pub def compile_prepared_unit_completion(
     report_directory: Option[Path] = None,
     library_checked_output: Option[Path] = None,
     provider_counts: Option[bool] = None,
+    caller_activation: Option[CallerActivation] = None,
 ) -> Result[PreparedUnitCompletion, str]:
     """
     Compile one prepared unit without dependency selection or recursive preparation.
@@ -192,6 +194,11 @@ pub def compile_prepared_unit_completion(
     native.extend(mixed_rust_arguments(unit, output)?)
     if toolchain.codegraph_on_request:
         native.append("--no-codegraph")
+    if unit.open_native_callables:
+        native.append("--open-native-callables")
+    let active: Borrowed[Option[CallerActivation]] = caller_activation
+    if let Some(activation) = active:
+        native += ["--rust-caller-activation", activation.argument()?]
     if let Some(digest) = plan_selection_digest:
         native += ["--plan-module-selection-digest", digest]
     mut plan_report = report_directory.clone()
@@ -229,6 +236,7 @@ pub def compile_prepared_unit_completion(
     trace_boundary("compiler_request")
     code = compile_or_replay(
         unit, toolchain, invocation, native, bakery()?, key, reason, checked_warnings, selected_rust,
+        caller_activation,
     )?
     if code != 0:
         return Ok(PreparedUnitCompletion(code=code))
