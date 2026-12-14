@@ -1,5 +1,6 @@
 """Pack compaction contracts: collection rewrites mostly-dead index packs, and a stopped compaction leaves one index."""
 
+from pub::incan_platform.store.collection import collect_records as platform_collect_records
 from rust::std::env import current_exe
 from rust::std::process import Command
 from std.environ import get_or
@@ -36,16 +37,20 @@ model PackReport:
 pub def test_collection_keeps_no_mostly_dead_index_pack() -> Result[None, str]:
     """
     A commit's pack holds every index page it wrote, and later commits replace most of them, so one live page used to
-    keep a whole pack. Collection rewrites the live pages of each pack that is less than half live into a new pack and
-    drops the old one: every pack it keeps is at least half live, and every key reads as before. A leaf moves with its
-    bytes, so it keeps its content name; only the pages above a moved page change, and they get new names.
+    keep a whole pack. Collection rewrites the live pages of each pack that is less than half live in bounded batches.
+    The entire live index exceeds the working allowance. The collector keeps every key readable, and a leaf keeps its
+    content name because its bytes are unchanged.
     """
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
     expected = aged_store(root)?
     before = pack_report(root)?
     assert before.mostly_dead > 1, "the aged store has no mostly-dead packs"
-    store_result(collect_layouts(root))?
+    allowance = 524288
+    assert before.live * 16 > allowance, "the live pages must exceed the allowance in aggregate"
+    reclaimed = store_result(platform_collect_records(store_path(root), (_key, _value) => Ok([]), false, allowance))?
+    assert reclaimed.mark_peak_bytes <= allowance
+    println(f"pack collection mark peak {reclaimed.mark_peak_bytes} bytes of {allowance}")
     after = pack_report(root)?
     assert after.mostly_dead == 0, f"collection kept {after.mostly_dead} mostly-dead packs of {after.packs}"
     assert after.size <= 2 * after.live, f"collection kept {after.size} pack bytes for {after.live} live page bytes"

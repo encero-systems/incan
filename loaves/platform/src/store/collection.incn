@@ -1,6 +1,6 @@
 """
 Explicit collection of a segment store's obsolete layouts and unreferenced payloads under live leases, after the live
-pages of mostly-dead index packs are rewritten into one new pack.
+pages of mostly-dead index packs are rewritten in bounded packs.
 """
 
 from rust::std::process import id
@@ -27,8 +27,8 @@ from crate.store.files import publication_boundary, remove_tree, sync_directory,
 from crate.store.failure_kind import StoreFailure
 from crate.store.history import HistorySelection, current_revision, settle_all, settle_history
 from crate.store.history_state import HistoryPolicy
-from crate.store.index import PageWriter, install_pack, installed_reference, pack_path, pack_usage, page_directory
-from crate.store.index import IndexCursor, Location, page_file, page_working_bytes, read_transient_page, repacked
+from crate.store.index import IndexCursor, Location, page_directory, page_file, page_working_bytes, read_transient_page
+from crate.store.repacking import Repacking
 from crate.store.path import StorePath as Path, directory_entry_bytes
 from crate.store.releases import recover_releases
 from crate.store.relocated_frames import fragment_path, frame_key
@@ -167,7 +167,7 @@ pub def collect_records(
     """
     Reclaim obsolete storage while current views, live readers and active preparations retain their content.
 
-    1. Pause publication, rewrite mostly-dead packs' live pages into one pack, and trace current views through their
+    1. Pause publication, rewrite mostly-dead packs' live pages in bounded packs, and trace current views through their
        owning codecs.
     2. Mark newly registered old readers, then expire all unretained historical descriptors atomically.
     3. Remove obsolete layouts and unreferenced payloads whose preparation locks are free.
@@ -227,42 +227,47 @@ def collect_scoped(
 
 def compacted_packs(root: Path, latest: Snapshot, working_bytes: int) -> Result[Snapshot, StoreError]:
     """
-    Rewrite the live pages of mostly-dead index packs into one new pack and switch every view to the roots that name
+    Rewrite the live pages of mostly-dead index packs into bounded packs and switch every view to the roots that name
     it, so the sweep that follows drops the old packs; `latest` itself when no pack is mostly dead.
 
     A commit's pack holds every page it wrote and later commits replace most of them, so one live page used to keep a
     whole pack. A pack is mostly dead when less than half its bytes are pages the current views reach. The rewritten
-    pages hold the same entries, so every lookup answers as before. The new pack is installed and its name ordered
+    pages hold the same entries, so every lookup answers as before. The new packs are installed and their names ordered
     before the switch, the store's one visibility boundary: a process stopped before `CURRENT` names the compacted
     generation leaves the previous one, whose packs are all still present. The caller holds publication's lock.
     """
-    usage = pack_usage(root, [entry.root for entry in latest.views.as_ref()], working_bytes).map_err(index_failure)?
-    mut moving: set[str] = set()
-    for pack in usage.keys():
-        path = pack_path(root, pack)
-        size = path.store_stat().map_err((error) => unreadable_failure(path, error))?.store_size().map_err(
-            (error) => io_failure(path, error),
-        )?
-        if usage[pack] * 2 < size:
-            moving.add(pack)
-    if len(moving) == 0:
-        return Ok(latest)
     staged = root.joinpath("staging").joinpath(f"repack-{id()}")
+    remove_tree(staged)
     ensure_directory(staged)?
+    result = repack_views(root, latest, staged, working_bytes)
+    remove_tree(staged)
+    return result
+
+
+def repack_views(root: Path, latest: Snapshot, staged: Path, working_bytes: int) -> Result[Snapshot, StoreError]:
+    """1. Count pages once across views. 2. Rewrite in bounded packs. 3. Switch all roots after installation."""
+    # 1. Count shared physical pages once.
+    mut traversal = Repacking.open(root, staged, working_bytes)?
+    for entry in latest.views.as_ref():
+        traversal.count(entry.root)?
+    if not traversal.choose()?:
+        return Ok(latest)
+
+    # 2. Rewrite each changed branch once, keeping the previous snapshot readable.
     publication_boundary("staging-created")
-    writer = PageWriter(byte_limit=Some(working_bytes // 8))
     mut built: list[ViewRoot] = []
     for entry in latest.views.as_ref():
-        replacement = repacked(root, entry.root, writer, moving, working_bytes // 2).map_err(index_failure)?
+        replacement = traversal.replace(entry.root)?
         built.append(ViewRoot(view=entry.view, root=replacement))
     publication_boundary("pages-staged")
-    pack = install_pack(root, writer, staged.joinpath("pages")).map_err(index_failure)?
+    traversal.finish()?
     sync_directory(page_directory(root))?
     publication_boundary("pages-installed")
-    views = [ViewRoot(view=entry.view, root=installed_reference(entry.root, pack)) for entry in built]
-    published = switch(root, latest, views, f"pack-compaction-{id()}")?
-    remove_tree(staged)
-    return Ok(published)
+
+    # 3. The only visible change is the manifest switch.
+    for index in range(len(built)):
+        built[index].root = traversal.installed(built[index].root)?
+    return switch(root, latest, built, f"pack-compaction-{id()}")
 
 
 def collect_handshake(root: Path, latest: Snapshot, mut marked: Marked) -> Result[list[Snapshot], StoreError]:
