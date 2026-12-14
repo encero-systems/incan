@@ -236,7 +236,7 @@ fn only_reached_statics_expose_native_accessors() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// An implementation catalog includes private and ordinary compiled callables with their actual frames.
+/// An implementation catalog includes private and ordinary compiled callables, sharing equal values within each frame.
 #[test]
 fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
     let mut compiled = body("compiled", 1);
@@ -266,6 +266,9 @@ fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
         assert!(!projected);
         let start = usize::try_from(range.offset)?;
         let end = start + usize::try_from(range.length)?;
+        assert_eq!(expected.name, identity.declaration_name);
+        assert_eq!(expected.span, identity.declaration_span);
+        crumb_projection::assert_distinct_body_slots(&contents[start..end], &expected.name)?;
         let actual: Body = crumb_projection::read(Kind::CheckedBody, &contents[start..end])?;
         assert_eq!(&actual, expected);
     }

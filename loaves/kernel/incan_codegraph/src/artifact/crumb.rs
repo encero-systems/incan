@@ -276,6 +276,31 @@ impl PayloadCodec {
     }
 }
 
+#[cfg(test)]
+impl PayloadCodec {
+    /// Inspect an emitted row's dictionary independently of the graph reader's checks.
+    pub(super) fn model_reference(&self, encoded: &[u8]) -> Result<Vec<u8>, String> {
+        let rows = read_rows(
+            encoded,
+            &ReadInputs {
+                encoded_descriptions: None,
+                supplied: &self.supplied,
+                kinds: &[],
+                require_sealed: false,
+                exact: true,
+            },
+            None,
+            &mut Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128),
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        let [model] = rows.dictionary.as_ref() else {
+            return Err("graph row must name exactly one model".into());
+        };
+        assert!(!model.inline, "graph row inlines its model");
+        Ok(model.digest.clone())
+    }
+}
+
 /// Move a graph buffer directly into its required Crumb field.
 fn binary_field(identity: &[u8], value: Vec<u8>) -> hash::Field {
     hash::Field {
