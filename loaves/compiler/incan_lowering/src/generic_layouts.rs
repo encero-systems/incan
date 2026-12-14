@@ -202,7 +202,7 @@ fn generic_callable_signature(
 
 /// Preserve the settled input ABI around the same structural layout in every instantiation. An open binder
 /// without a shared passing mode keeps its by-value ABI.
-fn generic_callable_input(
+pub(crate) fn generic_callable_input(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
     parameter: &IncanCallableParam,

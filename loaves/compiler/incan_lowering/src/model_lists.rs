@@ -41,7 +41,12 @@ pub fn structural_prefix(builder: &Builder, source: &SourcePlace) -> Result<Opti
     };
     let root = &builder.locals[table_position(builder.plan_local(local))].ty;
     let ty = match root {
-        PlanType::Model(..) | PlanType::Enum(..) | PlanType::Tuple(_) => root.clone(),
+        PlanType::Model(..) | PlanType::Enum(..) | PlanType::Tuple(_) | PlanType::Applied(..) => root.clone(),
+        PlanType::ScalarRef(types) | PlanType::ScalarMutRef(types)
+            if matches!(types.as_slice(), [PlanType::Applied(..)]) =>
+        {
+            types[0].clone()
+        }
         PlanType::TupleMutRef(elements) | PlanType::TupleRef(elements) => PlanType::Tuple(elements.clone()),
         PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => PlanType::Model(*owner, name.clone()),
         _ => return Ok(None),
@@ -81,7 +86,11 @@ fn structural_steps(
         match projection {
             // RFC 164: a reference root's dereference reaches the same referent its fields are projected from.
             PlaceElem::Deref
-                if count == 0 && !matches!(root, PlanType::Model(..) | PlanType::Enum(..) | PlanType::Tuple(_)) =>
+                if count == 0
+                    && !matches!(
+                        root,
+                        PlanType::Model(..) | PlanType::Enum(..) | PlanType::Tuple(_) | PlanType::Applied(..)
+                    ) =>
             {
                 count += 1;
                 continue;

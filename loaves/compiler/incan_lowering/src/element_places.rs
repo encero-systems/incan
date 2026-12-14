@@ -69,6 +69,11 @@ pub fn element_prefix_type(builder: &Builder, source: &SourcePlace, count: usize
         PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => PlanType::Model(*owner, name.clone()),
         PlanType::TupleMutRef(elements) | PlanType::TupleRef(elements) => PlanType::Tuple(elements.clone()),
         PlanType::StringRef | PlanType::StringMutRef => PlanType::String,
+        PlanType::ScalarRef(types) | PlanType::ScalarMutRef(types)
+            if matches!(types.as_slice(), [PlanType::Applied(..)]) =>
+        {
+            types[0].clone()
+        }
         root => root.clone(),
     };
     for projection in &source.projection[..count] {

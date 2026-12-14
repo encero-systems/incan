@@ -159,6 +159,15 @@ pub fn boundary_plan_operand(
     }
     // A borrowed source model that reaches a destination owning one was admitted by the checker there, so it is cloned.
     match (&source, target) {
+        (
+            PlanType::ScalarRef(types) | PlanType::ScalarMutRef(types),
+            PlanType::Parameter(..) | PlanType::Applied(..),
+        ) if types.as_slice() == std::slice::from_ref(target)
+            && let OperandKind::Copy(place) | OperandKind::Move(place) = value.kind =>
+        {
+            let referent = dereferenced_place(&place, target.clone(), span)?;
+            return crate::options::carrier_payload_value(builder, referent, span);
+        }
         (PlanType::TupleRef(from) | PlanType::TupleMutRef(from), PlanType::Tuple(to))
             if let OperandKind::Copy(place) | OperandKind::Move(place) = value.kind =>
         {
@@ -719,6 +728,9 @@ pub fn lower_union_isinstance(
     let constant = |flag: bool| RvalueKind::Use(literal(Constant::Bool(flag), span));
     let text = |ty: &PlanType| matches!(ty, PlanType::String | PlanType::FrozenStr);
     match &source_ty {
+        PlanType::Parameter(..) => {
+            return Err("open `isinstance` requires a declared trait method supplying the instance query".into());
+        }
         PlanType::Int | PlanType::Float | PlanType::Bool => return Ok(constant(source_ty == member)),
         PlanType::String | PlanType::FrozenStr => return Ok(constant(text(&member))),
         PlanType::Model(owner, _) => {

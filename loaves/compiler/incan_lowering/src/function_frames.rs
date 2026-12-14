@@ -348,10 +348,19 @@ fn body_builder(
     type_arguments: &[IncanType],
     start: FrameStart<'_>,
 ) -> Result<Builder, String> {
-    let (mut names, mut bindings) = body_type_bindings(module, body, type_arguments)?;
-    if let Some(first) = start.parameters.first() {
-        append_default_type_bindings(module, body, &first.ty, &mut names, &mut bindings)?;
-    }
+    let (names, bindings) = if program.constructors.binders.is_empty() {
+        let (mut names, mut bindings) = body_type_bindings(module, body, type_arguments)?;
+        if let Some(first) = start.parameters.first()
+            && program.constructors.open_primitive_receiver.is_none()
+        {
+            append_default_type_bindings(module, body, &first.ty, &mut names, &mut bindings)?;
+        }
+        (names, bindings)
+    } else {
+        let names = program.constructors.binders.to_vec();
+        let bindings = names.iter().cloned().map(IncanType::TypeVar).collect();
+        (names, bindings)
+    };
     let mut selected_unions = unions.to_vec();
     retain_body_unions(&mut selected_unions, &program.union_types, body);
     let (scoped_locals, scope_parents) = frame_scopes(body);
@@ -459,7 +468,7 @@ fn initialize_body_frame(
     }
     for (index, parameter) in parameters.iter().enumerate() {
         let ty = &parameter.ty;
-        if *ty == PlanType::String
+        if matches!(ty, PlanType::String | PlanType::Parameter(..) | PlanType::Applied(..))
             || is_nominal_type(ty)
             || is_owned_callable(ty)
             || is_future(ty)

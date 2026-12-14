@@ -176,6 +176,9 @@ pub fn lower_builtin(
     if arguments.len() == 1 && builtin == BuiltinFnId::Abs {
         let operand = argument_value(builder, arguments, 0, span)?;
         let ty = value_type(builder, &operand)?;
+        if matches!(ty, PlanType::Parameter(..)) {
+            return Err("open `abs` requires an explicit conversion or a declared trait for absolute value".into());
+        }
         if let Some((name, result)) = scalar_builtin(builtin, &ty) {
             let output = call_destination(builder, destination, result.clone(), span)?;
             let path = format!("incan_native_runtime::{name}");

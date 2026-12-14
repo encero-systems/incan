@@ -487,6 +487,9 @@ fn borrowed_target_read(
     // clones `self` to return it.
     match &selected {
         PlanType::StringRef => return Ok(read_place(target, false, span)),
+        PlanType::Parameter(..) | PlanType::Applied(..) => {
+            return shared_nominal_read(builder, target, span);
+        }
         PlanType::Enum(..) => match target.projection {
             Projection::Field(..) | Projection::VariantField(..) | Projection::Fields(_) => {
                 return clone_nominal_operand(builder, target, span);
@@ -599,6 +602,7 @@ pub fn clone_nominal_operand(builder: &mut Builder, value: Place, span: &SourceS
     match place_type(&builder.locals, &value) {
         PlanType::FunctionPointer(_)
         | PlanType::ScalarRef(_)
+        | PlanType::Applied(..)
         | PlanType::FrozenStr
         | PlanType::FrozenBytes
         | PlanType::StringRef
