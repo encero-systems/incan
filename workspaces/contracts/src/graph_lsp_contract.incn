@@ -1,10 +1,10 @@
 """Optional live-editor parity checks within the existing Incan graph relationship case."""
 
 from rust::std::env import var
-from rust::std::process import Command
+from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue, parse
-from protocol_peer import Peer, decode, start
+from protocol_peer import Peer, start
 from files import io_result, items, json_result, json_text, optional_text, parse_json, read, required, required_text, write
 from run import invoke
 from graph_mcp_contract import mcp_graph_answers
@@ -614,7 +614,7 @@ def check_profile(incan: str, project: Path, source: Path, observed_view: str) -
     """Check that the LSP selected the same view as the ordinary release-profile overlay command."""
     result = invoke(incan, ["check", source.0, "--overlay", source.0, "--profile", "release"], project)?
     if result.code != Some(0):
-        return Err(f"cannot check the release editor view: {result.stderr}")
+        return Err("cannot check the release editor view")
     answer = parse_json(result.stdout)?
     if required(answer, "ok")?.as_bool() != Some(true):
         return Err("the release editor view refused the unchanged source")
@@ -628,7 +628,7 @@ def selected_editor_root(incan: str, project: Path) -> Result[Path, str]:
     """Use the effective Bakery selected by the ordinary home and environment."""
     status = invoke(incan, ["bakery", "status", "--format", "json"], project, arg0=Some("oven"))?
     if status.code != Some(0):
-        return Err(f"cannot read the selected Bakery: {status.stderr}")
+        return Err("cannot read the selected Bakery")
     report = parse_json(status.stdout)?
     schema = required_text(report, "schema")?
     if schema != "incan.oven.store-status/1":
@@ -702,11 +702,12 @@ def check_vocabulary(incan: str, binary: str, project: Path) -> Result[None, str
 
 def prepare(incan: str, project: Path, profile: str = "debug") -> Result[None, str]:
     """Prepare the consumer's declared Loaves through Oven before a live session reads their compiled interfaces."""
-    mut command = Command.new(incan)
-    command.arg("build").arg("src/main.incn").arg("--profile").arg(profile).current_dir(project.0)
-    output = command.output().map_err((error) => str(error))?
-    if not output.status.success():
-        return Err(f"cannot prepare the LSP consumer: {decode(output.stderr)?}")
+    channel = get_or("INCAN_ENGINE_TRACE", "")
+    output = invoke(
+        incan, ["build", "src/main.incn", "--profile", profile], project, [f"INCAN_ENGINE_TRACE={channel}"],
+    )?
+    if output.code != Some(0):
+        return Err("cannot prepare the LSP consumer")
     return Ok(None)
 
 

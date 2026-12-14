@@ -8,6 +8,7 @@ from std.fs import Path
 from std.json import JsonValue, parse
 from timing import work, work_clock
 from files import io_result, make_directory, remove
+from command_report import CommandReport, excerpt
 
 # A deadline is explicit; zero means an invocation may run for as long as it takes.
 static timeout_seconds: int = 0
@@ -25,12 +26,31 @@ pub model Outcome:
     pub stderr: str
     # The exit code; `None` when the process ended without one (a signal).
     pub code: Option[int]
+    pub timeout: Option[int] = None
+    pub command: str = ""
+    pub stdout_file: Option[Path] = None
+    pub prerequisite: Option[CommandReport] = None
 
     pub def exit_text(self) -> str:
         """The exit code as a report shows it."""
+        if let Some(seconds) = self.timeout:
+            return f"stopped at the {seconds}-second limit"
         match self.code:
             Some(code) => return str(code)
             None => return "none (ended by a signal)"
+
+    pub def report(self) -> CommandReport:
+        """Bound each captured stream independently, leaving any file-backed stdout for failure rendering."""
+        mut status = f"exit {self.exit_text()}"
+        if self.timeout is not None:
+            status = self.exit_text()
+        return CommandReport(
+            command=self.command,
+            status=status,
+            stdout=excerpt("stdout", self.stdout),
+            stderr=excerpt("stderr", self.stderr),
+            stdout_file=self.stdout_file,
+        )
 
 
 pub def trace_file(project: Path) -> Path:
@@ -115,6 +135,7 @@ pub def launch(
     stdout_file: Option[Path] = None,
     capture: str = "",
     arg0: Option[str] = None,
+    stdin_file: Option[Path] = None,
 ) -> Result[Child, str]:
     """
     Start one child with separate captured streams; the caller owns waiting and collection.
@@ -135,7 +156,10 @@ pub def launch(
         name, value = environment_setting(setting)?
         command.env(name, value)
     command.process_group(0)
-    command.stdin(Stdio.null())
+    if let Some(path) = stdin_file:
+        command.stdin(File.open(path.0).map_err((error) => str(error))?)
+    else:
+        command.stdin(Stdio.null())
     command.stdout(File.create(stdout_file.unwrap_or(stream_path(project, "stdout", capture)).0).map_err((error) => str(error))?)
     command.stderr(File.create(stream_path(project, "stderr", capture).0).map_err((error) => str(error))?)
     match selector:
@@ -202,6 +226,7 @@ pub def finish(
     deadline_seconds: int = 0,
     stdout_file: Option[Path] = None,
     capture: str = "",
+    command: str = "",
 ) -> Result[Outcome, str]:
     """
     Collect strict UTF-8 streams after reaping, preserving signals and a deadline's partial output.
@@ -215,13 +240,31 @@ pub def finish(
     if stdout_file is None:
         stdout_result = read_stream(project, "stdout", capture)
     stderr_result = read_stream(project, "stderr", capture)
-    stdout = stdout_result?
-    mut stderr = stderr_result?
     # 2. Include the effective deadline when it expired.
+    mut timeout: Option[int] = None
     if timed_out:
-        stderr += f"\ncontract invocation timed out after {invocation_deadline(deadline_seconds)} seconds\n"
+        timeout = Some(invocation_deadline(deadline_seconds))
     # 3. Retain the original exit-code or signal outcome.
-    return Ok(Outcome(stdout=stdout, stderr=stderr, code=code))
+    outcome = Outcome(
+        stdout=stdout_result.unwrap_or(""),
+        stderr=stderr_result.unwrap_or(""),
+        code=code,
+        timeout=timeout,
+        command=command,
+        stdout_file=stdout_file,
+    )
+    match (stdout_result, stderr_result):
+        (Ok(_), Ok(_)) => return Ok(outcome)
+        _ =>
+            mut report = outcome.report()
+            if let Err(reason) = stdout_result:
+                report.stdout = f"stdout: capture unavailable ({reason})"
+            if let Err(reason) = stderr_result:
+                report.stderr = f"stderr: capture unavailable ({reason})"
+            lines = report.lines()
+            if let Some(path) = stdout_file:
+                remove(path)?
+            return Err("\n".join(lines))
 
 
 def stream_path(project: Path, stream: str, capture: str = "") -> Path:

@@ -127,7 +127,7 @@ def inspect(incan: str, root: Path, entry: str, term: str, environment: list[str
     """Return a successful definition answer with the requester's root normalized for comparison."""
     outcome = invoke(incan, ["inspect", "codegraph", entry, "--query", "defs", term], root, environment)?
     if outcome.code != Some(0) or term not in outcome.stdout:
-        return Err(f"relocation inspection of {entry} for {term} failed: {outcome.stderr}\n{outcome.stdout}")
+        return Err(f"relocation inspection of {entry} for {term} failed")
     normalized = outcome.stdout.replace(root.0, "<project>")
     return Ok(normalized.replace(f"target/relocation-contract/{root.name()}", "<project>"))
 
@@ -187,7 +187,7 @@ def definitions(incan: str, root: Path, term: str, environment: list[str]) -> Re
     """The definitions of `term` in the project at `root`, under `environment`."""
     outcome = invoke(incan, ["inspect", "codegraph", ".", "--query", "defs", term], root, environment)?
     if outcome.code != Some(0):
-        return Err(f"definitions of {term} failed: {outcome.stderr}")
+        return Err(f"definitions of {term} failed")
     return Ok(outcome.stdout)
 
 
@@ -212,7 +212,7 @@ def check_c_binding_relocation(incan: str, directory: Path) -> Result[None, str]
     for root in roots:
         outcome = invoke(incan, ["inspect", "codegraph", "src/main.incn", "--format", "jsonl"], root)?
         if outcome.code != Some(0):
-            return Err(f"C binding codegraph export failed: {outcome.stderr}")
+            return Err("C binding codegraph export failed")
         # 2. The facts the second root reuses were produced at the first.
         for other in roots:
             if other.0 != root.0 and other.0 in outcome.stdout:

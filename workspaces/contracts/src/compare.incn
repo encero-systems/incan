@@ -20,6 +20,8 @@ const PROJECT: str = "<project>"
 
 pub def compare(family: str, header: Header, outcome: Outcome, project: Path) -> list[str]:
     """Every expectation of `header` that `outcome` breaks, using the case's project placeholder in both streams."""
+    if outcome.timeout is not None:
+        return [outcome.exit_text()]
     output = located(outcome, project)
     if family == "project":
         return described(header, output)
@@ -105,10 +107,10 @@ def ran(header: Header, outcome: Outcome) -> list[str]:
     if header.declares("expect-stdout"):
         expected = header.items("expect-stdout")
         if not lines_match(expected, actual):
-            failures.append(f"stdout differs\n{block("expected", expected)}\n{block("actual", actual)}")
+            failures.append(f"stdout differs\n{block("expected", expected)}")
     for line in header.items("expect-stdout-contains"):
         if len([printed for printed in actual if line_matches(line, printed)]) == 0:
-            failures.append(f"stdout has no line `{line}`\n{block("actual", actual)}")
+            failures.append(f"stdout has no line `{line}`")
     for failure in stderr_and_exit(header, outcome):
         failures.append(failure)
     return failures
@@ -121,7 +123,7 @@ def stderr_and_exit(header: Header, outcome: Outcome) -> list[str]:
         expected = header.items("expect-stderr")
         actual = lines_of(outcome.stderr)
         if not lines_match(expected, actual):
-            failures.append(f"stderr differs\n{block("expected", expected)}\n{block("actual", actual)}")
+            failures.append(f"stderr differs\n{block("expected", expected)}")
     for item in header.items("expect-stderr-contains"):
         if item not in outcome.stderr:
             failures.append(f"stderr does not contain `{item}`")

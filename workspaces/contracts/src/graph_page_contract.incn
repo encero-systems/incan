@@ -1,9 +1,8 @@
 """Warm graph pages carried by the graph cases: an unchanged repeat prepares nothing, on the CLI and through MCP."""
 
-from rust::std::fs import File
-from rust::std::process import Command
 from rust::std::thread import sleep
 from rust::std::time import Duration
+from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from files import (
@@ -20,7 +19,6 @@ from files import (
     string_of,
     write,
 )
-from protocol_peer import decode
 from run import invoke
 
 # The categories of preparation work: describing a unit, parsing a manifest, resolving or exporting a graph, starting
@@ -108,16 +106,15 @@ def serve(incan: str, project: Path, work_directory: Path, calls: list[JsonValue
     messages = [discovery] + calls
     lines = [json_text(item)? for item in messages]
     write(requests, "\n".join(lines) + "\n")?
-    mut command = Command.new(incan)
-    command.arg("mcp").arg(".").current_dir(project.0)
+    mut channel = get_or("INCAN_ENGINE_TRACE", "")
     if trace != "":
-        command.env("INCAN_ENGINE_TRACE", trace)
-    command.stdin(File.open(requests.0).map_err((error) => str(error))?)
-    output = command.output().map_err((error) => str(error))?
+        channel = trace
+    result = invoke(incan, ["mcp", "."], project, [f"INCAN_ENGINE_TRACE={channel}"], stdin_file=Some(requests))
     remove(requests)?
-    if not output.status.success():
+    output = result?
+    if output.code != Some(0):
         return Err("MCP server failed instead of serving graph pages")
-    return check_replies(messages, decode(output.stdout)?)
+    return check_replies(messages, output.stdout)
 
 
 def check_replies(messages: list[JsonValue], printed: str) -> Result[None, str]:

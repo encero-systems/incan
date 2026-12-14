@@ -1,13 +1,12 @@
 """MCP protocol and graph parity expectations carried by the graph relationship cases."""
 
-from rust::std::fs import File
-from rust::std::process import Command
-from rust::std::string import String as RustString
 from rust::std::thread import sleep
 from rust::std::time import Duration
+from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
+from run import invoke
 from files import (
     items,
     make_directory,
@@ -337,19 +336,16 @@ pub def check_mcp_definition_boundary(incan: str, project: Path, boundary: Path,
 
 def mcp_output(incan: str, project: Path, protocol: Path, bakery: str, trace: str) -> Result[str, str]:
     """Run normal stdin/stdout MCP with the selected Bakery and operation trace."""
-    mut command = Command.new(incan)
-    command.arg("mcp").arg(".").current_dir(project.0)
-    if bakery != "":
-        command.env("INCAN_BAKERY", bakery)
+    mut channel = get_or("INCAN_ENGINE_TRACE", "")
     if trace != "":
-        command.env("INCAN_ENGINE_TRACE", trace)
-    command.stdin(File.open(protocol.0).map_err((error) => str(error))?)
-    output = command.output().map_err((error) => str(error))?
-    if not output.status.success():
+        channel = trace
+    mut environment = [f"INCAN_ENGINE_TRACE={channel}"]
+    if bakery != "":
+        environment.append(f"INCAN_BAKERY={bakery}")
+    output = invoke(incan, ["mcp", "."], project, environment, stdin_file=Some(protocol))?
+    if output.code != Some(0):
         return Err("MCP server failed instead of serving graph requests")
-    match RustString.from_utf8(output.stdout):
-        Ok(value) => return Ok(str(value))
-        Err(_) => return Err("MCP output is not UTF-8")
+    return Ok(output.stdout)
 
 
 def boundary_replies(

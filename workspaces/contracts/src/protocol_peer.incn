@@ -4,14 +4,20 @@ from rust::std::cell import RefCell
 from rust::std::fs import File
 from rust::std::io import Read, Write
 from rust::std::mem import drop as close_pipe, take
+from rust::std::ops import Deref, DerefMut
 from rust::std::os::fd import OwnedFd
 from rust::std::os::unix::net import UnixStream
 from rust::std::process import Child, Command, Stdio
 from rust::std::rc import Rc
 from rust::std::string import String as RustString
+from rust::std::sync import Arc, Mutex
+from rust::std::vec import Vec
 from std.fs import Path
 from std.io import BytesIO
 from std.json import JsonValue
+from command_report import (
+    CommandReport, StreamTail, collecting_commands, command_line, file_excerpt, remember_command, status_text,
+)
 from files import (
     io_result,
     items,
@@ -30,6 +36,68 @@ const MAX_LSP_HEADER_BYTES: int = 8192
 const MAX_LSP_PAYLOAD_BYTES: int = 16_777_216
 
 
+model LiveCommand:
+    """A protocol child and the captures that must survive until its case has a verdict."""
+
+    child: Arc[Mutex[Child]]
+    command: str
+    stdout: Arc[Mutex[StreamTail]]
+    output: Arc[Mutex[UnixStream]]
+    stderr: Path
+
+
+static live_commands: dict[int, Option[LiveCommand]] = {}
+
+
+def report_peer(pid: int, status: str) -> None:
+    """Record a terminal result once, preserving the protocol bytes read before the child ended."""
+    if pid in live_commands:
+        if let Some(peer) = live_commands[pid]:
+            remember_command(CommandReport(
+                command=peer.command,
+                status=status,
+                stdout=peer_stdout(peer),
+                stderr=file_excerpt("stderr", peer.stderr),
+            ))
+            live_commands[pid] = None
+
+
+def peer_stdout(peer: LiveCommand) -> str:
+    """Include any bytes left in the socket when its child ended, without waiting on inherited descriptors."""
+    match peer.stdout.lock():
+        Ok(mut transcript) =>
+            if let Ok(mut output) = peer.output.lock():
+                if output.set_nonblocking(true).is_ok():
+                    mut remaining: Vec[u8] = Vec.new()
+                    _ = output.read_to_end(remaining)
+                    transcript.deref_mut().append(str(RustString.from_utf8_lossy(remaining)))
+            return transcript.deref().render("stdout")
+        Err(_) => return "stdout: capture unavailable (protocol transcript lock is poisoned)"
+
+
+pub def finish_open_peers() -> None:
+    """Reap protocol children left open when a case comparison returned early."""
+    for pid in live_commands.keys():
+        if let Some(peer) = live_commands[pid]:
+            report_peer(pid, abandoned_status(peer.child))
+    live_commands = {}
+
+
+def abandoned_status(child: Arc[Mutex[Child]]) -> str:
+    """Collect a protocol process's exit status, stopping it first if its case ended while it was waiting."""
+    mut held = match child.lock():
+        Ok(value) => value
+        Err(error) => error.into_inner()
+    match held.try_wait():
+        Ok(Some(status)) => return status_text(status)
+        Ok(None) =>
+            _ = held.kill()
+            match held.wait():
+                Ok(status) => return status_text(status)
+                Err(error) => return f"cannot reap protocol child: {error}"
+        Err(error) => return f"cannot reap protocol child: {error}"
+
+
 pub def start(
     binary: str,
     project: Path,
@@ -45,8 +113,10 @@ pub class Peer:
     """Share foreign handles and the capture cursor; close stdin before reaping the server's transport."""
 
     input: Option[Rc[RefCell[UnixStream]]]
-    output: Rc[RefCell[UnixStream]]
-    child: Rc[RefCell[Child]]
+    output: Arc[Mutex[UnixStream]]
+    child: Arc[Mutex[Child]]
+    pid: int
+    transcript: Arc[Mutex[StreamTail]]
     framing: str = "lsp"
     # The messages the server asked the editor to show, in order.
     shown: list[str] = []
@@ -65,24 +135,37 @@ pub class Peer:
         input, child_input = UnixStream.pair().map_err((error) => str(error))?
         output, child_output = UnixStream.pair().map_err((error) => str(error))?
         mut command = Command.new(binary)
-        command.stderr(
-            File.create(project.joinpath("target").joinpath(f"{framing}.log").0).map_err((error) => str(error))?,
-        )
+        log = project.joinpath("target").joinpath(f"{framing}.log")
+        command.stderr(File.create(log.0).map_err((error) => str(error))?)
         command.current_dir(project.0)
         command.stdin(Stdio.from(OwnedFd.from(child_input))).stdout(Stdio.from(OwnedFd.from(child_output)))
         for argument in arguments:
             command.arg(argument)
         for variable in remove_environment:
             command.env_remove(variable)
-        child = Rc.new(RefCell.new(command.spawn().map_err((error) => str(error))?))
+        spawned = command.spawn().map_err((error) => str(error))?
         # 2. Record process ownership.
-        write(pid_file, str(child.borrow().id()))?
+        pid = int(spawned.id())
+        child = Arc.new(Mutex.new(spawned))
+        transcript = Arc.new(Mutex.new(StreamTail()))
+        socket = Arc.new(Mutex.new(output))
+        if collecting_commands():
+            live_commands[pid] = Some(LiveCommand(
+                child=child,
+                command=command_line(binary, arguments),
+                stdout=transcript,
+                output=socket,
+                stderr=log,
+            ))
+        write(pid_file, str(pid))?
         # 3. Retain shared handles without copying foreign resources.
         return Ok(
             Peer(
                 input=Some(Rc.new(RefCell.new(input))),
-                output=Rc.new(RefCell.new(output)),
+                output=socket,
                 child=child,
+                pid=pid,
+                transcript=transcript,
                 framing=framing,
             ),
         )
@@ -215,11 +298,16 @@ pub class Peer:
         mut byte = b" "
         while not header.endswith("\r\n\r\n"):
             if len(header) > MAX_LSP_HEADER_BYTES:
+                self.track(header)
                 return Err(f"LSP header exceeds {MAX_LSP_HEADER_BYTES} bytes")
-            match self.output.borrow_mut().read_exact(byte):
+            mut output = self.output.lock().map_err((_) => "the protocol output lock is poisoned")?
+            match output.read_exact(byte):
                 Ok(_) => pass
-                Err(error) => return Err(f"cannot read LSP header: {error}")
+                Err(error) =>
+                    self.track(header)
+                    return Err(f"cannot read LSP header: {error}")
             header += decode(byte)?
+        self.track(header)
         mut size = 0
         for line in header.split("\r\n"):
             if line.startswith("Content-Length:"):
@@ -227,41 +315,52 @@ pub class Peer:
                 size = json_result(value.expect_int())?
         if size <= 0 or size > MAX_LSP_PAYLOAD_BYTES:
             return Err("LSP frame has an invalid Content-Length")
-        mut payload = zeroes(size)
-        match self.output.borrow_mut().read_exact(payload):
-            Ok(_) => return parse_json(decode(payload)?)
+        mut output = self.output.lock().map_err((_) => "the protocol output lock is poisoned")?
+        mut payload: Vec[u8] = Vec.new()
+        received = Read.by_ref(output.deref_mut()).take(size.saturating_resize[u64]()).read_to_end(payload)
+        self.track(str(RustString.from_utf8_lossy(payload)))
+        match received:
             Err(error) => return Err(f"cannot read LSP payload: {error}")
+            Ok(count) =>
+                if int(count) != size:
+                    return Err("cannot read LSP payload: unexpected end of stream")
+                return parse_json(decode(payload)?)
 
     def receive_line(mut self) -> Result[JsonValue, str]:
         """Read exactly one JSONL frame, retaining complete UTF-8 bytes without consuming the next response."""
         line = BytesIO()
         mut byte = b" "
         while true:
-            match self.output.borrow_mut().read_exact(byte):
+            mut output = self.output.lock().map_err((_) => "the protocol output lock is poisoned")?
+            match output.read_exact(byte):
                 Ok(_) => pass
-                Err(error) => return Err(f"cannot read MCP message: {error}")
+                Err(error) =>
+                    self.track(str(RustString.from_utf8_lossy(line.getvalue())))
+                    return Err(f"cannot read MCP message: {error}")
             if byte == b"\x0a":
-                return parse_json(decode(line.getvalue())?)
+                text = decode(line.getvalue())?
+                self.track(text + "\n")
+                return parse_json(text)
             io_result(line.write_bytes(byte))?
+
+    def track(self, text: str) -> None:
+        """Retain the received protocol text, including bytes presented to a decoder that later refuses it."""
+        if collecting_commands():
+            if let Ok(mut held) = self.transcript.lock():
+                held.deref_mut().append(text)
 
     pub def finish(mut self) -> Result[None, str]:
         """Close stdin before waiting so a pending transport read observes EOF, including after LSP exit."""
         closed: Option[Rc[RefCell[UnixStream]]] = take(self.input)
         close_pipe(closed)
-        match self.child.borrow_mut().wait():
+        mut child = self.child.lock().map_err((_) => "the protocol child lock is poisoned")?
+        match child.wait():
             Ok(status) =>
+                report_peer(self.pid, status_text(status))
                 if status.success():
                     return Ok(None)
                 return Err("protocol child exited unsuccessfully")
             Err(error) => return Err(f"cannot reap protocol child: {error}")
-
-
-def zeroes(count: int) -> bytes:
-    """Allocate a mutable foreign-read buffer using Oven's established doubling pattern."""
-    mut value = "0"
-    while len(value) < count:
-        value += value
-    return value[:count].encode("utf-8")
 
 
 pub def decode(value: bytes) -> Result[str, str]:
