@@ -255,8 +255,11 @@ impl TypeChecker {
                 Some(ResolvedType::Int)
             }
             None => {
-                self.errors
-                    .push(errors::missing_method(&self.diagnostic_type(receiver_ty), method, span));
+                let mut error = errors::missing_method(&self.diagnostic_type(receiver_ty), method, span);
+                if self.is_generic_placeholder_type(receiver_ty) {
+                    error = error.with_hint("Declare a `Len` bound with `__len__(self) -> int` for `len`");
+                }
+                self.errors.push(error);
                 None
             }
         }
