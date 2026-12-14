@@ -1,0 +1,106 @@
+"""Keep a fact's checked state in the same typed row as its value."""
+
+from loaf.store import BindingLookup, PresentBinding, Snapshot, Transaction, lookup_binding, stage_put
+from std.primitives.crumb.values import Value
+from loaf.store.files import StoreError, failure
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.record_rows import StoreRow, optional_text, optional_text_cell
+
+const FACT_SHAPE: str = "incan.store.record-fact/1"
+const FACT_SELECTOR: bytes = b"\x1f\x74\x09\x93\x49\xc0\x00"
+
+
+pub enum FactState(str):
+    """The states of an observed fact, including facts whose values cannot be exposed."""
+
+    Complete = "complete"
+    Partial = "partial"
+    Incomplete = "incomplete"
+    Unsupported = "unsupported"
+    Unresolved = "unresolved"
+    Stale = "stale"
+    Blocked = "blocked"
+    Redacted = "redacted"
+    Unknown = "unknown"
+
+
+pub model RecordFact:
+    """One fact at its record key, with optional explanation and disclosed payload."""
+
+    pub state: FactState
+    pub reason: Option[str] = None
+    pub diagnostic: Option[str] = None
+    pub payload: Option[bytes] = None
+
+    pub def stage(self, mut transaction: Transaction, key: str) -> Result[None, StoreError]:
+        """Write the state and the disclosed value together under the same key."""
+        cells = [
+            Value.Text(self.state.value()),
+            optional_text_cell(self.reason),
+            optional_text_cell(self.diagnostic),
+            optional_payload_cell(self.payload),
+        ]
+        stage_put(transaction, key, fact_shape().encode(key, cells)?)
+        return Ok(None)
+
+
+pub model SelectedFact:
+    """The stateful fact and its identity in the selected store revision."""
+
+    pub revision: str
+    pub semantic_digest: str
+    pub fact: RecordFact
+
+    @staticmethod
+    pub def read(selected: Snapshot, key: str) -> Result[Option[SelectedFact], StoreError]:
+        """Read one record. Missing or retired bindings have no fact to decode."""
+        match lookup_binding(selected, key)?:
+            BindingLookup.Present(binding) => return Ok(Some(SelectedFact.decode(key, binding)?))
+            _ => return Ok(None)
+
+    @staticmethod
+    pub def decode(key: str, binding: PresentBinding) -> Result[SelectedFact, StoreError]:
+        """Decode an authenticated binding already returned by a store or identity lookup."""
+        return Ok(SelectedFact(
+            revision=binding.revision, semantic_digest=binding.semantic_digest,
+            fact=decode_fact(key, binding.value)?,
+        ))
+
+
+def fact_shape() -> StoreRow:
+    """Describe the checked state and the optional fields that are safe to disclose."""
+    return StoreRow.define(FACT_SELECTOR, FACT_SHAPE, [
+        ("state", "string"), ("reason", "option<string>"),
+        ("diagnostic", "option<string>"), ("payload", "option<binary>"),
+    ])
+
+
+def decode_fact(key: str, data: bytes) -> Result[RecordFact, StoreError]:
+    """Reconstruct a fact, refusing a state outside the declared enum."""
+    values = fact_shape().decode(key, data)?
+    if let Value.Text(spelling) = values[0]:
+        if let Some(state) = FactState.from_value(spelling):
+            return Ok(RecordFact(
+                state=state, reason=optional_text(key, values[1])?, diagnostic=optional_text(key, values[2])?,
+                payload=optional_payload(key, values[3])?,
+            ))
+    return Err(failure(StoreFailure.Integrity, key, "invalid stored fact state"))
+
+
+def optional_payload_cell(payload: Option[bytes]) -> Value:
+    """Encode a disclosed payload without conflating absence with empty bytes."""
+    match payload:
+        None => return Value.NoneValue
+        Some(data) => return Value.Some([Value.Binary(data)])
+
+
+def optional_payload(key: str, value: Value) -> Result[Option[bytes], StoreError]:
+    """Open the disclosed payload, preserving absence apart from empty bytes."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(items) =>
+            if len(items) == 1:
+                if let Value.Binary(data) = items[0]:
+                    return Ok(Some(data))
+        _ => pass
+    return Err(failure(StoreFailure.Integrity, key, "invalid optional fact payload"))

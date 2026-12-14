@@ -1,0 +1,80 @@
+"""Reopen every persisted fact state after the writer exits."""
+
+from rust::std::env import current_exe
+from rust::std::process import Command
+from std.primitives.environ import read
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_result
+from loaf.store import begin_compared, commit, snapshot
+from loaf.store.disk import root
+from loaf.store.record_index import RecordIndex
+from loaf.store.record_state import FactState, RecordFact, SelectedFact
+
+const WRITER_ROOT: str = "INCAN_TEST_RECORD_STATE_WRITER_ROOT"
+
+
+pub def test_fact_states_survive_a_writer_exit_and_remain_distinct_from_absence() -> Result[None, str]:
+    """Open a fresh disk reader after a separate writer commits every RFC 102 state."""
+    child = read(WRITER_ROOT).unwrap_or("")
+    if child != "":
+        return write_states(child)
+
+    directory = io_result(TemporaryDirectory.try_new())?
+    path = directory.path().joinpath("records")
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    mut command = Command.new(executable)
+    command.args([
+        "--exact", "test_fact_states_survive_a_writer_exit_and_remain_distinct_from_absence",
+        "--nocapture", "--test-threads=1",
+    ]).env(WRITER_ROOT, path.0)
+    status = command.status().map_err((error) => str(error))?
+    assert status.success(), "fact writer did not exit successfully"
+    reopened = store_result(snapshot(root(path.0)))?
+    assert reopened.generation == 1, "fact writer did not publish"
+    for state in states():
+        key = state.value()
+        match store_result(SelectedFact.read(reopened, key))?:
+            None => return Err(f"committed {key} fact is missing")
+            Some(selected) =>
+                assert selected.fact.state == state
+                assert selected.fact.reason == Some(key)
+                assert selected.fact.payload == disclosed_payload(state)
+                assert selected.revision != ""
+    index = RecordIndex.open(reopened, "facts")
+    match store_result(index.lookup("fact:redacted"))?:
+        None => return Err("canonical identity returned no redacted fact")
+        Some(record) =>
+            decoded = store_result(SelectedFact.decode(record.key, record.binding))?
+            assert decoded.fact.state == FactState.Redacted and decoded.fact.payload is None
+    assert store_result(SelectedFact.read(reopened, "never-written"))? is None
+    return Ok(None)
+
+
+def write_states(path: str) -> Result[None, str]:
+    """Publish all states through the same writer used by store clients."""
+    selected = store_result(snapshot(root(path)))?
+    mut writes = begin_compared(selected)
+    mut index = RecordIndex.open(selected, "facts")
+    for state in states():
+        key = state.value()
+        fact = RecordFact(state=state, reason=Some(key), payload=disclosed_payload(state))
+        store_result(fact.stage(writes, key))?
+        store_result(index.replace("fact:" + key, None, Some(key)))?
+    store_result(index.stage(writes))?
+    _ = store_result(commit(writes))?
+    return Ok(None)
+
+
+def states() -> list[FactState]:
+    """Every explicit fact state has its own persisted value."""
+    return [
+        FactState.Complete, FactState.Partial, FactState.Incomplete, FactState.Unsupported,
+        FactState.Unresolved, FactState.Stale, FactState.Blocked, FactState.Redacted, FactState.Unknown,
+    ]
+
+
+def disclosed_payload(state: FactState) -> Option[bytes]:
+    """The complete control retains a value. The redacted fact carries only disclosed metadata."""
+    if state == FactState.Complete:
+        return Some(b"checked value")
+    return None
