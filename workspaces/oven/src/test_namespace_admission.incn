@@ -63,10 +63,22 @@ pub def test_an_unchanged_namespace_is_admitted_by_its_header_and_a_changed_cont
 
 pub def test_a_retained_namespace_reads_a_moved_model_field() -> Result[None, str]:
     """
-    A release build retains a reader's executable namespace and Plan. After a docstring moves a defaulted field,
-    a second release build can carry the Plan. Debug then needs the current executable namespace and its checked
-    supplier (#3581).
+    A release build retains a reader's executable namespace and Plan. After a docstring or Rust import moves a
+    defaulted field, a second release build can carry the Plan. Debug then needs the current executable namespace
+    and its checked supplier (#3581).
     """
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    original = '"""A short note."""\n'
+    for edited in [
+        '"""A slightly longer note."""\n',
+        original + "from rust::std::string import String as RustString\n",
+    ]:
+        check_retained_model_field_move(binary, original, edited)?
+    return Ok(None)
+
+
+def check_retained_model_field_move(binary: str, original: str, edited: str) -> Result[None, str]:
+    """Keep the caller fixed while moving the field, then lower the retained caller in a different profile."""
     scratch = scratch_directory()?
     root = scratch.path()
     provider = root.joinpath("model_def.incn")
@@ -76,7 +88,7 @@ pub def test_a_retained_namespace_reads_a_moved_model_field() -> Result[None, st
     observations = root.joinpath("observations")
     io_result(observations.mkdir(true, true))?
     declaration = "pub model Item:\n    pub value: int = 3\n\npub def make() -> Item:\n    return Item(value=3)\n"
-    write(provider, '"""A short note."""\n' + declaration)?
+    write(provider, original + declaration)?
     write(
         reader, "from model_def import Item\n\npub def read(item: Borrowed[Item]) -> int:\n"
         + "    return len(list(set([item.value, 1, 2])))\n",
@@ -85,9 +97,8 @@ pub def test_a_retained_namespace_reads_a_moved_model_field() -> Result[None, st
         main, "from model_def import make\nfrom reader import read\n\ndef main() -> None:\n    println(read(make()))\n",
     )?
 
-    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     _ = run(binary, store, main, observations, "field-before-move", profile="release")?
-    write(provider, '"""A slightly longer note."""\n' + declaration)?
+    write(provider, edited + declaration)?
     _ = run(binary, store, main, observations, "field-plan-after-move", profile="release")?
     _ = run(binary, store, main, observations, "field-after-move")?
     return stop_example_engine(binary, store)
