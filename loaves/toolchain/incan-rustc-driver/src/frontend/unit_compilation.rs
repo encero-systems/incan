@@ -219,26 +219,30 @@ impl CheckedUnit<'_> {
             &mut plan_admissions,
             &self.dependencies.graph_body_records,
         )?;
-        let surface = fragments
-            .zip(program.manifest.as_ref())
-            .map(|(surface, manifest)| {
-                let sources = publication_sources(program, &self.project_root);
-                let native_export = |identity: &CanonicalSymbolId| {
-                    let name = incan_semantics_core::encode_incan_symbol_identity(identity);
-                    plan.exports.iter().any(|export| export.name == name)
-                };
-                let surface = surface
-                    .encode(manifest, true, native_export, &sources, &program.modules[program.own..])
-                    .map_err(|error| error.to_string())?;
-                report_uncovered_declarations(manifest, &surface, &sources);
-                Ok::<_, String>(surface)
-            })
-            .transpose()?;
-        // The compiled Loaf surface publishes checked implementation bodies from the authored modules.
+        let surface = if let (Some(surface), Some(manifest)) = (fragments, program.manifest.as_ref()) {
+            // The Plan has consumed the provider modules. The archive reads only authored implementations.
+            let authored = std::mem::take(&mut program.modules).split_off(program.own);
+            let sources = publication_sources(
+                &authored,
+                &program.files[program.own..],
+                &program.sources[program.own..],
+                &self.project_root,
+            );
+            let native_export = |identity: &CanonicalSymbolId| {
+                let name = incan_semantics_core::encode_incan_symbol_identity(identity);
+                plan.exports.iter().any(|export| export.name == name)
+            };
+            let surface = surface
+                .encode(manifest, true, native_export, &sources, &authored)
+                .map_err(|error| error.to_string())?;
+            report_uncovered_declarations(manifest, &surface, &sources);
+            Some(surface)
+        } else {
+            None
+        };
         if program.manifest.is_some() {
-            checked_program::return_retained_namespaces(program, &self.dependencies.graph_body_records);
+            // Library attempts publish their bodies to the Loaf archive and keep no resident namespace bodies.
             self.dependencies.graph_body_records.settle_namespace_retention();
-            drop(std::mem::take(&mut program.modules));
             incan_platform_clock::release_free_heap();
         }
         self.timing.mark("plan_lowered");
