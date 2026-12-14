@@ -25,6 +25,7 @@ from oven_tests import (
     default_jobs,
     file_lines,
     free_worker,
+    invocation_environment,
     invocations,
     join_logs,
     planned_outcome,
@@ -50,6 +51,7 @@ from verify_installation import (
 )
 
 const GIB: int = 1073741824
+const EXECUTION_ROOT: str = "OVEN_TEST_EXECUTION_ROOT"
 
 
 def test_jobs_follow_the_configured_count_then_the_cores() -> Result[None, str]:
@@ -481,6 +483,46 @@ def test_the_planned_invocations_alone_decide_the_outcome() -> Result[None, str]
     io_result(root.joinpath("pooled").unlink())?
     idle = Invocation(arguments=["-c", "exit 0"], directory=root.0, reservation=GIB, log=logs.joinpath("000-a.log"))
     assert not run_planned("/bin/sh", [idle, settled_run], 2, 0)?
+    return Ok(None)
+
+
+def test_a_passed_oven_source_gives_its_test_files_back_while_the_gate_runs() -> Result[None, str]:
+    """Release passed sources' private files and keep failed sources' files and shared gate inputs."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    gate = root.joinpath("t")
+    make_directory(gate)?
+    script = "d=\"$OVEN_TEST_EXECUTION_ROOT/.selected/k\" && mkdir -p \"$d\" && echo x > \"$d/t\""
+    mut planned: list[Invocation] = []
+    for position in range(2):
+        planned.append(
+            Invocation(
+                arguments=["-ec", script + f" && exit {position}"],
+                directory=root.0,
+                reservation=0,
+                log=root.joinpath(f"{position}.log"),
+                environment=invocation_environment({}, gate.0, position),
+                owned_execution=gate.joinpath(str(position)).0,
+            ),
+        )
+    assert planned[0].environment[str(EXECUTION_ROOT)] == gate.joinpath("0").0
+    assert planned[1].environment[str(EXECUTION_ROOT)] == gate.joinpath("1").0
+    assert len(invocation_environment({"INCAN_BAKERY": "/b"}, "", 0)) == 1
+
+    failed = run_all_failures("/bin/sh", planned, 1, 0, len(planned))?
+    assert failed == [1]
+    assert not gate.joinpath("0").exists()
+    assert gate.joinpath("1/.selected/k/t").is_file()
+    shared = Invocation(
+        arguments=["-ec", script],
+        directory=root.0,
+        reservation=0,
+        log=root.joinpath("gate.log"),
+        environment={str(EXECUTION_ROOT): gate.0},
+    )
+    assert run_all("/bin/sh", [shared], 1, 0)?
+    assert gate.joinpath(".selected/k/t").is_file()
+    assert gate.joinpath("1/.selected/k/t").is_file()
     return Ok(None)
 
 

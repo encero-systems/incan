@@ -47,6 +47,7 @@ from release_support import (
     ReleaseTrace,
     Step,
     append_timing,
+    append_timing_file,
     installed_builder_bakery,
     check_baseline,
     counts_json,
@@ -844,6 +845,10 @@ pub def installed_verification(run: ReleaseRun, installation: PreparedInstallati
     runs = io_result(run.paths.output.joinpath("ci").glob("run.*"))?
     if len(runs) != 1 or not runs[0].joinpath("contracts.log").is_file():
         return Err("expected one installed census")
+    # The gates' reclaimed bytes join the release's own rows.
+    for rows in ["verification-reclaimed.tsv", "census-reclaimed.tsv"]:
+        if runs[0].joinpath(rows).is_file():
+            append_timing_file(run.paths.output.joinpath("timings.tsv"), runs[0].joinpath(rows))?
     log = runs[0].joinpath("contracts.log")
     _ = record_tree_sample(
         run.paths.output,
