@@ -249,11 +249,11 @@ fn generic_layout_path(module: &BodyIrModule, base: &str) -> Result<String, Stri
         Some(CollectionTypeId::Result) => return Ok("std::result::Result".into()),
         _ => {}
     }
-    if let Some(declaration) = module
-        .nominal_declarations
-        .iter()
-        .find(|declaration| declaration.name == base)
-    {
+    if let Some(declaration) = module.nominal_declarations.iter().find(|declaration| {
+        declaration.name == base
+            || (base.starts_with(incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX)
+                && declaration.template_carrier_name() == base)
+    }) {
         let item = library_item(declaration);
         if !item.is_empty() {
             return Ok(item.to_string());
