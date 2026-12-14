@@ -12,6 +12,12 @@ pub model CallerPlan:
     pub users: JsonValue = JsonValue.object({})
     pub providers: JsonValue = JsonValue.object({})
 
+    pub def provider_items(self, facet: LocalFacet) -> list[str]:
+        """Return the checked names this provider must classify before its native identity is selected."""
+        match self.providers.get(facet.key()):
+            Some(items) => return sorted(items.keys())
+            None => return []
+
     pub def select(self, facet: LocalFacet) -> LocalFacet:
         """Bind exactly the aliases this Rust unit uses through a caller projection."""
         mut selected = facet.clone()
