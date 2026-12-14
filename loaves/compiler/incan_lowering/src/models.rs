@@ -274,10 +274,14 @@ pub fn model_prefix(
         })
     };
     let slot_type = &locals[table_position(index + offset)].ty;
-    if count == 1
-        && let Some(primitive) = primitive_receiver_payload(tables.constructors, value)
+    if let Some((prefix, primitive)) = primitive_receiver_payload(tables.constructors, slot_type, value)
+        && count == prefix
     {
-        return place(Projection::Deref(primitive.clone()));
+        return place(if slot_type == primitive {
+            Projection::Whole
+        } else {
+            Projection::Deref(primitive.clone())
+        });
     }
     // RFC 164: a projection of what a reference-valued local borrows (`(*x).field`) is a projection of the local,
     // which reaches its referent's fields itself.
@@ -349,16 +353,21 @@ pub fn model_prefix(
 /// Match the authenticated adapter's receiver field, which is stored directly in the native primitive borrow.
 pub(crate) fn primitive_receiver_payload<'a>(
     constructors: &'a ConstructorIndex,
+    root: &PlanType,
     source: &SourcePlace,
-) -> Option<&'a PlanType> {
+) -> Option<(usize, &'a PlanType)> {
     let (payload, primitive) = constructors.open_primitive_receiver.as_ref()?;
+    let projections = source.projection.as_slice();
+    let position = usize::from(matches!(projections.first(), Some(PlaceElem::Deref)));
     let PlaceElem::Field {
         canonical: Some(field), ..
-    } = source.projection.first()?
+    } = projections.get(position)?
     else {
         return None;
     };
-    (source.local_id()?.index() == 0 && field == payload).then_some(primitive)
+    let same_storage = root == primitive
+        || crate::explicit_arguments::reference_contract(root).is_ok_and(|(referent, _)| &referent == primitive);
+    (field == payload && same_storage).then_some((position + 1, primitive))
 }
 
 /// Resolve ordered checked carrier payloads and canonical fields; indices and slices keep their separate lowering.

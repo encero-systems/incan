@@ -203,6 +203,9 @@ pub fn slice_snapshot(
     Ok(output)
 }
 
+/// Native slice copy. The result requires Clone for the checked element type.
+pub(crate) const COPY_SLICE_PATH: &str = "[]::to_vec";
+
 /// Copy a slice view's elements into `output`, which owns the new vector afterwards.
 pub fn copy_slice(
     builder: &mut Builder,
@@ -213,7 +216,7 @@ pub fn copy_slice(
 ) -> Result<(), String> {
     instantiated_external_call(
         builder,
-        "[]::to_vec",
+        COPY_SLICE_PATH,
         vec![element.clone()],
         vec![PlanType::SliceRef(vec![element.clone()])],
         list_type_for_element(element)?,

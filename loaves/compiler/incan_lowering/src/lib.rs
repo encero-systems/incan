@@ -117,11 +117,14 @@ mod native_traits;
 mod native_type_identity;
 mod open_callables;
 mod open_method_calls;
+mod open_trait_fields;
 pub use open_callables::{OpenBinder, OpenDeclaration, OpenMethod, OpenSelf};
 mod open_source_traits;
 mod open_trait_adoptions;
 mod open_trait_calls;
-pub use open_source_traits::{OpenSourceBound, OpenSourceSlot, OpenSourceTrait, open_native_trait_path};
+pub use open_source_traits::{
+    OpenSourceBound, OpenSourceField, OpenSourceSlot, OpenSourceTrait, open_native_trait_path,
+};
 mod newtype_constants;
 mod newtype_hooks;
 mod newtype_sums;

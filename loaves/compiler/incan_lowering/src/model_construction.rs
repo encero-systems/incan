@@ -204,7 +204,11 @@ fn tuple_value(
         }
         // A list or carrier element takes the destination element's exact carrier, `None` included.
         if let Some(field) = declared
-            && (carrier_element(field) || matches!(field, TupleElement::FunctionPointer(_)))
+            && (carrier_element(field)
+                || matches!(
+                    field,
+                    TupleElement::FunctionPointer(_) | TupleElement::Parameter(..) | TupleElement::Applied(..)
+                ))
         {
             operands.push(boundary_operand(builder, value, &tuple_element_type(field), span)?);
             continue;

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use incan_mir_plan_native::{OpenBound, OpenTrait, OpenTraitMethod, PlanExport};
+use incan_mir_plan_native::{OpenBound, OpenTrait, OpenTraitField, OpenTraitMethod, PlanExport};
 use incan_semantics_core::body_ir::{BodyIrModule, TraitTypeArgument};
 use incan_semantics_core::{CanonicalSymbolId, IncanCallableParam, IncanType, encode_incan_symbol_identity};
 
@@ -21,6 +21,17 @@ pub struct OpenSourceTrait {
     pub supertraits: Vec<OpenSourceBound>,
     /// Checked associated functions and methods in declaration order.
     pub slots: Vec<OpenSourceSlot>,
+    /// Checked storage requirements in declaration order.
+    pub fields: Vec<OpenSourceField>,
+}
+
+/// One storage requirement whose identity is derived by the checker from the declaring trait.
+#[derive(Debug)]
+pub struct OpenSourceField {
+    /// The exact checked selection used by the default body and adopter records.
+    pub canonical: CanonicalSymbolId,
+    /// The checked required storage type.
+    pub ty: IncanType,
 }
 
 /// One checked trait bound before its argument types are placed in the native binder scope.
@@ -91,6 +102,16 @@ pub(crate) struct SourceTraitItems {
     pub(crate) traits: Vec<OpenTrait>,
     pub(crate) required: BTreeMap<CanonicalSymbolId, OpenDeclaration>,
     pub(crate) slots: BTreeMap<CanonicalSymbolId, Arc<NativeSourceSlot>>,
+    pub(crate) fields: BTreeMap<CanonicalSymbolId, Arc<NativeSourceField>>,
+}
+
+/// Exact source field selection available to a trait default's checked body.
+#[derive(Debug)]
+pub(crate) struct NativeSourceField {
+    pub(crate) trait_path: String,
+    pub(crate) name: String,
+    pub(crate) binders: Vec<String>,
+    pub(crate) ty: IncanType,
 }
 
 /// The emitter and the call planner use this same checked signature for a selected slot.
@@ -115,6 +136,7 @@ impl SourceTraitItems {
             traits: Vec::new(),
             required: BTreeMap::new(),
             slots: BTreeMap::new(),
+            fields: BTreeMap::new(),
         };
         for (identity, declaration) in declarations {
             let path = open_native_trait_path(identity);
@@ -173,6 +195,26 @@ impl SourceTraitItems {
                 }
                 methods.push(method);
             }
+            let mut fields = Vec::new();
+            for requirement in &declaration.fields {
+                let mut ty = requirement.ty.clone();
+                scope.qualify(&mut ty);
+                let name = &requirement.canonical.declaration_name;
+                let layout = generic_field_type(constructors, module, &ty, &parameters)?;
+                fields.push(OpenTraitField {
+                    name: name.clone(),
+                    ty: layout,
+                });
+                result.fields.insert(
+                    requirement.canonical.clone(),
+                    Arc::new(NativeSourceField {
+                        trait_path: path.clone(),
+                        name: name.clone(),
+                        binders: declaration.parameters.clone(),
+                        ty,
+                    }),
+                );
+            }
             result.traits.push(OpenTrait {
                 name,
                 parameters: declaration.parameters.clone(),
@@ -182,6 +224,7 @@ impl SourceTraitItems {
                     .map(|bound| bound.native(Some(&scope), constructors, module, &parameters))
                     .collect::<Result<_, _>>()?,
                 methods,
+                fields,
                 implementations: Vec::new(),
             });
         }
