@@ -53,7 +53,8 @@ pub def test_local_graph_builds_a_root_macro_and_its_links_for_the_host() -> Res
         if facet.project == path.0:
             assert facet.domain == DependencyDomain.Target, facet.key()
     repository = io_result(Path("../..").resolve())?
-    derive = repository.joinpath("loaves/stdlib/derive/incan_derive")
+    # A release worker reaches the Loaves through a link, so use the resolved project path.
+    derive = io_result(repository.joinpath("loaves/stdlib/derive/incan_derive").resolve())?
     rustc = rust_compiler(load_toolchain()?)
     support = support_facets(repository, rustc, [])?
     derives = [facet for facet in support if facet.project == derive.0]
