@@ -191,7 +191,7 @@ def verification_release_trace() -> Result[Option[ReleaseTrace], str]:
 
 
 def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineReport, int], str]:
-    """Run independent installed gates through this built verifier and recover their typed results."""
+    """Run the shared-home gates together, then give memory measurement the home to itself."""
     physical = host_memory()
     jobs, width = match guarded_release_memory(physical) > 0:
         true => (1, 1)
@@ -203,13 +203,16 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
     memory = shared_memory(physical)
     # A small Linux runner gives each gate the machine and waits for headroom before starting the next one.
     # A failing gate stops none of the others, so one run reports every failing gate.
-    failed = run_all_failures(
+    memory_position = len(invocations) - 1
+    mut failed = run_all_failures(
         verifier.0,
-        invocations,
+        invocations[:memory_position],
         width,
         memory,
-        len(invocations),
+        memory_position,
     )?
+    if len(run_all_failures(verifier.0, invocations[memory_position:], 1, memory, 1)?) != 0:
+        failed.append(memory_position)
     if len(failed) > 0:
         names = [verification_phase_name(plans[index].phase) for index in failed]
         return Err(installed_verification_failure(installation.run, names))
@@ -373,8 +376,8 @@ pub def oven_test_arguments(
 
 
 pub def verification_gate_width(jobs: int) -> int:
-    """How many gates run at once: every planned gate, since each bounds its own children by what `jobs` gives it."""
-    return len(verification_phase_plans(jobs))
+    """The gates allowed to share the home, before the final memory gate retires its workers."""
+    return len(verification_phase_plans(jobs)) - 1
 
 
 pub def verification_phase_names(jobs: int) -> list[str]:
