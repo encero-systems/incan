@@ -19,7 +19,7 @@ pub def check_registry_preparation(incan: str, project: Path) -> Result[None, st
     outcome = invoke(incan, ["inspect", "codegraph", ".", "--query", "refs", "helper"], project,
                      [f"INCAN_ENGINE_TRACE={directory.0}"])?
     if outcome.code != Some(0):
-        return Err(f"preparation inspection failed: {outcome.stderr}")
+        return Err("preparation inspection failed")
     # 2. Registry completion is part of the same reading, rather than a second source project's reading.
     mut readings = 0
     mut completions = 0
@@ -76,7 +76,7 @@ pub def check_source_preparation(incan: str, project: Path) -> Result[None, str]
     write(manifest, original)?
     outcome = result?
     if outcome.code != Some(0):
-        return Err(f"source preparation inspection failed: {outcome.stderr}")
+        return Err("source preparation inspection failed")
     if ordinary.code != outcome.code or ordinary.stdout != outcome.stdout:
         return Err("equivalent source selections changed the graph answer")
     # 2. Aliases of a canonical source root contribute its graph only once.

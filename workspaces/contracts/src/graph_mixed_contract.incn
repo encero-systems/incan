@@ -12,10 +12,10 @@ pub def build_mixed_fixture(incan: str, project: Path) -> Result[None, str]:
     query = ["inspect", "codegraph", ".", "--query", "defs", "receipt_value", "--format", "json"]
     initial = invoke(incan, query, project)?
     if initial.code != Some(0):
-        return Err(f"mixed fixture inspection before building failed: {initial.stderr}")
+        return Err("mixed fixture inspection before building failed")
     output = invoke(incan, mixed_fixture_run(), project)?
     if output.code != Some(0) or output.stdout.strip() != "917":
-        return Err(f"mixed fixture run failed: {output.stdout} {output.stderr}")
+        return Err("mixed fixture run failed")
     return Ok(None)
 
 
@@ -41,7 +41,7 @@ def published_call(incan: str, project: Path, target: str) -> Result[JsonValue, 
     """Find the mixed edge in the public JSONL export."""
     output = invoke(incan, ["inspect", "codegraph", ".", "--format", "jsonl"], project)?
     if output.code != Some(0):
-        return Err(output.stderr)
+        return Err("the mixed fixture inspection failed")
     mut calls: list[JsonValue] = []
     for line in output.stdout.split("\n"):
         if line == "":
@@ -61,7 +61,7 @@ pub def selected_record(
     """Select one native boundary record from the public structured query response."""
     output = invoke(incan, ["inspect", "codegraph", ".", "--query", query, term, "--format", "json"], project)?
     if output.code != Some(0):
-        return Err(output.stderr)
+        return Err("the mixed fixture inspection failed")
     records = items(parse_json(output.stdout)?)?
     hits = [
         row for row in records if optional_text(row, "record") == kind and optional_text(row, "language") == language
