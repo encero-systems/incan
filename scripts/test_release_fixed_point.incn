@@ -1,0 +1,192 @@
+"""Verify the fixed-point-only release entry on small retained output trees."""
+
+from rust::std::time import Instant
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, read, required_text, write
+from release_fixed_point import FixedPointCandidate, record_fixed_point_candidate, retained_fixed_point_candidate
+from release_helpers import command_text, host_target, read_json
+from release_receipts import (
+    FIXED_POINT_PHASE,
+    FIXED_POINT_RESUME,
+    INSTALLED_VERIFICATION_PHASE,
+    RELEASE_RECEIPT,
+    phase,
+    release_receipt,
+    write_fixed_point_receipt,
+)
+from release_run import ReleasePaths, ReleaseRun, release_paths
+from release_support import ReleaseOptions, ReleaseTrace, digest, parse_release_options, write_json
+
+
+const SHA: str = "0123456789abcdef0123456789abcdef01234567"
+const OVEN_TARGET: str = "workspaces/oven/target"
+
+
+def test_fixed_point_only_selects_one_release_mode() -> Result[None, str]:
+    """Parse an independent proof and reject each option that would pack or adopt a bundle."""
+    arguments = [SHA, "out"]
+    options = parse_release_options(["--fixed-point-only"] + arguments + ["--jobs", "6", "--timeout", "900"])?
+    assert options.fixed_point_only and not options.prove_fixed_point
+    assert options.source_sha == SHA and options.output.0 == "out"
+    assert options.jobs == 6 and options.timeout_seconds == 900
+    ordinary = parse_release_options(arguments + ["--prove-fixed-point"])?
+    assert ordinary.prove_fixed_point and not ordinary.fixed_point_only
+    assert "--fixed-point-only" in option_refusal([])
+    for conflicting in [["--stamp-signer"], ["--verify-installed", "signed"], ["--verify-pinned", "pinned"]]:
+        mode = conflicting[0]
+        assert option_refusal(arguments + conflicting + ["--fixed-point-only"]) == (
+            f"--fixed-point-only cannot be combined with {mode}"
+        )
+    return Ok(None)
+
+
+def test_fixed_point_candidate_round_trips_the_selected_inputs() -> Result[None, str]:
+    """Save selected inputs and existing targets, including when a cached census left no runner target."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path())
+    options = parse_release_options([SHA, paths.output.0, "--prove-fixed-point"])?
+    run = fixture_run(paths, options)?
+    driver = paths.source.joinpath("driver")
+    make_directory(paths.source.joinpath(OVEN_TARGET))?
+    record_fixed_point_candidate(run, driver)?
+    restored = FixedPointCandidate.read(paths.output)?
+    assert restored.source_sha == SHA
+    assert restored.driver.0 == driver.0
+    assert restored.build_invocation == run.trace.invocation()
+    assert restored.source_targets == [OVEN_TARGET]
+    return Ok(None)
+
+
+def test_fixed_point_only_names_each_missing_or_differing_candidate_input() -> Result[None, str]:
+    """Check record, SHA, retained work and Oven identity before accepting the original candidate."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path())
+    assert "missing fixed-point candidate record: " in candidate_refusal(paths, SHA)
+    sha = create_source(paths.source)?
+    trace = ReleaseTrace.open(paths.output.joinpath("trace"))?
+    driver = paths.source.joinpath("driver")
+    selected = FixedPointCandidate(
+        source_sha=sha, driver=driver, build_invocation=trace.invocation(), source_targets=[OVEN_TARGET],
+    )
+    selected.write(paths.output)?
+    assert "fixed-point-candidate.json source SHA" in candidate_refusal(paths, SHA)
+    assert "missing fixed-point build lane: " + paths.lane.0 == candidate_refusal(paths, sha)
+    make_directory(paths.lane)?
+    target = paths.source.joinpath(OVEN_TARGET)
+    assert "missing fixed-point source target: " + target.0 == candidate_refusal(paths, sha)
+    make_directory(target)?
+    assert "missing fixed-point build home: " + paths.home.0 == candidate_refusal(paths, sha)
+    make_directory(paths.toolchain)?
+    assert "missing fixed-point input: " + driver.0 == candidate_refusal(paths, sha)
+    write(driver, "driver")?
+    place(paths.lane.joinpath("out/native-builds/toolchain-native"), "helper")?
+    oven = paths.lane.joinpath("oven-bin/incan")
+    place(oven, "kept Oven")?
+    packed = paths.bundle.joinpath("incan")
+    place(packed, "another Oven")?
+    assert "missing fixed-point input: " + paths.bundle.joinpath("toolchain.tar.zst").0 == candidate_refusal(paths, sha)
+    write(paths.bundle.joinpath("toolchain.tar.zst"), "archive")?
+    assert f"{oven.0} SHA-256 differs from bundle/incan" == candidate_refusal(paths, sha)
+    write(packed, "kept Oven")?
+    assert RELEASE_RECEIPT in candidate_refusal(paths, sha)
+    write_refusal(paths, sha, "another digest")?
+    assert "bundle/incan SHA-256 differs from " in candidate_refusal(paths, sha)
+    write_refusal(paths, sha, digest(packed)?)?
+    installed = paths.toolchain.joinpath("bin/driver")
+    write(paths.toolchain.joinpath("toolchain.json"), "{\"driver\":\"bin/driver\"}")?
+    place(installed, "another driver")?
+    assert f"selected driver {driver.0} differs from the build home's driver {installed.0}" == (
+        candidate_refusal(paths, sha)
+    )
+    write(installed, "driver")?
+    retained = retained_fixed_point_candidate(paths, sha)?
+    assert retained.driver.0 == driver.0
+    assert not paths.output.joinpath(FIXED_POINT_RESUME).exists()
+    return Ok(None)
+
+
+def test_resumed_fixed_point_receipt_preserves_the_original_refusal() -> Result[None, str]:
+    """The shared phase opener and later verdict preserve the refusal and identify both trace streams."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path())
+    original = ReleaseTrace.open(paths.output.joinpath("trace"))?
+    write_refusal(paths, SHA, "candidate digest")?
+    refusal = paths.output.joinpath(RELEASE_RECEIPT)
+    initial = read(refusal)?
+    options = parse_release_options([SHA, paths.output.0, "--fixed-point-only"])?
+    run = fixture_run(paths, options)?
+    resumed = paths.output.joinpath(FIXED_POINT_RESUME)
+    make_directory(resumed)?
+    receipt = resumed.joinpath(RELEASE_RECEIPT)
+    phase(run, FIXED_POINT_PHASE, Some(original.invocation()))?
+    assert required_text(read_json(receipt)?, "outcome")? == "running"
+    run.trace.complete()?
+    write_fixed_point_receipt(run, original.invocation(), "passed")?
+    verdict = read_json(receipt)?
+    assert required_text(verdict, "outcome")? == "passed"
+    assert required_text(verdict, "source_sha")? == SHA
+    assert required_text(verdict, "phase")? == FIXED_POINT_PHASE
+    assert required_text(verdict, "build_invocation")? == original.invocation()
+    assert required_text(verdict, "proof_invocation")? == run.trace.invocation()
+    assert original.invocation() != run.trace.invocation()
+    assert read(refusal)? == initial
+    return Ok(None)
+
+
+def fixture_run(paths: ReleasePaths, options: ReleaseOptions) -> Result[ReleaseRun, str]:
+    """Open a real release trace over synthetic inputs without launching any builds."""
+    return Ok(ReleaseRun(
+        root=paths.source,
+        options=options,
+        paths=paths,
+        seed_home=paths.home,
+        seed_oven=paths.bundle.joinpath("incan"),
+        seed_lsp=paths.bundle.joinpath("incan-lsp"),
+        target=host_target()?,
+        started=Instant.now(),
+        trace=ReleaseTrace.open(paths.output.joinpath("trace"))?,
+    ))
+
+
+def create_source(source: Path) -> Result[str, str]:
+    """Create one committed source identity for the retained-checkout check."""
+    make_directory(source)?
+    _ = command_text("git", ["-C", source.0, "init", "--quiet"])?
+    _ = command_text("git", [
+        "-C", source.0, "-c", "user.name=Release Test", "-c", "user.email=release@example.com",
+        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty",
+        "--quiet", "-m", "retained source",
+    ])?
+    return Ok(command_text("git", ["-C", source.0, "rev-parse", "HEAD"])?.strip())
+
+
+def write_refusal(paths: ReleasePaths, sha: str, oven_sha: str) -> Result[None, str]:
+    """Leave a genuine release receipt at the installed-verification refusal boundary."""
+    value = release_receipt(
+        sha, host_target()?, "refused", INSTALLED_VERIFICATION_PHASE, Some(1), 0, JsonValue.null(),
+        {"incan": JsonValue.string(oven_sha)}, "native-fixed-point",
+        JsonValue.null(), JsonValue.null(), JsonValue.null(),
+    )
+    return write_json(paths.output.joinpath(RELEASE_RECEIPT), value)
+
+
+def place(path: Path, text: str) -> Result[None, str]:
+    """Place one synthetic release artifact and its parent directory."""
+    make_directory(path.parent())?
+    return write(path, text)
+
+
+def option_refusal(arguments: list[str]) -> str:
+    """Expose the parser's refusal for assertion."""
+    match parse_release_options(arguments):
+        Ok(_) => return ""
+        Err(message) => return message
+
+
+def candidate_refusal(paths: ReleasePaths, sha: str) -> str:
+    """Expose the preflight's refusal for assertion."""
+    match retained_fixed_point_candidate(paths, sha):
+        Ok(_) => return ""
+        Err(message) => return message
