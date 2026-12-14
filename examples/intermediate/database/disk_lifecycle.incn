@@ -80,4 +80,7 @@ def assert_text(row: db.RecordState[Note], expected: str) -> None:
 
 def db_error(error: db.DbError) -> str:
     """Report a refused database operation."""
-    return f"{error.kind.value()} {error.operation} {error.object}"
+    operation = f"{error.kind.value()} {error.operation} {error.object}"
+    return match error.cause:
+        Some(cause) => operation + ": " + cause.message()
+        None => operation

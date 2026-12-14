@@ -1,0 +1,8 @@
+[project]
+name = "examples/database-lifecycle"
+version = "0.1.0"
+registry-id = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[project.scripts]
+disk_lifecycle = "disk_lifecycle.incn"
+ephemeral_lifecycle = "ephemeral_lifecycle.incn"
