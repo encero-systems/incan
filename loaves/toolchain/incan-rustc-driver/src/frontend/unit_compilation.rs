@@ -310,7 +310,12 @@ impl CheckedUnit<'_> {
         // Native compilation consumes the Plan and the selected libraries. Keep the generation-guarded path views
         // for the next edit, but retire this request's decoded installed groups before the footprint decision.
         incan_frontend::loaf_index::settle_retained_loaves(true);
-        // Return freed frontend pages before allocating publication buffers or checking the native handoff limit.
+        // Stage publication before rustc starts. Native compilation consumes its plan while the encoded Loaf
+        // members wait on disk for native success.
+        let publication = publication
+            .map(|(directory, publication)| publication.stage(&directory))
+            .transpose()?;
+        // Return frontend and publication buffers before checking the native handoff limit.
         incan_platform_clock::release_free_heap();
         self.timing.mark("frontend_heap_released");
         drop(release);

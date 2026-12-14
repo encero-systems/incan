@@ -5,6 +5,7 @@
 //! [`crate::session::CompilationSession::analyze_unit`] visits it; nothing here checks again.
 
 mod exports;
+mod staged;
 pub(crate) mod vocab;
 
 use incan_loaf_names::artifact_stem;
@@ -54,13 +55,9 @@ use incan_semantics_core::executable_representation::{
     prepare_surface_fragments,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
+pub use staged::StagedLoafPublication;
 
-/// Encoded Loaf artifacts retained across native compilation without retaining checked modules or Body IR.
-///
-/// Writing remains a separate operation so a failed native compilation cannot publish a partial library. The
-/// manifest is written last, preserving its role as the completeness marker for the sibling artifact set. It
-/// serializes, so a fresh rustc process can publish it once native compilation succeeds there.
-#[derive(serde::Serialize, serde::Deserialize)]
+/// Encoded Loaf artifacts, ready for immediate writing or private staging before native compilation.
 pub struct PreparedLoafPublication {
     name: String,
     surface: Vec<u8>,
@@ -77,41 +74,50 @@ pub struct PreparedLoafPublication {
 impl PreparedLoafPublication {
     /// Publish the prepared artifact set beside a successfully compiled rlib, with the manifest written last.
     pub fn write(self, dir: &Path) -> CliResult<()> {
-        let write = |file: String, bytes: &[u8]| {
-            let path = dir.join(file);
-            fs::write(&path, bytes)
-                .map_err(|error| CliError::failure(format!("cannot write {}: {error}", path.display())))
-        };
-        write(format!("{}.incnbody", artifact_stem(&self.name)), &self.surface)?;
-        let archive = format!(
-            "{}.{}",
-            artifact_stem(&self.name),
-            incan_frontend::loaf_index::CHECKED_BODY_ARCHIVE_EXTENSION
-        );
-        if !self.checked_bodies.is_empty() {
-            write(archive, &self.checked_bodies)?;
-        } else {
-            let path = dir.join(archive);
-            if path.exists() {
-                fs::remove_file(&path)
-                    .map_err(|error| CliError::failure(format!("cannot withdraw {}: {error}", path.display())))?;
+        for (name, contents) in self.members() {
+            let path = dir.join(name);
+            match contents {
+                Some(bytes) => write_member(&path, &bytes)?,
+                None => withdraw_member(&path)?,
             }
         }
-        let graph_path = dir.join(format!("{}.incngraph", artifact_stem(&self.name)));
-        if let Some(graph) = self.graph {
-            fs::write(&graph_path, graph)
-                .map_err(|error| CliError::failure(format!("cannot write {}: {error}", graph_path.display())))?;
-        } else if graph_path.exists() {
-            fs::remove_file(&graph_path)
-                .map_err(|error| CliError::failure(format!("cannot withdraw {}: {error}", graph_path.display())))?;
-        }
-        write(format!("{}.native.json", artifact_stem(&self.name)), &self.closure)?;
-        write(
-            format!("{}.{FACT_SET_EXTENSION}", artifact_stem(&self.name)),
-            &self.fact_set,
-        )?;
-        write(format!("{}.incnfacts", artifact_stem(&self.name)), &self.facts)?;
-        write(format!("{}.incnlib", artifact_stem(&self.name)), &self.manifest)
+        Ok(())
+    }
+
+    /// Move each encoded member in publication order. An absent optional member withdraws its older view, and
+    /// the manifest closes the set as its completeness marker.
+    fn members(self) -> [(String, Option<Vec<u8>>); 7] {
+        let stem = artifact_stem(&self.name);
+        let checked = incan_frontend::loaf_index::CHECKED_BODY_ARCHIVE_EXTENSION;
+        [
+            (format!("{stem}.incnbody"), Some(self.surface)),
+            (
+                format!("{stem}.{checked}"),
+                (!self.checked_bodies.is_empty()).then_some(self.checked_bodies),
+            ),
+            (format!("{stem}.incngraph"), self.graph),
+            (format!("{stem}.native.json"), Some(self.closure)),
+            (format!("{stem}.{FACT_SET_EXTENSION}"), Some(self.fact_set)),
+            (format!("{stem}.incnfacts"), Some(self.facts)),
+            (format!("{stem}.incnlib"), Some(self.manifest)),
+        ]
+    }
+}
+
+/// Write one encoded artifact at the chosen private or final path.
+fn write_member(path: &Path, bytes: &[u8]) -> CliResult<()> {
+    fs::write(path, bytes).map_err(|error| CliError::failure(format!("cannot write {}: {error}", path.display())))
+}
+
+/// Remove an optional artifact that this completed publication no longer supplies.
+fn withdraw_member(path: &Path) -> CliResult<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CliError::failure(format!(
+            "cannot withdraw {}: {error}",
+            path.display()
+        ))),
     }
 }
 
