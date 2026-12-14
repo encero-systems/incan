@@ -86,14 +86,20 @@ impl NativeMacroReach {
             .and_then(|identity| identity.lines().next())
             .and_then(|line| line.strip_prefix("rustc "))
             .ok_or("native macro selection requires the pinned rustc version")?;
-        let reader = MetadataReader {
+        let mut reader = MetadataReader {
             target,
             loader,
             version,
-            search: crate::native_search::dependencies(externs, search),
+            search: Vec::new(),
             sysroot: sysroot.to_owned(),
             physical_sysroot: sysroot.canonicalize().unwrap_or_else(|_| sysroot.to_owned()),
         };
+        // Pinned toolchain libraries never enter the walk, so their directories offer no candidates. Their rlibs carry
+        // only a metadata stub that rustc's file listing cannot decode.
+        reader.search = crate::native_search::dependencies(externs, search)
+            .into_iter()
+            .filter(|path| !reader.in_sysroot(&path.dir))
+            .collect();
         rustc_span::create_session_if_not_set_then(rustc_span::edition::Edition::Edition2024, |_| reader.walk(roots))
     }
 }
