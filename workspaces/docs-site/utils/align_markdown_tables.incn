@@ -213,7 +213,7 @@ pub def split_row(line: str) -> list[str]:
             index += 2
             continue
         if character == "`":
-            mut end = index
+            mut end = index.clone()
             while end < len(text) and text[end] == "`":
                 end += 1
             count = end - index

@@ -109,7 +109,7 @@ def object_key_order(source: str, member: str) -> Result[list[str], str]:
         character = source[index]
         if character == "\"":
             end = string_end(source, index)
-            mut next = end
+            mut next = end.clone()
             while next < len(source) and source[next].strip() == "":
                 next += 1
             if next < len(source) and source[next] == ":":
