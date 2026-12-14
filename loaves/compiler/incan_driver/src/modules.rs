@@ -808,10 +808,10 @@ impl SourceModuleImports {
         })
     }
 
-    /// Resolve each checked module's full import closure once. Only providers reachable from one of those
-    /// modules need checker lookup tables when their authenticated namespace supplies the compiled body.
-    pub(crate) fn checker_dependencies(&self, restored: &[bool]) -> (Vec<&[usize]>, Vec<bool>) {
-        let mut needed = vec![false; self.direct.len()];
+    /// Resolve each checked module's full import closure and record its last checker reader in collected order.
+    /// An authenticated namespace needs a checker lookup table only when a source check reads it.
+    pub(crate) fn checker_dependencies(&self, restored: &[bool]) -> (Vec<&[usize]>, Vec<Option<usize>>) {
+        let mut last_readers = vec![None; self.direct.len()];
         let closures = restored
             .iter()
             .enumerate()
@@ -821,12 +821,12 @@ impl SourceModuleImports {
                 }
                 let dependencies = self.dependencies(index);
                 for &provider in dependencies {
-                    needed[provider] = true;
+                    last_readers[provider] = Some(index);
                 }
                 dependencies
             })
             .collect();
-        (closures, needed)
+        (closures, last_readers)
     }
 
     /// Borrow one module's transitive local imports in collected order, excluding the requesting module on back edges.
@@ -1045,6 +1045,7 @@ pub fn register_module_path_segments(checker: &mut typechecker::TypeChecker, mod
 mod retained_namespace_tests {
     use super::SourceModuleImports;
 
+    /// The last source reader excludes whole restored modules and includes every member reached through a cycle.
     #[test]
     fn source_checker_demands_transitive_providers_and_partial_cycles_only() {
         // 0 and 1 import one another, 2 imports 1, and 3 is an unrelated source module.
@@ -1054,15 +1055,15 @@ mod retained_namespace_tests {
             peers: std::sync::OnceLock::new(),
             direct,
         };
-        let (closures, needed) = imports.checker_dependencies(&[true, true, false, true]);
+        let (closures, last_readers) = imports.checker_dependencies(&[true, true, false, true]);
         assert_eq!(closures, [vec![], vec![], vec![0, 1], vec![]]);
-        assert_eq!(needed, [true, true, false, false]);
-        let (closures, needed) = imports.checker_dependencies(&[false, false, true, true]);
+        assert_eq!(last_readers, [Some(2), Some(2), None, None]);
+        let (closures, last_readers) = imports.checker_dependencies(&[false, false, true, true]);
         assert_eq!(closures, [vec![1], vec![0], vec![], vec![]]);
-        assert_eq!(needed, [true, true, false, false]);
-        let (closures, needed) = imports.checker_dependencies(&[true; 4]);
+        assert_eq!(last_readers, [Some(1), Some(0), None, None]);
+        let (closures, last_readers) = imports.checker_dependencies(&[true; 4]);
         assert!(closures.iter().all(|closure| closure.is_empty()));
-        assert_eq!(needed, [false; 4]);
+        assert_eq!(last_readers, [None; 4]);
     }
 }
 

@@ -681,15 +681,8 @@ impl CheckedNamedExport {
     /// avoids relabeling a renamed declaration as a direct export whose public name no longer matches its canonical
     /// declaration. The entrypoint candidate is matched by canonical identity; a lone candidate under the name is
     /// adopted without one, and with no candidate at all the renamed provider identity stands.
-    pub fn projected_through_reexport(
-        &self,
-        exported_name: &str,
-        entrypoint_exports: Option<&HashMap<String, Vec<CheckedNamedExport>>>,
-    ) -> Self {
+    pub fn projected_through_reexport(&self, exported_name: &str, candidates: &[&CheckedNamedExport]) -> Self {
         let mut projected = self.renamed(exported_name);
-        let Some(candidates) = entrypoint_exports.and_then(|exports| exports.get(exported_name)) else {
-            return projected;
-        };
         let checked_projection = candidates
             .iter()
             .find(|candidate| candidate.identity.canonical == self.identity.canonical)
@@ -701,11 +694,14 @@ impl CheckedNamedExport {
     }
 }
 
-/// Group checked exports by public source name while preserving same-name function overload entries.
-pub fn checked_exports_by_name(exports: Vec<CheckedNamedExport>) -> HashMap<String, Vec<CheckedNamedExport>> {
-    let mut grouped: HashMap<String, Vec<CheckedNamedExport>> = HashMap::new();
+/// Name index borrowing a module's checked exports in their original overload order.
+pub type CheckedExportsByName<'a> = HashMap<&'a str, Vec<&'a CheckedNamedExport>>;
+
+/// Group references by public source name so lookup and manifest publication use the same checked values.
+pub fn checked_exports_by_name(exports: &[CheckedNamedExport]) -> CheckedExportsByName<'_> {
+    let mut grouped = CheckedExportsByName::new();
     for export in exports {
-        grouped.entry(export.name.clone()).or_default().push(export);
+        grouped.entry(&export.name).or_default().push(export);
     }
     grouped
 }

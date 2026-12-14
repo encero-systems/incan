@@ -4,7 +4,7 @@ use super::TypeChecker;
 use crate::ast::{CallArg, Declaration, Expr, Program, Span, Statement};
 use crate::symbols::ResolvedType;
 use incan_lang::interop::{
-    RustFieldInfo, RustFunctionSig, RustImplementedTrait, RustMethodSig, RustTypeInfo, RustTypeShape,
+    RustFieldInfo, RustFunctionSig, RustImplTemplate, RustImplementedTrait, RustMethodSig, RustTypeInfo, RustTypeShape,
 };
 
 const OWNER: &str = "demo::Request";
@@ -125,7 +125,7 @@ fn rust_construction_omitting_published_defaults_retains_defaulted_slots() -> Re
 /// published function whose result is not the field's type publishes nothing.
 #[test]
 fn rust_construction_refuses_fields_without_a_published_default() -> Result<(), Box<dyn std::error::Error>> {
-    let default_trait = RustImplementedTrait {
+    let default_trait = RustImplTemplate {
         definition: None,
         predicate_evidence: None,
         path: "core::default::Default".into(),
@@ -136,7 +136,8 @@ fn rust_construction_refuses_fields_without_a_published_default() -> Result<(), 
         type_arguments: Vec::new(),
         bounds: Vec::new(),
         associated_type_bindings: Vec::new(),
-    };
+    }
+    .into();
     let info = request(published(), vec![default_trait]);
     for source in [
         "def main() -> None:\n    value = Request(label=true)\n",

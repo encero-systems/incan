@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io::Write;
 
 use super::crumb_projection::{self, Kind};
 use super::{BTreeMap, Body, CanonicalSymbolId, ExecutableRepresentationError, malformed, surface_build::owned_by};
@@ -42,7 +43,8 @@ impl PublishedBodyRange {
 pub(super) struct CheckedBodies<'a> {
     bodies: BTreeMap<&'a CanonicalSymbolId, &'a Body>,
     projected: BTreeMap<CanonicalSymbolId, PublishedBodyRange>,
-    payload: Vec<u8>,
+    payload: &'a mut dyn Write,
+    position: u64,
 }
 
 impl<'a> CheckedBodies<'a> {
@@ -50,6 +52,7 @@ impl<'a> CheckedBodies<'a> {
     pub(super) fn collect(
         modules: &'a [crate::body_ir::BodyIrModule],
         library: &str,
+        payload: &'a mut dyn Write,
     ) -> Result<Self, ExecutableRepresentationError> {
         let mut bodies = BTreeMap::new();
         for body in modules.iter().flat_map(|module| &module.bodies) {
@@ -61,7 +64,8 @@ impl<'a> CheckedBodies<'a> {
         Ok(Self {
             bodies,
             projected: BTreeMap::new(),
-            payload: Vec::new(),
+            payload,
+            position: 0,
         })
     }
 
@@ -81,10 +85,10 @@ impl<'a> CheckedBodies<'a> {
 
     /// Finish the callable inventory, adding the checked frames without an instantiation projection.
     /// The catalog is a footer so a reader can open an authenticated range without loading the inventory.
-    pub(super) fn finish(mut self) -> Result<Vec<u8>, ExecutableRepresentationError> {
+    pub(super) fn finish(mut self) -> Result<(), ExecutableRepresentationError> {
         let bodies = std::mem::take(&mut self.bodies);
         if bodies.is_empty() && self.projected.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let mut catalog = BTreeMap::new();
         for (identity, body) in bodies {
@@ -95,20 +99,34 @@ impl<'a> CheckedBodies<'a> {
             catalog.insert(identity, (range, projected));
         }
         let catalog = crumb_projection::write(Kind::BodyCatalog, &catalog)?;
-        self.payload.extend(&catalog);
-        self.payload.extend(wire_length(catalog.len())?.to_le_bytes());
-        Ok(self.payload)
+        self.write(&catalog)?;
+        self.write(&wire_length(catalog.len())?.to_le_bytes())
     }
 
     /// Append one checked record and bind its address to its exact encoding.
     fn append(&mut self, bytes: &[u8]) -> Result<PublishedBodyRange, ExecutableRepresentationError> {
         let range = PublishedBodyRange {
-            offset: wire_length(self.payload.len())?,
+            offset: self.position,
             length: wire_length(bytes.len())?,
             digest: Sha256::digest(bytes).into(),
         };
-        self.payload.extend(bytes);
+        self.write(bytes)?;
         Ok(range)
+    }
+
+    /// Advance the archive address only after the sink has accepted the complete encoded frame.
+    fn write(&mut self, bytes: &[u8]) -> Result<(), ExecutableRepresentationError> {
+        let next = self
+            .position
+            .checked_add(wire_length(bytes.len())?)
+            .ok_or_else(|| malformed("checked archive exceeds the addressable size"))?;
+        self.payload
+            .write_all(bytes)
+            .map_err(|error| ExecutableRepresentationError::CheckedArchiveWrite {
+                reason: error.to_string(),
+            })?;
+        self.position = next;
+        Ok(())
     }
 }
 

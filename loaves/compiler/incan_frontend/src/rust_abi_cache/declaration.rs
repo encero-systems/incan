@@ -362,7 +362,7 @@ pub(crate) fn address_implementation(
     key: &LibraryDeclarationKey,
 ) -> RustImplementedTrait {
     if !key.identity.starts_with(SYNTHETIC_IMPLEMENTATION_PREFIX) {
-        template.definition = Some(key.identity.clone());
+        template.make_mut().definition = Some(key.identity.clone());
     }
     template
 }

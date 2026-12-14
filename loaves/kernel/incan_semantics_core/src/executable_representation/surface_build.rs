@@ -84,9 +84,9 @@ pub struct SurfaceFragments {
 }
 
 impl SurfaceFragments {
-    /// Encode checked fragments once, attaching identities of layouts the native plan actually publishes.
+    /// Encode a surface for an in-memory caller, retaining the checked archive in the returned value.
     pub fn encode(
-        mut self,
+        self,
         library: &str,
         package_version: &str,
         public: &BTreeSet<CanonicalSymbolId>,
@@ -94,8 +94,35 @@ impl SurfaceFragments {
         sources: &BTreeMap<&str, PublicationSource<'_>>,
         compiled_modules: Option<&[BodyIrModule]>,
     ) -> Result<PreparedSurface, ExecutableRepresentationError> {
+        let mut archive = Vec::new();
+        let mut prepared = self.encode_to(
+            library,
+            package_version,
+            public,
+            linked_layout,
+            sources,
+            compiled_modules,
+            &mut archive,
+        )?;
+        prepared.checked_bodies = archive;
+        Ok(prepared)
+    }
+
+    /// Write checked bodies into their final address order as fragments select them. The returned surface keeps
+    /// their range receipts, while the caller owns the archive and can publish it only on success.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_to(
+        mut self,
+        library: &str,
+        package_version: &str,
+        public: &BTreeSet<CanonicalSymbolId>,
+        linked_layout: Option<LinkedLayoutProducer<'_>>,
+        sources: &BTreeMap<&str, PublicationSource<'_>>,
+        compiled_modules: Option<&[BodyIrModule]>,
+        checked_archive: &mut dyn std::io::Write,
+    ) -> Result<PreparedSurface, ExecutableRepresentationError> {
         let mut bodies = compiled_modules
-            .map(|modules| CheckedBodies::collect(modules, library))
+            .map(|modules| CheckedBodies::collect(modules, library, checked_archive))
             .transpose()?;
         let declaration_facts = if bodies.is_some() {
             declaration_facts(&mut self.admitted)?
@@ -136,11 +163,13 @@ impl SurfaceFragments {
             )?
             .0
         };
-        let checked_bodies = bodies.map(CheckedBodies::finish).transpose()?.unwrap_or_default();
+        if let Some(bodies) = bodies {
+            bodies.finish()?;
+        }
         Ok(PreparedSurface {
             bytes,
             receiver_bytes,
-            checked_bodies,
+            checked_bodies: Vec::new(),
             declaration_facts,
             linked_statics: self.linked_statics,
             uncovered,

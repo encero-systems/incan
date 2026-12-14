@@ -91,7 +91,7 @@ fn an_untyped_indexed_value_is_refused_once() -> Result<(), Box<dyn std::error::
 /// which only `usize` declares.
 fn native_facts() -> crate::loaf_index::LoafIndex {
     use incan_lang::interop::{
-        RustAssociatedTypeBinding, RustFunctionSig, RustImplementedTrait, RustItemKind, RustItemMetadata, RustTypeInfo,
+        RustAssociatedTypeBinding, RustFunctionSig, RustImplTemplate, RustItemKind, RustItemMetadata, RustTypeInfo,
         RustVisibility,
     };
     let item = |path: &str, kind: RustItemKind| {
@@ -116,20 +116,23 @@ fn native_facts() -> crate::loaf_index::LoafIndex {
             is_unsafe: false,
         })
     };
-    let index = |self_type: &str, type_params: &[&str], argument: &str, output: &str| RustImplementedTrait {
-        definition: None,
-        predicate_evidence: None,
-        path: "std::ops::Index".into(),
-        mutable_reference: false,
-        self_type: self_type.into(),
-        type_params: type_params.iter().map(|name| (*name).to_owned()).collect(),
-        const_params: Vec::new(),
-        type_arguments: vec![argument.into()],
-        bounds: Vec::new(),
-        associated_type_bindings: vec![RustAssociatedTypeBinding {
-            name: "Output".into(),
-            value_path: output.into(),
-        }],
+    let index = |self_type: &str, type_params: &[&str], argument: &str, output: &str| {
+        RustImplTemplate {
+            definition: None,
+            predicate_evidence: None,
+            path: "std::ops::Index".into(),
+            mutable_reference: false,
+            self_type: self_type.into(),
+            type_params: type_params.iter().map(|name| (*name).to_owned()).collect(),
+            const_params: Vec::new(),
+            type_arguments: vec![argument.into()],
+            bounds: Vec::new(),
+            associated_type_bindings: vec![RustAssociatedTypeBinding {
+                name: "Output".into(),
+                value_path: output.into(),
+            }],
+        }
+        .into()
     };
     let table = RustTypeInfo {
         implemented_traits: vec![index("demo::Table", &[], "usize", "i64")],
@@ -150,21 +153,24 @@ fn native_facts() -> crate::loaf_index::LoafIndex {
         ..Default::default()
     };
     let position = RustTypeInfo {
-        implemented_traits: vec![RustImplementedTrait {
-            definition: None,
-            predicate_evidence: None,
-            path: "demo::Pick".into(),
-            mutable_reference: false,
-            self_type: "usize".into(),
-            type_params: vec!["T".into()],
-            const_params: Vec::new(),
-            type_arguments: vec!["[T]".into()],
-            bounds: Vec::new(),
-            associated_type_bindings: vec![RustAssociatedTypeBinding {
-                name: "Output".into(),
-                value_path: "T".into(),
-            }],
-        }],
+        implemented_traits: vec![
+            RustImplTemplate {
+                definition: None,
+                predicate_evidence: None,
+                path: "demo::Pick".into(),
+                mutable_reference: false,
+                self_type: "usize".into(),
+                type_params: vec!["T".into()],
+                const_params: Vec::new(),
+                type_arguments: vec!["[T]".into()],
+                bounds: Vec::new(),
+                associated_type_bindings: vec![RustAssociatedTypeBinding {
+                    name: "Output".into(),
+                    value_path: "T".into(),
+                }],
+            }
+            .into(),
+        ],
         ..Default::default()
     };
     let mut loaves = crate::loaf_index::LoafIndex::default();

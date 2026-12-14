@@ -697,76 +697,62 @@ pub fn required_loaf_identities(
 
 /// Project the checked roots before a namespace discards its transient type information. Publication
 /// and ordinary dependency resolution use the same semantic facts and compiler-specific requirements.
+/// Every checked declaration is a root here, so all owning edges are already in the selected closure.
+/// Read each module's requirements once and retain only external package identities.
 pub fn checked_package_roots(
     checked: &[(&[String], &TypeCheckInfo)],
     package_identity: &str,
 ) -> BTreeSet<CanonicalSymbolId> {
-    let infos = checked.iter().map(|(_, info)| *info).collect::<Vec<_>>();
-    let facts = checked
-        .iter()
-        .map(|(path, info)| info.semantic_fact_store(path))
-        .collect::<Vec<_>>();
-    let roots = infos.iter().copied().flat_map(|info| {
-        info.declarations
+    let is_dependency = |identity: &CanonicalSymbolId| matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library != package_identity);
+    let mut requested = BTreeSet::new();
+    for (path, info) in checked {
+        let declarations = info
+            .declarations
             .declaration_identities
             .values()
-            .chain(info.declarations.member_declaration_identities.values())
-            .cloned()
-    });
-    incan_semantics_core::dependencies::CheckedDependencyGraph::from_fact_stores(&facts)
-        .reachable_from(roots)
-        .into_iter()
-        .chain(
-            infos
-                .iter()
-                .copied()
-                .flat_map(|info| info.calls.body_ir_reexport_calls.values())
-                .map(|call| call.canonical.clone()),
-        )
-        .chain(
-            infos
-                .iter()
-                .copied()
-                .flat_map(|info| info.calls.body_ir_async_call_targets.values().cloned()),
-        )
-        .chain(
-            infos
-                .iter()
-                .copied()
-                .flat_map(|info| info.calls.source_display_methods.values().cloned()),
-        )
-        .chain(
-            infos
-                .iter()
-                .copied()
-                .flat_map(|info| info.declarations.body_ir_trait_adoptions.values())
-                .flatten()
-                .flat_map(|adoption| adoption.methods.iter().flatten().cloned()),
-        )
-        .chain(
-            infos
-                .iter()
-                .copied()
-                .flat_map(|info| info.expressions.validated_newtype_coercions.values())
-                .flat_map(|coercion| &coercion.steps)
-                .flat_map(|step| step.owner_identity.iter().chain(step.ctor_identity.iter()).cloned()),
-        )
-        .chain(
-            infos
-                .iter()
-                .copied()
-                .flat_map(|info| info.declarations.body_ir_native_type_identities.values().cloned()),
-        )
-        .chain(
-            infos
-                .iter()
-                .copied()
-                .flat_map(incan_frontend::body_ir::registry_helper_identities),
-        )
-        .filter(
-            |identity| matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library != package_identity),
-        )
-        .collect()
+            .chain(info.declarations.member_declaration_identities.values());
+        let facts = info.semantic_dependency_fact_store(path);
+        let references = facts
+            .facts_by_kind(incan_semantics_core::SemanticFactKind::SymbolIdentity)
+            .filter_map(|fact| facts.checked_reference(&fact.subject))
+            .filter(|reference| reference.owner.is_some())
+            .map(|reference| reference.requirement);
+        let calls = info
+            .calls
+            .body_ir_reexport_calls
+            .values()
+            .map(|call| &call.canonical)
+            .chain(info.calls.body_ir_async_call_targets.values())
+            .chain(info.calls.source_display_methods.values());
+        let adoptions = info
+            .declarations
+            .body_ir_trait_adoptions
+            .values()
+            .flatten()
+            .flat_map(|adoption| adoption.methods.iter().flatten());
+        let coercions = info
+            .expressions
+            .validated_newtype_coercions
+            .values()
+            .flat_map(|coercion| &coercion.steps)
+            .flat_map(|step| step.owner_identity.iter().chain(step.ctor_identity.iter()));
+        requested.extend(
+            declarations
+                .chain(references)
+                .chain(calls)
+                .chain(adoptions)
+                .chain(coercions)
+                .chain(info.declarations.body_ir_native_type_identities.values())
+                .filter(|identity| is_dependency(identity))
+                .cloned(),
+        );
+        requested.extend(
+            incan_frontend::body_ir::registry_helper_identities(info)
+                .into_iter()
+                .filter(is_dependency),
+        );
+    }
+    requested
 }
 
 /// Read the authenticated dependency closure and its reached package identities, allowing only exact checked

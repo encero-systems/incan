@@ -526,7 +526,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use incan_lang::interop::{RustImplementedTrait, RustItemMetadata, RustTraitInfo, RustVisibility};
+    use incan_lang::interop::{RustImplTemplate, RustItemMetadata, RustTraitInfo, RustVisibility};
 
     use super::{ResolvedType, RustItemKind, RustTraitBound, TypeChecker};
     use crate::loaf_index::LoafIndex;
@@ -537,7 +537,7 @@ mod tests {
     fn fixed_array_clone_uses_its_recorded_const_impl() -> Result<(), Box<dyn std::error::Error>> {
         let path = "core::clone::Clone";
         let implementations = vec![
-            RustImplementedTrait {
+            RustImplTemplate {
                 definition: None,
                 predicate_evidence: None,
                 path: path.into(),
@@ -553,8 +553,9 @@ mod tests {
                     associated_type_bindings: Vec::new(),
                 }],
                 associated_type_bindings: Vec::new(),
-            },
-            RustImplementedTrait {
+            }
+            .into(),
+            RustImplTemplate {
                 definition: None,
                 predicate_evidence: None,
                 path: path.into(),
@@ -565,7 +566,8 @@ mod tests {
                 type_arguments: Vec::new(),
                 bounds: Vec::new(),
                 associated_type_bindings: Vec::new(),
-            },
+            }
+            .into(),
         ];
         let item = RustItemMetadata {
             canonical_path: path.into(),

@@ -96,7 +96,7 @@ pub(crate) fn typecheck_modules(
         TypecheckOutput::Diagnostics { retained, observed } => (true, retained, observed),
     };
     let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::typecheck_modules").entered();
-    let context = CheckContext {
+    let mut context = CheckContext {
         modules,
         unit,
         loaves,
@@ -130,11 +130,11 @@ pub(crate) fn typecheck_modules(
             }
         }
     }
-    let (checked_dependencies, needed_interfaces) = imports.checker_dependencies(&skipped);
+    let (checked_dependencies, last_readers) = imports.checker_dependencies(&skipped);
     let selected = namespace_records
         .iter()
         .enumerate()
-        .filter(|(index, _)| restored[*index] && needed_interfaces[*index])
+        .filter(|(index, _)| restored[*index] && last_readers[*index].is_some())
         .filter_map(|(index, row)| {
             row.as_ref()
                 .map(|admitted| (index, modules[index].file_path.as_path(), admitted.interface()))
@@ -143,6 +143,7 @@ pub(crate) fn typecheck_modules(
     for (index, interface) in restore_dependency_interfaces(&selected, loaves).map_err(typecheck_failure)? {
         products.dependency_interfaces[index] = Some(interface);
     }
+    let interfaces_to_release = interface_release_points(&last_readers, context.cycle_peers);
     for (((idx, module), namespace), dep_indexes) in modules
         .iter()
         .enumerate()
@@ -156,26 +157,35 @@ pub(crate) fn typecheck_modules(
             && restored[idx]
         {
             products.admit_namespace(idx, module, admitted);
-            continue;
-        }
-        if Some(idx) != observed
+        } else if Some(idx) != observed
             && let Some(entry) = retained.as_deref().and_then(|cache| cache.get(idx))
         {
             tracing::trace!(target: "incan::invocation", module = %module.file_path.display(), "editor retained checked module");
             products.reuse_retained(idx, module, entry);
-            continue;
+        } else {
+            context.check_module(&mut products, idx, dep_indexes, visit, retained.as_deref_mut());
         }
-        context.check_module(&mut products, idx, dep_indexes, visit, retained.as_deref_mut());
+        let mut retired = 0;
+        for &provider in &interfaces_to_release[idx] {
+            let interface = products.dependency_interfaces[provider].take();
+            debug_assert!(
+                interface.is_some()
+                    || (restored[provider] && last_readers[provider].is_none())
+                    || !products.diagnostics.is_empty()
+            );
+            retired += usize::from(interface.is_some());
+            drop(context.dependency_exports[provider].take());
+        }
+        trace_typecheck_memory(
+            context.memory_trace,
+            "released",
+            &module.file_path,
+            dep_indexes.len(),
+            retired,
+        );
     }
 
     if products.diagnostics.is_empty() {
-        debug_assert!(
-            products
-                .dependency_interfaces
-                .iter()
-                .enumerate()
-                .all(|(idx, interface)| interface.is_some() || (restored[idx] && !needed_interfaces[idx]))
-        );
         if verify_c_bindings {
             verify_checked_c_bindings(
                 modules,
@@ -187,6 +197,17 @@ pub(crate) fn typecheck_modules(
         }
     }
     products.finish(modules, package)
+}
+
+/// Keep each pass-owned interface through its observer, its import cycle, and its last transitive reader.
+/// The editor owns any independently retained interface. Releasing the pass's reference preserves that reuse.
+fn interface_release_points(last_readers: &[Option<usize>], cycle_peers: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut releases = vec![Vec::new(); last_readers.len()];
+    for (provider, (reader, peers)) in last_readers.iter().zip(cycle_peers).enumerate() {
+        let last = reader.iter().chain(peers).copied().fold(provider, usize::max);
+        releases[last].push(provider);
+    }
+    releases
 }
 
 /// The Loaves the unit was not prepared against, by name and by key.
@@ -416,12 +437,6 @@ impl CheckContext<'_> {
                 error,
             })),
         }
-        trace_typecheck_memory(
-            self.memory_trace,
-            "released",
-            module.file_path.as_path(),
-            deps_for_module.len(),
-        );
     }
 
     /// Run the configured checker over one module, surfacing its warnings and sealing its interface on success.
@@ -461,6 +476,7 @@ impl CheckContext<'_> {
             "checked",
             module.file_path.as_path(),
             deps_for_module.len(),
+            0,
         );
         // Warnings accumulate on the checker whether or not checking succeeded, so surface them from both arms: a
         // module that also has an error should not hide its warnings from the user or from the report.
@@ -634,7 +650,7 @@ impl CheckProducts {
 
 /// Emit one opt-in memory snapshot around a module check so retained checker state and allocator-held pages can be
 /// distinguished without affecting ordinary compiler output.
-fn trace_typecheck_memory(enabled: bool, stage: &str, module: &Path, dependencies: usize) {
+fn trace_typecheck_memory(enabled: bool, stage: &str, module: &Path, dependencies: usize, retired: usize) {
     if !enabled {
         return;
     }
@@ -646,7 +662,7 @@ fn trace_typecheck_memory(enabled: bool, stage: &str, module: &Path, dependencie
         .unwrap_or_else(|error| format!("unavailable:{error}"));
     incan_frontend::trace_line!(
         incan_frontend::trace_flags::Category::TypecheckMemory,
-        "typecheck memory: stage={stage} module={} dependencies={dependencies} footprint={footprint} live={live}",
+        "typecheck memory: stage={stage} module={} dependencies={dependencies} retired={retired} footprint={footprint} live={live}",
         module.display()
     );
 }

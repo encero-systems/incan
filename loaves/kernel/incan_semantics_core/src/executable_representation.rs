@@ -203,6 +203,12 @@ pub enum ExecutableRepresentationError {
         /// Decoder's account of what it could not read.
         reason: String,
     },
+    /// The producer could not write the checked implementation archive to its selected sink.
+    #[error("could not write checked implementation archive: {reason}")]
+    CheckedArchiveWrite {
+        /// The sink's error text.
+        reason: String,
+    },
     /// The surface is valid and simply does not cover this declaration.
     ///
     /// RFC 123 permits partial coverage, so this is a supported state of a working package, not a defect. It must

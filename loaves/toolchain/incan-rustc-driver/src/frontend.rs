@@ -694,14 +694,16 @@ fn prepare_native_executable_surface(program: &CheckedProgram) -> Result<Option<
 
 /// Lend each publishing fragment the exact source that the check retained for its module.
 fn publication_sources<'a>(
-    program: &'a CheckedProgram,
+    authored: &'a [BodyIrModule],
+    files: &'a [String],
+    sources: &'a [String],
     project_root: &Path,
 ) -> BTreeMap<&'a str, incan_semantics_core::executable_representation::PublicationSource<'a>> {
     use incan_semantics_core::executable_representation::PublicationSource;
 
-    program.modules[program.own..]
+    authored
         .iter()
-        .zip(program.files[program.own..].iter().zip(&program.sources[program.own..]))
+        .zip(files.iter().zip(sources))
         .filter_map(|(module, (file, text))| {
             let file = Path::new(file);
             let relative = file
