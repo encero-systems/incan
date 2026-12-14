@@ -13,7 +13,9 @@ use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin, body_ir::loaf_item_p
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::rust_caller::{NativeInputs, ProviderAuthority, boundary_call, caller_site, primitive, scalar_scope};
+use crate::rust_caller::{
+    LoadedCrates, NativeInputs, ProviderAuthority, boundary_call, caller_site, primitive, scalar_scope,
+};
 use crate::rust_caller_result::CallResult;
 
 /// An authored spelling bound to the same native item Incan itself links, with its checked public source anchor.
@@ -78,7 +80,8 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
         .values()
         .map(|export| export.native.clone())
         .collect::<BTreeSet<_>>();
-    let native = inputs.describe(paths)?;
+    let mut loaded = LoadedCrates::new();
+    let native = inputs.describe(paths, &mut loaded)?;
     let mut tree = Module::default();
     let mut errors = Module::default();
     let mut anchors = BTreeMap::new();
@@ -152,12 +155,16 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
     source.push_str("mod __incan_caller_errors {\n");
     errors.render(&mut source);
     source.push_str("}\n");
+    let native_externs = inputs
+        .named_transitives(&source, &loaded)?
+        .into_iter()
+        .collect::<Vec<_>>();
     let abi_shape = format!("{:x}", abi.finalize());
     println!(
         "{}",
         json!({
             "source": source, "source_map": anchors, "modes": modes, "compiler": compiler,
-            "host_capabilities": requirements, "abi_shape": abi_shape,
+            "host_capabilities": requirements, "abi_shape": abi_shape, "native_externs": native_externs,
         })
     );
     Ok(())
