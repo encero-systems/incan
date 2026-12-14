@@ -271,19 +271,10 @@ pub fn model_prefix(
         })
     };
     let slot_type = &locals[table_position(index + offset)].ty;
-    if index == 1
-        && let Some((payload, primitive)) = &tables.constructors.open_primitive_receiver
+    if count == 1
+        && let Some(primitive) = primitive_receiver_payload(tables.constructors, value)
     {
-        return match value.projection.get(..count) {
-            Some(
-                [
-                    PlaceElem::Field {
-                        canonical: Some(field), ..
-                    },
-                ],
-            ) if field == payload => place(Projection::Deref(primitive.clone())),
-            _ => Err("open primitive trait receiver can only project its checked adapter payload".into()),
-        };
+        return place(Projection::Deref(primitive.clone()));
     }
     // RFC 164: a projection of what a reference-valued local borrows (`(*x).field`) is a projection of the local,
     // which reaches its referent's fields itself.
@@ -350,6 +341,21 @@ pub fn model_prefix(
         return place(Projection::Field(field.slot, field.ty));
     }
     place(Projection::Fields(fields))
+}
+
+/// Match the authenticated adapter's receiver field, which is stored directly in the native primitive borrow.
+pub(crate) fn primitive_receiver_payload<'a>(
+    constructors: &'a ConstructorIndex,
+    source: &SourcePlace,
+) -> Option<&'a PlanType> {
+    let (payload, primitive) = constructors.open_primitive_receiver.as_ref()?;
+    let PlaceElem::Field {
+        canonical: Some(field), ..
+    } = source.projection.first()?
+    else {
+        return None;
+    };
+    (source.local_id()?.index() == 0 && field == payload).then_some(primitive)
 }
 
 /// Resolve ordered checked carrier payloads and canonical fields; indices and slices keep their separate lowering.

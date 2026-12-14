@@ -72,6 +72,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
         &mut PlanAdmissions::default(),
         &dependencies.graph_body_records,
         &dependencies.externs,
+        &mut crate::rust_caller_open::OpenCallables::default(),
     )?;
     let native_runtime = native_runtime_operations(&plan, &program.dependencies.origins);
     // The dependency inspection's roots come from checked source and final planning, independently of the
