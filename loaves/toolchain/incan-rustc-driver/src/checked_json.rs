@@ -138,7 +138,7 @@ fn is_source_conversion_trait(path: &str) -> bool {
         && incan_semantics_core::body_ir::loaf_item_path(&identity).as_deref() == Some(path)
 }
 
-/// Share only the owned input and standard Result geometry; each header policy validates its own selection first.
+/// Share only the owned input and standard Result geometry. The forwarding root has crate-local access to the slot.
 fn validate_string_root(
     plan: &Plan,
     index: usize,
@@ -157,7 +157,7 @@ fn validate_string_root(
         || !model.library_item.is_empty()
         || model.fields.len() != 1
         || model.fields[0].name != "0"
-        || model.field_public != [true]
+        || model.field_public.len() != 1
         || root.parameters.len() != 1
         || root.parameters[0].ty != PlanType::String
         || root.locals.len() < 2

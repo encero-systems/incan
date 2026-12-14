@@ -215,7 +215,9 @@ fn lower_model_declaration(
         model_symbol(&declaration.name),
         declaration.public || !item.is_empty(),
         fields,
-        declaration.field_public.clone(),
+        (0..declaration.field_public.len())
+            .map(|slot| native_field_public(declaration, slot))
+            .collect(),
         derives,
         source_span(file, 1, 1),
     );
@@ -237,6 +239,17 @@ fn lower_model_declaration(
     model.native_trait_adoptions = native_trait_adoptions(module, owner)?;
     model.unavailable_native_fields = unavailable_fields.iter().map(|slot| plan_index(*slot)).collect();
     Ok(model)
+}
+
+/// Keep validated newtype storage private at the Rust boundary. Body IR's source layout remains available to
+/// checked Incan construction and access, while Rust consumers cannot overwrite the validated native slot.
+pub(crate) fn native_field_public(declaration: &NominalDeclaration, slot: usize) -> bool {
+    let validated_newtype = declaration.canonical.kind == incan_semantics_core::SemanticSourceTargetKind::Newtype
+        && declaration
+            .newtype_predicates
+            .as_ref()
+            .is_none_or(|predicates| !predicates.is_empty());
+    declaration.field_public[slot] && !validated_newtype
 }
 
 /// The source derives a model's native layout keeps: never `Default` or `Validate`, which Lowering implements itself,

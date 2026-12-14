@@ -61,7 +61,7 @@ pub fn generic_models(
             fields.push(GenericLayoutField {
                 name: name.clone(),
                 ty,
-                public: declaration.field_public[index],
+                public: crate::decls::native_field_public(declaration, index),
             });
         }
         let derives = generic_derives(declaration)?;
