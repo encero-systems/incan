@@ -1,0 +1,95 @@
+"""Exact change delivery from a saved journal cursor."""
+
+from rust::std::rc import Rc
+from loaf.error_text import store_result
+from loaf.store import (
+    BindingLookup, Snapshot, begin_compared, commit, durable_commits, lookup_binding_metadata,
+    read_counts, snapshot, stage_delete, stage_put,
+)
+from loaf.store.memory import root
+from loaf.store.record_journal import RecordChangeKind, RecordJournal
+from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write
+
+
+pub def test_journal_replays_added_modified_and_retired_keys_after_a_saved_observation() -> Result[None, str]:
+    """Resume across multiple publications, preserving both revisions and reading only the journal."""
+    store = root()
+    empty = store_result(snapshot(store))?
+    mut initial = begin_compared(empty)
+    stage_put(initial, "modify", b"first")
+    stage_put(initial, "retire", b"keep until retirement")
+    seed = RecordJournal.open(empty, "declarations")
+    store_result(seed.observe(initial, {"modify", "retire"}))?
+    first = store_result(commit(initial))?
+    cursor = store_result(RecordJournal.open(first, "declarations").cursor())?
+
+    mut edit = begin_compared(first)
+    stage_put(edit, "add", b"new")
+    stage_put(edit, "modify", b"second")
+    stage_put(edit, "unobserved", b"outside this collection")
+    store_result(RecordJournal.open(first, "declarations").observe(edit, {"add", "modify", "retire"}))?
+    second = store_result(commit(edit))?
+
+    mut removal = begin_compared(second)
+    stage_delete(removal, "retire")
+    store_result(RecordJournal.open(second, "declarations").observe(removal, {"retire"}))?
+    third = store_result(commit(removal))?
+    journal = RecordJournal.open(third, "declarations")
+
+    before = read_counts()
+    changes = store_result(journal.changes_since(cursor))?
+    after = read_counts()
+    assert after.records - before.records == 3, "expected one head and the two appended batches"
+    assert after.listed == before.listed, "a journal observation enumerated store keys"
+    println(f"journal replay: {after.records - before.records} frames, {after.bytes - before.bytes} bytes")
+    assert [change.key for change in changes] == ["add", "modify", "retire"]
+    assert store_result(changes[0].kind())? == RecordChangeKind.Added
+    assert changes[0].before is None and changes[0].after == revision(third, "add")?
+    assert store_result(changes[1].kind())? == RecordChangeKind.Modified
+    assert changes[1].before == revision(first, "modify")? and changes[1].after == revision(third, "modify")?
+    assert store_result(changes[2].kind())? == RecordChangeKind.Retired
+    assert changes[2].before == revision(second, "retire")? and changes[2].after is None
+    assert len(store_result(RecordJournal.open(first, "declarations").changes_since(cursor))?) == 0
+
+    mut unchanged = begin_compared(third)
+    stage_put(unchanged, "add", b"new")
+    stage_delete(unchanged, "never-written")
+    commits = durable_commits()
+    records = read_counts().records
+    store_result(journal.observe(unchanged, {"add", "never-written"}))?
+    same = store_result(commit(unchanged))?
+    assert same.digest == third.digest and durable_commits() == commits
+    assert read_counts().records == records
+    println("unchanged observation: 0 frames read, 0 commits, 0 bytes written")
+    return verify_shared_revision()
+
+
+def verify_shared_revision() -> Result[None, str]:
+    """Observe the key-specific revisions of a managed store's shared physical payloads."""
+    empty = store_result(snapshot(root().managed()))?
+    original = RecordJournal.open(empty, "shared")
+    cursor = store_result(original.cursor())?
+    mut creation = begin_compared(empty)
+    creation.writes.append(Rc.new(Write(
+        key="shared", kind=KIND_VALUE, value=b"one", expect=EXPECT_ANY, shared=true,
+    )))
+    store_result(original.observe(creation, {"shared"}))?
+    first = store_result(commit(creation))?
+    mut replacement = begin_compared(first)
+    replacement.writes.append(Rc.new(Write(
+        key="shared", kind=KIND_VALUE, value=b"two", expect=EXPECT_ANY, shared=true,
+    )))
+    store_result(RecordJournal.open(first, "shared").observe(replacement, {"shared"}))?
+    latest = store_result(commit(replacement))?
+    changes = store_result(RecordJournal.open(latest, "shared").changes_since(cursor))?
+    assert len(changes) == 2
+    assert changes[0].before is None and changes[0].after == revision(first, "shared")?
+    assert changes[1].before == changes[0].after and changes[1].after == revision(latest, "shared")?
+    return Ok(None)
+
+
+def revision(selected: Snapshot, key: str) -> Result[Option[str], str]:
+    """Use the selected record's public binding revision as the independent oracle."""
+    match store_result(lookup_binding_metadata(selected, key))?:
+        BindingLookup.Present(binding) => return Ok(Some(binding.revision))
+        _ => return Ok(None)
