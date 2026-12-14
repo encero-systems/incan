@@ -2,8 +2,29 @@
 
 use std::collections::BTreeSet;
 
-use crate::plan::{Function, OpenOwner, OpenParameter, Plan};
+use crate::plan::{Function, OpenBound, OpenOwner, OpenParameter, Plan};
 use crate::wire::{Wire, boolean_value, list, number, optional, read_list, read_optional, text, tuple_items};
+
+use super::interface_tables::{read_generic_type, wire_generic_type};
+
+/// Retain the checked native path and its typed application with the surrounding binders.
+pub(super) fn wire_bound(bound: &OpenBound) -> Result<Wire, String> {
+    Ok(Wire::Tuple(vec![
+        Wire::Text(bound.path.clone()),
+        list(&bound.arguments, wire_generic_type)?,
+    ]))
+}
+
+/// Restore the same checked trait application.
+pub(super) fn read_bound(wire: &Wire) -> Result<OpenBound, String> {
+    let [path, arguments] = tuple_items(wire, 2)? else {
+        return Err("invalid open trait bound".into());
+    };
+    Ok(OpenBound {
+        path: text(path)?,
+        arguments: read_list(arguments, read_generic_type)?,
+    })
+}
 
 /// Keep binder scope beside the function record while leaving closed native interfaces unchanged.
 pub(super) fn wire_open_headers(plan: &Plan) -> Result<Vec<Wire>, String> {
@@ -15,7 +36,7 @@ pub(super) fn wire_open_headers(plan: &Plan) -> Result<Vec<Wire>, String> {
             let parameters = list(&function.open_parameters, |parameter| {
                 Ok(Wire::Tuple(vec![
                     Wire::Text(parameter.name.clone()),
-                    list(&parameter.bounds, |bound| Ok(Wire::Text(bound.clone())))?,
+                    list(&parameter.bounds, wire_bound)?,
                 ]))
             })?;
             let owner = optional(&function.open_owner, |owner| {
@@ -64,7 +85,7 @@ fn read_header(wire: &Wire) -> Result<(usize, Vec<OpenParameter>, Option<OpenOwn
         };
         Ok(OpenParameter {
             name: text(name)?,
-            bounds: read_list(bounds, text)?,
+            bounds: read_list(bounds, read_bound)?,
         })
     })?;
     let unique = parameters

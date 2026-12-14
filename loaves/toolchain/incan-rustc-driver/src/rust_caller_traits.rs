@@ -138,7 +138,7 @@ impl SourceTraits {
             .values()
             .flat_map(|declaration| &declaration.parameters)
             .flat_map(|parameter| &parameter.bounds)
-            .cloned()
+            .map(|bound| bound.path.clone())
             .collect::<BTreeSet<_>>();
         let mut reachable = BTreeMap::new();
         let mut by_path = std::mem::take(&mut self.declarations)
@@ -152,7 +152,7 @@ impl SourceTraits {
             .collect::<BTreeMap<_, _>>();
         while let Some(path) = paths.pop_first() {
             if let Some((identity, definition)) = by_path.remove(&path) {
-                paths.extend(definition.supertraits.iter().cloned());
+                paths.extend(definition.supertraits.iter().map(|bound| bound.path.clone()));
                 reachable.insert(identity, definition);
             }
         }
@@ -223,6 +223,6 @@ fn input(parameter: &ParamExport) -> Option<IncanCallableParam> {
 }
 
 /// Decode the checked signature with the same semantic types the compiler imported from the manifest.
-fn semantic_type(reference: &TypeRef) -> IncanType {
+pub(crate) fn semantic_type(reference: &TypeRef) -> IncanType {
     semantic_type_from_resolved(&resolved_type_from_manifest_type_ref(reference))
 }

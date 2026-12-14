@@ -4,13 +4,14 @@ use crate::plan::{OpenTrait, OpenTraitImplementation, OpenTraitMethod};
 use crate::wire::{Wire, boolean_value, list, optional, read_list, read_optional, text, tuple_items};
 
 use super::interface_tables::{read_generic_type, wire_generic_type};
+use super::open_headers::{read_bound, wire_bound};
 
 /// Retain the trait's checked declaration, signature scope and explicitly implemented slots.
 pub(super) fn wire_open_trait(value: &OpenTrait) -> Result<Wire, String> {
     Ok(Wire::Tuple(vec![
         Wire::Text(value.name.clone()),
         list(&value.parameters, |name| Ok(Wire::Text(name.clone())))?,
-        list(&value.supertraits, |name| Ok(Wire::Text(name.clone())))?,
+        list(&value.supertraits, wire_bound)?,
         list(&value.methods, wire_slot)?,
         list(&value.implementations, wire_adoption)?,
     ]))
@@ -24,7 +25,7 @@ pub(super) fn read_open_trait(value: &Wire) -> Result<OpenTrait, String> {
     Ok(OpenTrait {
         name: text(name)?,
         parameters: read_list(parameters, text)?,
-        supertraits: read_list(supertraits, text)?,
+        supertraits: read_list(supertraits, read_bound)?,
         methods: read_list(methods, read_slot)?,
         implementations: read_list(implementations, read_adoption)?,
     })
