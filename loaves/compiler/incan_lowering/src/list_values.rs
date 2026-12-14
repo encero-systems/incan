@@ -501,6 +501,7 @@ pub fn read_list_element(
     let reference = list_borrow(builder, place, false, span)?;
     let element = list_element(&leaf, depth);
     let output = temporary(builder, element.clone(), span);
+    let open_element = matches!(element, PlanType::Parameter(..) | PlanType::Applied(..));
     list_call(
         builder,
         "get_list",
@@ -511,6 +512,9 @@ pub fn read_list_element(
         output.clone(),
         span,
     );
+    if open_element {
+        builder.owned.push(output.local);
+    }
     Ok(output)
 }
 
@@ -640,6 +644,13 @@ pub fn owned_slice_element(builder: &mut Builder, shared: Place, span: &SourceSp
 /// references; exclusive references cannot be duplicated out of a container.
 fn materialize_element_field(builder: &mut Builder, field: Place, span: &SourceSpan) -> Result<Place, String> {
     let ty = place_type(&builder.locals, &field);
+    if matches!(ty, PlanType::Parameter(..) | PlanType::Applied(..)) {
+        let value = crate::options::carrier_payload_value(builder, field, span)?;
+        return match value.kind {
+            OperandKind::Move(cloned) => Ok(cloned),
+            _ => Err("open element read must produce an owned Clone result".into()),
+        };
+    }
     if ty == PlanType::StrRef {
         return Ok(field);
     }
@@ -719,7 +730,10 @@ fn element_field_is_owned(builder: &Builder, field: &Place) -> bool {
         || is_owned_list(&ty)
         || is_nominal_type(&ty)
         || is_owned_collection(&ty)
-        || matches!(ty, PlanType::Closure(_))
+        || matches!(
+            ty,
+            PlanType::Closure(_) | PlanType::Parameter(..) | PlanType::Applied(..)
+        )
 }
 
 /// Pass a written slice bound or step as a present int component, presence flag first as `slice_list` takes it.

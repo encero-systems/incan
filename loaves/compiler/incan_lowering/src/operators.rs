@@ -263,6 +263,11 @@ fn scalar_binary(
     right: &SourceOperand,
     span: &SourceSpan,
 ) -> Result<RvalueKind, String> {
+    if !builder.constructors().binders.is_empty()
+        && let Some(result) = open_parameter_comparison(builder, operator, left, right, span)?
+    {
+        return Ok(RvalueKind::Use(result));
+    }
     if let Some(result) = optional_none_comparison(builder, operator, left, right, span)? {
         return Ok(result);
     }
@@ -276,6 +281,56 @@ fn scalar_binary(
         return Ok(RvalueKind::Use(result));
     }
     native_binary(builder, operator, left, right, span)
+}
+
+/// Use Rust comparison predicates on the same checked binder. Arithmetic needs a selected source trait slot.
+fn open_parameter_comparison(
+    builder: &mut Builder,
+    operator: BinOp,
+    left: &SourceOperand,
+    right: &SourceOperand,
+    span: &SourceSpan,
+) -> Result<Option<Operand>, String> {
+    let ty = comparison_operand_type(builder, left, span)?;
+    if !matches!(ty, PlanType::Parameter(..)) {
+        return Ok(None);
+    }
+    let source_trait = match operator {
+        BinOp::Add => Some(("+", "Add")),
+        BinOp::Sub => Some(("-", "Sub")),
+        BinOp::Mul => Some(("*", "Mul")),
+        _ => None,
+    };
+    if let Some((symbol, name)) = source_trait {
+        return Err(format!(
+            "open operator `{symbol}` requires a declared `{name}[Rhs, Output]` bound"
+        ));
+    }
+    if (!matches!(operator, BinOp::Eq | BinOp::Ne) && !is_ordering(operator))
+        || comparison_operand_type(builder, right, span)? != ty
+    {
+        return Err(format!(
+            "open operator {operator:?} requires a declared trait for its operand and result types"
+        ));
+    }
+    let elements = [ty.clone()];
+    let operands = vec![
+        borrow_scalar_operand(builder, left, &elements, false, span)?,
+        borrow_scalar_operand(builder, right, &elements, false, span)?,
+    ];
+    let reference = PlanType::ScalarRef(elements.into());
+    let output = temporary(builder, PlanType::Bool, span);
+    instantiated_external_call(
+        builder,
+        comparison_trait_path(operator),
+        vec![ty.clone(), ty],
+        vec![reference.clone(), reference],
+        PlanType::Bool,
+        operands,
+        output.clone(),
+        span,
+    )?;
+    Ok(Some(read_place(output, false, span)))
 }
 
 /// Compare one guarded place and an already-evaluated operand without taking a snapshot of the guarded field.
