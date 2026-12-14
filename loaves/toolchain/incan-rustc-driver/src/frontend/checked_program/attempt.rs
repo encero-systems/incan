@@ -160,7 +160,7 @@ pub(super) fn checked_attempt(
 fn resolve_attempt_loaves(
     request: &AttemptRequest<'_>,
     session: &CompilationSession,
-    analysis: &CompilationAnalysis,
+    analysis: &mut CompilationAnalysis,
     modules: &[incan_frontend::ParsedModule],
     entry: usize,
     requested: &mut BTreeSet<CanonicalSymbolId>,
@@ -248,7 +248,7 @@ impl AnalyzedAttempt {
         let resolved = resolve_attempt_loaves(
             request,
             &self.session,
-            &self.analysis,
+            &mut self.analysis,
             &self.modules,
             self.entry,
             &mut requested,
