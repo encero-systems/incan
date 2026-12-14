@@ -1,0 +1,10 @@
+# behavior: A Rust caller uses a generic function with its own type and resolves an inherent generic method before a host extension trait (RFC 097)
+# fresh-project:
+# environment:
+#   INCAN_BAKERY=target/case-bakery
+# cli-commands:
+#   oven test app --profile release -k open_items_use_the_provider_body --fail-on-empty --nocapture
+# expect-stdout-contains:
+#   2
+#   bin-caller_open-tests::open_items_use_the_provider_body PASSED
+# expect-stderr:

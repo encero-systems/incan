@@ -633,7 +633,9 @@ def prepare_unit_library(
     if declared.kind == "":
         return Err(f"{facet.project} declares no Rust library")
     mut library = covered_unit(
-        compile_library(facet, declared, output, request, built, search, force_dependency)?, facet, request,
+        compile_library(
+            facet, declared, output, request, built, search, force_dependency, callers.provider_items(facet),
+        )?, facet, request,
     )
     carrier = project_callers(facet, callers, output, request, library)?
     library.caller = carrier
@@ -664,6 +666,7 @@ pub def compile_library(
     built: Dict[str, BuiltUnit],
     search: list[str],
     dependency: bool = false,
+    caller_names: list[str] = [],
 ) -> Result[BuiltUnit, str]:
     """Prepare an Incan provider's complete facade, or the Rust facet of the root or a Rust-only dependency."""
     if request.rust_facet_dependencies and declared.library.endswith(".rs") and not declared.mixed:
@@ -672,7 +675,7 @@ pub def compile_library(
     if source.is_file():
         root = Path(request.project).resolve().map_err((error) => f"cannot {error.message()}")?
         if declared.mixed or dependency or facet.project != root.0:
-            return compile_incan_library(facet, declared, output, request, built, search)
+            return compile_incan_library(facet, declared, output, request, built, search, caller_names)
     return compile_rust_library(facet, declared, output, request, built, search)
 
 
@@ -1123,6 +1126,7 @@ def compile_incan_library(
     request: RustBuild,
     built: Dict[str, BuiltUnit],
     search: list[str],
+    caller_names: list[str],
 ) -> Result[BuiltUnit, str]:
     """
     Compile an Incan provider with the installed compiler, preserving the activated facet's features and profile.
@@ -1175,6 +1179,7 @@ def compile_incan_library(
                 request.unattended,
                 provider_counts,
                 request.preparation,
+                caller_names,
             )?
         None => return Err(f"no Incan unit compiler was supplied for {declared.package}")
     if completed.code != 0:

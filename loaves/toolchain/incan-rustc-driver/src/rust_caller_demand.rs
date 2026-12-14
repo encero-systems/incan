@@ -16,41 +16,22 @@ pub(crate) fn inventory(arguments: &[String]) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// One cold provider request. Oven supplies the two possible native symbol identities before checking begins.
+/// One cold provider request carrying the Rust references and a private receipt destination.
 #[derive(serde::Deserialize)]
 pub(crate) struct Activation {
     names: BTreeSet<String>,
-    ordinary_metadata: String,
-    open_metadata: String,
     receipt: PathBuf,
 }
 
 impl Activation {
     /// Apply checked caller demand before lowering or rustc, and return the selected complete declaration inventory.
-    pub(crate) fn select(
-        self,
-        manifest: &LibraryManifest,
-        rustc_arguments: &mut [String],
-        mixed: bool,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
+    pub(crate) fn select(self, manifest: &LibraryManifest, mixed: bool) -> Result<bool, Box<dyn std::error::Error>> {
         let inventory = checked_inventory(manifest);
         let demand = inventory.iter().find(|name| self.names.contains(**name));
         if let Some(name) = demand.filter(|_| mixed) {
             return Err(format!("mixed Rust and Incan library `{}` cannot publish open callable demand from `{name}` in its existing Rust session", manifest.name).into());
         }
         let open = demand.is_some();
-        if open && self.open_metadata != self.ordinary_metadata {
-            let mut candidates = rustc_arguments
-                .iter_mut()
-                .filter(|argument| **argument == self.ordinary_metadata);
-            let argument = candidates
-                .next()
-                .ok_or("caller publication lacks its ordinary symbol identity")?;
-            if candidates.next().is_some() {
-                return Err("caller publication has more than one ordinary symbol identity".into());
-            }
-            *argument = self.open_metadata;
-        }
         let result = serde_json::json!({"open": open, "inventory": inventory});
         let directory = self
             .receipt
