@@ -31,7 +31,7 @@ lint:
 
 .PHONY: fmt
 fmt:
-	@$(RUST_SOURCES) | xargs -0 rustfmt +nightly --edition 2024 --config skip_children=true
+	@$(RUST_SOURCES) | xargs -0 -r rustfmt +nightly --edition 2024 --config skip_children=true
 
 .PHONY: docs
 docs:
@@ -41,7 +41,7 @@ docs:
 
 .PHONY: pre-commit
 pre-commit:
-	@$(RUST_SOURCES) | xargs -0 rustfmt +nightly --edition 2024 --config skip_children=true --check
+	@$(RUST_SOURCES) | xargs -0 -r rustfmt +nightly --edition 2024 --config skip_children=true --check
 	@$(INCAN) run scripts/check_us_english.incn
 	@$(INCAN) test scripts/test_check_changed_rustdocs.incn
 	@$(INCAN) run scripts/check_changed_rustdocs.incn
