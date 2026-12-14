@@ -1,0 +1,25 @@
+# behavior: Run and test reports list exact requested, granted and denied capabilities and cover every recorded receipt.
+# cli-commands:
+#   run --report json -- receipt-probe
+#   run --mode governed --allow host.env.read:key=REPORT_ALLOWED --report json -- receipt-probe
+#   run --mode permissive --report json -- receipt-probe
+#   test tests/test_report.incn --fail-on-empty --allow host.env.read:key=REPORT_ALLOWED --report json
+#   test tests/test_report.incn --fail-on-empty --mode observe --report json
+#   test tests/test_report.incn --fail-on-empty --mode permissive --report json
+# environment:
+#   REPORT_ALLOWED=available
+#   REPORT_REFUSED=also-available
+# expect-exit: 0
+
+from std.environ import args
+from loaf.probe import exercise
+
+
+def main() -> Result[None, str]:
+    """Select the receipt probe through the command line."""
+    arguments = args().map_err((error) => error.message())?
+    if arguments[1:] != ["receipt-probe"]:
+        return Err("expected the receipt-probe subcommand")
+    exercise()?
+    println("receipt operations settled")
+    return Ok(None)

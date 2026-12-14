@@ -1,0 +1,14 @@
+[project]
+name = "env_secret_redacted_in_receipt_and_report"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+
+[tool.incan.authority]
+allow = [
+    "host.env.read:key=REPORT_SECRET",
+    "host.env.read:key=REPORT_PUBLIC",
+    "host.tool.invoke:name=failing",
+]

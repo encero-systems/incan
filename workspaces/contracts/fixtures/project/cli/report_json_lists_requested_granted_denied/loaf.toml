@@ -1,0 +1,6 @@
+[project]
+name = "report_json_lists_requested_granted_denied"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"

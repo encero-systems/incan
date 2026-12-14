@@ -1,0 +1,6 @@
+from loaf.probe import exercise
+
+
+def test_receipt_report_fixture() -> Result[None, str]:
+    """Exercise the same checked operations through the selected test process."""
+    return exercise()

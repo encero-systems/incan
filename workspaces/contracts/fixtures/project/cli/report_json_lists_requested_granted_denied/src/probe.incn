@@ -1,0 +1,24 @@
+"""Attempt two environment reads and one checked package operation."""
+
+from std.environ import get
+from std.runtime import CapabilityDenied
+
+
+capability receipt_fixture:
+    description = "Publish local report fixture evidence"
+
+
+@provider_operation(receipt_fixture)
+def local_operation() -> Result[int, CapabilityDenied]:
+    """Exercise a package publisher through the same receipt path as host providers."""
+    return Ok(1)
+
+
+pub def exercise() -> Result[None, str]:
+    """Retain the attempts even when callers have no use for their ordinary results."""
+    match get("REPORT_ALLOWED"):
+        Ok(value) => assert value == "available"
+        Err(_) => return Err("the granted environment read failed")
+    _ = get("REPORT_REFUSED")
+    _ = local_operation()
+    return Ok(None)

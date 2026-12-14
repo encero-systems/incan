@@ -1,0 +1,22 @@
+# behavior: Marked environment values remain withheld on successful reads, refused operations and failed providers.
+# cli-commands:
+#   run --mode governed --report json -- receipt-probe
+#   test tests/test_report.incn --fail-on-empty --report json --report-output target/authority-report.json
+# environment:
+#   REPORT_SECRET=fixture-protected-token-5d1a
+#   REPORT_PUBLIC=fixture-unmarked-value-0b42
+# fresh-project:
+# expect-exit: 0
+
+from std.environ import args
+from loaf.probe import exercise
+
+
+def main() -> Result[None, str]:
+    """Select the receipt probe through the command line."""
+    arguments = args().map_err((error) => error.message())?
+    if arguments[1:] != ["receipt-probe"]:
+        return Err("expected the receipt-probe subcommand")
+    exercise()?
+    println("receipt operations settled")
+    return Ok(None)
