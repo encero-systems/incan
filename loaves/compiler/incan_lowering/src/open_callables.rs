@@ -572,6 +572,9 @@ fn lower(
     if let Some(reason) = body.first_representation_gap() {
         return Err(reason.to_owned());
     }
+    if body.is_async {
+        return Err("an open async declaration requires a native generic future carrier".into());
+    }
     let mut open = program.clone();
     let constructors = Arc::make_mut(&mut open.constructors);
     constructors.binders = declaration
