@@ -59,21 +59,26 @@ impl VerifiedExternals {
     pub(super) fn verify<'tcx>(&mut self, tcx: TyCtxt<'tcx>, external: &ExternalFunction) -> Result<bool, PlanError> {
         let def = callees::planned_external(tcx, external)?;
         let args = callees::external_arguments(tcx, def, external)?;
+        // An open signature belongs to the calling frame's parameter environment, not this crate-wide check.
+        if args.has_param() {
+            return Ok(false);
+        }
+        let environment = ty::TypingEnv::fully_monomorphized();
         if def.is_local() || !args.iter().all(metadata_argument) {
-            return verify_signature(tcx, def, args, external, None).map(|()| false);
+            return verify_signature(tcx, def, args, external, None, environment).map(|()| false);
         }
         let Ok(expected) = expected_types(tcx, external) else {
-            return verify_signature(tcx, def, args, external, None).map(|()| false);
+            return verify_signature(tcx, def, args, external, None, environment).map(|()| false);
         };
         if !expected.0.iter().chain([&expected.1]).all(|ty| metadata_type(*ty)) {
-            return verify_signature(tcx, def, args, external, Some(expected)).map(|()| false);
+            return verify_signature(tcx, def, args, external, Some(expected), environment).map(|()| false);
         }
         self.select(tcx);
         let key = signature_key(tcx, def, args, &expected.0, expected.1);
         if self.signatures.contains(&key) {
             return Ok(true);
         }
-        verify_signature(tcx, def, args, external, Some(expected))?;
+        verify_signature(tcx, def, args, external, Some(expected), environment)?;
         if self.signatures.len() < MAX_VERIFIED_EXTERNALS {
             self.signatures.insert(key);
         }
@@ -186,13 +191,14 @@ fn expected_types<'tcx>(
     Ok((parameters, output))
 }
 
-/// Check bounds, opaque returns and the exact callable signature before rustc consumes the foreign call.
-fn verify_signature<'tcx>(
+/// Prove a foreign call's bounds and exact native signature in the environment that owns its type arguments.
+pub(crate) fn verify_signature<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: DefId,
     args: GenericArgsRef<'tcx>,
     external: &ExternalFunction,
     expected: Option<(Vec<Ty<'tcx>>, Ty<'tcx>)>,
+    environment: ty::TypingEnv<'tcx>,
 ) -> Result<(), PlanError> {
     if external
         .type_arguments
@@ -201,9 +207,8 @@ fn verify_signature<'tcx>(
     {
         verify_borrowed_callback(tcx, def, external)?;
     }
-    // The MIR owner verifies its open call against its own parameter environment.
+    callees::verify_bounds_in(tcx, def, args, environment)?;
     if !args.has_param() {
-        callees::verify_bounds(tcx, def, args)?;
         callees::verify_return_abi(tcx, def, args, &external.return_type, &external.path)?;
     }
     let signature = tcx
@@ -218,7 +223,12 @@ fn verify_signature<'tcx>(
             reason: "opaque SDK trait return ABI differs from its concrete carrier".into(),
         });
     }
-    let signature = tcx.normalize_erasing_regions(ty::TypingEnv::fully_monomorphized(), signature);
+    let signature = tcx
+        .try_normalize_erasing_regions(environment, signature)
+        .map_err(|error| PlanError::Unsupported {
+            function: external.path.clone(),
+            reason: format!("external signature has no native projection in the caller's environment: {error:?}"),
+        })?;
     let (parameters, output) = match expected {
         Some(types) => types,
         None => expected_types(tcx, external)?,
