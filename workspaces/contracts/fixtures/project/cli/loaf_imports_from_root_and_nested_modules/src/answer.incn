@@ -1,0 +1,3 @@
+pub def value() -> int:
+    """Return the answer from the source-root module."""
+    return 40
