@@ -74,6 +74,9 @@ pub fn checked_aggregate(
         }
         AggregateKind::Tuple => tuple_value(builder, elements, expected, span),
         AggregateKind::Constructor(target) => {
+            if let PlanType::Applied(path, arguments) = expected {
+                return open_aggregate(builder, target, elements, path, arguments, span);
+            }
             let index = constructor_index(builder.nominals(), target, elements.len(), expected)?;
             match &target.binding {
                 ArgumentBinding::Resolved { defaulted_slots, .. } => {
@@ -90,6 +93,50 @@ pub fn checked_aggregate(
         AggregateKind::Range => range_value(builder, elements, expected, span),
         _ => Err("unsupported Body IR Aggregate outside plain models".into()),
     }
+}
+
+/// Construct the defining struct with every ordered field authenticated by the checked template and call binding.
+fn open_aggregate(
+    builder: &mut Builder,
+    target: &incan_semantics_core::body_ir::ConstructorTarget,
+    elements: &[ArgumentElement],
+    path: &str,
+    arguments: &[PlanType],
+    span: &SourceSpan,
+) -> Result<RvalueKind, String> {
+    let constructors = std::sync::Arc::clone(&builder.program.constructors);
+    let declaration = crate::models::open_layout_declaration(&constructors, path)?;
+    if target.canonical.as_ref() != Some(&declaration.canonical)
+        || target
+            .direct_declaration_id
+            .as_ref()
+            .is_some_and(|id| id != &declaration.direct_declaration_id)
+        || target
+            .canonical_field_layout
+            .as_ref()
+            .is_some_and(|fields| fields != &declaration.fields)
+    {
+        return Err("invalid Body IR open constructor identity or layout".into());
+    }
+    let slots = target
+        .binding
+        .slot_arguments()
+        .ok_or("open constructor has no checked field binding")?;
+    if elements.len() != declaration.fields.len() || slots.len() != elements.len() {
+        return Err("open constructor requires its complete checked fields".into());
+    }
+    let mut operands = Vec::with_capacity(elements.len());
+    for (slot, (element, bound)) in elements.iter().zip(slots).enumerate() {
+        if slot != bound.slot {
+            return Err("open constructor fields are not in checked declaration order".into());
+        }
+        let value = element
+            .as_one()
+            .ok_or("open constructor does not admit a spread field")?;
+        let ty = crate::models::open_field_type(builder.tables(), declaration, arguments, slot)?;
+        operands.push(materialize_field(builder, value, declaration, slot, &ty, span)?);
+    }
+    Ok(RvalueKind::OpenModel(path.to_owned(), operands))
 }
 
 /// Construct a const model's fields through the same typed boundary as any explicit model construction.
@@ -244,25 +291,37 @@ pub fn model_field_operand(
         slot,
         &builder.intrinsics,
     )?;
+    materialize_field(builder, value, declaration, slot, &field_type, span)
+}
+
+/// Apply the same checked ownership and coercion contract to fields in closed and open constructors.
+fn materialize_field(
+    builder: &mut Builder,
+    value: &SourceOperand,
+    declaration: &NominalDeclaration,
+    slot: usize,
+    field_type: &PlanType,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
     // A generic carrier selected as this body's returned view stores the authenticated source loan in its
     // reference-shaped field, just as a tuple or builtin result carrier stores its selected payload.
-    if builder.carries_view && reference_contract(&field_type).is_ok() {
-        return authenticated_component_operand(builder, value, &field_type, span);
+    if builder.carries_view && reference_contract(field_type).is_ok() {
+        return authenticated_component_operand(builder, value, field_type, span);
     }
-    if field_type == PlanType::String {
+    if *field_type == PlanType::String {
         let text = display_operand(builder, value, span)?;
         return Ok(read_place(text, true, span));
     }
-    if let PlanType::Boxed(referent) = &field_type
+    if let PlanType::Boxed(referent) = field_type
         && let Some(inner) = referent.first()
     {
         let operand = boundary_operand(builder, value, inner, span)?;
         let stored = coerce_numeric_operand(builder, operand, inner, span)?;
         return Ok(boxed_operand(builder, stored, inner.clone(), span));
     }
-    let operand = model_field_boundary(builder, value, declaration, slot, &field_type, span)?;
+    let operand = model_field_boundary(builder, value, declaration, slot, field_type, span)?;
     // Generic inference has already selected this field's carrier; retain its widening just as a call slot does.
-    coerce_numeric_operand(builder, operand, &field_type, span)
+    coerce_numeric_operand(builder, operand, field_type, span)
 }
 
 /// Add the closed field identity to a failed value-boundary diagnostic without changing materialization.
