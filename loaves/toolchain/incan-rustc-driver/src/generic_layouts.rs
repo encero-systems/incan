@@ -319,7 +319,7 @@ pub(crate) fn parameters(
                 id: ast::DUMMY_NODE_ID,
                 ident: ident(name, span),
                 attrs: ThinVec::new(),
-                bounds: if let Some(bound) = bound.filter(|_| fields.iter().any(|field| uses_parameter(field, name))) {
+                bounds: if let Some(bound) = bound.filter(|_| fields.iter().any(|field| field.stores_parameter(name))) {
                     vec![trait_bound(global_path(bound, span), span)]
                 } else {
                     Vec::new()
@@ -331,21 +331,6 @@ pub(crate) fn parameters(
             .collect(),
         where_clause: ast::WhereClause::default(),
         span,
-    }
-}
-
-/// Whether a field requires its binder's Clone or Debug implementation. Callback storage implements its admitted
-/// derives independently of its input and result types. The compiler-private marker never imposes either bound.
-fn uses_parameter(ty: &GenericLayoutType, parameter: &str) -> bool {
-    match ty {
-        GenericLayoutType::Parameter(name) => name == parameter,
-        GenericLayoutType::Applied(_, arguments) | GenericLayoutType::Tuple(arguments) => {
-            arguments.iter().any(|argument| uses_parameter(argument, parameter))
-        }
-        GenericLayoutType::Concrete(_)
-        | GenericLayoutType::FunctionPointer(_)
-        | GenericLayoutType::CallableView(..)
-        | GenericLayoutType::SharedReference(_) => false,
     }
 }
 

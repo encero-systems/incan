@@ -28,6 +28,11 @@ pub fn is_element_place(builder: &Builder, source: &SourcePlace) -> Result<bool,
         return Ok(false);
     };
     let root = &builder.locals[table_position(builder.plan_local(local))].ty;
+    if let Some((prefix, _)) = crate::models::primitive_receiver_payload(builder.constructors(), root, source)
+        && prefix == source.projection.len()
+    {
+        return Ok(false);
+    }
     if is_list(root)
         || is_collection(root)
         || slice_element(root).is_some()
@@ -64,17 +69,18 @@ pub fn element_prefix_type(builder: &Builder, source: &SourcePlace, count: usize
     let Some(local) = source.local_id() else {
         return Err("unsupported Body IR global element place".into());
     };
-    if count > 0
-        && let Some(primitive) = crate::models::primitive_receiver_payload(builder.constructors(), source)
+    let root = &builder.locals[table_position(builder.plan_local(local))].ty;
+    if let Some((prefix, primitive)) = crate::models::primitive_receiver_payload(builder.constructors(), root, source)
+        && count >= prefix
     {
-        return source.projection[1..count]
+        return source.projection[prefix..count]
             .iter()
             .try_fold(primitive.clone(), |ty, projection| {
                 projected_type(builder, ty, projection)
             });
     }
     // A receiver reference projects its model's fields.
-    let mut ty = match &builder.locals[table_position(builder.plan_local(local))].ty {
+    let mut ty = match root {
         PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => PlanType::Model(*owner, name.clone()),
         PlanType::TupleMutRef(elements) | PlanType::TupleRef(elements) => PlanType::Tuple(elements.clone()),
         PlanType::StringRef | PlanType::StringMutRef => PlanType::String,
