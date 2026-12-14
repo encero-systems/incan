@@ -4,12 +4,14 @@ test in its own process, every invocation afresh, under the runner options of on
 """
 
 from rust::std::cell import RefCell
-from rust::std::env import temp_dir
+from rust::std::env import temp_dir, var_os
+from rust::std::ffi import OsString
 from rust::std::fs import File
 from rust::std::process import Child, Command, Stdio, id as process_id
 from rust::std::io import Write, stderr, stdout
 from rust::std::rc import Rc
 from rust::std::string import String as RustString
+from rust::std::os::unix::ffi import OsStringExt
 from rust::std::os::unix::process import CommandExt
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
@@ -146,9 +148,10 @@ pub def run_collected(binary: Path, file: str) -> Result[i32, str]:
     return run_session(collected_cases(binary, file, file)?, RunnerOptions(), 0)
 
 
-pub def run_rust_harness(binary: Path, project: Path) -> Result[i32, str]:
+pub def run_rust_harness(binary: Path, project: Path, rustc: str) -> Result[i32, str]:
     """Report each discovered Rust unit test with the same outcome and exit semantics as Incan tests."""
-    return run_session(rust_cases(binary, project)?, RunnerOptions(), 0)
+    built = BuiltBinary(view=binary.0, launch=binary.0)
+    return run_session(selected_rust_cases(built, project, rustc)?, RunnerOptions(), 0)
 
 
 pub model TestCase:
@@ -166,6 +169,8 @@ pub model TestCase:
     pub selected: Option[ProgramLaunch] = None
     # The directory a Rust harness runs in; empty for an Incan test.
     pub project: str = ""
+    # The compiler that built this Rust harness.
+    pub rustc: Option[str] = None
     pub skip: Option[str] = None
     pub xfail: Option[str] = None
     pub slow: bool = false
@@ -294,10 +299,8 @@ pub model TestCase:
         return Ok(Finished(outcome=self.outcome(Status.Failed, reason, elapsed), output=printed, errors=complained))
 
     pub def command(self) -> Command:
-        """Bind the compiled executable while retaining the ordinary test name as its argument zero."""
-        mut command = Command.new(self.executable())
-        command.arg0(self.binary)
-        return command
+        """Prepare the same executable and Rust compiler selection used for discovery."""
+        return test_command(self.executable(), self.binary, self.rustc)
 
     pub def executable(self) -> str:
         """Return the exact executable owned by this case, or the file an explicit caller supplied."""
@@ -460,24 +463,11 @@ def names(test: JsonValue, field: str) -> list[str]:
     return found
 
 
-pub def rust_cases(binary: Path, project: Path) -> Result[list[TestCase], str]:
-    """The tests a Rust harness lists, which is their inventory authority rather than source scanning."""
-    return listed_rust_cases(binary, project, None)
-
-
-pub def selected_rust_cases(built: BuiltBinary, project: Path) -> Result[list[TestCase], str]:
-    """List and later run the same Rust harness, with its ordinary name for reporting."""
+pub def selected_rust_cases(built: BuiltBinary, project: Path, rustc: str) -> Result[list[TestCase], str]:
+    """List the exact Rust harness and retain its compiler selection for every discovered test."""
     selected = ProgramLaunch.rust_harness(built.launch, built.view, built.temporary)
-    return listed_rust_cases(Path(built.view), project, Some(selected))
-
-
-def listed_rust_cases(binary: Path, project: Path, selected: Option[ProgramLaunch]) -> Result[list[TestCase], str]:
-    """Ask the selected harness for the exact tests it compiled."""
-    mut program = binary.0.clone()
-    if let Some(launch) = selected:
-        program = launch.program
-    mut command = Command.new(program)
-    command.arg0(binary.0)
+    binary = Path(built.view)
+    mut command = test_command(selected.program, binary.0, Some(rustc))
     command.arg("--list").arg("--format").arg("terse").current_dir(project.0)
     output = command.output().map_err((error) => f"cannot list {binary.0}: {error}")?
     if not output.status.success():
@@ -490,10 +480,25 @@ def listed_rust_cases(binary: Path, project: Path, selected: Option[ProgramLaunc
         cases.append(
             TestCase(
                 file=binary.name(), label=binary.name(), name=name, native=name,
-                binary=binary.0, project=project.0, selected=selected,
+                binary=binary.0, project=project.0, selected=Some(selected), rustc=Some(rustc),
             ),
         )
     return Ok(cases)
+
+
+def test_command(program: str, logical: str, rustc: Option[str]) -> Command:
+    """Keep the harness's logical name and give Rust tests the compiler that built them."""
+    mut command = Command.new(program)
+    command.arg0(logical)
+    if let Some(compiler) = rustc:
+        # RUSTC covers explicit lookup. PATH covers subprocesses that invoke rustc by name.
+        mut search = OsString.from_vec(Path(compiler).parent().0.encode())
+        search.push(":")
+        match var_os("PATH"):
+            Some(inherited) => _ = search.push(inherited)
+            None => _ = search.push("/usr/bin:/bin")
+        command.env("RUSTC", compiler).env("PATH", search)
+    return command
 
 
 def reason(test: JsonValue, marker: str) -> Option[str]:

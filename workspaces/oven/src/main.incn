@@ -896,8 +896,9 @@ def project_cases(options: Options, runner: RunnerOptions) -> Result[Collected, 
         return Err(f"{options.path}: the Loaf has no test_*.incn modules and no Rust facet tests")
     mut collected = Collected()
     if facet:
-        for binary in build_rust_test_units(rust_request(options)?)?:
-            for test_case in selected_rust_cases(binary, Path(options.path))?:
+        request = rust_request(options)?
+        for binary in build_rust_test_units(request)?:
+            for test_case in selected_rust_cases(binary, Path(options.path), request.rustc)?:
                 collected.cases.append(test_case)
     modules = module_cases(options, runner, sources, Path(options.path))?
     for test_case in modules.cases:
