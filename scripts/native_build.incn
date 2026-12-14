@@ -287,6 +287,13 @@ def standard_profile_name(profile: StandardProfile) -> str:
         StandardProfile.Debug => return "debug"
 
 
+pub def standard_package_root(repository: Path, package: str) -> Path:
+    """Locate a release provider in its source Loaf, including the platform support Loaf."""
+    if package == "incan_platform":
+        return repository.joinpath("loaves/platform")
+    return repository.joinpath(f"loaves/stdlib/{package}")
+
+
 pub def standard_build_waves() -> list[list[str]]:
     """Admit only packages whose source-level standard-library providers were published by earlier waves."""
     return [
@@ -497,9 +504,7 @@ def prepare_standard_package(
     phase_prefix: str,
 ) -> Result[PreparedStandardPackage, str]:
     """Describe and identify one standard unit in a private directory without publishing partial outputs."""
-    mut project = context.repo.joinpath(f"loaves/stdlib/{package}")
-    if package == "incan_platform":
-        project = context.repo.joinpath("loaves/platform")
+    project = standard_package_root(context.repo, package)
     if not project.joinpath("loaf.toml").is_file():
         return Err(f"unknown standard package: {package}")
     name = project_name(project.joinpath("loaf.toml"))?
