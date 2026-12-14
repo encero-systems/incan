@@ -28,6 +28,8 @@ from unit_rust import compile_incan_library, describe_native, prepare_native, to
 from incan_units import Made, ProgramLaunch, make_unit, program_binary, report_dependencies
 from unit_compiler import crate_name, run_compiler
 from rust_units import build_rust, scheduled_unit
+from rust_caller_standard import install_standard_caller
+from rust_unit_receipts import inspect_caller_plan
 from rust_worker_reply import publish_worker_reply
 from rust_lint import lint_rust
 from rust_build import RustBuild
@@ -84,7 +86,7 @@ from environments import command_admission, env_command, parse_env
 from explanations import explained_json, parse_explain
 from doctor import doctor, parse_tools
 from feature_inspection import inspect_features, parse_features
-from checked_metadata import checked_metadata, parse_metadata, parse_registry
+from checked_metadata import checked_metadata, inspect_caller, parse_metadata, parse_registry
 from build_report import parse_report, reported_build
 from project_source_identity import ProjectSourceIdentity, project_source_identity
 from source_identity_inputs import SOURCE_OPTION, SOURCE_UNAVAILABLE
@@ -306,6 +308,9 @@ def dispatch_internal_command(command: str, rest: list[str]) -> bool:
                         println(document)
                         return true
         return true
+    if command == "--internal-standard-caller":
+        finish(command, install_standard_caller(rest))
+        return true
     if command == "--internal-reopened-peers":
         match supply_reopened_peers(rest):
             Err(reason) => fail("reopened peer selection: " + reason, 1)
@@ -367,6 +372,12 @@ def dispatch_tool_command(command: str, rest: list[str]) -> bool:
 
 def dispatch_inspection_or_maintenance(command: str, rest: list[str]) -> bool:
     """Run an inspect, mcp, toolchain or bakery command; return whether the command was one of them."""
+    if command == "inspect" and len(rest) > 0 and rest[0] == "caller":
+        finish(command, inspect_caller(rest[1:]))
+        return true
+    if command == "inspect" and len(rest) > 0 and rest[0] == "caller-plan":
+        finish(command, inspect_caller_plan(rest[1:]))
+        return true
     if command == "inspect" and len(rest) > 0 and rest[0] == "registry":
         match parse_registry(rest[1:]):
             Err(reason) => argument_error("inspect", reason)

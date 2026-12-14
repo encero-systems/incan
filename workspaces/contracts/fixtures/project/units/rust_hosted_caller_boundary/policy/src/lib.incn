@@ -1,0 +1,80 @@
+from std.runtime import CapabilityDenied, host as capabilities
+from rust::std::time import Duration as RustDuration
+
+
+pub model Request:
+    """A native request with checked Rust-visible fields."""
+
+    pub value [alias="wire_value"]: int
+    pub messages: list[str]
+
+
+pub def evaluate(request: Request) -> Result[Option[int], str]:
+    """Return a domain refusal when the request lacks a message."""
+    if len(request.messages) == 0:
+        return Err("message required")
+    return Ok(Some(request.value))
+
+
+pub def ratio(denominator: int) -> int:
+    """Divide in the Incan integer result domain."""
+    return 12 // denominator
+
+
+pub async def later(value: int) -> int:
+    """Return a value when the host polls this async export."""
+    return value + 1
+
+
+pub enum Status:
+    Ready
+    Waiting
+
+
+pub enum Mode(str):
+    Fast = "fast"
+    Slow = "slow"
+
+
+pub def status(mode: Mode) -> Status:
+    if mode == Mode.Fast:
+        return Status.Ready
+    return Status.Waiting
+
+
+pub def carriers(
+    signed: i8, wide: u128, weight: float, counts: dict[str, int], unique: set[int], payload: bytes,
+) -> (i8, u128, float, dict[str, int], set[int], bytes):
+    return (signed, wide, weight, counts, unique, payload)
+
+
+pub def view(text: Borrowed[str]) -> Borrowed[str] from text:
+    return text
+
+
+pub def byte_count(payload: Borrowed[bytes]) -> int:
+    return len(payload)
+
+
+pub type Score = newtype int[ge=1, le=12]
+
+
+pub type Delay = rusttype RustDuration
+
+
+pub def score() -> Score:
+    return Score(7)
+
+
+pub def keep_delay(value: Delay) -> Delay:
+    return value
+
+
+pub def accept(ready: bool) -> None:
+    assert ready
+
+
+@provider_operation(capabilities.process.spawn)
+pub def admit_process(executable: str) -> Result[str, CapabilityDenied]:
+    """Return the requested name without opening or starting anything."""
+    return Ok(executable)
