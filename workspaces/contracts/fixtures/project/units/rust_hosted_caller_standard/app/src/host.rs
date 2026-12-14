@@ -1,6 +1,13 @@
+use caller_standard_policy::caller::incan::record_warning;
 use incan::caller::errors::std::{environ, toml};
 use incan::caller::{CallerError, CallerErrorKind, METADATA, RECEIPT_ID};
-use incan::std::{collections::OrdinalMap, environ::get, r#async::yield_now, toml::parse};
+use incan::std::{
+    collections::OrdinalMap,
+    environ::get,
+    logging::{ColorPolicy, Level, LogFormat, LogStyle, basic_config},
+    r#async::yield_now,
+    toml::parse,
+};
 use std::future::Future;
 
 /// Type-check the projected future through the host before dropping it.
@@ -21,6 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     assert!(METADATA.contains(RECEIPT_ID));
     assert!(METADATA.contains("std::toml::parse"));
+    basic_config(Level::WARN, LogFormat::HUMAN, LogStyle::MINIMAL, ColorPolicy::NEVER, "stdout".to_owned())?;
+    record_warning()?;
     println!("ordinal map visible: {}", std::mem::size_of::<OrdinalMap<String>>() > 0);
     Ok(())
 }
