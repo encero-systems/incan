@@ -201,6 +201,10 @@ impl LanguageServer for IncanLanguageServer {
         let source = params.text_document.text;
         let version = params.text_document.version;
 
+        if uri.path().ends_with(".rs") {
+            self.caller_documents.write().await.insert(uri, source);
+            return;
+        }
         self.analyze_document(&uri, &source, version, false).await;
     }
 
@@ -210,12 +214,19 @@ impl LanguageServer for IncanLanguageServer {
 
         // We use FULL sync, so there's only one change with the full content
         if let Some(change) = params.content_changes.into_iter().next() {
+            if uri.path().ends_with(".rs") {
+                self.caller_documents.write().await.insert(uri, change.text);
+                return;
+            }
             self.analyze_document(&uri, &change.text, version, true).await;
         }
     }
 
     /// Build the saved document's overlay so the project's next build can reuse the same unit.
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
+        if params.text_document.uri.path().ends_with(".rs") {
+            return;
+        }
         let Ok(path) = params.text_document.uri.to_file_path() else {
             return;
         };
@@ -232,6 +243,10 @@ impl LanguageServer for IncanLanguageServer {
     /// Discard pending analysis and cached facts before clearing the closed document's diagnostics.
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let uri = params.text_document.uri;
+        if uri.path().ends_with(".rs") {
+            self.caller_documents.write().await.remove(&uri);
+            return;
+        }
         let mut tickets = self.analysis_tickets.write().await;
         tickets.remove(&uri);
         self.pending_sources.write().await.remove(&uri);
@@ -595,6 +610,9 @@ impl LanguageServer for IncanLanguageServer {
         let uri = &params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
 
+        if uri.path().ends_with(".rs") {
+            return Ok(self.caller_completions(uri, position).await);
+        }
         let docs = self.documents.read().await;
         let doc = match docs.get(uri) {
             Some(doc) => doc,
@@ -656,6 +674,33 @@ fn item_document(item: &CallHierarchyItem) -> Option<Url> {
 }
 
 impl IncanLanguageServer {
+    /// Complete only a Rust caller namespace. Leave the rest of the Rust document to its own language server.
+    async fn caller_completions(&self, uri: &Url, position: Position) -> Option<CompletionResponse> {
+        let line = line_text_before_cursor(self.caller_documents.read().await.get(uri)?, position);
+        let (library, prefix) = rust_caller_prefix(&line)?;
+        let path = uri.to_file_path().ok()?;
+        let profile = Arc::clone(&self.profile);
+        let library = library.to_owned();
+        let names = tokio::task::spawn_blocking(move || engine_overlay::caller(&path, &library, &profile))
+            .await
+            .ok()?
+            .ok()?;
+        let documents = self.caller_documents.read().await;
+        if line_text_before_cursor(documents.get(uri)?, position) != line {
+            return None;
+        }
+        let items = names
+            .into_iter()
+            .filter(|name| name.starts_with(prefix))
+            .map(|name| CompletionItem {
+                label: name,
+                detail: Some("Checked Incan caller export".into()),
+                ..CompletionItem::default()
+            })
+            .collect();
+        Some(CompletionResponse::Array(items))
+    }
+
     /// The checked identity under a position of a document.
     async fn occurrence_at(&self, uri: &Url, position: Position) -> Option<CheckedIdentityOccurrence> {
         let documents = self.documents.read().await;
@@ -799,5 +844,48 @@ impl IncanLanguageServer {
             return None;
         }
         Some(checked_identity_hover(&current.source, &occurrence, Some(&signature)))
+    }
+}
+
+/// Read the crate and item prefix in a direct or grouped Rust caller import before the cursor.
+fn rust_caller_prefix(line: &str) -> Option<(&str, &str)> {
+    let (owner, tail) = line.rsplit_once("::caller::incan::")?;
+    let library = owner
+        .rsplit(|character: char| !character.is_alphanumeric() && !matches!(character, '_' | ':' | '#'))
+        .next()?
+        .trim_start_matches("::")
+        .trim_start_matches("r#");
+    let prefix = match tail.strip_prefix('{') {
+        Some(group) if !group.contains('}') => group.rsplit(',').next()?.trim_start(),
+        Some(_) => return None,
+        None => tail,
+    }
+    .trim_start_matches("r#");
+    (!library.is_empty()
+        && !library.contains(':')
+        && prefix
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_'))
+    .then_some((library, prefix))
+}
+
+#[cfg(test)]
+mod caller_completion_tests {
+    use super::rust_caller_prefix;
+
+    /// Direct expressions and grouped imports select the same checked caller vocabulary.
+    #[test]
+    fn caller_prefix_tracks_direct_and_grouped_rust_paths() {
+        assert_eq!(
+            rust_caller_prefix("let answer = policy::caller::incan::ev"),
+            Some(("policy", "ev"))
+        );
+        assert_eq!(
+            rust_caller_prefix("use ::policy::caller::incan::{size, ev"),
+            Some(("policy", "ev"))
+        );
+        assert_eq!(rust_caller_prefix("use policy::caller::incan::{"), Some(("policy", "")));
+        assert_eq!(rust_caller_prefix("use policy::caller::incan::{size};"), None);
+        assert_eq!(rust_caller_prefix("let answer = other::incan::ev"), None);
     }
 }

@@ -191,6 +191,7 @@ export function activate(context: vscode.ExtensionContext) {
         documentSelector: [
             { scheme: 'file', language: 'incan' },
             { scheme: 'untitled', language: 'incan' },
+            { scheme: 'file', language: 'rust' },
         ],
         synchronize: {
             // Watch .incn files for changes

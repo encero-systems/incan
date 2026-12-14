@@ -28,13 +28,14 @@ from engine_overlay import (
 )
 from files import json_text, parse_json
 from graph_inspection import GraphOptions, prepare_inspection
+from error_text import json_result
 from json_fields import array_value
 from home_views import selected_home_view
 from overlay_location import editor_directory, mirrors_entry
 from overlay_graph import GraphAsk, OVERLAY_GRAPH_SCHEMA, graph_hits, rust_definition_query
 from overlay_loaves import loaf_index
 from overlay_hover import overlay_hover
-from checked_metadata import select_model
+from checked_metadata import caller_for_document, select_model
 from overlay_request import ModelAsk, OverlayRequest, parse_served
 
 # The schema of the document an overlay request answers with.
@@ -45,6 +46,7 @@ const OVERLAY_HOVER_SCHEMA: str = "incan.overlay-hover/1"
 const OVERLAY_LOAVES_SCHEMA: str = "incan.overlay-loaves/1"
 # The schema of the document a model command answers with.
 const OVERLAY_MODEL_SCHEMA: str = "incan.overlay-model/1"
+const OVERLAY_CALLER_SCHEMA: str = "incan.overlay-caller/1"
 
 
 pub def execute_overlay(request: OverlayRequest) -> Result[str, str]:
@@ -118,6 +120,12 @@ def answer_overlay(
     # A model command reads the declaring project's metadata; it needs no buffer and asks the engine nothing.
     if let Some(ask) = request.selection:
         return model_answer(ask, request)
+    if let Some(library) = request.caller:
+        checked = caller_for_document(Path(request.source), library, request.profile)?
+        return json_text(JsonValue.object({
+            "schema": JsonValue.string(OVERLAY_CALLER_SCHEMA),
+            "eligible": json_result(checked.require("eligible"))?,
+        }))
     # 1. The overlay has the program's logical names, so its unit key is the one a build of these bytes has.
     absolute = Path(request.source).absolute().map_err((error) => f"cannot {error.message()}")?
     buffer = Path(request.buffer)

@@ -34,6 +34,7 @@ pub model OverlayRequest:
     pub editor_session: bool = false
     # Whether the answer carries the engine's work counters.
     pub report: bool = false
+    pub caller: Option[str] = None
     # Whether the overlay is built, as on a save, so the project's next build finds its unit, instead of only checked.
     pub build: bool = false
     # A hover's one-based line and column in the buffer; 0 asks for diagnostics instead.
@@ -66,6 +67,8 @@ pub def parse_served(line: str, profile: str) -> Result[OverlayRequest, str]:
         answered.open_buffers = sources
     if let Some(report) = request.get("report"):
         answered.report = json_result(report.expect_bool())?
+    if let Some(caller) = request.get("caller"):
+        answered.caller = Some(string_value(caller)?)
     if let Some(selected) = request.get("build"):
         answered.build = json_result(selected.expect_bool())?
     if let Some(position) = request.get("hover"):

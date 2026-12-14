@@ -195,6 +195,7 @@ pub struct IncanLanguageServer {
     /// Artifact profile selected once when the server starts and applied to every Oven unit description.
     profile: Arc<str>,
     documents: Arc<RwLock<HashMap<Url, DocumentState>>>,
+    caller_documents: RwLock<HashMap<Url, String>>,
     /// Only the most recently requested analysis may publish, including after a close and reopen.
     analysis_tickets: RwLock<HashMap<Url, Arc<()>>>,
     /// Latest text, including edits awaiting the debounce interval or a checking pass.
@@ -212,6 +213,7 @@ impl IncanLanguageServer {
             client,
             profile,
             documents: Arc::new(RwLock::new(HashMap::new())),
+            caller_documents: RwLock::new(HashMap::new()),
             analysis_tickets: RwLock::new(HashMap::new()),
             pending_sources: RwLock::new(HashMap::new()),
             loaf_indexes: Arc::new(std::sync::Mutex::new(HashMap::new())),

@@ -17,6 +17,7 @@ const HOVER_SCHEMA: &str = "incan.overlay-hover/1";
 const LOAVES_SCHEMA: &str = "incan.overlay-loaves/1";
 const GRAPH_SCHEMA: &str = "incan.overlay-graph/1";
 const MODEL_SCHEMA: &str = "incan.overlay-model/1";
+const CALLER_SCHEMA: &str = "incan.overlay-caller/1";
 /// Requests of one program share its editor view's overlay root, so this server sends them one at a time; the lock
 /// also owns the persistent Oven, when one is running.
 static REQUESTS: Mutex<Option<OverlayServer>> = Mutex::new(None);
@@ -99,6 +100,22 @@ pub(super) fn model(path: &Path, name: &str, format: &str, profile: &str) -> Res
         return Err("overlay model answer names another schema".into());
     }
     Ok(answer)
+}
+
+/// Query the persistent Oven for a workspace library's checked caller surface.
+pub(super) fn caller(path: &Path, library: &str, profile: &str) -> Result<Vec<String>, String> {
+    let mut server = REQUESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let answer = served_answer(&mut server, path, path, 0, profile, Ask::Caller(library))?;
+    if let Some(reason) = answer["error"].as_str() {
+        return Err(reason.to_owned());
+    }
+    if answer["schema"] != CALLER_SCHEMA {
+        return Err("overlay caller answer names another schema".into());
+    }
+    let eligible = answer["eligible"]
+        .as_object()
+        .ok_or("overlay caller answer has no eligible exports")?;
+    Ok(eligible.keys().cloned().collect())
 }
 
 /// The Loaf index of the program `path` belongs to, as the compiler reads it from the Loaf artifacts.
@@ -189,6 +206,7 @@ enum Ask<'a> {
     Build,
     Loaves,
     Graph(&'a HashMap<PathBuf, String>, serde_json::Value),
+    Caller(&'a str),
     Model {
         name: &'a str,
         format: &'a str,
@@ -233,6 +251,7 @@ fn served_answer(
         Ask::Model { name, format } => {
             request["model"] = serde_json::json!({"path": path, "name": name, "format": format});
         }
+        Ask::Caller(library) => request["caller"] = serde_json::json!(library),
         Ask::Hover {
             line,
             column,
