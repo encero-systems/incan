@@ -15,8 +15,8 @@ use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 
-/// Retain source model, class and newtype templates needed by consumers. A newtype's governed storage stays
-/// local to its users until the producer itself needs an instance in its compiled layout or code.
+/// Retain source model, class and newtype templates needed by consumers. A newtype's governed storage stays local
+/// until a closed instance or open native callable requires the defining Loaf to publish the layout.
 ///
 /// 1. Inventory template references in checked frame and field types.
 /// 2. Select public, instantiated or referenced source templates.
@@ -26,6 +26,7 @@ pub fn generic_models(
     module: &BodyIrModule,
     referenced: &[String],
     instances: &[NominalInstance],
+    open_native_callables: bool,
     file: &str,
 ) -> Result<Vec<GenericModelDeclaration>, String> {
     let mut models = Vec::new();
@@ -40,7 +41,7 @@ pub fn generic_models(
         if !declaration.public && !instantiated && !referenced.contains(&declaration.name) {
             continue;
         }
-        if declaration.canonical.kind == SemanticSourceTargetKind::Newtype && !instantiated {
+        if declaration.canonical.kind == SemanticSourceTargetKind::Newtype && !instantiated && !open_native_callables {
             continue;
         }
         if matches!(declaration.newtype_deserialize, NewtypeDeserialize::Checked(_)) {

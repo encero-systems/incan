@@ -259,6 +259,13 @@ impl<'a> CallerSurface<'a> {
                     .map(|value| (&value.name, value.type_params.len())),
             )
             .chain(exports.enums.iter().map(|value| (&value.name, value.type_params.len())))
+            .chain(
+                exports
+                    .newtypes
+                    .iter()
+                    .filter(|value| !value.is_rusttype)
+                    .map(|value| (&value.name, value.type_params.len())),
+            )
             .find_map(|(public, arity)| (public == name && arity != 0).then_some(arity))
     }
 
