@@ -40,6 +40,7 @@ impl MirFrames {
         owners: impl Iterator<Item = LocalDefId>,
         functions: Vec<FunctionSlot>,
         by_name: &HashMap<String, usize>,
+        open_method: impl Fn(LocalDefId) -> Option<usize>,
     ) -> Self {
         let readers = functions
             .iter()
@@ -67,6 +68,22 @@ impl MirFrames {
         }
         // Rustc still enumerates primary closures nested in early declarations.
         for def in owners {
+            let kind = tcx.def_kind(def);
+            let method = match kind {
+                DefKind::Closure => tcx.opt_local_parent(def).and_then(&open_method),
+                DefKind::AssocFn => open_method(def),
+                _ => None,
+            };
+            if let Some(index) = method {
+                let reader = if kind == DefKind::Closure {
+                    readers[index].child
+                } else {
+                    readers[index].root
+                };
+                admit(def, index, reader);
+                continue;
+            }
+
             let Some((name, kind)) = owner(tcx, def) else {
                 continue;
             };

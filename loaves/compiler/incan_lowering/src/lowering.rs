@@ -839,6 +839,7 @@ fn completed_plan(
         programs: Vec::new(),
         generic_models: templates,
         generic_enums: enum_templates,
+        open_traits: Vec::new(),
     };
     // Library publication can still add static accessors and alias arguments. Close the complete tables once.
     let folding = planning_stage("fold_native_layouts");

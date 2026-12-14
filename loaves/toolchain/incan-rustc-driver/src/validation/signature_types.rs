@@ -58,6 +58,9 @@ pub(super) fn source_return_type(ty: &Scalar) -> bool {
 /// keep the source contract for returned storage. Formatting-only views remain internal.
 /// Metadata-validated native references retain their exact carrier, and uninhabited results preserve divergence.
 pub(super) fn source_signature_type(ty: &Scalar) -> bool {
+    if let Scalar::Applied(_, arguments) = ty {
+        return arguments.iter().all(source_signature_type);
+    }
     if let Scalar::NativeArray(elements, length) = ty {
         return *length >= 0 && matches!(elements.as_slice(), [element] if source_signature_type(element));
     }
@@ -120,6 +123,7 @@ pub(super) fn source_signature_type(ty: &Scalar) -> bool {
         || matches!(
             ty,
             Scalar::Int
+                | Scalar::Parameter(..)
                 | Scalar::UnitFunction
                 | Scalar::Never
                 | Scalar::ZipIterator(_, _)
@@ -219,7 +223,9 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
     }
     if matches!(
         ty,
-        Scalar::FunctionPointer(_)
+        Scalar::Parameter(..)
+            | Scalar::Applied(..)
+            | Scalar::FunctionPointer(_)
             | Scalar::Closure(_)
             | Scalar::BorrowingClosure(_)
             | Scalar::ExclusiveClosure(_)
@@ -298,6 +304,7 @@ pub(super) fn callable_object_value(ty: &Scalar) -> bool {
     matches!(
         ty,
         Scalar::Int
+            | Scalar::Parameter(..)
             | Scalar::Float
             | Scalar::I8
             | Scalar::I16

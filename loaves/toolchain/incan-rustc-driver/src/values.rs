@@ -440,7 +440,7 @@ pub fn rvalue<'tcx>(
         // A range value's native layout is the tuple of its declared fields.
         RvalueKind::Tuple(elements) | RvalueKind::Range(elements) => tuple_rvalue(tcx, sources, elements)?,
 
-        RvalueKind::Model(_, elements) | RvalueKind::Enum(_, _, elements) => {
+        RvalueKind::Model(_, elements) | RvalueKind::OpenModel(_, elements) | RvalueKind::Enum(_, _, elements) => {
             nominal_aggregate(tcx, sources, value, destination_type, elements)?
         }
         RvalueKind::Array(elements) => formatting_array(tcx, sources, destination_type, elements)?,
@@ -708,7 +708,7 @@ fn nominal_aggregate<'tcx>(
         .iter()
         .map(|value| operand(tcx, sources, value))
         .collect::<Result<Vec<_>, _>>()?;
-    if matches!(value, RvalueKind::Model(..)) {
+    if matches!(value, RvalueKind::Model(..) | RvalueKind::OpenModel(..)) {
         if let Some(marker) = crate::generic_layouts::marker_type(tcx, *definition, args, operands.len()) {
             operands.push(mir::Operand::Constant(Box::new(mir::ConstOperand {
                 span: rustc_span::DUMMY_SP,

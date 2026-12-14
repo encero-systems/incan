@@ -43,6 +43,30 @@ pub struct GenericLoan {
     pub ty: PlanType,
 }
 
+/// One native binder and its checked trait predicates in Rust parameter order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenParameter {
+    /// Name used in the Rust declaration and its diagnostics.
+    pub name: String,
+    /// Trait paths from the checked bound's native identity.
+    pub bounds: Vec<String>,
+}
+
+/// One inherent method on a producer-owned generic layout.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenOwner {
+    /// Exact native declaration name in this library.
+    pub item: String,
+    /// Inherent method name exposed to the Rust host.
+    pub method: String,
+    /// Number of leading native binders owned by the enclosing impl.
+    pub binders: usize,
+    /// Receiver presence. Associated functions have no receiver slot.
+    pub receiver: bool,
+    /// Checked public visibility. Private methods are emitted only when another open item reaches them.
+    pub public: bool,
+}
+
 /// A declaration and its body, with locals zero through parameter count reserved.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Function {
@@ -65,6 +89,10 @@ pub struct Function {
     pub generic_loans: Vec<GenericLoan>,
     /// Parameter slot whose loan is retained inside an owned native result; -1 means no retained result source.
     pub retained_result_source: i64,
+    /// Present only on the defining Loaf's open native items.
+    pub open_parameters: Vec<OpenParameter>,
+    /// The enclosing generic nominal, when this frame is an inherent method.
+    pub open_owner: Option<OpenOwner>,
 }
 
 impl Function {
@@ -90,6 +118,8 @@ impl Function {
             signature_lifetimes: Vec::new(),
             generic_loans: Vec::new(),
             retained_result_source: -1,
+            open_parameters: Vec::new(),
+            open_owner: None,
         }
     }
 }
@@ -212,6 +242,8 @@ pub struct Plan<Frames = Vec<FunctionSlot>> {
     /// A library publishes each generic ADT once; concrete layouts alias its instantiations.
     pub generic_models: Vec<GenericModelDeclaration>,
     pub generic_enums: Vec<GenericEnumDeclaration>,
+    /// Source-owned Rust trait declarations needed by this Loaf's open native items.
+    pub open_traits: Vec<OpenTrait>,
 }
 
 impl<Frames> Plan<Frames> {
@@ -256,6 +288,7 @@ impl Plan {
             programs: Vec::new(),
             generic_models: Vec::new(),
             generic_enums: Vec::new(),
+            open_traits: Vec::new(),
         }
     }
 }
@@ -273,6 +306,47 @@ pub enum GenericLayoutType {
     SharedReference(Box<GenericLayoutType>),
     /// The standard owning callable view with open layout binders and its checked receiver access.
     CallableView(Vec<GenericLayoutType>, bool),
+}
+
+/// One checked source trait in the Loaf that declares it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenTrait {
+    /// The canonical native definition name.
+    pub name: String,
+    /// Ordered trait binders after Rust's implicit Self.
+    pub parameters: Vec<String>,
+    /// Native identities of the checked direct supertraits.
+    pub supertraits: Vec<String>,
+    /// Checked associated functions and methods in declaration order.
+    pub methods: Vec<OpenTraitMethod>,
+    /// Concrete implementations authorized by the checker's adoption or primitive adapter.
+    pub implementations: Vec<OpenTraitImplementation>,
+}
+
+/// A checked associated callable. A default invokes the same native body as an open Incan frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenTraitMethod {
+    /// The Rust-visible member spelling of the checked slot.
+    pub name: String,
+    /// Whether the implicit Rust receiver borrows the owner mutably. None is an associated function.
+    pub receiver: Option<bool>,
+    /// Checked ordinary input ABI, in order after the optional receiver.
+    pub inputs: Vec<GenericLayoutType>,
+    /// The checked result type, possibly using the trait's Self or declared arguments.
+    pub output: GenericLayoutType,
+    /// Defining native function for a checked default body.
+    pub default_body: Option<String>,
+}
+
+/// The native ABI of one checked concrete adopter and the bodies that fill its explicitly implemented slots.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenTraitImplementation {
+    /// Defining native layout of the adopter, or its checked primitive type.
+    pub owner: GenericLayoutType,
+    /// Explicit arguments of this trait adoption, apart from Self.
+    pub arguments: Vec<GenericLayoutType>,
+    /// Slot spelling and checked defining executable body, in trait declaration order.
+    pub methods: Vec<(String, String)>,
 }
 
 /// One source field in a generic ADT, in declaration order and with its checked visibility.
@@ -571,6 +645,8 @@ crate::structural_debug!(
     signature_lifetimes,
     generic_loans,
     retained_result_source,
+    open_parameters,
+    open_owner,
 );
 crate::structural_debug!(
     Plan,
@@ -587,6 +663,7 @@ crate::structural_debug!(
     programs,
     generic_models,
     generic_enums,
+    open_traits,
 );
 crate::structural_debug!(GenericLayoutField, "GenericLayoutField", name, ty, public);
 crate::structural_debug!(
