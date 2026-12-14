@@ -45,3 +45,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("domain, runtime, provenance, async, capability");
     Ok(())
 }
+
+/// Run the Rust host assertions through the projected boundary.
+#[test]
+fn checked_boundary() -> Result<(), Box<dyn std::error::Error>> {
+    main()
+}

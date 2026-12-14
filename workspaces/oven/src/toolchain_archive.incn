@@ -4,7 +4,7 @@ from pub::incan_platform.store import sync_durable
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.rust_std_dispatch import DISPATCH_DIGEST, DISPATCH_LIBRARY
 from archive_decompression import plain_archive
-from bakery_views import FILE_VIEW_SUFFIX
+from bakery_views import FILE_VIEW_SUFFIX, VIEW_RECORD
 from rust::std::env::consts import OS
 from rust::std::fs import create_dir, remove_dir_all, rename
 from rust::std::mem import drop
@@ -842,7 +842,7 @@ def standard_archive_member(artifact: Path) -> bool:
     name = artifact.name()
     return (
         artifact.is_file() and name != "build.log" and ".unit.json" not in name and ".unit.crumb" not in name
-        and name != macro_receipt_name()
+        and name != macro_receipt_name() and name != VIEW_RECORD
         and not name.endswith(RESTATED_RECORD_SUFFIX) and not name.endswith(FILE_VIEW_SUFFIX)
     )
 
