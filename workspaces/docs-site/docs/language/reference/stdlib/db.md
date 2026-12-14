@@ -47,7 +47,7 @@ View names are nonempty. ASCII whitespace and controls and leading or trailing U
 
 The typed family contract excludes the standard secret types `SecretStr` and `SecretBytes`, including nested or optional fields. Checking identifies the field path before a record can reach storage or indexing.
 
-A change in a stored field's type requires explicit migration. The old and new models have distinct stored descriptors. A migration can stage a fully decoded and validated successor family and publish it in one transaction. A leased snapshot continues to select the old descriptor and rows. An incompatible descriptor returns `db.schema`.
+An incompatible change to a stored field's type requires explicit migration. The old and new models have distinct stored descriptors. A migration can stage a fully decoded and validated successor family and publish it in one transaction. A leased snapshot continues to select the old descriptor and rows. An incompatible descriptor returns `db.schema`.
 
 `@derive(db)` adopts the `Record` trait through the public module derive. `describe_record[T with (Record, Walk)](mut budget: Budget) -> Result[Description, CrumbError]` returns the checked Crumb descriptor, including the model selector and declared stored fields. Database family names are assigned when a family handle is created.
 
@@ -119,8 +119,6 @@ A `BinaryIndex` retains one immutable selection. `field_identity(self) -> bytes`
 
 Index limits require positive record and byte budgets. A request exceeding either returns `db.resource`. A family can have up to 16 maintained indexes per view. The encoded order key can contain up to 1,024 bytes. Create, rebuild, insert, replacement, deletion, and expiry publish complete membership with the corresponding record revisions. Retained snapshots continue to select their own index generations. New reads exclude due records before the expiry tombstone is published.
 
-New record values use full encoded-content sharing. Equal bytes can have one physical payload while each lookup retains that record's own identity and revision. Existing inline segment records remain readable. Pages containing shared locations use the index page profile `INCIDX/3`.
-
 ## History and compaction
 
 | Signature | Contract |
@@ -133,7 +131,7 @@ New record values use full encoded-content sharing. Equal bytes can have one phy
 
 `HistoryPolicy` has `expire_after: Option[std.datetime.runtime.Duration] = Some(Duration.days(1))` and `keep_last: int = 0`. A superseded revision is readable while its age since replacement is below `expire_after` or it is among the `keep_last` most recently superseded revisions. Age uses monotonic elapsed time. A disk store carries its checkpoint across process restarts and resumes from the saved age after a host reboot. `expire_after=None` keeps revisions regardless of age. The current revision is always readable. Disk views default to `HistoryPolicy()`. Memory and spooled views default to `HistoryPolicy(expire_after=Some(Duration.seconds(0)))`. A fork uses the store's default.
 
-Writes perform up to 128 steps of incremental collection. `Store.compact` also collects released layouts and reports retained holders and reclaimed space. A revision released by history policy is unavailable to new readers even before collection. Existing leases, grants and projections keep their selected data readable. Collection preserves data reachable through other views, readable history and live leases.
+Writes perform up to 128 steps of incremental collection. `Store.compact` also collects released layouts and reports retained holders and reclaimed space. A revision released by history policy is unavailable to new readers even before collection. Existing leases, grants and projections keep their selected data readable. Collection preserves data reachable through other views, readable history and live leases. See [Database storage and retention](../../explanation/database_storage.md) for the relationship between stored payloads and retained selections.
 
 `HistoryReport` has `policy: HistoryPolicy`, `oldest_revision: int`, `oldest_expires_in: Option[Duration]`, `readable_revisions: int`, `bytes: int`, and `holders: list[HistoryHolder]`. The expiry is the remaining age allowance of the oldest readable revision if that revision can expire by age. Each holder has `view: str`, `revision: int`, and `lease: str`. `bytes` counts layout bytes held exclusively by this view's historical selections relative to the store's current roots.
 
