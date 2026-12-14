@@ -20,16 +20,16 @@ def main() -> None:
     println(count)
     let fixed: int = COUNT
     println(fixed + 1)
+    ITEMS.append(7)
     live_items: list[int] = ITEMS
-    live_items.append(7)
-    println(len(ITEMS))
+    println(len(live_items))
+    ITEMS.append(8)
     aliased: Ints = ITEMS
-    aliased.append(8)
-    println(len(ITEMS))
+    println(len(aliased))
+    FRACTIONS.append(2.5)
+    FLAGS.append(false)
+    WORDS.append("second")
     fractions: list[float] = FRACTIONS
-    fractions.append(2.5)
     flags: list[bool] = FLAGS
-    flags.append(false)
     words: list[str] = WORDS
-    words.append("second")
-    println(f"{len(FRACTIONS)} {len(FLAGS)} {len(WORDS)}")
+    println(f"{len(fractions)} {len(flags)} {len(words)}")

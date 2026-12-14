@@ -143,6 +143,7 @@ fn fault_and_binding_controls() {
     for fault in [
         ReadFault::UnfinishedSupplier,
         ReadFault::DamagedRecord,
+        ReadFault::UnreadableStore,
         ReadFault::WitnessUnavailable,
     ] {
         let mut reads = RecordReads::start(&scope, &preparation(), std::slice::from_ref(&request));

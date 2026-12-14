@@ -100,7 +100,7 @@ pub class WriteBuffer:
         Growth zero-fills new bytes. Shrinking below the cursor clamps the cursor to the new end.
         """
         position = self.tell()
-        mut target = position
+        mut target = position.clone()
         if let Some(value) = size:
             target = value
         if target < 0:
@@ -204,7 +204,7 @@ pub model ByteReader:
         """
         if max_length < 0:
             return Err(_invalid_input("read_length_prefixed", self.offset, "maximum length must be non-negative"))
-        start = self.offset
+        start = self.offset.clone()
         match self.read_u64_le():
             None => return Err(_byte_read_error("truncated", start, "owned bytes ended inside the length prefix"))
             Some(encoded) =>
@@ -227,7 +227,7 @@ pub model ByteReader:
         """Return one checked range and advance only when the complete range is present."""
         if width < 0 or self.offset < 0 or width > self.remaining():
             return None
-        start = self.offset
+        start = self.offset.clone()
         self.offset += width
         return Some(self.data[start:self.offset])
 

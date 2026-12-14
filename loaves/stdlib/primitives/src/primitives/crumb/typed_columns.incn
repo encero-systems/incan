@@ -1,5 +1,6 @@
 """Direct RFC 173 column encoding and reconstruction under caller-supplied descriptions."""
 
+from std.derives.copying import Clone
 from crate.primitives.crumb.budget import Budget
 from crate.primitives.crumb.column_block_header import read_header
 from crate.primitives.crumb.column_data_write import block_count
@@ -94,7 +95,7 @@ pub class TypedColumnWriter:
 
     pub def finish(self) -> Result[bytes, CrumbError]:
         """Emit descriptions and maximal typed groups with the Value writer's indexed default bytes."""
-        mut budget = self.budget
+        mut budget = self.budget.clone()
         mut body = EncodingBuffer.create()
         body.count(len(self.dictionary.entries), budget)?
         for admitted in self.dictionary.entries:
@@ -213,7 +214,7 @@ pub class TypedColumnReader:
             block = group.fields[field_index].blocks[logical // 256]
             within = logical % 256
             mut present = true
-            mut stored = within
+            mut stored = within.clone()
             if field.shape.absent != AbsentPolicy.Required:
                 present = bit(block.bitmap, within, block.bitmap_origin).map_err(binary_error)?
                 stored = rank(block.bitmap, within, block.bitmap_origin, budget).map_err(binary_error)?

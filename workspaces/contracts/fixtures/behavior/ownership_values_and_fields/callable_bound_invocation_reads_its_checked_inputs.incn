@@ -1,0 +1,17 @@
+# behavior: A callable received through a trait bound reads its declared argument and remains reusable
+# expect-stdout:
+#   6
+#   6
+
+from std.traits.callable import Callable1
+
+def repeat[F with (Clone, Callable1[int, int])](callback: F, value: int) -> None:
+    input = value
+    println(callback(input))
+    println(callback(value))
+
+def twice(value: int) -> int:
+    return value * 2
+
+def main() -> None:
+    repeat(twice, 3)

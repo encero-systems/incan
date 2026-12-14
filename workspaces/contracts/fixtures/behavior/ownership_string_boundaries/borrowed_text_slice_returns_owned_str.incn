@@ -1,0 +1,25 @@
+# behavior: slicing a shared string or a shared model's str field produces independently owned text
+# expect-stdout:
+#   owned str slices passed
+
+
+model Label:
+    text: str
+
+
+def tail(text: Borrowed[str]) -> Owned[str]:
+    return text[1:]
+
+
+def prefix(label: Borrowed[Label], end: int) -> Owned[str]:
+    return label.text[:end]
+
+
+def main() -> None:
+    text = "aé日🙂z"
+    assert tail(text) == "é日🙂z"
+    assert text == "aé日🙂z"
+    label = Label(text="aé日🙂z")
+    assert prefix(label, 3) == "aé日"
+    assert label.text == "aé日🙂z"
+    println("owned str slices passed")

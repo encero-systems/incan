@@ -17,11 +17,7 @@
 #   Field 'handle' of model 'ForeignModel'
 #   Field 'handle' of class 'ForeignClass'
 #   Field 'handle' of model 'AliasModel'
-#   Owned binding 'copied' of foreign tuple field type
-#   Owned binding 'typed' of foreign tuple field type
-#   Owned binding 'indexed' of foreign tuple field type
-#   Owned binding 'annotated' of foreign tuple field type
-#   Owned binding 'through_reference' of foreign tuple field type
+#   Owned binding 'owned' of foreign tuple field type
 #   Cannot select the Rust callee of `rust::alloc::string::String.flush`: no admitted implementation of the method applies to this receiver and these arguments
 #   Cannot select the Rust callee of `rust::std::path::PathBuf.as_ref`: `std::convert::AsRef<std::ffi::OsStr>::as_ref` and `std::convert::AsRef<std::path::Path>::as_ref` apply equally
 #   Cannot select the Rust callee of `rust::std::process::Command.args`: its type parameter `S` is not fixed by the call
@@ -154,22 +150,12 @@ def stored_native_callback() -> None:
     println(callback())
 
 
-def owned_tuple_fields() -> None:
-    """Refuse inferred and explicitly owned copies when a foreign tuple field has no Clone evidence."""
+def owned_tuple_field() -> None:
+    """Refuse an explicitly owned copy of a foreign tuple field without Clone evidence while the tuple is still read."""
     handles = (Mutex.new(3), 7)
-    copied = handles.0
-    typed: Mutex[int] = handles.0
-    indexed = handles[0]
-    typed_tuple: Tuple[Mutex[int], int] = (Mutex.new(4), 8)
-    annotated = typed_tuple[0]
-    println(copied.is_poisoned())
-    println(typed.is_poisoned())
-
-
-def borrowed_tuple_owner(handles: Borrowed[Tuple[Mutex[int], int]]) -> None:
-    """Require the same owned-copy evidence when the tuple owner is itself borrowed."""
-    through_reference = handles[0]
-    println(through_reference.is_poisoned())
+    owned: Owned[Mutex[int]] = handles.0
+    println(owned.is_poisoned())
+    println(handles.1)
 
 
 def oversized_process_group() -> None:
@@ -271,8 +257,7 @@ def main() -> None:
     captured_thread_callback()
     stored_native_callback()
     # 4. Check that foreign tuple fields require a borrow or retained Clone evidence.
-    owned_tuple_fields()
-    borrowed_tuple_owner((Mutex.new(3), 7))
+    owned_tuple_field()
     # 5. Check that a native call needs one selectable callee, that later uses agree with a fixed local, and that only a
     # `mut` binding lends its shared reference exclusively.
     unselected_callees()

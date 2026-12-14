@@ -1,0 +1,17 @@
+# behavior: Both native call boundaries distinguish an absent impl and a disproved higher-ranked predicate (#4177).
+# expect-diagnostic: INCAN-T0001
+
+from rust::trait_witnesses import Qualified
+
+
+def requires_qualified[T with Qualified](value: Borrowed[T]) -> int:
+    """Expose the imported trait obligation without using the receiver."""
+    return 17
+
+
+def main() -> None:
+    """Use one scalar with no implementation and another with an unsatisfied native predicate."""
+    println(requires_qualified(false))
+    println(Qualified.qualify(false))
+    println(requires_qualified(1.0))
+    println(Qualified.qualify(1.0))

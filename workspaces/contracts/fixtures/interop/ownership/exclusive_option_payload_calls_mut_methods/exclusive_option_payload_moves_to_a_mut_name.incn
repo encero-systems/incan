@@ -11,16 +11,14 @@ from rust::std::rc import Rc
 pub def main() -> None:
     match UnixStream.pair():
         Ok(pair) =>
-            left, right = pair
+            mut left, reader = pair
             cell = Rc.new(RefCell.new(Some(left)))
             match cell.borrow_mut().as_mut():
-                Some(open) =>
-                    mut writing = open
+                Some(mut writing) =>
                     match writing.write_all(b"hi"):
                         Ok(_) => println("written")
                         Err(error) => println(f"{error}")
                 None => println("closed")
-            mut reader = right
             mut got = b"xx"
             match reader.read_exact(got):
                 Ok(_) => println(got == b"hi")

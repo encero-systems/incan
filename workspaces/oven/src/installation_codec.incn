@@ -5,7 +5,7 @@ from std.io import BytesIO, _BytesIO
 from manifest_intent import ProjectIntent
 from installation_intent import read_intent, write_intent
 from page_codec import Reader, put_number, put_text, put_texts
-from toolchain_types import NativeCrate, InstalledCompiler
+from toolchain_types import GRAPH_EXECUTABLE_REQUIRED, NativeCrate, InstalledCompiler
 from compiler_record_admission import CompilerRecordPin
 from frozen_inputs import Document
 from installation_capability import driver_profiles
@@ -17,7 +17,7 @@ pub const PROFILE: str = "incan.installation-page/35"
 
 
 pub def readable_profiles() -> list[str]:
-    """List installation page formats this decoder can read, newest first."""
+    """List known page formats so admission can name the relink required by older pages."""
     return [
         PROFILE,
         "incan.installation-page/34",
@@ -86,6 +86,8 @@ pub def decode(view: MappedView) -> Result[Installation, str]:
     profile = reader.text()?
     if profile not in readable_profiles():
         return Err("unsupported installation page version")
+    if profile not in [PROFILE, "incan.installation-page/34", "incan.installation-page/33"]:
+        return Err(GRAPH_EXECUTABLE_REQUIRED)
     mut toolchain = read_toolchain(reader, profile)?
     mut manifests: list[StandardManifest] = []
     mut roots: set[str] = set()
@@ -221,8 +223,8 @@ def read_toolchain(mut reader: Reader, profile: str) -> Result[InstalledCompiler
         toolchain.retain_checked_modules = reader.count(1)? == 1
     if profile in [PROFILE, "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32"]:
         toolchain.captured_source_inputs = reader.count(1)? == 1
-    if profile in [PROFILE, "incan.installation-page/34", "incan.installation-page/33"]:
-        toolchain.graph_executable_crumb = reader.count(1)? == 1
+    if reader.number().map_err((_) => GRAPH_EXECUTABLE_REQUIRED)? != 1:
+        return Err(GRAPH_EXECUTABLE_REQUIRED)
     if profile in [PROFILE, "incan.installation-page/34"]:
         toolchain.editor_document = reader.count(1)? == 1
     if profile == PROFILE:
@@ -300,10 +302,7 @@ def write_toolchain(buffer: _BytesIO, toolchain: InstalledCompiler) -> Result[No
         put_number(buffer, 1)?
     else:
         put_number(buffer, 0)?
-    if toolchain.graph_executable_crumb:
-        put_number(buffer, 1)?
-    else:
-        put_number(buffer, 0)?
+    put_number(buffer, 1)?
     if toolchain.editor_document:
         put_number(buffer, 1)?
     else:

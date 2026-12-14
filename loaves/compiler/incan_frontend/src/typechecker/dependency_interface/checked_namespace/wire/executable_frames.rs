@@ -7,10 +7,23 @@ use incan_semantics_core::executable_representation::{
     executable_scope_directory,
 };
 use incan_semantics_core::{CompilerNodeId, encode_incan_symbol_identity};
-use internal_models::NamespaceAtom;
+use internal_models::{NamespaceAtom, PreparedWireReader};
+use internal_models_native::namespace_rows::{decode_prepared_checked_projection, encode_prepared_checked_projection};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+pub mod nominal_planning;
+mod planning_roster;
+
+pub use planning_roster::{
+    NamespaceDefaultRows, encode_namespace_plan_roster, has_deferred_declaration, open_namespace_plan_roster,
+};
+
+static OWNER_WIRE: LazyLock<Result<PreparedWireReader, String>> =
+    LazyLock::new(internal_models::prepare_executable_owner_reader);
+static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> =
+    LazyLock::new(internal_models::prepare_executable_namespace_reader);
 
 /// Borrowed graph provenance captured from the same activation that built this checked owner.
 pub struct ExecutableOwnerInputs<'a> {
@@ -44,7 +57,7 @@ pub struct ExecutableScopeRecords {
     pub digests: Vec<Option<String>>,
     /// The original shared maps in the same first-use order as their wire digests.
     pub bindings: Vec<SharedIdentities>,
-    /// Scope slots in the order of bodies followed by model, enum and alias declarations.
+    /// Scope slots for visible bodies, models, enums, aliases and decorator originals, in that order.
     pub slots: Vec<usize>,
     /// Exact typed source-module records by complete value digest.
     pub values: BTreeMap<String, Vec<u8>>,
@@ -189,7 +202,8 @@ fn validate_owner_provenance(input: &ExecutableOwnerInputs<'_>, body: &Body) -> 
     Ok(())
 }
 
-/// Encode an owner and its physical attachments. Only the outer scope is moved out of the body for projection.
+/// Encode the source body and its physical attachments. A decorated source owner carries its original before
+/// replacement. Only the outer scope is moved out of the body for projection.
 pub fn encode_graph_executable_owner(
     input: ExecutableOwnerInputs<'_>,
     body: &mut Body,
@@ -245,9 +259,10 @@ fn encode_owner_projection(input: ExecutableOwnerInputs<'_>, body: &Body, body_v
         input.scope_digest.map(str::to_owned).project(),
         Cell::Text(input.source.to_owned()),
     ];
-    internal_models::encode_executable_owner_frame(&to_atom(Cell::Record(
-        OWNER_FIELDS.into_iter().zip(values).collect(),
-    )))
+    encode_prepared_checked_projection(
+        OWNER_WIRE.as_ref().map_err(Clone::clone)?,
+        &to_atom(Cell::Record(OWNER_FIELDS.into_iter().zip(values).collect())),
+    )
 }
 
 /// The caller chooses where its checked nominal bindings live before interpreting any owner fields.
@@ -258,18 +273,19 @@ enum OwnerScope {
 
 /// Admit one full checked owner, including its settled call witness, without looking up unselected scope values.
 pub fn open_graph_executable_owner(encoded: &[u8]) -> Result<OpenExecutableOwner, CheckedNamespaceError> {
-    let frame =
-        internal_models::decode_executable_owner_frame(&encoded.to_vec()).map_err(CheckedNamespaceError::Codec)?;
+    let frame = open_owner_projection(encoded).map_err(CheckedNamespaceError::Codec)?;
     decode_owner_projection(frame, OwnerScope::Graph).map_err(CheckedNamespaceError::Restore)
 }
 
 /// Admit the caller's standalone value and refuse graph-only attachments, even for an empty inline scope.
-pub(crate) fn open_inline_executable_owner(encoded: &Vec<u8>) -> Result<EncodedOwnerRepresentation, String> {
-    let opened = decode_owner_projection(
-        internal_models::decode_executable_owner_frame(encoded)?,
-        OwnerScope::Inline,
-    )?;
+pub(crate) fn open_inline_executable_owner(encoded: &[u8]) -> Result<EncodedOwnerRepresentation, String> {
+    let opened = decode_owner_projection(open_owner_projection(encoded)?, OwnerScope::Inline)?;
     Ok(opened.frame)
+}
+
+/// Read standalone and graph owners against the same immutable dictionary used when encoding them.
+fn open_owner_projection(encoded: &[u8]) -> Result<NamespaceAtom, String> {
+    decode_prepared_checked_projection(OWNER_WIRE.as_ref().map_err(Clone::clone)?, encoded)
 }
 
 /// Restore the existing shared provenance and the Body in the scope placement chosen by the caller.
@@ -365,7 +381,7 @@ fn validate_scope_slots(scopes: &[Option<String>], slots: &[usize]) -> Result<()
     Ok(())
 }
 
-/// Share directory scopes across exactly the outer bodies, models, enums and aliases of a selected module.
+/// Share directory scopes across the outer bodies, decorator originals, models, enums and aliases of a namespace.
 pub fn encode_graph_executable_namespace(
     source: &str,
     module: &mut BodyIrModule,
@@ -396,10 +412,61 @@ pub fn encode_graph_executable_namespace(
         usize::project_list(slots),
         Cell::Text(source.to_owned()),
     ];
-    internal_models::encode_executable_namespace_frame(&to_atom(Cell::Record(
-        NAMESPACE_FIELDS.into_iter().zip(values).collect(),
-    )))
+    let wire = NAMESPACE_WIRE
+        .as_ref()
+        .map_err(|error| CheckedNamespaceError::Codec(error.clone()))?;
+    encode_prepared_checked_projection(
+        wire,
+        &to_atom(Cell::Record(NAMESPACE_FIELDS.into_iter().zip(values).collect())),
+    )
     .map_err(CheckedNamespaceError::Codec)
+}
+
+/// Project the authored declaration tables and frame roster with the same scope directory as the executable.
+///
+/// Statement blocks, panic sites and the lexical scope tree belong to the independently addressed executable.
+/// Parameter defaults remain part of the declaration contract because a different callable can evaluate them.
+pub fn encode_graph_namespace_declarations(
+    source: &str,
+    module: &mut BodyIrModule,
+    scopes: &[Option<String>],
+    slots: &[usize],
+) -> Result<Vec<u8>, CheckedNamespaceError> {
+    let executables = module
+        .bodies
+        .iter_mut()
+        .map(|body| {
+            (
+                std::mem::take(&mut body.block.stmts),
+                std::mem::take(&mut body.panic_facts),
+                std::mem::take(&mut body.scopes),
+            )
+        })
+        .collect::<Vec<_>>();
+    let encoded = encode_graph_executable_namespace(source, module, scopes, slots);
+    for (body, (statements, panics, lexical_scopes)) in module.bodies.iter_mut().zip(executables) {
+        body.block.stmts = statements;
+        body.panic_facts = panics;
+        body.scopes = lexical_scopes;
+    }
+    encoded
+}
+
+/// Restore the declaration projection from a verified planning companion and the selected scope directory.
+pub fn restore_graph_namespace_declarations(
+    value: NamespaceAtom,
+    source: &str,
+    resolve: impl FnMut(&str) -> Result<SharedIdentities, String>,
+) -> Result<BodyIrModule, String> {
+    let module = restore_graph_executable_namespace(value, source, resolve)?;
+    if module
+        .bodies
+        .iter()
+        .any(|body| !body.block.stmts.is_empty() || !body.panic_facts.is_empty())
+    {
+        return Err("namespace declarations contain executable callable statements".into());
+    }
+    Ok(module)
 }
 
 /// Install the exact namespace's independently admitted scope map into each checked owner before lowering. The
@@ -507,5 +574,87 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
     })?;
     assert_eq!(reads.len(), packed.values.len());
     assert_eq!(restored, module);
+    let declarations = encode_graph_namespace_declarations(source, &mut module, &packed.digests, &packed.slots)?;
+    let projected = restore_graph_namespace_declarations(
+        internal_models::decode_executable_namespace_frame(&declarations)?,
+        source,
+        |digest| {
+            packed
+                .values
+                .get(digest)
+                .ok_or_else(|| "missing declaration scope".to_owned())
+                .and_then(|bytes| open_graph_executable_scope(bytes, source, digest).map_err(String::from))
+        },
+    )?;
+    let planning = encode_namespace_plan_roster(source, &mut module, &packed, &[])?;
+    let default_rows = NamespaceDefaultRows::open(&planning)?;
+    let native = open_namespace_plan_roster(&planning, source, None, |_, reason, owner| {
+        Err(format!(
+            "native preparation opened full nominal bindings of {owner}: {reason}"
+        ))
+    })?;
+    use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness};
+    for (live, planned) in restored.nominal_declarations.iter().zip(&native.nominal_declarations) {
+        assert_eq!(
+            model_layout_witness(live).map_err(|error| error.to_string())?,
+            model_layout_witness(planned).map_err(|error| error.to_string())?
+        );
+    }
+    for (live, planned) in restored.enum_declarations.iter().zip(&native.enum_declarations) {
+        assert_eq!(
+            enum_layout_witness(live).map_err(|error| error.to_string())?,
+            enum_layout_witness(planned).map_err(|error| error.to_string())?
+        );
+    }
+    let mut receiver = open_namespace_plan_roster(&planning, source, Some("receiver inheritance"), |digest, _, _| {
+        packed
+            .values
+            .get(digest)
+            .ok_or_else(|| "missing planning scope".to_owned())
+            .and_then(|bytes| open_graph_executable_scope(bytes, source, digest).map_err(String::from))
+    })?;
+    verify_planning_defaults(&mut receiver, &default_rows, &planning, source)?;
+    assert_eq!(receiver, projected);
+    let field_default = receiver
+        .nominal_declarations
+        .iter()
+        .find_map(|declaration| declaration.field_default_body.as_deref())
+        .ok_or("missing retained model field defaults")?;
+    assert!(!has_deferred_declaration(field_default));
+    assert_eq!(restored, module, "publication preserves the source's executable");
+    for (declaration, executable) in projected.bodies.iter().zip(&restored.bodies) {
+        assert!(declaration.scopes.is_empty());
+        assert_eq!(declaration.params, executable.params);
+    }
+    Ok(())
+}
+
+/// Rejoin each ordinary default from its exact owner and slot, then compare the declaration projection as a whole.
+#[cfg(test)]
+fn verify_planning_defaults(
+    receiver: &mut BodyIrModule,
+    rows: &NamespaceDefaultRows,
+    defaults: &[u8],
+    source: &str,
+) -> Result<(), String> {
+    use incan_semantics_core::body_ir::CallableParamDefault;
+    let rebindings = crate::body_ir::CallRebindings::new();
+    let mut found = 0;
+    for frame in receiver.bodies.iter_mut().filter(|body| has_deferred_declaration(body)) {
+        for slot in 0..frame.params.len() {
+            let CallableParamDefault::Source(default) = &frame.params[slot].default else {
+                continue;
+            };
+            assert!(default.stmts.is_empty());
+            let restored = rows.read(defaults, frame, slot, source, &rebindings)?;
+            assert!(std::ptr::eq(
+                rows.read(defaults, frame, slot, source, &rebindings)?,
+                restored
+            ));
+            frame.params[slot].default = CallableParamDefault::Source(Box::new(restored.clone()));
+            found += 1;
+        }
+    }
+    assert_eq!(found, 1);
     Ok(())
 }

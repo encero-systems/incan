@@ -1,0 +1,26 @@
+# behavior: Imported Eq bounds accept a checked native wrapper and a boxed source model with Eq (#4161).
+# expect-stdout:
+#   true
+#   true
+
+from rust::std::boxed import Box
+from rust::std::cmp import Eq as RustEq
+from rust::std::num import Wrapping
+
+
+@derive(Eq)
+model Key:
+    number: int
+
+
+def requires_eq[T with RustEq](value: Borrowed[T]) -> bool:
+    """Require the selected native trait before accepting a receiver."""
+    return true
+
+
+def main() -> None:
+    """Exercise a foreign wrapper and a wrapper around a locally derived model."""
+    wrapped: Wrapping[int] = Wrapping(4)
+    boxed: Box[Key] = Box.new(Key(number=4))
+    println(requires_eq(wrapped))
+    println(requires_eq(boxed))

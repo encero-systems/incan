@@ -48,6 +48,16 @@ impl NominalReference {
             name: String::new(),
         }
     }
+
+    /// Check that the selected declaration binds this operation's table position and any native name it uses.
+    ///
+    /// Position-only operations, such as a field metadata query, use the same declaration when its binding also
+    /// carries the native name from the current unit's table.
+    pub fn is_bound_by(&self, selected: &Self) -> bool {
+        self.kind == selected.kind
+            && self.index == selected.index
+            && (self.name.is_empty() || self.name == selected.name)
+    }
 }
 
 /// A declaration a product names: its table kind, stable index-free identity and checked-meaning digest.
@@ -74,6 +84,14 @@ pub struct NominalRemap {
     pub crates: Vec<String>,
     /// Exact call paths this ordinary product will demand from the current runtime resolver before it can finish.
     pub(crate) pending_runtime: Option<Arc<BTreeSet<String>>>,
+    module_references: Option<ModuleReferences>,
+}
+
+/// A positioned module retains exact references and bounds the names expanded during restoration.
+#[derive(Clone)]
+enum ModuleReferences {
+    Capture(HashMap<(NominalKind, i64), Vec<usize>>),
+    Restore(usize),
 }
 
 impl NominalRemap {
@@ -88,6 +106,15 @@ impl NominalRemap {
         if self.preserve {
             return Ok(named(kind, index, name));
         }
+        if let Some(ModuleReferences::Capture(ordinals)) = &mut self.module_references {
+            return Ok(capture_module_reference(
+                ordinals,
+                &mut self.references,
+                kind,
+                index,
+                name,
+            ));
+        }
         if self.capture {
             return self.capture_slot(kind, index, name);
         }
@@ -97,6 +124,11 @@ impl NominalRemap {
             .ok_or_else(|| "plan product names an unresolved nominal ordinal".to_owned())?;
         if selected.kind != kind {
             return Err("plan product nominal ordinal names another table".to_owned());
+        }
+        if let Some(ModuleReferences::Restore(remaining)) = &mut self.module_references {
+            *remaining = remaining
+                .checked_sub(selected.name.len())
+                .ok_or("positioned module exceeds its nominal name allowance")?;
         }
         Ok(selected.clone())
     }
@@ -122,6 +154,28 @@ impl NominalRemap {
     }
 }
 
+/// Assign one module ordinal to the complete reference, retaining different names of one slot independently.
+fn capture_module_reference(
+    ordinals: &mut HashMap<(NominalKind, i64), Vec<usize>>,
+    references: &mut Vec<NominalReference>,
+    kind: NominalKind,
+    index: i64,
+    name: &str,
+) -> NominalReference {
+    let matching_slot = ordinals.entry((kind, index)).or_default();
+    let ordinal = matching_slot
+        .iter()
+        .copied()
+        .find(|&ordinal| references[ordinal].name == name);
+    let ordinal = ordinal.unwrap_or_else(|| {
+        let ordinal = references.len();
+        references.push(named(kind, index, name));
+        matching_slot.push(ordinal);
+        ordinal
+    });
+    NominalReference::unnamed(kind, ordinal_index(ordinal))
+}
+
 /// A reference with the given native name.
 fn named(kind: NominalKind, index: i64, name: &str) -> NominalReference {
     NominalReference {
@@ -145,6 +199,15 @@ pub fn capture_remap() -> NominalRemap {
         fold: -1,
         crates: Vec::new(),
         pending_runtime: None,
+        module_references: None,
+    }
+}
+
+/// Share exact nominal references across the positioned functions in one module.
+pub(crate) fn capture_module_remap() -> NominalRemap {
+    NominalRemap {
+        module_references: Some(ModuleReferences::Capture(HashMap::new())),
+        ..capture_remap()
     }
 }
 
@@ -157,6 +220,15 @@ pub fn binding_remap(references: Vec<NominalReference>) -> NominalRemap {
         fold: -1,
         crates: Vec::new(),
         pending_runtime: None,
+        module_references: None,
+    }
+}
+
+/// Bind one module's shared ordinals within the allowance for owned names in the restored functions.
+pub(crate) fn bind_module_remap(references: Vec<NominalReference>, name_bytes: usize) -> NominalRemap {
+    NominalRemap {
+        module_references: Some(ModuleReferences::Restore(name_bytes)),
+        ..binding_remap(references)
     }
 }
 
@@ -169,6 +241,7 @@ pub fn preserving_remap() -> NominalRemap {
         fold: -1,
         crates: Vec::new(),
         pending_runtime: None,
+        module_references: None,
     }
 }
 
@@ -181,6 +254,7 @@ pub fn folding_remap(sources: i64) -> NominalRemap {
         fold: sources,
         crates: Vec::new(),
         pending_runtime: None,
+        module_references: None,
     }
 }
 
@@ -393,6 +467,14 @@ pub struct UnitNominals {
 }
 
 impl UnitNominals {
+    /// Describe the next admitted model without changing any existing ordinal or identity binding.
+    pub fn append_model(&mut self, nominal: ProductNominal, name: String) {
+        let position = ordinal_index(self.models.len());
+        self.model_positions.entry(nominal.identity.clone()).or_insert(position);
+        self.models.push(nominal);
+        self.model_names.push(name);
+    }
+
     /// Describe the unit's static cells, slot by slot, keeping each identity's first slot.
     pub fn with_statics(mut self, statics: Vec<ProductNominal>) -> Self {
         self.static_positions.clear();
@@ -575,8 +657,26 @@ pub fn describe_nominals(references: &[NominalReference], unit: &UnitNominals) -
             nominals.push(described.clone());
         }
     }
-    if nominals.iter().any(|nominal| nominal.identity.is_empty()) {
-        return Err("plan product names a declaration without a stable identity".to_owned());
+    if let Some((reference, _)) = references
+        .iter()
+        .zip(&nominals)
+        .find(|(_, nominal)| nominal.identity.is_empty())
+    {
+        let name = match reference.kind {
+            NominalKind::Model => usize::try_from(reference.index)
+                .ok()
+                .and_then(|index| unit.model_names.get(index))
+                .map(String::as_str),
+            NominalKind::Enum => unit.enum_at(reference.index).map(|(_, name)| name),
+            NominalKind::Static => None,
+        }
+        .unwrap_or(&reference.name);
+        return Err(format!(
+            "plan product names a declaration without a stable identity: {} {:?} at {}",
+            reference.kind.value(),
+            name,
+            reference.index,
+        ));
     }
     Ok(nominals)
 }

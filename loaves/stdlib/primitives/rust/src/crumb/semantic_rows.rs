@@ -1078,7 +1078,7 @@ pub(super) fn read_description(encoded: &[u8]) -> Option<Meta> {
 }
 
 /// Read one complete D frame, which begins `origin` bytes into the envelope, with no trailing bytes.
-fn read_metadata(view: &[u8], origin: usize, budget: &mut Budget) -> Positioned<Meta> {
+pub(super) fn read_metadata(view: &[u8], origin: usize, budget: &mut Budget) -> Positioned<Meta> {
     let mut cursor = Span::new(view, origin);
     let value = read_node(&mut cursor, budget)?;
     cursor.finished()?;

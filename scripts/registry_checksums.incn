@@ -42,7 +42,7 @@ pub def read_registry_supply(source: Path, policy: Path) -> Result[PreparedRegis
     qualified = source.joinpath(REGISTRY_CHECKSUMS)
     evidence_path = policy.joinpath(REGISTRY_CHECKSUMS)
     pins = read_json(qualified)?
-    mut evidence = pins
+    mut evidence = pins.clone()
     if qualified.0 != evidence_path.0:
         evidence = read_json(evidence_path)?
     offers = declared_offers(declarations(source)?, pins, evidence)?

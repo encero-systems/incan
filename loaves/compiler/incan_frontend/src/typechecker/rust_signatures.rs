@@ -11,12 +11,34 @@ impl TypeChecker {
     /// Derive one checked call's loan identities from its retained Rust signature. Explicit lifetime names and type
     /// parameters keep their declaration identity; ordinary elision selects the receiver or sole reference input.
     pub(super) fn native_signature_loan_identities(signature: &RustFunctionSig) -> Vec<Vec<String>> {
+        Self::native_signature_loan_identities_with_owner(signature, &signature.type_params, None)
+    }
+
+    /// Include the selected impl's binders in a method's source and result relationships. A `Self` position keeps the
+    /// type and lifetime identities of the checked impl carrier.
+    pub(super) fn native_signature_loan_identities_with_owner(
+        signature: &RustFunctionSig,
+        type_parameters: &[String],
+        impl_self_type: Option<&str>,
+    ) -> Vec<Vec<String>> {
+        let owner = impl_self_type.map(|display| native_signature_tokens(display, type_parameters));
+        let identities = |display| {
+            let mut tokens = native_signature_tokens(display, type_parameters);
+            if let Some(owner) = &owner
+                && tokens.iter().any(|token| token == "type:Self")
+            {
+                for identity in owner {
+                    push_identity(&mut tokens, identity);
+                }
+            }
+            tokens
+        };
         let mut slots = signature
             .params
             .iter()
-            .map(|parameter| native_signature_tokens(&parameter.type_display, &signature.type_params))
+            .map(|parameter| identities(parameter.type_display.as_str()))
             .collect::<Vec<_>>();
-        let mut result = native_signature_tokens(&signature.return_type, &signature.type_params);
+        let mut result = identities(&signature.return_type);
         if native_display_has_elided_loan(&signature.return_type, &result) {
             let source = if Self::rust_signature_has_receiver(signature) {
                 Some(0)

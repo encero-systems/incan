@@ -42,7 +42,7 @@ A custom expansion runs in a separate native worker. Requests contain structured
 
 One module's requests to one provider may share a batch; replies retain request order. Each batch invocation, covering all of its requests, has a ten-second deadline and an 8 MiB response-frame limit. Invalid output, a wrong output position, a malformed frame, abnormal worker exit and a deadline violation produce a diagnostic (`INCAN-P0001`) at the requesting source node that names the providing Loaf. The rest of the module is still checked. Desugarers must reserve stdout for the worker protocol.
 
-Published metadata version 1 and syntax version 3 are supported. A different version is refused with the supported version. WebAssembly desugarer metadata is refused and requires the library to be rebuilt.
+Published metadata uses version 1. Native workers use the syntax version recorded in their published artifact. Versions 3 and 4 are supported, and checked helper references require version 4. An unsupported version is refused with the supported versions. WebAssembly desugarer metadata is refused and requires the library to be rebuilt.
 
 ## Admission, reuse and evidence
 

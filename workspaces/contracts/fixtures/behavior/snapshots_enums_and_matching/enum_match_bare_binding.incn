@@ -1,0 +1,33 @@
+# behavior: A bare arm binds its whole enum subject even when its name matches a variant (#4070)
+# expect-stdout:
+#   on
+#   off
+#   guarded
+#   standby
+
+enum Mode:
+    On(str)
+    Off
+    Standby
+
+    def label(self) -> str:
+        match self:
+            On(text) => return text
+            Mode.Off => return "off"
+            Mode.Standby => return "standby"
+
+    def shown(self) -> str:
+        match self:
+            Mode.On(text) => return text
+            Off => return "off"
+
+    def guarded(self) -> str:
+        match self:
+            Off if Off.label() == "off" => return "guarded"
+            Off => return Off.label()
+
+def main() -> None:
+    println(Mode.On("on").shown())
+    println(Mode.Off.shown())
+    println(Mode.Off.guarded())
+    println(Mode.Standby.guarded())

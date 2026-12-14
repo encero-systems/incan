@@ -1,0 +1,94 @@
+# behavior: Conditions read dictionary keys before cleanup in if, elif, while, and match, with and without ? (#4188)
+# expect-stdout:
+#   false
+#   false
+#   false
+#   false
+#   false
+#   true
+
+def found() -> Result[bool, str]:
+    return Ok(false)
+
+def after_if(states: list[str]) -> Result[bool, str]:
+    mut seen: Dict[str, bool] = {}
+    for state in states:
+        if state not in seen:
+            seen[state] = state == "seed"
+            if seen[state] and found()?:
+                return Ok(true)
+        if seen[state]:
+            return Ok(false)
+    return Ok(true)
+
+
+def after_while(states: list[str]) -> Result[bool, str]:
+    mut seen: Dict[str, bool] = {}
+    for state in states:
+        if state not in seen:
+            seen[state] = state == "seed"
+            while seen[state] and found()?:
+                return Ok(true)
+        if seen[state]:
+            return Ok(false)
+    return Ok(true)
+
+
+def after_match(states: list[str]) -> Result[bool, str]:
+    mut seen: Dict[str, bool] = {}
+    for state in states:
+        if state not in seen:
+            seen[state] = state == "seed"
+            match seen[state] and found()?:
+                true => return Ok(true)
+                false => pass
+        if seen[state]:
+            return Ok(false)
+    return Ok(true)
+
+
+def after_elif(states: list[str]) -> Result[bool, str]:
+    mut seen: Dict[str, bool] = {}
+    for state in states:
+        if state not in seen:
+            seen[state] = state == "seed"
+            if state == "unused":
+                return Ok(true)
+            elif seen[state] and found()?:
+                return Ok(true)
+        if seen[state]:
+            return Ok(false)
+    return Ok(true)
+
+
+def through_list(positions: list[int]) -> Result[bool, str]:
+    mut flags = [false, false]
+    for position in positions:
+        flags[position] = position == 1
+        if flags[position] and found()?:
+            return Ok(true)
+        if flags[position]:
+            return Ok(false)
+    return Ok(true)
+
+
+def without_propagation(states: list[str]) -> Result[bool, str]:
+    mut seen: Dict[str, bool] = {}
+    for state in states:
+        if state not in seen:
+            seen[state] = state == "seed"
+            if seen[state]:
+                return Ok(true)
+        if seen[state]:
+            return Ok(false)
+    return Ok(true)
+
+
+def main() -> Result[None, str]:
+    println(after_if(["other", "seed"])?)
+    println(after_while(["other", "seed"])?)
+    println(after_match(["other", "seed"])?)
+    println(after_elif(["other", "seed"])?)
+    println(through_list([0, 1])?)
+    println(without_propagation(["other", "seed"])?)
+    return Ok(None)

@@ -80,6 +80,6 @@ def worker_outcome(reply: JsonValue, path: Path, key: str) -> Result[Result[Buil
     units = receipt_units(receipt, path, true)?
     if len(units) != 1 or key not in units:
         return Err("the Rust worker published no usable receipt for its admitted unit")
-    mut unit = units[key]
+    mut unit = units[key].clone()
     unit.reused = required_flag(reply, "reused")?
     return Ok(Ok(unit))

@@ -1,0 +1,15 @@
+# behavior: Test whether a JSON lookup found a value without comparing its payload (#4157)
+# expect-stdout:
+#   true
+#   true
+#   false
+#   false
+
+from std.json import JsonValue
+
+def main() -> None:
+    document = JsonValue.object({"present": JsonValue.null()})
+    println(document.get("missing") is None)
+    println(document.get("present") is not None)
+    println(document.get("present") is None)
+    println(document.get("missing") is not None)

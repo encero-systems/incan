@@ -7,6 +7,8 @@ use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability, same_spe
 pub enum SetMethodId {
     Add,
     Contains,
+    /// Remove all elements from the receiver in place.
+    Clear,
 }
 
 pub type SetMethodInfo = LangItemInfo<SetMethodId>;
@@ -29,6 +31,14 @@ pub const SET_METHODS: &[SetMethodInfo] = &[
         RFC::_009,
         Since(0, 1),
     ),
+    info(
+        SetMethodId::Clear,
+        super::CLEAR,
+        &[],
+        "Remove all elements from the set in place.",
+        RFC::_129,
+        Since(0, 6),
+    ),
 ];
 
 /// Resolve a set method spelling to its stable id.
@@ -50,6 +60,7 @@ pub const fn info_for(id: SetMethodId) -> &'static SetMethodInfo {
     match id {
         SetMethodId::Add => const { &SET_METHODS[0] },
         SetMethodId::Contains => const { &SET_METHODS[1] },
+        SetMethodId::Clear => const { &SET_METHODS[2] },
     }
 }
 
@@ -66,13 +77,14 @@ const _: () = {
     }
 };
 
-/// Whether calling the method changes the set it is called on: `add` does, `contains` only reads it.
+/// Whether calling the method changes the set it is called on: `add` and `clear` change it, while `contains` only reads
+/// it.
 ///
 /// The checker reads this one fact wherever it asks whether a call changes its receiver. The match is exhaustive,
 /// so a new method states its effect.
 pub const fn changes_receiver(id: SetMethodId) -> bool {
     match id {
-        SetMethodId::Add => true,
+        SetMethodId::Add | SetMethodId::Clear => true,
         SetMethodId::Contains => false,
     }
 }

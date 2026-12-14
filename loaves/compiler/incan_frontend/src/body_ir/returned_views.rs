@@ -197,14 +197,12 @@ impl BodyBuilder<'_, '_> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> Result<bir::Operand, String> {
-        let pending_start = self.pending_argument_reads.len();
         let mut operands = Vec::with_capacity(elements.len());
         for (index, element) in elements.iter().enumerate() {
             let value = if index == carried {
                 match self.authenticated_view_place(element, scope, out) {
                     Ok((place, access)) => bir::Operand::place(place, view_fact(access), false),
                     Err(reason) => {
-                        self.pending_argument_reads.truncate(pending_start);
                         return Err(reason);
                     }
                 }
@@ -212,10 +210,8 @@ impl BodyBuilder<'_, '_> {
                 let value = self.lower_expr_to_operand(element, scope, out);
                 self.retain_evaluated_value_read(element, value, scope, out)
             };
-            self.retain_pending_operand_read(&value);
             operands.push(value);
         }
-        self.pending_argument_reads.truncate(pending_start);
         Ok(self.push_assign_temp(
             bir::Rvalue::Aggregate(bir::AggregateKind::Tuple, super::args::fixed_elements(operands)),
             carrier.clone(),

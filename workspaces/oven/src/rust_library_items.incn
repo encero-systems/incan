@@ -1,0 +1,72 @@
+"""Publish and admit a Rust library's declaration set beside its checked graph."""
+
+from std.fs import Path
+from std.json import JsonValue
+from publication import place
+from toolchain_types import NativeCrate
+from rust_library_item_paths import declaration_set, linked_record_path
+from unit_freshness import Key, record
+from unit_publication import publication, record_path
+
+
+pub def graph_members(graph: Path) -> list[Path]:
+    """The graph's complete publication, including the declarations when the driver supplies them."""
+    items = declaration_set(graph)
+    if items.is_file():
+        return [graph, items]
+    return [graph]
+
+
+pub def publish_rust_graph(pending: Path, graph: Path) -> Result[None, str]:
+    """Install both products under the library's producer lock before recording its complete receipt."""
+    items = declaration_set(pending)
+    if items.is_file():
+        place(items, declaration_set(graph))?
+    return place(pending, graph)
+
+
+pub def record_graph_observation(stamp: Path, key: Key, graph: Path) -> Result[None, str]:
+    """Track freshness of the graph and its records while retaining the native unit's payload receipts."""
+    outputs = graph_members(graph)
+    return record(stamp, key, outputs, borrowed=outputs)
+
+
+pub def linked_rust_records(native: NativeCrate) -> Result[Option[str], str]:
+    """Admit only facts authenticated by the producer identity of the selected library."""
+    artifact = Path(native.path)
+    items = linked_record_path(native)
+    if not items.is_file() or not record_path(items).is_file():
+        return Ok(None)
+    producer = publication(artifact)?.0
+    published = publication(items)?.0
+    if published != producer:
+        return Err(f"{items.0}: Rust declarations name another native library")
+    return Ok(Some(items.0))
+
+
+pub def append_linked_record_sets(
+    natives: list[NativeCrate], roots: list[str], mut selected: list[str],
+) -> Result[None, str]:
+    """Append authenticated records for selected Rust imports to the caller's existing list."""
+    for native in natives:
+        if native.name in roots:
+            if let Some(items) = linked_rust_records(native)?:
+                if items not in selected:
+                    selected.append(items)
+    return Ok(None)
+
+
+pub def graph_publication(native: NativeCrate, graph: Path, profile: str) -> Result[Option[JsonValue], str]:
+    """Correlate a published Rust declaration with the verified Oven unit and its linked artifact."""
+    if let Some(items) = linked_rust_records(native)?:
+        artifact = Path(native.path)
+        unit, payload = publication(artifact)?
+        graph_unit = publication(graph)?.0
+        if graph_unit != unit or items != declaration_set(graph).0:
+            return Err(f"{graph.0}: Rust graph names another native library")
+        return Ok(Some(JsonValue.object(
+            {"engine": JsonValue.string("oven"), "unit": JsonValue.string(unit),
+             "crate": JsonValue.string(native.name), "profile": JsonValue.string(profile),
+             "artifact": JsonValue.string(artifact.name()), "payload_digest": JsonValue.string(payload)},
+        )))
+    return Ok(None)

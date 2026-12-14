@@ -1,0 +1,19 @@
+# behavior: inferred lending keeps an aliased element live when the same call takes its owner mutably (#4276)
+# expect-diagnostic: INCAN-T0126
+
+model Item:
+    name: str
+
+model Link:
+    item: Item
+
+def append_links(item: Item, mut items: list[Item], mut links: list[Link]) -> None:
+    for name in ["first", "second"]:
+        links.append(Link(item=item))
+        items.append(Item(name=name))
+
+def main() -> None:
+    mut items = [Item(name="root")]
+    mut links: list[Link] = []
+    let item: Borrowed[Item] = items[0]
+    append_links(item, items, links)

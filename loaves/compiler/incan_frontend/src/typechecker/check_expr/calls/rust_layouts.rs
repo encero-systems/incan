@@ -277,9 +277,18 @@ impl TypeChecker {
             .is_some()
     }
 
-    /// Retain one canonical Copy layout across modules. Readable owners keep their complete field layout; owners
-    /// with no public fields remain opaque, so a by-value method grants no access to internal storage.
+    /// Retain one canonical Copy layout across modules. Enums use the same variant layout as construction and
+    /// matching. Structs keep their readable fields or an opaque layout when none are public.
     pub(in crate::typechecker) fn retain_rust_copy_owner(&mut self, path: &str, info: &RustTypeInfo) {
+        if !info.variants.is_empty() {
+            let owner = self.rust_public_type_path(path);
+            if !self.type_info.rust.checked_enums.contains_key(&owner)
+                && let Some(layout) = self.checked_rust_enum_layout(path, info)
+            {
+                self.type_info.rust.checked_enums.insert(owner, layout);
+            }
+            return;
+        }
         if info
             .fields
             .iter()

@@ -21,12 +21,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         item_ty: &IncanType,
         loop_scope: bir::ScopeId,
         span: HirSourceSpan,
-        reads: &dyn Fn(&str) -> usize,
     ) -> bir::LocalId {
         match &pattern.node {
             ast::Pattern::Binding(name) | ast::Pattern::MutBinding(name) => {
-                let total_reads = reads(name);
-                self.declare_new_local_with_reads(name.clone(), item_ty.clone(), loop_scope, span, total_reads)
+                self.declare_new_local(name.clone(), item_ty.clone(), loop_scope, span)
             }
             _ => self.new_temp(item_ty.clone(), loop_scope, span),
         }
@@ -45,14 +43,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         item_ty: &IncanType,
         item_local: bir::LocalId,
         loop_scope: bir::ScopeId,
-        reads: &dyn Fn(&str) -> usize,
         out: &mut Vec<bir::Statement>,
     ) {
         if matches!(pattern.node, ast::Pattern::Binding(_) | ast::Pattern::MutBinding(_)) {
             return;
         }
         let item_place = bir::Place::from_local(item_local);
-        self.bind_for_pattern_fields(pattern, item_ty, &item_place, loop_scope, reads, out);
+        self.bind_for_pattern_fields(pattern, item_ty, &item_place, loop_scope, out);
     }
 
     /// Recursively bind one `for`-pattern node against `place`, the (already projected) part of the produced item
@@ -69,9 +66,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ///
     /// Each element is read through [`Self::ownership_fact_for_place`], exactly as [`Self::lower_tuple_unpack`] reads
     /// its own elements, so a non-Copy element borrows rather than moving out of a place v0 does not track
-    /// partial-move state for. Each bound name becomes a real [`bir::LocalOrigin::UserBinding`] local in `loop_scope`,
-    /// seeded with its own last-use countdown over the loop body, so [`Self::insert_scope_drops`] gives every non-Copy
-    /// binding an explicit per-iteration drop.
+    /// partial-move state for. Each name becomes a [`bir::LocalOrigin::UserBinding`] in `loop_scope`, so
+    /// [`Self::insert_scope_drops`] gives each non-Copy binding a per-iteration drop.
     ///
     /// [`unsupported_for_pattern`] has already rejected every shape outside the accepted subset -- and every item
     /// type that is not a tuple of matching arity -- before [`Self::lower_for`] reaches this walk, so the remaining
@@ -83,7 +79,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         expected_ty: &IncanType,
         place: &bir::Place,
         loop_scope: bir::ScopeId,
-        reads: &dyn Fn(&str) -> usize,
         out: &mut Vec<bir::Statement>,
     ) {
         let span = hir_span(pattern.span);
@@ -92,9 +87,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             ast::Pattern::Binding(name) | ast::Pattern::MutBinding(name) => {
                 let (fact, last_use) = self.ownership_fact_for_place(place, expected_ty);
                 let element = bir::Operand::place(place.clone(), fact, last_use);
-                let total_reads = reads(name);
-                let local =
-                    self.declare_new_local_with_reads(name.clone(), expected_ty.clone(), loop_scope, span, total_reads);
+                let local = self.declare_new_local(name.clone(), expected_ty.clone(), loop_scope, span);
                 out.push(bir::Statement {
                     kind: bir::StatementKind::Assign {
                         place: bir::Place::from_local(local),
@@ -110,7 +103,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     field_place
                         .projection
                         .push(bir::PlaceElem::structural_field(index.to_string()));
-                    self.bind_for_pattern_fields(item, element_ty, &field_place, loop_scope, reads, out);
+                    self.bind_for_pattern_fields(item, element_ty, &field_place, loop_scope, out);
                 }
             }
             ast::Pattern::Literal(_) | ast::Pattern::Constructor(..) | ast::Pattern::Group(_) | ast::Pattern::Or(_) => {

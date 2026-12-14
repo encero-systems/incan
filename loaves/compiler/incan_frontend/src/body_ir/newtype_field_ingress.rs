@@ -32,9 +32,7 @@ impl BodyBuilder<'_, '_> {
         out: &mut Vec<bir::Statement>,
     ) -> Option<Result<(Vec<bir::Operand>, bir::ArgumentBinding), String>> {
         let plan = self.checked_field_ingress_plan(canonical?, planned, field_count)?;
-        let pending_start = self.pending_argument_reads.len();
         let result = self.lower_checked_field_arguments(plan, planned, field_count, scope, span, out);
-        self.pending_argument_reads.truncate(pending_start);
         Some(result)
     }
 
@@ -172,7 +170,6 @@ impl BodyBuilder<'_, '_> {
                     .into_iter()
                     .next()
                     .ok_or("missing supplied aggregate field operand")?;
-                self.retain_pending_operand_read(&operand);
                 values[*slot] = Some((operand, written_position));
             }
         }

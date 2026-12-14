@@ -16,6 +16,8 @@ pub enum ListMethodId {
     Remove,
     Count,
     Index,
+    /// Remove all elements from the receiver in place.
+    Clear,
 }
 
 pub type ListMethodInfo = LangItemInfo<ListMethodId>;
@@ -110,6 +112,14 @@ pub const LIST_METHODS: &[ListMethodInfo] = &[
         RFC::_009,
         Since(0, 1),
     ),
+    info(
+        ListMethodId::Clear,
+        super::CLEAR,
+        &[],
+        "Remove all elements from the list in place.",
+        RFC::_129,
+        Since(0, 6),
+    ),
 ];
 
 /// Resolve a list method spelling to its stable id.
@@ -140,6 +150,7 @@ pub const fn info_for(id: ListMethodId) -> &'static ListMethodInfo {
         ListMethodId::Remove => const { &LIST_METHODS[8] },
         ListMethodId::Count => const { &LIST_METHODS[9] },
         ListMethodId::Index => const { &LIST_METHODS[10] },
+        ListMethodId::Clear => const { &LIST_METHODS[11] },
     }
 }
 
@@ -169,7 +180,8 @@ pub const fn changes_receiver(id: ListMethodId) -> bool {
         | ListMethodId::Swap
         | ListMethodId::Reserve
         | ListMethodId::ReserveExact
-        | ListMethodId::Remove => true,
+        | ListMethodId::Remove
+        | ListMethodId::Clear => true,
         ListMethodId::Clone | ListMethodId::Contains | ListMethodId::Count | ListMethodId::Index => false,
     }
 }

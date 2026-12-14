@@ -16,9 +16,11 @@ pub def stage_source_record(
     mut source: PreparedBodyRecordSource,
     record: SourceProjectionRecord,
 ) -> Result[None, str]:
-    """Stage one source projection record and make the same bytes readable by prepared receipts."""
+    """Stage a source value once for every reader of those bytes in the prepared transaction."""
     key = encode_record_key(record.key)?
     value = record.encoded()?
+    if source.matches(key, value):
+        return Ok(None)
     stage_put(prepared, key, value)
     source.add(key, value)
     return Ok(None)

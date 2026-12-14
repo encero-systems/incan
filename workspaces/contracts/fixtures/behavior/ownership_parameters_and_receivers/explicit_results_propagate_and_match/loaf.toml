@@ -6,4 +6,4 @@ version = "0.1.0"
 main = "src/main.incn"
 
 [dependencies]
-drop_probe = { loaf = "drop_probe", path = "rust/drop_probe" }
+drop_probe = { loaf = "drop_probe", path = "../../../.shared/drop_probe" }

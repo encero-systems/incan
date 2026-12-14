@@ -79,7 +79,9 @@ pub def test_scoped_record_evidence() -> None:
 
 def fault_controls(scope: ReadScope, request: RecordRequest, found: SelectedFact) -> None:
     """Every fault poisons the scope; the earlier successful read cannot escape as an incomplete witness set."""
-    for fault in [ReadFault.UnfinishedSupplier, ReadFault.DamagedRecord, ReadFault.WitnessUnavailable]:
+    for fault in [
+        ReadFault.UnfinishedSupplier, ReadFault.DamagedRecord, ReadFault.UnreadableStore, ReadFault.WitnessUnavailable,
+    ]:
         mut reads = RecordReads.start(scope, preparation(), [request])
         reads.read(Source.returning(RecordRead.Found(found)), request)
         assert_fault(reads.read(Source.returning(RecordRead.Failed(fault)), request), fault)

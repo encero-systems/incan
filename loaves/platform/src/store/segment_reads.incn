@@ -1,0 +1,102 @@
+"""Share immutable segment mappings while requests and their value views use them."""
+
+from rust::std::sync import Arc, Weak
+from std.primitives.views import MappedFile, MappedView
+from crate.store.path import StoreIoError, StorePath
+
+const PRUNE_INTERVAL: int = 64
+
+
+pub model SegmentValue:
+    """A bounded value and the owner that lets other reads find its backing mapping."""
+
+    pub view: MappedView
+    owner: Arc[MappedFile]
+
+    @staticmethod
+    pub def anchored(view: MappedView, owner: Arc[MappedFile]) -> SegmentValue:
+        """Return a checked value with the same mapping owner the store looked up."""
+        return SegmentValue(view=view, owner=owner)
+
+    pub def len(self) -> int:
+        """Return the size of the value range."""
+        return self.view.len()
+
+    pub def mapping(self) -> Arc[MappedFile]:
+        """Share the backing handle with a reader that retains several frames."""
+        return self.owner.clone()
+
+
+class SegmentReads:
+    """Keep mappings for the active request and track outstanding views by weak reference."""
+
+    depth: int = 0
+    mappings: Dict[str, Arc[MappedFile]] = {}
+    available: Dict[str, Weak[MappedFile]] = {}
+    opened: int = 0
+
+    pub def begin(mut self) -> None:
+        """Extend the segment lifetime to the end of the outermost read scope."""
+        self.depth += 1
+
+    pub def end(mut self) -> None:
+        """Release the active request's mappings and discard dead weak entries."""
+        self.depth -= 1
+        if self.depth == 0:
+            self.mappings = {}
+            self.prune()
+
+    pub def find(mut self, key: str, offset: int, length: int) -> Option[Arc[MappedFile]]:
+        """Find the live mapping if its captured length covers the requested range."""
+        if let Some(prior) = self.available.get(key):
+            if let Some(mapped) = prior.upgrade():
+                if offset <= mapped.as_ref().len() and length <= mapped.as_ref().len() - offset:
+                    if self.depth > 0 and key not in self.mappings:
+                        self.mappings[key] = mapped.clone()
+                    return Some(mapped)
+        return None
+
+    pub def keep(mut self, key: str, mapped: Arc[MappedFile]) -> Arc[MappedFile]:
+        """Register a freshly opened extent, sharing any covering mapping already registered."""
+        if let Some(prior) = self.find(key, 0, mapped.as_ref().len()):
+            return prior
+        if self.depth > 0:
+            self.mappings[key] = mapped.clone()
+        self.available[key] = Arc.downgrade(mapped)
+        self.opened += 1
+        if self.opened >= PRUNE_INTERVAL:
+            self.prune()
+        return mapped
+
+    def prune(mut self) -> None:
+        """Keep weak entries only while a scope or a value still holds their mappings."""
+        mut live: Dict[str, Weak[MappedFile]] = {}
+        for key in self.available.keys():
+            prior = self.available[key]
+            if prior.strong_count() > 0usize:
+                live[key] = prior
+        self.available = live
+        self.opened = 0
+
+
+static segments: SegmentReads = SegmentReads()
+
+
+pub def begin_segment_reads() -> None:
+    """Keep the segments first opened or reused in this read scope."""
+    segments.begin()
+
+
+pub def end_segment_reads() -> None:
+    """Release the scope's ownership of its segments."""
+    segments.end()
+
+
+pub def open_segment(path: StorePath, offset: int, length: int) -> Result[Arc[MappedFile], StoreIoError]:
+    """Open or reuse the immutable backing for an indexed frame."""
+    key = f"{len(path.placement)}:{path.placement}{path.value}"
+    if let Some(mapped) = segments.find(key, offset, length):
+        return Ok(mapped)
+    # Open outside the shared registry. An expanded extent replaces the earlier mapping for later readers.
+    mapped = Arc.new(path.store_map_read()?)
+    return Ok(segments.keep(key, mapped))

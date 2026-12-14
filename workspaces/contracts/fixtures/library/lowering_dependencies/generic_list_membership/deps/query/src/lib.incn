@@ -1,0 +1,2 @@
+pub def has[T](key: T, values: list[T]) -> bool:
+    return key in values

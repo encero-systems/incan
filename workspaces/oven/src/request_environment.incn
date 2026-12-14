@@ -1,9 +1,35 @@
-"""Pass caller environment to Rust invocations for the lifetime of a settlement."""
+"""Select invocation environment for the lifetime of a settlement."""
 
-from rust::std::env import VarError, var as env_var, vars_os
+from rust::std::env import VarError, temp_dir, var as env_var, var_os, vars_os
 from rust::std::ffi import OsString
 from rust::std::os::unix::ffi import OsStringExt
 from rust::std::process import Command
+from std.fs import Path
+from compiler_environment_inputs import COMPILER_REQUEST_INPUTS, RUSTC_INPUTS
+
+# The request's scratch directory selection, separate from the resident's own storage.
+pub const STEP_SCRATCH: str = "OVEN_TEST_SCRATCH"
+pub const TEST_EXECUTION_ROOT: str = "OVEN_TEST_EXECUTION_ROOT"
+
+# Git's configuration selection belongs to the calling invocation.
+pub const GIT_CONFIG_INPUTS = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
+
+# The caller's executable search path, also observed by GCC when looking up its own helpers.
+const EXECUTABLE_SEARCH_PATH: str = "PATH"
+
+# Values Oven itself reads while settling an Incan request. Native Rust preparation additionally gets the byte
+# environment exchange because code and procedural macros can read arbitrary names.
+const OVEN_INPUTS = [
+    STEP_SCRATCH, TEST_EXECUTION_ROOT, "TMPDIR", "TMP", "TEMP", EXECUTABLE_SEARCH_PATH, "HOME",
+    "INCAN_JOBS", "INCAN_STDLIB",
+    "INCAN_TARGET", "INCAN_TOOLCHAIN_HOST",
+    "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
+    "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET",
+    "COMPILER_PATH", "LIBRARY_PATH", "GCC_EXEC_PREFIX", "CCC_OVERRIDE_OPTIONS",
+    "INCAN_C_ABI_CLANG", "INCAN_C_COMPILER", "INCAN_RUST_INCREMENTAL", "INCAN_RUST_SCHEDULER", "OVEN_BODY_REFUSALS",
+    "OVEN_ENGINE_BINARY", "INCAN_OVEN_LINK_OWNERS", "INCAN_OVEN_LINK_OWNER_SUBSTITUTE", "INCAN_VOCAB_POLICY",
+    "INCAN_HOME", "INCAN_BAKERY", "RUSTUP_HOME",
+]
 
 
 pub model EnvironmentEntry:
@@ -17,10 +43,17 @@ model RequestEnvironment:
     """The one request a settlement process is handling."""
 
     entries: Option[list[EnvironmentEntry]] = None
+    temp: str = ""
+    oven: str = ""
 
     def select(mut self, entries: Option[list[EnvironmentEntry]]) -> None:
         """Replace the transient environment at the request boundary."""
         self.entries = entries
+
+    def select_runtime(mut self, directory: str, oven: str) -> None:
+        """Use the caller's resolved temporary directory and issuing executable throughout its request."""
+        self.temp = directory
+        self.oven = oven
 
     pub def apply(self, mut command: BorrowedMut[Command]) -> None:
         """Start rustc with this invocation's environment, including values removed since settlement started."""
@@ -31,6 +64,18 @@ model RequestEnvironment:
             for index in range(len(entries) - 1, -1, -1):
                 entry = entries[index]
                 command.env(OsString.from_vec(entry.name), OsString.from_vec(entry.value))
+
+    def apply_search_path(self, mut command: BorrowedMut[Command]) -> None:
+        """Restore the selected executable search path, preserving unset and non-Unicode values."""
+        let context: Borrowed[Option[list[EnvironmentEntry]]] = self.entries
+        if let Some(entries) = context:
+            name = str(EXECUTABLE_SEARCH_PATH)
+            key = name.encode("utf-8")
+            for entry in entries:
+                if entry.name == key:
+                    command.env(name, OsString.from_vec(entry.value))
+                    return
+            command.env_remove(name)
 
     pub def value(self, name: str) -> Result[Option[str], str]:
         """Read one name from this invocation, distinguishing unset, empty and invalid Unicode."""
@@ -59,6 +104,41 @@ pub def caller_environment() -> list[EnvironmentEntry]:
     ]
 
 
+pub def oven_environment() -> list[EnvironmentEntry]:
+    """Capture the small Oven selection with Submit, without an extra exchange on an Incan-only edit."""
+    mut entries: list[EnvironmentEntry] = []
+    for names in [OVEN_INPUTS, RUSTC_INPUTS, COMPILER_REQUEST_INPUTS, GIT_CONFIG_INPUTS]:
+        for selected in names:
+            name = str(selected)
+            if let Some(value) = var_os(name):
+                entries.append(EnvironmentEntry(name=name.encode(), value=value.into_vec()))
+    return entries
+
+
+pub def caller_temp() -> Result[str, str]:
+    """Resolve relative temporary roots in the directory that selected them."""
+    directory = temp_dir().into_os_string().into_string().map_err((_) => "temporary directory is not Unicode")?
+    return Path(str(directory)).absolute().map((path) => path.0).map_err((error) => error.message())
+
+
+pub def temporary_root() -> Result[str, str]:
+    """Select the request's root in a settlement, or discover it in a foreground command."""
+    if REQUEST.temp != "":
+        return Ok(REQUEST.temp)
+    return caller_temp()
+
+
+pub def issuing_executable() -> str:
+    """The request's executable, or empty when no remote caller selected it."""
+    return REQUEST.oven
+
+
+pub def begin_request(entries: list[EnvironmentEntry], directory: str, oven: str) -> None:
+    """Make the caller's context available even when native Rust preparation needs no exchange."""
+    REQUEST.select(Some(entries))
+    REQUEST.select_runtime(directory, oven)
+
+
 pub def begin_environment(entries: Option[list[EnvironmentEntry]]) -> None:
     """Select the environment before capture and keep it through native preparation."""
     REQUEST.select(entries)
@@ -67,6 +147,7 @@ pub def begin_environment(entries: Option[list[EnvironmentEntry]]) -> None:
 pub def end_environment() -> None:
     """Release the caller's values before the settlement accepts another request."""
     REQUEST.select(None)
+    REQUEST.select_runtime("", "")
 
 
 pub def rust_environment(mut command: BorrowedMut[Command]) -> None:
@@ -74,6 +155,26 @@ pub def rust_environment(mut command: BorrowedMut[Command]) -> None:
     REQUEST.apply(command)
 
 
+pub def c_tool_search_path(mut command: BorrowedMut[Command]) -> None:
+    """Run a host C tool with the invocation's executable search path."""
+    REQUEST.apply_search_path(command)
+
+
 pub def environment_value(name: str) -> Result[Option[str], str]:
     """Read the caller's value, distinguishing unset, empty and invalid Unicode."""
     return REQUEST.value(name)
+
+
+pub def get_or(name: str, default: str) -> str:
+    """Read an optional text setting with the foreground command's default behavior."""
+    return environment_value(name).unwrap_or(None).unwrap_or(default)
+
+
+pub def seed_driver_selected() -> bool:
+    """
+    Whether a release still selects the driver its seed installed; the release names that seed's home while it does.
+
+    The 0.6.0-dev.14 seed's driver predates parts of what this Oven sends a driver, so the callers that ask keep the
+    form dev.14 reads while it is selected. From dev.16 on, once the dev.15 bundle is the seed, this question goes.
+    """
+    return get_or("SELFBUILD_SEED_DRIVER_HOME", "") != ""

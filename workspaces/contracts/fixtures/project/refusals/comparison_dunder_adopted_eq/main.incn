@@ -1,0 +1,24 @@
+# behavior: A method implementing the standard Eq trait still takes Self and returns bool (#1371)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Declared as `def __eq__(self, other: Str) -> Expression`
+#   Declare it as 'def __eq__(self, other: Self) -> bool'
+
+from std.derives.comparison import Eq
+
+
+model Expression:
+    text: str
+
+
+model Column with Eq:
+    name: str
+
+    def __eq__(self, other: str) -> Expression:
+        return Expression(text=f"{self.name} == {other}")
+
+
+def main() -> None:
+    pass

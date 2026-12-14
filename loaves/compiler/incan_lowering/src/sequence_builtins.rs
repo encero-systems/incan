@@ -20,6 +20,7 @@ use crate::computed_statics::has_native_static_cell;
 use crate::decls::{has_derive, static_slot};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::frame::{Builder, external_call, literal, place_type, read_place, temporary, value_type};
+use crate::layout_types::native_source_type;
 use crate::list_iteration::shared_sequence_receiver;
 use crate::list_methods::{argument_value, borrowed_list_argument, call_destination, shared_receiver_place};
 use crate::list_values::{list_borrow, value_operand};
@@ -75,6 +76,15 @@ pub fn source_operand_type(
         }
         SourceOperand::Constant(SourceConstant::Str(_)) => Ok(PlanType::String),
         SourceOperand::Constant(SourceConstant::FrozenStr(_)) => Ok(PlanType::FrozenStr),
+        SourceOperand::Constant(SourceConstant::FrozenAggregate(ty, _)) => native_source_type(
+            builder.constructors(),
+            builder.nominals(),
+            builder.enums(),
+            &builder.unions,
+            ty,
+            &builder.intrinsics,
+            &builder.file,
+        ),
         SourceOperand::Constant(_) => {
             let operand = value_operand(builder, value, span)?;
             value_type(builder, &operand)

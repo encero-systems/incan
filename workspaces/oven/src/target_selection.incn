@@ -12,7 +12,7 @@ from rust::std::env import current_exe
 from rust::std::env::consts import ARCH, OS
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Command
-from std.environ import get_or
+from request_environment import get_or
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.error_text import io_result

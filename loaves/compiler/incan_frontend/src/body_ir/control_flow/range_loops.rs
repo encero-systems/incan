@@ -2,8 +2,8 @@
 
 use super::{
     AbiV0RuntimeRequirement, BodyBuilder, BuiltinRangeBounds, HirSourceSpan, IncanPrimitiveType, IncanType,
-    RANGE_UNIT_STEP, RangeLoopSource, ast, bir, count_reads_in_stmts, fixed_elements, hir_span, index_read,
-    inline_range_parts, range_value_element_type, zero_based_unit_arguments,
+    RANGE_UNIT_STEP, RangeLoopSource, ast, bir, fixed_elements, hir_span, index_read, inline_range_parts,
+    range_value_element_type, zero_based_unit_arguments,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -502,14 +502,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) {
         let loop_scope = self.new_scope(Some(scope), span);
-        let reads = |name: &str| count_reads_in_stmts(name, &for_stmt.body);
-        let item = self.declare_for_item_local(
-            &for_stmt.pattern,
-            item_ty,
-            loop_scope,
-            hir_span(for_stmt.pattern.span),
-            &reads,
-        );
+        let item = self.declare_for_item_local(&for_stmt.pattern, item_ty, loop_scope, hir_span(for_stmt.pattern.span));
         self.lower_counting_iteration(
             source,
             item,
@@ -518,7 +511,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             span,
             out,
             |builder, loop_scope, stmts| {
-                builder.bind_for_pattern(&for_stmt.pattern, item_ty, item, loop_scope, &reads, stmts);
+                builder.bind_for_pattern(&for_stmt.pattern, item_ty, item, loop_scope, stmts);
                 builder.lower_block_into(&for_stmt.body, loop_scope, stmts);
                 builder.insert_scope_drops(stmts, loop_scope);
             },

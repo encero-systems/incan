@@ -1,0 +1,33 @@
+# behavior: A generic list probe gets its equality from the element type through generic callers (#4160)
+# expect-stdout:
+#   true
+
+from std.derives.comparison import Eq
+
+model Column with Eq:
+    name: str
+
+    def __eq__(self, other: Self) -> bool:
+        return self.name == other.name
+
+
+model Search[U]:
+    label: U
+
+    def excludes[T](self, key: T, values: list[T]) -> bool:
+        return key not in values
+
+
+def has[T](key: T, values: list[T]) -> bool:
+    return key in values
+
+
+def forward[T](key: T, values: list[T]) -> bool:
+    return has(key, values)
+
+
+def main() -> None:
+    status = Column(name="status")
+    println(forward(status, [Column(name="status")]))
+    assert Search(label="test").excludes(status, [Column(name="amount")])
+    assert has(1.0, [1.0])

@@ -1,0 +1,9 @@
+# behavior: An imported call cannot take the owner of the noncloneable field that another input lends (#4162)
+# expect-diagnostic: INCAN-T0123
+
+from rust::std::sync import Mutex
+from pub::provider import inspect
+
+def main() -> None:
+    owner: tuple[Mutex[int], int] = (Mutex.new(4), 7)
+    inspect(owner.0, owner)

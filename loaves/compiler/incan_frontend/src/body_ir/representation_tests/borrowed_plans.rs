@@ -209,16 +209,84 @@ async def observe(mut cart: Cart) -> int:
     Ok(())
 }
 
-/// A borrowed result reached from its source (`from values`, slice 09B) plans exactly as the native result without a
-/// `from` clause, in both spellings: the callee returns the reference and its caller reads through it.
+/// A chained assignment writes through the checked field projection for all writable local alias spellings.
+#[test]
+fn chained_assignment_uses_the_alias_field_place() -> Result<(), Box<dyn std::error::Error>> {
+    for annotation in ["", ": list[str]", ": BorrowedMut[list[str]]"] {
+        assert_chain_writes_alias_field(annotation)?;
+    }
+    Ok(())
+}
+
+/// Check the writable alias against the parameter's exact projected field in Body IR.
+fn assert_chain_writes_alias_field(annotation: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+class Cart:
+    pub items: list[str]
+
+def fresh() -> list[str]:
+    return ["pear"]
+
+def replace(mut cart: Cart) -> None:
+    mut items@annotation@ = cart.items
+    mut saved: Option[list[str]] = None
+    items = saved = fresh()
+"#;
+    let module = body_ir_module(&source.replace("@annotation@", annotation))?;
+    let body = module
+        .bodies
+        .iter()
+        .find(|body| body.name == "replace")
+        .ok_or("missing replacement body")?;
+    let root = body.params.first().ok_or("missing cart parameter")?.local;
+    let is_items = |place: &bir::Place| {
+        place.local_id() == Some(root)
+            && matches!(place.projection.as_slice(),
+                [bir::PlaceElem::Field { name, canonical: Some(_), .. }] if name == "items")
+    };
+    let borrowed_slot = body.block.stmts.iter().find_map(|statement| match &statement.kind {
+        bir::StatementKind::Assign {
+            place,
+            rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
+        } if read.fact == bir::OwnershipFact::MutBorrow && is_items(&read.place) => place.local_id(),
+        _ => None,
+    });
+    assert!(
+        body.block.stmts.iter().any(|statement| {
+            let bir::StatementKind::Assign { place, .. } = &statement.kind else {
+                return false;
+            };
+            is_items(place)
+                || (borrowed_slot.is_some()
+                    && place.local_id() == borrowed_slot
+                    && matches!(place.projection.as_slice(), [bir::PlaceElem::Deref]))
+        }),
+        "chain did not write the checked cart.items place: {:?}",
+        body.block
+    );
+    Ok(())
+}
+
+/// A borrowed result must declare its source. Its native callee returns a reference that its caller reads through.
 #[test]
 fn borrowed_results_reached_from_their_source_plan_as_native_results() -> Result<(), Box<dyn std::error::Error>> {
     let template = "def first(values: {borrow:list[int]}, position: int) -> {borrow:int}{source}:\n    item: {borrow:int} = values[position]\n    return item\n\ndef total(values: list[int]) -> int:\n    chosen = first(values, 0)\n    return chosen + 1\n";
-    let unsourced = planned(&spelled(template, NATIVE).replace("{source}", "            "))?;
-    for spelling in [NATIVE, EXPLICIT] {
-        let sourced = planned(&spelled(template, spelling).replace("{source}", " from values"))?;
-        assert_eq!(sourced, unsourced);
-    }
+    let written = spelled(template, EXPLICIT);
+    let Err(refusal) = body_ir_module(&written.replace("{source}", "")) else {
+        return Err("a borrowed return without a source was accepted".into());
+    };
+    assert!(refusal.to_string().contains("INCAN-T0124"), "{refusal}");
+    let plan = lowered(&written.replace("{source}", " from values"))?;
+    let first = plan
+        .functions
+        .iter()
+        .find(|frame| frame.name == "first")
+        .ok_or("missing view function")?;
+    use incan_lowering::PlanType;
+    assert_eq!(first.return_type, PlanType::ScalarRef(vec![PlanType::Int]));
+    let plans = rendered(&plan);
+    let caller = function(&plans, "total")?;
+    assert!(caller.contains("projection=Deref(Int)"), "{caller}");
     Ok(())
 }
 
@@ -641,5 +709,90 @@ def described(fields: list[Field], code: int) -> Result[int, int]:
         incan_mir_plan_native::product_nominals(function, &[], &[])
             .map_err(|error| format!("{}: {error}", function.name))?;
     }
+    Ok(())
+}
+
+/// A lent optional or result input lowers as a reference to its carrier. Once a `None` check narrows it, its payload
+/// is read through that reference, whether a call reads the narrowed value, a field of it, or an element of the list
+/// it holds. The program is the `dev7_nested_carrier_ownership` library case.
+#[test]
+fn narrowed_lent_carrier_inputs_read_their_payload_through_the_reference() -> Result<(), Box<dyn std::error::Error>> {
+    lowered(
+        r#"
+@derive(Clone)
+type Kind = newtype str
+type Choice = Kind | str
+
+model Holder:
+    value: Option[Choice]
+
+model Envelope:
+    holder: Holder
+
+def count(values: Option[List[str]]) -> int:
+    if values is not None:
+        return len(values)
+    return 0
+
+def describe(value: Option[Choice]) -> str:
+    if value is not None:
+        if isinstance(value, str):
+            return value.upper()
+        if isinstance(value, Kind):
+            return f"kind {value.0}"
+    return "missing"
+
+def nested(value: Option[Result[Option[str], str]]) -> str:
+    if value is not None:
+        match value:
+            Ok(inner) =>
+                if inner is not None:
+                    return inner
+                return "none"
+            Err(error) => return error
+    return "absent"
+
+def reversed(value: Option[Kind] | str) -> str:
+    if isinstance(value, str):
+        return value
+    return "optional"
+
+def first(values: Option[List[Result[Choice, str]]]) -> str:
+    if values is not None:
+        if len(values) != 1:
+            return "bad length"
+        match values[0]:
+            Ok(inner) => return describe(Some(inner))
+            Err(error) => return error
+    return "empty"
+
+def take(value: Option[Choice]) -> Option[Choice]:
+    return value
+
+def payload(value: Option[Choice]) -> Choice:
+    if value is not None:
+        return value
+    return "missing"
+
+def run() -> None:
+    mut values: List[Option[Choice]] = [Some(Kind("first")), Some("second"), None]
+    println(describe(values[0]))
+    println(describe(values.pop()))
+    values.append(Some("replaced"))
+    values[1] = Some("replaced")
+    mut holder = Holder(value=Some("field"))
+    println(describe(holder.value))
+    holder.value = None
+    println(nested(Some(Ok(Some("deep")))))
+    println(reversed("reverse"))
+    println(first(Some([Ok(Kind("listed"))])))
+    retained = take(holder.value)
+    println(describe(retained))
+    mut envelope = Envelope(holder=Holder(value=Some("nested")))
+    println(describe(envelope.holder.value))
+    envelope.holder.value = Some("replacement")
+    println(describe(Some(payload(Some(Kind("deep"))))))
+"#,
+    )?;
     Ok(())
 }

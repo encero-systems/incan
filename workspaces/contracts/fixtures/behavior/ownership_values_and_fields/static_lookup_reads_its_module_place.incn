@@ -1,0 +1,16 @@
+# behavior: A guarded module static is read as its checked storage during membership and lookup (#3531).
+# expect-stdout:
+#   row:2
+
+static COUNTS: dict[str, int] = {"row": 2}
+
+
+def describe(name: str) -> str:
+    alias = name
+    if alias in COUNTS:
+        return f"{name}:{COUNTS.get(alias, 0)}"
+    return "missing"
+
+
+def main() -> None:
+    println(describe("row"))

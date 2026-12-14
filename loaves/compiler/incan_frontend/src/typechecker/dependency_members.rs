@@ -540,7 +540,7 @@ impl TypeChecker {
         module: &ImportPath,
     ) -> Vec<Vec<String>> {
         let mut candidates = Vec::new();
-        if module.parent_levels == 0 && self.owns_standard_module(&module.segments) {
+        if Self::is_standard_path(module) && self.owns_standard_module(&module.segments) {
             candidates.push(canonicalize_source_module_segments(&module.segments[1..]));
         }
         for candidate in logical_source_import_candidates(base_module_path, module) {

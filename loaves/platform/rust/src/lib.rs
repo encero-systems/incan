@@ -19,7 +19,10 @@ use std::io;
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 
-pub use filesystem_status::{anonymous_input_clock, read_followed_status, volume_scratch};
+pub use filesystem_status::{anonymous_input_clock, read_followed_status, read_opened_status, volume_scratch};
+pub use process_boundary::{dial_nonblocking, peer_pid, process_stamp, spawn_unmasked, wait_socket, write_socket};
+
+mod process_boundary;
 
 #[cfg(target_os = "macos")]
 type MemoryReader = Option<
@@ -826,21 +829,43 @@ mod filesystem_status {
             _ => (),
         }
 
-        let info = fs::metadata(path)?;
+        Ok(metadata_status(fs::metadata(path)?))
+    }
+
+    /// Read the stamp and physical volume of the open handle whose bytes a caller will read.
+    pub fn read_opened_status(file: &fs::File) -> io::Result<Status> {
+        #[cfg(target_os = "macos")]
+        if let Ok(Some(status)) = darwin::opened_status(file) {
+            return Ok(status);
+        }
+
+        Ok(metadata_status(file.metadata()?))
+    }
+
+    /// Project standard Unix metadata. A Darwin stamp without its real filesystem ID cannot certify reuse.
+    fn metadata_status(info: fs::Metadata) -> Status {
         let stamp = (
             info.dev().cast_signed(),
             info.ino().cast_signed(),
-            info.size().cast_signed(),
+            info.len().cast_signed(),
             i64::from(info.mode()),
-            info.mtime() * NANOSECONDS + info.mtime_nsec(),
-            info.ctime() * NANOSECONDS + info.ctime_nsec(),
+            timestamp_ns(info.mtime(), info.mtime_nsec()),
+            timestamp_ns(info.ctime(), info.ctime_nsec()),
         );
         let volume = if cfg!(target_os = "macos") {
             "darwin/unverified"
         } else {
             ""
         };
-        Ok((stamp, volume.into()))
+        (stamp, volume.into())
+    }
+
+    /// Keep out-of-range times unusable as freshness evidence.
+    fn timestamp_ns(seconds: i64, nanos: i64) -> i64 {
+        seconds
+            .checked_mul(NANOSECONDS)
+            .and_then(|time| time.checked_add(nanos))
+            .unwrap_or(0)
     }
 
     /// Open an anonymous inode in a Linux directory without changing the directory's membership. Return the actual
@@ -857,8 +882,8 @@ mod filesystem_status {
                 .open(directory)
                 .ok()?;
             let info = file.metadata().ok()?;
-            let modified = info.mtime() * NANOSECONDS + info.mtime_nsec();
-            let changed = info.ctime() * NANOSECONDS + info.ctime_nsec();
+            let modified = timestamp_ns(info.mtime(), info.mtime_nsec());
+            let changed = timestamp_ns(info.ctime(), info.ctime_nsec());
             Some((info.dev().cast_signed(), modified.min(changed)))
         }
         #[cfg(not(target_os = "linux"))]
@@ -885,10 +910,12 @@ mod filesystem_status {
     mod darwin {
         //! Darwin's documented object attributes, boot snapshot flags, and Foundation scratch lookup.
 
-        use super::{NANOSECONDS, Status};
+        use super::{Status, timestamp_ns};
         use std::ffi::{CStr, CString};
         use std::fmt::Write as _;
+        use std::fs::File;
         use std::io;
+        use std::os::fd::AsRawFd;
         use std::sync::OnceLock;
 
         // sys/attr.h and getattrlist(2). The returned attribute set precedes the requested fields in wire order.
@@ -904,12 +931,28 @@ mod filesystem_status {
         type Fsid = [u8; 8];
         type Snapshot = (Fsid, String);
 
+        /// Select the same attributes through either a path or an already opened file.
+        enum AttributeSource<'a> {
+            Path(&'a CStr),
+            File(&'a File),
+        }
+
         /// Query the followed object and real FSID together, without a separate status call that could follow a
         /// replaced link.
         pub(super) fn status(path: &str) -> io::Result<Option<Status>> {
             let path = CString::new(path)?;
+            object_status(AttributeSource::Path(&path))
+        }
+
+        /// Query the opened object's stamp and real FSID together, without looking up its name again.
+        pub(super) fn opened_status(file: &File) -> io::Result<Option<Status>> {
+            object_status(AttributeSource::File(file))
+        }
+
+        /// Decode the same complete status for path and handle observations.
+        fn object_status(source: AttributeSource<'_>) -> io::Result<Option<Status>> {
             let data = attributes(
-                &path,
+                source,
                 [COMMON, 0, DIRECTORY_LENGTH, FILE_LENGTH, REAL_FSID],
                 EXTENDED_COMMON,
             )?;
@@ -934,8 +977,8 @@ mod filesystem_status {
                 i64_at(data, 68)?,
                 i64_at(data, 76)?,
                 i64::from(mode),
-                i64_at(data, 32)? * NANOSECONDS + i64_at(data, 40)?,
-                i64_at(data, 48)? * NANOSECONDS + i64_at(data, 56)?,
+                timestamp_ns(i64_at(data, 32)?, i64_at(data, 40)?),
+                timestamp_ns(i64_at(data, 48)?, i64_at(data, 56)?),
             );
             let volume = match boot_snapshot() {
                 Some((root_fsid, generation)) if *root_fsid == fsid => generation.clone(),
@@ -945,7 +988,11 @@ mod filesystem_status {
         }
 
         /// Write a fixed-size attribute buffer using the public Darwin description and retain the OS error on refusal.
-        fn attributes<const N: usize>(path: &CStr, fields: [u32; 5], options: u32) -> io::Result<[u8; N]> {
+        fn attributes<const N: usize>(
+            source: AttributeSource<'_>,
+            fields: [u32; 5],
+            options: u32,
+        ) -> io::Result<[u8; N]> {
             let mut list = libc::attrlist {
                 bitmapcount: 5,
                 reserved: 0,
@@ -956,15 +1003,15 @@ mod filesystem_status {
                 forkattr: fields[4],
             };
             let mut data = [0; N];
-            // SAFETY: path is terminated, the attrlist has the SDK layout and the kernel writes at most N bytes.
+            // SAFETY: the source holds a terminated path or a live file descriptor, the attrlist has the SDK layout,
+            // and the kernel writes at most N bytes.
             let result = unsafe {
-                libc::getattrlist(
-                    path.as_ptr(),
-                    (&raw mut list).cast(),
-                    data.as_mut_ptr().cast(),
-                    N,
-                    options,
-                )
+                let list = (&raw mut list).cast();
+                let buffer = data.as_mut_ptr().cast();
+                match source {
+                    AttributeSource::Path(path) => libc::getattrlist(path.as_ptr(), list, buffer, N, options),
+                    AttributeSource::File(file) => libc::fgetattrlist(file.as_raw_fd(), list, buffer, N, options),
+                }
             };
             if result != 0 {
                 return Err(io::Error::last_os_error());
@@ -994,7 +1041,7 @@ mod filesystem_status {
             if info.f_flags & REQUIRED_FLAGS != REQUIRED_FLAGS || info.f_fstypename[..5] != [97, 112, 102, 115, 0] {
                 return None;
             }
-            let uuid = attributes::<40>(c"/", [RETURNED, VOLUME_UUID, 0, 0, 0], 0).ok()?;
+            let uuid = attributes::<40>(AttributeSource::Path(c"/"), [RETURNED, VOLUME_UUID, 0, 0, 0], 0).ok()?;
             let bytes = &uuid[24..40];
             if u32_at::<0>(&uuid) != 40 || u32_at::<8>(&uuid) & 0x0004_0000 == 0 || bytes.iter().all(|&b| b == 0) {
                 return None;

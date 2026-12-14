@@ -350,22 +350,26 @@ fn has_native_comparison(
     operator: BinOp,
     span: &SourceSpan,
 ) -> Result<bool, String> {
-    if let SourceOperand::Place(_) = value
-        && let PlanType::Model(owner, _) = source_operand_type(builder, value, span)?
-    {
-        let count = if operator == BinOp::Eq || operator == BinOp::Ne {
-            1
-        } else {
-            5
-        };
-        let functions = builder
+    if !matches!(value, SourceOperand::Place(_)) {
+        return Ok(false);
+    }
+    let functions = match source_operand_type(builder, value, span)? {
+        PlanType::Model(owner, _) => builder
             .program
             .comparison_functions
             .get(table_position(owner))
-            .map_or(0, Vec::len);
-        return Ok(functions >= count);
-    }
-    Ok(false)
+            .map_or(0, Vec::len),
+        PlanType::Enum(owner, _) if matches!(operator, BinOp::Eq | BinOp::Ne) => {
+            return Ok(builder.program.enum_equality_bridges.contains(&owner));
+        }
+        _ => 0,
+    };
+    let count = if matches!(operator, BinOp::Eq | BinOp::Ne) {
+        1
+    } else {
+        5
+    };
+    Ok(functions >= count)
 }
 
 /// Compare two values of one numeric or boolean carrier, as a closed type-parameter instance reaches them.

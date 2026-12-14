@@ -58,10 +58,6 @@ pub fn generic_tuple_type(ty: &IncanType) -> Result<PlanType, String> {
 
 /// Admit the primitive and uninhabited elements of an annotation-shaped tuple.
 pub fn tuple_type(elements: &[IncanType]) -> Result<PlanType, String> {
-    // Legacy emits a singleton literal as a parenthesized scalar; do not admit a different native layout.
-    if elements.len() == 1 {
-        return Err("a one-element tuple cannot be represented as a scalar".into());
-    }
     let mut types = Vec::with_capacity(elements.len());
     for element in elements {
         let refused = || format!("unsupported Body IR tuple element type {}", type_name(element));

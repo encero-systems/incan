@@ -103,7 +103,7 @@ pub struct FunctionSlot {
 }
 
 impl FunctionSlot {
-    /// Mark a checked function whose product has no position-dependent nominal references.
+    /// Mark a checked function whose product has no enum positions to change during the carrier fold.
     pub(crate) fn keep_placement(&mut self) {
         self.placement_independent = true;
     }
@@ -139,7 +139,7 @@ impl Deref for FunctionSlot {
 
 impl PartialEq for FunctionSlot {
     fn eq(&self, other: &Self) -> bool {
-        self.function == other.function
+        Arc::ptr_eq(&self.function, &other.function) || self.function == other.function
     }
 }
 

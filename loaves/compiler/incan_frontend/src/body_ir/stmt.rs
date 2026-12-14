@@ -5,8 +5,8 @@ use super::refusals::{
 };
 use super::{
     AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, CompilerNodeId, HashMap, HirSourceSpan, IncanPrimitiveType,
-    IncanType, ReadCountdown, ResolvedOperatorKind, SemanticSourceTargetKind, ast, bir, conditional_inputs,
-    count_reads_in_expr, hir_span, runtime_nominals, rust_values,
+    IncanType, ResolvedOperatorKind, SemanticSourceTargetKind, ast, bir, conditional_inputs, hir_span,
+    runtime_nominals, rust_values,
 };
 
 mod assignments;
@@ -58,29 +58,4 @@ fn same_container_kind(left: &IncanType, right: &IncanType) -> bool {
         }
         _ => false,
     }
-}
-
-/// Whether a block can leave the loop that encloses it before its last statement: a `break` or `continue` that no loop
-/// nested in the block owns. A statement whose nested bodies this does not inspect counts as leaving, so a read is
-/// only transferred on a path that is proved to return.
-fn may_leave_enclosing_loop(stmts: &[ast::Spanned<ast::Statement>]) -> bool {
-    stmts.iter().any(|stmt| match &stmt.node {
-        ast::Statement::Break(_) | ast::Statement::Continue => true,
-        ast::Statement::If(branch) => {
-            may_leave_enclosing_loop(&branch.then_body)
-                || branch
-                    .elif_branches
-                    .iter()
-                    .any(|(_, body)| may_leave_enclosing_loop(body))
-                || branch.else_body.as_deref().is_some_and(may_leave_enclosing_loop)
-        }
-        // A nested loop owns its own `break` and `continue`.
-        ast::Statement::Loop(_) | ast::Statement::While(_) | ast::Statement::For(_) => false,
-        ast::Statement::Expr(expr) => matches!(expr.node, ast::Expr::Match(..)),
-        ast::Statement::Unsafe(_)
-        | ast::Statement::Surface(_)
-        | ast::Statement::VocabBlock(_)
-        | ast::Statement::VocabExpressionItem(_) => true,
-        _ => false,
-    })
 }

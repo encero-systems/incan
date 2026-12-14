@@ -28,7 +28,7 @@ Incan 0.6 removes generated Rust crates and Cargo artifact coordinates. The libr
 
 Standard packages are ordinary Loaves exposed through the dedicated virtual `std` namespace. That namespace is the distinction in how consumers address them; it does not grant a different artifact contract or compiler consumption path.
 
-A Loaf publishes checked declarations, caller-instantiable bodies, compiled code and its native dependency closure together. It may publish inspection facts on explicit request. All consumers use canonical declaration identities from one index; standard packages take the same route as ordinary dependencies.
+A Loaf publishes checked declarations, every checked callable body, compiled code and its native dependency closure together. It may publish inspection facts on explicit request. All consumers use canonical declaration identities from one index; standard packages take the same route as ordinary dependencies.
 
 A checked source interface may supply declarations and governed bodies before native compilation, but grants no compiled callable or native layout. A release toolchain requires complete compiled Loaves.
 

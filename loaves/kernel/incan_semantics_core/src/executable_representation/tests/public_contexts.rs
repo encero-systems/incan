@@ -101,65 +101,18 @@ fn result_type_identities_are_rebased_and_private_identity_payloads_are_not_publ
     Ok(())
 }
 
-/// The frame's own layout is pinned, because a second reader parses it by hand.
-///
-/// `SurfaceReader` reads the frame from a slice with postcard; the compiler's streaming reader cannot, and
-/// reimplements postcard's varint framing to find where the version ends before it seeks. Nothing else
-/// connects those two implementations, so this asserts the shape both rely on: a postcard `u32` version whose
-/// encoding uses the 0x80 continuation bit, then an 8-byte little-endian index length, then the index, then
-/// the payload. If postcard ever changes its integer encoding, this test fails here rather than on a real
-/// artifact in the one reader that has no test of its own.
+/// The file reader and the in-memory reader stop at the same Crumb index and expose the same declarations.
 #[test]
-fn the_frame_layout_the_streaming_reader_reimplements_is_pinned() -> Result<(), Box<dyn std::error::Error>> {
+fn the_streaming_and_borrowed_readers_share_the_crumb_index() -> Result<(), Box<dyn std::error::Error>> {
     let module = module(vec![body("exported", 1)]);
     let bytes = publish(&module, &BTreeSet::from([identity("exported", 1)]))?;
-
-    // The hand-rolled reader consumes version bytes while the continuation bit is set, at most five.
-    let version_length = bytes
-        .iter()
-        .take(5)
-        .position(|byte| byte & 128 == 0)
-        .ok_or("version prefix is not postcard varint framed")?
-        + 1;
-    let (decoded_version, remainder) = postcard::take_from_bytes::<u32>(&bytes)?;
-    assert_eq!(
-        decoded_version,
-        super::EXECUTABLE_REPRESENTATION_VERSION,
-        "the frame must open with the representation version"
-    );
-    assert_eq!(
-        bytes.len() - remainder.len(),
-        version_length,
-        "the hand-rolled varint scan and postcard must agree on where the version ends"
-    );
-
-    // Then eight little-endian bytes of index length, and the index must land inside the file.
-    let length_bytes: [u8; 8] = remainder.get(..8).ok_or("missing index length")?.try_into()?;
-    let index_length = u64::from_le_bytes(length_bytes);
-    assert!(index_length > 0, "a published surface carries an index");
-    assert!(
-        index_length <= super::MAX_SURFACE_INDEX_BYTES,
-        "a published index must fall inside the bound both readers enforce"
-    );
-    let payload_offset = u64::try_from(version_length)? + 8 + index_length;
-    assert!(
-        payload_offset <= u64::try_from(bytes.len())?,
-        "the streaming reader seeks to this offset; it must be inside the file"
-    );
-
-    // And both readers must agree on what the index says.
+    assert!(bytes.starts_with(b"CRMB"));
     let reader = SurfaceReader::open(&bytes)?;
-    let decoded = super::SurfaceIndex::decode(
-        remainder
-            .get(8..usize::try_from(8 + index_length)?)
-            .ok_or("index truncated")?,
-        u64::try_from(bytes.len())? - payload_offset,
-    )?;
-    assert_eq!(
-        decoded.declarations.len(),
-        reader.index().declarations.len(),
-        "parsing the frame by offset and through the reader must yield the same index"
-    );
+    let mut stream = std::io::Cursor::new(bytes.as_slice());
+    let (decoded, payload_offset) = super::super::read_surface_index(&mut stream, u64::try_from(bytes.len())?)?;
+    assert_eq!(stream.position(), payload_offset);
+    assert_eq!(&bytes[usize::try_from(payload_offset)?..], reader.payload());
+    assert_eq!(decoded.declarations, reader.index().declarations);
     Ok(())
 }
 

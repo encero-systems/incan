@@ -207,7 +207,7 @@ def verify_candidate_wave_control(
         roster = read(admitted)?.split("\n")
         assert len([name for name in declaration if name in roster]) == 0, "a refused wave gained an admission"
 
-    mut compile_order = declaration
+    mut compile_order = declaration.clone()
     if opening == 2:
         compile_order = ["data", "codecs", "compression"]
     compiles = [f"candidate-std-{package}-release" for package in compile_order]

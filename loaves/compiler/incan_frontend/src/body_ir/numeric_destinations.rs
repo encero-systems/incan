@@ -205,7 +205,7 @@ impl BodyBuilder<'_, '_> {
 
     /// Whether two types name one source nominal with the same arguments, when one is spelled by its source name and
     /// the other by the carrier key that native storage froze for the declaration.
-    fn same_nominal_carrier(&self, left: &IncanType, right: &IncanType) -> bool {
+    pub(super) fn same_nominal_carrier(&self, left: &IncanType, right: &IncanType) -> bool {
         let carrier = |name: &str| {
             self.type_info
                 .declarations

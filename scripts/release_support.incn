@@ -18,12 +18,12 @@ from std.hash import file_digest
 from std.json import JsonValue
 from std.regex import Regex
 from pub::incan_platform.probes import ProcessResource, process_table
-from pub::incan_platform.directory_retention import portable_tree_digest
+from pub::incan_platform.directory_retention import portable_tree_digest, remove_retained_tree
 from pub::incan_platform.toolchain_location import selected_generation
 from check_support import compile_pattern, io_result, json_result, make_directory, read, write
 from proc_identities import linux_identity_rows
 
-pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.14"
+pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.15"
 pub const TOOLCHAIN_DIRECTORY: str = "toolchains/" + TOOLCHAIN_VERSION
 pub const FAMILIES: FrozenList[str] = [
     "behavior",
@@ -73,8 +73,8 @@ pub model ReleaseOptions:
     """
     Caller-selected release source, output, retention, fixed-point proof, worker count, and per-command timeout.
 
-    `seed_source` names the commit the seed's installed native generation was built from; empty means the qualified
-    source still carries those sources unchanged. `seed_bridge` optionally names one direct child of the qualified
+    `seed_source` names the commit the seed's installed native generation was built from. Source builds resolve it
+    against the release commit's build-toolchain pin. `seed_bridge` optionally names one direct child of the qualified
     source used only while that seed builds release tools. `stamp_signer` selects the release workflow's first
     invocation, which stamps the signer into the shipped `incan`, packs, and leaves installed verification to the
     second; `verified_bundle` selects that second invocation, on the bundle the workflow signed in between. With
@@ -592,7 +592,7 @@ pub def same_bytes(left: Path, right: Path) -> Result[bool, str]:
 
 
 pub def verification_program(source: Path) -> Result[Path, str]:
-    """Select the installed verifier from the detached verification source so its binary resolves that checkout."""
+    """Select the verifier script from the detached checkout that the release gives it as a working directory."""
     program = source.joinpath("scripts/verify_installation.incn")
     if not program.is_file():
         return Err(f"verification source has no installed verifier: {program.0}")
@@ -623,13 +623,13 @@ def directory_bytes(directory: Path) -> Result[int, str]:
 
 
 pub def reclaim_paths(paths: list[Path]) -> Result[int, str]:
-    """Remove only caller-selected release scratch roots and return their measured logical bytes."""
+    """Reclaim selected release scratch, including sealed directories, and report its measured logical bytes."""
     mut reclaimed = 0
     for path in paths:
         if not path.exists() and not path.is_symlink():
             continue
         reclaimed += tree_bytes(path)?
-        path.remove_tree().map_err((error) => f"cannot remove release scratch {path.0}: {error.message()}")?
+        remove_retained_tree(path.0).map_err((error) => f"cannot remove release scratch {path.0}: {error}")?
     return Ok(reclaimed)
 
 

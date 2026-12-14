@@ -1,0 +1,18 @@
+# behavior: an inherited method can use a provider's checked nominal metadata and dispatch on the consumer's receiver
+# expect-stdout:
+#   Label: 7
+#   Label: 8
+
+from pub::labels import Parent
+
+
+class Child extends Parent:
+    pub extra: int
+
+    pub def score(self) -> int:
+        return self.value + self.extra
+
+
+def main() -> None:
+    println(Parent(value=7).describe())
+    println(Child(value=7, extra=1).describe())

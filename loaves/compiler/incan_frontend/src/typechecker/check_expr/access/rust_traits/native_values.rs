@@ -69,6 +69,7 @@ impl TypeChecker {
 
     /// Preserve native result provenance through a new local or alias without changing its source type or storage.
     pub(in crate::typechecker) fn retain_rust_value_binding(&mut self, name: &str, expression: &Spanned<Expr>) {
+        self.retain_native_trait_regions(name, expression);
         let path = self.rust_value_item_path(expression);
         let native = self.rust_native_value_type(expression);
         let Some(symbol) = self.symbols.lookup(name) else {
@@ -286,6 +287,12 @@ impl TypeChecker {
         implementation: &RustImplementedTrait,
         owner: &ResolvedType,
     ) -> Option<HashMap<String, ResolvedType>> {
+        if !implementation.const_params.is_empty()
+            && let ResolvedType::RustPath(actual) = owner
+            && actual.starts_with('[')
+        {
+            return self.rust_impl_array_self_bindings(implementation, actual);
+        }
         let template = self.rust_inference_type(
             &self.native_rust_signature_type(&implementation.self_type, ""),
             &implementation.type_params,
@@ -300,6 +307,47 @@ impl TypeChecker {
         }
         self.rust_callable_impl_bindings(implementation, &mut bindings);
         Some(bindings)
+    }
+
+    /// Apply the call checker's fixed-array inference to an impl's recorded Self, then require exact closed Self.
+    fn rust_impl_array_self_bindings(
+        &self,
+        implementation: &RustImplementedTrait,
+        actual: &str,
+    ) -> Option<HashMap<String, ResolvedType>> {
+        let mut bindings = HashMap::new();
+        self.infer_rust_array_display_bindings(
+            &implementation.self_type,
+            actual,
+            "",
+            &implementation.type_params,
+            &implementation.const_params,
+            &mut bindings,
+        );
+        if implementation
+            .type_params
+            .iter()
+            .chain(&implementation.const_params)
+            .any(|parameter| {
+                bindings
+                    .get(parameter)
+                    .is_none_or(|value| *value == ResolvedType::Unknown)
+            })
+        {
+            return None;
+        }
+        let display = bindings
+            .iter()
+            .map(|(name, ty)| (name.as_str(), render_resolved_type_as_rust_arg(ty)))
+            .collect::<HashMap<_, _>>();
+        let closed = Self::substitute_rust_binders(
+            &implementation.self_type,
+            |name| display.get(name).map(String::as_str),
+            None,
+        );
+        let closed = self.native_rust_signature_type(&closed, "");
+        let actual = self.native_rust_signature_type(actual, "");
+        self.rust_trait_carriers_match(&closed, &actual).then_some(bindings)
     }
 
     /// Close an impl binder constrained by a retained native callable Output equality. Iterator adapters commonly
@@ -379,7 +427,7 @@ impl TypeChecker {
 
     /// Close omitted native owner defaults once, before matching either impl members or associated type templates.
     /// Native slices retain the signature parser's structural owner instead of acquiring nominal generic syntax.
-    pub(in crate::typechecker::check_expr::access) fn rust_closed_owner(
+    pub(in crate::typechecker) fn rust_closed_owner(
         &self,
         ty: &ResolvedType,
         info: &RustTypeInfo,

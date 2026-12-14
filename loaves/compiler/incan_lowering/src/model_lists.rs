@@ -40,12 +40,38 @@ pub fn structural_prefix(builder: &Builder, source: &SourcePlace) -> Result<Opti
         return Ok(None);
     };
     let root = &builder.locals[table_position(builder.plan_local(local))].ty;
-    let mut ty = match root {
+    let ty = match root {
         PlanType::Model(..) | PlanType::Enum(..) | PlanType::Tuple(_) => root.clone(),
         PlanType::TupleMutRef(elements) | PlanType::TupleRef(elements) => PlanType::Tuple(elements.clone()),
         PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => PlanType::Model(*owner, name.clone()),
         _ => return Ok(None),
     };
+    structural_steps(builder, source, root, ty).map(Some)
+}
+
+/// Count the leading payload and field steps of a place rooted at a lent optional or result input, before its first
+/// list index. The narrowed payload is read through the input's reference, as a lent model's fields are. A place
+/// rooted at anything else has no such prefix.
+pub fn lent_carrier_prefix(builder: &Builder, source: &SourcePlace) -> Result<Option<usize>, String> {
+    let Some(local) = source.local_id() else {
+        return Ok(None);
+    };
+    let root = &builder.locals[table_position(builder.plan_local(local))].ty;
+    let ty = match root {
+        PlanType::EnumRef(owner, name) | PlanType::EnumMutRef(owner, name) => PlanType::Enum(*owner, name.clone()),
+        _ => return Ok(None),
+    };
+    Ok(Some(structural_steps(builder, source, root, ty)?.0))
+}
+
+/// Walk a place's structural steps from its root's value type, up to the first list index or other non-structural
+/// step, reporting the count and whether the walk passed through a tuple.
+fn structural_steps(
+    builder: &Builder,
+    source: &SourcePlace,
+    root: &PlanType,
+    mut ty: PlanType,
+) -> Result<(usize, bool), String> {
     let mut through_tuple = false;
     let mut count = 0;
     for projection in &source.projection {
@@ -71,7 +97,7 @@ pub fn structural_prefix(builder: &Builder, source: &SourcePlace) -> Result<Opti
         ty = field_step_type(builder.tables(), &ty, projection)?;
         count += 1;
     }
-    Ok(Some((count, through_tuple)))
+    Ok((count, through_tuple))
 }
 
 /// Project the first `count` structural steps of a place without reading or copying anything.

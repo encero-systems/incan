@@ -22,8 +22,8 @@ pub fn parameter_local_index(body: &Body, index: usize) -> usize {
 
 /// Map checked receiver origins and retained types to native slots through borrowed declaration tables.
 ///
-/// A source enum's receiver is a shared reference; a `mut self` enum method would replace the value its caller
-/// holds, which no enum receiver frame retains, so it refuses. Unions resolve from retained intrinsic layouts.
+/// Source model and enum receivers borrow their retained layout with the exclusivity of the checked declaration.
+/// Unions resolve from retained intrinsic layouts.
 pub fn frame_type(
     constructors: &ConstructorIndex,
     nominals: &[NominalDeclaration],
@@ -45,13 +45,11 @@ pub fn frame_type(
                     }
                     return Ok(PlanType::ModelRef(*index, name.clone()));
                 }
-                PlanType::Enum(index, name) => {
+                PlanType::Enum(index, name) if *index < plan_index(enums.len()) => {
                     if mutable {
-                        return Err("unsupported Body IR mutable enum receiver".into());
+                        return Ok(PlanType::EnumMutRef(*index, name.clone()));
                     }
-                    if *index < plan_index(enums.len()) {
-                        return Ok(PlanType::EnumRef(*index, name.clone()));
-                    }
+                    return Ok(PlanType::EnumRef(*index, name.clone()));
                 }
                 _ => {}
             }

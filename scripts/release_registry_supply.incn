@@ -25,6 +25,14 @@ const GENERATION: str = "registry-release-supply"
 const REFRESH: str = "registry-pin-refresh"
 
 
+pub def clear_relink_registry_scratch(lane: Path) -> Result[None, str]:
+    """Clear the relink's transient index and publisher work, keeping the lane's authenticated source archives."""
+    scratch = lane.joinpath(GENERATION)
+    if not io_result(scratch.try_exists())? and not scratch.is_symlink():
+        return Ok(None)
+    return io_result(scratch.remove_tree())
+
+
 pub def complete_registry_supply(
     context: NativeContext, helper: Path, target: str, supply: PreparedRegistrySupply,
     staged_index: Option[RegistryIndex] = None,
@@ -130,7 +138,7 @@ pub def refresh_carriers(rows: list[JsonValue], profile: str) -> Result[list[str
         key = f"{loaf}@{version}"
         mut added = false
         for position in range(len(carriers)):
-            mut carrier = carriers[position]
+            mut carrier = carriers[position].clone()
             if key not in carrier or carrier[key] == request:
                 carrier[key] = request
                 carriers[position] = carrier
@@ -193,7 +201,7 @@ def resolve_and_publish(
     stage_missing_archives(context, index, locks, profiles)?
     rustc = command_text("rustup", ["run", "1.98.0", "rustc", "--version"])?.strip()
     mut producers: list[RegistryProducerSelection] = []
-    mut modes = screen.entries
+    mut modes = screen.entries.clone()
     for profile in profiles:
         mut missing: Dict[str, RegistryLock] = {}
         for lock in locks:

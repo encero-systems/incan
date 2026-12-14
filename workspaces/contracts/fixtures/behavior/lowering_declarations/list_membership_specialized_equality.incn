@@ -1,0 +1,23 @@
+# behavior: Membership and count select the equality of each concrete model specialization (#4160)
+# expect-stdout:
+#   true
+#   true
+#   true
+#   2
+#   true
+#   1
+
+model Reading[T]:
+    value: T
+
+    def __eq__(self, other: Self) -> bool:
+        return true
+
+
+def main() -> None:
+    println(Reading(value=1) == Reading(value=2))
+    println(Reading(value=1) in [Reading(value=2)])
+    println(not (Reading(value=1) not in [Reading(value=2)]))
+    println([Reading(value=2), Reading(value=3)].count(Reading(value=1)))
+    println(Reading(value="probe") in [Reading(value="stored")])
+    println([Reading(value="stored")].count(Reading(value="probe")))

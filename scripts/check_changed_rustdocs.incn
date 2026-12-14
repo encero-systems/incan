@@ -220,7 +220,7 @@ def excluded_lines(lines: list[str]) -> list[int]:
                 header = ""
             elif stripped.endswith(";"):
                 header = ""
-        mut in_quote = quoted
+        mut in_quote = quoted.clone()
         if not quoted and "quote!" in line and "{" in line:
             tail = "quote!".join(line.split("quote!")[1:])
             quote_depth = occurrences(tail, "{") - occurrences(tail, "}")

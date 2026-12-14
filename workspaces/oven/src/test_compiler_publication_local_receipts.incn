@@ -31,7 +31,7 @@ pub def test_publication_local_receipt_keeps_semantic_demands_and_reads_one_fram
     rank = ProducerRank(namespace=0, stage=ProducerStage.CheckBody, dependency=0)
     published = publish_evaluation(seeded, "local-publication", rank, b"selected local product", receipt)?
     graph = published.snapshot
-    mut missing_key = key
+    mut missing_key = key.clone()
     missing_key.identity = "function:main::missing"
     active = EditCutoff(active=true)
 
@@ -74,7 +74,7 @@ pub def test_publication_local_receipt_keeps_semantic_demands_and_reads_one_fram
     assert changed_receipts.for_lowering(changed, key, EditCutoff())? is None
     assert local_receipts.for_lowering(changed, key, EditCutoff())? is None
 
-    mut new_key = key
+    mut new_key = key.clone()
     new_key.context = "v2"
     replacement = checked_receipt(changed, new_key, dependency)?
     updated = publish_evaluation(changed, "local-publication", rank, b"new local product", replacement)?

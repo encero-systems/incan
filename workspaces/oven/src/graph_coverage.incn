@@ -90,7 +90,7 @@ def represented_files(
     root: Path, records: list[JsonValue], measured: Dict[str, CoverageCounts],
 ) -> Dict[str, JsonValue]:
     """Keep selected file records inside the anchor and mark multiply represented paths ambiguous."""
-    mut prefix = root.0
+    mut prefix = root.0.clone()
     if not prefix.endswith("/"):
         prefix += "/"
     mut files: Dict[str, JsonValue] = {}

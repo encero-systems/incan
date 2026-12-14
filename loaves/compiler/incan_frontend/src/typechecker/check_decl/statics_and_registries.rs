@@ -64,9 +64,10 @@ impl TypeChecker {
         }
     }
 
-    /// Validate a module static and retain its declared function signature for storage lowering.
+    /// Validate a module static's shared storage type and initializer before retaining its storage signature.
     pub(super) fn check_static(&mut self, static_decl: &StaticDecl, span: Span) {
         let expected_ty = self.resolve_type_checked(&static_decl.ty);
+        self.check_shared_static_type(&expected_ty, static_decl.ty.span);
         let previous_registry_entry_context = self.checking_registry_entry_static_initializer;
         self.checking_registry_entry_static_initializer = Self::registry_entry_type_arguments(&expected_ty).is_some()
             && matches!(&static_decl.value.node, Expr::MethodCall(_, method, _, _) if method == "entry");

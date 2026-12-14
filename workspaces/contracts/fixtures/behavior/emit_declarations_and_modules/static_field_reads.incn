@@ -35,7 +35,7 @@ def read_outcome(value: Result[int, str]) -> bool:
 def main() -> None:
     """Read the statics through value, pattern, comparison and formatting operations."""
     println(handle() is None)
-    mut local_items = STATE.items
+    mut local_items = STATE.items.clone()
     local_items.append(3)
     println(len(local_items), len(STATE.items))
 
@@ -50,7 +50,7 @@ def main() -> None:
             println("empty")
     println(f"{STATE.names}")
 
-    if let Ok(number) = alias.outcome:
+    if let Ok(number) = STATE.outcome:
         println(number)
     match STATE.record:
         case (Some(number), _):

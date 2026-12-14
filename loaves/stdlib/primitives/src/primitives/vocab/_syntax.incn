@@ -30,6 +30,10 @@ pub model IncanExpr:
         """Construct a call inheriting the callee's source location."""
         return IncanExpr(span=callee.span, kind=IncanExprKind.Call([callee] + arguments))
 
+    pub def helper(declaration: bytes, span: Span) -> Self:
+        """Construct a reference to a callable in this vocabulary's checked package namespace."""
+        return IncanExpr(span=span, kind=IncanExprKind.Helper(declaration))
+
     pub def list(items: list[IncanExpr], span: Span) -> Self:
         """Construct a list with its enclosing original-source span, including for an empty list."""
         return IncanExpr(span=span, kind=IncanExprKind.List(items))
@@ -55,6 +59,7 @@ pub enum IncanExprKind:
     Unary(str, list[IncanExpr])
     Embedded(VocabFragment)
     Scoped(VocabScopedSurface)
+    Helper(bytes)
 
 
 @derive(RustSerialize, RustDeserialize)

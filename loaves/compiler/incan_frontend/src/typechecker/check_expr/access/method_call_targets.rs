@@ -523,6 +523,7 @@ impl TypeChecker {
         parameters: Option<Vec<CallableParam>>,
     ) -> Option<ResolvedType> {
         let base_is_type_name = self.is_enum_type_name_expr(call.base);
+        let errors_before = self.errors.len();
         if let ResolvedType::Named(enum_name) = base_ty
             && let Some(TypeInfo::Enum(info)) = self.lookup_semantic_type_info(enum_name)
             && let Some(value_enum) = info.value_enum.clone()
@@ -538,6 +539,17 @@ impl TypeChecker {
             })
         {
             self.record_compiler_generated_member_identity(enum_name, call.method, Some(call.base.span), call.span);
+            if base_is_type_name && self.errors.len() == errors_before {
+                let selected = self.type_info.resolved_identity(call.span).cloned();
+                let parameters = [CallableParam::named(
+                    "value",
+                    value_enum.value_type.resolved_type(),
+                    crate::ast::ParamKind::Normal,
+                )];
+                self.record_explicit_input_call(selected.as_ref(), &parameters, None, None, call.span);
+            } else if !base_is_type_name && call.args.is_empty() {
+                self.record_prospective_receiver_input_call(call.span, crate::ast::Receiver::Immutable);
+            }
             return Some(result);
         }
         let (enum_name, identity) = match base_ty {

@@ -1,0 +1,9 @@
+# behavior: a Rust result can use a public re-export from a crate only its consumer binds
+# expect-stdout:
+#   29
+
+from rust::digest_provider import invalid_length, error_number
+
+
+def main() -> None:
+    println(error_number(invalid_length()))

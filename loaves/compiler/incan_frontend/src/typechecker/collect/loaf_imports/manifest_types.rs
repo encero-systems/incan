@@ -433,6 +433,8 @@ impl TypeChecker {
             traits: export.traits.clone(),
             trait_adoptions: Self::trait_adoptions_from_manifest(&export.traits, &export.trait_adoptions),
             derives: export.derives.clone(),
+            rust_builtin_derives: export.rust_builtin_derives.clone(),
+            derive_list_complete: export.derive_list_complete,
             method_aliases: Self::method_aliases_from_manifest(&export.methods),
             methods: self.methods_from_manifest(&export.methods, Some(&export.name)),
             method_overloads: self.method_overloads_from_manifest(&export.methods, Some(&export.name)),

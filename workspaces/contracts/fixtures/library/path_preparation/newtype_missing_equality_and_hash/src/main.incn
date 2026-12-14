@@ -1,0 +1,25 @@
+# behavior: An imported newtype needs equality for comparisons and membership and Eq and Hash for keys (#4157)
+# expect-diagnostic: INCAN-T0001
+# expect-diagnostic: INCAN-T0114
+
+from pub::names import Name
+
+def same[T with Eq](left: T, right: T) -> bool:
+    """Compare values that provide equality."""
+    return left == right
+
+def unique[T](value: T) -> int:
+    """Count the distinct values in a one-element set."""
+    return len({value})
+
+def main() -> None:
+    """Require the same comparison and hashing capabilities for imported newtypes as for local newtypes."""
+    assert Name("a") == Name("a")
+    assert Name("a") != Name("b")
+    assert Name("a") in [Name("a")]
+    assert Name("a") not in [Name("b")]
+    elements = {Name("a")}
+    by_name = {Name("a"): 1}
+    assert len(elements) == len(by_name)
+    assert same(Name("a"), Name("a"))
+    assert unique(Name("a")) == 1

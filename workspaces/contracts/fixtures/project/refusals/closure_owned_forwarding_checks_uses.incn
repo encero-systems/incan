@@ -1,0 +1,20 @@
+# behavior: A deferred callable must transfer an owned native input at most once (#3962).
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   This storage may already have been moved on a path reaching this operation
+#   ownership transferred here
+
+from rust::std::sync import Mutex
+
+
+def consume_both(first: Owned[Mutex[int]], second: Owned[Mutex[int]]) -> None:
+    """Take ownership of two independent native inputs."""
+    pass
+
+
+def main() -> None:
+    """Try to transfer the same input twice."""
+    callback: (Owned[Mutex[int]]) -> None = (item) => consume_both(item, item)
+    callback(Mutex.new(7))

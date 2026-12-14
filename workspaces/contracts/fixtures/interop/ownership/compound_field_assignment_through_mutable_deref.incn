@@ -1,0 +1,16 @@
+# behavior: compound field assignment uses one mutable receiver on the read and write through RefMut (#4261).
+# expect-stdout:
+#   1
+
+from rust::std::cell import RefCell
+from rust::std::ops import DerefMut
+
+model Counter:
+    value: int = 0
+
+
+def main() -> None:
+    counter = RefCell.new(Counter())
+    mut guard = counter.borrow_mut()
+    guard.deref_mut().value += 1
+    println(guard.deref_mut().value)

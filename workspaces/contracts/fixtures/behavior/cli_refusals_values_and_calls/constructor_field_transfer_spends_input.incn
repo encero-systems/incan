@@ -1,0 +1,10 @@
+# behavior: An input moved into a field cannot be used again (#4199)
+# expect-diagnostic: INCAN-T0126
+
+model Tag:
+    pub name: str
+
+def make(name: Owned[str]) -> Owned[Tag]:
+    tag = Tag(name=name)
+    println(name)
+    return tag

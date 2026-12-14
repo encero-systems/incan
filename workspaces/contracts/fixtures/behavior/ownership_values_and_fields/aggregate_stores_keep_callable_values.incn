@@ -1,0 +1,20 @@
+# behavior: A list of tuples retains the checked callable stored alongside its label (#3531).
+# expect-stdout:
+#   row:8
+
+
+def store(callback: (int) -> int) -> list[tuple[str, (int) -> int]]:
+    rows = [("row", callback)]
+    alias = rows
+    return alias
+
+
+def double(value: int) -> int:
+    return value * 2
+
+
+def main() -> None:
+    rows = store(double)
+    label = rows[0][0]
+    callback = rows[0][1]
+    println(f"{label}:{callback(4)}")

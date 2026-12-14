@@ -1,0 +1,18 @@
+# behavior: A native record fills its checked fields while evaluating arguments in written order
+# expect-stdout:
+#   1 4
+#   [4, 1]
+
+from rust::std::ops import Range
+
+def record(mut calls: list[int], value: int) -> int:
+    calls.append(value)
+    return value
+
+def main() -> None:
+    mut calls: list[int] = []
+    start = 1
+    first = start
+    bounds = Range(end=record(calls, 4), start=record(calls, first))
+    println(f"{bounds.start} {bounds.end}")
+    println(calls)

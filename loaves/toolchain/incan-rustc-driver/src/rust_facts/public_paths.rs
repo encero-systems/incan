@@ -1,14 +1,9 @@
-//! Public paths for the nominals of crates a facts session reaches only through another crate.
-//!
-//! rustc shows an item of a crate the stub links directly by its visible path, and an item of an indirect crate through
-//! a direct crate's re-export when there is one; otherwise by its definition path (`levels::private::Level`), which no
-//! source can name. The checker compares Rust types by path, so one item needs one spelling in every session: such an
-//! item is shown by the shortest public path its own crate's module tree gives it. The standard crates keep rustc's
-//! spelling, which the checker already reads.
+//! Keep the defining spelling in published signatures and record the public paths a dependent can bind.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
+use incan_frontend::rust_abi_cache::{RustPublicRoot, RustTypeIdentity, RustTypeNames, select_rust_type};
 use rustc_data_structures::unord::UnordSet;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId, DefPathHash, StableCrateId};
@@ -18,6 +13,92 @@ thread_local! {
     /// Public paths by stable definition identity, filled one crate at a time. Stable identities stay valid across
     /// the facts sessions of one process.
     static PUBLIC_PATHS: RefCell<PublicPaths> = RefCell::new(PublicPaths::default());
+    static LOCAL_EXPORT_PATHS: RefCell<Option<LocalPaths>> = const { RefCell::new(None) };
+}
+
+#[derive(Default)]
+struct LocalPaths {
+    local: HashMap<DefId, String>,
+    definitions: BTreeMap<String, RustTypeIdentity>,
+    ambiguous: HashSet<String>,
+    duplicate_crate_names: HashSet<u64>,
+    distinct: BTreeMap<RustTypeIdentity, String>,
+}
+
+/// Scope the producer's public re-exports to its extraction. Session-local definition IDs cannot escape this pass.
+pub(super) struct LocalExportPaths(Option<LocalPaths>);
+
+impl LocalExportPaths {
+    /// Name a published nominal by the shortest public lookup this record set can answer.
+    pub(super) fn enter(tcx: TyCtxt<'_>, entries: &[(String, DefId)]) -> Self {
+        let mut paths = LocalPaths::default();
+        for (path, def) in entries {
+            let def = *def;
+            if !def.is_local() || !nominal_kind(tcx.def_kind(def)) || super::resolve(tcx, path, false) != Some(def) {
+                continue;
+            }
+            let selected = paths.local.entry(def).or_insert_with(|| path.clone());
+            if (path.len(), path.as_str()) < (selected.len(), selected.as_str()) {
+                selected.clone_from(path);
+            }
+        }
+        Self(LOCAL_EXPORT_PATHS.with(|current| current.replace(Some(paths))))
+    }
+
+    /// Retain defining spellings. A bounded consumer request also knows when the same crate name identifies
+    /// multiple compiled crates, so an already valid public spelling can keep their metadata distinct.
+    pub(super) fn bounded(consumer: Option<TyCtxt<'_>>) -> Self {
+        let mut paths = LocalPaths::default();
+        if let Some(tcx) = consumer {
+            let mut names = HashMap::new();
+            for &krate in tcx.crates(()) {
+                let id = tcx.stable_crate_id(krate).as_u64();
+                if let Some(other) = names.insert(tcx.crate_name(krate), id) {
+                    paths.duplicate_crate_names.extend([other, id]);
+                }
+            }
+        }
+        Self(LOCAL_EXPORT_PATHS.with(|current| current.replace(Some(paths))))
+    }
+
+    /// Resolve types from coexisting versions against the same witnessed bindings as other consumer projections.
+    /// Keep a distinct spelling in the bounded facts before textual types from the two versions can collide.
+    pub(super) fn distinguish_crate_versions<'a>(&self, roots: impl Iterator<Item = (&'a str, &'a RustPublicRoot)>) {
+        LOCAL_EXPORT_PATHS.with_borrow_mut(|current| {
+            let Some(paths) = current.as_mut().filter(|paths| !paths.duplicate_crate_names.is_empty()) else {
+                return;
+            };
+            let roots = roots.collect::<Vec<_>>();
+            let identities = roots
+                .iter()
+                .flat_map(|(_, root)| root.paths.keys().copied())
+                .filter(|identity| paths.duplicate_crate_names.contains(&identity.crate_id))
+                .collect::<std::collections::BTreeSet<_>>();
+            for identity in identities {
+                if let Some(selected) = select_rust_type("", identity, roots.iter().copied()) {
+                    paths.distinct.insert(identity, selected.into_owned());
+                }
+            }
+        });
+    }
+
+    /// Keep the recorded definitions independent of the public roots selected by this extraction.
+    pub(super) fn type_names(&self, roots: BTreeMap<String, RustPublicRoot>) -> RustTypeNames {
+        let definitions = LOCAL_EXPORT_PATHS.with_borrow_mut(|current| {
+            current
+                .as_mut()
+                .map(|paths| std::mem::take(&mut paths.definitions))
+                .unwrap_or_default()
+        });
+        RustTypeNames { definitions, roots }
+    }
+}
+
+impl Drop for LocalExportPaths {
+    /// Restore the previous naming scope before the observer leaves its rustc session.
+    fn drop(&mut self) {
+        LOCAL_EXPORT_PATHS.with(|current| current.replace(self.0.take()));
+    }
 }
 
 /// The crates already walked and the shortest public path found for each of their nominals.
@@ -28,68 +109,169 @@ struct PublicPaths {
 }
 
 impl PublicPaths {
-    /// Record each public type and trait of `krate` under its shortest public path, breadth first through the
-    /// crate's own public modules; re-exported modules of other crates are not entered.
+    /// Record each nominal owned by this crate under its shortest public path through the defining root.
     fn walk(&mut self, tcx: TyCtxt<'_>, krate: CrateNum) {
         if !self.walked.insert(tcx.stable_crate_id(krate)) {
             return;
         }
-        let root = krate.as_def_id();
-        let mut pending = VecDeque::from([(tcx.crate_name(krate).to_string(), root)]);
-        let mut entered = HashSet::from([root]);
-        while let Some((path, module)) = pending.pop_front() {
-            for child in tcx.module_children(module).iter() {
-                let Some(def) = child.res.opt_def_id() else {
-                    continue;
+        walk_public(tcx, tcx.crate_name(krate).to_string(), krate, false, |def, path| {
+            self.paths.insert(tcx.def_path_hash(def), path);
+        });
+    }
+}
+
+/// Walk public modules breadth-first through re-exports, visiting each module and type at most once per root.
+fn walk_public(
+    tcx: TyCtxt<'_>,
+    root: String,
+    krate: CrateNum,
+    follow_reexports: bool,
+    mut record: impl FnMut(DefId, String),
+) {
+    let root_def = krate.as_def_id();
+    let mut pending = VecDeque::from([(root, root_def)]);
+    let mut visited = HashSet::from([root_def]);
+    while let Some((path, module)) = pending.pop_front() {
+        let mut children = super::crate_discovery::module_children(tcx, module)
+            .iter()
+            .filter(|child| child.vis.is_public() && child.ident.name != rustc_span::kw::Underscore)
+            .filter_map(|child| Some((child.ident.name.as_str(), child.res.opt_def_id()?)))
+            .filter(|(_, def)| follow_reexports || def.krate == krate)
+            .collect::<Vec<_>>();
+        children.sort_unstable_by_key(|(name, _)| *name);
+        for (name, def) in children {
+            let kind = tcx.def_kind(def);
+            if (kind == DefKind::Mod || nominal_kind(kind)) && visited.insert(def) {
+                let path = if path.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{path}::{name}")
                 };
-                let name = child.ident.name;
-                if !child.vis.is_public() || def.krate != krate || name == rustc_span::kw::Underscore {
-                    continue;
-                }
-                let child_path = format!("{path}::{name}");
-                match tcx.def_kind(def) {
-                    DefKind::Mod if entered.insert(def) => pending.push_back((child_path, def)),
-                    DefKind::Struct
-                    | DefKind::Enum
-                    | DefKind::Union
-                    | DefKind::TyAlias
-                    | DefKind::Trait
-                    | DefKind::ForeignTy => {
-                        self.paths.entry(tcx.def_path_hash(def)).or_insert(child_path);
-                    }
-                    _ => {}
+                if kind == DefKind::Mod {
+                    pending.push_back((path, def));
+                } else {
+                    record(def, path);
                 }
             }
         }
     }
 }
 
-/// The public path of an indirect crate's type or trait, or `None` where rustc's own spelling already serves. rustc
-/// shows an indirect crate's item through a direct crate's re-export when one exists (`hmac::digest::OutputSizeUser`);
-/// that spelling resolves publicly and stays, so only a private definition path is replaced.
-pub(super) fn public_path(tcx: TyCtxt<'_>, def: DefId) -> Option<String> {
-    if def.is_local() || !indirect_crate(tcx, def.krate) {
-        return None;
+/// Publish public routes to foreign nominals using the same metadata walk for local and already compiled crates.
+pub(super) fn crate_public_root(tcx: TyCtxt<'_>, krate: CrateNum) -> RustPublicRoot {
+    let mut paths = BTreeMap::new();
+    walk_public(tcx, String::new(), krate, true, |def, path| {
+        paths.insert(type_identity(tcx, def), path);
+    });
+    // A function-only crate needs no native type identity in its name record. Keep the empty record stable
+    // across producer body edits so it carries the same declaration payload.
+    let crate_id = if paths.is_empty() {
+        0
+    } else {
+        tcx.stable_crate_id(krate).as_u64()
+    };
+    RustPublicRoot { crate_id, paths }
+}
+
+/// Obtain rustc's crate-qualified, span-free identity of one nominal from this compilation.
+pub(super) fn type_identity(tcx: TyCtxt<'_>, def: DefId) -> RustTypeIdentity {
+    let identity = tcx.def_path_hash(def);
+    RustTypeIdentity {
+        crate_id: identity.stable_crate_id().as_u64(),
+        local_id: identity.local_hash().as_u64(),
     }
-    let shown = ty::print::with_no_trimmed_paths!(tcx.def_path_str(def));
-    if super::resolve(tcx, &shown, false) == Some(def) {
-        return None;
-    }
-    PUBLIC_PATHS.with(|memo| {
-        let mut memo = memo.borrow_mut();
+}
+
+/// Read the defining crate's source-visible path without following its foreign exports.
+fn defining_path(tcx: TyCtxt<'_>, def: DefId) -> Option<String> {
+    PUBLIC_PATHS.with_borrow_mut(|memo| {
         memo.walk(tcx, def.krate);
         memo.paths.get(&tcx.def_path_hash(def)).cloned()
     })
 }
 
-/// A crate the stub does not name with `extern crate`, other than the standard crates.
-fn indirect_crate(tcx: TyCtxt<'_>, krate: CrateNum) -> bool {
-    if matches!(
-        tcx.crate_name(krate).as_str(),
-        "std" | "core" | "alloc" | "proc_macro" | "test"
-    ) {
-        return false;
+/// A kind that can occur as the owner of a type or trait path.
+fn nominal_kind(kind: DefKind) -> bool {
+    matches!(
+        kind,
+        DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::TyAlias | DefKind::Trait | DefKind::ForeignTy
+    )
+}
+
+/// Keep publication signatures in their defining namespace. Readers select public names using their own bindings.
+pub(super) fn public_path(tcx: TyCtxt<'_>, def: DefId) -> Option<String> {
+    let (publishing, published) = LOCAL_EXPORT_PATHS.with_borrow(|active| {
+        (
+            active.is_some(),
+            active.as_ref().and_then(|paths| {
+                paths
+                    .local
+                    .get(&def)
+                    .or_else(|| {
+                        paths
+                            .duplicate_crate_names
+                            .contains(&tcx.stable_crate_id(def.krate).as_u64())
+                            .then(|| type_identity(tcx, def))
+                            .and_then(|identity| paths.distinct.get(&identity))
+                    })
+                    .cloned()
+            }),
+        )
+    });
+    if let Some(path) = published {
+        note_definition(tcx, &path, def);
+        return Some(path);
     }
+    let owner = tcx.crate_name(def.krate);
+    if def.is_local() || matches!(owner.as_str(), "std" | "core" | "alloc" | "proc_macro" | "test") {
+        return None;
+    }
+    let shown = ty::print::with_no_trimmed_paths!(tcx.def_path_str(def));
+    if !publishing && (!indirect_crate(tcx, def.krate) || super::resolve(tcx, &shown, false) == Some(def)) {
+        return None;
+    }
+    let selected = if publishing
+        && shown.split("::").next() == Some(owner.as_str())
+        && super::resolve(tcx, &shown, false) == Some(def)
+    {
+        Some(shown)
+    } else {
+        defining_path(tcx, def)
+    };
+    if !publishing {
+        return selected;
+    }
+    let defining = selected
+        .unwrap_or_else(|| ty::print::with_no_visible_paths!(ty::print::with_no_trimmed_paths!(tcx.def_path_str(def))));
+    note_definition(tcx, &defining, def);
+    Some(defining)
+}
+
+/// Preserve exact crate identity for the consumer's path projection without changing a declaration's key.
+/// A spelling shared by two compiled crate versions grants no authority to select either definition.
+fn note_definition(tcx: TyCtxt<'_>, path: &str, def: DefId) {
+    if nominal_kind(tcx.def_kind(def)) {
+        LOCAL_EXPORT_PATHS.with_borrow_mut(|active| {
+            if let Some(paths) = active {
+                let identity = type_identity(tcx, def);
+                match paths.definitions.get(path) {
+                    Some(prior) if *prior != identity => {
+                        if let Some((path, _)) = paths.definitions.remove_entry(path) {
+                            paths.ambiguous.insert(path);
+                        }
+                    }
+                    None if !paths.ambiguous.contains(path) => {
+                        paths.definitions.insert(path.to_owned(), identity);
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+}
+
+/// A crate the bounded reader's stub did not import with `extern crate`.
+fn indirect_crate(tcx: TyCtxt<'_>, krate: CrateNum) -> bool {
     let direct: UnordSet<CrateNum> = tcx
         .resolutions(())
         .extern_crate_map

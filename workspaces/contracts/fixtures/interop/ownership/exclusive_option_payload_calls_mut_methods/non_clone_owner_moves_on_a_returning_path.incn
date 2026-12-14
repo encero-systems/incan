@@ -68,11 +68,10 @@ pub def main() -> None:
         Err(error) => println(f"{error}")
     match UnixStream.pair():
         Ok(pair) =>
-            left, right = pair
+            mut left, reader = pair
             match written(left, b"hi"):
                 Ok(_writer) => println("written")
                 Err(error) => println(error)
-            mut reader = right
             mut got = b"xx"
             match reader.read_exact(got):
                 Ok(_) => println(got == b"hi")

@@ -1,0 +1,17 @@
+# behavior: A selected static method evaluates its written inputs without treating the type as a receiver (#3531).
+# expect-stdout:
+#   7
+# expect-stderr:
+
+model Card:
+    label: int
+
+    @staticmethod
+    def number(value: int) -> int:
+        return value
+
+
+def main() -> None:
+    seed = 7
+    let reading = seed
+    println(Card.number(reading))

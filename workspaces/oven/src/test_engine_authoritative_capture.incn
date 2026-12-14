@@ -10,7 +10,7 @@ from pub::incan_platform.store import Lookup, Snapshot, begin, commit, keys_with
 from engine_capture import BuildEpoch
 from engine_channel import Channel
 from engine_client import service_generation, service_identity
-from engine_environment import EnvironmentReply
+from engine_environment import EnvironmentReply, encode_entries
 from engine_epoch_records import read_epoch, read_head
 from engine_messages import BindingOutcome, Complete, CompletionStatus, Message, Submit
 from engine_programs import program_handle, selected_program
@@ -19,7 +19,9 @@ from engine_replies import refusal_code, send
 from engine_wire import RefusalKind, joined, scalar
 from files import make_directory, parse_json, read, write
 from git_fixtures import GitFixture, route
+from lowering_record_fixtures import stop_example_engine
 from project_lock import LockCommand, lock_project
+from request_environment import oven_environment
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from store_path_conversion import snapshot
@@ -173,6 +175,7 @@ def submitted(mut channel: Channel, source: Path, turn: int) -> Result[bytes, st
             Submit(
                 command="run", view=VIEW, input_selection="debug", requested_roots=source.0,
                 directory=source.parent().parent().0, options="", observation_policy="",
+                runtime_environment=encode_entries(oven_environment()),
             ),
         ),
     ).map_err(detail)?
@@ -287,13 +290,16 @@ def check_fault(binary: str, root: Path) -> Result[None, str]:
     before = store_result(snapshot(store, VIEW))?
     mut identity = service_identity(store)?
     identity.service_generation = service_generation(binary)?
-    mut child = launch_service(binary, store, identity, {"INCAN_STORE_CRASH_AFTER": "pin-acquired"})?
+    armed = root.joinpath("capture-publication-fault")
+    write(armed, "publishing")?
+    mut child = launch_service(binary, store, identity, {"INCAN_ENGINE_INTERNAL_FAULT": armed.0})?
     mut channel = await_service(store, identity)?
     channel.transport.wait_at_most(600)
     result = refused_publication(channel, source)
     channel.transport.close()?
     await_exit(child, true)?
     result?
+    assert not armed.exists(), "publication did not consume the armed fault"
     after = store_result(snapshot(store, VIEW))?
     assert after.digest == before.digest and after.generation == before.generation
     assert len(store_result(keys_with_prefix(after, HEAD))?) == 0
@@ -343,31 +349,37 @@ pub def test_a_git_dependency_runs_and_reruns_through_the_engine(mut env: TestEn
     write(project.joinpath("loaf.toml"), f"{manifest}\n[dependencies]\n{dependency}\n")?
     source = project.joinpath("src/main.incn")
     write(source, "from pub::helper import greeting\n\ndef main() -> None:\n    println(greeting())\n")?
+    # The ordinary caller prepares the pinned tree in the same store before sending a capture request.
+    store = root.joinpath("bakery")
+    env.set("INCAN_BAKERY", store.0)
     _ = lock_project(LockCommand(path=project.0))?
     locked = read(project.joinpath("oven.lock"))?
-    store = root.joinpath("bakery")
-    make_directory(store)?
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    mut routing = {"GIT_CONFIG_GLOBAL": config.0, "GIT_CONFIG_NOSYSTEM": "1"}
-    mut child = launch_service(binary, store, identity, routing)?
-    mut channel = await_service(store, identity)?
-    channel.transport.wait_at_most(600)
-    result = git_runs(channel, store, source, repository, root.joinpath("gone"), locked)
-    channel.transport.close()?
-    await_exit(child, true)?
-    return result
+    result = git_runs(binary, store, source, repository, root.joinpath("gone"), locked)
+    stopped = stop_example_engine(binary, store)
+    result?
+    return stopped
 
 
 def git_runs(
-    mut channel: Channel, store: Path, source: Path, repository: GitFixture, gone: Path, locked: str,
+    binary: str, store: Path, source: Path, repository: GitFixture, gone: Path, locked: str,
 ) -> Result[None, str]:
     """Run the program, move the repository away, run it again, and require the same output and the same lock."""
-    _ = completed_request(channel, store, source, 1, b"from git\n")?
+    run_locked_git_program(binary, store, source)?
     _ = io_result(repository.root.rename(gone))?
-    _ = completed_request(channel, store, source, 2, b"from git\n")?
+    run_locked_git_program(binary, store, source)?
     lock = source.parent().parent().joinpath("oven.lock")
     assert read(lock)? == locked, "a run through the engine changed the lock"
+    return Ok(None)
+
+
+def run_locked_git_program(binary: str, store: Path, source: Path) -> Result[None, str]:
+    """Use the CLI's normal project admission before entering the resident engine with the pinned tree."""
+    mut command = Command.new(binary)
+    command.args(["run", source.0, "--locked"]).env("INCAN_BAKERY", store.0)
+    outcome = command.output().map_err((error) => str(error))?
+    assert outcome.status.success(), outcome.stderr.decode("utf-8", "replace").unwrap_or("")
+    assert outcome.stdout == b"from git\n"
+    assert outcome.stderr == b""
     return Ok(None)
 
 

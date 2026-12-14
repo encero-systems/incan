@@ -1,0 +1,16 @@
+# behavior: List contains, count with a value, and index all require standard element equality (#1371)
+# cli-commands:
+#   check src/main.incn
+#   check src/count.incn
+#   check src/index.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   declares `def __eq__(self, other: Self) -> Expression`, which cannot supply `PartialEq`
+#   Use a type that provides `PartialEq`
+
+from column import Column
+
+
+def main() -> None:
+    columns = [Column(name="status")]
+    println(columns.contains(Column(name="amount")))

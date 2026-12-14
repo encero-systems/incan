@@ -1,0 +1,320 @@
+"""Verify the executed dirty set of the hello edit matrix against independent cold builds."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from pub::internal_models.checker_records import CHECKER_PROFILE
+from pub::internal_models.records import encode_record_key
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.resident_processes import remove_resident_scratch
+from json_fields import required_items, required_text
+from compiler_graph_records import OutputSlots, reusable_family_records
+from compiler_plan_values import LOWERING_PROFILE
+from compiler_source_projection import project_source
+from files import read_bytes, write
+from lowering_record_fixtures import command_proof, proof_count, report_fixture_build, stop_example_engine
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
+from store_path_conversion import snapshot
+
+
+const HELLO: str = """def greeting() -> str:
+    return "hello"
+
+
+def main() -> None:
+    println(f"{greeting()}MARKER")
+"""
+
+
+pub def test_ranked_body_edit_evaluates_only_greeting() -> Result[None, str]:
+    """A same-length body edit settles its owner and the native interface."""
+    return verify_edit(HELLO, HELLO.replace('"hello"', '"hullo"'), "hullo", [1, 1, 1, 1, 1], verify_reads=true)
+
+
+pub def test_ranked_longer_body_keeps_its_positioned_reader() -> Result[None, str]:
+    """Adding a statement to greeting relocates main without evaluating it."""
+    after = HELLO.replace('    return "hello"', '    word = "hello"\n    return word + "!"')
+    return verify_edit(HELLO, after, "hello!", [1, 1, 1, 1, 1])
+
+
+pub def test_ranked_comment_reuses_every_semantic_product() -> Result[None, str]:
+    """A comment above main moves its code's lines and dirties only the native interface."""
+    after = HELLO.replace("def main()", "# A comment above main\ndef main()")
+    return verify_edit(HELLO, after, "hello", [0, 0, 0, 0, 1])
+
+
+pub def test_ranked_docstring_reuses_every_semantic_product() -> Result[None, str]:
+    """Rewording greeting's documentation leaves its meaning and its caller's meaning equal."""
+    before = HELLO.replace('    return "hello"', '    """Say it."""\n    return "hello"')
+    after = before.replace("Say it.", "Say it, edited.")
+    return verify_edit(before, after, "hello", [0, 0, 0, 0, 1])
+
+
+pub def test_ranked_namespace_insertion_evaluates_only_the_new_owner() -> Result[None, str]:
+    """Appending an unrelated declaration changes no lookup of any existing owner."""
+    after = HELLO + '\n\ndef other() -> str:\n    return "other"\n'
+    return verify_edit(HELLO, after, "hello", [1, 1, 1, 1, 1])
+
+
+pub def test_ranked_namespace_deletion_evaluates_no_surviving_owner() -> Result[None, str]:
+    """Deleting the unread owner removes its records without evaluating a surviving owner."""
+    before = HELLO + '\n\ndef unused() -> str:\n    return "unused"\n'
+    return verify_edit(before, HELLO, "hello", [0, 0, 0, 0, 1])
+
+
+pub def test_ranked_import_cycle_evaluates_only_the_changed_declarations() -> Result[None, str]:
+    """Members of one import component can settle declarations in dependency order."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    write_ranked_project(root, "cycle")?
+    write(root.joinpath("src/main.incn"), "from left import left\n\ndef main() -> None:\n    println(left())\n")?
+    write(root.joinpath("src/left.incn"), "from right import twice\nfrom leaf import marker\n\n"
+        + "pub def base() -> int:\n    return 17\n\npub def left() -> int:\n    return twice(marker(8))\n")?
+    write(root.joinpath("src/right.incn"), "from left import base\n\n"
+        + "pub def twice(value: int) -> int:\n    return value + base()\n")?
+    before = "pub def marker(value: int) -> int:\n    return value\n"
+    return verify_ranked_project(root, "cycle", "leaf", before, before.replace("value", "input"), [2, 2, 2, 2])
+
+
+pub def test_ranked_independent_readers_settle_after_their_shared_supplier() -> Result[None, str]:
+    """Two readers of one signature can both settle before their common caller."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    write_ranked_project(root, "siblings")?
+    write(root.joinpath("src/main.incn"), "from reader import first, second\n\n"
+        + "def main() -> None:\n    println(first() + second())\n")?
+    before = """pub def supported_schema(version: int) -> bool:
+    return version >= 1 and version <= 19
+
+
+pub def first() -> int:
+    if supported_schema(1):
+        return 8
+    return 0
+
+
+pub def second() -> int:
+    if supported_schema(2):
+        return 17
+    return 0
+"""
+    return verify_ranked_project(
+        root, "siblings", "reader", before, before.replace("version", "schema_version"), [3, 3, 1, 1],
+    )
+
+
+def write_ranked_project(root: Path, name: str) -> Result[None, str]:
+    """Declare one executable and give the test its own sources and Bakery."""
+    io_result(root.joinpath("src").mkdir(true, true))?
+    return write(root.joinpath("loaf.toml"), f'[project]\nname = "{name}"\n'
+        + 'version = "0.1.0"\n[project.scripts]\nmain = "src/main.incn"\n')
+
+
+def verify_ranked_project(
+    root: Path, origin: str, edited_module: str, before: str, after: str, expected: list[int],
+) -> Result[None, str]:
+    """Compare the warm products and evaluation counts with the independent cold pair."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = root.joinpath("store")
+    source = root.joinpath("src").joinpath(edited_module + ".incn")
+    executable = root.joinpath("target/incan/release/bin").joinpath(origin)
+    nonce = "# " + root.name() + "\n"
+    write(source, nonce + before)?
+    _ = report_fixture_build(binary, root, store)?
+    check_ranked_output(executable)?
+    old = selected_products(store, origin)?
+    write(source, nonce + after)?
+    report = report_fixture_build(binary, root, store)?
+    check_ranked_output(executable)?
+    warm = selected_products(store, origin)?
+    stop_example_engine(binary, store)?
+    io_result(root.joinpath("target").remove_tree())?
+    cold = root.joinpath("cold")
+    _ = report_fixture_build(binary, root, cold)?
+    check_ranked_output(executable)?
+    fresh = selected_products(cold, origin)?
+    stop_example_engine(binary, cold)?
+    for index in [0, 1, 3, 4]:
+        assert warm[index] == fresh[index], f"{origin}: warm and fresh product family {index} differ"
+    checking = changed_count(old[1], fresh[1])
+    assert checking == expected[0], f"{origin}: cold checker dirty set size {checking}"
+    counters = ["body_evaluations", "body_ir_evaluations", "lowering_demand_evaluations", "plan_function_evaluations"]
+    actual = [proof_count(report, counter)? for counter in counters]
+    assert actual == expected, f"{origin}: warm evaluations {actual:?}, expected {expected:?}"
+    assert proof_count(report, "native_interface_evaluations")? == 1
+    assert proof_count(report, "native_bakes")? == 1
+    return Ok(None)
+
+
+def check_ranked_output(executable: Path) -> Result[None, str]:
+    """The parameter-label edit preserves the program's physical output."""
+    outcome = Command.new(executable.0).output().map_err((error) => str(error))?
+    assert outcome.status.success() and outcome.stdout == b"25\n", f"{executable.0}: {outcome:?}"
+    return Ok(None)
+
+
+def verify_edit(
+    before: str, after: str, printed: str, expected: list[int], verify_reads: bool = false,
+) -> Result[None, str]:
+    """Exercise both native profiles, giving each row and profile source the home has never seen."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    for profile in ["debug", "release"]:
+        scratch = scratch_directory()?
+        root = scratch.path()
+        marker = root.name() + "-" + profile
+        verify_profile(
+            binary, root, profile, before.replace("MARKER", marker), after.replace("MARKER", marker),
+            printed + marker, expected, verify_reads,
+        )?
+    return Ok(None)
+
+
+def verify_profile(
+    binary: str, root: Path, profile: str, before: str, after: str, printed: str, expected: list[int],
+    verify_reads: bool,
+) -> Result[None, str]:
+    """Read the cold pair's selected values and compare them with the same warm edit and its proof counters."""
+    source = root.joinpath("main.incn")
+    store = root.joinpath("store")
+    write(source, before)?
+    _ = run_edit(binary, source, store, profile)?
+    cold_before = selected_products(store)?
+
+    write(source, after)?
+    warm_proof, warm_output = run_edit(binary, source, store, profile)?
+    if verify_reads:
+        require_carried_demand_read(warm_proof)?
+    warm = selected_products(store)?
+    executable = root.joinpath("target/incan").joinpath(profile).joinpath("bin/main")
+    warm_payload = read_bytes(executable)?
+    io_result(root.joinpath("target").remove_tree())?
+    # Debug linkage embeds the Bakery path. Clear that store before the cold build and use the same path again.
+    remove_resident_scratch(Path(binary), store)?
+
+    cold_proof, cold_output = run_edit(binary, source, store, profile)?
+    if verify_reads:
+        require_plan_read_set(warm_proof)?
+        require_plan_read_set(cold_proof)?
+    cold_after = selected_products(store)?
+    stop_example_engine(binary, store)?
+    assert warm_output == printed and cold_output == printed, f"{profile}: warm={warm_output}, cold={cold_output}"
+    assert warm_payload == read_bytes(executable)?, f"{profile}: warm and cold executables differ"
+    for index in range(len(warm)):
+        if warm[index] != cold_after[index]:
+            mut keys = sorted([key for key in warm[index].keys()])
+            keys.extend(sorted([key for key in cold_after[index].keys() if key not in warm[index]]))
+            for key in keys:
+                warm_digest = warm[index].get(key, "absent")
+                cold_digest = cold_after[index].get(key, "absent")
+                assert warm_digest == cold_digest, f"{profile}: {key} has warm {warm_digest}, cold {cold_digest}"
+
+    # Body IR frames carry coordinates. In these scalar rows the semantic Body IR inputs are the final owner keys.
+    # The native interface reads the positioned source and the plan products, including the removed keys.
+    prior = project_source("main", "main.incn", before)?
+    current = project_source("main", "main.incn", after)?
+    mut interface_dirty = 0
+    if prior.positioned.text != current.positioned.text or cold_before[4] != cold_after[4]:
+        interface_dirty = 1
+    dirty = [
+        changed_count(cold_before[0], cold_after[0]),
+        changed_count(cold_before[1], cold_after[1]),
+        changed_count(cold_before[3], cold_after[3]),
+        changed_count(cold_before[4], cold_after[4]),
+        interface_dirty,
+    ]
+    assert dirty == expected, f"{profile}: cold pair's dirty set gives {dirty}, expected {expected}"
+    names = [
+        "body_evaluations", "body_ir_evaluations", "lowering_demand_evaluations", "plan_function_evaluations",
+        "native_interface_evaluations",
+    ]
+    observed = [proof_count(warm_proof, name)? for name in names]
+    assert observed == dirty, f"{profile}: warm evaluations {observed}, cold pair's dirty counts {dirty}"
+    assert proof_count(warm_proof, "native_bakes")? == interface_dirty, f"{profile}: native bake count differs"
+    return Ok(None)
+
+
+def require_carried_demand_read(proof: JsonValue) -> Result[None, str]:
+    """The reused main plan's demand is authenticated once across selection and publication."""
+    mut found = 0
+    for frame in required_items(proof, "store_reads")?:
+        key = required_text(frame, "key")?.split("\t")
+        if len(key) == 6 and key[0] == "lowering-demand" and key[4] == "main":
+            found += proof_count(frame, "reads")?
+    assert found == 1, f"main lowering demand read {found} times"
+    return Ok(None)
+
+
+def require_plan_read_set(proof: JsonValue) -> Result[None, str]:
+    """Every selected Plan or demand payload must be physically read once."""
+    mut demands: set[str] = set()
+    for demand in required_items(proof, "graph_demands")?:
+        mut key = required_text(demand, "key")?
+        if required_text(demand, "role")? == "witness":
+            key = "\t".join(key.split("\t")[2:])
+        if plan_payload(key):
+            demands.add(key)
+    mut reads: set[str] = set()
+    for frame in required_items(proof, "store_reads")?:
+        key = required_text(frame, "key")?
+        if plan_payload(key):
+            assert key not in reads and proof_count(frame, "reads")? == 1, f"repeated Plan read: {key}"
+            reads.add(key)
+    if demands != reads:
+        missing = ", ".join(sorted([key for key in demands if key not in reads]))
+        excess = ", ".join(sorted([key for key in reads if key not in demands]))
+        return Err(f"Plan payload reads differ from demand (missing {missing}, excess {excess})")
+    return Ok(None)
+
+
+def plan_payload(key: str) -> bool:
+    """Identify an opaque Plan payload by the canonical six-part record key."""
+    parts = key.split("\t")
+    return len(parts) == 6 and parts[0] in ["lowering-demand", "plan-function", "plan-module"]
+
+
+def run_edit(binary: str, source: Path, store: Path, profile: str) -> Result[tuple[JsonValue, str], str]:
+    """Run through the installed engine and read its report and the program's stdout."""
+    outcome = Command.new(binary)
+        .args(["run", source.0, "--profile", profile, "--engine-report"])
+        .env("INCAN_BAKERY", store.0)
+        .output()
+        .map_err((error) => str(error))?
+    stderr = from_utf8(outcome.stderr).map_err((error) => str(error))?
+    if not outcome.status.success() or stderr != "":
+        return Err(f"{profile}: engine run failed with {outcome.status.code()}: {stderr}")
+    output = from_utf8(outcome.stdout).map_err((error) => str(error))?
+    return Ok((command_proof(outcome.stdout)?, output.split("\n")[1]))
+
+
+def selected_products(store: Path, origin: str = "main") -> Result[list[Dict[str, str]], str]:
+    """Read the current bindings through the graph reader, which also validates their witnesses."""
+    graph = store_result(snapshot(store))?
+    slots = Some(OutputSlots(origin=origin))
+    mut products: list[Dict[str, str]] = []
+    for family, profile in [
+        ("local", CHECKER_PROFILE), ("final", CHECKER_PROFILE), ("body-ir", CHECKER_PROFILE),
+        ("lowering-demand", LOWERING_PROFILE), ("plan-function", LOWERING_PROFILE),
+        ("native-interface", LOWERING_PROFILE),
+    ]:
+        mut bindings: Dict[str, str] = {}
+        for record in reusable_family_records(graph, family, profile, slots)?:
+            bindings[encode_record_key(record.key)?] = record.value_digest
+        assert len(bindings) > 0, f"the {family} family has no witnessed values"
+        products.append(bindings)
+    return Ok(products)
+
+
+def changed_count(before: Borrowed[Dict[str, str]], after: Borrowed[Dict[str, str]]) -> int:
+    """Count new or changed selected outputs. Retired outputs are never evaluated."""
+    return len([key for key in after.keys() if before.get(key, "") != after[key]])
+
+
+@test_fixture(autouse=true)
+def ranked_edit_scratch() -> None:
+    """Retire the row's engines and scratch even if an assertion fails."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

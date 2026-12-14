@@ -1,0 +1,20 @@
+# behavior: A dictionary key needs standard equality even when it provides Hash (#1371)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   error[INCAN-T0114]
+#   declares `def __eq__(self, other: Str) -> Bool`, which cannot supply `Eq`
+#   Use a type that provides `Eq`
+
+@derive(Hash)
+model Column:
+    name: str
+
+    def __eq__(self, other: str) -> bool:
+        return self.name == other
+
+
+def main() -> None:
+    labels = {Column(name="status"): "Status"}
+    println(len(labels))

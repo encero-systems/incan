@@ -8,6 +8,22 @@ from files import json_text
 from json_fields import array_value
 
 
+model RustTarget:
+    """A proved native declaration and the Oven publication that contains it."""
+
+    identifier: str
+    stable_key: str
+    publication: JsonValue
+
+
+def rust_path(identity: JsonValue) -> Result[str, str]:
+    """Read the compiler-proved Rust definition path as one identity selector."""
+    origin = nested(identity, "origin")
+    if text(origin, "kind") != "rust_crate":
+        return Ok("")
+    return json_text(nested(origin, "path"))
+
+
 pub def keyed(record: JsonValue, package: str) -> Result[JsonValue, str]:
     """Key a proved declaration within its logical package; dependency keys are joined after all units are read."""
     mut fields = json_result(record.expect_object())?
@@ -37,6 +53,8 @@ class KeyIndex:
 
     by_id: Dict[str, str] = {}
     by_identity: Dict[str, str] = {}
+    rust_definitions: Dict[str, RustTarget] = {}
+    ambiguous_rust: set[str] = set()
 
     pub def add(mut self, record: JsonValue) -> Result[None, str]:
         """Index only signature-bearing declaration keys; repeated logical identities become explicitly ambiguous."""
@@ -49,6 +67,17 @@ class KeyIndex:
             self.by_identity[logical] = ""
         else:
             self.by_identity[logical] = key
+        if let Some(publication) = record.get("native_publication"):
+            path = rust_path(nested(record, "stable_identity"))?
+            if path != "" and text(record, "kind") == "function":
+                if path in self.rust_definitions:
+                    prior = self.rust_definitions[path]
+                    if prior.stable_key != key or text(prior.publication, "unit") != text(publication, "unit"):
+                        self.ambiguous_rust.add(path)
+                else:
+                    self.rust_definitions[path] = RustTarget(
+                        identifier=text(record, "id"), stable_key=key, publication=publication,
+                    )
         return Ok(None)
 
     pub def linked(self, record: JsonValue) -> Result[JsonValue, str]:
@@ -66,6 +95,13 @@ class KeyIndex:
                 key = self.by_identity.get(logical).unwrap_or("")
             if key != "":
                 fields["stable_key"] = JsonValue.string(key)
+            if text(record, "record") == "call" and text(record, "language") == "incan":
+                native_path = rust_path(nested(record, "canonical_identity"))?
+                if native_path in self.rust_definitions and native_path not in self.ambiguous_rust:
+                    target = self.rust_definitions[native_path]
+                    fields["target_id"] = JsonValue.string(target.identifier)
+                    fields["stable_key"] = JsonValue.string(target.stable_key)
+                    fields["native_publication"] = target.publication
         if let Some(bindings) = record.get("bindings"):
             mut items: list[JsonValue] = []
             for binding in array_value(bindings)?:

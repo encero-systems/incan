@@ -1,0 +1,53 @@
+# behavior: A bare enum arm binds every remaining member, even when its name is a member of the subject's enum (#4070)
+# expect-stdout:
+#   on
+#   off
+#   other
+#   on
+#   off
+#   other
+#   on
+
+enum Mode:
+    On(str)
+    Off
+    Sleep
+
+    def label(self) -> str:
+        match self:
+            Mode.On(label) => return label
+            Mode.Off => return "off"
+            Mode.Sleep => return "other"
+
+    def shown(self) -> str:
+        match self:
+            Mode.On(label) => return label
+            Off => return Off.label()
+
+
+def shown(value: Mode) -> str:
+    """Match the payload without qualification and use the whole remaining value."""
+    match value:
+        On(label) => return label
+        Off => return Off.label()
+
+
+def guarded(value: Mode) -> str:
+    """Try a bare binding with a guard before testing a qualified variant."""
+    match value:
+        Off if Off.label() == "off" => return "guard"
+        Mode.On(label) => return label
+        _ => return "other"
+
+
+def main() -> None:
+    """Run method and free-function matches over every member."""
+    println(Mode.On("on").shown())
+    println(Mode.Off.shown())
+    println(Mode.Sleep.shown())
+    println(shown(Mode.On("on")))
+    println(shown(Mode.Off))
+    println(shown(Mode.Sleep))
+    println(guarded(Mode.On("on")))
+    assert guarded(Mode.Off) == "guard"
+    assert guarded(Mode.Sleep) == "other"

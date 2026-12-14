@@ -103,12 +103,27 @@ fn final_boundary_error(boundary: &str, error: NodeBindingError) -> NodeBindingE
     error
 }
 
-/// References keep their stable target and a structural source role; parameter writes stay declaration-owned.
+/// References keep their stable target and structural source role. Keep checked return sites for receiver planning
+/// and leave parameter writes with their declaration owner.
 pub(super) fn project_references(
     positions: &Positions,
     local: &BodyLocal,
     fields: &mut Fields,
 ) -> Result<(), NodeBindingError> {
+    if let Some(returns) = local.references.function_return_values.get(&local.owner) {
+        for (&span, name) in returns {
+            let (selector, value) = match name {
+                Some(name) => ("name", name.as_str()),
+                None => ("expression", "true"),
+            };
+            fields.push(vec![
+                "return-value".into(),
+                positions.nodes.anchor(span)?.path,
+                selector.into(),
+                value.into(),
+            ]);
+        }
+    }
     for (span, canonical) in &local.references.resolved_identities {
         let identity = match local.references.stable_declaration_contexts.get(span) {
             Some(context) => {
@@ -210,6 +225,7 @@ pub(super) fn project_calls(
     }
     for (selector, values) in [
         ("monomorphs", &local.calls.call_site_monomorph_type_args),
+        ("membership-operands", &local.calls.membership_operand_checks),
         ("type-arguments", &local.calls.body_ir_call_type_arguments),
     ] {
         for (span, arguments) in values {

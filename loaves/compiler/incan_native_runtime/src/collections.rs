@@ -37,6 +37,11 @@ pub fn empty_set<T: Eq + Hash>() -> HashSet<T> {
     HashSet::new()
 }
 
+/// Drop every element from the existing set.
+pub fn clear_set<T>(values: &mut HashSet<T>) {
+    values.clear();
+}
+
 /// Insert one owned element, eliminating duplicates.
 pub fn insert_set<T: Eq + Hash>(values: &mut HashSet<T>, value: T) {
     values.insert(value);
@@ -60,6 +65,11 @@ pub fn clone_set<T: Clone>(values: &HashSet<T>) -> HashSet<T> {
 /// Empty hash map storage.
 pub fn empty_dict<K: Eq + Hash, V>() -> HashMap<K, V> {
     HashMap::new()
+}
+
+/// Drop every entry from the existing dictionary.
+pub fn clear_dict<K, V>(values: &mut HashMap<K, V>) {
+    values.clear();
 }
 
 /// Insert or overwrite a key.

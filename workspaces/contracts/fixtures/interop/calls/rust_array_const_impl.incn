@@ -1,0 +1,15 @@
+# behavior: A Rust iterator of fixed-size octet arrays retains Clone across a const-parameter implementation (#4167)
+# expect-stdout:
+#   9
+
+from rust::std::iter import once
+from rust::std::net import Ipv4Addr
+
+
+def main() -> None:
+    address = Ipv4Addr.new(127u8, 0u8, 0u8, 1u8)
+    iterator = once(address.octets())
+    mut copied = iterator.clone()
+    match copied.next():
+        Some(_) => println(9)
+        None => assert false

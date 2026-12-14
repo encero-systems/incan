@@ -332,7 +332,10 @@ impl<'a> EntryWriter<'a> {
             }
             let ty = self.text(parameter.node.ty.span.start, parameter.node.ty.span.end);
             let value = self.setup(name, ty, &stage.name, staged, &mut body, 0)?;
-            if staged.contains(&name) && !parameter.node.is_mut {
+            let shared_yield =
+                self.shared.contains(name) && self.fixtures.get(name).is_some_and(|fixture| fixture.has_teardown);
+            // Shared yield fixtures already have storage. Pass the projection directly without creating a local loan.
+            if (staged.contains(&name) || shared_yield) && !parameter.node.is_mut {
                 arguments.push(value);
                 continue;
             }

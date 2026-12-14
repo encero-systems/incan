@@ -1,0 +1,44 @@
+# behavior: Thread callbacks and generic bounds admit structurally Send ranges and private deque storage. Cell can move by value and can be shared inside a Mutex (#4165, #4086)
+# expect-stdout:
+#   9
+#   1
+#   6
+
+from rust::std::cell import Cell
+from rust::std::collections import VecDeque
+from rust::std::marker import Send
+from rust::std::ops import Range
+from rust::std::sync import Mutex
+from rust::std::thread import spawn
+
+
+model Queue:
+    pub items: VecDeque[int]
+
+
+static WAITING: Option[Queue] = None
+static GUARDED: Option[Mutex[Cell[int]]] = None
+
+
+def require_send[T with Send](_value: T) -> None:
+    pass
+
+
+def main() -> None:
+    sent: Range[int] = Range(start=3, end=9)
+    require_send[Range[int]](Range(start=3, end=9))
+    endpoint = spawn(() => sent.end)
+    mut queue: VecDeque[int] = VecDeque.new()
+    queue.push_back(5)
+    size = spawn(() => queue.len())
+    cell = Cell.new(6)
+    contents = spawn(() => cell.get())
+    match endpoint.join():
+        Ok(value) => println(value)
+        Err(_) => assert false
+    match size.join():
+        Ok(value) => println(value)
+        Err(_) => assert false
+    match contents.join():
+        Ok(value) => println(value)
+        Err(_) => assert false

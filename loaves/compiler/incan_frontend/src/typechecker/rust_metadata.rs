@@ -39,7 +39,18 @@ impl TypeChecker {
     pub(super) fn lookup_rust_item_metadata_for_path(&self, canonical_path: &str) -> Option<Arc<RustItemMetadata>> {
         let canonical_path = Self::normalize_rust_namespace_path(canonical_path);
         let lookup_path = Self::rust_metadata_lookup_path(canonical_path)?;
-        self.loaves.rust_abi_item(lookup_path)
+        self.loaves.read_rust_abi_item(lookup_path, |found, declaration| {
+            self.observe_rust_record(lookup_path, found, declaration);
+        })
+    }
+
+    /// Witness metadata shared through an existing import binding without resolving that binding a second time.
+    pub(super) fn observe_attached_rust_metadata(&self, path: &str, item: &RustItemMetadata) {
+        let path = Self::normalize_rust_namespace_path(path);
+        if let Some(path) = Self::rust_metadata_lookup_path(path) {
+            let origin = self.loaves.attached_rust_origin(path, item);
+            self.observe_rust_record(path, true, origin.as_deref());
+        }
     }
 
     /// Return Rust item metadata from the shipped ABI of the Loaves the checker reaches.
@@ -72,6 +83,9 @@ impl TypeChecker {
     /// path while rejecting obviously non-item spellings before hitting the metadata cache/extractor.
     pub(super) fn rust_metadata_lookup_path(canonical_path: &str) -> Option<&str> {
         let trimmed = canonical_path.trim();
+        if let Some(owner) = incan_lang::interop::metadata::rust_thread_safety_owner(trimmed) {
+            return (owner == Self::rust_metadata_lookup_path(owner)?).then_some(trimmed);
+        }
         if trimmed == "[]" {
             return Some(trimmed);
         }
@@ -238,6 +252,7 @@ impl TypeChecker {
             }
             info.metadata.clone()
         }) {
+            self.observe_attached_rust_metadata(canonical_path, &metadata);
             return Some(metadata);
         }
         self.rust_item_metadata_for_path(canonical_path)
@@ -258,9 +273,12 @@ impl TypeChecker {
             }
             info.metadata.as_deref()
         }) {
+            self.observe_attached_rust_metadata(canonical_path, metadata);
             return Some(RustTypeAliasLookup::from_item(metadata));
         }
-        self.loaves.rust_type_alias(canonical_path)
+        let alias = self.loaves.rust_type_alias(canonical_path);
+        self.observe_rust_record(canonical_path, alias.is_some(), None);
+        alias
     }
 
     /// Return the Rust definition metadata for a canonical path.
@@ -295,17 +313,19 @@ impl TypeChecker {
     /// metadata already attached during import collection plus cache-only Rust ABI reads. Fresh
     /// rustc extraction from this path would leak a heavy metadata-loading concern into ordinary semantic
     /// checks. Transparent rusttypes and Rust aliases use their retained native targets before identity comparison.
+    /// An alias's omitted arguments use its declared defaults before substituting the target's binders.
     pub(super) fn rust_identity_for_type(&self, ty: &ResolvedType) -> Option<RustTypeIdentity> {
         if let Some(target) = self.rusttype_native_target(ty) {
             return self.rust_identity_for_type(&target);
         }
         match ty {
             ResolvedType::RustPath(path) => {
-                let (base, args) = self.rust_path_base_and_args(path);
+                let (base, mut args) = self.rust_path_base_and_args(path);
                 let metadata = self.known_rust_metadata_for_path(base.as_str());
-                if metadata.as_ref().is_some_and(
-                    |metadata| matches!(&metadata.kind, RustItemKind::Type(info) if info.alias_target.is_some()),
-                ) {
+                if let Some(RustItemKind::Type(info)) = metadata.as_ref().map(|metadata| &metadata.kind)
+                    && info.alias_target.is_some()
+                    && self.complete_rust_owner_arguments(info, &mut args)
+                {
                     let displays = args.iter().map(render_resolved_type_as_rust_arg).collect::<Vec<_>>();
                     let arguments = displays.iter().map(String::as_str).collect::<Vec<_>>();
                     if let Some(target) = self.rust_alias_expansion(&base, &arguments)
@@ -644,5 +664,55 @@ impl TypeChecker {
     /// Whether a Rust function signature starts with an implicit receiver parameter.
     pub fn rust_signature_has_receiver(sig: &RustFunctionSig) -> bool {
         incan_syntax::rust_receivers::has_receiver(sig)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use incan_lang::interop::{RustTypeInfo, RustVisibility};
+
+    use super::{Arc, ResolvedType, RustItemKind, RustItemMetadata, TypeChecker};
+    use crate::loaf_index::LoafIndex;
+
+    /// A defaulted alias and the selected public name of its generic target describe the same native type.
+    #[test]
+    fn defaulted_alias_matches_its_projected_native_target() {
+        let alias = "binding::response::Response";
+        let target = "binding::http::Response";
+        let mut loaves = LoafIndex::default();
+        let facts = [
+            (
+                alias,
+                RustTypeInfo {
+                    type_params: vec!["T".into(), "U".into()],
+                    type_param_defaults: vec![Some("i64".into()), Some("T".into())],
+                    alias_target: Some(format!("{target}<T, U>")),
+                    ..RustTypeInfo::default()
+                },
+            ),
+            (target, RustTypeInfo::default()),
+        ];
+        let items: BTreeMap<_, _> = facts
+            .into_iter()
+            .map(|(path, info)| {
+                let item = RustItemMetadata {
+                    canonical_path: path.into(),
+                    definition_path: Some(path.into()),
+                    kind: RustItemKind::Type(info),
+                    visibility: RustVisibility::Public,
+                };
+                (path.into(), item)
+            })
+            .collect();
+        loaves.add_rust_facts(&BTreeSet::new(), items);
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(Arc::new(loaves));
+        let alias = ResolvedType::RustPath(alias.into());
+        let explicit = ResolvedType::RustPath(format!("{target}<i64, i64>"));
+        let different = ResolvedType::RustPath(format!("{target}<i64, bool>"));
+        assert_eq!(checker.rust_type_identities_compatible(&explicit, &alias), Some(true));
+        assert_eq!(checker.rust_type_identities_compatible(&different, &alias), Some(false));
     }
 }

@@ -57,7 +57,7 @@ pub def receipt_units(receipt: JsonValue, path: Path, keyed: bool) -> Result[Dic
         name = required_text(item, "crate")?
         artifact = required_text(item, "artifact")?
         directory = required_text(item, "directory")?
-        mut key = name
+        mut key = name.clone()
         if keyed:
             key = required_text(item, "key")?
         if key in result:

@@ -2,7 +2,7 @@
 
 pub def main() -> None:
     flags_src: list[bool] = [true]
-    mut flags = flags_src
+    mut flags = flags_src.clone()
     flags.append(false)
     println(len(flags))
     println(flags[1])

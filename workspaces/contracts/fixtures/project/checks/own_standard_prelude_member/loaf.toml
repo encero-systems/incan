@@ -1,0 +1,6 @@
+[project]
+name = "incan_stdlib_interop"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"

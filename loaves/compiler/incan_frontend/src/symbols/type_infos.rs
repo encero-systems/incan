@@ -77,6 +77,10 @@ pub struct NewtypeInfo {
     pub trait_adoptions: Vec<TypeBoundInfo>,
     /// Source-level `@derive(...)` names declared by this newtype.
     pub derives: Vec<String>,
+    /// Canonical builtin names selected by `@rust.derive(...)`.
+    pub rust_builtin_derives: Vec<String>,
+    /// Whether the producer classified every native derive and can prove that an omitted derive is absent.
+    pub derive_list_complete: bool,
     pub method_aliases: HashMap<String, String>,
     pub methods: HashMap<String, MethodInfo>,
     /// All newtype/rusttype method declarations grouped by name for trait-backed overload resolution.

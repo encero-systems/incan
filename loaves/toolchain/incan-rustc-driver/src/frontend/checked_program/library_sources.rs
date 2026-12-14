@@ -6,7 +6,7 @@ use super::{
 };
 use incan_driver::modules::collect_library_modules_detailed_with_vocabulary_source;
 
-/// Pass the same selected vocabulary entry to source collection and publication capture.
+/// Collect the checked library and include its declared vocabulary entry when reporting source metadata.
 pub(super) fn collect_attempt(
     path: &Path,
     session: &CompilationSession,
@@ -21,7 +21,7 @@ pub(super) fn collect_attempt(
         return Ok((modules, None));
     }
     let selected = if checked_metadata {
-        PublicationFacts::checked_vocabulary_source(unit).map_err(|error| error.to_string())?
+        PublicationFacts::selected_vocabulary_source(unit).map_err(|error| error.to_string())?
     } else {
         None
     };
@@ -30,7 +30,7 @@ pub(super) fn collect_attempt(
             .map_err(|failure| receipt.diagnostic(failure))?;
     let mut publication = PublicationFacts::new(&unit.package).for_inspection(inspection);
     if checked_metadata {
-        publication = publication.for_checked_metadata(selected, session.loaves());
+        publication = publication.for_checked_metadata();
     }
     Ok((modules, Some(publication)))
 }

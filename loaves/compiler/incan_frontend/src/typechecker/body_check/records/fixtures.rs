@@ -518,6 +518,7 @@ pub(super) fn validate_local(local: &BodyLocal) -> Result<(), NodeBindingError> 
         calls: _,
         protocols: _,
         rust: _,
+        rust_record_reads: _,
         traits: _,
         c_abi: _,
         mutation: _,
@@ -549,6 +550,7 @@ pub(super) fn local_fields(positions: &Positions, local: &BodyLocal) -> Result<F
     project_calls(positions, local, &mut fields)?;
     call_artifacts_generated::project(positions, &local.calls, &mut fields)?;
     rust_artifacts_generated::project(positions, &local.rust, &mut fields)?;
+    local.rust_record_reads.project(&mut fields);
     protocol_artifacts_generated::project(positions, &local.protocols, &mut fields)?;
     for (canonical, ty) in &local.rust.value_native_types {
         let mut row = vec![

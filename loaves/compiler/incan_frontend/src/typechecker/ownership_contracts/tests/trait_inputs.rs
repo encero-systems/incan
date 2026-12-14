@@ -5,16 +5,17 @@ use super::{OwnershipMode, ResolvedType, TypeChecker, checked};
 /// Inherited shared access forbids mutation and transfer even when an implementation writes an ordinary parameter.
 #[test]
 fn inherited_shared_inputs_enforce_body_permissions() -> Result<(), Box<dyn std::error::Error>> {
-    for body in ["value.append(7)", "consume(value)"] {
+    for (body, immutable) in [("value.append(7)", true), ("consume(value)", false)] {
         let source = format!(
             "def consume(value: Owned[list[int]]) -> None:\n    pass\ntrait Observer:\n    def observe(self, value: Borrowed[list[int]]) -> None:\n        pass\nclass Reader with Observer:\n    def observe(self, mut value: list[int]) -> None:\n        {body}\n"
         );
         let checker = checked(&source)?;
         assert!(
-            checker
-                .errors
-                .iter()
-                .any(|error| error.stable_code() == Some("INCAN-T0126")),
+            checker.errors.iter().any(|error| if immutable {
+                error.message == "Cannot mutate 'value' - variable is immutable"
+            } else {
+                error.stable_code() == Some("INCAN-T0126")
+            }),
             "{source}: {:?}",
             checker.errors
         );

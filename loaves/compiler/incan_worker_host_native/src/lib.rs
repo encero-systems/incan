@@ -20,6 +20,7 @@ pub mod protocol;
 pub mod record_directory;
 pub mod record_protocol;
 pub mod record_snapshot;
+mod retention;
 pub mod worker_packets;
 
 pub use activation_inputs::{

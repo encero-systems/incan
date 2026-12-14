@@ -1,0 +1,11 @@
+# behavior: A Rust array keeps its fixed size when passed to a generic Incan function (#4166)
+# expect-stdout:
+#   9
+
+from rust::std::net import Ipv4Addr
+
+def accept[T](value: T) -> int:
+    return 9
+
+def main() -> None:
+    println(accept(Ipv4Addr.new(127u8, 0u8, 0u8, 1u8).octets()))

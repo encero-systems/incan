@@ -1,0 +1,24 @@
+# behavior: In-place clear requires a writable collection, and frozen collections have no clear method (RFC 129).
+# cli-commands:
+#   check src/main.incn --format json
+# expect-exit: 1
+# expect-stdout-contains:
+#   {
+#         "message": "Cannot mutate 'items' - variable is immutable",
+#         "message": "Cannot mutate 'counts' - variable is immutable",
+#         "message": "Cannot mutate 'seen' - variable is immutable",
+#         "message": "Type 'FrozenList[Str]' has no method 'clear(...)'",
+#         "message": "Type 'FrozenDict[Str, Int]' has no method 'clear(...)'",
+#         "message": "Type 'FrozenSet[Int]' has no method 'clear(...)'",
+# expect-stderr:
+
+def readonly(items: list[str], counts: dict[str, int], seen: set[int]) -> None:
+    items.clear()
+    counts.clear()
+    seen.clear()
+
+
+def frozen(items: FrozenList[str], counts: FrozenDict[str, int], seen: FrozenSet[int]) -> None:
+    items.clear()
+    counts.clear()
+    seen.clear()

@@ -40,7 +40,7 @@ def receiver_source(projection: Borrowed[SourceProjection], receiver: str) -> Re
 pub def method_inputs(
     mut prepared: Transaction, mut source: PreparedBodyRecordSource, selected: Option[Snapshot],
     methods: Borrowed[MethodReads], local: RecordKey, value: bytes, mut projections: Dict[str, SourceProjection],
-    unit: UnitDescription,
+    unit: UnitDescription, project_sources: Borrowed[Dict[str, str]],
 ) -> Result[list[RecordRequest], str]:
     """
     Stage receiver and overload records and return the requests that select both.
@@ -50,7 +50,7 @@ pub def method_inputs(
     mut reads: list[RecordRequest] = []
     if local.identity in methods.groups:
         for lookup in methods.groups[local.identity]:
-            module = project_dependency_module(unit, lookup.module)?
+            module = project_dependency_module(project_sources, lookup.module)?
             guard = receiver_source(projections[module], lookup.receiver)?
             key = body_key(OVERLOAD_MEMBERS, local.origin, module, lookup.receiver + "." + lookup.method, guard.key.facet)
             bind_members(prepared, source, key, encode_method_members(key, lookup.candidates)?)?

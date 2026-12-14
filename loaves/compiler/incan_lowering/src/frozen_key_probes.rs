@@ -14,8 +14,8 @@ use crate::element_places::is_element_place;
 use crate::frame::{Builder, dereferenced_place, literal, place_type, read_place, temporary, value_type};
 use crate::frozen_plan::frozen_read_type;
 use crate::generator_expressions::step_pointer;
-use crate::layout_types::{collection_leaf, shared_receiver_type};
-use crate::list_methods::{admit_membership_equality, argument_value, call_destination};
+use crate::layout_types::shared_receiver_type;
+use crate::list_methods::{argument_value, call_destination};
 use crate::list_values::collection_read_storage;
 use crate::operand_borrows::borrow_text_operand;
 use crate::sequence_builtins::argument_type;
@@ -134,7 +134,6 @@ pub(crate) fn frozen_sequence_contains(
         if needs_key_predicate(storage) {
             run_probe(builder, different, receiver, &fields, probe, output.clone(), span)?;
         } else {
-            admit_membership_equality(builder, &collection_leaf(storage)?)?;
             let parameters = vec![value_type(builder, &receiver)?, value_type(builder, &probe)?];
             instantiated_external_call(
                 builder,

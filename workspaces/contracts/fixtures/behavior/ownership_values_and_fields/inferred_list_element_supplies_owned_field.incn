@@ -1,0 +1,29 @@
+# behavior: Reading an element through an inferred local can supply an owned variant field
+# expect-stdout:
+#   seven 11 seven
+
+@derive(Clone)
+model Item:
+    name: str
+    mark: int
+
+enum Field:
+    Value(Option[int], Item)
+
+model Pair:
+    first: Item
+    second: Field
+
+def pack(values: list[Item]) -> Pair:
+    first = values[0]
+    second = values[1]
+    result = Pair(first=first, second=Field.Value(None, second))
+    assert values[0].name == first.name
+    return result
+
+def main() -> None:
+    values = [Item(name="seven", mark=7), Item(name="eleven", mark=11)]
+    result = pack(values)
+    match result.second:
+        Field.Value(_annotation, value) =>
+            println(result.first.name, value.mark, values[0].name)

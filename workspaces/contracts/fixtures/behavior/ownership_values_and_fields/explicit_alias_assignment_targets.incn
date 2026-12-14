@@ -1,0 +1,70 @@
+# behavior: Chained and unpacking assignment write through explicit aliases, evaluate each source once, and preserve independently owned destinations (RFC 129).
+# expect-stdout:
+#   made
+#   1 1
+#   2 1
+#   paired
+#   1 7
+#   2 1
+#   8
+#   made set
+#   1 1
+#   2 1
+
+class Cart:
+    pub items: list[str]
+    pub count: int
+    pub entries: set[int]
+
+
+def fresh() -> list[str]:
+    println("made")
+    return ["pear"]
+
+
+def pair() -> (list[str], int):
+    println("paired")
+    return (["plum"], 7)
+
+
+def replace_and_keep(mut cart: Cart) -> None:
+    mut items: BorrowedMut[list[str]] = cart.items
+    mut saved: Option[list[str]] = None
+    items = saved = fresh()
+    println(f"{len(items)} {len(saved.unwrap())}")
+    items.append("orange")
+    println(f"{len(cart.items)} {len(saved.unwrap())}")
+    mut packed: BorrowedMut[list[str]] = cart.items
+    mut count = 0
+    packed, count = pair()
+    println(f"{len(cart.items)} {count}")
+    mut plain: BorrowedMut[list[str]] = cart.items
+    plain = ["fig", "plum"]
+    println(f"{len(cart.items)} {len(saved.unwrap())}")
+
+def increment(mut cart: Cart) -> None:
+    mut count: BorrowedMut[int] = cart.count
+    count += 1
+
+def fresh_set() -> set[int]:
+    println("made set")
+    return {2}
+
+
+def replace_set(mut cart: Cart) -> None:
+    mut entries: BorrowedMut[set[int]] = cart.entries
+    mut saved: Option[set[int]] = None
+    entries = saved = fresh_set()
+    println(f"{len(entries)} {len(saved.unwrap())}")
+    entries.add(3)
+    println(f"{len(cart.entries)} {len(saved.unwrap())}")
+
+
+def main() -> None:
+
+
+    mut cart = Cart(items=["apple", "plum", "fig"], count=7, entries={1, 4, 5})
+    replace_and_keep(cart)
+    increment(cart)
+    println(cart.count)
+    replace_set(cart)

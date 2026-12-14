@@ -544,33 +544,10 @@ pub(crate) fn read_stored_frozen_value(value: &Wire, positions: &WirePositions) 
     })
 }
 
-/// The stored form of `StoredSpan` in the native-plan profile.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct StoredSpan {
-    pub(crate) file: String,
-    pub(crate) line: i64,
-    pub(crate) column: i64,
-}
+/// A checked span uses the same typed layout on both sides of native record placement.
+pub(crate) type StoredSpan = crate::types::SourceSpan;
 
-/// Project one `StoredSpan` onto its schema-admitted Crumb record.
-pub(crate) fn wire_stored_span(value: &StoredSpan) -> Result<Wire, String> {
-    Ok(Wire::Record(vec![
-        required(b";\x9c5\x8f6\xf0", Wire::Text(value.file.clone())),
-        required(b"8\xa9\xc1\xe7!X", Wire::integer(value.line)),
-        required(b"\x88\x1d_\xb6\x00\x90", Wire::integer(value.column)),
-    ]))
-}
-
-/// Read one `StoredSpan` record in its identity-ordered field slots.
-pub(crate) fn read_stored_span(value: &Wire, positions: &WirePositions) -> Result<StoredSpan, String> {
-    let fields = wire_fields(value, 3)?;
-    let (file, line, column) = positions.apply(
-        text(&fields[1].value)?,
-        number(&fields[0].value)?,
-        number(&fields[2].value)?,
-    )?;
-    Ok(StoredSpan { file, line, column })
-}
+pub(crate) use super::layout::{read_source_span as read_stored_span, wire_source_span as wire_stored_span};
 
 /// The stored form of `StoredStatement` in the native-plan profile.
 #[derive(Clone, Debug, PartialEq)]

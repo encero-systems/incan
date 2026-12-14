@@ -4,12 +4,15 @@ from pub::incan_platform.trace import enter_producer, finish_producer
 from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
 from pub::incan_platform.store import Snapshot, get
-from pub::internal_models import DemandPage, decode_namespace_order, encode_demand_page
+from pub::internal_models import DemandPage, decode_demand_page, decode_namespace_order, encode_demand_page
+from pub::internal_models.overload_members import LOOKUP_FILE, MethodLookup, read_method_lookups
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily, decode_owned_record, record_root
 from pub::internal_models.records import ReadWitness, RecordKey
 from compiler_body_keys import body_key
+from compiler_body_rows import PROJECT_SOURCE_MODULES_MARKER
 from compiler_body_values import SelectedBodyPage, SelectedBodyRecord, select_body_inventory_of
 from compiler_graph_records import readers_of, reusable_evaluation
+from graph_read_demands import note_graph_demand
 from native_references import anchor_arguments
 from publication import publish_binary
 from scratch import scratch_directory
@@ -27,8 +30,8 @@ pub model Reader:
     pub module: str
     pub rank: int
     pub dependencies: list[str]
+    pub summaries: list[RecordKey]
     pub target: RecordKey
-    pub triggers: list[RecordKey]
     pub declaration: RecordKey
     pub declaration_digest: str
 
@@ -37,13 +40,20 @@ pub model ReaderProducts:
     """The same ordinary compiler's checked declaration and selected body products."""
     pub declaration_digest: str
     pub body: SelectedBodyRecord
+    pub methods: list[MethodLookup]
+
+
+pub enum ReaderDisposition:
+    """Preparation can demand an earlier summary or finish one reader's products."""
+
+    NeedPrerequisite(list[RecordKey])
+    Produced(ReaderProducts)
 
 
 pub model ReaderFrontier:
     """A build-owned worklist. Multiple changed inputs coalesce until their reader is taken."""
     pending: Dict[str, Reader] = {}
     evaluated: set[str] = set()
-    pub joint: bool = false
 
     pub def remaining(self) -> int:
         """Count work still demanded after the last reader's semantic outputs were compared."""
@@ -61,34 +71,34 @@ pub model ReaderFrontier:
             if key.family != "local" or key.identity == producer:
                 continue
             if key.identity in self.evaluated:
-                self.joint = true
-                return Ok(None)
+                return Err(f"ranked producer {producer} changed a supplier after {key.identity} settled")
             if key.identity in self.pending:
-                mut known = self.pending[key.identity]
-                if output not in known.triggers:
-                    known.triggers.append(output)
-                self.pending[key.identity] = known
                 continue
             admission = reusable_evaluation(graph, key, CHECKER_PROFILE)?
             match admission:
                 Some(selected) =>
                     certificate = selected.receipt.preparation.rank_certificate
-                    page = store_result(get(graph, "incan.compiler.namespace-order\t" + certificate))?
+                    order_key = "incan.compiler.namespace-order\t" + certificate
+                    note_graph_demand("namespace-order", graph, order_key)
+                    page = store_result(get(graph, order_key))?
                     match page:
                         Some(value) =>
                             order = decode_namespace_order(value, key.origin)?
                             if order.evidence != certificate:
                                 return Err("ranked reader certificate differs from its content identity")
-                            if len(order.members) != 1:
-                                self.joint = true
-                                return Ok(None)
                             mut dependencies: list[str] = []
-                            mut declaration = key
+                            mut summaries: list[RecordKey] = []
+                            mut declaration = key.clone()
                             mut declaration_digest = ""
+                            mut module = ""
                             for witness in selected.receipt.witnesses:
                                 match witness:
                                     ReadWitness.Found(prior, _) =>
                                         supplier = prior.request.key
+                                        if supplier.family == "module-header" and supplier.origin == key.origin:
+                                            if module != "" or supplier.identity not in order.members:
+                                                return Err("ranked reader has inconsistent module authority")
+                                            module = supplier.identity
                                         if supplier.family == "declaration":
                                             if supplier.identity == key.identity:
                                                 if declaration_digest != "" or supplier.origin != key.origin:
@@ -97,14 +107,18 @@ pub model ReaderFrontier:
                                                 declaration_digest = prior.semantic_digest
                                             elif supplier.identity not in dependencies:
                                                 dependencies.append(supplier.identity)
+                                        elif supplier.family in ["local", "final"] and supplier.origin == key.origin and supplier.identity != key.identity:
+                                            summaries.append(supplier)
+                                    ReadWitness.Members(_, _, _, _) => pass
                                     _ => return Err("ranked reader has unfinished supplier discovery")
-                            if declaration_digest == "":
-                                return Err("ranked reader lacks its checked declaration witness")
+                            if declaration_digest == "" or module == "":
+                                return Err("ranked reader lacks its checked declaration or module witness")
                             records = select_body_inventory_of(graph, CHECKER_PROFILE, key.origin, [key.identity])?
                             if len(records) != 1 or records[0].local != selected.value:
                                 return Err("ranked reader lacks a complete authenticated checking pair")
-                            self.pending[key.identity] = Reader(prior=records[0], module=order.members[0], rank=order.rank,
-                                dependencies=dependencies, target=key, triggers=[output], declaration=declaration, declaration_digest=declaration_digest)
+                            self.pending[key.identity] = Reader(prior=records[0], module=module, rank=order.rank,
+                                dependencies=dependencies, summaries=summaries, target=key,
+                                declaration=declaration, declaration_digest=declaration_digest)
                         None => return Err("ranked reader is missing its namespace certificate")
                 None => return Err("ranked reader is missing its prior checked value")
         return Ok(None)
@@ -129,18 +143,35 @@ pub model ReaderFrontier:
             chosen = identity
         if chosen == "":
             if self.remaining() > 0:
-                self.joint = true
+                blocked = sorted([identity for identity in self.pending.keys() if identity not in self.evaluated])
+                return Err(f"ranked reader declarations have no certified dependency order: {blocked}")
             return Ok(None)
-        result = self.pending[chosen]
-        self.evaluated.add(chosen)
-        return Ok(Some(result))
+        return Ok(Some(self.pending[chosen]))
+
+    pub def defer(mut self, reader: Reader, keys: list[RecordKey]) -> Result[None, str]:
+        """Only authenticated, outstanding predecessor keys may delay this reader."""
+        mut waiting = reader.clone()
+        if len(keys) == 0:
+            return Err("ranked reader asked for an empty prerequisite set")
+        mut added: set[str] = set()
+        for key in keys:
+            if key not in reader.summaries or key.identity not in self.pending or key.identity in self.evaluated:
+                return Err(f"ranked reader {reader.target.identity} has no outstanding prerequisite for {key.identity}")
+            if self.pending[key.identity].rank > reader.rank or key.identity in reader.dependencies:
+                return Err(f"ranked reader {reader.target.identity} has no earlier prerequisite for {key.identity}")
+            if key.identity not in added:
+                waiting.dependencies.append(key.identity)
+                added.add(key.identity)
+        self.pending[reader.target.identity] = waiting
+        return Ok(None)
 
     pub def settle(mut self, graph: Snapshot, origin: str, reader: Reader, products: ReaderProducts) -> Result[None, str]:
         """Wake readers of each changed checked product through its own previous reverse-edge key."""
         current = products.body
         old = reader.prior
-        if current.identity != old.identity or old.identity not in self.evaluated:
+        if current.identity != old.identity or old.identity in self.evaluated:
             return Err("ranked reader completed a different owner")
+        self.evaluated.add(old.identity)
         mut changed: list[RecordKey] = []
         if products.declaration_digest != reader.declaration_digest:
             changed.append(reader.declaration)
@@ -155,21 +186,23 @@ pub model ReaderFrontier:
 
 pub def evaluate_reader(
     unit: UnitDescription, toolchain: Toolchain, key: Key, reader: Reader, pages: list[SelectedBodyPage],
-) -> Result[Option[ReaderProducts], str]:
+) -> Result[ReaderDisposition, str]:
     """Run the compiler's sole-owner statement entry without invoking lowering, code generation or the linker."""
     scratch = scratch_directory()?
     directory = scratch.path()
-    mut demand = reader.target
+    mut demand = reader.target.clone()
     demand.family = "ranked-reader"
     demand.facet = reader.module
-    work = directory.joinpath("work.crumb")
-    publish_binary(work, encode_demand_page(DemandPage(keys=[demand] + reader.triggers))?)?
+    work = directory.joinpath("work" + PROJECT_SOURCE_MODULES_MARKER + ".crumb")
+    publish_binary(work, encode_demand_page(DemandPage(keys=[demand] + reader.summaries))?)?
     inputs = directory.joinpath("inputs")
     module_page = "namespace-" + hexlify(sha256.digest(reader.module.encode("utf-8")))
     # Only the final executable dispatch receives the native predecessor.
     selected = [page for page in pages if page.key != module_page and page.key != "native-link-predecessor.json"]
     write_selected_records(inputs, unit, selected)?
-    description = write_unit(unit, crate_name(unit), None, described_by(key), true, typed=toolchain.typed_unit_descriptions())?
+    description = write_unit(
+        unit, crate_name(unit), None, described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
+    )?
     attempt = enter_producer("oven", "reader", demand.identity, reader.module)
     arguments = [
         "--check-ranked-reader", description.0, toolchain.sysroot, work.0, directory.0,
@@ -179,12 +212,11 @@ pub def evaluate_reader(
     if code != 0:
         finish_producer(attempt, "refused")
         return Err(f"ranked reader {demand.identity} refused with compiler status {code}")
-    status = directory.joinpath("unavailable")
+    status = directory.joinpath("prerequisites.crumb")
     if status.is_file():
-        if read_bytes(status)? != b"missing-settled-peer":
-            return Err(f"invalid ranked reader admission disposition for {demand.identity} in {status.0}")
-        finish_producer(attempt, "unavailable")
-        return Ok(None)
+        prerequisites = decode_demand_page(read_bytes(status)?)?
+        finish_producer(attempt, "need-prerequisite")
+        return Ok(ReaderDisposition.NeedPrerequisite(prerequisites.keys))
     declaration = read_bytes(directory.joinpath("declaration.crumb"))?
     local = read_bytes(directory.joinpath("local.crumb"))?
     final = read_bytes(directory.joinpath("final.crumb"))?
@@ -197,5 +229,14 @@ pub def evaluate_reader(
     if final == reader.prior.final:
         frame = reader.prior.body_ir
     body = SelectedBodyRecord(identity=demand.identity, local=local, final=final, body_ir=frame)
+    mut methods: list[MethodLookup] = []
+    inventory = directory.joinpath(LOOKUP_FILE)
+    if inventory.is_file():
+        published = read_method_lookups(read_bytes(inventory)?)?
+        if len(published.retained) != 0 or len(published.groups) != 1 or demand.identity not in published.groups:
+            return Err("ranked reader published method lookups for another owner")
+        methods = published.groups[demand.identity]
     finish_producer(attempt, "produced")
-    return Ok(Some(ReaderProducts(declaration_digest=hexlify(sha256.digest(declaration)), body=body)))
+    return Ok(ReaderDisposition.Produced(ReaderProducts(
+        declaration_digest=hexlify(sha256.digest(declaration)), body=body, methods=methods,
+    )))

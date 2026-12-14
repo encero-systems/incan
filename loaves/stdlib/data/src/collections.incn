@@ -706,7 +706,7 @@ model _OrdinalMapReader:
             return Err(
                 _ordinal_map_error(OrdinalMapErrorKind.Truncated, "OrdinalMap bytes ended unexpectedly", self.offset),
             )
-        start = self.offset
+        start = self.offset.clone()
         self.offset += size
         return Ok(self.data[start:self.offset])
 

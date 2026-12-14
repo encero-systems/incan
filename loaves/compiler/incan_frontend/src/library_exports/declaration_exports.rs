@@ -313,6 +313,8 @@ pub(super) fn checked_newtype_export(
         traits: sorted_vec(traits.clone()),
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, &info.type_params, checker),
         derives: sorted_vec(derives.clone()),
+        rust_builtin_derives: sorted_vec(info.rust_builtin_derives.clone()),
+        derive_list_complete: info.derive_list_complete,
         is_rusttype: *is_rusttype,
         underlying: underlying.clone(),
         checked_constructor: checker.validated_newtype_ctor_name(&newtype_decl.name, info),

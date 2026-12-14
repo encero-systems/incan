@@ -373,6 +373,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
             ty = super::returned_views::reference_authored_component(ty, access, &component);
         }
+        self.retain_unobservable_clone(&target, &call_args, &ty, hir_span_value);
         let result = self.push_call_temp(
             bir::Callee::Method(target),
             call_args,
@@ -449,9 +450,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Read consuming carriers before their defaults and borrow checked immutable constant values from typed
     /// temporaries. Result transformations retain the same ownership policy, so fresh native errors need no Clone
-    /// implementation. Ordinary receivers retain borrowed places. Real global storage stays delayed because legacy
-    /// evaluates a static wrapper's arguments before locking and cloning storage. Every method receiver retains the
-    /// checker's selected mut-self fact, including projected static receivers.
+    /// implementation. Ordinary receivers borrow their storage, including a temporary for a value expression.
+    /// Real global storage stays delayed because legacy evaluates a static wrapper's arguments before locking and
+    /// cloning storage. Every method receiver retains the checker's selected mut-self fact, including projected static
+    /// receivers.
     pub(super) fn lower_method_receiver(
         &mut self,
         receiver: &ast::Spanned<ast::Expr>,
@@ -479,11 +481,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         );
         if transforms_result || consumes_carrier {
             return self.lower_consumed_carrier_receiver(receiver, scope, out);
-        }
-        if let ast::Expr::Field(base, _member) = &receiver.node
-            && self.local_value_enum_variant_target(base, receiver.span).is_some()
-        {
-            return self.lower_expr_to_operand(receiver, scope, out);
         }
         let mut place = self.lower_expr_to_place(receiver, scope, out);
         // Immutable published constants have values, not retained global storage. Materialize the checked value before
@@ -578,6 +575,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             builder.lower_unconsumed_call_operand(expression, scope, out);
         }) {
             return value;
+        }
+        if let Some(place) = self.checked_callable_alias(expression) {
+            return self.lower_alias_callable_call(expression, place, call, out);
         }
         if type_args.is_empty() {
             if let ast::Expr::Ident(name) = &expression.node
@@ -801,16 +801,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             );
         };
         let receiver_type = self.static_receiver_type(recv, span);
-        let method_arguments = self.type_info.calls.call_site_monomorph_type_args.get(&span);
-        let resolved_type_args = match method_arguments
-            .map(|arguments| {
-                Ok(arguments
-                    .iter()
-                    .map(|ty| parameter_types::physical_type_argument(self.checked_type(ty)))
-                    .collect())
-            })
-            .unwrap_or_else(|| self.call_site_type_arguments(span, type_args))
-        {
+        let resolved_type_args = match self.executable_type_arguments(span, type_args, true) {
             Ok(resolved_type_args) => resolved_type_args,
             Err(description) => {
                 return self.unsupported_operand(format!("method {description}"), scope, hir_span_value, out);

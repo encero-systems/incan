@@ -1,0 +1,20 @@
+# behavior: An imported Sized bound refuses a native alias whose layout rustc proves unsized (#4177).
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::marker import Sized as RustSized
+from rust::trait_witnesses import Tail
+
+
+def sized_value[T with RustSized](value: Borrowed[T]) -> int:
+    """Require a Sized native receiver."""
+    return 17
+
+
+def refuse(value: Borrowed[Tail]) -> int:
+    """Pass the alias by borrow without relying on an unsized owned value."""
+    return sized_value(value)
+
+
+def main() -> None:
+    """Check the closed imported bound in refuse."""
+    pass

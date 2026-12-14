@@ -1,0 +1,11 @@
+# behavior: A field cannot take ownership while a borrow of the input lives (#4199)
+# expect-diagnostic: INCAN-T0126
+
+model Tag:
+    pub name: str
+
+def make(name: Owned[str]) -> Owned[Tag]:
+    loan: Borrowed[str] = name
+    tag = Tag(name=name)
+    println(loan)
+    return tag

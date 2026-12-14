@@ -69,6 +69,7 @@ pub fn selected_deserialize_hook(
     module: &BodyIrModule,
     declaration: &NominalDeclaration,
     arguments: &[IncanType],
+    recorded: &crate::RecordedLayouts,
 ) -> Result<(Body, Body), String> {
     let NewtypeDeserialize::Checked(hook) = &declaration.newtype_deserialize else {
         return Err("unsupported Body IR checked Deserialize without selected hook".into());
@@ -96,7 +97,7 @@ pub fn selected_deserialize_hook(
         return Err("unsupported Body IR checked Deserialize hook declaration disagreement".into());
     }
     let closed = instantiate(body, arguments, &[])?;
-    require_closed_hook(&closed)?;
+    require_closed_hook(&closed, recorded.is_generator(body)?)?;
     Ok((body.clone(), closed))
 }
 
@@ -108,8 +109,8 @@ fn hook_declaration_agrees(body: &Body, hook: &CanonicalSymbolId, declaration: &
 }
 
 /// Require an owned String input and the canonical builtin error before constructing an executable serde root.
-fn require_closed_hook(body: &Body) -> Result<(), String> {
-    if body.is_async || body.is_generator() || body.params.len() != 1 || body.locals.is_empty() {
+fn require_closed_hook(body: &Body, generator: bool) -> Result<(), String> {
+    if body.is_async || generator || body.params.len() != 1 || body.locals.is_empty() {
         return Err("unsupported Body IR checked Deserialize hook frame".into());
     }
     let parameter = &body.params[0];

@@ -129,7 +129,11 @@ impl TypeChecker {
             crate::typechecker::type_info::RustCheckedCall {
                 storage: None,
                 source_type_parameters: self.native_call_type_parameters(),
-                signature_loans: Self::native_signature_loan_identities(&method.signature),
+                signature_loans: Self::native_signature_loan_identities_with_owner(
+                    &method.signature,
+                    &native_parameters,
+                    method.impl_self_type.as_deref(),
+                ),
                 receiver_adjustments: Vec::new(),
                 path: format!("{callee_owner}::{}", method.name),
                 type_arguments,
@@ -333,14 +337,7 @@ impl TypeChecker {
         {
             return;
         }
-        if owner.variants.is_empty() {
-            self.retain_rust_copy_owner(path, owner);
-        } else if let Some(layout) = self.checked_rust_enum_layout(path, owner) {
-            self.type_info
-                .rust
-                .checked_enums
-                .insert(self.rust_public_type_path(path), layout);
-        }
+        self.retain_rust_copy_owner(path, owner);
         self.type_info.rust.copy_receivers.insert(span, path.into());
     }
 

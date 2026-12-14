@@ -903,7 +903,7 @@ pub model Order with Labeled:
 }
 
 #[test]
-fn field_record_metadata_round_trips_and_legacy_manifests_derive_defaults() -> Result<(), Box<dyn std::error::Error>> {
+fn field_record_metadata_round_trips_and_omitted_fields_derive_defaults() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
 pub model Customer:
     pub email_address [renamed_from=["email", "primary_email"], canonical=false]: str
@@ -918,8 +918,7 @@ pub model Customer:
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = collect_checked_public_exports(&program, &checker);
     let manifest = crate::library_manifest::LibraryManifest::from_checked_exports("records", "0.1.0", &exports);
-    let json = manifest.to_json_string()?;
-    let decoded = crate::library_manifest::LibraryManifest::from_json_str(&json)?;
+    let decoded = manifest.round_trip_checked_interface()?;
     let field = decoded
         .exports
         .models
@@ -930,21 +929,13 @@ pub model Customer:
     assert!(!field.record_canonical);
     assert_eq!(field.renamed_from, vec!["email", "primary_email"]);
 
-    let mut legacy: serde_json::Value = serde_json::from_str(&json)?;
-    let legacy_field = legacy
-        .pointer_mut("/exports/models/0/fields/0")
-        .and_then(serde_json::Value::as_object_mut)
-        .ok_or("missing raw manifest field")?;
-    legacy_field.remove("record_identity");
-    legacy_field.remove("record_canonical");
-    legacy_field.remove("renamed_from");
-    let legacy = crate::library_manifest::LibraryManifest::from_json_str(&serde_json::to_string(&legacy)?)?;
-    let field = legacy
-        .exports
-        .models
-        .first()
-        .and_then(|model| model.fields.first())
-        .ok_or("missing legacy model field")?;
+    let mut raw = serde_json::to_value(field)?;
+    let fields = raw.as_object_mut().ok_or("missing raw record field")?;
+    fields.remove("record_identity");
+    fields.remove("record_canonical");
+    fields.remove("renamed_from");
+    let bytes = crate::library_manifest::fact_value::encode(&raw)?;
+    let field: crate::library_manifest::FieldExport = crate::library_manifest::fact_value::decode(&bytes)?;
     assert!(field.record_identity.is_empty());
     assert!(field.record_canonical);
     assert!(field.renamed_from.is_empty());
@@ -1193,10 +1184,7 @@ fn standard_validation_fixture()
     )?;
     manifest.contract_metadata.api = Some(api);
     let directory = tempfile::tempdir()?;
-    std::fs::write(
-        directory.path().join("incan_stdlib_primitives.incnlib"),
-        manifest.to_json_string()?,
-    )?;
+    manifest.write_checked_interface(&directory.path().join("incan_stdlib_primitives.incnlib"))?;
     let entry = crate::loaf_index::LoafIndex::standard("incan_stdlib_primitives", directory.path())?;
     Ok((
         std::sync::Arc::new(crate::loaf_index::LoafIndex::new([entry])?),

@@ -1,0 +1,14 @@
+"""Exercise the data Loaf through its public standard namespace from inside its own test suite."""
+
+from std.datetime import Date
+
+def test_own_std_import_resolves_public_methods() -> Result[None, str]:
+    """Construct a date through the facade and read the returned fields."""
+    match Date.from_fields(2000, 2, 29):
+        case Ok(date):
+            assert date.year == 2000, "expected the leap day's year"
+            assert date.month == 2, "expected the leap day's month"
+            assert date.day == 29, "expected the leap day's day"
+            return Ok(None)
+        case Err(_):
+            return Err("the public Date constructor refused February 29, 2000")

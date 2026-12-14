@@ -5,6 +5,7 @@
 //! header; the graph's existing transfer fixed point consequently owns reads, refills, captures and repeated paths.
 
 use incan_lang::lang::builtins::{self, BuiltinFnId};
+use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::keywords::KeywordId;
 use incan_lang::lang::surface::types::{self as surface_types, SurfaceTypeId};
 use incan_lang::lang::types::collections::CollectionTypeId;
@@ -15,6 +16,7 @@ use super::flow::{Access, Conflict, ConflictKind, Event, Graph, LoanId, Place, R
 use crate::ast::{Expr, ForStmt, Pattern, Span, Spanned, SurfaceExprPayload};
 use crate::diagnostics::{CompileError, errors};
 use crate::symbols::{ResolvedType, SymbolKind, TypeInfo};
+use crate::typechecker::derive_requirements::DeriveSupport;
 use crate::typechecker::helpers::collection_type_id;
 use crate::typechecker::{TypeCheckInfo, check_stmt::TupleShape, check_stmt::classify_tuple_shape};
 
@@ -81,10 +83,11 @@ pub(in crate::typechecker) struct GraphLoop {
     pub transfer: Option<TransferNodes>,
 }
 
-/// Nodes whose dormant transfer replaces a direct list iteration when its item is moved.
+/// The direct iterable read and poll that the dormant transfer replaces when an item moves.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::typechecker) struct TransferNodes {
     pub loan: LoanId,
+    pub read: Option<usize>,
     pub transfer: usize,
     pub poll: usize,
 }
@@ -156,10 +159,16 @@ impl TypeChecker {
         }
     }
 
-    /// Whether a value can be neither copied nor cloned according to the compiler-owned type registry.
+    /// Whether a value can be neither copied nor cloned according to the surface registry or retained native
+    /// candidates. Missing native metadata supplies no evidence that iteration needs to transfer an item.
     fn value_is_not_cloneable(&self, ty: &ResolvedType) -> bool {
         if let Some(target) = self.rusttype_native_target(ty) {
             return self.value_is_not_cloneable(&target);
+        }
+        if self.native_field_clone_candidate(ty) == Some(false)
+            && self.derive_support(ty, DeriveId::Clone) != DeriveSupport::Supported
+        {
+            return true;
         }
         match ty {
             ResolvedType::RustPath(path) => {
@@ -329,6 +338,12 @@ pub(super) fn settle(graph: &mut Graph, facts: &mut TypeCheckInfo) -> Vec<Compil
                 let Some(loan) = graph.loans.get(transfer.loan.0) else {
                     continue;
                 };
+                if let Some(read) = transfer.read
+                    && matches!(&graph.nodes[read].event,
+                        Event::Access { place, access: Access::Read, .. } if place == &loan.source)
+                {
+                    graph.nodes[read].event = Event::Nothing;
+                }
                 graph.nodes[transfer.transfer].event = Event::Access {
                     place: loan.source.clone(),
                     access: Access::Move,

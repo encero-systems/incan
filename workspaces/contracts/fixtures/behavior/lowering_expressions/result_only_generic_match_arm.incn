@@ -1,0 +1,21 @@
+# behavior: A match arm fixes a result-only call parameter to the enclosing function's type parameter (#4136)
+# expect-stdout:
+#   refused
+#   7
+
+def refuse[T](reason: str) -> Result[T, str]:
+    return Err(reason)
+
+def finish[T](outcome: Result[T, str]) -> Result[T, str]:
+    result = match outcome:
+        Ok(value) => Ok(value)
+        Err(reason) => refuse(reason)
+    return result
+
+def main() -> None:
+    rejected: Result[int, str] = Err("refused")
+    accepted: Result[int, str] = Ok(7)
+    for outcome in [rejected, accepted]:
+        match finish(outcome):
+            Ok(value) => println(value)
+            Err(message) => println(message)

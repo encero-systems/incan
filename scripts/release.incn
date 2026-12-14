@@ -8,48 +8,41 @@ from std.json import JsonValue
 from pub::incan_platform.directory_retention import remove_retained_runtime_receipt, write_retained_runtime_receipt
 from pub::incan_platform.file_limits import raise_open_file_limit
 from pub::incan_platform.toolchain_location import TOOLCHAINS
-from check_support import (
-    io_result,
-    json_result,
-    make_directory,
-    read,
-    repository_root,
-    required_items,
-    write,
-    write_stderr,
-)
+from check_support import io_result, json_result, make_directory, read, repository_root, write, write_stderr
 from driver_evidence import retain_driver_build_evidence
 from native_build import (
-    DriverFactRequest, NativeContext,
-    StandardGeneration,
+    DriverFactRequest,
+    NativeContext,
     StandardProfile,
-    beside_project,
-    build_tool,
     build_shipped_tools,
-    finish_tool_build,
-    overlapping_project_capacity,
-    refused_after,
-    build_source_tools,
-    build_support_tool,
     build_standard_packages,
-    publish_support,
     readmit_build_home,
     require_unique_runtime_root,
-    start_conductor,
-    standard_profiles,
 )
-from oven_tests import host_memory, shared_memory
-from release_archive_writer import (
-    admit_archive_writer, archive_writer_plan, project_writerless_launcher, restore_publisher_launcher,
-    verify_source_defaults,
-)
+from release_archive_writer import admit_archive_writer, archive_writer_plan
 from portable_driver_pair import DriverReceipts, PortableDriverPair, driver_receipts, read_driver_pair
+from release_source import (
+    SEED_BRIDGE_SOURCE,
+    SEED_TOOL_SOURCE,
+    SourceTools,
+    build_environment,
+    exact_seed_bridge_source,
+    finish_source_closure,
+    generated_source_targets,
+    native_context,
+    prepare_candidate_home,
+    prepare_source_closure,
+)
 from release_support import (
     FAMILIES,
-    REFERENCE_CACHE_ARGUMENT, REFERENCE_JOBS_ARGUMENT, REFERENCE_OUTPUT_ARGUMENT, REFERENCE_SEED_HOME_ARGUMENT,
-    REFERENCE_SEED_LSP_ARGUMENT, REFERENCE_SOURCE_ARGUMENT, REFERENCE_TIMEOUT_ARGUMENT,
+    REFERENCE_CACHE_ARGUMENT,
+    REFERENCE_JOBS_ARGUMENT,
+    REFERENCE_OUTPUT_ARGUMENT,
+    REFERENCE_SEED_HOME_ARGUMENT,
+    REFERENCE_SEED_LSP_ARGUMENT,
+    REFERENCE_SOURCE_ARGUMENT,
+    REFERENCE_TIMEOUT_ARGUMENT,
     TOOLCHAIN_DIRECTORY,
-    TOOLCHAIN_VERSION,
     BackgroundStep,
     BaselineReport,
     Counts,
@@ -61,7 +54,6 @@ from release_support import (
     installed_builder_bakery,
     check_baseline,
     counts_json,
-    digest,
     parse_release_options,
     reclaim_paths,
     record_tree_sample,
@@ -75,26 +67,21 @@ from release_support import (
 )
 from reference_cache import CensusInputs, CensusOrigin, census_inputs, store_census, stored_census
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
-from registry_checksums import PreparedRegistrySupply, read_registry_supply, seed_registry_pins
-from registry_pin_transition import RegistryPinTransition, prepare_registry_transition
+from registry_checksums import PreparedRegistrySupply
+from registry_pin_transition import RegistryPinTransition
 from release_registry_index import RegistryIndex
-from release_reference import finish_seed, reference_cache, start_reference_census
+from release_reference import finish_seed, reference_cache, seed_conductor_bakery, start_reference_census
 from release_residents import ReleaseResidents
-from release_registry_supply import complete_registry_supply, refresh_registry_pins
+from release_registry_supply import complete_registry_supply
+from rust_std_dispatch import build_rust_std_dispatch
 from relink_source import record_oven_source, require_oven_sources
 from release_helpers import (
-    SEED_GENERATION_SOURCES,
     command_text,
     host_target,
     install_program,
-    manifest_string,
-    optional_string,
     read_json,
     record_release_tree_bytes,
     release_tree_bytes_json,
-    replace_json,
-    require_commit,
-    set_manifest_string,
     write_difference,
     ReleaseTreeBytes,
 )
@@ -109,37 +96,14 @@ from release_run import (
     require_release_step_at,
     timed_release_step_at,
 )
-from release_pin import C_TOOLCHAIN_PINS, RELEASE_TRUST, adopt_pinned_bundle, require_pinned_source
-from release_programs import bundle_programs
+from build_toolchain_pin import PIN_FILE, read_pin
+from release_pin import adopt_pinned_bundle, pinned_seed_source, require_pinned_source
 from release_receipts import REFERENCE_ORIGIN, phase, refused, write_receipt
 from release_signer import adopt_signed_bundle, stamp_release_signer
 from release_verification import remove_passing_work_trees, verified_installation
 from release_verifier_teardown import finish_installed_verifier
-from relink_driver import DriverBuild, Relink, release_relink, seed_candidate_toolchain, withdraw_seed_providers
+from relink_driver import DriverBuild, Relink, release_relink
 from verify_fixed_point import prove_fixed_point
-
-const SEED_BRIDGE_SOURCES: FrozenList[str] = [
-    "loaves/compiler/internal_models/src/checker_records.incn",
-    "loaves/compiler/internal_models/src/compiled_body_rows.incn",
-]
-# The dev.8 seed exposes the checked RowSet interface. Its two compiler readers have a bootstrap spelling using that
-# interface; the plan-function records are Rust in incan_mir_plan_native and have no Incan reader to bridge.
-# Authenticate both ends so that a change to a qualified reader cannot silently compile through a stale seed
-# implementation.
-const SEED_ROW_READERS: FrozenList[str] = [
-    "loaves/compiler/internal_models/src/namespace_rows.incn",
-    "loaves/compiler/internal_models/src/plan_wire_rows.incn",
-]
-const SEED_ROW_BLOBS: FrozenList[str] = [
-    "a908ce5b343728c59734a0d049f6b6c98209fd24", "35b42a2864d4c11b76ab03efcdf7876c40072bc2",
-    "4db20dca287cb21e8b5eae59606db5e7dc8d6bf3", "eea255210422c60d32935990c55cd20456efc44c",
-]
-const SEED_ROW_BLOBS_WITH_ENTRY_VERIFICATION: FrozenList[str] = [
-    "57239d8f2e7e6abd83c3c8ed5b2e7c47c6c8c4ac", "35b42a2864d4c11b76ab03efcdf7876c40072bc2",
-    "4db20dca287cb21e8b5eae59606db5e7dc8d6bf3", "eea255210422c60d32935990c55cd20456efc44c",
-]
-const SEED_BRIDGE_SOURCE: str = "seed-bridge-source"
-const SEED_TOOL_SOURCE: str = "seed-tool-source"
 
 
 def main() -> None:
@@ -216,7 +180,9 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
     evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, installed_directory)?
     if not run.options.prove_fixed_point and not adopted:
         reclaim(run, "build-lane", [run.paths.lane])?
-    reclaim(run, "reference-scratch", [run.paths.output.joinpath("reference-contracts-scratch")])?
+    reclaim(run, "reference-scratch", [
+        run.paths.output.joinpath("reference-contracts-scratch"), seed_conductor_bakery(run),
+    ])?
     if not run.options.prove_fixed_point and not adopted:
         reclaim(run, "source-targets", generated_source_targets(run))?
     mut counts: Option[Counts] = None
@@ -410,6 +376,10 @@ def prepare_release(options: ReleaseOptions) -> Result[ReleaseRun, str]:
     if not seed_lsp.is_file():
         return Err(f"missing seed language server: {seed_lsp.0}")
     target = host_target()?
+    mut seed_source = ""
+    if options.verified_bundle == "":
+        pin = command_text("git", ["-C", root.0, "show", f"{options.source_sha}:{PIN_FILE}"])?
+        seed_source = pinned_seed_source(read_pin(pin)?, target, options.seed_source)?
     io_result(options.output.mkdir(true, false))?
     output = io_result(options.output.resolve())?
     paths = release_paths(output)
@@ -417,7 +387,7 @@ def prepare_release(options: ReleaseOptions) -> Result[ReleaseRun, str]:
     make_directory(paths.lane.joinpath("out"))?
     write(paths.output.joinpath("timings.tsv"), "")?
     trace = ReleaseTrace.open(paths.output.joinpath("trace"))?
-    run = ReleaseRun(
+    mut run = ReleaseRun(
         root=root,
         options=options,
         paths=paths,
@@ -428,6 +398,8 @@ def prepare_release(options: ReleaseOptions) -> Result[ReleaseRun, str]:
         started=Instant.now(),
         trace=trace,
     )
+    if seed_source != "":
+        run.options.seed_source = seed_source
     phase(run, "initializing")?
     return Ok(run)
 
@@ -465,258 +437,41 @@ def materialize_source(run: ReleaseRun) -> Result[None, str]:
     return Ok(None)
 
 
-def prepare_candidate_home(run: ReleaseRun) -> Result[tuple[PreparedRegistrySupply, RegistryPinTransition], str]:
-    """Select immutable seed artifacts by absolute identity inside a fresh writable candidate home."""
-    seed_directory = seed_toolchain_directory(run.seed_home)?
-    seed = run.seed_home.joinpath(seed_directory)
-    make_directory(run.paths.toolchain)?
-    # A seed of the previous version reads the candidate home through its own version's directory name.
-    seed_version = manifest_string(read_json(seed.joinpath("toolchain.json"))?, "name")?
-    if seed_version != TOOLCHAIN_VERSION:
-        if seed_version == "" or Path(seed_version).name() != seed_version or seed_version in [".", ".."]:
-            return Err(f"the seed toolchain manifest has an invalid version: {seed_version}")
-        alias = run.paths.home.joinpath(TOOLCHAINS).joinpath(seed_version)
-        io_result(alias.symlink_to(Path(run.paths.toolchain.name())))?
-    seed_candidate_toolchain(seed, run.paths.toolchain)?
-    apply_release_trust(run.paths.source, run.paths.toolchain)?
-    supply = read_registry_supply(run.paths.source, run.root)?
-    stage_pins = seed_registry_pins(run.root, run.options.seed_source)?
-    transition = prepare_registry_transition(run.paths.toolchain, stage_pins, supply, run.target)?
-    context = native_context(run, run.seed_oven, run.paths.home)
-    verify_source_defaults(context, supply.pins, supply.evidence, supply.coordinates())?
-    preserve_registry_lock(run.paths.toolchain)?
-    retain_seed_digests(run, seed)?
-    if run.target == "x86_64-unknown-linux-gnu":
-        clang_started = Instant.now()
-        clang = fetch_c_toolchain(run)?
-        append_timing(run.paths.output.joinpath("timings.tsv"), "c-toolchain", clang_started.elapsed().as_secs_f64())?
-        set_manifest_string(run.paths.toolchain.joinpath("toolchain.json"), "c_compiler", clang.0)?
-    rust_step = release_step(
-        run,
-        "rust",
-        "rustup",
-        ["run", "1.98.0", "rustc", "-vV"],
-        run.paths.source,
-        {"RUSTUP_TOOLCHAIN": "1.98.0"},
-    )
-    require_release_step(run, rust_step)?
-    return Ok((supply, transition))
-
-
-def apply_release_trust(source: Path, toolchain: Path) -> Result[None, str]:
-    """Carry the release-configured ordinary publisher defaults in the installed toolchain description."""
-    policy = read_json(source.joinpath(RELEASE_TRUST))?
-    publishers = required_items(policy, "default_publishers")?
-    path = toolchain.joinpath("toolchain.json")
-    mut fields = json_result(read_json(path)?.expect_object())?
-    fields["default_trusted_publishers"] = JsonValue.array(publishers)
-    return replace_json(path, JsonValue.object(fields))
-
-
-model SourceTools:
-    """The completed conductor and any source provider work that follows seed-home retirement."""
-
-    context: NativeContext
-    seed_repo: Path
-    helper: Option[Path]
-
-
-def prepare_source_closure(run: ReleaseRun, transition: RegistryPinTransition) -> Result[SourceTools, str]:
-    """Build the seed-home tools, overlapping the candidate providers with the conductor when capacity permits."""
-    phase(run, "source-closure")?
-    seed = seed_tool_context(run)?
-    if transition.needed() or overlapping_project_capacity(seed.jobs, seed.memory) is None:
-        conductor, helper = build_source_tools(seed, run.seed_home)?
-        return Ok(SourceTools(context=stage_driver_context(run, conductor), seed_repo=seed.repo, helper=Some(helper)))
-    pending = start_conductor(seed)?
-    match source_providers_beside(run, beside_project(seed), pending.plan.destination):
-        Ok(_) =>
-            conductor = finish_tool_build(seed, pending)?
-            return Ok(SourceTools(context=stage_driver_context(run, conductor), seed_repo=seed.repo, helper=None))
-        Err(message) => return Err(refused_after(Some(pending.worker), message))
-
-
-def finish_source_closure(
-    run: ReleaseRun, tools: SourceTools, supply: PreparedRegistrySupply, transition: RegistryPinTransition,
-) -> Result[tuple[Candidate, Option[RegistryIndex]], str]:
-    """Finish the candidate's source providers after the seed home's last resident has exited."""
-    context = tools.context
-    candidate = Candidate(context=context, oven=Path(context.builder), lsp=Path(""))
-    match tools.helper:
-        None => return Ok((candidate, None))
-        Some(helper) =>
-            mut index: Option[RegistryIndex] = None
-            if transition.needed():
-                index = Some(refresh_source_closure(run, tools, helper, supply, transition)?)
-            phase(run, "source-providers")?
-            source_providers(run, context, helper)?
-            return Ok((candidate, index))
-
-
-def refresh_source_closure(
-    run: ReleaseRun, tools: SourceTools, helper: Path, supply: PreparedRegistrySupply,
-    transition: RegistryPinTransition,
-) -> Result[RegistryIndex, str]:
-    """Finish the registry generation before any candidate provider can link a retired seed entry."""
-    context = tools.context
-    if let Some(plan) = archive_writer_plan(run.paths.source, run.paths.toolchain, run.target)?:
-        phase(run, "archive-writer")?
-        admit_archive_writer(context, helper, plan)?
-        restore_publisher_launcher(tools.seed_repo, run.paths.source)?
-        publisher = stage_driver_context(run, run.seed_oven).with_repo(tools.seed_repo)
-        _ = build_tool(publisher, "oven", false, "conductor-publisher-build")?
-    phase(run, "registry-pin-refresh")?
-    return refresh_registry_pins(context, run.target, supply, transition)
-
-
-def source_providers_beside(run: ReleaseRun, seed_context: NativeContext, conductor: Path) -> Result[None, str]:
-    """Build the support helper, then the source providers, in the capacity a running conductor build leaves."""
-    helper = build_support_tool(seed_context, run.seed_home)?
-    context = beside_project(stage_driver_context(run, conductor))
-    return source_providers(run, context, helper)
-
-
-def source_providers(run: ReleaseRun, context: NativeContext, helper: Path) -> Result[None, str]:
-    """Replace the seed's providers in the candidate home with the support closure and the standard Loaves."""
-    withdraw_seed_providers(run.paths.home)?
-    readmit_build_home(context, helper, "source-home-readmit")?
-    publish_support(context, helper)?
-    require_unique_runtime_root(context)?
-    return build_standard_packages(context, helper, "", standard_profiles(StandardGeneration.SourceClosure))
-
-
-def seed_tool_context(run: ReleaseRun) -> Result[NativeContext, str]:
-    """
-    Select the source tree from which the released seed builds the conductor and the support helper.
-
-    A seed whose registry closure lacks the archive writer's Loaves builds both from the writer-less projection, and
-    that conductor later compiles those Loaves for the candidate.
-    """
-    context = native_context(run, run.seed_oven, run.seed_home)
-    seed_toolchain = run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?)
-    writer = archive_writer_plan(run.paths.source, seed_toolchain, run.target)?
-    if run.options.seed_source == "":
-        if writer is not None:
-            return Err("a seed whose registry closure lacks the archive writer's Loaves needs --seed-source")
-        return Ok(context)
-    source = seed_tool_source(run)?
-    if writer is not None:
-        project_writerless_launcher(source)?
-    return Ok(context.with_repo(source))
-
-
-def seed_tool_source(run: ReleaseRun) -> Result[Path, str]:
-    """
-    Check out the qualified source with the seed generation's own sources for the native crates the seed installs.
-
-    A seed-built tool links the seed's installed native crates, and the seed refuses a build whose selected sources for
-    such a crate differ from those it was built from. The conductor and support helper therefore take exactly those
-    crates' sources from the seed's commit and every other source from the qualified commit. Every later producer,
-    and so every shipped artifact, builds the qualified sources alone.
-    """
-    _ = require_commit(run.root, run.options.seed_source, "--seed-source")?
-    mut selected_source = run.options.source_sha
-    if run.options.seed_bridge != "":
-        verify_bridge = ["-C", run.root.0, "rev-parse", "--verify", f"{run.options.seed_bridge}^{{commit}}"]
-        if command_text("git", verify_bridge)?.strip() != run.options.seed_bridge:
-            return Err(f"--seed-bridge does not identify a commit in this repository: {run.options.seed_bridge}")
-        parent_text = command_text("git", ["-C", run.root.0, "show", "-s", "--format=%P", run.options.seed_bridge])?.strip()
-        parents = [parent for parent in parent_text.split(" ") if parent != ""]
-        changed = command_text(
-            "git",
-            [
-                "-C",
-                run.root.0,
-                "diff-tree",
-                "--no-commit-id",
-                "--name-only",
-                "-r",
-                run.options.source_sha,
-                run.options.seed_bridge,
-            ],
-        )?
-        paths = [line for line in changed.split("\n") if line != ""]
-        mut row_blobs: list[str] = []
-        if len(paths) == len(SEED_BRIDGE_SOURCES) + len(SEED_ROW_READERS):
-            mut refs = ["-C", run.root.0, "rev-parse"]
-            for path in SEED_ROW_READERS:
-                refs.append(run.options.source_sha + ":" + path)
-                refs.append(run.options.seed_bridge + ":" + path)
-            row_blobs = command_text("git", refs)?.strip().split("\n")
-        validate_seed_bridge(run.options.source_sha, run.options.seed_bridge, parents, paths, row_blobs)?
-        selected_source = run.options.seed_bridge
-    root = run.paths.output.joinpath(SEED_TOOL_SOURCE)
-    clone = ["clone", "--shared", "--no-checkout", run.root.0, root.0]
-    require_release_step(run, release_step(run, "seed-tool-clone", "git", clone, run.root, {}))?
-    checkout = ["-C", root.0, "checkout", "--detach", selected_source]
-    require_release_step(run, release_step(run, "seed-tool-checkout", "git", checkout, run.root, {}))?
-    mut restore = ["-C", root.0, "restore", f"--source={run.options.seed_source}", "--staged", "--worktree", "--"]
-    for path in SEED_GENERATION_SOURCES:
-        restore.append(path)
-    require_release_step(run, release_step(run, "seed-tool-generation", "git", restore, run.root, {}))?
-    return Ok(root)
-
-
-def exact_seed_bridge_source(run: ReleaseRun) -> Result[Path, str]:
-    """Materialize the authenticated bridge without seed-generation source restoration for its intermediate compiler."""
-    root = run.paths.output.joinpath(SEED_BRIDGE_SOURCE)
-    clone = ["clone", "--shared", "--no-checkout", run.root.0, root.0]
-    require_release_step(run, release_step(run, "bridge-source-clone", "git", clone, run.root, {}))?
-    checkout = ["-C", root.0, "checkout", "--detach", run.options.seed_bridge]
-    require_release_step(run, release_step(run, "bridge-source-checkout", "git", checkout, run.root, {}))?
-    return Ok(root)
-
-
-pub def validate_seed_bridge(source: str, bridge: str, parents: list[str], paths: list[str], row_blobs: list[str] = []) -> Result[None, str]:
-    """Require one direct-child seed bridge whose complete diff is the authenticated compatibility surface."""
-    if parents != [source]:
-        return Err(f"--seed-bridge {bridge} must have qualified source {source} as its only parent")
-    signatures = [path for path in SEED_BRIDGE_SOURCES]
-    if sorted(paths) == sorted(signatures) and len(row_blobs) == 0:
-        return Ok(None)
-    if sorted(paths) == sorted(signatures + [path for path in SEED_ROW_READERS]):
-        if row_blobs == [blob for blob in SEED_ROW_BLOBS] or row_blobs == [blob for blob in SEED_ROW_BLOBS_WITH_ENTRY_VERIFICATION]:
-            return Ok(None)
-        return Err("--seed-bridge contains an unrecognized bootstrap row reader")
-    return Err(f"--seed-bridge changes unsupported paths: {", ".join(sorted(paths))}")
-
-
 def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Candidate, str]:
     """Bootstrap through an authenticated bridge when needed, then build and select only the qualified compiler."""
-    mut seed_builder = run.seed_oven.0
-    mut seed_driver_home = run.seed_home.0
+    mut seed_builder = run.seed_oven.0.clone()
+    mut seed_driver_home = run.seed_home.0.clone()
     if run.options.seed_bridge != "":
         build_bridge_compiler(run, candidate)?
         seed_builder = ""
         seed_driver_home = run.paths.home.0
     driver_started = Instant.now()
     driver_span = run.trace.begin("driver-build")?
-    driver_result = release_relink(
-        Relink(
-            repo=run.paths.source,
-            bootstrap=run.paths.lane.joinpath("bootstrap"),
-            toolchain_home=run.paths.home,
-            builder=candidate.oven.0,
-            stdlib=run.paths.source.joinpath("loaves/stdlib").0,
-            profile="release",
-            log=run.paths.output.joinpath("driver-build.log"),
-            trace_directory=run.paths.output.joinpath("trace").0,
-            seed_builder=seed_builder,
-            seed_driver_home=seed_driver_home,
-        ),
+    relink = Relink(
+        repo=run.paths.source,
+        bootstrap=run.paths.lane.joinpath("bootstrap"),
+        toolchain_home=run.paths.home,
+        builder=candidate.oven.0,
+        stdlib=run.paths.source.joinpath("loaves/stdlib").0,
+        profile="release",
+        log=run.paths.output.joinpath("driver-build.log"),
+        trace_directory=run.paths.output.joinpath("trace").0,
+        seed_builder=seed_builder,
+        seed_driver_home=seed_driver_home,
     )
+    driver_result = release_relink(relink)
     run.trace.finish(driver_span)?
-    built = driver_result?
+    first = driver_result?
     append_timing(run.paths.output.joinpath("timings.tsv"), "driver-build", driver_started.elapsed().as_secs_f64())?
     context = native_context(run, candidate.oven, run.paths.home)
     helper = run.paths.lane.joinpath("out/native-builds/toolchain-native")
-    pair = build_candidate_providers(context, helper, built)?
+    built, retained = retain_candidate_compiler(context, helper, relink, first)?
     evidence = retain_driver_build_evidence(run.paths.toolchain, run.paths.source, run.paths.output, built.executable, built.companion)?
     # The language server's and Oven's Rust closures import the release providers, so they are published first.
     build_standard_packages(context, helper, "candidate-", [StandardProfile.Release])?
     return Ok(Candidate(
         context=context, oven=candidate.oven, lsp=Path(""), driver=Some(built.executable),
-        driver_evidence=Some(evidence), driver_pair=Some(pair),
+        driver_evidence=Some(evidence), driver_pair=Some(retained),
     ))
 
 
@@ -747,15 +502,33 @@ def build_bridge_compiler(run: ReleaseRun, candidate: Candidate) -> Result[None,
     return Ok(None)
 
 
-def build_candidate_providers(context: NativeContext, helper: Path, built: DriverBuild) -> Result[PortableDriverPair, str]:
-    """Readmit the selected compiler and retain its exact producing Facts from the Bakery that built it."""
+def retain_candidate_compiler(
+    context: NativeContext, helper: Path, relink: Relink, first: DriverBuild,
+) -> Result[tuple[DriverBuild, PortableDriverPair], str]:
+    """Rebuild from the same sources only if retention found a missing native unit."""
+    if let Some(pair) = build_candidate_providers(context, helper, first)?:
+        return Ok((first, pair))
+    mut retry = relink.clone()
+    retry.log = relink.log.parent().joinpath("driver-build-missing-unit.log")
+    rebuilt = release_relink(retry)?
+    if let Some(pair) = build_candidate_providers(context, helper, rebuilt)?:
+        return Ok((rebuilt, pair))
+    return Err("the producing Bakery still lacks a native compiler unit after rebuilding it")
+
+
+def build_candidate_providers(
+    context: NativeContext, helper: Path, built: DriverBuild,
+) -> Result[Option[PortableDriverPair], str]:
+    """Readmit and retain the compiler pair; a successful helper without a report found a missing unit."""
     result = context.lane.joinpath("driver-binary-facts.json")
     if result.exists() or result.is_symlink():
         return Err(f"candidate driver Fact report already exists: {result.0}")
     request = DriverFactRequest(compiler_home=built.compiler_home, driver=built.executable, linker=built.companion, destination=result)
     readmit_build_home(context, helper, "candidate-driver-readmit", Some(request))?
+    if not result.is_file():
+        return Ok(None)
     require_unique_runtime_root(context)?
-    return read_driver_pair(result)
+    return read_driver_pair(result).map((pair) => Some(pair))
 
 
 def build_bundle(
@@ -783,6 +556,9 @@ def pack_bundle(run: ReleaseRun, oven: Path, lsp: Path) -> Result[tuple[Path, Pa
     _ = io_result(lsp.copy(bundle_lsp, true, true))?
     context = native_context(run, bundle_oven, run.paths.home)
     record_oven_source(context, require_oven_sources(context, bundle_oven)?)?
+    build_rust_std_dispatch(run.paths.source, run.paths.toolchain)?
+    mut environment = build_environment(run, run.paths.home, bundle_oven)
+    environment["INCAN_RELEASE_GRAPH_SEED_HOME"] = run.seed_home.0
     require_release_step(
         run,
         release_step(
@@ -791,7 +567,7 @@ def pack_bundle(run: ReleaseRun, oven: Path, lsp: Path) -> Result[tuple[Path, Pa
             bundle_oven.0,
             ["toolchain", "pack", run.paths.bundle.joinpath("toolchain.tar.zst").0],
             run.paths.source,
-            build_environment(run, run.paths.home, bundle_oven),
+            environment,
         ),
     )?
     return Ok((bundle_oven, bundle_lsp))
@@ -1083,137 +859,11 @@ def census_step(
     )
 
 
-def stage_driver_context(run: ReleaseRun, builder: Path) -> NativeContext:
-    """Use the candidate home with the stage's proof while its selected driver still belongs to the stage."""
-    mut context = native_context(run, builder, run.paths.home)
-    context.seed_driver_home = run.seed_home.0
-    return context
-
-
-def native_context(run: ReleaseRun, builder: Path, home: Path) -> NativeContext:
-    """Create the explicit native-production context for one selected Oven and home."""
-    return NativeContext(
-        repo=run.paths.source,
-        lane=run.paths.lane,
-        home=home,
-        builder=builder.0,
-        stdlib=run.paths.source.joinpath("loaves/stdlib").0,
-        evidence=run.paths.output,
-        timings=run.paths.output.joinpath("timings.tsv"),
-        jobs=run.options.jobs,
-        memory=shared_memory(host_memory()),
-        timeout_seconds=run.options.timeout_seconds,
-        trace=Some(run.trace),
-    )
-
-
-def build_environment(run: ReleaseRun, home: Path, oven: Path) -> Dict[str, str]:
-    """Give each release child and its Rust workers the launcher selected for its home."""
-    stdlib = run.paths.source.joinpath("loaves/stdlib").0
-    return {
-        "INCAN_HOME": home.0,
-        "INCAN_STDLIB": stdlib,
-        "INCAN_NO_BANNER": "1",
-        # A seed of 0.6.0-dev.9 or earlier still starts resident owners unless told not to.
-        "OVEN_OWNER": "off",
-        "OVEN_ENGINE_BINARY": oven.0,
-        "RUSTUP_TOOLCHAIN": "1.98.0",
-        "INCAN_RUST_INCREMENTAL": "0",
-        "DEV8_LANE": run.paths.lane.0,
-        "SELFBUILD_HOME": home.0,
-        "SELFBUILD_OVEN": oven.0,
-        "SELFBUILD_STDLIB": stdlib,
-    }
-
-
-def preserve_registry_lock(toolchain: Path) -> Result[None, str]:
-    """Keep a relative registry-lock path meaningful after the seed manifest becomes candidate-owned."""
-    path = toolchain.joinpath("toolchain.json")
-    value = read_json(path)?
-    lock = optional_string(value, "registry_lock")?
-    if lock == "":
-        return Ok(None)
-    record = Path(lock)
-    if not record.is_file():
-        return Err(f"seed registry producer record is absent: {lock}")
-    linked = toolchain.joinpath("registry-producer")
-    io_result(linked.symlink_to(record.parent()))?
-    return set_manifest_string(path, "registry_lock", f"registry-producer/{record.name()}")
-
-
-def retain_seed_digests(run: ReleaseRun, seed: Path) -> Result[None, str]:
-    """Retain the selected seed command and manifest digests."""
-    mut text = f"{digest(run.seed_oven)?}  {run.seed_oven.0}\n"
-    text += f"{digest(seed.joinpath("toolchain.json"))?}  {seed.0}/toolchain.json\n"
-    return write(run.paths.output.joinpath("seed.sha256"), text)
-
-
 def relocate_rust(run: ReleaseRun) -> Result[RelocatedRust, str]:
     """Select a verified shared copy of the pinned sysroot at a second path with different file identities."""
     sysroot = Path(command_text("rustup", ["run", "1.98.0", "rustc", "--print", "sysroot"])?.strip())
     cache = release_rust_cache_root(run.seed_home)
     return shared_relocated_sysroot(sysroot, cache)
-
-
-def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
-    """Pull the pinned Linux Clang artifact with oras and unpack its sole gzip-compressed tar layer in Incan."""
-    pins = read_json(run.paths.source.joinpath(C_TOOLCHAIN_PINS))?
-    registry = manifest_string(pins, "registry")?
-    clang = json_result(pins.require("clang").and_then((value) => value.require(run.target)))?
-    repository = manifest_string(clang, "repository")?
-    digest_value = manifest_string(clang, "digest")?
-    download = run.paths.output.joinpath("c-toolchain-download")
-    require_release_step(
-        run,
-        release_step(
-            run,
-            "c-toolchain-pull",
-            "oras",
-            ["pull", f"{registry}/{repository}@{digest_value}", "--output", download.0],
-            run.paths.source,
-            {},
-        ),
-    )?
-    archives = io_result(download.rglob("*.tar.gz"))?
-    if len(archives) != 1:
-        return Err("pinned Clang artifact must contain one .tar.gz layer")
-    unpacked = run.paths.output.joinpath("c-toolchain-unpacked")
-    make_directory(unpacked)?
-    program = bundle_programs().archive_unpack
-    arguments = program.build_arguments("run", run.paths.source.joinpath(program.project))
-    require_release_step(
-        run,
-        release_step(
-            run,
-            "c-toolchain-unpack",
-            run.seed_oven.0,
-            arguments + ["--", archives[0].0, unpacked.0],
-            run.paths.source,
-            build_environment(run, run.seed_home, run.seed_oven),
-        ),
-    )?
-    roots = [path for path in io_result(unpacked.iterdir())? if path.is_dir()]
-    if len(roots) != 1 or not roots[0].joinpath("bin/clang").is_file():
-        return Err("pinned Clang archive has an unexpected root")
-    destination = run.paths.toolchain.joinpath("c-toolchain/clang")
-    make_directory(destination.parent())?
-    _ = io_result(roots[0].move(destination))?
-    io_result(download.remove_tree())?
-    io_result(unpacked.remove_tree())?
-    return Ok(destination.joinpath("bin/clang"))
-
-
-def generated_source_targets(run: ReleaseRun) -> list[Path]:
-    """Name release-produced source and target roots whose binaries have already moved to the lane, home, or bundle."""
-    return [
-        run.paths.output.joinpath(SEED_BRIDGE_SOURCE),
-        run.paths.output.joinpath(SEED_TOOL_SOURCE),
-        run.paths.source.joinpath("workspaces/oven/target"),
-        run.paths.source.joinpath("workspaces/contracts/target"),
-        run.paths.source.joinpath("loaves/toolchain/incan-lsp/target"),
-        run.paths.source.joinpath("loaves/toolchain/incan-rustc-driver/target"),
-        run.paths.source.joinpath("loaves/compiler/incan_native_runtime/target"),
-    ]
 
 
 def reclaim(run: ReleaseRun, label: str, paths: list[Path]) -> Result[None, str]:

@@ -1,4 +1,4 @@
-"""Bind standalone source imports to exact compiled registry Loaves before checking their Rust items."""
+"""Resolve the registry dependencies of standalone source before checking its Rust items."""
 
 from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
@@ -20,7 +20,6 @@ from registry_units import RegistryDemand, RegistryUnits
 from registry_binding import RegistryBindings
 from native_closure_input import native_bindings
 from native_references import closure_reference, native_anchors
-from toml_fields import optional_string, optional_strings, read_manifest
 from toolchain import NativeCrate, Toolchain
 from unit_transport import captured_source_arguments, descriptor_path, publish_unit_document
 from unit import UnitDescription
@@ -37,21 +36,22 @@ pub def standalone_crates(
     asked: Option[UnitDescription] = None,
 ) -> Result[list[NativeCrate], str]:
     """
-    Resolve standalone Rust imports against the toolchain's compiled registry. Their transitive dependencies are found
-    through the toolchain's search index, which names every registry directory.
+    Resolve standalone Rust imports that need compiled registry units. The linked description already binds the
+    installation's own support crates. The toolchain's search index covers the registry's transitive dependencies.
 
     1. Ask the compiler for import syntax from the ordinary source graph, of `asked` when the caller names the
        description it will key the unit by, else of `described`.
-    2. Merge each crate's version and feature requests, using known defaults for omitted versions.
+    2. Merge each crate's version and feature requests, using standard package defaults or the installed binding
+       when the source has no version requirement.
     3. Bind one exact registry artifact per crate.
     """
     # 1. Parsing, including local module discovery, belongs to the compiler.
-    mut parsed = described
+    mut parsed = described.clone()
     if let Some(linked) = asked:
         parsed = linked
     requests = source_requests(parsed, toolchain)?
     # 2. A crate has one version requirement and the union of its requested features.
-    selections = merged_requests(requests)?
+    selections = merged_requests(requests, toolchain.externs)?
     if len(selections) == 0:
         return Ok([])
     # 3. The ordinary registry resolver selects exact artifacts and refuses missing or ambiguous units.
@@ -87,7 +87,7 @@ pub def bind_published(
     coherent producers without overriding an authored feature request; the compiler enforces the bindings of the
     standard Loaves a checked program actually reaches.
     """
-    mut bound = registry
+    mut bound = registry.clone()
     mut bindings = RegistryBindings.index(bound.units, toolchain.native_closures)
     for entry in bindings.bound_entries(bound.units, published_bindings(unit, toolchain, roots)?)?:
         if ("target", entry) not in bound.anchors:
@@ -211,8 +211,10 @@ def retain_imports(path: Path, identity: str, records: list[JsonValue]) -> Resul
     return publish_binary(path, encode_imports(identity, records)?)
 
 
-def merged_requests(requests: list[JsonValue]) -> Result[dict[str, RegistrySelection], str]:
-    """Merge repeated crate requests; an explicit annotation governs unannotated imports of the same crate."""
+def merged_requests(
+    requests: list[JsonValue], installed: list[NativeCrate],
+) -> Result[dict[str, RegistrySelection], str]:
+    """Merge registry requests. A version or feature request can select a registry binding over an installed alias."""
     mut versions: dict[str, str] = {}
     mut features: dict[str, list[str]] = {}
     for request in requests:
@@ -241,10 +243,14 @@ def merged_requests(requests: list[JsonValue]) -> Result[dict[str, RegistrySelec
                 requirement=versions[name],
                 features=features[name],
             )
-        else:
-            mut selected = known_request(name)?
+            continue
+        if let Some(mut selected) = known_registry_request(name)?:
             selected.features = unique(selected.features + features[name])
             selections[name] = selected
+            continue
+        # A plain import of already-linked support adds no registry request.
+        if len(features[name]) > 0 or name not in [native.name for native in installed]:
+            return Err(f"unknown Rust crate `{name}`: no version specified; add @ \"VERSION\" to its import")
     return Ok(selections)
 
 
@@ -254,15 +260,15 @@ def import_features(request: JsonValue) -> Result[list[str], str]:
     return strings(value, []).map_err((_) => "invalid Rust import features")
 
 
-def known_request(name: str) -> Result[RegistrySelection, str]:
-    """Read a known crate's default request from the standard packages' authored dependency declarations."""
+def known_registry_request(name: str) -> Result[Option[RegistrySelection], str]:
+    """Read the default registry request from the standard packages' authored dependency declarations."""
     for intent in standard_intents()?:
         for request in intent.rust_inputs:
             if request.alias == name and request.loaf == Some(f"crates-io/{name}") and request.version != "":
-                return Ok(
+                return Ok(Some(
                     RegistrySelection(
                         loaf=f"crates-io/{name}", requirement=request.version, features=request.features,
                         default_features=request.default_features,
                     ),
-                )
-    return Err(f"unknown Rust crate `{name}`: no version specified; add @ \"VERSION\" to its import")
+                ))
+    return Ok(None)

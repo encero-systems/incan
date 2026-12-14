@@ -54,4 +54,6 @@ Loaf manifests currently describe package names and dependency intent, but do no
 
 `incan inspect codegraph` exposes checked declaration and call relationships across Incan and Rust. It can return parseable facts for units that fail checking, with explicit warnings and degraded state. Strict inspection refuses those units.
 
+A Rust declaration from a built Loaf carries the Oven identity of the native artifact that supplied it. This lets a source-level interop call be traced to its build receipt. Compatibility imports carry the provenance of the imported facts.
+
 See [Layering](layering.md), [CLI reference](../../tooling/reference/cli_reference.md) and [contract families](https://github.com/encero-systems/incan/blob/main/workspaces/contracts/README.md).

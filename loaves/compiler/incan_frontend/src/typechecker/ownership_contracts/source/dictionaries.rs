@@ -4,8 +4,8 @@ use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_semantics_core::CanonicalSymbolId;
 
-use super::{Builder, Event, Expr, LoanId, Path, Spanned, Unavailable};
-use crate::ast::{CallArg, MatchArm, MatchBody, Pattern, PatternArg};
+use super::{Builder, Event, Expr, LoanId, Path, Spanned, Unavailable, matches::MatchUse};
+use crate::ast::{CallArg, MatchArm, Pattern, PatternArg};
 use crate::typechecker::ownership_contracts::flow::{DictionaryLookup, Projection};
 
 impl Builder<'_> {
@@ -37,7 +37,7 @@ impl Builder<'_> {
     }
 
     /// Remove pattern aliases after the branch in which their declarations are in scope.
-    pub(super) fn leave_dictionary_bindings(&mut self, bindings: &[CanonicalSymbolId]) {
+    pub(super) fn leave_pattern_bindings(&mut self, bindings: &[CanonicalSymbolId]) {
         for identity in bindings {
             self.aliases.remove(identity);
         }
@@ -49,6 +49,7 @@ impl Builder<'_> {
         &mut self,
         lookup: &Spanned<Expr>,
         arms: &[Spanned<MatchArm>],
+        usage: MatchUse<'_>,
         incoming: Vec<usize>,
     ) -> Result<Option<Vec<usize>>, Unavailable> {
         let Some((receiver, key)) = self.dictionary_lookup(lookup) else {
@@ -81,10 +82,11 @@ impl Builder<'_> {
             } else {
                 remaining.clone()
             };
-            let continuing = match &arm.node.body {
-                MatchBody::Expr(value) => self.expression(value, arm_input, false)?,
-                MatchBody::Block(body) => self.block(body, arm_input)?,
+            let arm_usage = match usage {
+                MatchUse::Store(_) => usage,
+                _ => MatchUse::Statement,
             };
+            let continuing = self.match_arm_body(arm, arm_usage, arm_input)?;
             for (identity, _) in arm_loans {
                 self.aliases.remove(&identity);
             }
@@ -119,7 +121,8 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// Select only the checker-authenticated optional dictionary lookup and its one evaluated key.
+    /// Select a checked optional lookup that needs to keep its uncopyable payload in the dictionary.
+    /// A copyable lookup constructs its ordinary owned Option even in a body that also declares place loans.
     fn dictionary_lookup<'a>(&self, expression: &'a Spanned<Expr>) -> Option<(&'a Spanned<Expr>, &'a Spanned<Expr>)> {
         let Expr::MethodCall(receiver, _, _, arguments) = &expression.node else {
             return None;
@@ -132,18 +135,21 @@ impl Builder<'_> {
         let [CallArg::Positional(key)] = arguments.as_slice() else {
             return None;
         };
-        Some((receiver, key))
+        let payload = self.checker.type_info.expr_type(expression.span)?.option_inner_type()?;
+        self.checker
+            .value_type_cannot_be_copied(payload)
+            .then_some((receiver, key))
     }
 
     /// Resolve every binding introduced by one accepted match pattern to its canonical declaration identity.
     fn dictionary_arm_bindings(&self, pattern: &Spanned<Pattern>) -> Result<Vec<CanonicalSymbolId>, Unavailable> {
         let mut bindings = Vec::new();
-        self.collect_dictionary_bindings(pattern, &mut bindings)?;
+        self.collect_scoped_bindings(pattern, &mut bindings)?;
         Ok(bindings)
     }
 
     /// Recursively retain binding identities without deriving ownership from pattern spelling.
-    fn collect_dictionary_bindings(
+    fn collect_scoped_bindings(
         &self,
         pattern: &Spanned<Pattern>,
         bindings: &mut Vec<CanonicalSymbolId>,
@@ -165,17 +171,17 @@ impl Builder<'_> {
                 for argument in arguments {
                     match argument {
                         PatternArg::Positional(inner) | PatternArg::Named(_, inner) => {
-                            self.collect_dictionary_bindings(inner, bindings)?;
+                            self.collect_scoped_bindings(inner, bindings)?;
                         }
                     }
                 }
             }
             Pattern::Tuple(items) | Pattern::Or(items) => {
                 for item in items {
-                    self.collect_dictionary_bindings(item, bindings)?;
+                    self.collect_scoped_bindings(item, bindings)?;
                 }
             }
-            Pattern::Group(inner) => self.collect_dictionary_bindings(inner, bindings)?,
+            Pattern::Group(inner) => self.collect_scoped_bindings(inner, bindings)?,
             Pattern::Wildcard | Pattern::Literal(_) => {}
         }
         Ok(())

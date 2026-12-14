@@ -3,6 +3,7 @@
 from rust::std::env::consts import OS
 from rust::std::fs import read_to_string
 from rust::std::thread import available_parallelism
+from std.fs import Path
 from rust::incan_platform_clock import (
     current_process_footprint as native_current_footprint,
     current_process_live_allocated as native_current_live_allocated,
@@ -34,6 +35,7 @@ const PRESSURE_CRITICAL: int = 4
 const MEMINFO: str = "/proc/meminfo"
 const CGROUP: str = "/proc/self/cgroup"
 const CGROUP_ROOT: str = "/sys/fs/cgroup"
+const CGROUP_V1_MEMORY_ROOT: str = "/sys/fs/cgroup/memory"
 const CGROUP_V2_PREFIX: str = "0::"
 const CGROUP_NO_LIMIT: str = "max"
 # Where the label, the value and its unit sit in a `/proc/meminfo` line such as `MemTotal: VALUE kB`.
@@ -170,7 +172,8 @@ pub def deployment_memory() -> DeploymentMemory:
     """
     The memory limit the deployment enforces on this process.
 
-    Linux reads `memory.max` of the process's own cgroup v2 group: `max` is no limit and a byte count is the limit.
+    Linux uses the smallest finite memory limit visible on the process's cgroup ancestry. A leaf with no limit can
+    still be limited by a parent.
     macOS publishes no such limit for a process, so its reading is unavailable and says so; an unavailable limit is
     never replaced by an invented one.
     """
@@ -234,17 +237,52 @@ def linux_total_memory() -> Result[int, str]:
 
 
 def linux_cgroup_memory() -> DeploymentMemory:
-    """The `memory.max` of this process's own cgroup v2 group, or why it cannot be read."""
+    """Find the process's memory controller on cgroup v2 or the legacy memory hierarchy."""
     match read_to_string(CGROUP):
         Err(error) => return DeploymentMemory.Unavailable(f"{CGROUP}: {error}")
         Ok(text) =>
+            mut unified = ""
             for line in text.split("\n"):
                 if line.startswith(CGROUP_V2_PREFIX):
-                    file = f"{CGROUP_ROOT}{line[len(CGROUP_V2_PREFIX):]}/memory.max"
-                    match read_to_string(file):
-                        Err(error) => return DeploymentMemory.Unavailable(f"{file}: {error}")
-                        Ok(limit) => return cgroup_memory_limit(file, limit)
-            return DeploymentMemory.Unavailable(f"{CGROUP}: the process is in no cgroup v2 group")
+                    unified = line[len(CGROUP_V2_PREFIX):]
+                else:
+                    fields = line.split(":")
+                    if len(fields) >= 3 and "memory" in fields[1].split(","):
+                        offset = len(fields[0]) + len(fields[1]) + 2
+                        return cgroup_ancestry_memory(CGROUP_V1_MEMORY_ROOT, line[offset:], "memory.limit_in_bytes")
+            if unified.startswith("/"):
+                return cgroup_ancestry_memory(CGROUP_ROOT, unified, "memory.max")
+            return DeploymentMemory.Unavailable(f"{CGROUP}: no memory controller membership")
+
+
+def cgroup_ancestry_memory(root: str, group: str, limit_name: str) -> DeploymentMemory:
+    """Read the visible limits from the process's group through the root of the memory controller."""
+    mut directory = Path(root + group)
+    mut limit = 0
+    mut observed = false
+    mut unavailable = ""
+    while directory.0 == root or directory.0.startswith(root + "/"):
+        file = directory.joinpath(limit_name).0
+        match read_to_string(file):
+            Err(error) => unavailable = f"{file}: {error}"
+            Ok(value) =>
+                observed = true
+                # The legacy hierarchy uses page-aligned LONG_MAX for an unlimited memory controller.
+                if limit_name == "memory.limit_in_bytes" and value.strip().startswith("9223372036854"):
+                    directory = directory.parent()
+                    continue
+                match cgroup_memory_limit(file, value):
+                    DeploymentMemory.Limited(bytes) =>
+                        if limit == 0 or bytes < limit:
+                            limit = bytes
+                    DeploymentMemory.Unrestricted => pass
+                    DeploymentMemory.Unavailable(reason) => return DeploymentMemory.Unavailable(reason)
+        directory = directory.parent()
+    if limit > 0:
+        return DeploymentMemory.Limited(limit)
+    if observed:
+        return DeploymentMemory.Unrestricted
+    return DeploymentMemory.Unavailable(unavailable)
 
 
 def decimal(text: str) -> bool:

@@ -83,12 +83,12 @@ impl<T: Clone> Store<T> {
             .map(|reading| reading.value.clone())
     }
 
-    /// Keep one stable reading within the per-reading bound, after dropping each reading whose files changed;
-    /// dropping changes performance only.
-    fn insert(&mut self, key: PathBuf, inputs: Inputs, value: T, pool_budget: Option<u64>) {
+    /// Keep one stable reading within the byte bound for its resident inputs. The generation guard still covers
+    /// every authorizing file even when the value retains only its encoded directory.
+    fn insert(&mut self, key: PathBuf, inputs: Inputs, value: T, reading_bytes: u64, pool_budget: Option<u64>) {
         self.readings.remove(&key);
         self.readings.retain(|_, reading| reading.inputs.current());
-        if inputs.bytes > MAX_READING_BYTES {
+        if reading_bytes > MAX_READING_BYTES {
             return;
         }
         if let Some(budget) = pool_budget
@@ -124,7 +124,12 @@ fn observe(paths: &[PathBuf]) -> Option<Inputs> {
 pub(super) fn artifact(dir: &Path, name: &str) -> Result<LoafArtifact, LoafIndexError> {
     let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
     let key = canonical.join(format!("{}.incnlib", artifact_stem(name)));
-    let paths = [key.clone(), canonical.join(format!("{}.rustabi", artifact_stem(name)))];
+    let paths = [
+        key.clone(),
+        key.with_extension("rustabi"),
+        key.with_extension("incnfacts"),
+        key.with_extension(crate::library_manifest::fact_set::FACT_SET_EXTENSION),
+    ];
     let before = observe(&paths);
     let store = ARTIFACTS.get_or_init(Mutex::default);
     if let Some(inputs) = &before
@@ -141,7 +146,14 @@ pub(super) fn artifact(dir: &Path, name: &str) -> Result<LoafArtifact, LoafIndex
         && observe(&paths).as_ref() == Some(&inputs)
         && let Ok(mut store) = store.lock()
     {
-        store.insert(key, inputs, value.clone(), Some(PATH_ARTIFACT_INPUT_BUDGET));
+        let reading_bytes = inputs.bytes;
+        store.insert(
+            key,
+            inputs,
+            value.clone(),
+            reading_bytes,
+            Some(PATH_ARTIFACT_INPUT_BUDGET),
+        );
     }
     Ok(value)
 }
@@ -153,7 +165,12 @@ pub(super) fn executable_surface(
     identity: &LoafIdentity,
     read: impl FnOnce() -> Result<Arc<ExecutableSurface>, LoafIndexError>,
 ) -> Result<Arc<ExecutableSurface>, LoafIndexError> {
-    let paths = [path.to_owned(), path.with_extension("rustabi")];
+    let paths = [
+        path.to_owned(),
+        path.with_extension("rustabi"),
+        path.with_extension("incnfacts"),
+        path.with_extension(crate::library_manifest::fact_set::FACT_SET_EXTENSION),
+    ];
     loaf_view(&SURFACES, &paths, identity, "executable surface", read)
 }
 
@@ -163,7 +180,11 @@ pub(super) fn path_install_facts(
     identity: &LoafIdentity,
     read: impl FnOnce() -> Result<Arc<PathInstallFacts>, LoafIndexError>,
 ) -> Result<Arc<PathInstallFacts>, LoafIndexError> {
-    let paths = [path.to_owned(), path.with_extension("incnfacts")];
+    let paths = [
+        path.to_owned(),
+        path.with_extension("incnfacts"),
+        path.with_extension(crate::library_manifest::fact_set::FACT_SET_EXTENSION),
+    ];
     loaf_view(&INSTALL_FACTS, &paths, identity, "install facts", read)
 }
 
@@ -194,10 +215,12 @@ fn loaf_view<T>(
         && observe(paths).as_ref() == Some(&inputs)
         && let Ok(mut store) = store.lock()
     {
+        let reading_bytes = inputs.bytes;
         store.insert(
             key,
             inputs,
             (identity.clone(), Arc::clone(&surface)),
+            reading_bytes,
             Some(PATH_SURFACE_INPUT_BUDGET),
         );
     }
@@ -209,7 +232,11 @@ fn loaf_view<T>(
 pub(super) fn abi(path: &Path) -> Result<Arc<RustAbiCache>, String> {
     let canonical =
         fs::canonicalize(path).map_err(|error| format!("cannot resolve Rust ABI index {}: {error}", path.display()))?;
-    let paths = [canonical.clone()];
+    let mut paths = vec![canonical.clone()];
+    if canonical.extension().and_then(|value| value.to_str()) == Some("incnlib") {
+        paths.push(canonical.with_extension("incnfacts"));
+        paths.push(canonical.with_extension(crate::library_manifest::fact_set::FACT_SET_EXTENSION));
+    }
     let before = observe(&paths);
     let store = ABI.get_or_init(Mutex::default);
     if let Some(inputs) = &before
@@ -227,7 +254,8 @@ pub(super) fn abi(path: &Path) -> Result<Arc<RustAbiCache>, String> {
         && observe(&paths).as_ref() == Some(&inputs)
         && let Ok(mut store) = store.lock()
     {
-        store.insert(canonical, inputs, Arc::clone(&value), None);
+        let reading_bytes = value.published_index_input_bytes().unwrap_or(inputs.bytes);
+        store.insert(canonical, inputs, Arc::clone(&value), reading_bytes, None);
     }
     Ok(value)
 }

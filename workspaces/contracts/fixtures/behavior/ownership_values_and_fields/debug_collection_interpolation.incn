@@ -1,0 +1,27 @@
+# behavior: Debug interpolation observes sets and nested dictionary and list values (#4252).
+# expect-stdout:
+#   {"alpha"}
+#   {"entry": [7]}
+#   [7]
+
+def render(keys: set[str]) -> str:
+    """Format a borrowed set with Debug."""
+    return f"{keys:?}"
+
+
+def render_row(row: list[int]) -> str:
+    """Format the shared slice used for a list parameter."""
+    return f"{row:?}"
+
+
+def main() -> None:
+    """Format local and borrowed containers without moving their contents."""
+    keys = set(["alpha"])
+    println(f"{keys:?}")
+    assert render(keys) == "{\"alpha\"}"
+    assert "alpha" in keys
+    values: dict[str, list[int]] = {"entry": [7]}
+    println(f"{values:?}")
+    key = "entry"
+    println(f"{values[key]:?}")
+    assert render_row(values[key]) == "[7]"

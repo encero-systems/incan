@@ -1,0 +1,30 @@
+# behavior: Bare, annotated and indexed local bindings of a non-Clone Rust tuple field borrow the field read-only, also through a borrowed tuple owner (RFC 129)
+# expect-stdout:
+#   false
+#   false
+#   false
+
+from rust::std::sync import Mutex
+
+
+def owned_tuple_fields() -> None:
+    """Borrow foreign tuple fields through bare, annotated and indexed bindings; none of them copies the field."""
+    handles = (Mutex.new(3), 7)
+    copied = handles.0
+    typed: Mutex[int] = handles.0
+    indexed = handles[0]
+    typed_tuple: Tuple[Mutex[int], int] = (Mutex.new(4), 8)
+    annotated = typed_tuple[0]
+    println(copied.is_poisoned())
+    println(typed.is_poisoned())
+
+
+def borrowed_tuple_owner(handles: Borrowed[Tuple[Mutex[int], int]]) -> None:
+    """Borrow the same field when the tuple owner is itself borrowed."""
+    through_reference = handles[0]
+    println(through_reference.is_poisoned())
+
+
+def main() -> None:
+    owned_tuple_fields()
+    borrowed_tuple_owner((Mutex.new(3), 7))

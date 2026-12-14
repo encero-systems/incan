@@ -1,0 +1,27 @@
+"""A home relink owns its transient registry publisher directories."""
+
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, read, write
+from release_registry_supply import clear_relink_registry_scratch
+
+
+def test_relink_clears_its_registry_scratch_before_staging_and_after_use() -> Result[None, str]:
+    """A leftover index does not prevent staging, and cleanup keeps the lane's reusable source archive cache."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    lane = temporary.path()
+    scratch = lane.joinpath("registry-release-supply")
+    index = scratch.joinpath("index-git")
+    archives = lane.joinpath("registry-source-inputs")
+    make_directory(index)?
+    write(index.joinpath("leftover"), "previous relink")?
+    make_directory(archives)?
+    write(archives.joinpath("archive"), "authenticated source archive")?
+
+    clear_relink_registry_scratch(lane)?
+    assert not scratch.exists()
+    make_directory(scratch)?
+    io_result(index.mkdir(false, false))?
+    clear_relink_registry_scratch(lane)?
+    assert not scratch.exists()
+    assert read(archives.joinpath("archive"))? == "authenticated source archive"
+    return clear_relink_registry_scratch(lane)

@@ -1,0 +1,21 @@
+# behavior: A method cannot take the owner of a noncloneable field that another input lends (#4162)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   cannot be cloned
+#   this argument gives away the owner
+
+from rust::std::sync import Mutex
+
+model Reader:
+    enabled: bool
+
+    pub def inspect(self, observed: Mutex[int], owner: tuple[Mutex[int], int]) -> None:
+        println(observed.is_poisoned())
+        retained = Some(owner)
+        println(retained.is_some())
+
+def main() -> None:
+    owner: tuple[Mutex[int], int] = (Mutex.new(4), 7)
+    Reader(enabled=true).inspect(owner.0, owner)

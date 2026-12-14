@@ -1,0 +1,16 @@
+"""The closed set of kinds a store failure is named with, shared by store errors and index errors."""
+
+
+@derive(Eq)
+pub enum StoreFailure(str):
+    """
+    Why the store refused: damage its owner repairs, a request or descriptor it does not accept, a write that lost a
+    race, a host operation that failed, a snapshot collection did not retain, or a collection deferred by new leases.
+    """
+
+    Integrity = "integrity"
+    Format = "format"
+    Conflict = "conflict"
+    Io = "io"
+    Expired = "expired"
+    Busy = "busy"

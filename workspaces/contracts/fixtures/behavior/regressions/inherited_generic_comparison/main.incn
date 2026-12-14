@@ -1,0 +1,23 @@
+# behavior: A grandchild compares with Self through a generic grandparent imported from another module (#4178)
+# expect-stdout:
+#   true
+#   true
+#   true
+#   second
+
+from base import Parent
+
+class Child[T] extends Parent:
+    pub tag: int
+
+class Grandchild[T] extends Child:
+    pub extra: str
+
+
+def main() -> None:
+    first = Grandchild(value=1, label="one", tag=1, extra="first")
+    second = Grandchild(value=2, label="two", tag=2, extra="second")
+    println(first == second)
+    println(first != second)
+    println(first < second)
+    println(first.choose(second).extra)

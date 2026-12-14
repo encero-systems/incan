@@ -1,0 +1,20 @@
+# behavior: Safe bare, let, and mut place declarations borrow places and finish with an exact result (RFC 129, #3531).
+# expect-stdout:
+#   2
+#   3
+#   4
+# expect-stderr:
+
+model Page:
+    count: int
+
+def main() -> None:
+    mut page = Page(count=1)
+    bare = page.count
+    let read = page.count
+    println(bare + read)
+    mut write: int = page.count
+    write = 3
+    println(write)
+    page.count = 4
+    println(page.count)

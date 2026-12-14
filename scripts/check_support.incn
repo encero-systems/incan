@@ -18,6 +18,12 @@ pub def repository_root() -> Result[Path, str]:
     return repository_above(Path(binary.to_string_lossy().into_owned()).parent())
 
 
+pub def repository_from_working_directory() -> Result[Path, str]:
+    """Find the checkout assigned by a caller that can place its executable outside the repository."""
+    directory = io_result(Path(".").resolve())?
+    return repository_above(directory)
+
+
 pub def repository_above(start: Path) -> Result[Path, str]:
     """Find a checkout above an absolute directory, refusing a root without one instead of cycling path spellings."""
     if not RustPath.new(start.0).is_absolute():

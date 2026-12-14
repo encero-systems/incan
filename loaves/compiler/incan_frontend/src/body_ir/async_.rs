@@ -1,7 +1,6 @@
 //! Lowering for `await` and `race` suspension points.
 
 use super::control_flow::intersect_local_states;
-use super::reads::{count_reads_in_expr, count_reads_in_stmts};
 use super::{AbiV0RuntimeRequirement, BodyBuilder, IncanType, ast, bir, hir_span, semantic_type_from_resolved};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -170,23 +169,18 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 .unwrap_or(IncanType::Unknown);
             // Snapshot the whole binding environment before the arm, not just the shared race binding. A block arm
             // lowers ordinary statements, and every `x = ...` in it declares a local that
-            // `declare_new_local_with_reads` installs into `self.bindings`. Restoring only `race.binding`
+            // `declare_new_local` installs into `self.bindings`. Restoring only `race.binding`
             // would leave those arm-locals visible to later arms and to code after the race, so a trailing
             // read of a name an arm happened to shadow would silently resolve to the arm's local.
             // `insert_scope_drops` handles the *drop* obligation; it does not touch name resolution, which
             // is what this restores.
             let enclosing_bindings = self.bindings.clone();
             let enclosing_identity_bindings = self.identity_bindings.clone();
-            let reads = match &arm.body {
-                ast::RaceForBody::Expr(expr) => count_reads_in_expr(&race.binding.node, &expr.node),
-                ast::RaceForBody::Block(stmts) => count_reads_in_stmts(&race.binding.node, stmts),
-            };
-            let binding = self.declare_new_local_with_reads(
+            let binding = self.declare_new_local(
                 race.binding.node.clone(),
                 binding_ty,
                 arm_scope,
                 hir_span(race.binding.span),
-                reads,
             );
 
             let mut arm_stmts = Vec::new();
@@ -250,14 +244,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let Some((last, leading)) = stmts.split_last() else {
             return bir::Operand::Constant(bir::Constant::Unit);
         };
-        for (index, stmt) in leading.iter().enumerate() {
-            self.lower_stmt_into(stmt, &stmts[index + 1..], scope, out);
+        for stmt in leading {
+            self.lower_stmt_into(stmt, scope, out);
         }
         match &last.node {
             ast::Statement::Expr(expr) => self.lower_expr_to_operand(expr, scope, out),
             _ => {
                 let _ = arm_span;
-                self.lower_stmt_into(last, &[], scope, out);
+                self.lower_stmt_into(last, scope, out);
                 bir::Operand::Constant(bir::Constant::Unit)
             }
         }

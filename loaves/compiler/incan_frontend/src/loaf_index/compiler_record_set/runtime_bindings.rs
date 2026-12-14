@@ -7,10 +7,9 @@ use std::sync::{Arc, PoisonError};
 use incan_semantics_core::body_ir::RuntimeCallableBinding;
 
 use super::{
-    LoafIndexError, RUNTIME_BINDINGS, RecordSet, installed, open_value, read_summary, record_failure, unreadable,
+    LoafIndexError, RUNTIME_BINDINGS, RecordSet, installed, read_summary, record_failure, unreadable,
     validate_payload_directory,
 };
-use crate::library_manifest::LibraryManifest;
 
 /// Read the runtime callable bindings native lowering needs of one installed Loaf.
 pub(in crate::loaf_index) fn read_runtime_bindings(
@@ -69,9 +68,9 @@ pub(super) fn read_runtime_bindings_in(
         return Ok(None);
     };
     validate_payload_directory(&set.root).map_err(|reason| unreadable(dir, name, reason))?;
-    let bytes = open_value(&set.root, &entry.value)
+    let bytes = set
+        .read_record(entry)
         .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))?;
-    set.count_read(&entry.key, bytes.len());
     let process = set.reads();
     tracing::trace!(
         target: "incan::invocation",
@@ -83,7 +82,7 @@ pub(super) fn read_runtime_bindings_in(
         process_bytes = process.bytes
     );
     let bindings: Vec<RuntimeCallableBinding> =
-        LibraryManifest::decode_compiler_record_value(&bytes).map_err(|error| {
+        crate::library_manifest::fact_value::decode(&bytes).map_err(|error| {
             unreadable(
                 dir,
                 name,

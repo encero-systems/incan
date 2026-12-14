@@ -1,6 +1,8 @@
 """Engine control-channel boundaries reject malformed input before allocating or admitting work."""
 
 from core_process import executable, spawn_detached
+from rust::std::io import Write
+from rust::std::os::unix::net import UnixStream
 from rust::std::thread import sleep, spawn
 from rust::std::time import Duration
 from rust::std::string import String as RustString
@@ -22,12 +24,15 @@ from engine_programs import (
 from engine_program_records import SELECTION_KEY, decode_program, decode_selection, encode_selection
 from engine_epochs import prepare_admitted_submit, prepare_submit
 from engine_client import service_generation, service_identity
+from engine_environment import encode_entries
+from request_environment import oven_environment
+from compiler_worker import relay_console
 from pub::incan_platform.store import SnapshotAdmission, Transaction, durable_commits, begin, get, put, commit, commit_group
 from store_path_conversion import compact, snapshot, store_path
 from engine_proofs import report
 from std.json import JsonValue, parse
 from rust::std::process import Child, Command
-from pub::incan_platform.ipc import Connection, listen
+from pub::incan_platform.ipc import Connection
 from engine_endpoint import owner_uid, connect_with
 from engine_service import greet
 from toolchain import load_toolchain, toolchain_directory
@@ -55,7 +60,6 @@ from engine_wire import RefusalKind, zero_id, joined, scalar
 from engine_protocol_fixtures import (
     await_connection, await_exit, await_service, detail, json_text_is, launch_service, release_service_result, stop_engine,
 )
-from engine_socket_fixtures import socket_directory
 from trace_adapter import count_work, finish_counting
 from error_text import json_result
 from json_fields import required_int, required_text, string_value
@@ -65,28 +69,20 @@ from pub::incan_platform.error_text import io_result, store_result
 
 pub def test_a_frame_read_waits_when_the_peer_would_block_between_parts() -> Result[None, str]:
     """A nonblocking transport resumes one frame after its peer pauses between partial writes."""
-    scratch = scratch_directory()?
-    endpoints = socket_directory(scratch.path())?
-    socket = endpoints.path().joinpath("split.sock")
-    source = scratch.path().joinpath("writer.incn")
-    write(
-        source,
-        "from rust::std::io import Write\nfrom rust::std::os::unix::net import UnixStream\nfrom rust::std::thread import sleep\nfrom rust::std::time import Duration\ndef main() -> None:\n    mut peer = UnixStream.connect(\"" + socket.0 + "\").unwrap()\n    peer.write_all([97u8 for _index in range(17)]).unwrap()\n    sleep(Duration.from_millis(20))\n    peer.write_all([98u8 for _index in range(47)]).unwrap()\n",
-    )?
-    mut listener = listen(socket.0, true)?
-    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    mut writer = spawn_detached(binary, ["run", source.0], {})?
-    reader = listener.accept()?
+    mut writer, peer = UnixStream.pair().map_err((error) => str(error))?
+    reader = Connection.from_stream(peer)?
+    writer.write_all([97u8 for _index in range(17)]).map_err((error) => str(error))?
     worker = spawn(() => read_split_frame(reader))
+    sleep(Duration.from_millis(20))
+    writer.write_all([98u8 for _index in range(47)]).map_err((error) => str(error))?
     match worker.join():
-        Ok(outcome) => outcome?
+        Ok(outcome) => return outcome
         Err(_) => return Err("split-frame reader thread panicked")
-    return await_exit(writer, true)
 
 
 def read_split_frame(reader: Connection) -> Result[None, str]:
     """Own an accepted connection on another thread and finish its interrupted frame read there."""
-    mut connection = reader
+    connection = reader
     connection.poll_reads()?
     frame = connection.read_part(64, 64)?
     assert len(frame) == 64 and frame[0] == 97u8 and frame[16] == 97u8
@@ -881,7 +877,7 @@ def check_collection_before_selection() -> Result[None, str]:
             handle,
             root.joinpath("console").0,
             receipts,
-            Some(captured.epoch),
+            captured.epoch,
             "collection-proof",
             Some(captured.selected),
         )?
@@ -1072,21 +1068,7 @@ def process_lifecycle() -> Result[None, str]:
     assert first_done != second_done, "two concurrent starters did not yield exactly one live service"
     request = joined([scalar(1, 8), scalar(0, 8)])
     later = joined([scalar(2, 8), scalar(0, 8)])
-    channel
-        .send(
-            request,
-            Message.Submit(
-                Submit(
-                    command="build",
-                    view="view",
-                    input_selection="debug",
-                    requested_roots=source.0,
-                    options="",
-                    observation_policy="",
-                ),
-            ),
-        )
-        .map_err(detail)?
+    channel.send(request, Message.Submit(lifecycle_submit("build", "view", source))).map_err(detail)?
     channel.send(zero_id(), Message.Drain(Drain(reason="test"))).map_err(detail)?
     channel
         .send(
@@ -1110,6 +1092,9 @@ def process_lifecycle() -> Result[None, str]:
     for _index in range(10):
         frame = channel.receive().map_err(detail)?
         match frame.message:
+            Message.Event(value) =>
+                if value.status == "Console":
+                    relay_console(value.trace_handle)?
             Message.Accepted(_) => accepted = true
             Message.Captured(value) =>
                 assert accepted
@@ -1118,8 +1103,8 @@ def process_lifecycle() -> Result[None, str]:
                 captured = true
             Message.Complete(value) =>
                 assert captured
-                assert value.binding_outcome == BindingOutcome.Selected
-                assert value.status == CompletionStatus.Success
+                assert value.binding_outcome == BindingOutcome.Selected, "the native build did not bind its result"
+                assert value.status == CompletionStatus.Success, "the lifecycle build failed"
                 assert value.admission_proof.startswith("sha256:")
                 # Capture, the shared unit and this caller's selection publish atomically once.
                 publications = store_result(snapshot(root))?.generation
@@ -1138,6 +1123,19 @@ def process_lifecycle() -> Result[None, str]:
     await_exit(first, not first_done)?
     await_exit(second, not second_done)?
     return check_idle_service_reuse(binary, root, identity, source)
+
+
+def lifecycle_submit(command: str, view: str, source: Path, observations: str = "") -> Submit:
+    """Submit native work with the same invocation environment a real Oven client sends."""
+    return Submit(
+        command=command,
+        view=view,
+        input_selection="debug",
+        requested_roots=source.0,
+        options="",
+        observation_policy=observations,
+        runtime_environment=encode_entries(oven_environment()),
+    )
 
 
 def check_idle_service_reuse(binary: str, root: Path, identity: Identity, source: Path) -> Result[None, str]:
@@ -1167,14 +1165,7 @@ def check_unchanged_request(mut channel: Channel, root: Path, source: Path) -> R
     """The first rerun after projection publishes zero durable generations and performs zero capture encodings."""
     before = store_result(snapshot(root))?
     request = joined([scalar(20, 8), scalar(0, 8)])
-    submit = Submit(
-        command="run",
-        view="view",
-        input_selection="debug",
-        requested_roots=source.0,
-        options="",
-        observation_policy="",
-    )
+    submit = lifecycle_submit("run", "view", source)
     captured = prepare_submit(root, submit)?
     assert captured.encodings == 0 and captured.commits == 0 and captured.identity_encodings == 0
     _ = channel.send(request, Message.Submit(submit)).map_err(detail)?
@@ -1198,21 +1189,8 @@ def check_unchanged_request(mut channel: Channel, root: Path, source: Path) -> R
 def check_service_reuse(mut channel: Channel, root: Path, source: Path, turn: int) -> Result[None, str]:
     """A new virtual view reuses the prior build; its unchanged repeat also reads and hashes no source."""
     request = joined([scalar(3 + turn, 8), scalar(0, 8)])
-    _ = channel
-        .send(
-            request,
-            Message.Submit(
-                Submit(
-                    command="run",
-                    view="second-view",
-                    input_selection="debug",
-                    requested_roots=source.0,
-                    options="",
-                    observation_policy="proofs",
-                ),
-            ),
-        )
-        .map_err(detail)?
+    submit = lifecycle_submit("run", "second-view", source, "proofs")
+    _ = channel.send(request, Message.Submit(submit)).map_err(detail)?
     mut captured = false
     mut completed = false
     for _index in range(8):

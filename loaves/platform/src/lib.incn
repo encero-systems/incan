@@ -9,6 +9,7 @@ import store.bytes
 import store.codec
 import store.collection
 import store.compaction
+import store.failure_kind
 import store.files
 import store.index
 import store.path
@@ -20,5 +21,6 @@ import heap
 import children
 import directory_retention
 import resident_processes
+import rust_std_dispatch
 import error_text
 import toolchain_location

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use incan_driver::inspect::codegraph::collect_checked_unit_codegraph;
-use incan_driver::loaf_publication::{CheckedVocabularyReport, PublicationFacts};
+use incan_driver::loaf_publication::PublicationFacts;
 use incan_driver::session::{CompilationAnalysis, CompilationSession, RustFactsSetup};
 use incan_driver::unit::UnitDescription;
 use incan_frontend::library_manifest::LibraryManifest;
@@ -15,7 +15,6 @@ use super::{AttemptRequest, RefusalReceipt};
 /// A source interface with checked declarations and graph, without an executable surface.
 pub(in crate::frontend) struct CheckedSourceMetadata {
     pub(in crate::frontend) manifest: LibraryManifest,
-    pub(in crate::frontend) vocabulary: CheckedVocabularyReport,
     pub(in crate::frontend) graph: Vec<u8>,
 }
 
@@ -55,20 +54,13 @@ pub(super) fn finish(
         .iter()
         .find(|module| module.file_path == path)
         .ok_or("entry module is missing")?;
-    let publication = publication
+    let manifest = publication
         .ok_or("checked source metadata requires a library publication")?
-        .library_publication(modules, entry, unit, analysis, &session.contract_model_bundles)
+        .library_manifest(modules, entry, unit, analysis, &session.contract_model_bundles)
         .map_err(|error| error.to_string())?;
-    let vocabulary = publication
-        .checked_vocabulary
-        .ok_or("checked source metadata requires a vocabulary report")?;
     let records = collect_checked_unit_codegraph(unit, session, modules, analysis, &mut []);
     let graph =
         incan_codegraph::artifact::encode_graph(&records, &unit.project_root).map_err(|error| error.to_string())?;
     session.loaves().validate_demands().map_err(|error| error.to_string())?;
-    Ok(CheckedSourceMetadata {
-        manifest: publication.manifest,
-        vocabulary,
-        graph,
-    })
+    Ok(CheckedSourceMetadata { manifest, graph })
 }

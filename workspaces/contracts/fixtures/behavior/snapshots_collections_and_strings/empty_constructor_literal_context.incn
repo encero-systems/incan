@@ -1,0 +1,14 @@
+# behavior: List, set, and dict constructors take an empty source literal's type from the destination (#4189)
+# expect-stdout:
+
+def main() -> None:
+    """Give each empty source its element or entry types through the destination."""
+    mut seen: set[str] = set([])
+    mut names: list[str] = list(([]))
+    mut scores: dict[str, int] = dict({})
+    seen.add("seed")
+    names.append("seed")
+    scores["seed"] = 1
+    assert "seed" in seen
+    assert names == ["seed"]
+    assert scores["seed"] == 1

@@ -1,0 +1,18 @@
+# behavior: A selected mutable Option accessor lends the payload only through its matching arm (#3531).
+# expect-stdout:
+#   8
+# expect-stderr:
+
+model Cell:
+    count: int
+
+def main() -> None:
+    mut cell: Option[Cell] = Some(Cell(count=7))
+    seed = 1
+    let step = seed
+    match cell.as_mut():
+        Some(value) =>
+            value.count += step
+            println(value.count)
+        None =>
+            pass

@@ -4,7 +4,7 @@ from rust::std::env::consts import OS
 from target_selection import targets_apple
 from rust::std::process import Command
 from rust::std::string import String as RustString
-from std.environ import get_or
+from request_environment import get_or, rust_environment
 from std.fs import Path
 from std.json import JsonValue
 from files import json_text, read_json
@@ -136,6 +136,7 @@ def valid_sdk(root: str) -> bool:
 def discover() -> Result[str, str]:
     """Ask the same absolute xcrun rustc uses for its default macOS SDK, preserving inherited developer settings."""
     mut command = Command.new("/usr/bin/xcrun")
+    rust_environment(command)
     for argument in ["--sdk", "macosx", "--show-sdk-path"]:
         command.arg(argument)
     output = command.output().map_err((error) => str(error))?

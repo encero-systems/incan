@@ -25,7 +25,7 @@ pub(super) fn rust_item_kind_label(kind: &RustItemKind) -> &'static str {
         RustItemKind::Constant { .. } => "constant",
         RustItemKind::Trait(_) => "trait",
         RustItemKind::Macro(_) => "macro",
-        RustItemKind::Unsupported { .. } => "unsupported item",
+        RustItemKind::Unsupported { .. } | RustItemKind::ThreadSafety(_) => "unsupported item",
     }
 }
 

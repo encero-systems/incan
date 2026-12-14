@@ -1,0 +1,24 @@
+# behavior: A selected operator without supported access facts stays refused through check, build, and run (#3531).
+# cli-commands:
+#   check src/main.incn
+#   build src/main.incn
+#   run src/main.incn
+# expect-stdout:
+# expect-stderr-contains:
+#   error[INCAN-T0123]
+#   operator needs selected callable access facts
+# expect-exit: 1
+
+class Shelf with Sliceable[int]:
+    pub values: list[int]
+
+    def __getslice__(self, start: Option[int], end: Option[int], step: Option[int]) -> list[int]:
+        return self.values
+
+
+def inspect(shelf: Borrowed[Shelf], proof: Owned[int] = 0) -> int:
+    return len(shelf[1:])
+
+
+def main() -> None:
+    println(inspect(Shelf(values=[1, 2])))

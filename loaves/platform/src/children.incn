@@ -4,11 +4,12 @@ owner enforces and end in one typed terminal.
 """
 
 from rust::std::cell import RefCell
+from rust::std::io import Error
 from rust::std::os::unix::process import CommandExt, ExitStatusExt
 from rust::std::process import Child, Command, ExitStatus
 from rust::std::rc import Rc
 from rust::std::time import Instant
-from rust::incan_platform_clock import kill_process_group, retain_child as native_retain
+from rust::incan_platform_clock import kill_process_group, retain_child as native_retain, spawn_unmasked as native_spawn
 from crate.probes import TreeUsage, process_tree_usage
 
 # The signal an owner's kill sends, as a killed child's status reports it.
@@ -116,7 +117,7 @@ pub class OwnedChild:
     pub def start(mut command: Command, grant: ChildGrant) -> Result[OwnedChild, str]:
         """Start `command` under `grant` as the leader of its own process group, so ending it ends what it started."""
         command.process_group(0)
-        child = command.spawn().map_err((error) => f"cannot start a granted child: {error}")?
+        child = spawn_unmasked(command).map_err((error) => f"cannot start a granted child: {error}")?
         mut owned = OwnedChild.adopt(child)
         owned.grant = grant
         owned.group = true
@@ -209,6 +210,11 @@ pub def retain_child(child: Child) -> Result[None, str]:
     it never outlives its exit as a zombie and nothing polls for it.
     """
     return native_retain(child).map_err((error) => f"cannot retain a child process: {error}")
+
+
+pub def spawn_unmasked(mut command: BorrowedMut[Command]) -> Result[Child, Error]:
+    """Start this child with an empty signal mask even if the calling thread blocks signals."""
+    return native_spawn(command)
 
 
 def terminal_of(status: ExitStatus, reason: Option[ChildTerminal]) -> ChildTerminal:

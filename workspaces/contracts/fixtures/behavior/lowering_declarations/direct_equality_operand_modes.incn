@@ -1,0 +1,32 @@
+# behavior: Direct equality preserves a consuming operand and a supplied defaulted operand (#4160)
+# expect-stdout:
+#   true
+#   true
+#   true
+#   true
+
+model Reading:
+    name: str
+
+    def __eq__(self, other: Reading) -> bool:
+        return self.name == consume(other)
+
+def consume(value: Owned[Reading]) -> str:
+    return value.name
+
+def main() -> None:
+    println(Reading(name="sample") == Reading(name="sample"))
+    println(1 in [1])
+    direct_default_other()
+
+
+model DefaultedReading:
+    value: int
+
+    def __eq__(self, other: DefaultedReading = DefaultedReading(value=1)) -> bool:
+        return self.value == other.value
+
+
+def direct_default_other() -> None:
+    println(DefaultedReading(value=1) == DefaultedReading(value=1))
+    println(1 in [1])

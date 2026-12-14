@@ -1,0 +1,24 @@
+# behavior: A Borrowed element binding rejects computed sources during check and offers a source fix (#4149).
+# cli-commands:
+#   check src/main.incn
+#   check src/slice.incn
+#   check src/literal.incn
+#   check src/conversion.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   error[INCAN-T0123]
+#   A local element borrow needs a stored place
+#   Bind the computed value to a local first
+
+model Item:
+    name: str
+
+
+def make_items() -> Dict[str, Item]:
+    """Return a new dictionary value."""
+    return {"key": Item(name="one")}
+
+
+def main() -> None:
+    let item: Borrowed[Item] = make_items()["key"]
+    println(item.name)

@@ -221,6 +221,7 @@ fn primitive_operand(body: &ir::Body, operand: &ir::Operand) -> bool {
 }
 
 /// Keep assignments within unprojected compiler temporaries whose allowed rvalues carry no extra source coordinates.
+/// Primitive formatting carries its operand's position through the same local and statement maps as an ordinary call.
 fn plain_assignment(body: &ir::Body, place: &ir::Place, value: &ir::Rvalue) -> bool {
     let Some(local) = placement_local(body, place) else {
         return false;
@@ -240,11 +241,22 @@ fn plain_assignment(body: &ir::Body, place: &ir::Place, value: &ir::Rvalue) -> b
                     .iter()
                     .all(|item| matches!(item, ir::ArgumentElement::One(element) if primitive_operand(body, element)))
         }
+        ir::Rvalue::Format(parts) => {
+            matches!(local.ty, IncanType::Primitive(_))
+                && parts.iter().all(|part| match part {
+                    ir::FormatPart::Literal(_) => true,
+                    ir::FormatPart::Expr { operand, style } => {
+                        matches!(style, ir::FormatStyle::Display | ir::FormatStyle::Debug)
+                            && primitive_operand(body, operand)
+                    }
+                })
+        }
         _ => false,
     }
 }
 
-/// Offer coordinates for straight-line primitive values and fixed lists passed through checked direct calls.
+/// Offer coordinates for straight-line primitive values, primitive formatting and fixed lists passed through checked
+/// direct calls.
 /// Other executable forms retain the unmodified physical proof and can only be reused at their original placement.
 pub fn scalar_frame(body: &ir::Body) -> bool {
     body.type_parameters.is_empty()

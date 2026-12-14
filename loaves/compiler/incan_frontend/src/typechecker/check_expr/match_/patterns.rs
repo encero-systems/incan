@@ -461,6 +461,14 @@ impl TypeChecker {
         // registry. Both use the same shape classification as iteration and unpacking, so every sub-pattern is
         // visited (#1714).
         let (subject_ty, borrow) = borrowed_pattern_subject(expected_ty);
+        if sub_patterns.is_empty() && *subject_ty == ResolvedType::Unit {
+            self.errors.push(errors::pattern_literal_type_mismatch(
+                constructors::as_str(ConstructorId::None),
+                "()",
+                span,
+            ));
+            return;
+        }
         if let TupleShape::Tuple(elem_types) = classify_tuple_shape(subject_ty) {
             // One sub-pattern per element (#1561).
             if sub_patterns.len() != elem_types.len() {

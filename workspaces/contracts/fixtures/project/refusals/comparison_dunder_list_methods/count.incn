@@ -1,0 +1,6 @@
+from column import Column
+
+
+def main() -> None:
+    columns = [Column(name="status")]
+    println(columns.count(Column(name="amount")))

@@ -99,56 +99,31 @@ fn consumed_on_any_path(statements: &[bir::Statement], context: &ReadContext<'_>
                 derived: owner != context.local,
                 ..*context
             };
-            (moves(statement, owner) && !closure_reads::shared_statement(statement, next, &owner_context))
-                || binds_payload(statement, owner)
+            (moves(statement, &owner_context) && !closure_reads::shared_statement(statement, next, &owner_context))
+                || binds_payload(statement, &owner_context)
         });
     });
     consumed
 }
 
-/// Whether this statement's own operands, not those of a nested block, transfer the whole local or one of its fields.
-fn moves(statement: &bir::Statement, local: bir::LocalId) -> bool {
-    let moved = |value: &bir::Operand| {
-        matches!(value, bir::Operand::Place(read)
-            if read.fact == bir::OwnershipFact::Move
-                && read.place.local_id() == Some(local)
-                && read.place.projection.iter().all(|step| matches!(step, bir::PlaceElem::Field { .. })))
-    };
-    let element = |argument: &bir::ArgumentElement| match argument {
-        bir::ArgumentElement::One(value) | bir::ArgumentElement::Named { operand: value, .. } => moved(value),
-        bir::ArgumentElement::Spread(spread) => moved(&spread.source),
-    };
-    match &statement.kind {
-        bir::StatementKind::Assign { rvalue, .. } => match rvalue {
-            bir::Rvalue::Use(value) | bir::Rvalue::UnaryOp(_, value) => moved(value),
-            bir::Rvalue::Aggregate(_, elements) => elements.iter().any(element),
-            bir::Rvalue::ResultVariant(variant) => moved(&variant.payload),
-            bir::Rvalue::Closure { captured_operands, .. } => captured_operands.iter().any(moved),
-            bir::Rvalue::Generator {
-                source,
-                captured_operands,
-                ..
-            } => moved(source) || captured_operands.iter().any(moved),
-            bir::Rvalue::Dict(entries) => entries.iter().any(|entry| match entry {
-                bir::DictEntry::Pair(key, value) => moved(key) || moved(value),
-                bir::DictEntry::Spread(spread) => moved(&spread.source),
-            }),
-            bir::Rvalue::Match { scrutinee, .. } => moved(scrutinee),
-            _ => false,
-        },
-        bir::StatementKind::Call { args, .. } => args.iter().any(element),
-        bir::StatementKind::Return { value: Some(value) } => moved(value),
-        _ => false,
-    }
+/// Check the common access classification for a transfer out of this subject's storage.
+fn moves(statement: &bir::Statement, context: &ReadContext<'_>) -> bool {
+    let mut moves = false;
+    statement.kind.visit_storage_accesses(|access| {
+        if let bir::StorageAccess::Operand(bir::Operand::Place(read), bir::OperandAccess::Move) = access {
+            moves |= context.reaches(&read.place);
+        }
+    });
+    moves
 }
 
 /// Whether a match or pattern test binds a payload of the whole local, or of one of its fields, by value: a moved,
 /// cloned or exclusively borrowed binding takes storage out of the subject, which needs the owned subject. Lowering
 /// cannot move a native enum's payload out of shared storage, and on the base such a match kept the subject owned.
-fn binds_payload(statement: &bir::Statement, local: bir::LocalId) -> bool {
+fn binds_payload(statement: &bir::Statement, context: &ReadContext<'_>) -> bool {
     let subject = |value: &bir::Operand| {
         matches!(value, bir::Operand::Place(read)
-            if read.place.local_id() == Some(local)
+            if context.reaches(&read.place)
                 && read.place.projection.iter().all(|step| matches!(step, bir::PlaceElem::Field { .. })))
     };
     match &statement.kind {

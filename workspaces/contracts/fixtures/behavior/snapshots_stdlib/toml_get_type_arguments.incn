@@ -1,0 +1,17 @@
+# behavior: TOML get accepts a written type argument or an expected result that fixes it (#4209)
+# expect-stdout:
+#   1
+#   1
+#   true
+
+from std.toml import parse, TomlError
+
+
+def main() -> Result[None, TomlError]:
+    document = parse("[a]\nb = 1\n")?
+    println(document.get[int]("a.b")?)
+    annotated: Result[int, TomlError] = document.get("a.b")
+    println(annotated?)
+    chained: Result[int, str] = document.get[int]("a.b").map_err((error) => "lookup failed")
+    println(chained.is_ok())
+    return Ok(None)

@@ -32,6 +32,8 @@ This page specifies the patterns of `match`, `if let`, and `while let`: each pat
 ## Binding and tuple patterns
 
 - A binding pattern `name` binds its name to the matched value as an immutable binding: the name is not assigned to.
+- A match on a stored field or list element lends payloads to arms that only read them and copies the selected payload when an arm needs its own value, keeping a copy of the evaluated list element if a guard changes its storage.
+- When this match has both a moving arm and a reading arm, selection borrows the subject, and the selected arm moves an independent copy of the payload or borrows the payload according to its use.
 - A writable binding pattern `mut name` binds a name that is assigned to, changed in place, and passed where a mutable value is required. `mut` is followed by a plain name.
 - A writable binding whose subject is a value of its own (a call result, a literal, a constructed value) owns the matched value.
 - A writable binding whose subject is a place (a binding, or a field or list element of one) borrows the matched part of that place writably: an in-place change, an assignment and a compound assignment through the name change the place. The place permits mutation: a `mut` binding or parameter, `self` in a `mut self` method, or a field or list element of one.
@@ -83,13 +85,15 @@ def fill(mut cart: Cart, fixed: Cart) -> None:
 | Float, such as `1.5` | A float type: `float` (`f64`) or `f32` | For `f32`, the value is finite in `f32`. |
 | String, such as `"a"` | `str` | |
 | `true`, `false` | `bool` | |
-| `None` | `Option[T]` | |
+| `None` | `None`, `Option[T]` | Matches the sole value of `None` and the absent variant of `Option[T]`. |
 | Decimal, such as `1.5d` | None | |
 | Bytes, such as `b"ab"` | None | |
 
 A literal's position is the subject, or the payload, element, or field the literal sits in. An integer literal is an `int` and never matches a float position.
 
 Refused (`INCAN-T0001`): a literal in a position its type does not admit, an integer or float literal outside its position's range, and every decimal and bytes literal.
+
+An empty tuple pattern `()` in a `None` position is refused with `INCAN-T0001`.
 
 ```incan
 def small(byte: u8) -> str:

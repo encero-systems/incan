@@ -17,7 +17,7 @@ from lowering_record_fixtures import command_proof, proof_count, stop_example_en
 from engine_client import service_generation, service_identity
 from pub::incan_platform.file_limits import open_file_limits
 from pub::incan_platform.ipc import Listener, dial, dial_socket, listen, open_entropy, session_id
-from engine_endpoint import HANDSHAKE_SECONDS, ServiceEndpoint, endpoint, handshake, owner_uid, connect_with
+from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, owner_uid, connect_with, recorded_identity
 from engine_service import greet
 from engine_channel import Channel, SendOutcome, is_control
 from engine_messages import BindingOutcome, CompletionStatus, Drain, Hello, Message, Stop, Submit
@@ -25,6 +25,7 @@ from engine_client import RequestDelivery
 from home_journal import RESUBMISSION_ENTRIES, HomeJournal
 from engine_replies import send_refusal
 from engine_state import Identity, ServiceState
+from engine_view_names import project_view_source
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from home import owners_dir
@@ -34,10 +35,12 @@ from engine_protocol_fixtures import (
     await_service, detail, json_text_is, linked_home, owner_stop, release_service_result,
 )
 from store_path_conversion import snapshot
+from bakery_roots import unit_facts
 from json_fields import required_int, required_text
 from error_text import json_result
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.probes import process_tree_usage
+from pub::incan_platform.resident_processes import process_rows
 
 # The entry a crash-matrix project builds after its first build, so the build at the boundary compiles and publishes.
 const EDITED_ENTRY: str = "def main() -> None:\n    shown = \"admitted\"\n    println(shown)\n"
@@ -104,16 +107,40 @@ def check_enclosing_view_spelling(binary: str, root: Path) -> Result[None, str]:
 
     linked = root.joinpath("enclosing-link")
     symlink(project.0, linked.0).map_err((error) => str(error))?
+    units = built_payloads(store)?
     run_project_argument(binary, root, store, [linked.0])?
     through_link = store_result(snapshot(store))?
+    linked_units = built_payloads(store)?
     other = root.joinpath("another-project")
     _ = client_project(other)?
     run_project_argument(binary, other, store, [])?
     distinct = store_result(snapshot(store))?
     stop_example_engine(binary, store)?
+    assert linked_units == units, "the directory symlink published a new build unit or payload"
+    original = {entry.view: entry.root for entry in before.views.as_ref()}
+    aliases = [entry for entry in through_link.views.as_ref() if entry.view not in original]
+    assert len(aliases) == 1, "the directory symlink did not add exactly one view"
+    physical = project_view_source(aliases[0].view)
+    assert physical in original, "the link's view did not name the physical project it forked"
+    assert aliases[0].root == original[physical], "the link's view did not reuse the physical project's root"
+    for entry in through_link.views.as_ref():
+        if entry.view in original:
+            assert entry.root == original[entry.view], "the link's view changed an existing root"
     assert len(through_link.views.as_ref()) == len(before.views.as_ref()) + 1
     assert len(distinct.views.as_ref()) == len(through_link.views.as_ref()) + 1
     return Ok(None)
+
+
+def built_payloads(store: Path) -> Result[list[tuple[str, str, str]], str]:
+    """List the physical Bakery units and their payload identities independently of the caller's project view."""
+    units = unit_facts(store)?
+    mut payloads: list[tuple[str, str, str]] = []
+    for identity in units.keys():
+        for variant in units[identity]:
+            payloads.append((identity, "", ""))
+            for file in variant.files:
+                payloads.append((identity, file.path, file.digest))
+    return Ok(sorted(payloads))
 
 
 pub def test_a_resident_started_from_a_deleted_directory_still_serves() -> Result[None, str]:
@@ -516,9 +543,11 @@ def traced_pid(trace: Path, prefix: str, field: str) -> Result[str, str]:
 
 
 def running(pid: str) -> Result[bool, str]:
-    """Whether a process with id `pid` still exists."""
-    outcome = Command.new("kill").args(["-0", pid]).output().map_err((error) => str(error))?
-    return Ok(outcome.status.success())
+    """Whether `pid` names a process that can still serve, including while its parent is exiting."""
+    for process in process_rows()?:
+        if process.pid == pid:
+            return Ok(true)
+    return Ok(false)
 
 
 def ended_within(pid: str, bound: u64) -> Result[None, str]:
@@ -593,7 +622,7 @@ pub def test_a_caller_reconnects_when_the_engine_exits_as_it_connects() -> Resul
 
 def close_as_an_exiting_engine(listener: Listener, socket: str) -> Result[None, str]:
     """Accept one caller, then withdraw the socket and close the connection, as an engine exiting idle does."""
-    mut accepting = listener
+    mut accepting = listener.clone()
     mut caller = accepting.accept()?
     discard_file(Path(socket))
     _ = caller.close()
@@ -748,12 +777,14 @@ pub def test_engine_greets_more_clients_than_its_launchers_soft_limit() -> Resul
 
 def greet_simultaneous_clients(store: Path, binary: str, expected: int) -> Result[None, str]:
     """Greet the requested number on the existing engine without retrying or replacing its generation."""
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    path = endpoint(store, identity).map_err(detail)?.socket
+    records = io_result(store.joinpath("engine").glob("identity-*"))?
+    assert len(records) == 1, f"the CLI wrote {len(records)} engine identity records, expected one"
+    identity = recorded_identity(store, records[0]).map_err(detail)?
+    assert identity.service_generation == service_generation(binary)?
+    path, lifetime = redial_endpoint(store)?
     mut clients: list[Channel] = []
     for _caller in range(expected):
-        channel = handshake(Channel(transport=dial(path)?), identity).map_err(detail)?
+        channel = handshake(Channel(transport=dial(path.0)?), identity, lifetime.0).map_err(detail)?
         clients.append(channel)
     assert len(clients) == expected
     return Ok(None)
@@ -812,7 +843,8 @@ pub def test_a_caller_redials_when_a_locked_engines_socket_refuses_dials() -> Re
     io_result(caller_trace.mkdir(true, true))?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     source = client_project(scratch.path().joinpath("redial"))?
-    run_client_project(binary, source, store, None)?
+    # The trace destination is part of the engine's launch identity. Warm the same engine the callers will dial.
+    run_client_project(binary, source, store, Some(caller_trace))?
 
     # 2. Keep the same engine alive across the refused dials.
     served = exercise_refused_dials(binary, source, store, caller_trace)
@@ -827,21 +859,31 @@ pub def test_a_caller_redials_when_a_locked_engines_socket_refuses_dials() -> Re
 def exercise_refused_dials(binary: str, source: Path, store: Path, caller_trace: Path) -> Result[None, str]:
     """Temporarily put a socket without a listener at the live engine's address."""
     io_result(source.write_text(EDITED_ENTRY, "utf-8", "strict", None))?
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    selected = endpoint(store, identity).map_err(detail)?
-    if io_result(Path(selected.lock).try_lock_exclusive())? is not None:
+    socket, lifetime = redial_endpoint(store)?
+    if io_result(lifetime.try_lock_exclusive())? is not None:
         return Err("the engine did not hold its lifetime lock")
-    socket = Path(selected.socket)
-    parked = Path(f"{selected.socket}.live")
+    parked = Path(f"{socket.0}.live")
     _ = io_result(socket.rename(parked))?
     mut callers: list[Child] = []
-    waiting = start_refused_callers(callers, binary, source, store, caller_trace, selected)
+    waiting = start_refused_callers(callers, binary, source, store, caller_trace, socket)
     restored = io_result(parked.replace(socket))
     reaped = reap_redial_callers(callers, restored.is_err() or waiting.is_err())
     restored?
     waiting?
     return reaped
+
+
+def redial_endpoint(store: Path) -> Result[tuple[Path, Path], str]:
+    """Resolve the one engine record written by the CLI in this private store."""
+    directory = store.joinpath("engine")
+    records = io_result(directory.glob("endpoint-*"))?
+    if len(records) != 1:
+        return Err(f"the CLI wrote {len(records)} engine endpoint records, expected one")
+    record = records[0]
+    short = record.name()[len("endpoint-"):]
+    match recorded_socket(record.0):
+        Some(socket) => return Ok((Path(socket), directory.joinpath(f"service-{short}.lock")))
+        None => return Err("the CLI endpoint record names no socket")
 
 
 def leave_stale_socket(path: str) -> Result[None, str]:
@@ -875,11 +917,11 @@ def start_refused_callers(
     source: Path,
     store: Path,
     trace: Path,
-    selected: ServiceEndpoint,
+    socket: Path,
 ) -> Result[None, str]:
-    """Verify the kernel refusal, then wait for a caller to enter the connection path."""
-    leave_stale_socket(selected.socket)?
-    match dial_socket(selected.socket):
+    """Verify the kernel refusal, then wait for a caller to observe it before restoring the listener."""
+    leave_stale_socket(socket.0)?
+    match dial_socket(socket.0):
         Ok(_) => return Err("the socket accepted a dial with no listener")
         Err(error) =>
             if error.kind() != ErrorKind.ConnectionRefused:
@@ -887,14 +929,9 @@ def start_refused_callers(
             println("engine socket refused a dial with no listener")
     for _caller in range(12):
         callers.append(start_redial_caller(binary, source, store, trace)?)
-    # A caller holds the startup lock through its dial and handshake.
-    started = Instant.now()
-    while started.elapsed() < Duration.from_secs(HANDSHAKE_SECONDS):
-        if io_result(Path(selected.startup_lock).try_lock_exclusive())? is None:
-            sleep(Duration.from_millis(100))
-            return Ok(None)
-        sleep(Duration.from_millis(10))
-    return Err("no caller entered the engine connection path")
+    if len(traced_within(trace, "engine dial pending", 1, 15000)?) == 0:
+        return Err("no caller reached the refused engine dial")
+    return Ok(None)
 
 
 def start_redial_caller(binary: str, source: Path, store: Path, trace: Path) -> Result[Child, str]:
@@ -942,7 +979,7 @@ def serve_under_descriptor_pressure(store: Path, identity: Identity, trace: Path
     assert not callers[79].transport.readable()?, "the last caller did not wait for a descriptor"
     drain_reply(existing)?
     for waiting in callers:
-        mut channel = waiting
+        mut channel = waiting.clone()
         welcome = channel.receive().map_err(detail)?
         match welcome.message:
             Message.Welcome(_) => pass
@@ -981,7 +1018,7 @@ def drain_reply(mut channel: Channel) -> Result[None, str]:
 
 def greet_after_a_build(listener: Listener, identity: Identity, store: Path) -> Result[None, str]:
     """Accept one caller, stay busy past the handshake bound as a running build does, then greet it."""
-    mut accepting = listener
+    mut accepting = listener.clone()
     caller = accepting.accept()?
     sleep(Duration.from_secs(HANDSHAKE_SECONDS))
     sleep(Duration.from_millis(500))
@@ -1141,7 +1178,7 @@ def leave_requests(listener: Listener, identity: Identity, store: Path, refusals
     its request, refuse it when the entry is a reason, and close. It never holds the lifetime lock, as an engine that
     has exited does not.
     """
-    mut accepting = listener
+    mut accepting = listener.clone()
     for refusal in refusals:
         caller = accepting.accept()?
         state = ServiceState(identity=identity, store=store, last_active=0)
@@ -1160,7 +1197,7 @@ def leave_requests(listener: Listener, identity: Identity, store: Path, refusals
 
 def refuse_and_close(listener: Listener, identity: Identity, store: Path) -> Result[None, str]:
     """Greet one caller, refuse its request before reading it, and close, as an engine that ends before the write."""
-    mut accepting = listener
+    mut accepting = listener.clone()
     caller = accepting.accept()?
     state = ServiceState(identity=identity, store=store, last_active=0)
     mut sessions = open_entropy()?

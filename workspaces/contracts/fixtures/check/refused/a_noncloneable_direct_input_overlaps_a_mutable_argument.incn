@@ -1,0 +1,12 @@
+# behavior: the checker refuses an uncopyable direct field when that input overlaps a mutable argument (#4276)
+# expect-diagnostic: INCAN-T0123
+
+from rust::std::sync import Mutex
+
+pub def record(first: Mutex[int], mut pair: tuple[Mutex[int], int]) -> None:
+    println(first.is_poisoned())
+    println(pair.1)
+
+def main() -> None:
+    mut pair: tuple[Mutex[int], int] = (Mutex.new(4), 7)
+    record(pair.0, pair)

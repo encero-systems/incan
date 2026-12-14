@@ -738,6 +738,14 @@ pub fn generic_bound_not_satisfied(
     }
 }
 
+/// Report which proof input a closed Rust trait obligation needs.
+pub fn rust_trait_evidence_missing(actual: &str, bound: &str, missing: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("Cannot check Rust trait bound `{bound}` on `{actual}` without {missing}"),
+        span,
+    )
+}
+
 /// Report a call that matched none of an overload set's candidates.
 ///
 /// One diagnostic carries what every candidate wanted, so the reader is not told only what the first-declared
@@ -858,6 +866,17 @@ pub fn static_value_cannot_be_copied(value_type: &str, span: Span) -> CompileErr
     .with_stable_code("INCAN-T0140")
     .with_primary_label("this read needs an independent value")
     .with_hint("Inspect the value in the static, or return, bind or pass a copyable part of it")
+}
+
+/// Report a type whose storage cannot be shared by the module's threads.
+pub fn static_type_cannot_be_shared(component: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("A static is shared by every thread. `{component}` cannot be shared between threads"),
+        span,
+    )
+    .with_stable_code("INCAN-T0141")
+    .with_primary_label("this type cannot live in shared static storage")
+    .with_hint("Keep the value local to a function and store only thread-safe data in the static")
 }
 
 // -- Validate derive ---------------------------------------------------------

@@ -1,0 +1,9 @@
+# behavior: A parent-relative path above the source root is refused at the import even when the file exists (#3868).
+# expect-diagnostic: INCAN-I0001
+
+from ..leaf import value
+
+def main() -> Result[None, str]:
+    """The import is refused before this use of its name."""
+    _ = value()?
+    return Ok(None)

@@ -1,0 +1,9 @@
+[project]
+name = "wrapped_import_type_identity"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+provider = { path = "deps/provider" }

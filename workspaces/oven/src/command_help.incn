@@ -14,6 +14,7 @@ from workspace import INSPECT_USAGE as WORKSPACE_USAGE, inspect_help as workspac
 from environments import ENV_USAGE, env_help
 from doctor import DOCTOR_USAGE, doctor_help
 from checked_metadata import API_USAGE, MODEL_USAGE, REGISTRY_USAGE, MetadataView, metadata_help
+from library_facts_inspection import FACTS_USAGE
 from feature_inspection import FEATURES_USAGE, features_help
 
 # The project commands both surfaces run follow the invoked surface's name.
@@ -223,6 +224,8 @@ def inspection_help(surface: str, arguments: list[str]) -> Option[str]:
         return Some(features_help())
     if surface == OVEN and nested_help(arguments, "dependencies", list(UNIT_VALUE_OPTIONS)):
         return Some(unit_help(surface, "inspect dependencies"))
+    if surface == OVEN and nested_help(arguments, "facts"):
+        return Some(render(FACTS_USAGE, ["  --docs  Include documentation records."], "oven inspect facts mylib price"))
     if surface == OVEN and nested_help(arguments, "run"):
         return Some(
             render(

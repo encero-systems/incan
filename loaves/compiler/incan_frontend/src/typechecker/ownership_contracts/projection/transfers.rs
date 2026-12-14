@@ -19,15 +19,23 @@ impl CheckedInputBody<'_> {
         self.whole_transfer_subjects_for(CallableSource::Function(function), SemanticSourceTargetKind::Function)
     }
 
-    /// Methods with a checked explicit callable invocation use the same path-local transfer inventory as functions.
-    pub(crate) fn callable_method_transfer_subjects(
+    /// Methods with checked explicit calls use the same path-local transfer inventory as functions.
+    pub(crate) fn method_transfer_subjects(
         &self,
         method: &MethodDecl,
     ) -> Option<Result<BTreeSet<CanonicalSymbolId>, &'static str>> {
         self.graph
             .invocations
             .keys()
-            .any(|span| self.facts.held_function_call_target(*span).is_some())
+            .any(|span| {
+                self.facts.held_function_call_target(*span).is_some()
+                    || self
+                        .facts
+                        .protocols
+                        .explicit_input_calls
+                        .get(span)
+                        .is_some_and(|call| call.kind == super::super::InputCallKind::Explicit)
+            })
             .then(|| self.whole_transfer_subjects_for(CallableSource::Method(method), SemanticSourceTargetKind::Method))
     }
 

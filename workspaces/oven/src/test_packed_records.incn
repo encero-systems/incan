@@ -12,10 +12,10 @@ pub def test_a_pack_exports_records_for_the_manifests_it_ships_only() -> Result[
     """
     A builder home may hold a Loaf its pack leaves behind, such as a runtime an earlier compiler built.
 
-    1. A home holds a standard Loaf and two runtimes; the stage links in the standard Loaf and one runtime, as
-       packing does.
+    1. A home holds a standard Loaf, two runtimes, and a standard Rust crate record set; the stage links in the
+       standard Loaf, one runtime, and the standalone crate set, as packing does.
     2. The export reads the two shipped manifests and their sidecars as plain files at their shipped paths.
-       The new standard Loaf carries facts, and the legacy runtime has no facts sidecar.
+       The independently admitted crate set stays in its own archive directory.
     """
     scratch = scratch_directory()?
     home = scratch.path().joinpath("home")
@@ -29,10 +29,16 @@ pub def test_a_pack_exports_records_for_the_manifests_it_ships_only() -> Result[
         "native/kept/libruntime.incnlib",
         "native/kept/libruntime.incnbody",
     ]
-    for relative in shipped + ["native/left/libruntime.incnlib", "native/left/libruntime.incnbody", "native/left/libruntime.incnfacts"]:
+    rust_facts = [
+        "rust-abi/records/core/core.incnlib",
+        "rust-abi/records/core/core.incnfacts",
+        "rust-abi/records/core/core.incnrecords",
+    ]
+    left = ["native/left/libruntime.incnlib", "native/left/libruntime.incnbody", "native/left/libruntime.incnfacts"]
+    for relative in shipped + rust_facts + left:
         make_directory(home.joinpath(relative).parent())?
         write(home.joinpath(relative), f"artifact {relative}")?
-    for relative in shipped:
+    for relative in shipped + rust_facts:
         make_directory(stage.joinpath(relative).parent())?
         symlink(home.joinpath(relative).0, stage.joinpath(relative).0).map_err((error) => str(error))?
     write(stage.joinpath("toolchain.json"), "{}")?

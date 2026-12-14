@@ -1,0 +1,13 @@
+# behavior: A qualified call uses the selected module even when a sibling with the same name is also imported (#3868).
+# cli-commands:
+#   run src/sub/literal.incn
+#   run src/sub/literal.incn
+#   run examples/shadow/literal.incn
+# expect-stdout:
+#   adjacent
+#   source root
+# expect-stderr:
+
+def main() -> None:
+    """Provide the project's default entry."""
+    pass

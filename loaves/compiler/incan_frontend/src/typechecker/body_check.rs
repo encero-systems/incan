@@ -43,6 +43,7 @@ pub(super) struct BodyLocal {
     calls: CallArtifacts,
     protocols: ProtocolArtifacts,
     rust: RustInteropArtifacts,
+    rust_record_reads: super::rust_record_reads::RustRecordReads,
     traits: TraitArtifacts,
     c_abi: CAbiInteropArtifacts,
     mutation: MutationLocal,
@@ -107,6 +108,15 @@ impl BodyCheckScope {
             })
             .map(|(span, identity)| (span, identity.clone()))
             .collect();
+        // Deferred callables are lexical declarations of this record, just like their parameters.
+        local.nested.extend(
+            local
+                .protocols
+                .explicit_input_flow
+                .keys()
+                .filter(|identity| crate::closure_body::is_closure(identity))
+                .map(|identity| (identity.declaration_span, identity.clone())),
+        );
         local.order = self.order;
         let children = &checker.diagnostic_owner_ranges[self.child_start..];
         local.diagnostic_slots = (self.diagnostic_start..checker.errors.len())

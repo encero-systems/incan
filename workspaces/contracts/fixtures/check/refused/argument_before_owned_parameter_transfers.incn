@@ -1,0 +1,10 @@
+# behavior: An earlier non-cloneable element cannot be kept across an explicitly owned list argument (#4158).
+# expect-diagnostic: INCAN-T0126
+
+from rust::std::sync import Mutex
+
+def inspect_then_take(observed: Mutex[int], owner: Owned[list[Mutex[int]]]) -> None:
+    pass
+
+def forward(owner: Owned[list[Mutex[int]]]) -> None:
+    inspect_then_take(owner[0], owner)

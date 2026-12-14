@@ -1,0 +1,28 @@
+# behavior: Indexed locals protect live loans of dictionary elements. Computed subscripts cannot be lent (#4119).
+# expect-diagnostic: INCAN-T0126
+# expect-diagnostic: INCAN-T0123
+
+class Entry:
+    pub label: str
+
+
+def replace_dictionary_field() -> None:
+    """Replacing the selected field conflicts with the explicit exclusive loan."""
+    mut entries = {0: Entry(label="before")}
+    let label: BorrowedMut[str] = entries[0].label
+    entries[0].label = "after"
+    println(label)
+
+
+def borrow_string_index() -> None:
+    """A Unicode scalar lookup produces a string value."""
+    text = "one"
+    let scalar: Borrowed[str] = text[0]
+    println(scalar)
+
+
+def borrow_list_slice() -> None:
+    """A list slice creates a list value."""
+    mut items = [1, 2]
+    let slice: BorrowedMut[list[int]] = items[0:1]
+    println(slice)

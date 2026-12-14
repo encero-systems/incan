@@ -1,6 +1,6 @@
 """Verify one installed release toolchain against this checkout's complete contract and native-test surface."""
 
-from rust::std::env import current_exe
+from rust::std::env import current_exe, temp_dir
 from rust::std::process import Command, exit
 from rust::std::string import String as RustString
 from rust::std::time import Instant
@@ -13,8 +13,7 @@ from check_support import (
     json_result,
     make_directory,
     read,
-    repository_above,
-    repository_root,
+    repository_from_working_directory,
     required_text,
     write,
     write_stderr,
@@ -28,6 +27,7 @@ from oven_tests import (
     run_all_failures,
     shared_memory,
 )
+from release_memory import guarded_release_memory
 from release_support import (
     FAMILIES,
     BaselineReport,
@@ -50,12 +50,17 @@ from release_support import (
 )
 from shared_residents import shared_places
 from verification_options import parse_verification_options
+from rust_std_dispatch import require_rust_std_dispatch
 
 const GIB: int = 1073741824
 const FACET_RESERVATION_BYTES: int = 2 * GIB
 const SMALL_PROJECT_RESERVATION_BYTES: int = 2 * GIB
 const CENSUS_RUNNER_FAILURE: str = "census-runner-failure.txt"
 const CENSUS_RUNNER_FAILURE_LIMIT: int = 8192
+const TEST_STATE_ROOT: str = "OVEN_TEST_STATE_ROOT"
+const TEST_EXECUTION_ROOT: str = "OVEN_TEST_EXECUTION_ROOT"
+# Leave room for the runtime directory, a payload-qualified Rust harness and its filename.
+const TEST_STATE_LIMIT: int = 100
 # What one census worker reserves: a whole census at two jobs peaked at 1.73 GB (fast-census-base-1 and
 # fast-census-after-1), about 0.87 GB a worker, so 2 GiB keeps more than twice that.
 pub const CENSUS_WORKER_RESERVATION_BYTES: int = 2 * GIB
@@ -97,6 +102,7 @@ pub model Installation:
     pub run: Path
     pub jobs: int
     pub timeout_seconds: int
+    pub test_state: str = ""
 
 
 def main() -> None:
@@ -124,16 +130,20 @@ pub def verify(output: Path, jobs: int, timeout_seconds: int) -> Result[Path, st
     """
     Verify an installed toolchain in three steps.
 
-    1. Select only shipped standard packages and check the pristine installation.
-    2. Concurrently audit relocation and run Oven, every Rust facet, direct-driver integration, the census (which builds
+    1. Select only shipped standard packages and check the pristine installation and shared Rust library.
+    2. Audit relocation and run Oven, every Rust facet, direct-driver integration, the census (which builds
        its own runner and checks the installed language server live), and memory.
     3. Preserve every committed PASS key, require the language-server case, and keep all per-phase evidence.
     """
-    installation = prepare(output, jobs, timeout_seconds)?
+    mut installation = prepare(output, jobs, timeout_seconds)?
     # 1. Refuse path-keyed cache payloads before any gate can regenerate them.
     require_pristine_relocation_inputs(installation.home)?
+    require_rust_std_dispatch(installed_toolchain(installation.home)?)?
 
     # 2. The relocation audit and independent gates share only the read-only installed toolchain.
+    scratch = verification_test_state()?
+    installation.test_state = scratch.path().0
+    write(installation.run.joinpath("test-execution-root.txt"), installation.test_state + "\n")?
     phase_started = Instant.now()
     report, suites = run_concurrent_gates(installation)?
     retain_phase_timing(installation, "concurrent-gates", phase_started)?
@@ -143,6 +153,18 @@ pub def verify(output: Path, jobs: int, timeout_seconds: int) -> Result[Path, st
     write(installation.run.joinpath("summary.txt"), summary)?
     println(summary.strip())
     return Ok(installation.run)
+
+
+def verification_test_state() -> Result[TemporaryDirectory, str]:
+    """Keep runnable test files under one private physical root until all gates have joined."""
+    configured = get_or(str(TEST_STATE_ROOT), "")
+    parent = match configured:
+        "" => Path(str(temp_dir().display()))
+        _ => Path(configured)
+    root = io_result(TemporaryDirectory.try_new_with("v", "", Some(io_result(parent.resolve())?)))?
+    if len(root.path().0.encode()) > TEST_STATE_LIMIT:
+        return Err(f"installed verification needs a shorter temporary root; set {TEST_STATE_ROOT} to a short path")
+    return Ok(root)
 
 
 def retain_phase_timing(installation: Installation, phase: str, started: Instant) -> Result[None, str]:
@@ -163,18 +185,21 @@ def verification_release_trace() -> Result[Option[ReleaseTrace], str]:
 
 def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineReport, int], str]:
     """Run independent installed gates through this built verifier and recover their typed results."""
-    plans = verification_phase_plans(installation.jobs)
+    physical = host_memory()
+    jobs, width = match guarded_release_memory(physical) > 0:
+        true => (1, 1)
+        false => (installation.jobs, verification_gate_width(installation.jobs))
+    plans = verification_phase_plans(jobs)
     executable = current_exe().map_err((error) => error.to_string())?
-    verifier = pin_phase_verifier(Path(executable.to_string_lossy().into_owned()), installation.run)?
-    invocations = verification_invocations(installation, plans)?
-    memory = shared_memory(host_memory())
-    # The gates are independent: all of them start at once, bounded by their memory reservations, and each honors the
-    # requested jobs for its own children. A failing gate stops none of the others, so one run reports every failing
-    # gate.
+    verifier = pin_phase_verifier(Path(executable.to_string_lossy().into_owned()), Path(installation.test_state))?
+    invocations = verification_invocations(installation, plans, jobs)?
+    memory = shared_memory(physical)
+    # A small Linux runner gives each gate the machine and waits for headroom before starting the next one.
+    # A failing gate stops none of the others, so one run reports every failing gate.
     failed = run_all_failures(
         verifier.0,
         invocations,
-        verification_gate_width(installation.jobs),
+        width,
         memory,
         len(invocations),
     )?
@@ -195,7 +220,7 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
 
 
 pub def verification_invocations(
-    installation: Installation, plans: list[VerificationPhasePlan],
+    installation: Installation, plans: list[VerificationPhasePlan], jobs: int,
 ) -> Result[list[Invocation], str]:
     """Prepare the gates with their own logs and traces, leaving shared residents to verifier teardown."""
     residents = shared_places(installation.home.0, release_builder_bakery())
@@ -203,15 +228,18 @@ pub def verification_invocations(
     mut invocations: list[Invocation] = []
     for plan in plans:
         name = verification_phase_name(plan.phase)
-        trace_environment = verification_trace_environment(installation.run, name, retain_traces)
+        mut trace_environment = verification_trace_environment(installation.run, name, retain_traces)
         if retain_traces:
             make_directory(Path(trace_environment["INCAN_ENGINE_TRACE"]))?
+        if installation.test_state != "":
+            trace_environment[str(TEST_EXECUTION_ROOT)] = installation.test_state
         invocations.append(
             Invocation(
+                name=name,
                 arguments=verification_phase_arguments(
                     name,
                     installation.run,
-                    installation.jobs,
+                    jobs,
                     installation.timeout_seconds,
                 ),
                 directory=installation.root.0,
@@ -295,17 +323,20 @@ pub def census_jobs(jobs: int) -> int:
     return 2 * verification_workers(jobs) + 1
 
 
-pub def oven_jobs(jobs: int) -> int:
+pub def oven_jobs(jobs: int, guarded: bool = false) -> int:
     """
-    The Oven step's invocations: twice the release's jobs. It outlasts every other gate, the census included, and
-    runs on alone after them, so it takes the processors they leave; its own pool still reserves each invocation's
-    memory.
+    A small Linux release admits a single Oven invocation so each one finishes before the next headroom check.
+    Otherwise the Oven step uses twice the release's jobs and its pool reserves each invocation's memory.
     """
+    if guarded:
+        return 1
     return 2 * verification_workers(jobs)
 
 
-pub def oven_test_arguments(oven: Path, checkout: Path, run: Path, jobs: int) -> list[str]:
-    """The installed Oven step's command: the whole stable inventory at `oven_jobs`, naming every failing test."""
+pub def oven_test_arguments(
+    oven: Path, checkout: Path, run: Path, jobs: int, timeout_seconds: int, guarded: bool = false,
+) -> list[str]:
+    """Run the stable inventory at `oven_jobs` with the release's timeout applied independently to each invocation."""
     return [
         "run",
         checkout.joinpath("scripts/oven_tests.incn").0,
@@ -313,7 +344,9 @@ pub def oven_test_arguments(oven: Path, checkout: Path, run: Path, jobs: int) ->
         oven.0,
         run.0,
         "--jobs",
-        str(oven_jobs(jobs)),
+        str(oven_jobs(jobs, guarded)),
+        "--timeout",
+        str(timeout_seconds),
         # A release names every failing test in one run, so no later failure hides behind the first.
         "--keep-going",
     ]
@@ -423,8 +456,7 @@ def phase_positive(text: str, name: str) -> Result[int, str]:
 
 def phase_installation(run: Path, jobs: int, timeout_seconds: int) -> Result[Installation, str]:
     """Resolve the checkout from the directory the parent assigned to the pinned verifier process."""
-    directory = io_result(Path(".").resolve())?
-    root = repository_above(directory)?
+    root = repository_from_working_directory()?
     home_text = get_or("INCAN_HOME", "")
     if home_text == "":
         return Err("INCAN_HOME must select the installed release")
@@ -434,7 +466,10 @@ def phase_installation(run: Path, jobs: int, timeout_seconds: int) -> Result[Ins
     if not oven.is_file() or not lsp.is_file():
         return Err("the installed Oven and language server are required")
     return Ok(
-        Installation(root=root, home=home, oven=oven, lsp=lsp, run=run, jobs=jobs, timeout_seconds=timeout_seconds),
+        Installation(
+            root=root, home=home, oven=oven, lsp=lsp, run=run, jobs=jobs, timeout_seconds=timeout_seconds,
+            test_state=get_or(str(TEST_EXECUTION_ROOT), ""),
+        ),
     )
 
 
@@ -522,7 +557,7 @@ def is_relocation_observation_cache(path: Path) -> bool:
 
 def prepare(output: Path, jobs: int, timeout_seconds: int) -> Result[Installation, str]:
     """Resolve installed commands and create one retained `run.*` evidence directory."""
-    root = repository_root()?
+    root = repository_from_working_directory()?
     home_text = get_or("INCAN_HOME", "")
     if home_text == "":
         return Err("INCAN_HOME must select the installed release")
@@ -579,7 +614,7 @@ def remember_census_runner_failure(run: Path, reason: str) -> Result[None, str]:
 
 def build_runner(installation: Installation) -> Result[Path, str]:
     """Build a private copy of the contract runner with the installed compiler."""
-    project = installation.run.joinpath("runner")
+    project = Path(installation.test_state).joinpath("c")
     make_directory(project)?
     _ = io_result(
         installation.root.joinpath("workspaces/contracts/loaf.toml").copy(project.joinpath("loaf.toml"), true, true),
@@ -603,11 +638,15 @@ def build_runner(installation: Installation) -> Result[Path, str]:
 
 def run_oven_tests(installation: Installation, span: Option[ReleaseSpan]) -> Result[None, str]:
     """Run the stable Oven and Loaf Incan-test inventory through the installed toolchain."""
+    guarded = guarded_release_memory(host_memory()) > 0
     mut step = command_step(
         installation,
         "oven-tests",
         installation.oven.0,
-        oven_test_arguments(installation.oven, installation.root, installation.run, installation.jobs),
+        oven_test_arguments(
+            installation.oven, installation.root, installation.run, installation.jobs, installation.timeout_seconds,
+            guarded,
+        ),
         installation.root,
         installation.run.joinpath("oven-tests-command.log"),
     )
@@ -674,6 +713,7 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
     """Build direct-driver fixtures and run the Incan identity and runtime-closure verification programs."""
     evidence = installation.run.joinpath("driver-integration")
     make_directory(evidence)?
+    executables = Path(installation.test_state)
     oven = installation.home.joinpath("bin/oven")
     if not oven.is_file():
         return Err("the installed Oven project command is required for direct-driver integration")
@@ -721,7 +761,7 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
             installation,
             "driver-identity",
             installation.oven.0,
-            ["run", identity_program.0, "--", driver.0, sysroot.0, identity_unit.0, evidence.joinpath("identity").0],
+            ["run", identity_program.0, "--", driver.0, sysroot.0, identity_unit.0, executables.joinpath("i").0],
             installation.root,
             evidence.joinpath("identity.log"),
         ),
@@ -754,7 +794,7 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
                 helper.0,
                 installation.root.0,
                 runtime_unit.0,
-                evidence.joinpath("runtime").0,
+                executables.joinpath("r").0,
             ],
             installation.root,
             evidence.joinpath("runtime.log"),
@@ -938,13 +978,17 @@ def command_environment(installation: Installation) -> Dict[str, str]:
     The engine binary is the installed one whatever the caller's environment names, so a development lane's own
     engine never answers for the installation under test.
     """
-    return {
+    mut environment = {
         "INCAN_HOME": installation.home.0,
         "INCAN_STDLIB": "",
         "INCAN_NO_BANNER": "1",
         "OVEN_ENGINE_BINARY": installation.oven.0,
         "RUSTUP_TOOLCHAIN": "1.98.0",
     }
+    if installation.test_state != "":
+        environment[str(TEST_EXECUTION_ROOT)] = installation.test_state
+        environment[str(TEST_STATE_ROOT)] = installation.test_state
+    return environment
 
 
 def owns_rust_facet(manifest: str) -> bool:

@@ -94,6 +94,9 @@ impl TypeChecker {
     /// templates. Native signature and predicate validation remains authoritative for a selected concrete call.
     /// An unresolved blanket projection does not prevent a later concrete candidate from supplying its associated
     /// value; only successfully normalized candidates participate in specificity selection.
+    /// An owner census can omit a dependency's trait entirely, as with a dependency implementing its own trait for
+    /// a primitive. Use the defining trait's census for that reference. An admitted owner census already selects
+    /// the templates for this receiver, and adding the full trait census could introduce unrelated candidates.
     /// Keep native storage available when source inference projects away the owner's metadata identity.
     fn rust_associated_type_at_depth(
         &self,
@@ -147,10 +150,19 @@ impl TypeChecker {
         let owner = self.rust_storage_owner(ty, info, &path);
         let mut candidates = Vec::new();
         let trait_identity = self.rust_trait_identity(trait_path);
-        for implementation in &info.implemented_traits {
-            if self.rust_trait_identity(&implementation.path) != trait_identity {
-                continue;
-            }
+        let matches_trait =
+            |implementation: &&RustImplementedTrait| self.rust_trait_identity(&implementation.path) == trait_identity;
+        let mut owner_templates = info.implemented_traits.iter().filter(matches_trait).peekable();
+        let trait_metadata = if owner_templates.peek().is_none() {
+            self.rust_item_metadata_for_path(trait_path)
+        } else {
+            None
+        };
+        let trait_templates = match trait_metadata.as_deref().map(|record| &record.kind) {
+            Some(RustItemKind::Trait(trait_info)) => trait_info.implementations.as_slice(),
+            _ => &[],
+        };
+        for implementation in owner_templates.chain(trait_templates.iter().filter(matches_trait)) {
             if Self::rust_projection_needs_bounds(implementation, &owner)
                 && !self.rust_impl_may_apply(implementation, &owner)
             {

@@ -1,7 +1,7 @@
 """Publish authenticated native link companions for the ordinary Rust source publisher."""
 
 from std.fs import Path
-from bakery import library_directory, lookup
+from bakery import bind_library_fact, lookup, selected_library_directory
 from closure_compile import PreparedUnit
 from files import make_directory
 from indexed_link_archive import ArchiveObject, indexed_archive
@@ -94,15 +94,18 @@ def publish_archive(unit: PreparedUnit, plan: PlannedArchive, target: str) -> Re
     held = claim_rust(store, name)?
     if let Some(identity) = lookup(store, name)?:
         if baked_rust(store, identity, products, active.source_root.0, name)?:
-            bound = bound_archive(store, products, alias, recipe, identity)?
-            trace(f"publisher-native reused archive={bound.path.0} unit={identity} payload={bound.digest}")
-            _ = held
-            return Ok(bound)
+            if let Some(directory) = selected_library_directory(store, products)?:
+                bound = bound_archive(directory, alias, recipe, identity)?
+                trace(f"publisher-native reused archive={bound.path.0} unit={identity} payload={bound.digest}")
+                _ = held
+                return Ok(bound)
     digest = compile_archive(plan, target, products, alias)?
     identity = "sha256:" + fingerprint([recipe, digest])?
     archive = products.joinpath(f"lib{alias}.a")
-    seal_rust(store, identity, name, identity, [active.source_root.0], products, [archive], [], active.source_root.0, [])?
-    bound = bound_archive(store, products, alias, recipe, identity)?
+    fact = seal_rust(
+        store, identity, name, identity, [active.source_root.0], products, [archive], [], active.source_root.0, [],
+    )?
+    bound = bound_archive(bind_library_fact(store, fact)?, alias, recipe, identity)?
     trace(f"publisher-native archive={bound.path.0} owner={plan.record.executable.owner} unit={identity} payload={digest}")
     _ = held
     return Ok(bound)
@@ -117,9 +120,9 @@ def compile_archive(plan: PlannedArchive, target: str, products: Path, alias: st
     return indexed_archive(target, objects, products.joinpath(f"lib{alias}.a"))
 
 
-def bound_archive(store: Path, directory: Path, alias: str, recipe: str, identity: str) -> Result[PublisherArchive, str]:
+def bound_archive(directory: Path, alias: str, recipe: str, identity: str) -> Result[PublisherArchive, str]:
     """Tie the selected library view to both the original authorized recipe and its exact finished payload."""
-    bound = library_directory(store, directory)?.joinpath(f"lib{alias}.a")
+    bound = directory.joinpath(f"lib{alias}.a")
     observed, payload = publication(bound)?
     digest = "sha256:" + payload
     if observed != identity or "sha256:" + fingerprint([recipe, digest])? != identity:

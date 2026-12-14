@@ -1,5 +1,4 @@
 # behavior: a writable alias of a list element, of a field of an element, of a tuple field or of a dictionary value writes through to that place (RFC 129 writable alias rule 7, #1846).
-# pending: a `mut` local declared from a place is still an independent copy, so the program prints `[1] [2]`, `[3]` and `[5]`.
 # expect-stdout:
 #   [1, 10] [2, 20]
 #   [3, 30]

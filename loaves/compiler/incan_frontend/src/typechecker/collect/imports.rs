@@ -133,26 +133,22 @@ impl TypeChecker {
         // `import a::b::C` is ambiguous: it can name a module, or an item inside its parent module. Module
         // resolution already tries the full path and then the parent (see `module::source_import_candidates`), and
         // symbol collection has to follow the same order or the two disagree about what was imported.
-        if !self.full_path_names_a_module(path) && self.collect_module_import_as_item(path, alias, span) {
+        let resolved_path = self.resolved_source_module_path(path);
+        if resolved_path.is_none() && self.collect_module_import_as_item(path, alias, span) {
             return;
         }
 
         let normalized_path = canonicalize_source_module_segments(&path.segments);
-        let resolved_path = self.resolved_source_module_path(path);
         let target_identity = resolved_path.as_deref().and_then(SymbolTable::module_path_identity);
         let canonical_path = resolved_path.unwrap_or(normalized_path);
         self.define_import_symbol(name, canonical_path, false, target_identity, span);
     }
 
-    /// Whether the whole written path names a source module, rather than an item inside its parent.
-    ///
-    /// Checked against the full path only, deliberately: the shared candidate helper also offers the parent, which
-    /// is the reading this is trying to distinguish from.
-    pub(super) fn full_path_names_a_module(&self, path: &ImportPath) -> bool {
-        let key = canonicalize_source_module_segments(&path.segments).join("_");
-        self.dependency_exports.contains_key(&key)
-            || self.dependency_member_symbols.contains_key(&key)
-            || self.dependency_module_path_segments.contains_key(&key)
+    /// Whether an already bound namespace has this canonical child in the checked graph.
+    pub(in crate::typechecker) fn bound_source_submodule(&self, path: &[String]) -> bool {
+        self.dependency_module_path_segments
+            .get(&path.join("_"))
+            .is_some_and(|segments| segments == path)
     }
 
     /// Return the import path of the namespace a `std.<namespace>.prelude` import path names, or `None` for any other
@@ -676,7 +672,7 @@ impl TypeChecker {
                 module.clone(),
                 items.iter().map(|item| item.name.clone()).collect::<Vec<_>>(),
             ),
-            ImportKind::Module(path) if !self.full_path_names_a_module(path) => {
+            ImportKind::Module(path) if self.resolved_source_module_path(path).is_none() => {
                 let Some((item_name, parent_segments)) = path.segments.split_last() else {
                     return refused;
                 };

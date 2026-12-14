@@ -15,7 +15,8 @@ from jec import begin as begin_work, record as record_work
 from json_fields import required_text
 from observation import FileMetadata, PROVEN_STAMP_PREFIX, ObservationClock, file_metadata, observe, query_status
 from pub::incan_platform.error_text import io_result
-from pub::incan_platform.store.files import StoreError
+from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store.files import failure
 from pub::incan_platform.trace import Operation
 from store_path_conversion import payload_intact, payload_path
 from unit_publication import record_path, record_verified_payload, source_origins
@@ -45,7 +46,7 @@ def view_unit_directory(store: Path, fact: Fact, destination: Path, prefix: str 
     3. Swap in the complete directory, including its whole-unit selection when applicable.
     """
     # 1. An intact view keeps every member's file generation.
-    mut files = fact.files
+    mut files = fact.files.clone()
     if prefix != "":
         files = [file for file in fact.files if file.path.startswith(prefix + "/")]
     mut same_identity = prefix != ""
@@ -218,7 +219,7 @@ pub def restore_recorded_view(artifact: Path) -> Result[bool, str]:
     store = bakery()?
     source = payload_path(store, digest)
     if not payload_intact(store, digest):
-        return Err(StoreError(kind="integrity", object=source.0, detail="unit payload is damaged").message())
+        return Err(failure(StoreFailure.Integrity, source.0, "unit payload is damaged").message())
     if same_file(source, artifact, digest):
         return Ok(true)
     _ = publish_file_view(source, artifact, digest, false)?

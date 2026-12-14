@@ -19,8 +19,8 @@ const MAX_DECODED_PAGES: usize = 4096;
 
 #[derive(Default)]
 struct DecodedPages {
-    pages: HashMap<([u8; 32], bool), DecodedBodyPage>,
-    generations: HashMap<(FileGeneration, bool), [u8; 32]>,
+    pages: HashMap<[u8; 32], DecodedBodyPage>,
+    generations: HashMap<FileGeneration, [u8; 32]>,
     /// The bytes the kept pages were decoded from.
     bytes: u64,
 }
@@ -38,65 +38,56 @@ static DECODED: Mutex<Option<DecodedPages>> = Mutex::new(None);
 static DECODES: AtomicUsize = AtomicUsize::new(0);
 
 /// Read a record from that exact file generation without opening, reading or hashing its payload.
-pub(super) fn observed(generation: FileGeneration, identity: &str, typed: bool) -> Option<DecodedBodyPage> {
+pub(super) fn observed(generation: FileGeneration, identity: &str) -> Option<DecodedBodyPage> {
     let guard = DECODED.lock().ok()?;
     let pages = guard.as_ref()?;
-    let digest = pages.generations.get(&(generation, typed))?;
-    lookup(pages, *digest, identity, typed)
+    let digest = pages.generations.get(&generation)?;
+    lookup(pages, *digest, identity)
 }
 
 /// Recover the earlier logical record when another file contains those exact bytes under the same owner.
-pub(super) fn decoded(
-    digest: [u8; 32],
-    identity: &str,
-    generation: Option<FileGeneration>,
-    typed: bool,
-) -> Option<DecodedBodyPage> {
+pub(super) fn decoded(digest: [u8; 32], identity: &str, generation: Option<FileGeneration>) -> Option<DecodedBodyPage> {
     let mut guard = DECODED.lock().ok()?;
     let pages = guard.as_mut()?;
-    let record = lookup(pages, digest, identity, typed)?;
-    remember_generation(pages, generation, digest, typed);
+    let record = lookup(pages, digest, identity)?;
+    remember_generation(pages, generation, digest);
     Some(record)
 }
 
 /// Borrow the exact authenticated identity before sharing its immutable payload with a new invocation.
-fn lookup(pages: &DecodedPages, digest: [u8; 32], identity: &str, typed: bool) -> Option<DecodedBodyPage> {
+fn lookup(pages: &DecodedPages, digest: [u8; 32], identity: &str) -> Option<DecodedBodyPage> {
     pages
         .pages
-        .get(&(digest, typed))
+        .get(&digest)
         .filter(|page| page.record.identity == identity)
         .cloned()
 }
 
 /// Keep one newly admitted record and the exact file generation that delivered it.
-pub(super) fn remember(
-    digest: [u8; 32],
-    generation: Option<FileGeneration>,
-    record: &DecodedBodyPage,
-    bytes: usize,
-    typed: bool,
-) {
+pub(super) fn remember(digest: [u8; 32], generation: Option<FileGeneration>, record: &DecodedBodyPage, bytes: usize) {
     DECODES.fetch_add(1, Ordering::Relaxed);
-    let Ok(mut guard) = DECODED.lock() else { return };
+    let Ok(mut guard) = DECODED.lock() else {
+        return;
+    };
     let pages = guard.get_or_insert_with(DecodedPages::default);
     if pages.pages.len() >= MAX_DECODED_PAGES {
         pages.pages.clear();
         pages.generations.clear();
         pages.bytes = 0;
     }
-    if pages.pages.insert((digest, typed), record.clone()).is_none() {
+    if pages.pages.insert(digest, record.clone()).is_none() {
         pages.bytes += recorded_length(bytes);
     }
-    remember_generation(pages, generation, digest, typed);
+    remember_generation(pages, generation, digest);
 }
 
 /// One content identity can appear at several filesystem generations without retaining duplicate payloads.
-fn remember_generation(pages: &mut DecodedPages, generation: Option<FileGeneration>, digest: [u8; 32], typed: bool) {
+fn remember_generation(pages: &mut DecodedPages, generation: Option<FileGeneration>, digest: [u8; 32]) {
     let Some(generation) = generation else { return };
     if pages.generations.len() >= MAX_DECODED_PAGES {
         pages.generations.clear();
     }
-    pages.generations.insert((generation, typed), digest);
+    pages.generations.insert(generation, digest);
 }
 
 /// Pages decoded by this process so far; a check reports the difference across its own activation.

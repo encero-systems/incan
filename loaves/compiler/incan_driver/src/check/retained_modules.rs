@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use incan_frontend::diagnostics::CompileError;
 use incan_frontend::parsed_module::ParsedModule;
-use incan_frontend::typechecker::ModuleDependencyInterface;
+use incan_frontend::typechecker::{ModuleDependencyInterface, TypeCheckInfo};
 use sha2::{Digest, Sha256};
 
 use crate::modules::SourceModuleImports;
@@ -22,10 +22,11 @@ pub(crate) struct RetainedModule {
     pub(crate) warnings: Vec<CompileError>,
     /// Receiver obligations retained alongside the same accepted source and import witnesses.
     pub(crate) receivers: Option<Arc<SourceReceivers>>,
+    /// Checked inputs used when an edited reader needs a settled callable frame from this source.
+    pub(crate) type_info: Arc<TypeCheckInfo>,
 }
 
-/// One resident editor view. It retains only successful checked interfaces, plus the source and import witnesses that
-/// choose them.
+/// One resident editor view, retaining successful module checks under their source and import witnesses.
 #[derive(Default)]
 pub struct RetainedModuleChecks {
     context: Option<String>,
@@ -122,6 +123,7 @@ impl RetainedModuleChecks {
         interface: &Arc<ModuleDependencyInterface>,
         warnings: Vec<CompileError>,
         receivers: Option<Arc<SourceReceivers>>,
+        type_info: Arc<TypeCheckInfo>,
     ) {
         self.pending.push((
             index,
@@ -129,6 +131,7 @@ impl RetainedModuleChecks {
                 interface: Arc::clone(interface),
                 warnings,
                 receivers,
+                type_info,
             },
         ));
     }

@@ -48,7 +48,7 @@ pub def with_project_library(unit: UnitDescription, captured: Option[list[str]] 
     tests, provided = source_modules(Path(unit.source_root), captured)?
     if len([path for path in provided if path != unit.source]) == 0:
         return Ok(unit)
-    mut linked = unit
+    mut linked = unit.clone()
     linked.project_library = Some(library_key(unit.package))
     linked.excluded_sources = tests
     return Ok(linked)
@@ -106,7 +106,7 @@ pub def with_testing_features(unit: UnitDescription, features: list[str]) -> Uni
     A test unit with each `--feature NAME` testing feature active, so its collection observes it. A name the unit
     does not already have active is recorded as a testing feature, which its shared library does not take.
     """
-    mut tested = unit
+    mut tested = unit.clone()
     for feature in features:
         if feature not in tested.active_features:
             tested.active_features.append(feature)
@@ -119,7 +119,7 @@ pub def shared_library(unit: UnitDescription, key: str) -> Result[UnitDescriptio
     The shared library carries the requesting unit's own project, package features and Loaves. It has its own package
     name and checks the project's modules as a program does. Testing features apply only to the test unit.
     """
-    mut library = unit
+    mut library = unit.clone()
     library.kind = "library"
     library.source = library_root(unit, key)?.0
     library.package = key

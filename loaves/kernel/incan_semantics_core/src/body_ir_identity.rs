@@ -22,6 +22,30 @@ use crate::{
 mod declaration_checks;
 mod nominal_checks;
 
+/// Authenticate the projected Incan carrier bindings a native layout needs for its named field storage. Every
+/// retained key must name its exact canonical owner and occur in the checked field types.
+fn native_layout_bindings_match<'a>(
+    fields: impl IntoIterator<Item = &'a IncanType>,
+    bindings: &crate::body_ir::SharedIdentities,
+) -> bool {
+    if bindings.is_empty() {
+        return true;
+    }
+    if !bindings
+        .iter()
+        .all(|(name, identity)| crate::body_ir::nominal_carrier_key(identity).as_deref() == Some(name.as_str()))
+    {
+        return false;
+    }
+    let mut remaining = bindings.keys().map(String::as_str).collect::<BTreeSet<_>>();
+    for field in fields {
+        field.visit_nominal_names(&mut |name| {
+            remaining.remove(name);
+        });
+    }
+    remaining.is_empty()
+}
+
 /// Match an initialized method's explicit passing reference against its receiver frame's nominal type and mode.
 /// Ordinary inputs must agree exactly; this does not authorize another owner or a different receiver mode.
 fn decorated_parameter_matches(

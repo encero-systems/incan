@@ -1,0 +1,11 @@
+# behavior: The provider build refuses an ambiguous helper before a consumer uses its expansion (#759).
+# expect-exit: 1
+# expect-stderr-once:
+#   duplicate vocabulary helper `api.helper`
+
+from pub::recipes import marker
+
+
+def main() -> None:
+    """Link the provider without using its vocabulary."""
+    println(marker)

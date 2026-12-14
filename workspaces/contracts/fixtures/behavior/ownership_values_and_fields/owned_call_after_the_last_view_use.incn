@@ -1,0 +1,21 @@
+# behavior: An owned call can move the owner after the view’s last use (#3922).
+# expect-stdout:
+#   1
+
+model Item:
+    name: str
+
+
+def peek(v: Item) -> int:
+    return 1
+
+
+def main() -> None:
+    x = Item(name="c")
+    v: Borrowed[Item] = x
+    println(peek(v))
+    keep(x)
+
+
+def keep(value: Owned[Item]) -> None:
+    pass

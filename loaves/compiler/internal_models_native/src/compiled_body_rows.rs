@@ -7,11 +7,16 @@ use crate::checker_record_models::{
 };
 use crate::checker_records::{CHECKER_PROFILE, decode_owned_record, validate_package_roots};
 use crate::crumb_rows::{ModelField, decode_rows, encode_rows, model_description, required_value};
+use crate::graph_crumb_fields::{GraphRowInput, admit_graph_input, graph_read_budget};
 use crate::record_lengths::record_length;
 use crate::settled_call_reads::{call_read_values, decoded_call_reads};
 use CodecFault::{Limit, LimitExceeded, Malformed};
-use internal_models_bindings::{Description, RowRecord, Value, ValueField};
-use std::collections::HashSet;
+use internal_models_bindings::{
+    Description, MappedView, RowRecord, Value, ValueField, binary_field_at, complete_view, map_immutable_file,
+    row_field_count, row_key,
+};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 const MAX_ROW_BYTES: i64 = 67_108_864;
 const MAX_FIELDS: usize = 4096;
@@ -29,6 +34,16 @@ const VALUE_SELECTOR: &[u8] = b"cmpval\x00";
 const FALLBACK_SELECTOR: &[u8] = b"cmpfbk\x00";
 const READING_FALLBACK_SELECTOR: &[u8] = b"cmpfbr\x00";
 
+/// Move the fields a row consumes, or copy just those fields for callers that lend the input.
+macro_rules! take_fields {
+    ($input:expr; $($field:ident),+) => {
+        match $input {
+            Cow::Owned(value) => ($(value.$field),+),
+            Cow::Borrowed(value) => ($(value.$field.clone()),+),
+        }
+    };
+}
+
 /// One independently bounded compiler output row, never a whole-program transport envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompiledBodyOutput {
@@ -38,50 +53,90 @@ pub enum CompiledBodyOutput {
     Fallback(CompiledBodyFallback),
 }
 
-/// Encode a successful compilation as independently bounded Crumb rows.
-///
-/// The returned list preserves canonical namespace-then-value-then-fallback order. Its length is the number of owners
-/// and namespaces the compilation produced, and neither it nor its aggregate byte length is bounded: the compiler
-/// writes and Oven reads one row file at a time, and each row keeps its own bounds.
+/// Encode a successful compilation as independently bounded Crumb rows for callers that need a collection.
+/// Rows use canonical namespace, checker value, then fallback order.
 pub fn encode_compiled_body_rows(outputs: &CompiledBodyOutputs) -> Result<Vec<Vec<u8>>, CodecFault> {
     let output_count = outputs.namespaces.len() + outputs.values.len() + outputs.fallbacks.len();
     let mut rows = Vec::with_capacity(output_count);
-    let mut previous = String::new();
+    let mut encoder = CompiledBodyRowEncoder::default();
     for namespace in &outputs.namespaces {
-        if namespace.module.is_empty() || namespace.module <= previous {
-            return Err(Malformed);
-        }
-        rows.push(encode_compiled_namespace_value(namespace)?);
-        previous.clone_from(&namespace.module);
+        rows.push(encoder.namespace(Cow::Borrowed(namespace))?);
     }
-    previous.clear();
     for value in &outputs.values {
-        let order = format!("{}\n{}", value.module, value.identity);
-        if value.module.is_empty() || value.name.is_empty() || value.identity.is_empty() || order <= previous {
-            return Err(Malformed);
-        }
-        rows.push(encode_compiled_body_value(value)?);
-        previous = order;
+        rows.push(encoder.value(Cow::Borrowed(value))?);
     }
-    previous.clear();
-    let produced: HashSet<(&str, &str)> = outputs
-        .values
-        .iter()
-        .map(|value| (value.module.as_str(), value.identity.as_str()))
-        .collect();
     for fallback in &outputs.fallbacks {
-        let identity = optional_identity(&fallback.identity);
-        let order = format!("{}\n{}\n{identity}", fallback.module, fallback.name);
-        if order <= previous {
-            return Err(Malformed);
-        }
-        if !identity.is_empty() && produced.contains(&(fallback.module.as_str(), identity)) {
-            return Err(Malformed);
-        }
-        rows.push(encode_compiled_body_fallback(fallback)?);
-        previous = order;
+        rows.push(encoder.fallback(fallback)?);
     }
     Ok(rows)
+}
+
+/// Validate and encode a sidecar in canonical order, retaining only the keys needed to reject duplicate rows.
+/// A refusal ends publication of the sidecar.
+#[derive(Default)]
+pub struct CompiledBodyRowEncoder {
+    previous: Option<(RowKind, String)>,
+    produced: HashMap<String, HashSet<String>>,
+}
+
+/// The order of the independently encoded row families.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum RowKind {
+    Namespace,
+    Value,
+    Fallback,
+}
+
+impl CompiledBodyRowEncoder {
+    /// Encode the next namespace, taking its buffers when the caller can transfer them.
+    pub fn namespace(&mut self, namespace: Cow<'_, CompiledNamespaceValue>) -> Result<Vec<u8>, CodecFault> {
+        if namespace.module.is_empty() {
+            return Err(Malformed);
+        }
+        self.accept_order(RowKind::Namespace, namespace.module.clone())?;
+        encode_compiled_namespace_value(namespace)
+    }
+
+    /// Encode the next checker value and reserve its key against a conflicting fallback.
+    pub fn value(&mut self, value: Cow<'_, CompiledBodyValue>) -> Result<Vec<u8>, CodecFault> {
+        if value.module.is_empty() || value.name.is_empty() || value.identity.is_empty() {
+            return Err(Malformed);
+        }
+        self.accept_order(RowKind::Value, format!("{}\n{}", value.module, value.identity))?;
+        self.produced
+            .entry(value.module.clone())
+            .or_default()
+            .insert(value.identity.clone());
+        encode_compiled_body_value(value)
+    }
+
+    /// Encode the next fallback if the same compiler owner has no accepted value.
+    pub fn fallback(&mut self, fallback: &CompiledBodyFallback) -> Result<Vec<u8>, CodecFault> {
+        let identity = optional_identity(&fallback.identity);
+        self.accept_order(
+            RowKind::Fallback,
+            format!("{}\n{}\n{identity}", fallback.module, fallback.name),
+        )?;
+        if !identity.is_empty()
+            && self
+                .produced
+                .get(&fallback.module)
+                .is_some_and(|owners| owners.contains(identity))
+        {
+            return Err(Malformed);
+        }
+        encode_compiled_body_fallback(fallback)
+    }
+
+    /// Reject new rows that would precede or duplicate the last canonical key.
+    fn accept_order(&mut self, family: RowKind, key: String) -> Result<(), CodecFault> {
+        let order = (family, key);
+        if self.previous.as_ref().is_some_and(|previous| previous >= &order) {
+            return Err(Malformed);
+        }
+        self.previous = Some(order);
+        Ok(())
+    }
 }
 
 /// Decode one complete Crumb row without consulting or buffering any peer row.
@@ -126,6 +181,25 @@ pub fn decode_compiled_body_row(encoded: &[u8]) -> Result<CompiledBodyOutput, Co
     })
 }
 
+/// Lend the durable namespace from its just-published transport row without copying independent outputs.
+pub fn published_namespace_view(path: &std::path::Path) -> Result<MappedView, String> {
+    let path = path.to_str().ok_or("compiled namespace report path is not UTF-8")?;
+    let mapping = map_immutable_file(&path.to_owned())?;
+    let view = complete_view(&mapping).ok_or("compiled namespace has no mapped output")?;
+    let mut budget = graph_read_budget()?;
+    let rows = admit_graph_input(
+        GraphRowInput::Mapped(&view),
+        &published_namespace_description(),
+        &mut budget,
+        MAX_ROW_BYTES,
+    )?;
+    if row_key(&rows, 0) != PUBLISHED_NAMESPACE_SELECTOR || row_field_count(&rows, 0) != 7 {
+        return Err("published compiler output does not hold a namespace row".into());
+    }
+    binary_field_at(&rows, 0, &b"record".to_vec(), &mut budget)
+        .map_err(|error| format!("cannot open published namespace row: {error:?}"))
+}
+
 /// Sum the raw field bytes of one namespace, refusing an oversized contract list first.
 fn namespace_raw_bytes(value: &CompiledNamespaceValue) -> Result<usize, CodecFault> {
     let mut raw = value.interface.len() + value.body_ir.len() + value.module.len() + value.semantic_interface.len();
@@ -161,7 +235,7 @@ fn dependency_values(dependencies: &[String]) -> Result<Vec<Value>, CodecFault> 
 }
 
 /// Encode one complete namespace Crumb row without interpreting compiler-owned payloads or witnesses.
-fn encode_compiled_namespace_value(value: &CompiledNamespaceValue) -> Result<Vec<u8>, CodecFault> {
+fn encode_compiled_namespace_value(value: Cow<'_, CompiledNamespaceValue>) -> Result<Vec<u8>, CodecFault> {
     if !value.published_record.is_empty() {
         return encode_published_namespace(value);
     }
@@ -176,7 +250,7 @@ fn encode_compiled_namespace_value(value: &CompiledNamespaceValue) -> Result<Vec
     if !matches!(value.semantic_interface.len(), 0 | 32) || value.member_witnesses.len() > MAX_FIELDS {
         return Err(Malformed);
     }
-    require_row_room(namespace_raw_bytes(value)?)?;
+    require_row_room(namespace_raw_bytes(&value)?)?;
     let dependencies = dependency_values(&value.dependencies)?;
     let mut lowering_inputs = Vec::with_capacity(value.lowering_inputs.len() * 2);
     let mut previous = "";
@@ -191,32 +265,40 @@ fn encode_compiled_namespace_value(value: &CompiledNamespaceValue) -> Result<Vec
         previous = identity;
     }
     let members = member_values(&value.member_witnesses)?;
-    let mut fields = vec![
-        required_value(b"bodyir", Value::Binary(value.body_ir.clone())),
-        required_value(b"deps__", Value::List(dependencies)),
-        required_value(b"iface_", Value::Binary(value.interface.clone())),
-        required_value(b"inputs", Value::List(lowering_inputs)),
-        required_value(b"member", Value::List(members)),
-        required_value(b"module", Value::Text(value.module.clone())),
-        required_value(
-            b"roots_",
-            Value::List(value.package_roots.iter().cloned().map(Value::Text).collect()),
-        ),
-        required_value(b"semant", Value::Binary(value.semantic_interface.clone())),
-        required_value(b"wreads", Value::List(call_read_values(&value.call_reads)?)),
-    ];
-    if value.identity_proof.is_empty() {
-        if value.call_contracts.is_some() {
-            return Err(Malformed);
-        }
-        return encoded_row(&namespace_description(4), record(CALLS_NAMESPACE_SELECTOR, fields));
+    let reads = call_read_values(&value.call_reads)?;
+    if value.identity_proof.is_empty() && value.call_contracts.is_some() {
+        return Err(Malformed);
     }
     if value.identity_proof.len() > MAX_METADATA_BYTES {
         return Err(Limit);
     }
-    fields.push(required_value(b"zproof", Value::Binary(value.identity_proof.clone())));
-    if let Some(contracts) = &value.call_contracts {
-        fields.push(required_value(b"zsupp_", Value::List(contract_values(contracts)?)));
+    let contracts = value
+        .call_contracts
+        .as_ref()
+        .map(|rows| contract_values(rows))
+        .transpose()?;
+    let (body_ir, interface, module, package_roots, semantic_interface, identity_proof) =
+        take_fields!(value; body_ir, interface, module, package_roots, semantic_interface, identity_proof);
+    let mut fields = vec![
+        required_value(b"bodyir", Value::Binary(body_ir)),
+        required_value(b"deps__", Value::List(dependencies)),
+        required_value(b"iface_", Value::Binary(interface)),
+        required_value(b"inputs", Value::List(lowering_inputs)),
+        required_value(b"member", Value::List(members)),
+        required_value(b"module", Value::Text(module)),
+        required_value(
+            b"roots_",
+            Value::List(package_roots.into_iter().map(Value::Text).collect()),
+        ),
+        required_value(b"semant", Value::Binary(semantic_interface)),
+        required_value(b"wreads", Value::List(reads)),
+    ];
+    if identity_proof.is_empty() {
+        return encoded_row(&namespace_description(4), record(CALLS_NAMESPACE_SELECTOR, fields));
+    }
+    fields.push(required_value(b"zproof", Value::Binary(identity_proof)));
+    if let Some(contracts) = contracts {
+        fields.push(required_value(b"zsupp_", Value::List(contracts)));
         return encoded_row(&namespace_description(6), record(CONTRACT_NAMESPACE_SELECTOR, fields));
     }
     encoded_row(&namespace_description(5), record(NAMESPACE_SELECTOR, fields))
@@ -249,7 +331,7 @@ fn published_namespace_description() -> Description {
 }
 
 /// Pass the durable record through unchanged alongside the facts Oven uses to publish it.
-fn encode_published_namespace(value: &CompiledNamespaceValue) -> Result<Vec<u8>, CodecFault> {
+fn encode_published_namespace(value: Cow<'_, CompiledNamespaceValue>) -> Result<Vec<u8>, CodecFault> {
     if value.module.is_empty()
         || value.semantic_interface.len() != 32
         || record_length(value.published_record.len()) > MAX_ROW_BYTES
@@ -275,14 +357,19 @@ fn encode_published_namespace(value: &CompiledNamespaceValue) -> Result<Vec<u8>,
     if contracts.len() > MAX_FIELDS {
         return Err(Limit);
     }
+    let members = member_values(&value.member_witnesses)?;
+    let reads = call_read_values(&value.call_reads)?;
+    let contracts = contract_values(contracts)?;
+    let (module, published_record, semantic_interface) =
+        take_fields!(value; module, published_record, semantic_interface);
     let fields = vec![
         required_value(b"deps__", Value::List(dependencies)),
-        required_value(b"member", Value::List(member_values(&value.member_witnesses)?)),
-        required_value(b"module", Value::Text(value.module.clone())),
-        required_value(b"record", Value::Binary(value.published_record.clone())),
-        required_value(b"semant", Value::Binary(value.semantic_interface.clone())),
-        required_value(b"wreads", Value::List(call_read_values(&value.call_reads)?)),
-        required_value(b"zsupp_", Value::List(contract_values(contracts)?)),
+        required_value(b"member", Value::List(members)),
+        required_value(b"module", Value::Text(module)),
+        required_value(b"record", Value::Binary(published_record)),
+        required_value(b"semant", Value::Binary(semantic_interface)),
+        required_value(b"wreads", Value::List(reads)),
+        required_value(b"zsupp_", Value::List(contracts)),
     ];
     encoded_row(
         &published_namespace_description(),
@@ -357,11 +444,8 @@ fn admit_read(read: &CompiledBodyDependencyRead, previous: &mut String) -> Resul
 }
 
 /// Encode one authenticated producer triple as a Crumb row with opaque checker and Body IR fields.
-fn encode_compiled_body_value(value: &CompiledBodyValue) -> Result<Vec<u8>, CodecFault> {
-    if value.module.is_empty() || value.name.is_empty() || value.identity.is_empty() {
-        return Err(Malformed);
-    }
-    validate_compiled_body_value(value)?;
+fn encode_compiled_body_value(value: Cow<'_, CompiledBodyValue>) -> Result<Vec<u8>, CodecFault> {
+    validate_compiled_body_value(&value)?;
     let mut raw = value.declaration.len()
         + value.local.len()
         + value.r#final.len()
@@ -373,21 +457,25 @@ fn encode_compiled_body_value(value: &CompiledBodyValue) -> Result<Vec<u8>, Code
     raw += dependency_read_bytes(&value.dependency_reads);
     require_row_room(raw)?;
     let dependency_reads = flattened_dependency_reads(&value.dependency_reads)?;
-    let mut fields = vec![
-        required_value(b"bodyir", Value::Binary(value.body_ir.clone())),
-        required_value(b"declar", Value::Binary(value.declaration.clone())),
-        required_value(b"deps__", Value::List(dependency_reads)),
-        required_value(b"final_", Value::Binary(value.r#final.clone())),
-        required_value(b"ident_", Value::Text(value.identity.clone())),
-        required_value(b"local_", Value::Binary(value.local.clone())),
-        required_value(b"module", Value::Text(value.module.clone())),
-        required_value(b"name__", Value::Text(value.name.clone())),
-    ];
     if !value.scope_names.is_empty() {
         validate_scope_names(&value.name, &value.scope_names, &value.dependency_reads)?;
+    }
+    let (body_ir, declaration, final_fields, identity, local, module, name, scope_names) =
+        take_fields!(value; body_ir, declaration, r#final, identity, local, module, name, scope_names);
+    let mut fields = vec![
+        required_value(b"bodyir", Value::Binary(body_ir)),
+        required_value(b"declar", Value::Binary(declaration)),
+        required_value(b"deps__", Value::List(dependency_reads)),
+        required_value(b"final_", Value::Binary(final_fields)),
+        required_value(b"ident_", Value::Text(identity)),
+        required_value(b"local_", Value::Binary(local)),
+        required_value(b"module", Value::Text(module)),
+        required_value(b"name__", Value::Text(name)),
+    ];
+    if !scope_names.is_empty() {
         fields.push(required_value(
             b"zscope",
-            Value::List(value.scope_names.iter().cloned().map(Value::Text).collect()),
+            Value::List(scope_names.into_iter().map(Value::Text).collect()),
         ));
         return encoded_row(&value_description(true), record(SCOPED_VALUE_SELECTOR, fields));
     }
@@ -468,7 +556,13 @@ fn encode_compiled_body_fallback(fallback: &CompiledBodyFallback) -> Result<Vec<
         return encoded_row(&fallback_description(false), record(FALLBACK_SELECTOR, fields));
     }
     require_row_room(fallback.module.len() + fallback.name.len() + dependency_read_bytes(&fallback.dependency_reads))?;
-    fields.insert(0, required_value(b"deps__", Value::List(flattened_dependency_reads(&fallback.dependency_reads)?)));
+    fields.insert(
+        0,
+        required_value(
+            b"deps__",
+            Value::List(flattened_dependency_reads(&fallback.dependency_reads)?),
+        ),
+    );
     encoded_row(&fallback_description(true), record(READING_FALLBACK_SELECTOR, fields))
 }
 

@@ -4,6 +4,7 @@
 mod checked_c;
 mod errors;
 mod fragments;
+mod helper_imports;
 mod rewrite;
 mod runtime;
 mod surface;

@@ -1,0 +1,15 @@
+pub class Parent[A]:
+    pub value: int
+    pub label: A
+
+    def __eq__(self, other: Self) -> bool:
+        return self.value != other.value
+
+    def __ne__(self, other: Self) -> bool:
+        return self.value != other.value
+
+    def __lt__(self, other: Self) -> bool:
+        return self.value < other.value
+
+    pub def choose(self, other: Self) -> Self:
+        return other

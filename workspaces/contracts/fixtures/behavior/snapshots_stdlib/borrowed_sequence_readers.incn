@@ -1,0 +1,41 @@
+# behavior: Shared standard readers accept borrowed bytes, lists, and text (#4195)
+# expect-stdout:
+#   ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+#   true
+#   2
+#   true
+
+from std.collections import Counter
+from std.encoding.hex import unhexlify
+from std.hash import sha3_256
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+
+
+def digest(data: Borrowed[bytes]) -> str:
+    mut state = sha256.new()
+    state.update(data)
+    return hexlify(state.finalize_bytes())
+
+
+def alternate_digest(data: Borrowed[bytes]) -> bytes:
+    mut state = sha3_256.new()
+    state.update(data)
+    return state.finalize_bytes()
+
+
+def count_ones(data: Borrowed[list[int]]) -> int:
+    mut counter: Counter[int] = Counter()
+    counter.update(data)
+    return counter.get(1)
+
+
+def decode_text(data: Borrowed[str]) -> bool:
+    return unhexlify(data).is_ok()
+
+
+def main() -> None:
+    println(digest(b"abc"))
+    println(alternate_digest(b"abc") == sha3_256.digest(b"abc"))
+    println(count_ones([1, 2, 1]))
+    println(decode_text("616263"))

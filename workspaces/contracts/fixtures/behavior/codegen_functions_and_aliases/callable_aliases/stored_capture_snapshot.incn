@@ -1,0 +1,21 @@
+"""A stored closure keeps the value its read-only receiver had at creation."""
+
+class Cursor:
+    pub items: list[int]
+    pub index: int = 0
+
+    pub def peek(self) -> int:
+        """Read the selected item."""
+        return self.items[self.index]
+
+
+pub def main() -> None:
+    """Keep the original cursor writable in a body with a checked read-only place."""
+    rows = [Cursor(items=[13, 17])]
+    selected = rows[0]
+    assert selected.peek() == 13
+    mut original = Cursor(items=[31, 47])
+    saved = () => original.peek()
+    original.index = 1
+    println(saved())
+    println(original.peek())

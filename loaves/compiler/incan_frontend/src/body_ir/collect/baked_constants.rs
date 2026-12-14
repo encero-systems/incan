@@ -81,11 +81,55 @@ pub(super) fn retained(
             let [field] = declaration.field_types.as_slice() else {
                 return None;
             };
-            let field = numeric(*value, field)?;
+            let field = checked_newtype_payload(value, field)?;
             let carrier = IncanType::Named(declaration.carrier_name());
             Some(bir::Constant::FrozenAggregate(carrier, vec![field]))
         }
     }
+}
+
+/// Publish a numeric newtype value through its exact physical constructor and already evaluated payload.
+pub(super) fn numeric_newtype(
+    owner: &CanonicalSymbolId,
+    value: &TypedNumericConstant,
+    facts: &TypeCheckInfo,
+    nominals: &[bir::NominalDeclaration],
+) -> Option<bir::Constant> {
+    let declaration = nominal(owner, nominals)?;
+    let ingress = facts.declarations.newtype_construction.get(owner)?;
+    if ingress.checked_constructor.is_some() || !ingress.constraints.is_empty() {
+        return None;
+    }
+    let value = bir::NumericNewtypeConstant {
+        constructor: bir::ConstructorTarget {
+            name: declaration.name.clone(),
+            canonical: Some(owner.clone()),
+            direct_declaration_id: Some(declaration.direct_declaration_id.clone()),
+            canonical_field_layout: Some(declaration.fields.clone()),
+            binding: bir::ArgumentBinding::resolved_positional(1),
+        },
+        value: value.clone(),
+    };
+    value
+        .matches_layout(declaration)
+        .then(|| bir::Constant::NumericNewtype(Box::new(value)))
+}
+
+/// Preserve the numeric payload only at the exact field type the declaration owns.
+fn checked_newtype_payload(value: &TypedNumericConstant, field: &IncanType) -> Option<bir::Constant> {
+    if let TypedNumericConstant::Signed {
+        kind: NumericTypeId::I64,
+        value,
+    } = value
+        && *field == IncanType::Primitive(IncanPrimitiveType::Int)
+    {
+        return i64::try_from(*value).ok().map(bir::Constant::Int);
+    }
+    let (TypedNumericConstant::Signed { kind, .. } | TypedNumericConstant::Unsigned { kind, .. }) = value else {
+        return None;
+    };
+    (*field == IncanType::Primitive(IncanPrimitiveType::Numeric(*kind)))
+        .then(|| bir::Constant::TypedNumeric(value.clone()))
 }
 
 /// Resolve the authenticated constructor owner, never an equal source spelling.

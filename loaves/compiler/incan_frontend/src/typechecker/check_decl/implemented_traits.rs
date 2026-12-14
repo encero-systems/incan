@@ -11,6 +11,7 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 use crate::ast::{Declaration, Program};
 use crate::symbols::{MethodInfo, ResolvedType, SymbolKind, TypeBoundInfo, TypeInfo};
 
+use super::super::derive_contract::standard_comparison_signature;
 use super::super::semantic_type_from_resolved;
 use super::{MemberBindingSurface, TypeChecker};
 
@@ -79,12 +80,20 @@ impl TypeChecker {
                 continue;
             };
             let self_ty = self.trait_conformance_self_type(name);
+            let type_params = match &symbol.kind {
+                SymbolKind::Type(TypeInfo::Class(info)) => info.type_params.as_slice(),
+                SymbolKind::Type(TypeInfo::Model(info)) => info.type_params.as_slice(),
+                SymbolKind::Type(TypeInfo::Enum(info)) => info.type_params.as_slice(),
+                SymbolKind::Type(TypeInfo::Newtype(info)) => info.type_params.as_slice(),
+                _ => continue,
+            };
             let requirement = self.concretize_trait_method_requirement(&slot, &self_ty);
             let mut matching = overloads.get(method_name).into_iter().flatten().filter(|method| {
                 method.owner.as_deref() == Some(name)
                     && method.has_body
                     && method.type_params.is_empty()
                     && method.trait_target.is_none()
+                    && (trait_id != TraitId::Eq || standard_comparison_signature(method, name, type_params))
                     && self.method_sigs_compatible(
                         &requirement,
                         &self.concretize_trait_method_requirement(method, &self_ty),

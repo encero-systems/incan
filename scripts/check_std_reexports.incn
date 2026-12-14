@@ -80,7 +80,7 @@ def package_findings(root: Path, source: Path) -> Result[list[str], str]:
     while changed:
         changed = false
         for module in modules:
-            mut known = functions[module]
+            mut known = functions[module].clone()
             for statement in statements[module]:
                 if statement.module not in functions:
                     continue
@@ -130,7 +130,7 @@ pub def defined_functions(source: str) -> Result[list[str], str]:
     """The names of a module's top-level functions, public or not."""
     mut names: list[str] = []
     for line in source_lines(source)?:
-        mut text = line
+        mut text = line.clone()
         for prefix in ["pub ", "async "]:
             if text.startswith(prefix):
                 text = text[len(prefix):]
@@ -151,8 +151,8 @@ pub def reexports(source: str) -> Result[list[Reexport], str]:
     mut found: list[Reexport] = []
     mut index = 0
     while index < len(lines):
-        start = index
-        mut statement = lines[index]
+        start = index.clone()
+        mut statement = lines[index].clone()
         index += 1
         mut root = ""
         for candidate in ["std", "crate"]:

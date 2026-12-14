@@ -3,7 +3,7 @@
 use incan_semantics_core::HirSourceSpan;
 
 use super::super::super::flow;
-use crate::ast::{AssertKind, BinaryOp, Condition, Expr, MatchBody, Spanned, Statement};
+use crate::ast::{BinaryOp, Condition, Expr, MatchBody, Spanned, Statement};
 use crate::typechecker::ownership_contracts::CallableSource;
 
 /// Source event regions retain their producer order, but only these reconstructed edges establish execution.
@@ -94,9 +94,8 @@ impl SourcePaths<'_> {
                     Vec::new()
                 }
                 Statement::Assert(assertion) => {
-                    let AssertKind::Condition(condition) = &assertion.kind else {
-                        return Err("operation execution requires an ordinary assertion");
-                    };
+                    let condition = super::super::super::assertion_observation(&assertion.kind)
+                        .ok_or("operation execution requires an assertion without payload bindings")?;
                     let success = self.expression(condition, incoming)?;
                     if let Some(message) = &assertion.message {
                         // Failure terminates after its message, including when either region produces no event.
@@ -149,8 +148,8 @@ impl SourcePaths<'_> {
         Ok(incoming)
     }
 
-    /// Each arm starts from the evaluated scrutinee. A guard's false edge reaches the next arm, while its true edge
-    /// enters that arm's body; continuing bodies join after the exhaustive match.
+    /// Later arms can follow a pattern miss or a false guard. Only a successful guard can reach its deferred
+    /// payload reads and arm body. Continuing bodies join after the exhaustive match.
     fn match_paths(
         &mut self,
         scrutinee: &Spanned<Expr>,
@@ -161,13 +160,16 @@ impl SourcePaths<'_> {
         let mut outgoing = Vec::new();
         let mut remaining = evaluated;
         for arm in arms {
-            let initialized = self.region(arm.node.pattern.span, remaining.clone());
+            let pattern = arm.node.pattern.span;
             let arm_input = if let Some(guard) = &arm.node.guard {
+                let initialized = self.region_events(pattern, remaining.clone(), |index, graph| {
+                    !graph.pattern_reads.contains_key(&index)
+                });
                 let guarded = self.expression(guard, initialized)?;
-                remaining = guarded.clone();
-                guarded
+                remaining.extend_from_slice(&guarded);
+                self.region(pattern, guarded)
             } else {
-                initialized
+                self.region(pattern, remaining.clone())
             };
             outgoing.extend(match &arm.node.body {
                 MatchBody::Expr(value) => self.expression(value, arm_input)?,
@@ -291,10 +293,22 @@ impl SourcePaths<'_> {
 
     /// Ordinary expressions execute their retained events sequentially. Empty literal regions preserve incoming
     /// predecessors, exactly as the source graph producer does; no synthetic evaluation node is invented.
-    fn region(&mut self, span: HirSourceSpan, mut incoming: Vec<usize>) -> Vec<usize> {
-        while self.graph.nodes.get(self.next).is_some_and(|node| {
-            node.span.expansion == span.expansion && span.start <= node.span.start && node.span.end <= span.end
-        }) {
+    fn region(&mut self, span: HirSourceSpan, incoming: Vec<usize>) -> Vec<usize> {
+        self.region_events(span, incoming, |_, _| true)
+    }
+
+    /// Reconstruct the contiguous part of a source region admitted at this evaluation point.
+    fn region_events(
+        &mut self,
+        span: HirSourceSpan,
+        mut incoming: Vec<usize>,
+        belongs: impl Fn(usize, &flow::Graph) -> bool,
+    ) -> Vec<usize> {
+        while belongs(self.next, self.graph)
+            && self.graph.nodes.get(self.next).is_some_and(|node| {
+                node.span.expansion == span.expansion && span.start <= node.span.start && node.span.end <= span.end
+            })
+        {
             for predecessor in incoming {
                 // Distinct empty arms can retain the same predecessor. Preserve the producer's edge multiplicity.
                 self.expected[predecessor].push(self.next);

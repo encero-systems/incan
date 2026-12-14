@@ -1,0 +1,45 @@
+"""Apply a generic decorator stack bottom-up and keep its generic function body."""
+
+static order: int = 0
+
+
+def outer[F](callback: F) -> F:
+    """Record the outer application."""
+    order = order * 10 + 2
+    return callback
+
+
+def inner[F](callback: F) -> F:
+    """Record the inner application."""
+    order = order * 10 + 1
+    return callback
+
+
+@outer
+@inner
+def identity[T](value: T) -> T:
+    """Keep the caller's typed value."""
+    return value
+
+
+model Number:
+    value: int
+
+    @outer
+    @inner
+    def read(self) -> int:
+        """Read this instance through the same stack."""
+        return self.value
+
+
+def main() -> None:
+    """Check the method's binding and one application per function instantiation."""
+    number = Number(value=9)
+    assert order == 12
+    assert number.read() == 9
+    assert identity(31) == 31
+    assert identity(32) == 32
+    assert order == 1212
+    assert identity("text") == "text"
+    assert order == 121212
+    println("ok")

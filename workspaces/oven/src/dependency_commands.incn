@@ -188,8 +188,8 @@ def admitted_locals(original: str, manifest: str) -> Result[Dict[str, str], str]
     mut seen: set[str] = set([start.0])
     while len(pending) > 0:
         directory = Path(pending.pop())
-        mut text = original
-        mut declared = manifest
+        mut text = original.clone()
+        mut declared = manifest.clone()
         if directory.0 != start.0:
             declared = directory.joinpath("loaf.toml").0
             # A dependency that cannot be read is refused by the lock that follows, which names why.

@@ -44,7 +44,7 @@ class SeedProducers:
         """Match a source node only to artifacts whose actual edges reach matching child producers."""
         if key in self.matches:
             return Ok(self.matches[key])
-        demand = self.demands[key]
+        demand = self.demands[key].clone()
         mut children: Dict[str, list[str]] = {}
         for edge in demand.edges:
             children[edge.alias] = [child.unit.entry for child in self.candidates(edge.binding.key())?]
@@ -96,7 +96,7 @@ class SeedProducers:
     def reachable(self, roots: list[str]) -> Result[set[str], str]:
         """Traverse only exact compiled entries. A missing admitted edge is a broken registry closure."""
         mut seen: set[str] = set()
-        mut pending = roots
+        mut pending = roots.clone()
         while len(pending) > 0:
             entry = pending.pop()
             if entry in seen:

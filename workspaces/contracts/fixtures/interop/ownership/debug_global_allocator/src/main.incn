@@ -1,0 +1,15 @@
+# behavior: A Rust Loaf's global allocator counts the bytes held by a debug program's live Incan list (#4052)
+# expect-stdout:
+#   true
+
+from rust::counting_allocator import live_bytes
+
+
+def main() -> None:
+    """Observe the list's storage while its elements are still live."""
+    before = live_bytes()
+    mut values: list[int] = []
+    for value in range(300000):
+        values.append(value)
+    held = live_bytes() - before
+    println(held >= len(values) * 8)

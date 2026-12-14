@@ -112,7 +112,7 @@ pub def graph_location(project_root: str, profile: str, kind: str, entry: str) -
     Where the graphs of one entry's unit are recorded: one record per project, profile, kind and resolved entry, which
     a request capture derives without the unit's description.
     """
-    mut resolved = entry
+    mut resolved = entry.clone()
     match Path(entry).resolve():
         Ok(found) => resolved = found.0
         # An entry that does not resolve, such as one not written yet, is located by its spelling.
@@ -123,7 +123,7 @@ pub def graph_location(project_root: str, profile: str, kind: str, entry: str) -
 
 def unit_graph_location(unit: UnitDescription) -> Path:
     """Project source-only and library-linked program graphs authorize different request reach."""
-    mut kind = unit.kind
+    mut kind = unit.kind.clone()
     if kind == "program" and unit.package != "":
         if unit.project_library is None:
             kind = "source-program"
@@ -393,8 +393,7 @@ def cold_report(toolchain: Toolchain, arguments: list[str], label: str) -> Optio
         Err(reason) =>
             trace(f"{label}: no compiler process can report: {reason}")
             return None
-        Ok(found) =>
-            mut command = found
+        Ok(mut command) =>
             for argument in arguments:
                 command.arg(argument)
             clock = begin()

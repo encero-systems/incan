@@ -48,9 +48,9 @@ pub def check_relocation(incan: str, project: Path) -> Result[None, str]:
         refused = invoke(incan, ["inspect", "codegraph", "src/main.incn", "--strict"], root)?
         if refused.code == Some(0) or "unchecked" not in refused.stderr:
             return Err(f"invalid source in {root.0} acquired a checked relocated graph")
-        mut other_root = first
-        if root.0 == first.0:
-            other_root = second
+        other_root = match root.0 == first.0:
+            true => second
+            false => first
         if other_root.0 in refused.stderr:
             return Err("an unchecked diagnostic retained another project's location")
     return Ok(None)

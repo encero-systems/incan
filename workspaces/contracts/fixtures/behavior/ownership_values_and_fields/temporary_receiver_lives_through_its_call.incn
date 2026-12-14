@@ -1,0 +1,24 @@
+# behavior: A selected ordinary call's owned result is lent as a temporary receiver while its inputs stay usable (#3531).
+# expect-stdout:
+#   first:5
+
+
+class Label:
+    pub text: str
+
+    pub def size(self) -> int:
+        return len(self.text)
+
+
+def make_label(text: str) -> Label:
+    return Label(text=text)
+
+
+def describe(text: str) -> str:
+    alias = text
+    size = make_label(text).size()
+    return f"{alias}:{size}"
+
+
+def main() -> None:
+    println(describe("first"))

@@ -80,5 +80,5 @@ pub def select_executable_scope(selected: Borrowed[ExecutableSnapshot], module: 
         if revision == location.digest:
             return Ok(ExecutableScopeSelection(revision=location.digest, value=None))
     match store_result(read_frame(selected.graph.root, key, location))?:
-        Lookup.Found(value) => return Ok(ExecutableScopeSelection(revision=location.digest, value=Some(value)))
+        Lookup.Found(value) => return Ok(ExecutableScopeSelection(revision=location.digest, value=Some(value.view)))
         _ => return Err("selected executable scope is missing")

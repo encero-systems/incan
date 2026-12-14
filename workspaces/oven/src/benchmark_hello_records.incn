@@ -539,6 +539,11 @@ model Census:
                     self.problems.append(
                         f"required graph frame {key} {revision}: 1/{required}, measured {reads}/{reads * frame}",
                     )
+                if identity in selection.installed:
+                    if size < 0 or frame != size:
+                        self.problems.append("invalid installed record accounting: " + key)
+                    self.rows.append(f"installed-record\t{reads}\t{reads * size}\t{key}\t{revision}")
+                    continue
                 count += reads
                 physical += reads * frame
                 logical += reads * size

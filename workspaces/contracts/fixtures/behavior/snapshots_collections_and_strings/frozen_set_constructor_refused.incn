@@ -1,0 +1,7 @@
+# behavior: A frozen set is declared as a const even when a constructor call has a destination type (#4189)
+# expect-diagnostic: INCAN-T0001
+
+def main() -> None:
+    """Request frozen sets with and without a destination annotation."""
+    annotated: frozenset[str] = frozenset([])
+    inferred = frozenset([])

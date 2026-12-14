@@ -216,11 +216,22 @@ impl TypeChecker {
             .type_info
             .resolved_identity(partial.target.span)
             .is_some_and(|identity| self.callable_source_is_in_current_project(identity));
+        let arguments = partial
+            .args
+            .iter()
+            .filter_map(|preset| {
+                let parameter = projected
+                    .iter()
+                    .find(|param| param.name() == Some(preset.name.as_str()))?;
+                Some((&preset.value, &parameter.ty))
+            })
+            .collect::<Vec<_>>();
         self.emit_explicit_bound_errors(
             (&target.callee, project_source),
             &target.bounds,
             &target.bound_details,
             bindings,
+            &arguments,
             Self::type_argument_origin(&partial.type_args),
             span,
         );

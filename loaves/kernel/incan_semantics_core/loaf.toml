@@ -2,7 +2,7 @@
 incan_loaf_names = { loaf = "incan_loaf_names", path = "../incan_loaf_names" }
 hex = { loaf = "crates-io/hex", version = "0.4.3" }
 incan_lang = { loaf = "incan_lang", path = "../incan_lang" }
-postcard = { default-features = false, features = ["use-std"], loaf = "crates-io/postcard", version = "1.1" }
+internal_models_bindings = { loaf = "internal_models_bindings", path = "../../compiler/internal_models_bindings" }
 serde = { features = ["derive"], loaf = "crates-io/serde", version = "1.0" }
 sha2 = { loaf = "crates-io/sha2", version = "0.10.9" }
 thiserror = { loaf = "crates-io/thiserror", version = "2.0" }
@@ -12,13 +12,14 @@ description = "Shared surface-semantics contracts and registry interfaces for th
 license = "Apache-2.0"
 name = "incan_semantics_core"
 private = true
-version = "0.6.0-dev.14"
+version = "0.6.0-dev.15"
 
 [rust]
 edition = "2024"
 name = "incan_semantics_core"
 type = "lib"
 
-# Receipt wire-format tests use JSON without adding it to the production dependency closure.
+# Wire-format tests exercise standard serde consumers outside the production dependency closure.
 [envs.test.dependencies]
+postcard = { default-features = false, features = ["use-std"], loaf = "crates-io/postcard", version = "1.1" }
 serde_json = { loaf = "crates-io/serde_json", version = "1.0" }

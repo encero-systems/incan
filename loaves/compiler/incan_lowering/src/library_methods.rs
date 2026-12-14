@@ -20,7 +20,8 @@ use crate::derived_methods::{
 use crate::element_borrows::mutable_element_reference;
 use crate::element_places::is_element_place;
 use crate::fallible_factories::fallible_factory;
-use crate::frame::{Builder, place_type, read_place, temporary};
+use crate::frame::{Builder, dereferenced_place, place_type, read_place, temporary};
+use crate::function_frames::frame_parameter_type;
 use crate::json_builtins::lower_model_json_builtin;
 use crate::layout_types::{native_source_type, shared_receiver_type};
 use crate::list_methods::{call_destination, materialized_receiver};
@@ -58,7 +59,7 @@ pub fn lower_library_method(
         return Err("unsupported Body IR stdlib method without a receiver".into());
     }
     let names: Vec<String> = delegation.type_parameters.clone();
-    let reference = library_receiver(module, builder, &delegation.parameters[0], &arguments[0], span)?;
+    let reference = library_receiver(builder, delegation, &arguments[0], span)?;
     let closed = library_method_arguments(builder, delegation, target, &reference, &names)?;
     let mut parameters = vec![place_type(&builder.locals, &reference)];
     let mut ordinary_types = library_ordinary_parameter_types(builder, delegation, &names, &closed)?;
@@ -104,6 +105,11 @@ pub fn lower_library_method(
     operands.extend(ordinary);
     let type_arguments = sdk_callable_type_arguments(builder, delegation, &names, &closed, &owned)?;
     let output = call_destination(builder, destination, result.clone(), span)?;
+    if crate::iterator_methods::is_iterator_adapter(module, target)
+        && target.canonical.as_ref() == Some(&delegation.canonical)
+    {
+        crate::iterator_methods::retain_adapter_result(builder, &output, &result);
+    }
     // A published standard fallible-iterator default calls the standard primitives' factory on an owned copy of its
     // source, at the concrete carrier's checked type arguments.
     if let Some(factory) = fallible_factory(builder.constructors(), module, target, &result, &builder.intrinsics)? {
@@ -296,14 +302,15 @@ fn library_receiver_arguments(builder: &Builder, receiver: &Place, names: &[Stri
     Err("the standard library method owner type arguments are unsupported".into())
 }
 
-/// Borrow the receiver place as the stdlib method declares it, shared or exclusive, never moving its owner.
+/// Borrow the receiver place as the library method declares it. A compiled source method may receive a reborrow
+/// of a reference-carrying field when its selected receiver is the field's referent.
 fn library_receiver(
-    module: &BodyIrModule,
     builder: &mut Builder,
-    declared: &IncanType,
+    delegation: &LoafCallable,
     argument: &ArgumentElement,
     span: &SourceSpan,
 ) -> Result<Place, String> {
+    let declared = &delegation.parameters[0];
     let Some(value) = argument.as_one() else {
         return Err("unsupported Body IR stdlib method spread receiver".into());
     };
@@ -313,7 +320,6 @@ fn library_receiver(
     if is_element_place(builder, &read.place)? {
         return element_library_receiver(builder, declared, &read.place, span);
     }
-    let _ = module;
     let mut receiver = model_place(
         builder.tables(),
         &builder.locals,
@@ -322,7 +328,11 @@ fn library_receiver(
         builder.local_offset,
     )?;
     receiver.local += builder.local_offset;
-    let source = place_type(&builder.locals, &receiver);
+    let mut source = place_type(&builder.locals, &receiver);
+    if let Some(referent) = compiled_receiver_referent(builder, delegation, &source)? {
+        receiver = dereferenced_place(&receiver, referent.clone(), span)?;
+        source = referent;
+    }
     match declared {
         IncanType::Ref(_) => {
             let reference = temporary(builder, shared_receiver_type(source)?, span);
@@ -342,6 +352,41 @@ fn library_receiver(
         },
         _ => Err("unsupported Body IR by-value stdlib method receiver".into()),
     }
+}
+
+/// Use the producer's checked receiver ABI to identify a stored nominal reference that needs a reborrow.
+/// Matching the exact owner preserves a native method's distinct receiver types, including a reference to a reference.
+fn compiled_receiver_referent(
+    builder: &Builder,
+    delegation: &LoafCallable,
+    source: &PlanType,
+) -> Result<Option<PlanType>, String> {
+    let (Some(frame), PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name)) =
+        (delegation.declaration_frame(), source)
+    else {
+        return Ok(None);
+    };
+    let parameter = frame
+        .params
+        .first()
+        .ok_or("compiled method has no checked receiver slot")?;
+    let expected = frame_parameter_type(
+        builder.constructors(),
+        builder.nominals(),
+        builder.enums(),
+        frame,
+        parameter,
+        &builder.intrinsics,
+        &builder.file,
+    )?;
+    let reborrow = match expected {
+        PlanType::ModelRef(expected, label) => expected == *owner && label == *name,
+        PlanType::ModelMutRef(expected, label) => {
+            expected == *owner && label == *name && matches!(source, PlanType::ModelMutRef(..))
+        }
+        _ => false,
+    };
+    Ok(reborrow.then(|| PlanType::Model(*owner, name.clone())))
 }
 
 /// Lower a standard-library slot through the behavior a derive or a held callable gives the receiver.

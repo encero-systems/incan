@@ -1,0 +1,21 @@
+# behavior: An available Rust implementation can clone a Once iterator with a const-generic array element (#4167).
+# expect-stdout:
+#   9
+#   9
+
+from rust::std::clone import Clone as RustClone
+from rust::std::iter import once
+from rust::std::net import Ipv4Addr
+
+def requires_clone[T with RustClone](value: T) -> int:
+    """Exercise an imported bound whose array evidence is supplied by Rust."""
+    return 9
+
+def main() -> None:
+    address = Ipv4Addr.new(127u8, 0u8, 0u8, 1u8)
+    iterator = once(address.octets())
+    mut copied = iterator.clone()
+    match copied.next():
+        Some(_) => println(9)
+        None => assert false
+    println(requires_clone(iterator))

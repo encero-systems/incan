@@ -1,0 +1,104 @@
+"""Verify that frame reads share immutable segment mappings for the lifetime of a request."""
+
+from rust::std::mem import drop
+from rust::std::fs import rename
+from std.fs import Path
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import (
+    Lookup, Snapshot, begin, begin_request_reads, commit, end_request_reads, get, locate_value, owned,
+    put, read_frame,
+)
+from pub::incan_platform.store.index import Location
+from scratch import scratch_directory
+from store_path_conversion import collect_layouts, compact, snapshot, store_path
+
+
+pub def test_frames_in_one_segment_share_one_mapping() -> Result[None, str]:
+    """Keep reading different frames from the one already opened segment, after removing its name."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    current = populated(root, 2)?
+    segment = segment_at(root, address(current, "0")?)
+    begin_request_reads()
+    result = read_after_rename(current, segment, 2)
+    end_request_reads()
+    return result
+
+
+pub def test_thousands_of_frames_reuse_the_same_segment_mapping() -> Result[None, str]:
+    """A long sequence of distinct frames makes no new mapping after its first read."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    count = 4096
+    current = populated(root, count)?
+    segment = segment_at(root, address(current, "0")?)
+    begin_request_reads()
+    result = read_after_rename(current, segment, count)
+    end_request_reads()
+    return result
+
+
+pub def test_a_collected_segment_is_released_when_its_request_ends() -> Result[None, str]:
+    """An old open mapping survives unlink during the request and a later read must open the backing again."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    first = populated(root, 2)?
+    location = address(first, "0")?
+    segment = segment_at(root, location)
+    second = store_result(commit(put(begin(first), "additional", b"additional")))?
+    drop(first)
+    drop(second)
+    begin_request_reads()
+    result = collect_during_read(root, segment, location)
+    end_request_reads()
+    result?
+    assert read_frame(store_path(root), "0", location).is_err(), "a finished request kept the deleted segment"
+    return Ok(None)
+
+
+def populated(root: Path, count: int) -> Result[Snapshot, str]:
+    """Write all frames in one transaction so every key names the same immutable file."""
+    mut pending = begin(store_result(snapshot(root))?)
+    for index in range(count):
+        key = str(index)
+        pending = put(pending, key, key.encode("utf-8"))
+    return store_result(commit(pending))
+
+
+def address(selected: Snapshot, key: str) -> Result[Location, str]:
+    """Read the exact frame location used by the index."""
+    match store_result(locate_value(selected, key))?:
+        Some(found) => return Ok(found)
+        None => return Err(f"fixture has no frame for {key}")
+
+
+def segment_at(root: Path, location: Location) -> Path:
+    """Name the segment file that the fixture's frame location selected."""
+    return root.joinpath("segments").joinpath(f"{location.segment}.seg")
+
+
+def read_after_rename(selected: Snapshot, segment: Path, count: int) -> Result[None, str]:
+    """Make any attempted second open fail, then verify every remaining frame."""
+    assert store_result(get(selected, "0"))? == Some(b"0")
+    rename(segment.0, segment.0 + ".renamed").map_err((error) => str(error))?
+    for index in range(1, count):
+        key = str(index)
+        assert store_result(get(selected, key))? == Some(key.encode("utf-8"))
+    return Ok(None)
+
+
+def collect_during_read(root: Path, segment: Path, location: Location) -> Result[None, str]:
+    """Open and release the value, compact its generation, then read the unlinked file in the same scope."""
+    assert frame_bytes(root, location)? == b"0"
+    _ = store_result(compact(root))?
+    _ = store_result(collect_layouts(root))?
+    assert not segment.exists(), "collection left the old segment on disk"
+    assert frame_bytes(root, location)? == b"0"
+    return Ok(None)
+
+
+def frame_bytes(root: Path, location: Location) -> Result[bytes, str]:
+    """Read the known fixture frame with no view surviving the call."""
+    match store_result(read_frame(store_path(root), "0", location))?:
+        Lookup.Found(value) => return Ok(owned(value))
+        _ => return Err("fixture frame was not found")

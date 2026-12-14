@@ -499,9 +499,9 @@ def check_external_definition(
             return Err("MCP workspace definition acquired an unrelated dependency authority")
         unchecked = anchor == degraded_anchor
         degraded = selected.get("degraded").unwrap_or(JsonValue.bool(false)).as_bool().unwrap_or(false)
-        mut display_span = anchor
-        if unchecked:
-            display_span += " (unchecked)"
+        display_span = match unchecked:
+            true => f"{anchor} (unchecked)"
+            false => anchor
         if (
             not hits[index].endswith(display_span)
             or degraded != unchecked

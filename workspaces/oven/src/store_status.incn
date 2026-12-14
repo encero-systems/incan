@@ -16,9 +16,8 @@ from home_paths import BakeryLocation, bakery_location, storage_policy
 from bakery_records import Fact, staging_root
 from bakery_roots import (
     ProjectRoots,
-    expiring_records,
+    collection_preview,
     fact_reaches,
-    preview_collection,
     project_roots,
     reached_from,
     unit_facts,
@@ -37,6 +36,8 @@ from storage_admission import (
     tree_bytes,
 )
 from storage_policy import StoragePolicy
+from toolchain import installed_libraries
+from pub::incan_platform.store.collection import StoredPayload
 
 pub const STATUS_SCHEMA: str = "incan.oven.store-status/1"
 pub const STATUS_USAGE: str = "oven bakery status [--format text|json]"
@@ -77,6 +78,7 @@ pub model StoreStatus:
     pub roots: list[Root]
     pub unregistered: Retained
     pub collectable: Collectable
+    pub payloads: list[StoredPayload]
     pub active: list[Reservation]
     pub ended: list[Reservation]
     pub unrecorded: int
@@ -93,8 +95,16 @@ pub model StoreStatus:
         """The bytes a new write could be admitted for now."""
         return self.available - self.reserved() - self.policy.min_free_bytes
 
+    pub def retained_payload_bytes(self) -> int:
+        """The physical logical bytes that a record or live lease protects from collection."""
+        mut total = 0
+        for payload in self.payloads:
+            if payload.reference != "":
+                total += payload.bytes
+        return total
 
-pub def store_status(location: BakeryLocation) -> Result[StoreStatus, str]:
+
+pub def store_status(location: BakeryLocation, installed: list[Path] = []) -> Result[StoreStatus, str]:
     """
     Observe the status of the store at `location` without changing it.
 
@@ -130,10 +140,10 @@ pub def store_status(location: BakeryLocation) -> Result[StoreStatus, str]:
             live_projects += 1
             for identity in closure.keys():
                 live[identity] = true
-    expiring = expiring_records(location.path)?
+    preview = collection_preview(location.path, installed)?
     mut unregistered: dict[str, bool] = {}
     for identity in facts.keys():
-        if identity not in live and identity not in expiring:
+        if identity not in live and identity not in preview.expiring:
             unregistered[identity] = true
     mut every: dict[str, bool] = {}
     for identity in facts.keys():
@@ -164,7 +174,8 @@ pub def store_status(location: BakeryLocation) -> Result[StoreStatus, str]:
             live_projects=live_projects,
             roots=by_size(roots),
             unregistered=retained_by(unregistered, facts),
-            collectable=preview_collection(location.path)?,
+            collectable=preview.collectable,
+            payloads=preview.payloads,
             active=[reservation for reservation in reservations if reservation.live],
             ended=[reservation for reservation in reservations if not reservation.live],
             unrecorded=unrecorded,
@@ -201,7 +212,7 @@ def retained_by(identities: dict[str, bool], facts: dict[str, list[Fact]]) -> Re
 def by_size(roots: list[Root]) -> list[Root]:
     """Roots from the largest retained payload total down, then by project path."""
     mut ordered: list[Root] = []
-    mut remaining = roots
+    mut remaining = roots.clone()
     while len(remaining) > 0:
         mut chosen = 0
         for index in range(len(remaining)):
@@ -250,8 +261,30 @@ pub def status_document(status: StoreStatus) -> JsonValue:
     fields["roots"] = JsonValue.array([root_document(root) for root in status.roots])
     fields["unregistered"] = JsonValue.object(retained_fields(status.unregistered))
     fields["collectable"] = collectable_document(status.collectable)
+    fields["payloads"] = payload_inventory_document(status)
     fields["staging"] = JsonValue.object(staging)
     return JsonValue.object(fields)
+
+
+def payload_inventory_document(status: StoreStatus) -> JsonValue:
+    """Every stored digest, with its size and one retaining reference or null when collectable."""
+    mut entries: list[JsonValue] = []
+    for payload in status.payloads:
+        mut reference = JsonValue.null()
+        if payload.reference != "":
+            reference = JsonValue.string(payload.reference)
+        entries.append(JsonValue.object({
+            "digest": JsonValue.string(payload.digest),
+            "file": JsonValue.string(payload.file),
+            "bytes": JsonValue.int(payload.bytes),
+            "reference": reference,
+        }))
+    live = status.retained_payload_bytes()
+    return JsonValue.object({
+        "total_bytes": JsonValue.int(live + status.collectable.payload_bytes),
+        "live_bytes": JsonValue.int(live),
+        "entries": JsonValue.array(entries),
+    })
 
 
 def retained_fields(retained: Retained) -> dict[str, JsonValue]:
@@ -315,6 +348,8 @@ pub def status_text(status: StoreStatus) -> str:
     lines.append(f"  unregistered: {status.unregistered.units} units, {unregistered}; no registration reaches them")
     collectable = status.collectable
     payloads = byte_text(collectable.payload_bytes)
+    retained = byte_text(status.retained_payload_bytes())
+    lines.append(f"  physical payloads: {retained} retained, {payloads} collectable")
     lines.append(f"  collectable by `oven bakery gc`: {collectable.units} units, {payloads} of payloads")
     lines.append(f"    {collectable.projects} orphaned projects, {collectable.staging} ended staging directories")
     unrecorded = byte_text(status.unrecorded_bytes)
@@ -377,7 +412,7 @@ pub def parse_status(arguments: list[str]) -> Result[str, str]:
 
 pub def status_command(format: str) -> Result[i32, str]:
     """Print the selected bakery's status as text or as one JSON document."""
-    status = store_status(bakery_location()?)?
+    status = store_status(bakery_location()?, installed_libraries()?)?
     if format == "json":
         println(json_text(status_document(status))?)
     else:

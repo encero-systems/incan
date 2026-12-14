@@ -118,7 +118,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         let hir_span_value = hir_span(span);
-        let pending_start = self.pending_argument_reads.len();
         let mut operands = Vec::with_capacity(items.len());
         for (position, item) in items.iter().enumerate() {
             let value = self.lower_expr_to_operand(item, scope, out);
@@ -127,10 +126,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             } else {
                 self.retain_evaluated_value_read(item, value, scope, out)
             };
-            self.retain_pending_operand_read(&value);
             operands.push(value);
         }
-        self.pending_argument_reads.truncate(pending_start);
         let ty = self.resolve_ty(span);
         if matches!(kind, bir::AggregateKind::List | bir::AggregateKind::Set) {
             self.record_runtime_requirement(AbiV0RuntimeRequirement::Allocator);

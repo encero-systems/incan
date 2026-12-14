@@ -281,9 +281,7 @@ fn collect_free_vars_in_scoped_expr(expr: &ast::Expr, bound: &mut HashSet<String
         _ => {}
     }
 }
-/// Collect free variables from one call argument's expression, regardless of whether it is positional, named, or an
-/// unpack -- matching [`count_reads_in_call_arg`]'s own "count the expression either way" stance, even though
-/// [`BodyBuilder::lower_positional_args`] itself rejects named/unpack arguments during real lowering.
+/// Collect free variables from the expression of any call argument, including a named argument or an unpack.
 fn collect_free_vars_in_call_arg(arg: &ast::CallArg, bound: &mut HashSet<String>, free: &mut FreeVariables<'_>) {
     match arg {
         ast::CallArg::Positional(e)

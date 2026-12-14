@@ -373,7 +373,7 @@ def driver_operations(rows: list[JsonValue], operation: str, key: str, clock: st
 
 def under(id: str, ancestor: str, parents: Dict[str, str]) -> bool:
     """Follow bounded native ancestry across checking threads without assuming process-local adjacency."""
-    mut current = id
+    mut current = id.clone()
     for _ in range(len(parents) + 1):
         if current == "":
             return false

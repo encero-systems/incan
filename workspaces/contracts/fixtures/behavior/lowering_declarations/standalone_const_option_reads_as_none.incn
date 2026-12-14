@@ -1,0 +1,15 @@
+# behavior: A standalone const empty option can be read and passed as its annotated option type
+# expect-stdout:
+#   true
+#   true
+
+const VALUE: Option[int] = None
+
+def is_empty(value: Option[int]) -> bool:
+    """Check whether the option is empty."""
+    return value is None
+
+def main() -> None:
+    """Read the constant both directly and through a call."""
+    println(VALUE is None)
+    println(is_empty(VALUE))

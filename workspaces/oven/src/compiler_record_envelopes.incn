@@ -56,7 +56,7 @@ pub class RankedCheckingSweep:
         """Remove the earliest certified activation, preserving each other frontier item for a later call."""
         if len(self.pending) == 0:
             return None
-        mut earliest = self.pending[0]
+        mut earliest = self.pending[0].clone()
         mut remaining: list[RankedActivation] = []
         for candidate in self.pending[1:]:
             if earlier(candidate.prepared.rank_certificate.rank, earliest.prepared.rank_certificate.rank):

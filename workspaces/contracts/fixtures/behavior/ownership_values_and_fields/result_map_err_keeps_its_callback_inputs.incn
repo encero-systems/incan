@@ -1,0 +1,27 @@
+# behavior: A selected Result.map_err uses its receiver and preserves callback captures through invocation (#3531).
+# expect-stdout:
+#   row:missing
+#   4
+
+
+class Source:
+    pub available: bool
+
+    pub def read(self) -> Result[int, str]:
+        if self.available:
+            return Ok(4)
+        return Err("missing")
+
+
+def rename(source: Source, label: str) -> Result[int, str]:
+    name = label
+    return source.read().map_err((error) => f"{name}:{error}")
+
+
+def main() -> None:
+    match rename(Source(available=false), "row"):
+        Ok(value) => println(value)
+        Err(error) => println(error)
+    match rename(Source(available=true), "row"):
+        Ok(value) => println(value)
+        Err(error) => println(error)

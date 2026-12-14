@@ -1,0 +1,129 @@
+"""Path edges a project manifest contributes to its fixture's staged inputs."""
+
+from rust::std::env::consts import OS
+from rust::std::path import Path as RustPath
+from std import toml
+from std.fs import Path
+from std.toml import TomlKind, TomlValue
+
+
+pub model StagedDependency:
+    """A declared dependency to copy at its original path relative to the fixtures root."""
+
+    pub source: Path
+    pub relative: str
+    pub declaration: str
+
+
+model DeclaredPath:
+    """The manifest field to name in staging errors and its exact path spelling."""
+
+    field: str
+    path: str
+
+
+pub def staged_dependencies(
+    entry: Path, case_name: str, source: str,
+) -> Result[tuple[bool, list[StagedDependency]], str]:
+    """
+    Locate the case's declared path dependencies within the fixtures tree.
+
+    1. Read the path fields from the same manifest the staged project will use.
+    2. Check both the declared and resolved paths against the fixtures root.
+    3. Return whether the case needs its original layout and which external directories to copy into it.
+    """
+    # 1. Oven owns manifest validation, including malformed manifests used by refusal cases.
+    paths = declared_paths(source)
+    if len(paths) == 0:
+        return Ok((false, []))
+    root = entry.parent().parent().parent().resolve().map_err((error) => error.message())?
+    mut staged: list[StagedDependency] = []
+    mut seen: set[str] = set()
+    mut uses_tree = false
+    for edge in paths:
+        declaration = f"{entry.0}/loaf.toml: {edge.field} = `{edge.path}`"
+        # 2. Lexical traversal can escape even if the destination does not exist.
+        path, leaves_case = fixture_relative_path(case_name, edge.path, declaration)?
+        uses_tree = uses_tree or leaves_case
+        original = entry.joinpath(edge.path)
+        # Missing dependencies can be intentional, for example when inspecting a declared environment.
+        if not original.try_exists().map_err((error) => f"{declaration}: {error.message()}")?:
+            continue
+        resolved = original.resolve().map_err((error) => f"{declaration}: {error.message()}")?
+        if not RustPath.new(resolved.0).starts_with(root.0):
+            return Err(f"{declaration} leaves the fixtures tree (resolves to `{resolved.0}`)")
+        # 3. The fixture's original copy already carries dependencies beneath it.
+        if path == case_name or path.startswith(f"{case_name}/") or path in seen:
+            continue
+        if not resolved.is_dir():
+            return Err(f"{declaration}: the declared dependency is not a directory")
+        seen.add(path)
+        staged.append(StagedDependency(source=resolved, relative=path, declaration=declaration))
+    return Ok((uses_tree, staged))
+
+
+def fixture_relative_path(case_name: str, relative: str, declaration: str) -> Result[tuple[str, bool], str]:
+    """Track whether a path leaves its case directory and refuse any step past the fixtures root."""
+    outside = f"{declaration} leaves the fixtures tree"
+    if RustPath.new(relative).has_root() or (len(relative) > 1 and relative[1] == ":"):
+        return Err(outside)
+    mut components = case_name.split("/")
+    depth = len(components)
+    mut leaves_case = false
+    segments = match str(OS):
+        "windows" => relative.replace("\\", "/").split("/")
+        _ => relative.split("/")
+    for component in segments:
+        if component == "..":
+            if len(components) == 0:
+                return Err(outside)
+            if len(components) <= depth:
+                leaves_case = true
+            _ = components.pop()
+        elif component != "." and component != "":
+            components.append(component)
+    return Ok(("/".join(components), leaves_case))
+
+
+def declared_paths(source: str) -> list[DeclaredPath]:
+    """Collect path declarations from the project, workspace and environment dependency tables."""
+    mut paths: list[DeclaredPath] = []
+    match toml.parse(source):
+        Err(_) => return paths
+        Ok(document) =>
+            root = table(document)
+            dependency_paths(root, "", paths)
+            environment_paths(root, "", paths)
+            if "workspace" in root:
+                workspace = table(root["workspace"])
+                dependency_paths(workspace, "workspace.", paths)
+                environment_paths(workspace, "workspace.", paths)
+    return paths
+
+
+def environment_paths(scope: Dict[str, TomlValue], prefix: str, mut paths: list[DeclaredPath]) -> None:
+    """Use each environment's own dependency declarations and preserve its name for errors."""
+    if "envs" in scope:
+        environments = table(scope["envs"])
+        for name in sorted([key for key in environments.keys()]):
+            dependency_paths(table(environments[name]), f"{prefix}envs.{name}.", paths)
+
+
+def dependency_paths(scope: Dict[str, TomlValue], prefix: str, mut paths: list[DeclaredPath]) -> None:
+    """Read only string path fields, leaving every other entry and its validation to Oven."""
+    if "dependencies" not in scope:
+        return
+    dependencies = table(scope["dependencies"])
+    for alias in sorted([key for key in dependencies.keys()]):
+        edge = table(dependencies[alias])
+        if "path" in edge:
+            match edge["path"].as_str():
+                Ok(path) => paths.append(DeclaredPath(field=f"{prefix}dependencies.{alias}.path", path=path))
+                Err(_) => pass
+
+
+def table(value: TomlValue) -> Dict[str, TomlValue]:
+    """Read a dependency scope when it is a table, leaving an invalid shape to Oven."""
+    if value.kind() != TomlKind.Table:
+        return {}
+    return value.as_table().unwrap_or({})

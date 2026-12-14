@@ -1,0 +1,25 @@
+# behavior: A view returned by an inherited method aliases the complete receiving class (#4178)
+# expect-stdout:
+#   Delft
+#   8
+
+class Location:
+    pub city: str
+
+    pub def edit(mut self) -> Reference[Self] from self:
+        """Lend the receiving place."""
+        return self
+
+class Address extends Location:
+    pub number: int
+
+def main() -> None:
+    mut location = Location(city="Leiden")
+    mut place = location.edit()
+    place.city = "Delft"
+    println(location.city)
+
+    mut address = Address(city="Delft", number=4)
+    mut same = address.edit()
+    same.number = 8
+    println(address.number)

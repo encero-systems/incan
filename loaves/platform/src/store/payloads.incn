@@ -5,6 +5,7 @@ from rust::std::rc import Rc
 from std.primitives.hex import hexlify
 from crate.store import PreparedPayload, sync_durable
 from crate.store.files import StoreError, ensure_directory, failure, file_digest, io_failure, sync_directory, sync_file
+from crate.store.failure_kind import StoreFailure
 from crate.store.index import view_digest
 from crate.store.path import StorePath as Path
 
@@ -17,10 +18,10 @@ pub def payload_path(root: Path, digest: str) -> Path:
 pub def pin_payload(root: Path, digest: str) -> Result[PreparedPayload, StoreError]:
     """Protect one canonical content name before validating or installing it; dropping the descriptor abandons it."""
     if len(digest) != 64:
-        return Err(failure("format", digest, "payload digest requires 64 hexadecimal digits"))
+        return Err(failure(StoreFailure.Format, digest, "payload digest requires 64 hexadecimal digits"))
     for character in digest:
         if character not in "0123456789abcdef":
-            return Err(failure("format", digest, "payload digest is not canonical hexadecimal"))
+            return Err(failure(StoreFailure.Format, digest, "payload digest is not canonical hexadecimal"))
     leases = root.joinpath("payload-leases")
     ensure_directory(leases)?
     pin = leases.joinpath(digest).store_lock_shared().map_err((error) => io_failure(leases, error))?
@@ -54,12 +55,12 @@ def store_payloads(root: Path, sources: list[Path], durable: bool) -> Result[lis
     mut digests: list[PreparedPayload] = []
     mut touched: set[str] = set()
     for source in sources:
-        digest = hexlify(file_digest(source, "sha256").map_err((error) => failure("io", source.value, error.message()))?)
+        digest = hexlify(file_digest(source, "sha256").map_err((error) => io_failure(source, error))?)
         prepared = pin_payload(root, digest)?
         target = payload_path(root, digest)
         if target.is_file():
             if not checked_payload(root, digest)?:
-                return Err(failure("integrity", target.value, "a stored payload does not match its name"))
+                return Err(failure(StoreFailure.Integrity, target.value, "a stored payload does not match its name"))
         else:
             install_payload(source, target)?
         # An intact existing name may belong to a writer that died before ordering its directory entry.

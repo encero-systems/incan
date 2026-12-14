@@ -1,0 +1,9 @@
+# behavior: A checked text join reads the list produced by its argument expression (#3531).
+# expect-stdout:
+#   one/two
+# expect-stderr:
+
+def main() -> None:
+    source = "one//two"
+    let path = source
+    println("/".join([part for part in path.split("/") if part != ""]))

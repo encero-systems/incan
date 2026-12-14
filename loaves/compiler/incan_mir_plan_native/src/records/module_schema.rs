@@ -1,0 +1,219 @@
+//! Compile the function codec's shape descriptions for positioned modules.
+
+use std::sync::OnceLock;
+
+use sha2::{Digest, Sha256};
+
+use super::schema_body_records::SHAPE_BODY_RECORDS_STORED_TYPE;
+use super::schema_function_records::{SHAPE_FUNCTION_RECORDS_STORED_FUNCTION, SHAPE_FUNCTION_RECORDS_STORED_TARGET};
+use super::schema_layout_type_records::SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE;
+use super::wire_schema::STORED_FUNCTION_SCHEMA;
+use crate::wire::{Shape, ShapeBody, ShapeField};
+
+/// One cell in the positioned module profile. Records and alternatives use their declared field order.
+pub(super) enum Cell {
+    Text,
+    Flag,
+    Signed,
+    Unsigned,
+    Byte,
+    Float,
+    List(Box<Cell>),
+    Optional(Box<Cell>),
+    Shape(usize),
+}
+
+/// A module-wide table of structurally equal cells. The order also defines which tables may reference earlier tables.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Table {
+    Layout,
+    Type,
+    Target,
+}
+
+impl Table {
+    pub(super) const ALL: [Self; 3] = [Self::Layout, Self::Type, Self::Target];
+
+    /// Find a table's shape in the shared function profile.
+    pub(super) fn shape(self) -> Result<usize, String> {
+        let shape = match self {
+            Self::Layout => &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE,
+            Self::Type => &SHAPE_BODY_RECORDS_STORED_TYPE,
+            Self::Target => &SHAPE_FUNCTION_RECORDS_STORED_TARGET,
+        };
+        shape_index(|candidate| candidate.selector == shape.selector)
+    }
+
+    /// Find the shape's shared table, if it is an interned native type or call target.
+    fn for_shape(shape: &Shape) -> Option<Self> {
+        if shape.selector == SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE.selector {
+            Some(Self::Layout)
+        } else if shape.selector == SHAPE_BODY_RECORDS_STORED_TYPE.selector {
+            Some(Self::Type)
+        } else if shape.selector == SHAPE_FUNCTION_RECORDS_STORED_TARGET.selector {
+            Some(Self::Target)
+        } else {
+            None
+        }
+    }
+
+    /// The table's zero-based ordinal in the module row.
+    pub(super) fn index(self) -> usize {
+        match self {
+            Self::Layout => 0,
+            Self::Type => 1,
+            Self::Target => 2,
+        }
+    }
+}
+
+/// A field with its original identity and its compiled module storage.
+pub(super) struct Field {
+    pub(super) identity: &'static [u8],
+    pub(super) cell: Cell,
+}
+
+/// An enum alternative with its original identity and positional payload.
+pub(super) struct Variant {
+    pub(super) identity: &'static [u8],
+    pub(super) fields: Vec<Field>,
+}
+
+/// A closed record or enum in its declared field order.
+pub(super) enum Body {
+    Record(Vec<Field>),
+    Enum(Vec<Variant>),
+}
+
+/// A function codec shape as used by the module profile.
+pub(super) struct ValueShape {
+    pub(super) body: Body,
+    pub(super) table: Option<Table>,
+}
+
+/// The function schema is bound once per module and shared across all module reads in this process.
+pub(super) struct Profile {
+    pub(super) digest: [u8; 32],
+    pub(super) function: usize,
+    pub(super) shapes: Vec<ValueShape>,
+}
+
+impl Profile {
+    /// Resolve the shape list and all declared field types once, including the latest compatible alternatives.
+    pub(super) fn get() -> Result<&'static Self, String> {
+        static PROFILE: OnceLock<Result<Profile, String>> = OnceLock::new();
+        PROFILE.get_or_init(Self::compile).as_ref().map_err(Clone::clone)
+    }
+
+    /// Bind the exact descriptions as well as their order, because alternative indices depend on that order.
+    fn compile() -> Result<Self, String> {
+        let shapes = STORED_FUNCTION_SCHEMA
+            .shapes()
+            .iter()
+            .map(|shape| ValueShape::compile(shape, Self::fields))
+            .collect::<Result<_, _>>()?;
+        let mut digest = Sha256::new();
+        for description in STORED_FUNCTION_SCHEMA.profile_descriptions() {
+            digest.update(Sha256::digest(description));
+        }
+        let function = shape_index(|shape| shape.selector == SHAPE_FUNCTION_RECORDS_STORED_FUNCTION.selector)?;
+        Ok(Self {
+            digest: digest.finalize().into(),
+            function,
+            shapes,
+        })
+    }
+
+    /// Compile the existing field contracts without copying names or declaring a second set of type relationships.
+    fn fields(fields: &[ShapeField]) -> Result<Vec<Field>, String> {
+        fields
+            .iter()
+            .map(|field| {
+                Ok(Field {
+                    identity: field.identity,
+                    cell: Cell::compile(field.storage)?,
+                })
+            })
+            .collect()
+    }
+}
+
+impl ValueShape {
+    /// Keep the declared field layout and include the latest alternatives of each revised enum.
+    fn compile(shape: &'static Shape, fields: fn(&[ShapeField]) -> Result<Vec<Field>, String>) -> Result<Self, String> {
+        let body = match shape.body {
+            ShapeBody::Record(record) => Body::Record(fields(record)?),
+            ShapeBody::Enum(base) => {
+                let variants = base
+                    .iter()
+                    .chain(STORED_FUNCTION_SCHEMA.latest_alternatives(shape.selector));
+                Body::Enum(
+                    variants
+                        .map(|variant| {
+                            Ok(Variant {
+                                identity: variant.identity,
+                                fields: fields(variant.fields)?,
+                            })
+                        })
+                        .collect::<Result<_, String>>()?,
+                )
+            }
+        };
+        Ok(Self {
+            body,
+            table: Table::for_shape(shape),
+        })
+    }
+}
+
+impl Cell {
+    /// Resolve only the field types in the stored function profile. An added type needs an explicit representation.
+    fn compile(storage: &str) -> Result<Self, String> {
+        if let Some(inner) = storage.strip_prefix("list<").and_then(|inner| inner.strip_suffix('>')) {
+            return Ok(Self::List(Box::new(Self::compile(inner)?)));
+        }
+        if let Some(inner) = storage
+            .strip_prefix("option<")
+            .and_then(|inner| inner.strip_suffix('>'))
+        {
+            return Ok(Self::Optional(Box::new(Self::compile(inner)?)));
+        }
+        if let Some(key) = storage
+            .strip_prefix("record@")
+            .or_else(|| storage.strip_prefix("enum@"))
+        {
+            return Ok(Self::Shape(shape_index(|shape| matches_selector(shape.selector, key))?));
+        }
+        match storage {
+            "string" => Ok(Self::Text),
+            "boolean" => Ok(Self::Flag),
+            "i64" => Ok(Self::Signed),
+            "u64" => Ok(Self::Unsigned),
+            "u8" => Ok(Self::Byte),
+            "fp64" => Ok(Self::Float),
+            _ => Err(format!("unknown positioned function field type {storage}")),
+        }
+    }
+}
+
+/// Match the hexadecimal spelling used for a referenced shape's six-byte selector.
+fn matches_selector(selector: &[u8], key: &str) -> bool {
+    let Some(prefix) = selector.strip_suffix(&[0]) else {
+        return false;
+    };
+    let hex = b"0123456789abcdef";
+    key.len() == prefix.len() * 2
+        && prefix
+            .iter()
+            .zip(key.as_bytes().chunks_exact(2))
+            .all(|(&byte, pair)| pair == [hex[usize::from(byte >> 4)], hex[usize::from(byte & 0x0f)]])
+}
+
+/// Resolve a shape against the same closed profile used for an ordinary stored function.
+fn shape_index(matches: impl FnMut(&&Shape) -> bool) -> Result<usize, String> {
+    STORED_FUNCTION_SCHEMA
+        .shapes()
+        .iter()
+        .position(matches)
+        .ok_or_else(|| "positioned function schema refers to an absent description".to_owned())
+}

@@ -188,6 +188,10 @@ pub def test_a_rust_layout_edit_rechecks_the_module_that_reads_it() -> Result[No
     write(native, original)?
     cold = lowering_example_run(binary(), source, store, "71")?
     assert proof_count(cold, "body_evaluations")? == 1
+    write(native, original.replace("value: 71", "value: 72"))?
+    body = lowering_example_run(binary(), source, store, "72")?
+    assert proof_count(body, "body_evaluations")? == 0
+    assert proof_count(body, "body_ir_evaluations")? == 0
     fields = "pub struct Reading { pub value: i64, pub quality: i64 }\n"
     write(native, fields + "pub fn reading() -> Reading { Reading { value: 71, quality: 4 } }\n")?
     edited = lowering_example_run(binary(), source, store, "71")?

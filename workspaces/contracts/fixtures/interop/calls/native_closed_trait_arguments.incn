@@ -1,0 +1,27 @@
+# behavior: An imported generic trait bound and a qualified associated call use the same closed type arguments.
+# expect-stdout:
+#   1
+#   true
+#   true
+
+from rust::std::convert import From as RustFrom
+from rust::std::marker import Sized as RustSized
+from rust::std::path import PathBuf
+
+
+def admits_int[T with RustFrom[int]](value: T) -> bool:
+    """Require a conversion from the native integer type."""
+    return true
+
+
+def admits_size[T with RustSized](value: Borrowed[T]) -> bool:
+    """Require a statically sized native path buffer."""
+    return true
+
+
+def main() -> None:
+    """Run the conversions and check the size of an owned path buffer."""
+    value: int = RustFrom.from(true)
+    println(value)
+    println(admits_int(value))
+    println(admits_size(PathBuf.new()))

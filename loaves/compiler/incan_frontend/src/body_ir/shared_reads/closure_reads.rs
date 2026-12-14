@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 
 use super::{
-    Candidate, FieldTypes, IncanType, ReadContext, Signatures, bir, call_parameter, operand_type, overlapping,
-    readonly, scalar_projection, uses, walk_mut, walk_neighbors,
+    Candidate, FieldTypes, IncanType, ReadContext, Signatures, bir, call_parameter, operand_type, readonly,
+    scalar_projection, uses, walk_mut, walk_neighbors,
 };
 use incan_lang::lang::surface::result_methods::ResultMethodId;
 
@@ -83,7 +83,10 @@ fn independent_capture(
             return true;
         }
         read.fact != bir::OwnershipFact::MutBorrow
-            && !overlapping(&capture.place, &read.place)
+            && !context
+                .field_types
+                .places
+                .overlaps(&capture.place, &read.place, context.locals)
             && !call_parameter(callee, index, context.signatures, context.candidates).is_some_and(|parameter| {
                 matches!(parameter.ty, incan_semantics_core::IncanType::RefMut(_))
                     || parameter.access(context.candidates) == incan_semantics_core::IncanInputAccess::Exclusive
@@ -102,7 +105,7 @@ fn capture_is_read_only(body: &bir::ClosureBody, local: bir::LocalId, context: &
     !body.consumes_environment
         && body.native_storage.is_none()
         && readonly(&body.stmts, &captured)
-        && (!uses(&body.result, local) || scalar_projection(&body.result, local))
+        && (!uses(&body.result, &captured) || scalar_projection(&body.result, &captured))
 }
 
 /// Let a parameter remain shared when its only capture is read during the immediately following callback call.
@@ -126,7 +129,7 @@ pub(super) fn shared_statement(
             .iter()
             .zip(&body.capture_locals)
             .all(|(operand, local)| {
-                !uses(operand, context.local)
+                !uses(operand, context)
                     || (independent_capture(operand, place, next, context)
                         && capture_is_read_only(body, *local, context))
             });
@@ -149,7 +152,7 @@ fn frame_dependencies(statements: &[bir::Statement], context: &ReadContext<'_>, 
         if let bir::StatementKind::Call { callee, args, .. } = &statement.kind {
             for (index, argument) in args.iter().enumerate() {
                 let Some(value) = argument.as_one() else { continue };
-                if !callback && !uses(value, context.local) {
+                if !callback && !uses(value, context) {
                     continue;
                 }
                 if let Some(dependency) = call_parameter(callee, index, context.signatures, context.candidates)
@@ -178,7 +181,7 @@ fn frame_dependencies(statements: &[bir::Statement], context: &ReadContext<'_>, 
             && immediate_callback(place, next, context)
         {
             for (operand, local) in captured_operands.iter().zip(&body.capture_locals) {
-                if uses(operand, context.local) {
+                if uses(operand, context) {
                     let captured = ReadContext {
                         local: *local,
                         cursor: false,
@@ -302,7 +305,9 @@ pub(super) fn retain_function_item_adapter(
         && inputs.iter().any(|slot| {
             matches!(
                 slot.input_access,
-                incan_semantics_core::IncanInputAccess::Shared | incan_semantics_core::IncanInputAccess::Owned
+                incan_semantics_core::IncanInputAccess::Shared
+                    | incan_semantics_core::IncanInputAccess::InferredShared
+                    | incan_semantics_core::IncanInputAccess::Owned
             )
         })
     {

@@ -104,6 +104,8 @@ fn native_product_round_trips_formatting_frame() -> Result<(), String> {
     let (moved, runtime) = decode_product(&relocate_product(&relative, "moved.incn", 17)?, &[])?;
     assert!(moved.span.line == 17 && moved.span.file.to_string() == "moved.incn");
     assert_eq!(moved.blocks[0].statements[0].span.line, 17);
+    assert!(moved.span.file.shares(&moved.locals[0].span.file));
+    assert!(moved.span.file.shares(&moved.blocks[0].statements[0].span.file));
     assert!(runtime.is_empty());
     let (original, _runtime) = decode_product(&relocate_product(&relative, "formatting_frame.incn", 1)?, &[])?;
     assert!(original == function);

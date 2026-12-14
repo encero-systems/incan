@@ -2,12 +2,18 @@
 //! set.
 
 use crate::crumb_rows::{ModelField, model_description, required_value};
-use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row, items, text, tuple_items};
+use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
 use crate::hex_text::{hexlify, unhexlify};
+use crate::library_declaration_cells::read_length;
+use crate::library_declaration_index::{append_pages, visit_pages};
 use internal_models_bindings::{Description, Value};
 use sha2::{Digest, Sha256};
 
 const EXPORT: &[u8] = b"cmpexp\x00";
+const PAGE: &[u8] = b"cmppag\x00";
+const PAGE_MODEL: &str = "incan.compiler-record-export.members/1";
+const PAGE_FIELDS: &str = "list<tuple<string,binary>>";
+const CRUMB_FRAME: &[u8] = b"CRMB\x01\x01\x00";
 
 /// One key and the lowercase SHA-256 revision naming its exact exported object.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -17,15 +23,12 @@ pub struct CompilerExportMember {
 }
 crate::incan_debug::incan_debug!(CompilerExportMember { key, revision });
 
-/// Declare the export row: the membership digest and the key and binary revision pairs.
+/// The leading export row authenticates the complete member order across all pages.
 fn description() -> Description {
     model_description(
         EXPORT,
-        "incan.compiler-record-export/3",
-        &[
-            ModelField::new(b"check_", "membership_digest", "binary"),
-            ModelField::new(b"member", "members", "list<tuple<string,binary>>"),
-        ],
+        "incan.compiler-record-export/4",
+        &[ModelField::new(b"check_", "membership_digest", "binary")],
     )
 }
 
@@ -57,51 +60,61 @@ fn membership_digest(members: &[CompilerExportMember]) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
-/// Bind each logical key to the binary digest of its object in the compiler's bytewise key order.
+/// Bind every logical key to its exact digest in bytewise order, with a work budget for each membership page.
 pub fn encode_compiler_export(members: &[CompilerExportMember]) -> Result<Vec<u8>, String> {
-    let mut values = Vec::with_capacity(members.len());
-    let mut previous = "";
-    for member in members {
-        let revision = checked_revision(member, previous)?;
-        values.push(Value::Tuple(vec![
-            Value::Text(member.key.clone()),
-            Value::Binary(revision),
-        ]));
-        previous = &member.key;
-    }
-    encode_graph_row(
+    let mut encoded = encode_graph_row(
         EXPORT,
         &description(),
-        vec![
-            required_value(b"check_", Value::Binary(membership_digest(members))),
-            required_value(b"member", Value::List(values)),
-        ],
-    )
+        vec![required_value(b"check_", Value::Binary(membership_digest(members)))],
+    )?;
+    let mut previous = "";
+    let values = members.iter().map(|member| {
+        let revision = checked_revision(member, previous)?;
+        previous = &member.key;
+        Ok(Value::Tuple(vec![
+            Value::Text(member.key.clone()),
+            Value::Binary(revision),
+        ]))
+    });
+    append_pages(PAGE, PAGE_MODEL, PAGE_FIELDS, values, &mut encoded)?;
+    Ok(encoded)
 }
 
 /// Verify the full unique ordered roster before any exported object can enter a sealed set.
 pub fn decode_compiler_export(encoded: &[u8]) -> Result<Vec<CompilerExportMember>, String> {
-    let fields = decode_graph_row(encoded, EXPORT, &description(), 2)?;
+    let mut body = encoded
+        .strip_prefix(CRUMB_FRAME)
+        .ok_or("missing compiler export root")?;
+    let length = read_length(&mut body)?;
+    let end = (encoded.len() - body.len())
+        .checked_add(length)
+        .ok_or("compiler export root length overflow")?;
+    let (header, pages) = encoded.split_at_checked(end).ok_or("truncated compiler export root")?;
+    let fields = decode_graph_row(header, EXPORT, &description(), 1)?;
     let mut members = Vec::new();
-    let mut previous = String::new();
-    for item in items(&fields[1].value)? {
-        let pair = tuple_items(item, 2)?;
-        let key = text(&pair[0])?;
-        if key <= previous {
+    visit_pages(PAGE, PAGE_MODEL, PAGE_FIELDS, pages, |value| {
+        let Value::Tuple(pair) = value else {
+            return Err("invalid compiler record export member".into());
+        };
+        let Ok([Value::Text(key), Value::Binary(revision)]) = <[Value; 2]>::try_from(pair) else {
+            return Err("invalid compiler record export member fields".into());
+        };
+        if key.is_empty()
+            || members
+                .last()
+                .is_some_and(|previous: &CompilerExportMember| previous.key >= key)
+        {
             return Err("compiler record export keys repeat or are out of order".into());
         }
-        match &pair[1] {
-            Value::Binary(revision) if revision.len() == 32 => {
-                members.push(CompilerExportMember {
-                    key: key.clone(),
-                    revision: hexlify(revision),
-                });
-            }
-            Value::Binary(_) => return Err("compiler record export revision has the wrong length".into()),
-            _ => return Err("compiler record export revision must be binary".into()),
+        if revision.len() != 32 {
+            return Err("compiler record export revision has the wrong length".into());
         }
-        previous = key;
-    }
+        members.push(CompilerExportMember {
+            key,
+            revision: hexlify(&revision),
+        });
+        Ok(())
+    })?;
     match &fields[0].value {
         Value::Binary(digest) if *digest == membership_digest(&members) => Ok(members),
         Value::Binary(_) => Err("compiler record export membership digest mismatch".into()),

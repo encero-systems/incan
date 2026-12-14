@@ -329,7 +329,10 @@ fn signature_block_classifies_package_map_err_and_decoded_record() -> Result<(),
         let InputFlow::Unavailable(unavailable) = state else {
             return Err(format!("{route}: captureful callback entered Package call-result route: {state:?}").into());
         };
-        assert_eq!(unavailable.reason, "call has no selected explicit input access facts");
+        assert_eq!(
+            unavailable.reason,
+            "selected Result.map_err callback needs checked capture dependencies"
+        );
         assert_eq!(
             captureful.get(unavailable.span.start..unavailable.span.end),
             Some("decode(value).map_err((_) => fault)")

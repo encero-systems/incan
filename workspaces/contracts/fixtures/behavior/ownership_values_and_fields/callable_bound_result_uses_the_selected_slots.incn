@@ -1,0 +1,26 @@
+# behavior: A callable trait's selected slots pass the accumulator and item to a generic fold (#3531).
+# expect-stdout:
+#   7
+
+from std.derives.collection import FallibleIterator
+
+
+@derive(Clone)
+class Once with FallibleIterator[int, str]:
+    remaining: bool = true
+
+    def __next__(mut self) -> Result[Option[int], str]:
+        if not self.remaining:
+            return Ok(None)
+        self.remaining = false
+        return Ok(Some(4))
+
+
+def add(total: int, item: int) -> int:
+    return total + item
+
+
+def main() -> None:
+    match Once().fold(3, add):
+        Ok(total) => println(total)
+        Err(error) => println(error)

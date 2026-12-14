@@ -1,0 +1,124 @@
+//! Typecheck the deferred invocation under its own checked callable owner.
+
+use incan_lang::lang::types::ownership::OwnershipMode;
+use incan_semantics_core::{
+    CanonicalSymbolId, IncanInputAccess, ScopeDiscriminant, SemanticSourceTargetKind, SymbolNamespace,
+};
+
+use crate::ast::{Expr, Param, Span, Spanned};
+use crate::ownership_metadata::{AccessMode, OwnershipContract, TypeComponent};
+use crate::symbols::{CallableParam, ResolvedType};
+use crate::typechecker::TypeChecker;
+use crate::typechecker::type_info::FunctionBindingInfo;
+
+impl TypeChecker {
+    /// Prepare a lexical callable frame while checking the expression. The scope and expression span
+    /// distinguish this frame inside the containing declaration's record.
+    pub(in crate::typechecker) fn enter_closure_body(
+        &mut self,
+        span: Span,
+        inputs: &[CallableParam],
+        result: &ResolvedType,
+    ) -> Option<CanonicalSymbolId> {
+        let origin = self.current_body_identity()?.origin.clone();
+        let identity = CanonicalSymbolId {
+            namespace: SymbolNamespace::OrdinaryLexical,
+            origin,
+            declaration_span: span,
+            declaration_name: crate::closure_body::name(),
+            kind: SemanticSourceTargetKind::Function,
+            scope_discriminant: Some(ScopeDiscriminant(self.symbols.current_scope_index())),
+        };
+        let modes = inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, input)| {
+                let (access, value) = self.function_input_mode(&input.ty)?;
+                let mode = match access {
+                    IncanInputAccess::Shared => OwnershipMode::Borrowed,
+                    IncanInputAccess::Owned => OwnershipMode::Owned,
+                    _ => return None,
+                };
+                Some(AccessMode {
+                    mode,
+                    component: TypeComponent {
+                        parameter: Some(slot),
+                        children: Vec::new(),
+                    },
+                    underlying: value.clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+        if !modes.is_empty() {
+            self.type_info.declarations.ownership_contracts.insert(
+                identity.clone(),
+                OwnershipContract {
+                    schema_version: 1,
+                    modes,
+                    result_source: None,
+                },
+            );
+        }
+        self.type_info.declarations.function_bindings_by_span.insert(
+            span,
+            FunctionBindingInfo {
+                is_async: false,
+                params: inputs.to_vec(),
+                return_type: result.clone(),
+                identity: Some(identity.clone()),
+            },
+        );
+        self.deferred_callable = Some(identity.clone());
+        Some(identity)
+    }
+
+    /// Check the deferred source with the ordinary callable ownership producer. The explicit frame's contracts
+    /// remain available to lowering under the closure's declaration identity.
+    pub(in crate::typechecker) fn check_closure_body(
+        &mut self,
+        identity: &CanonicalSymbolId,
+        previous: Option<CanonicalSymbolId>,
+        params: &[Spanned<Param>],
+        body: &Spanned<Expr>,
+        result: &ResolvedType,
+    ) {
+        let span = identity.declaration_span;
+        let owns_flow = self.type_info.declarations.ownership_contracts.contains_key(identity)
+            || self
+                .type_info
+                .protocols
+                .explicit_input_calls
+                .values()
+                .any(|call| call.owner.as_ref() == Some(identity) && call.kind == super::InputCallKind::Explicit);
+        if !owns_flow {
+            self.deferred_callable = previous;
+            let parent = self.current_body_identity().cloned();
+            for call in self.type_info.protocols.explicit_input_calls.values_mut() {
+                if call.owner.as_ref() == Some(identity) {
+                    call.owner.clone_from(&parent);
+                }
+            }
+            for bodies in [
+                &mut self.native_borrow_bodies,
+                &mut self.lazy_result_bodies,
+                &mut self.iteration_replacement_bodies,
+                &mut self.dictionary_lookup_bodies,
+                &mut self.loop_item_bodies,
+            ] {
+                if bodies.remove(identity)
+                    && let Some(parent) = &parent
+                {
+                    bodies.insert(parent.clone());
+                }
+            }
+            self.type_info.declarations.function_bindings_by_span.remove(&span);
+            return;
+        }
+        if let Some(binding) = self.type_info.declarations.function_bindings_by_span.get_mut(&span) {
+            binding.return_type = result.clone();
+        }
+        let function = crate::closure_body::source_function(&identity.declaration_name, params, body);
+        self.record_explicit_input_flow(super::source::CallableSource::Function(&function), span);
+        self.deferred_callable = previous;
+    }
+}

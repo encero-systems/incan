@@ -1,0 +1,17 @@
+# behavior: A one-element tuple projects its stored element by field or index (#4269).
+# expect-stdout:
+#   ready!
+
+def transfer(text: str) -> str:
+    """Transfer the tuple's only text element into a mutable local."""
+    mut result = (text,).0
+    result += "!"
+    return result
+
+
+def main() -> None:
+    """Read both spellings of a singleton projection."""
+    scalar: tuple[int] = (7,)
+    assert scalar[0] == 7
+    assert scalar.0 == 7
+    println(transfer("ready"))

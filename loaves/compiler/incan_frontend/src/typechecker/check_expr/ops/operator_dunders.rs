@@ -308,19 +308,29 @@ impl TypeChecker {
     /// Called once the operator's dunders have not resolved it: `==`, `!=` and list membership need `PartialEq` and the
     /// orderings need `PartialOrd`, of the operand and of every type inside it, as the generated comparison does. For
     /// membership `ty` is the list's element type. A type the derive relation cannot decide is accepted. Returns
-    /// whether the comparison was refused.
-    pub(super) fn refuse_comparison_without_derive(&mut self, ty: &ResolvedType, op: BinaryOp, span: Span) -> bool {
+    /// whether the comparison was refused. An optional equality with a literal `None` also gets a presence hint.
+    pub(super) fn refuse_comparison_without_derive(
+        &mut self,
+        ty: &ResolvedType,
+        op: BinaryOp,
+        compares_option_to_none: bool,
+        span: Span,
+    ) -> bool {
         let Some(derive) = comparison_operator_derive(op) else {
             return false;
         };
-        let DeriveSupport::Missing(holder) = self.derive_support(ty, derive) else {
+        let support = if matches!(op, BinaryOp::In | BinaryOp::NotIn) && matches!(ty, ResolvedType::Function(..)) {
+            DeriveSupport::Missing(ty.clone())
+        } else {
+            self.derive_support(ty, derive)
+        };
+        let DeriveSupport::Missing(holder) = support else {
             return false;
         };
-        // The catalog derive that provides the operator; `Eq` and `Ord` bring `PartialEq` and `PartialOrd` with them.
-        let providing_derive = if derive == DeriveId::PartialEq {
-            DeriveId::Eq
-        } else {
-            DeriveId::Ord
+        let providing_derive = match op {
+            BinaryOp::In | BinaryOp::NotIn => DeriveId::PartialEq,
+            _ if derive == DeriveId::PartialEq => DeriveId::Eq,
+            _ => DeriveId::Ord,
         };
         // Membership compares items with `==`, so its dunder is `__eq__`.
         let dunder_op = if matches!(op, BinaryOp::In | BinaryOp::NotIn) {
@@ -331,15 +341,23 @@ impl TypeChecker {
         let dunder = self
             .is_user_operator_receiver(&holder)
             .then(|| binary_operator_dunder(dunder_op))
-            .flatten();
-        self.errors.push(errors::operator_not_provided(
+            .flatten()
+            .filter(|_| self.operator_only_comparison(&holder, derive).is_none());
+        let error = errors::operator_not_provided(
             &self.diagnostic_type(&ty),
             &self.diagnostic_type(&holder),
             &op.to_string(),
             derives::as_str(providing_derive),
             dunder,
             span,
-        ));
+        );
+        let error = self.explain_operator_only_comparison(error, &holder, derive);
+        let error = if compares_option_to_none {
+            error.with_hint("Test presence with `is None` or `is not None`")
+        } else {
+            error
+        };
+        self.errors.push(error);
         true
     }
 

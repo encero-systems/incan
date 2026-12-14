@@ -1,0 +1,21 @@
+# behavior: Sorting requires Ord even when a type supplies an expression-building ordering operator (#1371)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   declares `def __gt__(self, other: Float) -> Expression`, which cannot supply `Ord`
+#   Use a type that provides `Ord`
+
+model Expression:
+    text: str
+
+
+model Column:
+    name: str
+
+    def __gt__(self, other: float) -> Expression:
+        return Expression(text=f"{self.name} > {other}")
+
+
+def main() -> None:
+    println(sorted([Column(name="status")]))

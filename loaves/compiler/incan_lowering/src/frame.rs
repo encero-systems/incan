@@ -15,6 +15,7 @@ use crate::models::PlaceTables;
 use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::{plan_index, table_position};
 use crate::program_context::ProgramContext;
+use crate::tuples::element_has_owner;
 use crate::type_parameters::Instance;
 
 /// One reusable unwind path for an exact initialized-owner and partial-transfer state.
@@ -23,6 +24,27 @@ pub struct CleanupChain {
     pub owners: Vec<i64>,
     pub moved_tuple_fields: Vec<(i64, i64)>,
     pub target: i64,
+}
+
+/// A loop's stable owner set and the incoming slots whose initialization is carried by native drop elaboration.
+pub struct LoopOwners {
+    pub fixed: Vec<i64>,
+    pub carried: Vec<i64>,
+}
+
+impl LoopOwners {
+    /// Record the initialized owners at the loop's first entry.
+    pub fn new(fixed: Vec<i64>) -> Self {
+        Self {
+            fixed,
+            carried: Vec::new(),
+        }
+    }
+
+    /// Identify an enclosing owner even after a backedge transferred its value.
+    pub fn contains(&self, local: &i64) -> bool {
+        self.fixed.contains(local) || self.carried.contains(local)
+    }
 }
 
 /// Construction state for one function's native frame.
@@ -46,7 +68,7 @@ pub struct Builder {
     pub module_identity: String,
     pub callable_identity: Option<CanonicalSymbolId>,
     pub loops: Vec<(i64, i64)>,
-    pub loop_owners: Vec<Vec<i64>>,
+    pub loop_owners: Vec<LoopOwners>,
     /// String slots and their loop-owned scalar checkpoints, scoped through nested loop lowering.
     pub text_positions: Vec<(i64, i64)>,
     /// An enclosing unsafe region can mutate storage without a checked exclusive lend.
@@ -209,7 +231,8 @@ pub fn forget_owned(builder: &mut Builder, index: i64) {
     builder.moved_tuple_fields.retain(|(local, _)| *local != index);
 }
 
-/// Describe one state's initialized remainder without borrowing the Builder that will receive its drop blocks.
+/// Describe one state's initialized owning fields without borrowing the Builder that will receive its drop blocks.
+/// Copy fields have no destructor and can be absent from rustc's move paths when a pattern leaves them unused.
 fn remaining_owned_places(
     locals: &[Local],
     moved_tuple_fields: &[(i64, i64)],
@@ -222,7 +245,7 @@ fn remaining_owned_places(
     let mut places = Vec::new();
     if let PlanType::Tuple(elements) = &locals[table_position(index)].ty {
         for (slot, element) in elements.iter().enumerate() {
-            if !moved_tuple_fields.contains(&(index, plan_index(slot))) {
+            if element_has_owner(element) && !moved_tuple_fields.contains(&(index, plan_index(slot))) {
                 places.push(Place {
                     local: index,
                     projection: Projection::Field(plan_index(slot), tuple_element_type(element)),

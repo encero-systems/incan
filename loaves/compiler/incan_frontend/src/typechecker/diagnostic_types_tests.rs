@@ -1,4 +1,4 @@
-mod published_prelude;
+pub(crate) mod published_prelude;
 
 use super::TypeChecker;
 use crate::ast::Program;

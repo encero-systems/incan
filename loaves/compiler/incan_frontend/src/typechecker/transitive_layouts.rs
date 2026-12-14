@@ -18,12 +18,8 @@ use crate::symbols::SymbolKind;
 pub(in crate::typechecker) enum LayoutDeclaration {
     /// An admitted nominal or trait root projection, addressed by its public spelling and record family.
     Root { family: RecordFamily, name: String },
-    /// An authored declaration's record name and its position for legacy manifest reads.
-    Api {
-        qualified: String,
-        module: usize,
-        declaration: usize,
-    },
+    /// An authored declaration selected by module and spelling.
+    Api(String),
     /// The checked API declaration at this target path.
     ApiPath(Vec<String>),
 }

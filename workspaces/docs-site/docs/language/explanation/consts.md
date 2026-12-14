@@ -1,6 +1,6 @@
 # Const bindings
 
-`const` declares a **compile-time constant**: a name whose value is validated during compilation and can be baked into the output program.
+`const` declares a **compile-time constant**. Its initializer must be const-evaluable, and its result is exposed as a read-only (frozen) value.
 
 ## Why is `const` a thing?
 
@@ -22,7 +22,7 @@ In Incan, `const` exists to make intent explicit and to unlock compiler guarante
 - **Initializer rules**: the initializer must be **const-evaluable** (no runtime calls)
 
 !!! tip "Rule of thumb"
-    If you can’t evaluate the initializer without running the program (IO, time, function calls, loops), it doesn’t belong in a `const`.
+    A `const` initializer uses the compile-time forms listed below. Keep I/O, time, ordinary function calls, and loops in runtime code.
 
 ## How is `const` different from a regular variable?
 
@@ -68,19 +68,41 @@ For the full story, see:
 
 ## What can a `const` initializer do?
 
-*Allowed*:
+**Allowed**
 
-- literals: `int`, `float`, `bool`, `str`, `bytes`
-- simple unary/binary ops on const literals: `+`, `-`, `*`, `/`, `%`, comparisons, boolean ops, string concatenation
-- tuple/list/dict/set literals whose elements/keys/values are themselves const-evaluable
-- references to other `const` bindings
-- model construction with every field supplied explicitly and initialized by a const-evaluable expression
+- Integer and floating-point literals, including exact-width numeric suffixes, as well as Boolean, string, and byte literals. Decimal literals require a `decimal[p, s]` destination.
+- `None` where the destination supplies its option type. The destination can be the binding itself or a member of an annotated tuple or collection. Here the list annotation supplies `Option[int]` for the element.
 
-*Disallowed*:
+    ```incan
+    const VALUES: FrozenList[Option[int]] = [None]
 
-- ordinary function and method calls, including builtins
-- comprehensions, ranges, f-strings
-- accessing non-const variables or runtime state
+    def main() -> None:
+        println(len(VALUES))
+        println(VALUES[0] is None)
+    ```
+
+- Unary negation, Boolean `not`, integer bitwise complement (`~`), arithmetic (`+`, `-`, `*`, `/`, `//`, `%`, `**`), integer bitwise and shift operators (`&`, `|`, `^`, `<<`, `>>`), comparisons, and Boolean `and` and `or`. Operands must be const-evaluable and have types the operator supports. Parentheses group expressions without changing whether they can be evaluated. Division, floor division, and remainder require a nonzero divisor.
+- String concatenation with `+`, substring tests with `in` and `not in`, and string indexing and slicing. The string and its operands must be const-evaluable. Index and slice operands must be integers.
+- Tuple, list, dict, and set literals composed of const-evaluable elements, keys, or values. Supply each entry directly. Give empty collections a frozen collection type.
+- References to other `const` bindings, including names brought into scope by an import and module-qualified references. The referenced declaration supplies its type. A directly imported Rust constant can also be used when Rust metadata establishes its type and it matches the destination.
+- Model construction with every field supplied by name from const-evaluable expressions. A model constructor partial can supply fields through its presets. Supply any remaining fields in the call.
+- Construction of an exact-width integer newtype without a validation hook from a const-evaluable argument of its underlying type or an in-range contextual integer literal. The constructor supplies the result type when the binding has no annotation.
+
+    ```incan
+    type Octet = newtype u8
+    const ITEM: Octet = Octet(7)
+    const VALUES: FrozenList[Octet] = [ITEM]
+
+    def main() -> None:
+        println(int(VALUES[0].0))
+    ```
+
+**Disallowed**
+
+- Ordinary function and method calls, including builtins, and model field defaults.
+- Newtype construction that requires a runtime validation hook.
+- Comprehensions, ranges, f-strings, and collection spreads.
+- Accessing non-const variables or runtime state.
 
 If the initializer is not const-evaluable, the compiler emits an error at the binding site.
 
@@ -134,7 +156,7 @@ const LIMIT: int = BASE * 2
 
 ## Errors
 
-- If the initializer is not const-evaluable (calls, comprehensions, ranges, f-strings, non-const variables).
+- If the initializer uses an expression outside the forms above, such as an ordinary function call, a comprehension, a range, an f-string, or a non-const variable.
 - If a const dependency cycle exists (consts reference each other in a loop).
 - If types do not match (explicit type annotation incompatible with the initializer).
 - If a `const` is annotated with a mutable container type (`list[T]`, `dict[K, V]`, `set[T]`); the diagnostic points at the annotation and names the frozen type to write instead.

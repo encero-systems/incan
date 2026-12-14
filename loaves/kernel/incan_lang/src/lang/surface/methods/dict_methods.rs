@@ -11,6 +11,8 @@ pub enum DictMethodId {
     Insert,
     /// `d.contains_key(key)` answers membership like `FrozenDict.contains_key` (#1668).
     ContainsKey,
+    /// Remove all elements from the receiver in place.
+    Clear,
 }
 
 pub type DictMethodInfo = LangItemInfo<DictMethodId>;
@@ -57,6 +59,14 @@ pub const DICT_METHODS: &[DictMethodInfo] = &[
         RFC::_009,
         Since(0, 6),
     ),
+    info(
+        DictMethodId::Clear,
+        super::CLEAR,
+        &[],
+        "Remove all elements from the dict in place.",
+        RFC::_129,
+        Since(0, 6),
+    ),
 ];
 
 /// Resolve a dict method spelling to its stable id.
@@ -81,6 +91,7 @@ pub const fn info_for(id: DictMethodId) -> &'static DictMethodInfo {
         DictMethodId::Get => const { &DICT_METHODS[2] },
         DictMethodId::Insert => const { &DICT_METHODS[3] },
         DictMethodId::ContainsKey => const { &DICT_METHODS[4] },
+        DictMethodId::Clear => const { &DICT_METHODS[5] },
     }
 }
 
@@ -97,14 +108,14 @@ const _: () = {
     }
 };
 
-/// Whether calling the method changes the dict it is called on: `insert` does; `keys`, `values`, `get` and
+/// Whether calling the method changes the dict it is called on: `insert` and `clear` do; `keys`, `values`, `get` and
 /// `contains_key` only read it.
 ///
 /// The checker reads this one fact wherever it asks whether a call changes its receiver. The match is exhaustive,
 /// so a new method states its effect.
 pub const fn changes_receiver(id: DictMethodId) -> bool {
     match id {
-        DictMethodId::Insert => true,
+        DictMethodId::Insert | DictMethodId::Clear => true,
         DictMethodId::Keys | DictMethodId::Values | DictMethodId::Get | DictMethodId::ContainsKey => false,
     }
 }

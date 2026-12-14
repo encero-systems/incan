@@ -111,9 +111,8 @@ fn native_loop_reads(
     if !derived_temporaries_are_read_only(statements, context) {
         return false;
     }
-    let local = context.local;
     let independent = |value: &bir::Operand| {
-        scalar_projection(value, local)
+        scalar_projection(value, context)
             && matches!(
                 operand_type(value, context.locals, context.field_types),
                 Some(IncanType::Primitive(_))
@@ -130,11 +129,11 @@ fn native_loop_reads(
             S::Assign {
                 rvalue: bir::Rvalue::Use(value),
                 ..
-            } => !uses(value, local) || independent(value),
+            } => !uses(value, context) || independent(value),
             S::Assign {
                 rvalue: bir::Rvalue::Closure { captured_operands, .. },
                 ..
-            } => !captured_operands.iter().any(|value| uses(value, local)),
+            } => !captured_operands.iter().any(|value| uses(value, context)),
             S::Assign {
                 rvalue: bir::Rvalue::Match { scrutinee, .. },
                 ..
@@ -142,22 +141,22 @@ fn native_loop_reads(
             | S::Assert {
                 kind: bir::AssertionKind::Pattern { scrutinee, .. },
                 ..
-            } => !uses(scrutinee, local) || independent(scrutinee),
+            } => !uses(scrutinee, context) || independent(scrutinee),
             S::Return { value } | S::Break { value } => value
                 .as_ref()
-                .is_none_or(|value| !uses(value, local) || independent(value)),
+                .is_none_or(|value| !uses(value, context) || independent(value)),
             S::Assign {
                 rvalue: bir::Rvalue::ResultVariant(variant),
                 ..
-            } => !uses(&variant.payload, local) || independent(&variant.payload),
+            } => !uses(&variant.payload, context) || independent(&variant.payload),
             S::Assign {
                 rvalue: bir::Rvalue::Aggregate(bir::AggregateKind::OptionSome, elements),
                 ..
             } => elements
                 .iter()
-                .all(|element| !argument_uses(element, local) || element.as_one().is_some_and(&independent)),
+                .all(|element| !argument_uses(element, context) || element.as_one().is_some_and(&independent)),
             S::Call { callee, args, .. } => args.iter().all(|argument| {
-                !argument_uses(argument, local)
+                !argument_uses(argument, context)
                     || argument
                         .as_one()
                         .is_some_and(|value| independent(value) || read_only_callee(callee))

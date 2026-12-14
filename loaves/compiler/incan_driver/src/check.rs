@@ -7,10 +7,11 @@
 //! in the session, and the check reports which top-level function bodies it restored and which it checked afresh.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use incan_frontend::checked_document;
 use incan_frontend::checker_records::GraphBodyRecords;
-use incan_frontend::diagnostics::{self, StableDiagnostic};
+use incan_frontend::diagnostics::{self, DiagnosticPhase, StableDiagnostic};
 use incan_frontend::editor_document::EditorDocument;
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeChecker;
@@ -23,10 +24,12 @@ use crate::session::{CompilationSession, RustFactsSetup, imported_rust_paths};
 use crate::unit::{UnitDescription, UnitKind};
 
 mod editor_document;
-pub use editor_document::editor_loaves;
+pub use editor_document::{editor_callable_signature, editor_loaves};
 #[cfg(test)]
 mod editor_document_tests;
 mod retained_modules;
+#[cfg(test)]
+mod rust_record_tests;
 pub(crate) use retained_modules::RetainedModule;
 pub use retained_modules::RetainedModuleChecks;
 
@@ -213,7 +216,7 @@ fn check_report_observed(
     document: bool,
 ) -> CliResult<DiagnosticReport> {
     let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::check_pipeline").entered();
-    // Opening the session and extracting Rust facts read artifacts and run rustc, so their failures stay retryable.
+    // Opening supplied record sets reads artifacts, so storage failures stay retryable.
     let import_failure = |error: CliError| DiagnosticReport {
         reproducible: false,
         ..diagnostic_report_from_failure(CliDiagnosticFailure::single(
@@ -241,7 +244,7 @@ fn check_report_observed(
     let mut roots = vec![unit.project_root.as_path()];
     roots.extend(resolved_root.as_deref());
     let mut bodies = CheckedBodies::default();
-    let imports = SourceModuleImports::new(&modules, session.own_standard_package());
+    let imports = Arc::new(SourceModuleImports::new(&modules, session.own_standard_package()));
     let mut retained = retained.filter(|_| {
         unit.kind == UnitKind::Program
             && unit.vocab.is_none()
@@ -262,18 +265,14 @@ fn check_report_observed(
         .then(|| modules.iter().position(|module| module.file_path == unit.source))
         .flatten();
     let mut captured = None;
-    let mut callable_errors = Vec::new();
     let typecheck = session
         .typecheck_unit(
             &modules,
             None,
             &imports,
-            &mut |module, checker, interface| {
+            &mut |module, checker, _| {
                 bodies.observe(&roots, module, checker);
                 observe(module, checker);
-                if interface.is_some() {
-                    callable_errors.extend(callable_clone_diagnostics(unit, module, checker));
-                }
                 if observed.is_some_and(|index| std::ptr::eq(module, &modules[index])) {
                     captured = Some(checked_document::editor_document(module, checker));
                 }
@@ -284,22 +283,37 @@ fn check_report_observed(
             },
         )
         .and_then(|mut checked| {
-            if callable_errors.is_empty() {
-                session
-                    .check_receiver_inheritance(&modules, &checked)
-                    .map_err(|mut failure| {
-                        failure.warnings = std::mem::take(&mut checked.warnings);
-                        failure
-                    })?;
-                Ok(checked)
-            } else {
-                Err(CliDiagnosticFailure {
-                    diagnostics: callable_errors,
-                    related_sources: Default::default(),
-                    warnings: checked.warnings,
-                })
+            let warnings = std::mem::take(&mut checked.warnings);
+            let result: Result<(), CliDiagnosticFailure> = (|| {
+                session.check_receiver_inheritance(&modules, &checked)?;
+                if !checked.callable_inputs.is_empty() {
+                    let analysis = session.analysis_from_checked(&modules, imports, false, checked);
+                    crate::body_ir::check_callable_inputs(&modules, &analysis, &session)?;
+                }
+                Ok(())
+            })();
+            match result {
+                Ok(()) => Ok(warnings),
+                Err(mut failure) => {
+                    failure.warnings = warnings;
+                    Err(failure)
+                }
             }
         });
+    let warnings = match &typecheck {
+        Ok(warnings) => warnings,
+        Err(failure) => &failure.warnings,
+    };
+    for warning in warnings
+        .iter()
+        .filter(|warning| warning.phase != DiagnosticPhase::Parse)
+    {
+        crate::diagnostics::render_module_warnings(
+            &warning.file_path,
+            &warning.source,
+            std::slice::from_ref(&warning.error),
+        );
+    }
     if let Some(cache) = retained {
         cache.settle(typecheck.is_ok());
     }
@@ -314,10 +328,10 @@ fn check_report_observed(
         editor_document::complete(captured, &session, &modules, failed)
     });
     let mut report = match typecheck {
-        Ok(checked) => DiagnosticReport {
+        Ok(warnings) => DiagnosticReport {
             schema_version: CHECK_REPORT_SCHEMA_VERSION,
             ok: true,
-            diagnostics: stable_diagnostics_from(&checked.warnings),
+            diagnostics: stable_diagnostics_from(&warnings),
             human_message: None,
             reproducible: true,
             bodies: CheckedBodies::default(),
@@ -330,48 +344,20 @@ fn check_report_observed(
     Ok(report)
 }
 
-/// Attribute a settled named function's input refusal to its source conversion expression.
-fn callable_clone_diagnostics<'a>(
-    unit: &UnitDescription,
-    module: &'a ParsedModule,
-    checker: &TypeChecker,
-) -> impl Iterator<Item = CliDiagnostic> + 'a {
-    checker
-        .check_callable_clone_requirements(
-            module,
-            &unit.package,
-            (unit.kind == UnitKind::Library).then_some(unit.package.as_str()),
-            unit.kind == UnitKind::Test,
-        )
-        .into_iter()
-        .map(|error| CliDiagnostic {
-            file_path: module.file_path.to_string_lossy().into_owned(),
-            source: module.source.clone(),
-            phase: diagnostics::DiagnosticPhase::Typecheck,
-            error,
-        })
-}
-
-/// Evaluate one ranked reader with the unit's real imported interfaces, Rust facts and source-level checker.
-/// The caller receives fresh local and final products only if every other top-level owner restored its prior work.
+/// Evaluate one ranked callable with the unit's live declarations and the settled summaries in its read envelope.
 pub fn ranked_reader(
     unit: &UnitDescription,
     rust: &RustFactsSetup,
     records: GraphBodyRecords,
     module: &str,
     identity: &str,
-) -> CliResult<Option<incan_frontend::checker_records::CheckedOwnerRecordFields>> {
-    use incan_frontend::checker_records::{CheckedOwnerRecordOutput, checked_record_outputs};
-    let name = identity
-        .split_once('|')
-        .and_then(|(qualified, _)| qualified.strip_prefix("function:"))
-        .and_then(|qualified| qualified.rsplit_once("::"))
-        .map(|(_, name)| name)
-        .ok_or_else(|| CliError::failure("ranked demand has no project function identity"))?;
+    summaries: std::collections::BTreeSet<String>,
+) -> CliResult<incan_frontend::checker_records::CheckedOwnerRecordFields> {
+    use incan_frontend::checker_records::{CheckedOwnerRecordOutput, checked_ranked_record_output};
     let source = unit.project_root.join(module);
     let mut selected = None;
     let mut statement_entries = 0;
-    let exact = records.for_ranked_owner(identity);
+    let exact = records.for_ranked_owner(identity, summaries);
     let report = check_report_observed(
         unit,
         rust,
@@ -379,11 +365,11 @@ pub fn ranked_reader(
         &mut |current, checker| {
             statement_entries += checker.check_work().body_local_checks;
             if current.file_path == source {
-                selected = Some(checked_record_outputs(
+                selected = Some(checked_ranked_record_output(
                     &current.ast,
                     checker,
                     &current.path_segments,
-                    Some(name),
+                    identity,
                 ));
             }
         },
@@ -391,9 +377,6 @@ pub fn ranked_reader(
         false,
     )?;
     let admission = exact.ranked_admission();
-    if matches!(admission, Some((0..=1, true, false))) {
-        return Ok(None);
-    }
     if !report.ok {
         return Err(CliError::failure(report.human_message.unwrap_or_else(|| {
             format!("ranked checker refused: {:?}", report.diagnostics)
@@ -404,22 +387,14 @@ pub fn ranked_reader(
             "ranked reader has invalid statement-entry evidence: {admission:?}, {statement_entries} physical body entries"
         )));
     }
-    let checked: Vec<_> = report
-        .bodies
-        .modules
-        .iter()
-        .flat_map(|entry| entry.checked.iter().map(move |name| (&entry.module, name)))
-        .collect();
-    if checked.len() != 1 || checked[0].0 != module || checked[0].1 != name {
-        return Err(CliError::failure(format!(
-            "ranked checker did not evaluate exactly its selected owner: {checked:?}"
-        )));
-    }
-    let outputs = selected
+    let mut outputs = selected
         .ok_or_else(|| CliError::failure("ranked checker did not visit the certified module"))?
         .map_err(CliError::failure)?;
-    match outputs.into_iter().next() {
-        Some(CheckedOwnerRecordOutput::Value(fields)) if fields.identity == identity => Ok(Some(fields)),
+    if outputs.len() != 1 {
+        return Err(CliError::failure("ranked checker did not select one exact callable"));
+    }
+    match outputs.pop() {
+        Some(CheckedOwnerRecordOutput::Value(fields)) if fields.identity == identity => Ok(fields),
         Some(CheckedOwnerRecordOutput::Fallback(refusal)) => Err(CliError::failure(format!(
             "ranked owner is a full-source fallback: {}",
             refusal.reason

@@ -229,6 +229,50 @@ impl SymbolTable {
         None
     }
 
+    /// Resolve a write to the real lexical declaration, whose storage type survives branch read refinements.
+    pub(crate) fn lookup_declared(&self, name: &str) -> Option<SymbolId> {
+        let active = self.lookup(name)?;
+        Some(self.refinement_origins.get(&active).copied().unwrap_or(active))
+    }
+
+    /// End active read refinements of the selected declaration after a write. Ancestor refinements of the same
+    /// binding must expire as well, since execution leaving an inner block can observe the replacement.
+    pub(crate) fn end_binding_refinements(&mut self, name: &str) {
+        let Some(declaration) = self
+            .lookup(name)
+            .and_then(|active| self.refinement_origins.get(&active))
+            .copied()
+        else {
+            return;
+        };
+        let mut scope = Some(self.current_scope);
+        while let Some(index) = scope {
+            let frame = &mut self.scopes[index];
+            if let Some(active) = frame.symbols.get_mut(name) {
+                if self.refinement_origins.get(active) != Some(&declaration) {
+                    break;
+                }
+                *active = declaration;
+            }
+            scope = frame.parent;
+        }
+    }
+
+    /// The original declaration hidden by an explicit local in this callable. Use the retained identity's scope
+    /// and span so a flow-sensitive refinement cannot turn an outer binding into a declaration in this callable.
+    pub(crate) fn explicit_local_shadow(&self, name: &str) -> Option<Span> {
+        let identity = self.identity_of(self.lookup(name)?)?;
+        let defining = identity.scope_discriminant?.0;
+        if !matches!(
+            identity.kind,
+            SemanticSourceTargetKind::Local | SemanticSourceTargetKind::Parameter
+        ) || self.read_crosses_callable_scope(defining)
+        {
+            return None;
+        }
+        Some(identity.declaration_span)
+    }
+
     /// Query the accepted module type binding of a resolved nominal type, independently of local value shadowing.
     ///
     /// Nominal declarations are module declarations, not statement-local declarations. A checked ResolvedType

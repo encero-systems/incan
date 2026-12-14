@@ -1,0 +1,14 @@
+# behavior: A match result keeps its selected noncopyable owned payload
+# expect-stdout:
+#   false
+
+from rust::std::sync import Mutex
+
+def main() -> None:
+    limit = 3
+    initial = limit
+    slot = Some(Mutex.new(initial))
+    selected = match slot:
+        Some(found) => found
+        None => Mutex.new(4)
+    println(selected.is_poisoned())

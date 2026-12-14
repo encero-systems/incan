@@ -134,7 +134,7 @@ def test_registry_retains_its_own_registration_snapshot() -> Result[None, str]:
         Some(value) =>
             assert value.kind == "Example.Item"
             assert value.property_groups[0].order == ["first"]
-            mut copy = value
+            mut copy = value.clone()
             copy.property_groups[0].order.append("third")
         None => return Err("registered item was lost")
     again = crumb_result(registry.registration("Example.Item", budget))?

@@ -1,0 +1,16 @@
+# behavior: Assigning a narrowed Option uses its declared type and ends the earlier read refinement (#4290)
+# expect-stdout:
+#   1
+#   1
+#   0
+
+def main() -> None:
+    """Replace both a missing and a present option while reading the new value inside each branch."""
+    mut anchors: Option[list[int]] = None
+    if anchors is None:
+        anchors = Some([1])
+        println(len(anchors.unwrap_or([])))
+    println(len(anchors.unwrap_or([])))
+    if anchors is not None:
+        anchors = None
+        println(len(anchors.unwrap_or([])))

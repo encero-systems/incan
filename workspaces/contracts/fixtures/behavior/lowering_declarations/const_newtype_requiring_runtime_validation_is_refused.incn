@@ -1,0 +1,10 @@
+# behavior: A const cannot call a newtype's runtime construction hook
+# expect-diagnostic: INCAN-T0142
+
+type Octet = newtype u8:
+    @staticmethod
+    def from_underlying(value: u8) -> Result[Self, ValidationError]:
+        """Reject the underlying value."""
+        return Err(ValidationError("rejected"))
+
+const ITEM: Octet = Octet(7)

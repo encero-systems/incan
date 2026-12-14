@@ -1,7 +1,7 @@
 """Lock exact vocabulary provider units and apply the build's explicit native-provider admission policy."""
 
 from rust::incan_loaf_names import artifact_stem
-from std.environ import get_or
+from request_environment import get_or
 from std.fs import Path
 from std.json import JsonValue
 from files import json_text
@@ -21,7 +21,7 @@ pub def admit_vocabulary(unit: UnitDescription) -> Result[UnitDescription, str]:
     2. Apply the host policy to those locked identities.
     3. Carry only admitted identities into the compiler's unit description.
     """
-    mut ready = unit
+    mut ready = unit.clone()
     ready.vocab_admissions = []
     ready.vocab_policy = get_or("INCAN_VOCAB_POLICY", "locked-dependencies")
     mut providers: list[JsonValue] = []
@@ -56,7 +56,7 @@ pub def admit_vocabulary(unit: UnitDescription) -> Result[UnitDescription, str]:
             None =>
                 if loaf.name not in ready.not_prepared_loaves:
                     ready.not_prepared_loaves.append(loaf.name)
-                mut project = loaf.dir
+                mut project = loaf.dir.clone()
                 if let Some(root) = loaf.source_root:
                     project = root
                 stop = missing_stop(loaf.name, project)

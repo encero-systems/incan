@@ -1,0 +1,20 @@
+# behavior: A match arm can use the fields of the union member selected by its pattern
+# expect-stdout:
+#   7
+#   2
+
+model Entry:
+    value: int
+
+def total(value: Entry | int) -> int:
+    """Read the selected member's field or return the scalar member."""
+    match value:
+        Entry(entry) =>
+            let original = entry.value
+            return original + 4
+        int(number) => return number
+
+def main() -> None:
+    """Read each member through its own pattern binding."""
+    println(total(Entry(value=3)))
+    println(total(2))

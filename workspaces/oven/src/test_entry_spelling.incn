@@ -14,7 +14,7 @@ pub def test_a_library_named_by_its_directory_is_keyed_as_by_its_entry() -> Resu
     sources are listed once and its identity is the one its plain spelling has; a refused identity is never stored.
     """
     scratch = scratch_directory()?
-    setup = fixture(scratch.path())?
+    mut setup = fixture(scratch.path())?
     write(setup.root.joinpath("src/lib.incn"), "pub from shapes import side\n")?
     write(setup.root.joinpath("src/shapes.incn"), "pub def side() -> int:\n    return 4\n")?
     plain = describe(setup.root.joinpath("src/lib.incn"), "debug", FeatureRequest())?

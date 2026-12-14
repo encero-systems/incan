@@ -13,7 +13,7 @@ from std.hash import HashError, file_digest
 from std.json import JsonError, JsonValue
 from pub::incan_platform.toolchain_location import selected_generation
 
-pub const TOOLCHAIN_NAME: str = "0.6.0-dev.14"
+pub const TOOLCHAIN_NAME: str = "0.6.0-dev.15"
 
 
 pub def io_result[T](result: Result[T, IoError]) -> Result[T, str]:

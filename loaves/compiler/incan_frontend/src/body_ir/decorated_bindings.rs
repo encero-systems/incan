@@ -8,7 +8,7 @@ use super::{
 use crate::typechecker::MethodDecoratorReceiverRole;
 use incan_lang::lang::decorators;
 
-/// Admit a checked, nongeneric nominal method chain whose receiver and ordinary inputs remain unchanged.
+/// Admit a checked, nongeneric nominal method chain whose passing signature has unchanged inputs.
 pub(super) fn supports_method(method: &ast::MethodDecl, owner: &str, type_info: &TypeCheckInfo) -> bool {
     let Some(binding) = type_info
         .declarations
@@ -22,8 +22,7 @@ pub(super) fn supports_method(method: &ast::MethodDecl, owner: &str, type_info: 
     else {
         return false;
     };
-    method.receiver.is_some()
-        && method.type_params.is_empty()
+    method.type_params.is_empty()
         && !method.is_async()
         && original.len() == replacement.len()
         && original

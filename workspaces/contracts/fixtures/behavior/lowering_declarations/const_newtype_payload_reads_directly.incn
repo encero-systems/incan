@@ -1,0 +1,10 @@
+# behavior: Reading a const newtype payload directly preserves the checked exact-width literal
+# expect-stdout:
+#   7
+
+type Octet = newtype u8
+const VALUE: Octet = Octet(7)
+
+def main() -> None:
+    """Read the constant's payload."""
+    println(int(VALUE.0))

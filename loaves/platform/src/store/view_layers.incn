@@ -1,0 +1,168 @@
+"""Layered views keep their writes and borrow their base from the same committed generation."""
+
+from rust::std::rc import Rc
+from crate.store import Snapshot, begin, commit, put, snapshot, switch
+from crate.store.codec import KIND_VALUE, Write
+from crate.store.failure_kind import StoreFailure
+from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure
+from crate.store.index import Entry, Location, entries, entries_for_keys, entries_with_prefixes, find, first_stored_key
+from crate.store.manifest import check_view_key
+from crate.store.path import StorePath as Path
+
+const LAYER_SEPARATOR: str = ":overlay:"
+const LAYER_REGISTRATION: str = "incan.store.layer/1"
+
+
+pub def layered_view(name: str, parent: str) -> Result[str, StoreError]:
+    """Encode the parent in a manifest-compatible key, reserving the colon that separates it from the view name."""
+    check_view_key(parent)?
+    check_view_key(name)?
+    if ":" in parent or ":" in name:
+        return Err(failure(StoreFailure.Format, name, "layered views need a plain parent and name"))
+    return Ok(f"{name}{LAYER_SEPARATOR}{parent}")
+
+
+pub def layer_name(view: str) -> str:
+    """The logical name of a layered view, or the unchanged name of an ordinary view."""
+    if LAYER_SEPARATOR in view:
+        return view.split(LAYER_SEPARATOR)[0]
+    return view
+
+
+pub def register_layer(root: Path, name: str) -> Result[None, StoreError]:
+    """Make an empty layer visible without copying or pinning a previous parent generation."""
+    selected = snapshot(root, name)?
+    if selected.index == "":
+        _ = commit(put(begin(selected), LAYER_REGISTRATION, name.encode("utf-8")))?
+    return Ok(None)
+
+
+pub def validate_layer_writes(view: Snapshot, writes: list[Rc[Write]]) -> Result[None, StoreError]:
+    """Only explicit registration can reopen a layer that collection has removed."""
+    if view.index != "" or LAYER_SEPARATOR not in view.view:
+        return Ok(None)
+    for entry in writes:
+        write = entry.as_ref()
+        if write.key == LAYER_REGISTRATION and write.kind == KIND_VALUE:
+            return Ok(None)
+    return Err(failure(StoreFailure.Conflict, view.view, "cannot publish to an unregistered layer"))
+
+
+pub def drop_views(root: Path, names: set[str]) -> Result[None, StoreError]:
+    """Unregister previously retired views, leaving earlier selections intact for their snapshot leases."""
+    if len(names) == 0:
+        return Ok(None)
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    writer = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    latest = snapshot(root)?
+    views = [entry for entry in latest.views.as_ref() if entry.view not in names]
+    if len(views) < len(latest.views.as_ref()):
+        _ = switch(root, latest, views, "retire-views")?
+    return Ok(None)
+
+
+pub def inherited_index(view: Snapshot) -> str:
+    """The base root in this snapshot. An unregistered or retired layer has no base."""
+    parent = layer_parent(view)
+    if parent == "":
+        return ""
+    for entry in view.views.as_ref():
+        if entry.view == parent:
+            return entry.root
+    return ""
+
+
+pub def layer_parent(view: Snapshot) -> str:
+    """Name the only parent a registered layer can borrow from."""
+    if view.index != "" and LAYER_SEPARATOR in view.view:
+        parts = view.view.split(LAYER_SEPARATOR)
+        if len(parts) == 2:
+            return parts[1]
+    return ""
+
+
+pub def revision(view: Snapshot) -> str:
+    """Identify both index roots that can affect a layered read."""
+    parent = inherited_index(view)
+    if parent == "":
+        return view.index
+    return f"{view.index}\t{parent}"
+
+
+pub def visible_location(view: Snapshot, key: str) -> Result[Option[Location], StoreError]:
+    """Select the local frame (including a tombstone), or look up the key in the base."""
+    local = find(view.root, view.index, key).map_err(index_failure)?
+    if local is not None:
+        return Ok(local)
+    parent = inherited_index(view)
+    if parent == "":
+        return Ok(None)
+    return find(view.root, parent, key).map_err(index_failure)
+
+
+pub def first_visible_key(view: Snapshot, lower: str) -> Result[Option[str], StoreError]:
+    """Seek the first stored key in either index, including tombstones."""
+    local = first_stored_key(view.root, view.index, lower).map_err(index_failure)?
+    parent = inherited_index(view)
+    if parent == "":
+        return Ok(local)
+    if let Some(base) = first_stored_key(view.root, parent, lower).map_err(index_failure)?:
+        if let Some(own) = local:
+            if own <= base:
+                return Ok(local)
+        return Ok(Some(base))
+    return Ok(local)
+
+
+pub def visible_entries(view: Snapshot) -> Result[list[Entry], StoreError]:
+    """List visible frames in key order for a complete inventory."""
+    local = entries(view.root, view.index).map_err(index_failure)?
+    parent = inherited_index(view)
+    if parent == "":
+        return Ok(local)
+    return Ok(overlay_entries(local, entries(view.root, parent).map_err(index_failure)?))
+
+
+pub def visible_prefix_entries(view: Snapshot, prefix: str) -> Result[list[Entry], StoreError]:
+    """Read only the pages that can hold the requested key range in either layer."""
+    return visible_entries_for_prefixes(view, [prefix])
+
+
+pub def visible_entries_for_prefixes(view: Snapshot, prefixes: list[str]) -> Result[list[Entry], StoreError]:
+    """Read the selected key ranges together, sharing the index walk within each layer."""
+    local = entries_with_prefixes(view.root, view.index, prefixes).map_err(index_failure)?
+    parent = inherited_index(view)
+    if parent == "":
+        return Ok(local)
+    return Ok(overlay_entries(local, entries_with_prefixes(view.root, parent, prefixes).map_err(index_failure)?))
+
+
+pub def visible_entries_for_keys(view: Snapshot, keys: list[str]) -> Result[list[Entry], StoreError]:
+    """Batch exact lookups, asking the base only for keys without a local frame."""
+    local = entries_for_keys(view.root, view.index, keys).map_err(index_failure)?
+    parent = inherited_index(view)
+    if parent == "":
+        return Ok(local)
+    found = set([entry.key for entry in local])
+    missing = [key for key in keys if key not in found]
+    return Ok(local + entries_for_keys(view.root, parent, missing).map_err(index_failure)?)
+
+
+def overlay_entries(local: list[Entry], base: list[Entry]) -> list[Entry]:
+    """Merge two ordered selections, with the local frame taking precedence for every equal key."""
+    mut merged: list[Entry] = []
+    mut local_at = 0
+    mut base_at = 0
+    while local_at < len(local) and base_at < len(base):
+        if local[local_at].key <= base[base_at].key:
+            if local[local_at].key == base[base_at].key:
+                base_at += 1
+            merged.append(local[local_at])
+            local_at += 1
+        else:
+            merged.append(base[base_at])
+            base_at += 1
+    merged.extend(local[local_at:])
+    merged.extend(base[base_at:])
+    return merged

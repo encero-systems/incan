@@ -1,0 +1,25 @@
+# behavior: Membership refuses an uncopyable probe when the element's authored equality takes its operand (#4160)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Membership cannot compare Reading
+#   __eq__ takes ownership of its operand
+#   println(has(Reading(values()), [Reading(values())]))
+
+type Reading = newtype Generator[int]:
+    def __eq__(self, other: Reading) -> bool:
+        return consume(other)
+
+def consume(value: Owned[Reading]) -> bool:
+    return true
+
+def values() -> Generator[int]:
+    yield 1
+
+def has[T](probe: T, stored: list[T]) -> bool:
+    return probe in stored
+
+def main() -> None:
+    println(Reading(values()) in [Reading(values())])
+    println(has(Reading(values()), [Reading(values())]))

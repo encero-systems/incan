@@ -87,7 +87,7 @@ fn selected_native_loaf_requires_producer_owned_static_storage() -> Result<(), B
             receiver_section: None,
         });
         fs::write(dir.join("producer.incnbody"), &surface.bytes)?;
-        fs::write(dir.join("producer.incnlib"), manifest.to_json_string()?)?;
+        manifest.write_checked_interface(&dir.join("producer.incnlib"))?;
         if native_storage {
             assert!(matches!(
                 resolve(&native_consumer)?.modules[0].static_declarations[0].initial,

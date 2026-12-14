@@ -39,10 +39,11 @@ def write(path: Path, text: str) -> Result[None, str]:
 
 def digest_of(prefix: str) -> str:
     """A 64-character identity that starts with `prefix`."""
-    mut text = prefix
-    while len(text) < 64:
-        text += "0"
-    return text
+    remaining = 64 - len(prefix)
+    if remaining <= 0:
+        return prefix
+    padding = "0000000000000000000000000000000000000000000000000000000000000000"
+    return prefix + padding[:remaining]
 
 
 def bake(store: Path, identity: str, content: str, reaches: list[str] = [], name: str = "") -> Result[None, str]:
@@ -50,9 +51,9 @@ def bake(store: Path, identity: str, content: str, reaches: list[str] = [], name
     held = claim(store, identity)?
     staged = staging(store, identity)?
     write(staged.joinpath("payload"), content)?
-    mut label = name
-    if label == "":
-        label = f"dep\t{identity}"
+    label = match name == "":
+        true => f"dep\t{identity}"
+        false => name
     _ = seal(store, identity, staged, "library", label, reaches, "test")?
     return Ok(None)
 
@@ -91,7 +92,7 @@ def baked(store: Path, identity: str) -> Result[bool, str]:
 
 def number(document: JsonValue, path: list[str]) -> int:
     """The integer at `path` in `document`, or -1 when it is absent."""
-    mut value = document
+    mut value = document.clone()
     for key in path:
         match value.get(key):
             None => return -1
@@ -103,7 +104,7 @@ def number(document: JsonValue, path: list[str]) -> int:
 
 def text(document: JsonValue, path: list[str]) -> str:
     """The string at `path` in `document`, or empty when it is absent."""
-    mut value = document
+    mut value = document.clone()
     for key in path:
         match value.get(key):
             None => return ""

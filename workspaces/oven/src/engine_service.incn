@@ -194,7 +194,7 @@ def greet_ready(
     """
     mut waiting: list[Greeting] = []
     for index in range(len(greetings)):
-        mut greeting = greetings[index]
+        mut greeting = greetings[index].clone()
         if now - greeting.accepted >= int(HANDSHAKE_SECONDS) * 1000:
             _ = greeting.channel.transport.close()
             continue
@@ -210,7 +210,7 @@ def greet_ready(
 
 pub def greet(initial: Channel, state: ServiceState, mut entropy: BorrowedMut[File]) -> Result[Client, Refusal]:
     """Authenticate OS credentials and Hello before assigning a fresh nonzero session id."""
-    mut channel = initial
+    mut channel = initial.clone()
     channel.transport.wait_at_most(HANDSHAKE_SECONDS)
     channel.transport.write_at_most(HANDSHAKE_SECONDS)
     first = channel.receive()?
@@ -280,7 +280,7 @@ class Coordinator:
         while true:
             # 1. An active compiler never holds the public control loop.
             self.tick()
-            now = self.now
+            now = self.now.clone()
             self.poll_listener(listener, greetings)?
             greetings = greet_ready(greetings, self.clients, self.state, entropy, now)
             self.poll_clients()
@@ -380,7 +380,7 @@ class Coordinator:
         for index in range(len(self.slots)):
             self.slots[index].retire(self.now + RETIRE_GRACE_MS)
         for index in range(len(self.slots)):
-            mut slot = self.slots[index]
+            mut slot = self.slots[index].clone()
             end = self.retire_slot(slot)
             self.settle_charge(slot, end)
             if let Some(active) = slot.active:
@@ -412,7 +412,7 @@ class Coordinator:
     def poll_clients(mut self) -> None:
         """One invalid connection loses only its own interests; other clients retain their requests."""
         for index in range(len(self.clients)):
-            mut client = self.clients[index]
+            mut client = self.clients[index].clone()
             if not client.closed and self.poll_client(client).is_err():
                 self.close_client(client)
             self.clients[index] = client
@@ -479,7 +479,7 @@ class Coordinator:
         """Admit one interest before capture and queue it under the authority that owns its graph records."""
         if len(client.pending) == 4 or client.channel.pending.held() > 4:
             return Err(Refusal(kind=RefusalKind.Busy, detail="client admission window is full"))
-        session = client.channel.session
+        session = client.channel.session.clone()
         token = f"{hexlify(session)}:{hexlify(request)}"
         self.state.accept(request, submit.requested_roots, token)?
         client.pending.append(Interest(request=request, token=token, work=submit.requested_roots))
@@ -562,7 +562,7 @@ class Coordinator:
                 sessions.add(active.work.session)
         admitted = take(self.waiting)
         for work in admitted:
-            mut queued = work
+            mut queued = work.clone()
             available = work.origin not in origins and work.submit.view not in views and work.session not in sessions
             # An older waiting request excludes later work under either of its authorities.
             origins.add(work.origin)
@@ -612,7 +612,7 @@ class Coordinator:
                 _ = self.resources.settle(work.token, ReservationEnd.Refused, self.now)
                 return Err(reason)
             Ok(index) =>
-                mut slot = self.slots[index]
+                mut slot = self.slots[index].clone()
                 slot.charge = Some(work.token)
                 result = slot.submit(work)
                 if result.is_ok():
@@ -652,7 +652,7 @@ class Coordinator:
             match self.slot_index(pending.lease.slot):
                 None => self.released(pending)
                 Some(index) =>
-                    mut slot = self.slots[index]
+                    mut slot = self.slots[index].clone()
                     if slot.active is not None or slot.releasing is not None:
                         self.releases.append(pending)
                     else:
@@ -665,7 +665,7 @@ class Coordinator:
     def poll_slots(mut self) -> None:
         """Relay complete frames from the private channels and retire any process whose channel failed."""
         for index in range(len(self.slots)):
-            mut slot = self.slots[index]
+            mut slot = self.slots[index].clone()
             match self.poll_slot(slot):
                 Err(reason) => self.lose_slot(slot, reason)
                 Ok(_) => pass
@@ -676,6 +676,9 @@ class Coordinator:
         """Process bounded replies without reading ahead of the original caller's available credits."""
         for _turn in range(8):
             if not slot.channel.transport.readable().map_err(transport)?:
+                # A descendant that inherited the command socket cannot keep an exited settlement's slot active.
+                if let Some(terminal) = slot.process.settle().map_err(transport)?:
+                    return Err(transport(f"engine settlement {slot.process.pid()} {terminal.describe()}"))
                 break
             if not self.state.stopping:
                 if let Some(active) = slot.active:
@@ -740,7 +743,7 @@ class Coordinator:
         if slot.environment_offset is not None:
             return Err(environment_order())
         if let Some(index) = self.client_index(active.work.session):
-            mut client = self.clients[index]
+            mut client = self.clients[index].clone()
             if active.work.token in [item.token for item in client.pending]:
                 reply = Message.EnvironmentRequest(grant)
                 if send(client.channel, active.work.request, reply).is_ok():
@@ -754,7 +757,7 @@ class Coordinator:
     def forward_environment(mut self, session: bytes, request: bytes, page: EnvironmentPage) -> Result[None, Refusal]:
         """Relay a granted page immediately; the coordinator never retains the invocation bytes."""
         for index in range(len(self.slots)):
-            mut slot = self.slots[index]
+            mut slot = self.slots[index].clone()
             if let Some(active) = slot.active:
                 if active.work.session == session and active.work.request == request:
                     if slot.environment_offset != Some(page.offset):
@@ -768,7 +771,7 @@ class Coordinator:
     def abandon_environment(mut self, session: bytes, request: bytes) -> None:
         """Wake a settlement that needs a page whose caller cancelled or disconnected."""
         for index in range(len(self.slots)):
-            mut slot = self.slots[index]
+            mut slot = self.slots[index].clone()
             if slot.environment_offset is None:
                 continue
             if let Some(active) = slot.active:
@@ -785,7 +788,7 @@ class Coordinator:
             if event.status == "RefusalConsole":
                 console = event.trace_handle
         if let Some(index) = self.client_index(active.work.session):
-            mut client = self.clients[index]
+            mut client = self.clients[index].clone()
             if active.work.token in [item.token for item in client.pending]:
                 if console != "":
                     client.refusal_consoles.append(RefusalConsole(sequence=client.channel.sent, prefix=console))
@@ -823,7 +826,7 @@ class Coordinator:
         if pending.admitted:
             _ = self.state.release(pending.lease.token)
         if let Some(index) = self.client_index(pending.session):
-            mut client = self.clients[index]
+            mut client = self.clients[index].clone()
             reply = Message.Event(Event(status="Released", trace_handle=pending.lease.token))
             if send(client.channel, pending.request, reply).is_err():
                 self.close_client(client)
@@ -881,7 +884,7 @@ class Coordinator:
 def normalized(submit: Submit) -> Result[tuple[Submit, str], str]:
     """Resolve aliases and use the package origin that the checked and lowering records share across requests."""
     source = Path(submit.requested_roots).resolve().map_err((error) => f"cannot {error.message()}")?
-    mut canonical = submit
+    mut canonical = submit.clone()
     canonical.requested_roots = source.0
     if let Some(root) = project_root_of(source):
         project = intake_result(read_project(root))?

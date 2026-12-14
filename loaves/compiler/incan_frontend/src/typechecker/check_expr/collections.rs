@@ -173,7 +173,7 @@ impl TypeChecker {
     }
 
     /// Return the element type of a `list[T]` type.
-    fn list_element_type(ty: &ResolvedType) -> Option<&ResolvedType> {
+    pub(super) fn list_element_type(ty: &ResolvedType) -> Option<&ResolvedType> {
         match ty {
             ResolvedType::Generic(name, args)
                 if collection_type_id(name.as_str()) == Some(CollectionTypeId::List) && args.len() == 1 =>
@@ -293,7 +293,11 @@ impl TypeChecker {
     /// Compatibility alone accepts `list[Unknown]` against `list[str]`, but retaining that hole loses the owned
     /// string representation downstream. The source witness prevents peer observations from refining unrelated
     /// unknown call results or nominal generic arguments. Existing concrete leaves are never widened here.
-    fn refine_empty_list_member(member: &mut ResolvedType, observed: &ResolvedType, seed: &Expr) {
+    pub(super) fn refine_empty_list_member(member: &mut ResolvedType, observed: &ResolvedType, seed: &Expr) {
+        if let Expr::Paren(inner) = seed {
+            Self::refine_empty_list_member(member, observed, &inner.node);
+            return;
+        }
         let Expr::List(entries) = seed else {
             return;
         };
@@ -392,37 +396,10 @@ impl TypeChecker {
         // literal's own span so Body IR sees the same concrete storage type as its enclosing list.
         for entry in elems {
             if let ListEntry::Element(value) = entry {
-                self.retain_empty_list_member_type(value, &elem_ty);
                 self.retain_literal_carrier_types(value, &elem_ty);
             }
         }
         Self::never_after_operands(&member_types).unwrap_or_else(|| list_ty(elem_ty))
-    }
-
-    /// Retain peer-proven list element types only for source list literals with compatible checked types.
-    /// Unknown call results and non-list expressions remain untouched; concrete leaves never change.
-    fn retain_empty_list_member_type(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) {
-        let Expr::List(entries) = &value.node else {
-            return;
-        };
-        let Some(mut checked) = self.type_info.expr_type(value.span).cloned() else {
-            return;
-        };
-        if !self.types_compatible(&checked, expected) {
-            return;
-        }
-        Self::refine_empty_list_member(&mut checked, expected, &value.node);
-        if self.type_info.expr_type(value.span) != Some(&checked) {
-            self.record_expr_type(value.span, checked.clone());
-        }
-        let Some(element) = Self::list_element_type(&checked).cloned() else {
-            return;
-        };
-        for entry in entries {
-            if let ListEntry::Element(child) = entry {
-                self.retain_empty_list_member_type(child, &element);
-            }
-        }
     }
 
     /// Type-check a tuple literal.

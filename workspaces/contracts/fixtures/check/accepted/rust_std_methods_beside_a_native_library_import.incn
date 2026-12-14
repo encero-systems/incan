@@ -1,0 +1,22 @@
+# behavior: a standalone check admits the Rust standard library methods a run admits when the file also imports a native library's Rust module
+# expect-accepted:
+
+"""Rust standard library methods keep their signatures beside a native library import."""
+
+from rust::std::collections import HashSet
+from rust::std::collections::hash_set import Iter as SetIter
+from rust::incan_std_primitives::iter import nonnegative_count
+from rust::incan_std_primitives::errors import raise_index_error
+
+
+def set_cursor[T with Clone](values: Borrowed[HashSet[T]], index: int) -> T:
+    """Copy an indexed native iterator item."""
+    mut iterator: SetIter[T] = values.iter()
+    match iterator.nth(nonnegative_count(index)):
+        Some(value) => return value.clone()
+        None => return raise_index_error("set cursor outside collection")
+
+
+def main() -> None:
+    """Read the only word of a set."""
+    println(set_cursor[str]({"word"}, 0))

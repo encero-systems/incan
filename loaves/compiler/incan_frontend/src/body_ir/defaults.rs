@@ -48,7 +48,7 @@ fn field_default_frame(
     for (slot, (name, ty)) in declaration.fields.iter().zip(&declaration.field_types).enumerate() {
         let field = slot.checked_sub(inherited).and_then(|own_slot| fields.get(own_slot));
         let field_span = field.map_or(span, |field| hir_span(field.span));
-        let local = builder.declare_new_local(name.clone(), ty.clone(), scope, field_span, &[]);
+        let local = builder.declare_new_local(name.clone(), ty.clone(), scope, field_span);
         builder.locals[local.index()].origin = bir::LocalOrigin::Parameter;
         params.push(bir::CallableParam {
             local,
@@ -231,7 +231,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let panic_facts_len = self.panic_facts.len();
         let next_local = self.next_local;
         let next_scope = self.next_scope;
-        let saved_remaining_reads = self.remaining_reads.clone();
         let saved_moved_out = self.moved_out.clone();
         let saved_materialized_range_locals = self.materialized_range_locals.clone();
         let saved_bindings = std::mem::take(&mut self.bindings);
@@ -286,7 +285,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             self.panic_facts.truncate(panic_facts_len);
             self.next_local = next_local;
             self.next_scope = next_scope;
-            self.remaining_reads = saved_remaining_reads;
             self.moved_out = saved_moved_out;
             self.materialized_range_locals = saved_materialized_range_locals;
             return bir::CallableParamDefault::Unsupported { span, description };

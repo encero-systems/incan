@@ -1,0 +1,39 @@
+# behavior: A comparison expression returns the value of its left operand's declared dunder (#1371)
+# expect-stdout:
+#   status == paid
+#   amount > 100.5
+#   status != pending
+#   true
+
+model Expression:
+    text: str
+
+
+model Column:
+    name: str
+
+    def __eq__(self, other: str) -> Expression:
+        return Expression(text=f"{self.name} == {other}")
+
+    def __gt__(self, other: float) -> Expression:
+        return Expression(text=f"{self.name} > {other}")
+
+    def __ne__(self, other: str) -> Expression:
+        return Expression(text=f"{self.name} != {other}")
+
+    def __lt__(self, other: str) -> bool:
+        return self.name < other
+
+
+def main() -> None:
+    """Read the fields returned by the comparison operators."""
+    status = Column(name="status")
+    amount = Column(name="amount")
+    paid: Expression = status == "paid"
+    large: Expression = amount > 100.5
+    ready: Expression = status != "pending"
+    earlier: bool = amount < "status"
+    println(paid.text)
+    println(large.text)
+    println(ready.text)
+    println(earlier)

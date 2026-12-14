@@ -1,4 +1,4 @@
-"""Store the compiler's opaque executable frame and scalar owner decisions under their exact graph authorities."""
+"""Store the compiler's opaque executable frame under its exact graph authority."""
 
 from std.hash import sha256
 from std.primitives.crumb.descriptions import Description
@@ -8,7 +8,6 @@ from pub::internal_models.graph_crumb_fields import KEY_TYPE, decode_graph_row, 
 from pub::internal_models.records import RecordKey
 
 const BODY_FRAME: bytes = b"bodfrm\x00"
-const ELIGIBILITY: bytes = b"eligib\x00"
 # Where each field of a decoded body frame sits: Crumb orders a record's fields by identity.
 const FRAME_DIGEST_FIELD: int = 0
 const FRAME_BYTES_FIELD: int = 1
@@ -50,35 +49,3 @@ pub def read_body_frame(key: RecordKey, profile: str, encoded: bytes) -> Result[
                 return Ok(frame)
         _ => pass
     return Err("executable owner frame differs from its digest")
-
-
-def eligibility_description() -> Description:
-    """Describe the selection key and optional reason to require full-source checking."""
-    return model_description(ELIGIBILITY, "incan.graph.checking-eligibility/1", [
-        ModelField(identity=b"key___", name="record_key", storage=KEY_TYPE),
-        ModelField(identity=b"reason", name="full_source_reason", storage="option<string>"),
-    ])
-
-
-pub def encode_eligibility(key: RecordKey, reason: Option[str]) -> Result[bytes, str]:
-    """An absent reason admits record checking. A supplied reason requires full-source checking."""
-    mut value = Value.NoneValue
-    if let Some(detail) = reason:
-        value = Value.Some([Value.Text(detail)])
-    return encode_graph_row(ELIGIBILITY, eligibility_description(), [
-        required_value(b"key___", key_value(key)), required_value(b"reason", value),
-    ])
-
-
-pub def read_eligibility(key: RecordKey, encoded: bytes) -> Result[Option[str], str]:
-    """Read the full-source reason, if any, after confirming the decision belongs to the selected owner."""
-    fields = decode_graph_row(encoded, ELIGIBILITY, eligibility_description(), 2)?
-    if read_key(fields[0].value.clone())? != key:
-        return Err("eligibility belongs to another owner")
-    match fields[1].value:
-        Value.NoneValue => return Ok(None)
-        Value.Some(values) =>
-            if len(values) == 1:
-                return Ok(Some(text(values[0])?))
-        _ => pass
-    return Err(f"invalid checking eligibility for {key.origin} {key.identity}")

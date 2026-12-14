@@ -1,7 +1,7 @@
-//! Installation authenticates the manifest-selected sidecar once. Its sealed records bind each selectable
-//! declaration to its authorization, requirements and exact bytes (#2481, #2946).
+//! A producer certifies each addressed executable declaration with its authorization, requirements and exact bytes.
 use std::collections::BTreeSet;
 
+use super::compiler_records::{CompilerRecord, RecordFamily};
 use super::executable_surface::own_public_identities;
 use super::{ExecutableRepresentationExport, LibraryManifest};
 use incan_semantics_core::executable_representation::{DeclarationCoverage, SurfaceReader, representation_version};
@@ -38,12 +38,12 @@ pub(crate) fn record_key(family: &str, member: &str) -> String {
     format!("{family}/00000000/{:x}", Sha256::digest(member.as_bytes()))
 }
 
-/// Project a verified sidecar as independent installed values. An ordinary package still uses the sidecar directly.
-pub fn export_ranges(
+/// Bind each checked range before publishing the library; store admission transfers the same values.
+pub(crate) fn prepare_ranges(
     manifest: &LibraryManifest,
     manifest_digest: &str,
     bytes: &[u8],
-) -> Result<Vec<(String, Vec<u8>)>, Box<dyn std::error::Error>> {
+) -> Result<Vec<CompilerRecord>, Box<dyn std::error::Error>> {
     let descriptor = manifest
         .contract_metadata
         .executable_representation
@@ -80,10 +80,12 @@ pub fn export_ranges(
         file_bytes: u64::try_from(bytes.len())?,
         payload_offset: u64::try_from(primary.len() - payload.len())?,
     };
-    let mut records = vec![(
-        record_key(HEAD, &manifest.name),
-        LibraryManifest::encode_compiler_record_value(&head)?,
-    )];
+    let mut records = vec![CompilerRecord {
+        family: RecordFamily::ExecutableRangeSet,
+        index: 0,
+        name: manifest.name.clone(),
+        value: crate::library_manifest::fact_value::encode(&head)?,
+    }];
     for (public, declarations) in [(true, &index.declarations), (false, &index.implementation)] {
         for (identity, coverage) in declarations {
             let fragment_digest = match coverage {
@@ -106,10 +108,12 @@ pub fn export_ranges(
                 coverage: coverage.clone(),
                 fragment_digest,
             };
-            records.push((
-                record_key(RANGE, &encode_incan_symbol_identity(identity)),
-                LibraryManifest::encode_compiler_record_value(&record)?,
-            ));
+            records.push(CompilerRecord {
+                family: RecordFamily::ExecutableRange,
+                index: 0,
+                name: encode_incan_symbol_identity(identity),
+                value: crate::library_manifest::fact_value::encode(&record)?,
+            });
         }
     }
     Ok(records)

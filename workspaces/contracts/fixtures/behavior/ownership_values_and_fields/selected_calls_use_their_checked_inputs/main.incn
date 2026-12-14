@@ -1,0 +1,19 @@
+# behavior: A selected imported generic and typed collection and text methods read their checked inputs (#3531).
+# expect-stdout:
+#   label:first
+
+from helpers import wrap
+
+
+def describe(label: str) -> str:
+    name = label
+    words = {"first": 1}
+    selected = ":".join(words.keys())
+    if not selected.startswith("first"):
+        return "missing"
+    value = wrap(selected).unwrap_or(label)
+    return f"{name}:{value}"
+
+
+def main() -> None:
+    println(describe("label"))

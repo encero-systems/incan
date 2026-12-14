@@ -1,5 +1,4 @@
-# behavior: `mut local = place` borrows the place: appending, compound assignment and whole assignment through the local change the list, scalar or object field it names, with or without a value-type annotation; an explicit clone and a shadowing declaration from a clone stay independent (RFC 129, #1846).
-# pending: a `mut` local declared from a place is still an independent copy (`INCAN-T0125` marks each one), so every line but the last prints the unchanged field.
+# behavior: A writable alias updates its original storage, including replacement with a function result computed from that alias (RFC 129, #1846, #3531).
 # expect-stdout:
 #   ["apple", "plum"]
 #   ["pear", "orange"]
@@ -8,6 +7,8 @@
 #   ["pear", "orange", "kiwi"]
 #   ["pear", "orange", "kiwi"]
 #   ["lime"] ["pear", "orange", "kiwi", "fig"]
+#   ready true
+#   ready true
 
 """RFC 129's cart, order and basket examples: a writable alias keeps naming the place it borrows."""
 
@@ -37,6 +38,33 @@ class Basket:
         cart = Cart(items=["pear"])
 
 
+model Request:
+    name: str
+    ready: bool
+
+
+def admitted(request: Request) -> Result[Request, str]:
+    """Keep an admitted request or return an admitted copy."""
+    if request.ready:
+        return Ok(request)
+    mut checking = request.clone()
+    checking.ready = true
+    return Ok(checking)
+
+
+def admitted_name(request: Request) -> str:
+    """Read the request name without consuming the request."""
+    return request.name.clone()
+
+
+def prepare(ready: bool) -> Result[str, str]:
+    """Replace the request through the alias and observe the original storage."""
+    mut original = Request(name="ready", ready=ready)
+    mut request = original
+    request = admitted(request)?
+    return Ok(f"{admitted_name(request)} {original.ready}")
+
+
 def shadowed(mut cart: Cart) -> list[str]:
     mut items = cart.items
     items.append("fig")
@@ -46,7 +74,7 @@ def shadowed(mut cart: Cart) -> list[str]:
     return items
 
 
-def main() -> None:
+def main() -> Result[None, str]:
     mut cart = Cart(items=["apple"])
     cart.add("plum")
     println(cart.items)
@@ -69,3 +97,6 @@ def main() -> None:
     println(cart.items)
     local = shadowed(cart)
     println(f"{local} {cart.items}")
+    println(prepare(false)?)
+    println(prepare(true)?)
+    return Ok(None)

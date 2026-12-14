@@ -56,7 +56,7 @@ pub def read_registries(
                     return Err(
                         f"{entry.source}: registry {entry.alias} conflicts with the root pinned by {previous.source}",
                     )
-                mut merged = previous
+                mut merged = previous.clone()
                 for url in entry.audit_urls:
                     if url not in merged.audit_urls:
                         merged.audit_urls.append(url)
@@ -151,7 +151,7 @@ def audit_url(base: str) -> Result[str, str]:
     authority = base[8:].split("/")[0]
     if authority == "" or "@" in authority or " " in base or "\n" in base or "\r" in base or "\t" in base:
         return Err("registry endpoints need an HTTPS authority and keep credentials outside the URL")
-    mut trimmed: str = base
+    mut trimmed: str = base.clone()
     while trimmed.endswith("/"):
         trimmed = trimmed[:len(trimmed) - 1]
     return Ok(trimmed + "/audit/v1.json")

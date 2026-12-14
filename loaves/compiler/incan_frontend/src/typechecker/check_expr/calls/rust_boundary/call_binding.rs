@@ -524,7 +524,8 @@ impl TypeChecker {
             );
         }
 
-        let ret = self.resolved_rust_call_type_from_sig(&effective_sig, path, span);
+        let result_sig = Self::rust_function_result_signature(sig, &effective_sig);
+        let ret = self.resolved_rust_call_type_from_sig(result_sig, path, span);
         let instantiated = self.instantiate_rust_signature_type(&ret, &inference_parameters, &callable_returns);
         // Inference reads a byte buffer as a list of u8 so it can bind element parameters. With nothing to infer, a
         // result whose only change would be that reading keeps its Incan bytes, as a field of the same type does.

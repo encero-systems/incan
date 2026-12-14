@@ -29,13 +29,22 @@ fn compiler_contributions_are_bound_to_the_exact_package_scope() -> Result<(), B
 /// includes Rust ABI details among the two global discovery facts.
 #[test]
 fn tagged_native_abi_identity_is_not_a_compiler_record_digest() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::library_manifest::LibraryManifest;
     use crate::library_manifest::capabilities::{CapabilityCatalog, CapabilityCatalogError};
+    use internal_models_native::library_metadata::{LibraryMetadata, encode_library_metadata};
     let name = "incan_stdlib_async";
-    let bytes = LibraryManifest::encode_compiler_record_value(&serde_json::json!({
-        "name": name, "vocabulary": false, "provider_operations": false,
-        "rust_abi_cache_digest": "sha256:7b6f5e6dc848f0d0d29ba0295714fa96eabd473ad4fd7814e65b75c2f00504d7"
-    }))?;
+    let bytes = encode_library_metadata(LibraryMetadata {
+        name: name.into(),
+        version: "0.1.0".into(),
+        incan_version: "0.6.0".into(),
+        manifest_format: 1,
+        manifest_digest: super::content_name(b"async manifest"),
+        vocabulary: false,
+        provider_operations: false,
+        native_unions: false,
+        rust_paths: BTreeSet::new(),
+        rust_abi_cache_declared: true,
+        rust_abi_cache_digest: Some("sha256:7b6f5e6dc848f0d0d29ba0295714fa96eabd473ad4fd7814e65b75c2f00504d7".into()),
+    })?;
     let mut catalog = CapabilityCatalog::default();
     assert!(matches!(
         catalog.insert("different_package", &bytes),

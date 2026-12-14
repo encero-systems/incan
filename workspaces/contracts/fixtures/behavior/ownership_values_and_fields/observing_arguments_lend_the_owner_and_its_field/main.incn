@@ -1,0 +1,11 @@
+# behavior: Observing arguments lend both an owner and its field without copying (#4162)
+# expect-stdout:
+#   false
+#   7
+
+from rust::std::sync import Mutex
+from behavior import inspect
+
+def main() -> None:
+    owner: tuple[Mutex[int], int] = (Mutex.new(4), 7)
+    inspect(owner.0, owner)

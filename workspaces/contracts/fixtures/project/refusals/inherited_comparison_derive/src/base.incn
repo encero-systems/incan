@@ -1,0 +1,14 @@
+pub class Ordering:
+    pub value: int
+
+    def __lt__(self, other: Self) -> bool:
+        return self.value < other.value
+
+    def __le__(self, other: Self) -> bool:
+        return self.value <= other.value
+
+    def __gt__(self, other: Self) -> bool:
+        return self.value > other.value
+
+    def __ge__(self, other: Self) -> bool:
+        return self.value >= other.value

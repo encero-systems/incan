@@ -1,0 +1,22 @@
+# behavior: List membership requires standard equality for the element type (#1371)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   declares `def __eq__(self, other: Self) -> Expression`, which cannot supply `PartialEq`
+#   Use a type that provides `PartialEq`
+
+model Expression:
+    text: str
+
+
+model Column:
+    name: str
+
+    def __eq__(self, other: Self) -> Expression:
+        return Expression(text=f"{self.name} == {other.name}")
+
+
+def main() -> None:
+    status = Column(name="status")
+    println(status in [Column(name="amount")])

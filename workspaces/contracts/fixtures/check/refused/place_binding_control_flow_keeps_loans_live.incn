@@ -1,0 +1,25 @@
+# behavior: a branch and a loop keep a writable borrow live when a later operation still uses the alias (RFC 129, #3531).
+# expect-diagnostic: INCAN-T0126
+
+def branch(change: bool) -> int:
+    """Refuse the owner replacement on the path that still reads its alias."""
+    mut owner = 1
+    mut alias = owner
+    if change:
+        owner = 2
+    return alias
+
+
+def loop_read(repeat: bool) -> int:
+    """Refuse a separate read across a loop back edge that writes through its alias."""
+    mut owner = 1
+    mut alias = owner
+    while repeat:
+        alias += 1
+        println(owner)
+    return alias
+
+
+def main() -> None:
+    println(branch(true))
+    println(loop_read(false))

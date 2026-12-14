@@ -34,9 +34,6 @@ pub struct PublicationSource<'a> {
     pub text: &'a str,
 }
 
-/// Zero is reserved for tagged trailers. Tag one belongs to linked layouts.
-const HEADER: &[u8] = &[0, 2];
-
 impl PublishedSource {
     /// Map an authored byte offset through the producer's line index.
     pub fn location(&self, offset: usize) -> Option<(usize, usize)> {
@@ -59,20 +56,9 @@ impl PublishedSource {
         }
     }
 
-    /// Encode the bounded index slice in its own trailer.
-    pub(super) fn append(&self, bytes: &mut Vec<u8>) -> Result<(), ExecutableRepresentationError> {
-        bytes.extend(HEADER);
-        bytes.extend(postcard::to_allocvec(self).map_err(|error| malformed(error.to_string()))?);
-        Ok(())
-    }
-
-    /// Read the optional trailer without touching any other fragment.
-    pub(super) fn read(bytes: &[u8]) -> Result<(Option<Self>, &[u8]), ExecutableRepresentationError> {
-        let Some(encoded) = bytes.strip_prefix(HEADER) else {
-            return Ok((None, bytes));
-        };
-        let (source, remainder): (Self, _) =
-            postcard::take_from_bytes(encoded).map_err(|error| malformed(error.to_string()))?;
+    /// Validate the stored positions only after their owning declaration has been admitted.
+    pub(super) fn validate(&self) -> Result<(), ExecutableRepresentationError> {
+        let source = self;
         if source.file.is_empty()
             || source.first_line == 0
             || source.first_line.checked_add(source.starts.len()).is_none()
@@ -82,7 +68,7 @@ impl PublishedSource {
         {
             return Err(malformed("invalid published body source coordinates"));
         }
-        Ok((Some(source), remainder))
+        Ok(())
     }
 }
 

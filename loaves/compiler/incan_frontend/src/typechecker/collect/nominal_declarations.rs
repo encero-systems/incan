@@ -355,6 +355,8 @@ impl TypeChecker {
                 traits: nt.traits.iter().map(|trait_ref| trait_ref.node.name.clone()).collect(),
                 trait_adoptions,
                 derives,
+                rust_builtin_derives: Vec::new(),
+                derive_list_complete: false,
                 method_aliases: HashMap::new(),
                 methods: HashMap::new(), // Empty for now
                 method_overloads: HashMap::new(),
@@ -375,10 +377,19 @@ impl TypeChecker {
         let method_aliases = collect_method_aliases(&nt.method_aliases, self, &mut methods, &mut method_overloads);
         self.collect_method_partials(&nt.name, &nt.method_partials, &mut methods, &mut method_overloads);
 
-        // Update the symbol with the collected methods
+        // Store the declaring module's derive evidence with the type used by importers.
+        let derive_facts = self.local_derive_facts.get(&nt.name);
+        let rust_builtin_derives = derive_facts
+            .into_iter()
+            .flat_map(|facts| &facts.rust_builtin_derives)
+            .map(|derive| incan_lang::lang::derives::as_str(*derive).to_owned())
+            .collect();
+        let derive_list_complete = derive_facts.is_some_and(|facts| !facts.has_unclassified_rust_derive);
         if let Some(sym) = self.symbols.get_mut(symbol_id)
             && let SymbolKind::Type(TypeInfo::Newtype(info)) = &mut sym.kind
         {
+            info.rust_builtin_derives = rust_builtin_derives;
+            info.derive_list_complete = derive_list_complete;
             info.methods = methods;
             info.method_aliases = method_aliases;
             info.method_overloads = method_overloads;

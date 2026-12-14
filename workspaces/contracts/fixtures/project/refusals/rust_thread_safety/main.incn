@@ -1,0 +1,57 @@
+# behavior: Thread safety rejects negative impls, failed bounds of explicit impls, non-Send type arguments, and non-Sync model storage (#4165, #4086)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Captured value 'guard'
+#   lacks retained `Send` evidence for this Rust callback
+#   Captured value 'queue'
+#   Captured value 'shared'
+#   Call to 'require_send' violates generic bound
+#   error[INCAN-T0141]: A static is shared by every thread.
+
+from rust::std::cell import Cell
+from rust::std::collections import VecDeque
+from rust::std::marker import Send
+from rust::std::rc import Rc
+from rust::std::sync import Arc, Mutex
+from rust::std::thread import spawn
+
+
+model Shared:
+    pub counter: Cell[int]
+
+
+static COUNTER: Option[Shared] = None
+static UNSHARED: Option[Cell[int]] = None
+static OWNERS: Option[Rc[int]] = None
+static QUEUE: Option[VecDeque[int]] = None
+static LOCKED: Option[Mutex[Cell[int]]] = None
+
+
+def require_send[T with Send](_value: T) -> None:
+    pass
+
+
+def captures_guard() -> None:
+    lock = Mutex.new(3)
+    guard = match lock.lock():
+        Ok(value) => value
+        Err(_) => return
+    spawn(() => str(guard))
+
+
+def captures_queue(queue: VecDeque[Rc[int]]) -> None:
+    spawn(() => queue.len())
+
+
+def calls_with_rc(value: Rc[int]) -> None:
+    require_send[Rc[int]](value)
+
+
+def captures_shared_cell(shared: Arc[Cell[int]]) -> None:
+    spawn(() => Arc.strong_count(shared))
+
+
+def main() -> None:
+    pass

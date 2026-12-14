@@ -1,0 +1,32 @@
+# behavior: A trait default can transfer the owned payload from a required method call (#3924).
+# expect-stdout:
+#   a
+#   done
+
+model Item:
+    name: str
+
+
+def keep(value: Owned[Item]) -> None:
+    println(value.name)
+
+
+trait Source:
+    def pull(self) -> Option[Item]
+
+    def drain(self) -> None:
+        match self.pull():
+            Some(item) => keep(item)
+            None => pass
+
+
+model Once with Source:
+    name: str
+
+    def pull(self) -> Option[Item]:
+        return Some(Item(name=self.name))
+
+
+def main() -> None:
+    Once(name="a").drain()
+    println("done")

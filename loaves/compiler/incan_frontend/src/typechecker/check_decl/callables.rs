@@ -12,6 +12,17 @@ use super::{
     validate_async_fixture_yield_shape,
 };
 
+/// Keep return sites only for declarations that can enter shared method-decorator planning. That plan requires
+/// written callable shapes, and a decorator factory must spell its returned callable.
+fn method_decorator_return_owner(function: &FunctionDecl, span: Span) -> Option<Span> {
+    (matches!(function.return_type.node, Type::Function(..))
+        || function
+            .params
+            .first()
+            .is_some_and(|parameter| matches!(parameter.node.ty.node, Type::Function(..))))
+    .then_some(span)
+}
+
 impl TypeChecker {
     /// Collect fixture names before function bodies are checked so dependency metadata is independent of declaration
     /// order.
@@ -224,6 +235,7 @@ impl TypeChecker {
             &func.params,
             self.signature_keeps_explicit_borrows(&func.params, &route.result, route.source),
             super::ownership_contracts::direct_function_boundary(func),
+            None,
         );
         let return_type = self.resolve_callable_return_annotation(&route.result, route.source.is_some());
         if let Some(source) = route.native_source {
@@ -244,7 +256,7 @@ impl TypeChecker {
             &resolved_param_types,
         );
         for (slot, (param, resolved_ty)) in func.params.iter().zip(resolved_param_types).enumerate() {
-            self.bind_checked_callable_parameter(param, resolved_ty, slot);
+            self.bind_checked_callable_parameter(param, resolved_ty, slot, None);
         }
 
         // ---- Yield and native-call contexts ----
@@ -284,7 +296,6 @@ impl TypeChecker {
                     visibility: func.visibility,
                     declaration_span: decl_span,
                 });
-        let previous_function = self.receiver_plan_inputs.current_function.replace(decl_span);
         PreparedFunctionCheck {
             callable: self.suspend_prepared_callable(
                 previous_annotation_owner,
@@ -293,7 +304,7 @@ impl TypeChecker {
                 yield_context,
                 true,
             ),
-            function: std::mem::replace(&mut self.receiver_plan_inputs.current_function, previous_function),
+            function: method_decorator_return_owner(func, decl_span),
             c_abi_raw_call_owner: std::mem::replace(
                 &mut self.current_c_abi_raw_call_owner,
                 previous_c_abi_raw_call_owner,
@@ -328,7 +339,7 @@ impl TypeChecker {
             &resolved_param_types,
         );
         for (slot, (param, resolved_ty)) in func.params.iter().zip(resolved_param_types).enumerate() {
-            self.bind_checked_callable_parameter(param, resolved_ty, slot);
+            self.bind_checked_callable_parameter(param, resolved_ty, slot, None);
         }
 
         // ---- Body context: recover the accepted return and native-call owners without declaration validation ----
@@ -345,7 +356,6 @@ impl TypeChecker {
                     visibility: func.visibility,
                     declaration_span: decl_span,
                 });
-        let previous_function = self.receiver_plan_inputs.current_function.replace(decl_span);
         PreparedFunctionCheck {
             callable: self.suspend_prepared_callable(
                 previous_annotation_owner,
@@ -354,7 +364,7 @@ impl TypeChecker {
                 YieldContext::Disallowed,
                 true,
             ),
-            function: std::mem::replace(&mut self.receiver_plan_inputs.current_function, previous_function),
+            function: method_decorator_return_owner(func, decl_span),
             c_abi_raw_call_owner: std::mem::replace(
                 &mut self.current_c_abi_raw_call_owner,
                 previous_c_abi_raw_call_owner,
@@ -414,10 +424,6 @@ impl TypeChecker {
         let local_index = if reused {
             None
         } else if !self.permits_ranked_body(record_program, span) {
-            self.errors.push(crate::diagnostics::CompileError::new(
-                format!("ranked checking cannot restore the undemanded owner '{}'", func.name),
-                span,
-            ));
             None
         } else {
             self.check_work.function_bodies += 1;
@@ -552,12 +558,8 @@ impl TypeChecker {
         let previous_spans = std::mem::take(&mut self.c_abi_span_bindings);
         let previous_consumed_spans = std::mem::take(&mut self.consumed_c_abi_span_bindings);
 
-        if matches!(self.current_yield_context, YieldContext::Disallowed) {
-            self.begin_inferred_parameter_fields();
-        }
         self.check_statement_block(body);
         self.finalize_comprehension_collection_sources();
-        self.settle_inferred_parameter_fields();
 
         self.consumed_iterator_bindings = previous_iterators;
         self.transferred_c_resource_bindings = previous_resources;
@@ -603,11 +605,13 @@ impl TypeChecker {
     /// Publish one execution-frame parameter after all declaration-owned defaults have checked. Explicit input
     /// obligations retain their declaration metadata while the body sees the underlying value. A `mut` binding
     /// cannot upgrade shared access; executable storage remains separately gated until lowering honors the mode.
+    /// Method bodies bind the receiver's type wherever the published parameter signature names `Self`.
     pub(super) fn bind_checked_callable_parameter(
         &mut self,
         param: &Spanned<Param>,
         resolved_ty: ResolvedType,
         slot: usize,
+        receiver: Option<&ResolvedType>,
     ) {
         let input = self
             .current_body_identity()
@@ -634,6 +638,10 @@ impl TypeChecker {
             self.note_native_borrow_body();
         }
         let value_type = input.map_or(resolved_ty, |contract| contract.underlying);
+        let value_type = match receiver {
+            Some(receiver) => Self::concretize_self_type_in_annotation(&value_type, receiver),
+            None => value_type,
+        };
         let ty = local_type_for_param(param.node.kind, value_type);
         self.validate_protected_builtin_binding(&param.node.name, param.span);
         if writable {
@@ -695,6 +703,7 @@ impl TypeChecker {
         params: &[Spanned<Param>],
         explicit_borrows: bool,
         defer_inputs: bool,
+        receiver: Option<&ResolvedType>,
     ) -> Vec<ResolvedType> {
         params
             .iter()
@@ -716,6 +725,10 @@ impl TypeChecker {
                 let value_ty = self
                     .explicit_ownership_value_type(&param_ty)
                     .unwrap_or_else(|| param_ty.clone());
+                let value_ty = match receiver {
+                    Some(receiver) => Self::concretize_self_type_in_annotation(&value_ty, receiver),
+                    None => value_ty,
+                };
                 self.check_work.callable_defaults += 1;
                 let default_ty = self.check_expr_with_expected(default, Some(&value_ty));
                 if !self.types_compatible(&default_ty, &value_ty)

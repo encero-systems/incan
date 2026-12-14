@@ -1,0 +1,11 @@
+# behavior: An empty dictionary takes its key and value types from indexed writes (#4151)
+# expect-stdout:
+#   42
+#   9
+
+def main() -> None:
+    mut ages = {}
+    ages["a"] = 41
+    ages["b"] = 9
+    println(ages["a"] + 1)
+    println(ages["b"])

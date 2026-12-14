@@ -7,8 +7,8 @@
 //! once, after the last append.
 
 use crate::body::{
-    BasicBlock, Callee, CalleeKind, Constant, FieldProjection, FrozenValue, Operand, OperandKind, Place, Projection,
-    Rvalue, RvalueKind, Statement, StatementKind, Terminator, TerminatorKind,
+    BasicBlock, Callee, CalleeKind, Constant, FrozenValue, Operand, OperandKind, Place, Projection, RvalueKind,
+    StatementKind, TerminatorKind,
 };
 use crate::nominal::{NominalKind, NominalRemap, folding_remap, remap_element, remap_leaf, remap_type, remap_types};
 use crate::plan::{
@@ -191,265 +191,195 @@ fn fold_function(function: &mut Function, remap: &mut NominalRemap) -> Result<()
         local.ty = remap_type(&local.ty, remap)?;
     }
     for block in &mut function.blocks {
-        *block = fold_block(block, remap)?;
+        fold_block(block, remap)?;
     }
     for loan in &mut function.generic_loans {
         loan.ty = remap_type(&loan.ty, remap)?;
     }
     if let Some(callee) = &mut function.future_callee {
-        *callee = fold_callee(callee, remap)?;
+        fold_callee(callee, remap)?;
     }
     Ok(())
 }
 
-/// Fold one block's statements and terminator.
-fn fold_block(block: &BasicBlock, remap: &mut NominalRemap) -> Result<BasicBlock, String> {
-    let mut statements = Vec::with_capacity(block.statements.len());
-    for statement in &block.statements {
-        match &statement.kind {
-            StatementKind::Assign(target, value) => statements.push(Statement {
-                kind: StatementKind::Assign(
-                    fold_place(target, remap)?,
-                    Rvalue {
-                        kind: fold_rvalue(&value.kind, remap)?,
-                        span: value.span.clone(),
-                    },
-                ),
-                span: statement.span.clone(),
-            }),
-            _ => statements.push(statement.clone()),
+/// Fold only from the assignment and terminator fields that can name a carrier.
+fn fold_block(block: &mut BasicBlock, remap: &mut NominalRemap) -> Result<(), String> {
+    for statement in &mut block.statements {
+        if let StatementKind::Assign(target, value) = &mut statement.kind {
+            fold_place(target, remap)?;
+            fold_rvalue(&mut value.kind, remap)?;
         }
     }
-    let terminator = Terminator {
-        kind: fold_terminator(&block.terminator.kind, remap)?,
-        span: block.terminator.span.clone(),
-    };
-    Ok(BasicBlock {
-        statements,
-        terminator,
-        cleanup: block.cleanup,
-        span: block.span.clone(),
-    })
+    fold_terminator(&mut block.terminator.kind, remap)
 }
 
-/// Fold the places, operands and callee a terminator holds.
-fn fold_terminator(kind: &TerminatorKind, remap: &mut NominalRemap) -> Result<TerminatorKind, String> {
-    Ok(match kind {
-        TerminatorKind::SwitchBool(condition, otherwise, then) => {
-            TerminatorKind::SwitchBool(fold_operand(condition, remap)?, *otherwise, *then)
+/// Fold the places, operands and callee a terminator holds while preserving control-flow edges.
+fn fold_terminator(kind: &mut TerminatorKind, remap: &mut NominalRemap) -> Result<(), String> {
+    match kind {
+        TerminatorKind::SwitchBool(condition, ..) => fold_operand(condition, remap)?,
+        TerminatorKind::Call(callee, arguments, destination, ..) => {
+            fold_callee(callee, remap)?;
+            fold_operands(arguments, remap)?;
+            fold_place(destination, remap)?;
         }
-        TerminatorKind::Call(callee, arguments, destination, target, unwind) => TerminatorKind::Call(
-            fold_callee(callee, remap)?,
-            fold_operands(arguments, remap)?,
-            fold_place(destination, remap)?,
-            *target,
-            unwind.clone(),
-        ),
-        TerminatorKind::Drop(dropped, target, unwind) => {
-            TerminatorKind::Drop(fold_place(dropped, remap)?, *target, unwind.clone())
+        TerminatorKind::Drop(dropped, ..) => fold_place(dropped, remap)?,
+        TerminatorKind::AssertOverflow(flag, _, left, right, ..) => {
+            fold_operand(flag, remap)?;
+            fold_operand(left, remap)?;
+            fold_operand(right, remap)?;
         }
-        TerminatorKind::AssertOverflow(flag, operation, left, right, target, unwind) => TerminatorKind::AssertOverflow(
-            fold_operand(flag, remap)?,
-            operation.clone(),
-            fold_operand(left, remap)?,
-            fold_operand(right, remap)?,
-            *target,
-            unwind.clone(),
-        ),
-        TerminatorKind::Await(future, output, resume, drop, unwind, cancel) => TerminatorKind::Await(
-            fold_place(future, remap)?,
-            fold_place(output, remap)?,
-            *resume,
-            *drop,
-            unwind.clone(),
-            cancel.clone(),
-        ),
-        _ => kind.clone(),
-    })
+        TerminatorKind::Await(future, output, ..) => {
+            fold_place(future, remap)?;
+            fold_place(output, remap)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Fold a callee's enum owner, type arguments, generator leaves, operand and foreign signature.
-fn fold_callee(callee: &Callee, remap: &mut NominalRemap) -> Result<Callee, String> {
-    let kind = match &callee.kind {
-        CalleeKind::CloneEnum(owner, name) => CalleeKind::CloneEnum(fold_enum_owner(*owner, remap)?, name.clone()),
-        CalleeKind::Instantiated(path, types) => CalleeKind::Instantiated(path.clone(), remap_types(types, remap)?),
-        CalleeKind::FutureMethod(path, types) => CalleeKind::FutureMethod(path.clone(), remap_types(types, remap)?),
-        CalleeKind::SpawnGenerator(name, leaf, depth) => {
-            CalleeKind::SpawnGenerator(name.clone(), remap_leaf(leaf, remap)?, *depth)
-        }
-        CalleeKind::YieldGenerator(leaf, depth) => CalleeKind::YieldGenerator(remap_leaf(leaf, remap)?, *depth),
-        CalleeKind::CollectGenerator(leaf, depth) => CalleeKind::CollectGenerator(remap_leaf(leaf, remap)?, *depth),
-        CalleeKind::Value(operand) => CalleeKind::Value(fold_operand(operand, remap)?),
-        CalleeKind::SharedCallableBody(types) => CalleeKind::SharedCallableBody(remap_types(types, remap)?),
-        CalleeKind::CallClosure(types) => CalleeKind::CallClosure(remap_types(types, remap)?),
-        CalleeKind::CallClosureOnce(types) => CalleeKind::CallClosureOnce(remap_types(types, remap)?),
-        CalleeKind::CallBorrowingClosure(types) => CalleeKind::CallBorrowingClosure(remap_types(types, remap)?),
-        CalleeKind::CallExclusiveClosure(types) => CalleeKind::CallExclusiveClosure(remap_types(types, remap)?),
-        CalleeKind::CloneClosure(types) => CalleeKind::CloneClosure(remap_types(types, remap)?),
-        CalleeKind::FormatValue(ty, debug) => CalleeKind::FormatValue(remap_type(ty, remap)?, *debug),
-        CalleeKind::InstallPanicHook(types) => CalleeKind::InstallPanicHook(remap_types(types, remap)?),
+fn fold_callee(callee: &mut Callee, remap: &mut NominalRemap) -> Result<(), String> {
+    match &mut callee.kind {
+        CalleeKind::CloneEnum(owner, _) => fold_enum_owner(owner, remap)?,
+        CalleeKind::Instantiated(_, types)
+        | CalleeKind::FutureMethod(_, types)
+        | CalleeKind::SharedCallableBody(types)
+        | CalleeKind::CallClosure(types)
+        | CalleeKind::CallClosureOnce(types)
+        | CalleeKind::CallBorrowingClosure(types)
+        | CalleeKind::CallExclusiveClosure(types)
+        | CalleeKind::CloneClosure(types)
+        | CalleeKind::InstallPanicHook(types) => *types = remap_types(types, remap)?,
+        CalleeKind::SpawnGenerator(_, leaf, _)
+        | CalleeKind::YieldGenerator(leaf, _)
+        | CalleeKind::CollectGenerator(leaf, _) => *leaf = remap_leaf(leaf, remap)?,
+        CalleeKind::Value(operand) => fold_operand(operand, remap)?,
+        CalleeKind::FormatValue(ty, _) => *ty = remap_type(ty, remap)?,
         CalleeKind::Foreign(foreign) => {
-            let mut kept = foreign.clone();
-            kept.parameters = remap_types(&foreign.parameters, remap)?;
-            kept.return_type = remap_type(&foreign.return_type, remap)?;
-            CalleeKind::Foreign(kept)
+            foreign.parameters = remap_types(&foreign.parameters, remap)?;
+            foreign.return_type = remap_type(&foreign.return_type, remap)?;
         }
-        _ => return Ok(callee.clone()),
-    };
-    Ok(Callee {
-        kind,
-        span: callee.span.clone(),
-    })
+        _ => {}
+    }
+    Ok(())
 }
 
-/// Fold an rvalue's enum owner, types, operands and places.
-fn fold_rvalue(kind: &RvalueKind, remap: &mut NominalRemap) -> Result<RvalueKind, String> {
-    Ok(match kind {
-        RvalueKind::Use(operand) => RvalueKind::Use(fold_operand(operand, remap)?),
-        RvalueKind::NativeAlias(operand, source, target) => RvalueKind::NativeAlias(
-            fold_operand(operand, remap)?,
-            remap_type(source, remap)?,
-            remap_type(target, remap)?,
-        ),
-        RvalueKind::FrozenText(operand) => RvalueKind::FrozenText(fold_operand(operand, remap)?),
-        RvalueKind::FrozenCollection(ty, values) => RvalueKind::FrozenCollection(
-            remap_type(ty, remap)?,
-            collect(values, |value| fold_frozen(value, remap))?,
-        ),
-        RvalueKind::Binary(operation, left, right) => RvalueKind::Binary(
-            operation.clone(),
-            fold_operand(left, remap)?,
-            fold_operand(right, remap)?,
-        ),
-        RvalueKind::Unary(operation, operand) => RvalueKind::Unary(operation.clone(), fold_operand(operand, remap)?),
-        RvalueKind::NumericCast(operand, source, target) => RvalueKind::NumericCast(
-            fold_operand(operand, remap)?,
-            remap_type(source, remap)?,
-            remap_type(target, remap)?,
-        ),
-        RvalueKind::IntToFloat(operand) => RvalueKind::IntToFloat(fold_operand(operand, remap)?),
-        RvalueKind::FloatToInt(operand) => RvalueKind::FloatToInt(fold_operand(operand, remap)?),
-        RvalueKind::BoolToInt(operand) => RvalueKind::BoolToInt(fold_operand(operand, remap)?),
-        RvalueKind::Array(operands) => RvalueKind::Array(fold_operands(operands, remap)?),
-        RvalueKind::Enum(owner, variant, operands) => RvalueKind::Enum(
-            fold_enum_owner(*owner, remap)?,
-            *variant,
-            fold_operands(operands, remap)?,
-        ),
-        RvalueKind::Discriminant(target) => RvalueKind::Discriminant(fold_place(target, remap)?),
-        RvalueKind::TagToInt(operand) => RvalueKind::TagToInt(fold_operand(operand, remap)?),
-        RvalueKind::Model(owner, operands) => RvalueKind::Model(*owner, fold_operands(operands, remap)?),
-        RvalueKind::Tuple(operands) => RvalueKind::Tuple(fold_operands(operands, remap)?),
-        RvalueKind::Range(operands) => RvalueKind::Range(fold_operands(operands, remap)?),
-        _ => return fold_reference_rvalue(kind, remap),
-    })
-}
-
-/// Fold the borrowing, callable and pointer rvalues.
-fn fold_reference_rvalue(kind: &RvalueKind, remap: &mut NominalRemap) -> Result<RvalueKind, String> {
-    Ok(match kind {
-        RvalueKind::Borrow(target) => RvalueKind::Borrow(fold_place(target, remap)?),
-        RvalueKind::MutBorrow(target) => RvalueKind::MutBorrow(fold_place(target, remap)?),
-        RvalueKind::UnsizeSlice(operand) => RvalueKind::UnsizeSlice(fold_operand(operand, remap)?),
-        RvalueKind::UnsizeTraitObject(operand, source, target) => RvalueKind::UnsizeTraitObject(
-            fold_operand(operand, remap)?,
-            remap_type(source, remap)?,
-            remap_type(target, remap)?,
-        ),
-        RvalueKind::FunctionItem(callee) => RvalueKind::FunctionItem(fold_callee(callee, remap)?),
-        RvalueKind::ReifyFunction(operand) => RvalueKind::ReifyFunction(fold_operand(operand, remap)?),
-        RvalueKind::FunctionAddress(operand) => RvalueKind::FunctionAddress(fold_operand(operand, remap)?),
-        RvalueKind::ClosureObject(target) => RvalueKind::ClosureObject(fold_place(target, remap)?),
-        RvalueKind::IsVariant(target, variant) => RvalueKind::IsVariant(fold_place(target, remap)?, *variant),
-        RvalueKind::RawAddressOf(target, mutable) => RvalueKind::RawAddressOf(fold_place(target, remap)?, *mutable),
+/// Fold the owned carrier positions in an rvalue without copying operands, spans or scalar payloads.
+fn fold_rvalue(kind: &mut RvalueKind, remap: &mut NominalRemap) -> Result<(), String> {
+    match kind {
+        RvalueKind::Use(operand)
+        | RvalueKind::FrozenText(operand)
+        | RvalueKind::Unary(_, operand)
+        | RvalueKind::IntToFloat(operand)
+        | RvalueKind::FloatToInt(operand)
+        | RvalueKind::BoolToInt(operand)
+        | RvalueKind::TagToInt(operand)
+        | RvalueKind::UnsizeSlice(operand)
+        | RvalueKind::ReifyFunction(operand)
+        | RvalueKind::FunctionAddress(operand)
+        | RvalueKind::PointerAddress(operand) => fold_operand(operand, remap)?,
+        RvalueKind::NativeAlias(operand, source, target)
+        | RvalueKind::NumericCast(operand, source, target)
+        | RvalueKind::UnsizeTraitObject(operand, source, target) => {
+            fold_operand(operand, remap)?;
+            *source = remap_type(source, remap)?;
+            *target = remap_type(target, remap)?;
+        }
+        RvalueKind::FrozenCollection(ty, values) => {
+            *ty = remap_type(ty, remap)?;
+            for value in values {
+                fold_frozen(value, remap)?;
+            }
+        }
+        RvalueKind::Binary(_, left, right) | RvalueKind::PointerOffset(left, right) => {
+            fold_operand(left, remap)?;
+            fold_operand(right, remap)?;
+        }
+        RvalueKind::Array(operands)
+        | RvalueKind::Model(_, operands)
+        | RvalueKind::Tuple(operands)
+        | RvalueKind::Range(operands) => fold_operands(operands, remap)?,
+        RvalueKind::Enum(owner, _, operands) => {
+            fold_enum_owner(owner, remap)?;
+            fold_operands(operands, remap)?;
+        }
+        RvalueKind::Discriminant(target)
+        | RvalueKind::Borrow(target)
+        | RvalueKind::MutBorrow(target)
+        | RvalueKind::ClosureObject(target)
+        | RvalueKind::IsVariant(target, _)
+        | RvalueKind::RawAddressOf(target, _) => fold_place(target, remap)?,
+        RvalueKind::FunctionItem(callee) => fold_callee(callee, remap)?,
         RvalueKind::PointerCast(operand, ty) => {
-            RvalueKind::PointerCast(fold_operand(operand, remap)?, remap_type(ty, remap)?)
+            fold_operand(operand, remap)?;
+            *ty = remap_type(ty, remap)?;
         }
-        RvalueKind::PointerOffset(pointer, offset) => {
-            RvalueKind::PointerOffset(fold_operand(pointer, remap)?, fold_operand(offset, remap)?)
+        RvalueKind::UnitFunction(_) | RvalueKind::FrozenBytes(_) => {}
+    }
+    Ok(())
+}
+
+/// Fold a static value's constants and nested collection types without copying byte literals.
+fn fold_frozen(value: &mut FrozenValue, remap: &mut NominalRemap) -> Result<(), String> {
+    match value {
+        FrozenValue::Scalar(constant) => fold_constant(constant, remap)?,
+        FrozenValue::Collection(ty, values) => {
+            *ty = remap_type(ty, remap)?;
+            for nested in values {
+                fold_frozen(nested, remap)?;
+            }
         }
-        RvalueKind::PointerAddress(operand) => RvalueKind::PointerAddress(fold_operand(operand, remap)?),
-        // The unit function name and frozen bytes name no type.
-        _ => kind.clone(),
-    })
+        FrozenValue::Bytes(_) => {}
+    }
+    Ok(())
 }
 
-/// Fold a static value's constants and nested collection types.
-fn fold_frozen(value: &FrozenValue, remap: &mut NominalRemap) -> Result<FrozenValue, String> {
-    Ok(match value {
-        FrozenValue::Scalar(constant) => FrozenValue::Scalar(fold_constant(constant, remap)?),
-        FrozenValue::Collection(ty, values) => FrozenValue::Collection(
-            remap_type(ty, remap)?,
-            collect(values, |nested| fold_frozen(nested, remap))?,
-        ),
-        FrozenValue::Bytes(_) => value.clone(),
-    })
+/// Fold an ordered operand list in its existing storage.
+fn fold_operands(operands: &mut [Operand], remap: &mut NominalRemap) -> Result<(), String> {
+    for operand in operands {
+        fold_operand(operand, remap)?;
+    }
+    Ok(())
 }
 
-/// Fold an ordered operand list.
-fn fold_operands(operands: &[Operand], remap: &mut NominalRemap) -> Result<Vec<Operand>, String> {
-    collect(operands, |operand| fold_operand(operand, remap))
+/// Fold an operand's place or constant type, leaving its source location in place.
+fn fold_operand(operand: &mut Operand, remap: &mut NominalRemap) -> Result<(), String> {
+    match &mut operand.kind {
+        OperandKind::Copy(target) | OperandKind::Move(target) => fold_place(target, remap),
+        OperandKind::Literal(constant) => fold_constant(constant, remap),
+    }
 }
 
-/// Fold an operand's place or constant type.
-fn fold_operand(operand: &Operand, remap: &mut NominalRemap) -> Result<Operand, String> {
-    let kind = match &operand.kind {
-        OperandKind::Copy(target) => OperandKind::Copy(fold_place(target, remap)?),
-        OperandKind::Move(target) => OperandKind::Move(fold_place(target, remap)?),
-        OperandKind::Literal(constant) => OperandKind::Literal(fold_constant(constant, remap)?),
-    };
-    Ok(Operand {
-        kind,
-        span: operand.span.clone(),
-    })
+/// Fold a typed constant's carrier while retaining the literal's original storage.
+fn fold_constant(constant: &mut Constant, remap: &mut NominalRemap) -> Result<(), String> {
+    match constant {
+        Constant::Numeric(_, ty) | Constant::RustItem(_, ty) => *ty = remap_type(ty, remap)?,
+        Constant::TypeToken(types) => *types = remap_types(types, remap)?,
+        _ => {}
+    }
+    Ok(())
 }
 
-/// Fold a typed constant's carrier.
-fn fold_constant(constant: &Constant, remap: &mut NominalRemap) -> Result<Constant, String> {
-    Ok(match constant {
-        Constant::Numeric(digits, ty) => Constant::Numeric(digits.clone(), remap_type(ty, remap)?),
-        Constant::RustItem(path, ty) => Constant::RustItem(path.clone(), remap_type(ty, remap)?),
-        Constant::TypeToken(types) => Constant::TypeToken(remap_types(types, remap)?),
-        _ => constant.clone(),
-    })
-}
-
-/// Fold the types a place's projection names.
-fn fold_place(target: &Place, remap: &mut NominalRemap) -> Result<Place, String> {
-    Ok(Place {
-        local: target.local,
-        projection: fold_projection(&target.projection, remap)?,
-        span: target.span.clone(),
-    })
-}
-
-/// Fold each typed projection step.
-fn fold_projection(projection: &Projection, remap: &mut NominalRemap) -> Result<Projection, String> {
-    Ok(match projection {
-        Projection::NumericValue(ty) => Projection::NumericValue(remap_type(ty, remap)?),
-        Projection::VariantField(variant, slot, ty) => {
-            Projection::VariantField(*variant, *slot, remap_type(ty, remap)?)
+/// Fold the types a place's projection names without rebuilding its field path.
+fn fold_place(target: &mut Place, remap: &mut NominalRemap) -> Result<(), String> {
+    match &mut target.projection {
+        Projection::NumericValue(ty)
+        | Projection::VariantField(_, _, ty)
+        | Projection::Field(_, ty)
+        | Projection::Deref(ty)
+        | Projection::DerefField(_, ty) => *ty = remap_type(ty, remap)?,
+        Projection::Fields(steps) | Projection::DerefFields(steps) => {
+            for step in steps {
+                step.ty = remap_type(&step.ty, remap)?;
+            }
         }
-        Projection::Field(slot, ty) => Projection::Field(*slot, remap_type(ty, remap)?),
-        Projection::Deref(ty) => Projection::Deref(remap_type(ty, remap)?),
-        Projection::DerefField(slot, ty) => Projection::DerefField(*slot, remap_type(ty, remap)?),
-        Projection::Fields(steps) => Projection::Fields(fold_steps(steps, remap)?),
-        Projection::DerefFields(steps) => Projection::DerefFields(fold_steps(steps, remap)?),
-        _ => projection.clone(),
-    })
+        _ => {}
+    }
+    Ok(())
 }
 
-/// Fold each step of a canonical field path.
-fn fold_steps(steps: &[FieldProjection], remap: &mut NominalRemap) -> Result<Vec<FieldProjection>, String> {
-    collect(steps, |step| {
-        Ok(FieldProjection {
-            ty: remap_type(&step.ty, remap)?,
-            ..step.clone()
-        })
-    })
-}
-
-/// Fold one enum owner position.
-fn fold_enum_owner(owner: i64, remap: &mut NominalRemap) -> Result<i64, String> {
-    Ok(remap.slot(NominalKind::Enum, owner, "")?.index)
+/// Fold one enum owner position using the same translation as types.
+fn fold_enum_owner(owner: &mut i64, remap: &mut NominalRemap) -> Result<(), String> {
+    *owner = remap.slot(NominalKind::Enum, *owner, "")?.index;
+    Ok(())
 }

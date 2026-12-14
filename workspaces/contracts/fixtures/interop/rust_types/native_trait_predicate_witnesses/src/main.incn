@@ -1,0 +1,31 @@
+# behavior: Native traits accept a closed binder and defer a generic binder at both call boundaries (#4177).
+# expect-stdout:
+#   17
+#   19
+#   19
+#   true
+#   true
+#   true
+
+from rust::std::marker import Copy as RustCopy
+from rust::trait_witnesses import Qualified, deferred, pointer, reference
+
+
+def bound_value[T with Qualified](value: Borrowed[T]) -> int:
+    """Apply the imported bound to a native trait call."""
+    return Qualified.qualify(value)
+
+
+def needs_copy[T with RustCopy](value: T) -> bool:
+    """Accept the compiler-provided Copy implementation on a native pointer."""
+    return true
+
+
+def main() -> None:
+    """Run closed and deferred native obligations."""
+    println(bound_value(17))
+    println(Qualified.qualify(deferred()))
+    println(bound_value(deferred()))
+    println(needs_copy(pointer()))
+    println(needs_copy(reference()))
+    println(needs_copy(() => 19))

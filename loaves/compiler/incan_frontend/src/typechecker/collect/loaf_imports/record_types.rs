@@ -9,9 +9,8 @@ use incan_lang::lang::{traits, types::builtin_type_name};
 
 use super::{ApiDeclaration, HashMap, PublicLibraryTypeIdentity, ResolvedType, SymbolKind, TypeChecker};
 use crate::api_metadata::ApiModel;
-use crate::library_manifest::declaration_records::{DeclarationFacet, qualified_name, restored_nominal_declaration};
 use crate::library_manifest::type_scope::DeclaredType;
-use crate::library_manifest::{CanonicalIdentityExport, TypeBoundExport, TypeRef};
+use crate::library_manifest::{CanonicalIdentityExport, TypeBoundExport, TypeRef, declaration_key};
 
 /// What a declaration spells beyond built-in types and its own type parameters.
 #[derive(Default)]
@@ -178,27 +177,9 @@ impl TypeChecker {
             return Some(());
         }
         let canonical = declared.identity.as_ref().and_then(CanonicalIdentityExport::hydrate)?;
-        let qualified = qualified_name(&declared.module, &declared.name);
-        let mut facts = Vec::with_capacity(3);
-        for facet in [
-            DeclarationFacet::Signature,
-            DeclarationFacet::Layout,
-            DeclarationFacet::Defaults,
-        ] {
-            facts.push(self.loaves.declaration_facts(library, facet, &qualified).ok()??);
-        }
-        let [signatures, layouts, defaults] = facts.as_slice() else {
-            return None;
-        };
-        let [signature] = signatures.as_slice() else {
-            return None;
-        };
-        if layouts.len() > 1 || defaults.len() > 1 {
-            return None;
-        }
-        let restored = restored_nominal_declaration(signature.clone(), layouts.first(), defaults.first());
-        let declaration: ApiDeclaration = serde_json::from_value(restored).ok()?;
-        let ApiDeclaration::Model(model) = &declaration else {
+        let declaration_key = declaration_key(&canonical, None)?;
+        let declaration = self.loaves.scoped_declaration(library, &declaration_key).ok()??;
+        let ApiDeclaration::Model(model) = declaration.as_ref() else {
             return None;
         };
         let spellings = RecordSpellings::of_model(model)?;

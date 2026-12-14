@@ -1,0 +1,11 @@
+"""Provider surface for the helper refusal."""
+
+pub const marker: int = 0
+
+pub def helper(value: int) -> int:
+    """Return an integer."""
+    return value
+
+pub def helper(value: str) -> str:
+    """Return text."""
+    return value

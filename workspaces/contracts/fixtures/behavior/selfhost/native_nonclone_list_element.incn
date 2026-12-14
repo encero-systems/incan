@@ -8,6 +8,7 @@ def retain[T](value: JoinHandle[T]) -> None:
     """Refuse copying a native thread handle from its existing binding."""
     mut values: list[JoinHandle[T]] = []
     values.append(value)
+    println(value.is_finished())
 
 
 def main() -> None:

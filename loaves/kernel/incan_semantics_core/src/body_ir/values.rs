@@ -90,7 +90,7 @@ impl NumericNewtypeConstant {
             && binding_matches
     }
 
-    /// Require a matching signed/unsigned kind and an in-range payload; other numeric families are absent.
+    /// Require a matching signed or unsigned kind and an in-range payload in its canonical source carrier.
     pub(super) fn numeric_type(&self) -> Option<IncanType> {
         use incan_lang::numeric_values::{IntegerBounds, integer_bounds};
         let kind = match &self.value {
@@ -114,7 +114,12 @@ impl NumericNewtypeConstant {
             }
             _ => return None,
         };
-        Some(IncanType::Primitive(crate::IncanPrimitiveType::Numeric(kind)))
+        let carrier = if kind == NumericTypeId::I64 {
+            crate::IncanPrimitiveType::Int
+        } else {
+            crate::IncanPrimitiveType::Numeric(kind)
+        };
+        Some(IncanType::Primitive(carrier))
     }
 }
 
@@ -337,21 +342,9 @@ pub enum Rvalue {
     /// `Rvalue` rather than being decomposed into a chain of `If` statements, which would re-derive the
     /// destructuring and dispatch a native `match` already provides.
     Match {
-        /// The value being matched. Always read as [`OwnershipFact::Borrow`]: more than one arm's pattern bindings
-        /// may read from the scrutinee across the arm list (only one arm actually runs at a time, but see
-        /// `BodyBuilder::lower_match` in `loaves/compiler/incan_frontend/src/body_ir.rs` for why this model's last-use
-        /// approximation does not attempt per-arm-exclusive dataflow), so treating this top-level read as an
-        /// unconditional move would risk being unsound for whichever arm ends up executing. Each pattern
-        /// binding computes its own, more precise ownership fact separately (see
-        /// [`Pattern::Var`]/[`PatternBinding`]) -- a *nested* (`Tuple`/`Struct`/`Enum`-projected) binding can
-        /// never disagree with this field, since a projected read is never a move (see
-        /// [`PatternBinding::fact`]'s own docs), but a *root-level* `Pattern::Var`/wildcard binding that
-        /// captures the scrutinee's whole value can legitimately select [`OwnershipFact::Move`]/
-        /// [`OwnershipFact::Clone`] for that one arm. This field's own `Borrow` and such a root binding's
-        /// `Move` are not reconciled against each other here -- a target backend that sees a root-level
-        /// `Move`/`Clone` binding in some arm must match the scrutinee by value (or clone it) rather
-        /// than by the reference this field's `Borrow` would otherwise suggest, the same kind of cross-fact
-        /// reconciliation v0 already leaves to later work elsewhere (see the module-level docs).
+        /// The value being matched. A [`OwnershipFact::Borrow`] observes the same subject across all arms. A
+        /// [`OwnershipFact::Clone`] retains an evaluated indexed value when a guard can change its backing storage.
+        /// Each [`PatternBinding`] separately says whether its arm lends or takes the selected payload.
         scrutinee: Operand,
         /// Every arm, in source order. The first arm whose pattern matches and whose guard (if any) is truthy runs.
         /// Incan's typechecker enforces match exhaustiveness ahead of lowering (`check_match_exhaustiveness` in

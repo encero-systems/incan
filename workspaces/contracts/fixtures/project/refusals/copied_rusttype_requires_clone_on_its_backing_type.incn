@@ -1,0 +1,35 @@
+# behavior: A native task handle cannot be cloned into a list that would leave its original usable (#3919).
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   List.append requires element type 'JoinHandle[int]' to be Clone
+#   List.append requires element type 'Job[int]' to be Clone
+#   'handle' is used again here
+
+from rust::std::thread import JoinHandle as ThreadHandle
+from std.async import spawn
+from std.async.task import JoinHandle
+
+
+async def work(value: int) -> int:
+    return value
+
+
+pub async def main() -> None:
+    mut handles: list[JoinHandle[int]] = []
+    handle = spawn(work(1))
+    handles.append(handle)
+    match await handle:
+        Ok(value) => println(value)
+        Err(_) => println("failed")
+    println(len(handles))
+
+
+type Job[T] = rusttype ThreadHandle[T]
+
+
+def keep(value: Job[int]) -> None:
+    mut jobs: list[Job[int]] = []
+    jobs.append(value)
+    jobs.append(value)

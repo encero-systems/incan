@@ -1,5 +1,7 @@
 use super::sha256_digest;
-use crate::library_manifest::LibraryManifest;
+use crate::library_manifest::{
+    LibraryManifest, LibraryRustAbi, NATIVE_RECORD_REVISION, RUST_ABI_SCHEMA_VERSION, VocabExports, fact_value,
+};
 use incan_semantics_core::record_identity::RecordPackageIdentity;
 
 /// Digest validation and producer namespace round trips share the canonical lowercase spelling.
@@ -24,10 +26,21 @@ fn digests_accept_only_the_lowercase_form_writers_emit() -> Result<(), Box<dyn s
     );
     assert!(sha256_digest("rust_abi.cache_digest", &lower, true).is_err());
     let mut manifest = LibraryManifest::new("example/catalog", "1.0.0");
-    let absent = manifest.to_json_string()?;
-    assert!(!absent.contains("record_package"));
+    let mut abi = LibraryRustAbi {
+        schema_version: RUST_ABI_SCHEMA_VERSION,
+        items: Vec::new(),
+        cache_digest: Some(format!("{NATIVE_RECORD_REVISION}{upper}")),
+        binding_paths: Default::default(),
+        declarations: Default::default(),
+    };
+    manifest.rust_abi = Some(abi.clone());
+    assert!(manifest.validate_contract().is_err());
+    abi.cache_digest = Some(format!("{NATIVE_RECORD_REVISION}{lower}"));
+    manifest.rust_abi = Some(abi);
+    manifest.validate_contract()?;
     assert!(
-        LibraryManifest::from_json_str(&absent)?
+        manifest
+            .round_trip_checked_interface()?
             .contract_metadata
             .record_package
             .is_none()
@@ -37,24 +50,24 @@ fn digests_accept_only_the_lowercase_form_writers_emit() -> Result<(), Box<dyn s
         scoped_name: "example/catalog".to_owned(),
     };
     manifest.contract_metadata.record_package = Some(package.clone());
-    let encoded = manifest.to_json_string()?;
     assert_eq!(
-        LibraryManifest::from_json_str(&encoded)?
+        manifest
+            .round_trip_checked_interface()?
             .contract_metadata
             .record_package,
         Some(package.clone())
     );
-    let retained = manifest.encode_retained()?;
-    assert_eq!(
-        LibraryManifest::decode_retained(&retained)?
-            .contract_metadata
-            .record_package,
-        Some(package)
-    );
-    assert!(LibraryManifest::from_json_str(&encoded.replace("sha256:3d7781", "sha256:3D7781")).is_err());
+    let mut invalid = manifest.clone();
+    invalid
+        .contract_metadata
+        .record_package
+        .as_mut()
+        .ok_or("missing record package")?
+        .registry_id = package.registry_id.to_ascii_uppercase();
+    assert!(invalid.validate_contract().is_err());
     manifest.name = "consumer/alias".to_owned();
     assert!(
-        manifest.to_json_string().is_err(),
+        manifest.validate_contract().is_err(),
         "consumer aliases cannot replace producer identity"
     );
     Ok(())
@@ -62,59 +75,54 @@ fn digests_accept_only_the_lowercase_form_writers_emit() -> Result<(), Box<dyn s
 
 /// Keep native bytes while requiring one authenticated, non-executable provenance for checked source metadata.
 #[test]
-fn vocabulary_provenance_preserves_legacy_bytes_and_validates_checked_sources() -> Result<(), Box<dyn std::error::Error>>
-{
-    let manifest = LibraryManifest::new("catalog", "1.0.0");
-    let mut document = serde_json::from_str::<serde_json::Value>(&manifest.to_json_string()?)?;
-    let native = concat!(
-        r#"{"metadata_version":1,"unit_identity":"native-registration","crate_path":"syntax/vocab.incn","#,
-        r#""package_name":"catalog","keyword_registrations":[],"dsl_surfaces":[],"provider_manifest":{"format_version":"V1","modules":[]},"desugarer_artifact":null}"#
-    );
-    document["vocab"] = serde_json::from_str(native)?;
-    let prior_native = LibraryManifest::encode_compiler_record_value(&document["vocab"])?;
-    let legacy = LibraryManifest::from_json_str(&document.to_string())?;
-    let legacy_vocab = legacy.vocab.as_ref().ok_or("legacy vocabulary disappeared")?;
-    assert_eq!(legacy_vocab.to_json_string()?, native);
-    assert_eq!(legacy_vocab.encode_compiler_record_value()?, prior_native);
+fn vocabulary_records_preserve_native_and_checked_provenance() -> Result<(), Box<dyn std::error::Error>> {
+    let mut document = serde_json::json!({
+        "metadata_version": 1,
+        "unit_identity": "native-registration",
+        "crate_path": "syntax/vocab.incn",
+        "package_name": "catalog",
+        "keyword_registrations": [],
+        "dsl_surfaces": [],
+        "provider_manifest": {"format_version": "V1", "modules": []},
+        "desugarer_artifact": null,
+    });
+    let prior_native = fact_value::encode(&document)?;
+    let native = VocabExports::decode_fact_value(&prior_native, "catalog")?;
+    assert_eq!(native.encode_fact_value()?, prior_native);
+
+    let decode = |value: &serde_json::Value| VocabExports::decode_fact_value(&fact_value::encode(value)?, "catalog");
 
     let original = document.clone();
-    document["vocab"]["desugarer_artifact"] = serde_json::json!({
+    document["desugarer_artifact"] = serde_json::json!({
         "unit_identity": "a".repeat(64), "artifact_kind": "NativeWorker",
         "abi_version": incan_vocab::VOCAB_SYNTAX_VERSION, "relative_path": "vocabulary/desugar",
         "sha256": "b".repeat(64),
     });
-    let worker = LibraryManifest::from_json_str(&document.to_string())?;
-    assert!(
-        worker
-            .vocab
-            .as_ref()
-            .and_then(|vocab| vocab.desugarer_artifact.as_ref())
-            .is_some(),
-        "native worker disappeared"
-    );
-    let artifact = document["vocab"]["desugarer_artifact"].clone();
+    let worker = decode(&document)?;
+    assert!(worker.desugarer_artifact.is_some(), "native worker disappeared");
+    let artifact = document["desugarer_artifact"].clone();
     document = original;
-    document["vocab"]
+    document
         .as_object_mut()
         .ok_or("expected vocabulary object")?
         .remove("unit_identity");
     let neither = document.clone();
-    document["vocab"]["checked_source"] = serde_json::json!({ "export_digest": "c".repeat(64) });
-    let checked = LibraryManifest::from_json_str(&document.to_string())?;
-    let roundtrip = serde_json::from_str::<serde_json::Value>(&checked.to_json_string()?)?;
-    assert_eq!(roundtrip["vocab"], document["vocab"]);
-    assert!(roundtrip["vocab"].get("unit_identity").is_none());
+    document["checked_source"] = serde_json::json!({ "export_digest": "c".repeat(64) });
+    let checked = decode(&document)?;
+    let roundtrip: serde_json::Value = fact_value::decode(&checked.encode_fact_value()?)?;
+    assert_eq!(roundtrip, document);
+    assert!(roundtrip.get("unit_identity").is_none());
 
     let mut both = document.clone();
-    both["vocab"]["unit_identity"] = serde_json::json!("native-registration");
+    both["unit_identity"] = serde_json::json!("native-registration");
     let mut with_worker = document.clone();
-    with_worker["vocab"]["desugarer_artifact"] = artifact;
+    with_worker["desugarer_artifact"] = artifact;
     let mut different_provider = document.clone();
-    different_provider["vocab"]["package_name"] = serde_json::json!("elsewhere");
+    different_provider["package_name"] = serde_json::json!("elsewhere");
     let mut noncanonical_path = document.clone();
-    noncanonical_path["vocab"]["crate_path"] = serde_json::json!("syntax//vocab.incn");
+    noncanonical_path["crate_path"] = serde_json::json!("syntax//vocab.incn");
     let mut wrong_digest = document;
-    wrong_digest["vocab"]["checked_source"]["export_digest"] = serde_json::json!("C".repeat(64));
+    wrong_digest["checked_source"]["export_digest"] = serde_json::json!("C".repeat(64));
     for (description, untrusted) in [
         ("neither provenance", neither),
         ("both provenances", both),
@@ -123,10 +131,7 @@ fn vocabulary_provenance_preserves_legacy_bytes_and_validates_checked_sources() 
         ("noncanonical entry", noncanonical_path),
         ("noncanonical export digest", wrong_digest),
     ] {
-        assert!(
-            LibraryManifest::from_json_str(&untrusted.to_string()).is_err(),
-            "admitted {description}"
-        );
+        assert!(decode(&untrusted).is_err(), "admitted {description}");
     }
     Ok(())
 }

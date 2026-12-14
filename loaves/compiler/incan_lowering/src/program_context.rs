@@ -13,6 +13,7 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType};
 use crate::body_index::{BodyIndex, empty_body_index};
 use crate::native_type_identity::{ConstructorIndex, extend_constructor_index};
 use crate::nominal_records::{DescribedNominals, RecordedLayouts};
+use crate::signature_lifetimes::NominalSignatures;
 
 /// One validated source body or SDK item rendering a retained nominal through a shared receiver.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,12 +26,16 @@ pub struct DisplayFunction {
 #[derive(Clone)]
 pub struct ProgramContext {
     pub body_indices: BodyIndex,
+    /// Signature slots computed while nominal method frames still retain their declaration binders.
+    pub(crate) nominal_signatures: Arc<NominalSignatures>,
     /// The request's existing authenticated checker names for closed member frame admission.
     pub member_owners: Arc<BTreeMap<CanonicalSymbolId, String>>,
     /// This immutable copy keeps the specialized module's order, so the checked index selects the same facts.
     pub display_functions: Arc<Vec<DisplayFunction>>,
     pub statics: Arc<Vec<StaticDeclaration>>,
     pub comparison_functions: Arc<Vec<Vec<String>>>,
+    /// Source enum positions whose native Plan layout retained a checked equality bridge.
+    pub enum_equality_bridges: Arc<BTreeSet<i64>>,
     pub union_types: Arc<BTreeSet<IncanType>>,
     /// Layouts are immutable after specialization; frames retain shared owners rather than copying checked tables.
     pub nominals: Arc<Vec<NominalDeclaration>>,
@@ -55,10 +60,12 @@ pub struct ProgramContext {
 pub fn synthetic_program_context(module: &BodyIrModule, constructors: Arc<ConstructorIndex>) -> ProgramContext {
     ProgramContext {
         body_indices: empty_body_index(),
+        nominal_signatures: Arc::default(),
         member_owners: Arc::default(),
         display_functions: Arc::new(Vec::new()),
         statics: Arc::new(module.static_declarations.clone()),
         comparison_functions: Arc::new(Vec::new()),
+        enum_equality_bridges: Arc::default(),
         union_types: Arc::new(BTreeSet::new()),
         nominals: Arc::new(module.nominal_declarations.clone()),
         constructors,

@@ -14,6 +14,8 @@ use std::collections::HashSet;
 const NAMESPACE_REFERENCE_PAGE: &str = "namespace-references.crumb";
 const NAMESPACE_HEADER_REFERENCE_PAGE: &str = "namespace-header-references.crumb";
 pub const NAMESPACE_IDENTITY_PROFILE: &str = "incan.editable-namespace-crumb/9";
+/// Record family for the namespace interface used by checking and lowering.
+pub const NAMESPACE_INTERFACE_FAMILY: &str = "namespace-checked-interface";
 const ROW: &[u8] = b"nsrefs\x00";
 
 /// An evaluated namespace in an immutable segment under the request's bakery anchor.
@@ -43,6 +45,11 @@ pub fn namespace_reference_filename() -> String {
 /// Name the inventory of namespace header frames in the compiler request directory.
 pub fn namespace_header_reference_filename() -> String {
     NAMESPACE_HEADER_REFERENCE_PAGE.to_owned()
+}
+
+/// Name the inventory of checked interface records selected with the namespace headers.
+pub fn namespace_interface_reference_filename() -> String {
+    "namespace-interface-references.crumb".to_owned()
 }
 
 /// A request's offered layout companions. An empty page still requests layout publication.
@@ -84,6 +91,18 @@ pub fn namespace_header_key(origin: &str, module: &str) -> RecordKey {
     }
 }
 
+/// Name the checked, positioned interface of an editable namespace.
+pub fn namespace_interface_key(origin: &str, module: &str) -> RecordKey {
+    RecordKey {
+        family: NAMESPACE_INTERFACE_FAMILY.into(),
+        identity_profile: NAMESPACE_IDENTITY_PROFILE.into(),
+        origin: origin.to_owned(),
+        identity: module.to_owned(),
+        facet: "checked".into(),
+        context: "positioned/1".into(),
+    }
+}
+
 /// Name one composite editable namespace under its logical source projection.
 pub fn namespace_key(origin: &str, module: &str) -> RecordKey {
     RecordKey {
@@ -112,6 +131,7 @@ fn validate(reference: &NamespaceReference) -> Result<(), String> {
     let key = encode_record_key(&reference.key)?;
     if (reference.key != namespace_key(origin, module)
         && reference.key != namespace_header_key(origin, module)
+        && reference.key != namespace_interface_key(origin, module)
         && reference.key != namespace_layout_key(origin, module))
         || !full_digest(&format!("sha256:{}", reference.segment))
         || !full_digest(&format!("sha256:{}", reference.value_digest))

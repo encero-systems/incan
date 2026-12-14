@@ -450,7 +450,7 @@ pub fn report_differs_only_by_initializers(
             return false;
         };
         rename_plan(&mut reference, names);
-        return want.entry == have.entry && reference == current;
+        return reference == current;
     }
     false
 }

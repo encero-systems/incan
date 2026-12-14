@@ -120,8 +120,7 @@ def verify_index(content: bytes, selected: ArchiveTarget, pins: list[MemberPin])
         return Err("indexed archive has an extra object")
     match archive.symbols().map_err((error) => error.to_string())?:
         None => return Err("static library has no symbol index")
-        Some(iterator) =>
-            mut symbols = iterator
+        Some(mut symbols) =>
             while true:
                 match symbols.next():
                     None => break

@@ -42,7 +42,7 @@ pub def prepare_link_invocation(
     for source in link.sources:
         if source.name not in reached:
             continue
-        mut physical = source_root
+        mut physical = source_root.clone()
         if source.kind == "out":
             physical = generated_link_path(prepared_out, source)?
         else:
@@ -118,7 +118,7 @@ def framed_arguments(
 
 def package_link_path(root: Path, source: LinkInput) -> Result[Path, str]:
     """Verify the immutable package archive's selected file or declared C-read tree member digest."""
-    mut path = root
+    mut path = root.clone()
     if source.path != ".":
         path = root.joinpath(source.path)
     if source.kind == "file":

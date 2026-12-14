@@ -31,12 +31,8 @@ fn callable_receiver_slot(shape: &ResolvedType) -> Option<&CallableParam> {
 /// The checker's inputs to receiver planning, gathered while bodies are checked.
 #[derive(Debug, Default)]
 pub(super) struct ReceiverPlanInputs {
-    /// Declaration span of the module-level function whose body is being checked; `None` inside methods and outside
-    /// bodies.
+    /// Declaration span of the current function when its signature can participate in receiver planning.
     pub(super) current_function: Option<crate::ast::Span>,
-    /// Every value a module-level function returns, keyed by the function's declaration span, so the plan learns which
-    /// functions a decorator returns in a method's place.
-    returned_values: HashMap<crate::ast::Span, Vec<ReturnedValue>>,
     /// Spans of `mut` markers on copied-scalar parameters already refused, so an annotation resolved twice reports
     /// once.
     pub(super) reported_marked_scalars: HashSet<crate::ast::Span>,
@@ -178,21 +174,16 @@ impl TypeChecker {
         while let Expr::Paren(inner) = &value.node {
             value = &**inner;
         }
-        let returned = match &value.node {
-            Expr::Ident(name) => ReturnedValue {
-                span: value.span,
-                name: Some(name.clone()),
-            },
-            _ => ReturnedValue {
-                span: returned.span,
-                name: None,
-            },
+        let (span, name) = match &value.node {
+            Expr::Ident(name) => (value.span, Some(name.clone())),
+            _ => (returned.span, None),
         };
-        self.receiver_plan_inputs
-            .returned_values
+        self.type_info
+            .references
+            .function_return_values
             .entry(function)
             .or_default()
-            .push(returned);
+            .insert(span, name);
     }
 
     /// Type-check one decorator on a method against the method's current callable shape.
@@ -411,7 +402,7 @@ impl TypeChecker {
                 _ => continue,
             };
             for method in methods {
-                if method.node.receiver == Some(Receiver::Mutable) {
+                if method.node.receiver != Some(Receiver::Immutable) {
                     continue;
                 }
                 let key = (owner.clone(), method.node.name.clone());
@@ -524,13 +515,19 @@ impl TypeChecker {
         }
     }
 
-    /// Return the values a module-level function's body returns, in source order.
+    /// Read checked return expressions in source order from the statement owner, including after checker replay.
     fn returned_values_of(&self, declaration_span: crate::ast::Span) -> Vec<ReturnedValue> {
-        self.receiver_plan_inputs
-            .returned_values
+        self.type_info
+            .references
+            .function_return_values
             .get(&declaration_span)
-            .cloned()
-            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .map(|(&span, name)| ReturnedValue {
+                span,
+                name: name.clone(),
+            })
+            .collect()
     }
 
     /// Plan what one decorator of a `self` method returns: the decorated callable passes through, a private function of

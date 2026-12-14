@@ -1,5 +1,6 @@
 //! Returned-view and native-result call relations and their evaluated source places.
 
+use super::super::retained_results::RetainedResult;
 use super::super::{
     Builder, Event, LoanId, LoanKind, OwnershipMode, Path, Place, Projection, Root, SourceSlot, Unavailable,
     ViewRelation, ViewSource, error_view_try,
@@ -10,6 +11,74 @@ use crate::typechecker::type_info::CheckedCallTarget;
 use incan_semantics_core::IncanInputAccess;
 
 impl Builder<'_> {
+    /// Select the checked generic source slot without evaluating the call or its inputs.
+    pub(in crate::typechecker::ownership_contracts::source) fn generic_result_slot(
+        &self,
+        expression: &Spanned<Expr>,
+    ) -> Option<SourceSlot> {
+        self.checker
+            .type_info
+            .retained_generic_result_source(builtins::view_call(expression).span)
+            .cloned()
+    }
+
+    /// Evaluate a result whose checked generic argument carries an existing input loan. The call's temporary
+    /// receiver or argument borrow ends with the invocation. Only the loans already stored in that input survive.
+    pub(in crate::typechecker::ownership_contracts::source) fn evaluate_generic_result(
+        &mut self,
+        expression: &Spanned<Expr>,
+        slot: SourceSlot,
+        incoming: Vec<usize>,
+    ) -> Result<RetainedResult, Unavailable> {
+        let call = builtins::view_call(expression);
+        let unavailable = || Unavailable {
+            span: call.span,
+            reason: "generic result input has no stored source dependency".into(),
+        };
+        let mut incoming = self.apply_result_invocation(call, incoming, "generic result needs a checked call")?;
+        let invocation = self.graph.invocations.get(&call.span).ok_or_else(unavailable)?;
+        let stored = match slot {
+            SourceSlot::Receiver if !invocation.receiver_dependencies.is_empty() => {
+                invocation.receiver_dependencies.as_slice()
+            }
+            SourceSlot::Receiver => invocation
+                .receiver
+                .and_then(|id| self.graph.loans.get(id.0))
+                .map(|loan| self.graph.stored_dependencies(&loan.source))
+                .ok_or_else(unavailable)?,
+            SourceSlot::Parameter(slot) => invocation
+                .arguments
+                .iter()
+                .find(|argument| argument.slot == slot)
+                .map(|argument| {
+                    if argument.dependencies.is_empty() {
+                        argument
+                            .source
+                            .as_ref()
+                            .map_or(&[] as &[LoanId], |place| self.graph.stored_dependencies(place))
+                    } else {
+                        argument.dependencies.as_slice()
+                    }
+                })
+                .ok_or_else(unavailable)?,
+        };
+        if stored.is_empty() {
+            return Err(unavailable());
+        }
+        let mut loans = Vec::with_capacity(stored.len());
+        for parent in stored.to_vec() {
+            let source = self.graph.loans.get(parent.0).ok_or_else(unavailable)?;
+            let path = Path {
+                place: source.source.clone(),
+                through: Some(parent),
+            };
+            let loan = self.call_loan(path, source.kind == LoanKind::Exclusive, source.writable, call.span);
+            incoming = self.event(incoming, Event::Borrow(loan), call.span);
+            loans.push(loan);
+        }
+        Ok(RetainedResult { incoming, loans })
+    }
+
     /// The place view an expression produces: a selected call returning a direct view, or `?` taking a carried view
     /// out of its `Result` or `Option` success payload. A call returning a carried view is itself a carrier value, not
     /// a place. `?` on a call whose error carries the view would pass that view on out of this body, and `?` in a body
@@ -105,7 +174,16 @@ impl Builder<'_> {
             span,
             reason: reason.into(),
         };
-        let contract = self.checker.type_info.selected_input_contract(call).map_err(refusal)?;
+        let contract = self.selected_call_contract(call).map_err(refusal)?;
+        if self.prospective && builtins::selects_mutable_option_payload(&self.checker.type_info, span) {
+            return Ok(Some(ViewRelation {
+                exclusive: true,
+                slot: SourceSlot::Receiver,
+                fields: Vec::new(),
+                component: Vec::new(),
+                carried: Some(0),
+            }));
+        }
         Ok(crate::ownership_metadata::returned_view(contract)
             .map_err(refusal)?
             .map(|view| ViewRelation {
@@ -136,7 +214,7 @@ impl Builder<'_> {
             span,
             reason: reason.into(),
         };
-        let contract = self.checker.type_info.selected_input_contract(call).map_err(refusal)?;
+        let contract = self.selected_call_contract(call).map_err(refusal)?;
         let Some((_, source)) = crate::ownership_metadata::owned_result_source(contract).map_err(refusal)? else {
             return Ok(None);
         };
@@ -196,6 +274,33 @@ impl Builder<'_> {
         relation: &native::NativeResultDependencies,
         incoming: Vec<usize>,
     ) -> Result<(Vec<usize>, Vec<LoanId>), Unavailable> {
+        self.evaluate_native_result_loans(expression, relation, incoming, false)
+    }
+
+    /// Keep a direct native result loan while its value is used as another input in the same statement.
+    pub(super) fn evaluate_native_input(
+        &mut self,
+        expression: &Spanned<Expr>,
+        relation: &native::NativeResultDependencies,
+        incoming: Vec<usize>,
+    ) -> Result<(Vec<usize>, Vec<LoanId>), Unavailable> {
+        self.evaluate_native_result_loans(
+            expression,
+            relation,
+            incoming,
+            self.prospective && relation.holds_direct_loan(),
+        )
+    }
+
+    /// Retain the checked native source loans. Only an enclosing input evaluation can keep a direct call
+    /// temporary live. A binding or returned value requires storage that survives that evaluation.
+    fn evaluate_native_result_loans(
+        &mut self,
+        expression: &Spanned<Expr>,
+        relation: &native::NativeResultDependencies,
+        incoming: Vec<usize>,
+        temporary_inputs: bool,
+    ) -> Result<(Vec<usize>, Vec<LoanId>), Unavailable> {
         let expression = builtins::view_call(expression);
         let span = expression.span;
         let incoming =
@@ -217,14 +322,18 @@ impl Builder<'_> {
                     .arguments
                     .iter()
                     .find(|argument| argument.slot == *slot)
-                    .and_then(|argument| argument.loan)
                     .into_iter()
+                    .flat_map(|argument| argument.loan.into_iter().chain(argument.dependencies.iter().copied()))
                     .collect(),
             };
             if invocation_loans.is_empty() {
+                let input = match source {
+                    SourceSlot::Receiver => "its receiver".to_string(),
+                    SourceSlot::Parameter(slot) => format!("argument {}", slot + 1),
+                };
                 return Err(Unavailable {
                     span,
-                    reason: "native borrowed result source is not an admitted borrowed input".into(),
+                    reason: format!("native call `{}` has no checked loan for {input}", relation.call),
                 });
             }
             for invocation_loan in invocation_loans {
@@ -232,7 +341,7 @@ impl Builder<'_> {
                     span,
                     reason: "native borrowed result source is not an admitted borrowed input".into(),
                 })?;
-                if !matches!(base.source.root, Root::Binding(_)) {
+                if matches!(base.source.root, Root::Temporary { .. }) && !temporary_inputs {
                     return Err(Unavailable {
                         span,
                         reason: format!("native call `{}` returns a borrow of temporary storage", relation.call),
@@ -268,7 +377,9 @@ impl Builder<'_> {
         let aggregate = !relation.component.is_empty();
         match &expression.node {
             // `?` continues on the carried view's place; its error path leaves the body carrying no loan.
-            Expr::Paren(inner) | Expr::Try(inner) => return self.evaluate_view_call(inner, relation, incoming),
+            Expr::Paren(inner) | Expr::Try(inner) => {
+                return self.evaluate_view_call(inner, relation, incoming);
+            }
             Expr::Surface(surface) if builtins::awaited(surface).is_some() => {
                 let awaited = builtins::awaited(surface).ok_or(Unavailable {
                     span,

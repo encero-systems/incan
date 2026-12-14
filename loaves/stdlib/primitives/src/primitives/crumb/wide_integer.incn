@@ -23,7 +23,7 @@ pub model WideInteger:
     @staticmethod
     pub def from_unsigned(value: u128) -> Self:
         """Widen one native unsigned value without decimal formatting."""
-        mut remaining = value
+        mut remaining = value.clone()
         mut octets: list[u8] = []
         while remaining > 0u128:
             octets.append((remaining % 256u128).wrapping_resize[u8]())
@@ -143,7 +143,7 @@ pub model WideInteger:
         """Multiply by ten to a nonnegative power for exact decimal comparison."""
         if power < 0:
             return Err(CrumbError.invalid_input("negative decimal scale power"))
-        mut magnitude = self.magnitude
+        mut magnitude = self.magnitude.clone()
         for _ in range(power):
             magnitude = multiply_small(magnitude, 10, budget)?
         return Ok(WideInteger._normalized(self.negative, magnitude))

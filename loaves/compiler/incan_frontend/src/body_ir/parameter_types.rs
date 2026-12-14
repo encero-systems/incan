@@ -510,22 +510,28 @@ impl BodyBuilder<'_, '_> {
 
     /// Retain an owned value read from a field at a return or by-value argument boundary.
     ///
-    /// A field projection cannot move from its owner, which is often borrowed. A value position clones an open
-    /// parameter field or a checked Clone nominal field, including an enum field. Formatting and mutable argument
-    /// boundaries retain their distinct borrow facts.
+    /// A value boundary can copy an open parameter field or a checked cloneable field. A field that can leave its
+    /// owning local model is also a candidate for transfer at last use. Borrowing boundaries keep their own facts.
     pub(super) fn owned_parameter_operand(
-        &self,
+        &mut self,
         expr: &ast::Spanned<ast::Expr>,
         operand: bir::Operand,
     ) -> bir::Operand {
         let ty = self.resolve_ty(expr.span);
         match operand {
             bir::Operand::Place(mut read)
-                if read.fact == bir::OwnershipFact::Borrow
-                    && !read.place.projection.is_empty()
-                    && (matches!(ty, IncanType::TypeVar(_)) || self.clones_nominal_field_read(&read.place, &ty)) =>
+                if read.fact == bir::OwnershipFact::Borrow && !read.place.projection.is_empty() =>
             {
-                read.fact = bir::OwnershipFact::Clone;
+                let can_transfer = self.field_may_leave_owner(&read.place, &ty);
+                if can_transfer {
+                    self.record_field_transfer_candidate(&read.place);
+                }
+                if can_transfer
+                    || matches!(ty, IncanType::TypeVar(_))
+                    || self.clones_nominal_field_read(&read.place, &ty)
+                {
+                    read.fact = bir::OwnershipFact::Clone;
+                }
                 bir::Operand::Place(read)
             }
             operand => operand,

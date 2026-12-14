@@ -1,0 +1,12 @@
+# behavior: Parentheses preserve constant evaluation and the destination type
+# expect-stdout:
+#   3
+#   true
+
+const VALUE = (1 + 2)
+const EMPTY: Option[int] = (None)
+
+def main() -> None:
+    """Read the two parenthesized constants."""
+    println(VALUE)
+    println(EMPTY is None)

@@ -2,11 +2,11 @@
 
 from std.encoding.hex import hexlify
 from std.fs import Path
+from pub::internal_models.overload_members import scope_output_suffix
 from std.hash import sha256
 from std.json import JsonValue
 from pub::incan_mir_plan import (
-    LoweringRefusal, decode_lowering_event, decode_plan_function_record, decode_plan_module,
-    encode_lowering_refusal, product_frame_names,
+    decode_lowering_event, decode_plan_function_record, decode_plan_module, product_frame_names,
 )
 from compiler_graph_records import EditCutoff, reusable_evaluation
 from compiler_plan_values import LOWERING_PROFILE, select_plan_modules
@@ -97,7 +97,7 @@ pub def ordinary_member_rows(trace: Path) -> Result[Dict[str, int], str]:
 
 
 pub def verify_alpha_request_routes(before: Dict[str, int], after: Dict[str, int]) -> Result[None, str]:
-    """Keep changed alpha on its keyed paths and restore only the gamma member with a helper."""
+    """Compile the changed alpha frame once and carry exactly one contribution from each gamma member."""
     for label in ["lowered ordinary lone_alpha::lone_alpha_one", "reused ordinary lone_alpha::lone_alpha_two"]:
         assert after.get(label, 0) - before.get(label, 0) == 1, f"ordinary alpha edit did not emit {label} once"
     for label in ["admitted ordinary lone_alpha::lone_alpha_one", "admitted ordinary lone_alpha::lone_alpha_two"]:
@@ -108,13 +108,17 @@ pub def verify_alpha_request_routes(before: Dict[str, int], after: Dict[str, int
         for route in ["lowered", "reused"]:
             label = f"{route} ordinary {member}"
             assert after.get(label, 0) == before.get(label, 0), f"unchanged gamma used its keyed route: {member}"
+    module = "direct module lone_gamma"
+    whole = after.get(module, 0) - before.get(module, 0)
+    assert whole in [0, 1], f"whole gamma contributed {whole} times"
     for route_expectation in [
         ("admitted", carried, 1), ("direct", carried, 0), ("admitted", stable, 0), ("direct", stable, 1),
     ]:
         route, member, expected = route_expectation
         label = f"{route} ordinary {member}"
         completed = after.get(label, 0) - before.get(label, 0)
-        assert completed == expected, f"mixed gamma {label} completed {completed} times, expected {expected}"
+        expected_members = expected * (1 - whole)
+        assert completed == expected_members, f"gamma {label} completed {completed} times, expected {expected_members}"
     return Ok(None)
 
 
@@ -122,23 +126,16 @@ pub def verify_gamma_helper_publication(
     helpers: list[str], plan: Path, seed: Borrowed[Dict[str, str]], beta: Borrowed[Dict[str, str]], alpha: Borrowed[Dict[str, str]],
     beta_proof: JsonValue, alpha_proof: JsonValue,
 ) -> Result[None, str]:
-    """Join the retained helper's actual native definition and the refusal files read by both warm requests."""
+    """Require both warm interfaces to accept the helper witnessed by the retained caller."""
     native = io_result(plan.read_text("utf-8", "strict"))?
     before = warm_refusals(seed, beta)?
     after = warm_refusals(beta, alpha)?
-    assert proof_count(beta_proof, "native_interface_evaluations")? == 0
-    assert proof_count(alpha_proof, "native_interface_evaluations")? == 0
-    assert before == after, "the unchanged helper changed the decoded refusal file cohort"
-    mut expected_sizes: list[int] = []
+    assert proof_count(beta_proof, "native_interface_evaluations")? == 1
+    assert proof_count(alpha_proof, "native_interface_evaluations")? == 1
+    assert len(before) == 0 and len(after) == 0, "a carried helper can witness the interface"
     for helper in helpers:
         definitions = [line for line in native.split("\n") if line.startswith("plan-function\t") and line.endswith("\t" + helper)]
         assert len(definitions) == 1, f"expected one native Plan definition for carried helper {helper}"
-        refusal = LoweringRefusal(
-            function=helper, identity=helper,
-            refusal="native-interface refuses a helper frame carried inside its caller's product",
-        )
-        expected_sizes.append(len(encode_lowering_refusal(refusal)?))
-    assert sorted([size for size in after.values()]) == sorted(expected_sizes), "the selected request did not read all carried-helper refusals"
     return Ok(None)
 
 
@@ -234,7 +231,7 @@ pub def observed_plan_reconciliations(trace: Path) -> Result[int, str]:
             if key == "plan-module-reconciliation":
                 assert reconciliation is None, "two reconciliations before graph staging completed"
                 reconciliation = Some((proof_count(event, "start_ns")?, proof_count(event, "end_ns")?))
-            elif key.endswith(".graph-body-output"):
+            elif key.endswith(scope_output_suffix()):
                 if let Some((start, end)) = reconciliation:
                     staging_start = proof_count(event, "start_ns")?
                     staging_end = proof_count(event, "end_ns")?

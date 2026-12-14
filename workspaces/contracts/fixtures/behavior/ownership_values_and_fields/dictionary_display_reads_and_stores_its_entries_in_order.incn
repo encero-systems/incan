@@ -1,0 +1,22 @@
+# behavior: A dictionary display evaluates its keys before their values and leaves copied inputs readable
+# expect-stdout:
+#   3
+#   true
+#   1 2
+
+def key(mut calls: list[int]) -> str:
+    calls.append(1)
+    return "field"
+
+def value(mut calls: list[int], text: str) -> str:
+    calls.append(2)
+    return text
+
+def main() -> None:
+    text = "ink"
+    selection = text
+    mut calls: list[int] = []
+    fields = {key(calls): value(calls, selection)}
+    println(len(fields["field"]))
+    println(text == "ink")
+    println(f"{calls[0]} {calls[1]}")

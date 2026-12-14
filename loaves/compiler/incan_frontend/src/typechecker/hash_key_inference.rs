@@ -32,7 +32,7 @@ use incan_lang::lang::types::collections::CollectionTypeId;
 
 mod body_bounds;
 mod operators;
-pub(in crate::typechecker) use operators::{inferred_operator, operator_requirement_refusal};
+pub(in crate::typechecker) use operators::{comparison_requirement, inferred_operator, operator_requirement_refusal};
 
 /// A generic callable of one module, named the way the module's own calls reach it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

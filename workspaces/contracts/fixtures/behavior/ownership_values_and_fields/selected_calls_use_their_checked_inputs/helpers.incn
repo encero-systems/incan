@@ -1,0 +1,2 @@
+pub def wrap[T](value: T) -> Option[T]:
+    return Some(value)

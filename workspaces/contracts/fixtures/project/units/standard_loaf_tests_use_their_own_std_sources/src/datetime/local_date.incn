@@ -1,0 +1,12 @@
+"""Declare a type available only in the Loaf under test."""
+
+
+pub model LocalDate:
+    """A date represented here by its year."""
+
+    pub year: int
+
+    @staticmethod
+    pub def from_year(year: int) -> LocalDate:
+        """Construct a date using the given year."""
+        return LocalDate(year=year)

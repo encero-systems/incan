@@ -2,6 +2,7 @@
 
 use crate::typechecker::undetermined_type_params::{written_arguments, written_expression};
 
+use super::super::body_ir_generics::body_ir_type_parameter_names;
 use super::{
     CallArg, CallableParam, CanonicalSymbolId, Expr, HashMap, ResolvedType, Span, Spanned, TypeChecker, TypeInfo,
     errors, first_open_type_param, is_built_from_literals, is_none_literal, is_open_binding, is_rust_capability_bound,
@@ -45,6 +46,57 @@ impl TypeChecker {
             .filter(|type_param| self.type_param_left_open(&call, &arguments, type_param))
             .cloned()
             .collect::<Vec<_>>();
+        self.emit_open_call_refusal(call, &arguments, &open);
+    }
+
+    /// Validate the inferred binders after the retained argument and result contracts have closed the call. A
+    /// deferred source factory is checked when its existing lexical inference group settles, and a decorator's
+    /// factory receives its context from the declaration it decorates.
+    pub(super) fn refuse_unsettled_call_type_params(&mut self, call: OpenTypeParamCall<'_>, associated: bool) {
+        if call.type_params.is_empty()
+            || self.body_ir_decorator_factory_span == Some(call.span)
+            || self.type_info.expressions.body_ir_open_values.contains_key(&call.span)
+        {
+            return;
+        }
+        let executable = self.type_info.calls.executable_type_arguments(call.span, associated);
+        // A bare Rust capability can extend the preceding binder's bounds instead of introducing a parameter.
+        let binders = body_ir_type_parameter_names(call.type_params, call.bound_details);
+        let executable = executable.filter(|arguments| arguments.len() == binders.len());
+        let open = binders
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, name)| {
+                let fixed = executable
+                    .and_then(|arguments| arguments.get(slot))
+                    .or_else(|| call.bindings.get(name));
+                fixed
+                    .is_none_or(|ty| !self.factory_type_is_bound(ty))
+                    .then(|| name.clone())
+            })
+            .collect::<Vec<_>>();
+        if open.is_empty() {
+            return;
+        }
+
+        let arguments = Self::arguments_with_parameters(call.params, call.args);
+        self.emit_open_call_refusal(
+            OpenTypeParamCall {
+                type_params: &binders,
+                ..call
+            },
+            &arguments,
+            &open,
+        );
+    }
+
+    /// Point at the first unsolved binder and spell the source contexts that can determine it.
+    fn emit_open_call_refusal(
+        &mut self,
+        call: OpenTypeParamCall<'_>,
+        arguments: &[(&Spanned<Expr>, Option<&CallableParam>)],
+        open: &[String],
+    ) {
         let Some(first) = open.first() else {
             return;
         };
@@ -54,7 +106,7 @@ impl TypeChecker {
             .map(|type_param| if open.contains(type_param) { "..." } else { "_" })
             .collect::<Vec<_>>()
             .join(", ");
-        let receiver = if call.method { "." } else { "" };
+        let receiver = if call.method { "receiver." } else { "" };
         let written_args = written_arguments(call.args);
         let mut hint = format!(
             "Write the type argument, as in `{receiver}{}[{slots}]({written_args})`",
@@ -70,14 +122,14 @@ impl TypeChecker {
             hint.push_str(&format!(
                 ", or bind the argument to an annotated name first, as in `{}: {} = {}`",
                 param.name.as_deref().unwrap_or("value"),
-                written_type(&param.ty, &open, call.bindings),
+                self.diagnostic_source_type(&written_type(&param.ty, open, call.bindings)),
                 written_expression(&expression.node).unwrap_or_else(|| "...".to_owned()),
             ));
         } else if first_open_type_param(call.return_type, std::slice::from_ref(first)).is_some() {
             hint.push_str(&format!(
                 ", or bind the result to an annotated name, as in `{}: {} = {receiver}{}({written_args})`",
                 self.binding_name_of(call.span).unwrap_or("result"),
-                written_type(call.return_type, &open, call.bindings),
+                self.diagnostic_source_type(&written_type(call.return_type, open, call.bindings)),
                 call.callee,
             ));
         }
@@ -96,8 +148,8 @@ impl TypeChecker {
     ///
     /// A parameter with a bound on a trait the checker declares is also open when every argument for it is built from
     /// literals, or when no argument names it: `show(None)` for `def show[T with Display](o: Option[T])`, and `make()`
-    /// for `def make[T with Display]() -> list[T]`. A parameter no argument names and that carries no such bound is
-    /// left to later uses of the call's result, such as a decorator factory applied to its function.
+    /// for `def make[T with Display]() -> list[T]`. Other open parameters are checked after the call's retained
+    /// argument and result facts have settled.
     fn type_param_left_open(
         &self,
         call: &OpenTypeParamCall<'_>,
@@ -150,10 +202,10 @@ impl TypeChecker {
 }
 
 /// Spell a declared type for a hint: `...` for each open type parameter, and the call's binding for the others.
-fn written_type(declared: &ResolvedType, open: &[String], bindings: &HashMap<String, ResolvedType>) -> String {
+fn written_type(declared: &ResolvedType, open: &[String], bindings: &HashMap<String, ResolvedType>) -> ResolvedType {
     let mut written = bindings.clone();
     for type_param in open {
         written.insert(type_param.clone(), ResolvedType::Named("...".to_owned()));
     }
-    substitute_resolved_type(declared, &written).to_string()
+    substitute_resolved_type(declared, &written)
 }

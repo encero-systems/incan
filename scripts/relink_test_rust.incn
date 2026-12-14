@@ -1,0 +1,48 @@
+"""Synthetic Rust extraction used by the relink installation tests."""
+
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from check_support import io_result, json_result, make_directory, read, required_items
+
+
+pub def fixture_sysroot(toolchain: Path) -> Result[Path, str]:
+    """Place fixture metadata below the manifest's sysroot."""
+    sysroot = toolchain.joinpath("sysroot")
+    make_directory(sysroot)?
+    io_result(sysroot.joinpath("fixture.abi").write_bytes(b"abi"))?
+    return Ok(sysroot)
+
+
+pub def fixture_standard_abi(_driver: Path, sysroot: str, output: Path) -> Result[None, str]:
+    """Use the canonical sysroot's fixture metadata as the extractor output for the real publisher."""
+    selected = Path(sysroot)
+    assert io_result(selected.resolve())?.0 == sysroot
+    data = io_result(selected.joinpath("fixture.abi").read_bytes())?
+    for name in ["alloc", "core", "std"]:
+        directory = output.joinpath(name)
+        make_directory(directory)?
+        for extension in ["incnlib", "incnfacts", "incnrecords"]:
+            io_result(directory.joinpath(f"{name}.{extension}").write_bytes(data))?
+    return Ok(None)
+
+
+pub def fixture_record_path(data: bytes) -> str:
+    """The selected standard marker when every crate has the same synthetic extraction bytes."""
+    digest = hexlify(sha256.digest(data))
+    mut lines: list[str] = []
+    for name in ["alloc", "core", "std"]:
+        for ext in ["incnlib", "incnfacts", "incnrecords"]:
+            lines.append(f"{name}/{name}.{ext} {digest}")
+    generation = hexlify(sha256.digest("\n".join(lines).encode("utf-8")))
+    return f"rust-abi/records-{generation}/std/std.incnlib"
+
+
+pub def selected_abi(toolchain: Path) -> Result[Path, str]:
+    """Read the standard paths selected by the manifest and verify the exact crate membership."""
+    manifest = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
+    caches = required_items(manifest, "rust_abi")?
+    paths = [toolchain.joinpath(json_result(cache.expect_str())?) for cache in caches]
+    assert [path.stem() for path in paths] == ["alloc", "core", "std"]
+    return Ok(paths[2])

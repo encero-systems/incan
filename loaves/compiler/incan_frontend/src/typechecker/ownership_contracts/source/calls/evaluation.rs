@@ -4,13 +4,21 @@
 use super::super::super::flow::{InputEvaluation, Invocation, InvocationArgument, ValueUseKind};
 use super::super::super::{InputCall, InputCallKind};
 use super::super::call_results::{conditional_result, plain_result};
-use super::super::{
-    Access, Builder, Event, LoanId, OwnershipMode, Path, Permission, Place, ResolvedType, Root, Unavailable,
-};
+use super::super::retained_results::RetainedResult;
+use super::super::value_uses::OrdinaryArgumentKind;
+use super::super::{Access, Builder, Event, LoanId, OwnershipMode, Path, ResolvedType, Root, Unavailable};
 use super::two_phase::{Reservation, ReservedSlot};
 use crate::ast::{CallArg, Expr, ParamKind, Receiver, Span, Spanned};
 use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_semantics_core::IncanInputAccess;
+
+/// The evaluated value and its selected invocation access.
+struct MaterializedArgument {
+    access: IncanInputAccess,
+    loan: Option<LoanId>,
+    result: RetainedResult,
+    reserved: bool,
+}
 
 impl Builder<'_> {
     /// Activate the call's reserved loans, record its completion, and keep every loan the invocation holds live through
@@ -19,15 +27,14 @@ impl Builder<'_> {
         &mut self,
         span: Span,
         mut invocation: Invocation,
-        mut loans: Vec<LoanId>,
         reservations: &[Reservation],
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
-        incoming = self.activate_reservations(reservations, &mut invocation, &mut loans, incoming)?;
+        incoming = self.activate_reservations(reservations, &mut invocation, incoming)?;
         invocation.completion_node = self.graph.nodes.len();
         incoming = self.event(incoming, Event::Nothing, span);
         // ---- Invocation retains every loan, independently of callee body use ----
-        for id in loans {
+        for id in self.graph.invocation_loan_uses(&invocation) {
             let loan = &self.graph.loans[id.0];
             invocation.final_accesses.push(self.graph.nodes.len());
             incoming = self.event(
@@ -114,7 +121,11 @@ impl Builder<'_> {
         let clone_result = self.checked_clone_call(span);
         // A held function type has no result-source clause. Its owned result can enter the graph directly when
         // the checked type holds neither a source nor a native loan.
-        let independent_callable_result = self.checker.held_function_result_has_no_loan(span, result);
+        let independent_callable_result = self.checker.held_function_result_has_no_loan(span, result)
+            || (self.projecting_ordinary_inputs()
+                && call.kind == InputCallKind::Indirect
+                && !self.checker.type_holds_borrow(result)
+                && !self.checker.type_holds_source_storage_loan(result));
         let path_join_independent_result =
             self.checked_standard_path_join_result(receiver, arguments, span, call, result);
         let selected_result_map_err = call.callee
@@ -139,19 +150,10 @@ impl Builder<'_> {
             })
             && conditional_result(result))
         .then(|| result.clone());
-        let closed_carrier_result = self.consumed_carrier_calls.contains(&span)
-            && call.kind == InputCallKind::Ordinary
-            && !has_view
-            && native_dependencies.is_none()
-            && !native_independent_result
-            && !owned_independent_result
-            && !owned_dependent_result
-            && !clone_result
-            && !path_join_independent_result
-            && result_requirement.is_none()
-            && (result.is_result() || result.is_option())
+        let closed_source_result = matches!(call.kind, InputCallKind::Ordinary | InputCallKind::Explicit)
+            && contract.is_none_or(|contract| contract.result_source.is_none())
             && !self.checker.type_holds_borrow(result)
-            && !self.checker.type_holds_native_loan(result);
+            && !self.checker.type_holds_source_storage_loan(result);
         if !has_view
             && native_dependencies.is_none()
             && !native_independent_result
@@ -162,7 +164,8 @@ impl Builder<'_> {
             && !plain_result(result)
             && !independent_callable_result
             && result_requirement.is_none()
-            && !closed_carrier_result
+            && !closed_source_result
+            && call.generic_result_source.is_none()
             && !lends_nothing
             && !self.independent_call_results.contains(&span)
             && !selected_result_map_err
@@ -177,20 +180,49 @@ impl Builder<'_> {
             result_requirement,
             selected_result_map_err,
             path_join_independent_result,
+            check_retained_sources: !has_view
+                && !owned_dependent_result
+                && !owned_independent_result
+                && !native_independent_result
+                && native_dependencies.is_none()
+                && call.generic_result_source.is_none(),
         })
     }
 
-    /// Classify the receiver of a compiler-selected `Result.map_err` as the call receiver it feeds.
+    /// Opaque values can carry their input's stored dependencies. Invocation-only loans do not carry into
+    /// the result, but loans held by the values themselves need a selected result relation.
+    pub(super) fn invocation_has_stored_dependencies(&self, invocation: &Invocation) -> bool {
+        let stores_loans = |place: &super::super::Place| !self.graph.stored_dependencies(place).is_empty();
+        !invocation.receiver_dependencies.is_empty()
+            || invocation.receiver_source.as_ref().is_some_and(stores_loans)
+            || invocation
+                .receiver
+                .is_some_and(|loan| stores_loans(&self.graph.loans[loan.0].source))
+            || invocation
+                .arguments
+                .iter()
+                .any(|argument| !argument.dependencies.is_empty() || argument.source.as_ref().is_some_and(stores_loans))
+    }
+
+    /// Classify the executable proof of the selected `Result.map_err` receiver and callback. A capture requires
+    /// its own ownership proof and cannot use the capture-free executable route.
     pub(super) fn map_err_receiver_use(
         &mut self,
-        receiver: Option<&Spanned<Expr>>,
+        receiver: &Spanned<Expr>,
         arguments: &[CallArg],
         span: Span,
     ) -> Result<super::super::value_uses::ValueUsePlan, Unavailable> {
-        let receiver = receiver.ok_or(Unavailable {
-            span,
-            reason: "call has no selected explicit input access facts".into(),
-        })?;
+        if let [CallArg::Positional(callback) | CallArg::Named(_, callback)] = arguments
+            && self
+                .checker
+                .closure_captures(callback.span)
+                .is_some_and(|captures| !captures.is_empty())
+        {
+            return Err(Unavailable {
+                span,
+                reason: "selected Result.map_err callback needs checked capture dependencies".into(),
+            });
+        }
         self.classify_value_use(
             receiver,
             super::super::value_uses::ValueUseContext::CallReceiver {
@@ -200,7 +232,7 @@ impl Builder<'_> {
         )?
         .ok_or(Unavailable {
             span,
-            reason: "call has no selected explicit input access facts".into(),
+            reason: "selected Result.map_err receiver needs checked retained dependency facts".into(),
         })
     }
 
@@ -213,13 +245,18 @@ impl Builder<'_> {
         start_node: usize,
         mut incoming: Vec<usize>,
         invocation: &mut Invocation,
-        loans: &mut Vec<LoanId>,
     ) -> Result<Vec<usize>, Unavailable> {
-        let source = self.optional_place(receiver)?.map(|path| path.place);
+        let receiver_path = self.optional_place(receiver)?;
+        let retained_alias = receiver_path.as_ref().and_then(|path| path.through);
+        let source = receiver_path.map(|path| path.place);
         if let Some(source) = &source {
             self.constrained.insert(source.root.clone());
         }
-        let dependencies = if let Some(relation) = self.native_result_relation(receiver)? {
+        let mut dependencies = if self.prospective && source.is_none() {
+            let result = self.evaluate_input_value(receiver, incoming, true)?;
+            incoming = result.incoming;
+            result.loans
+        } else if let Some(relation) = self.native_result_relation(receiver)? {
             let (evaluated, dependencies) = self.evaluate_native_result(receiver, &relation, incoming)?;
             incoming = evaluated;
             dependencies
@@ -234,13 +271,22 @@ impl Builder<'_> {
             incoming = self.expression(receiver, incoming, true)?;
             dependencies
         };
+        if let Some(alias) = retained_alias
+            && !dependencies.contains(&alias)
+            && self
+                .checker
+                .type_info
+                .expr_type(receiver.span)
+                .is_some_and(|ty| self.checker.type_holds_native_signature_loan(ty))
+        {
+            dependencies.push(alias);
+        }
         let source_node = source.as_ref().map(|_| self.graph.nodes.len() - 1);
         let end_node = self.graph.nodes.len();
         incoming = self.event(incoming, Event::Nothing, receiver.span);
         invocation.receiver_owned = true;
         invocation.receiver_source = source;
-        invocation.receiver_dependencies = dependencies.clone();
-        loans.extend(dependencies);
+        invocation.receiver_dependencies = dependencies;
         invocation.receiver_evaluation = Some(InputEvaluation {
             start_node,
             end_node,
@@ -260,70 +306,23 @@ impl Builder<'_> {
         start_node: usize,
         receiver_value_use: Option<super::super::value_uses::ValueUsePlan>,
         mut incoming: Vec<usize>,
-        (invocation, loans, reservations): CallTracking<'_>,
+        (invocation, reservations): CallTracking<'_>,
     ) -> Result<Vec<usize>, Unavailable> {
         // A chained direct view continues on the place its inner call substituted. An aggregate temporary
         // owns distinct storage while retaining the loans carried by that value, so the outer call borrows
         // the temporary and keeps every carried dependency live through invocation.
-        let aggregate = self
-            .call_relation(receiver)?
-            .filter(|relation| !relation.component.is_empty() && relation.carried.is_none());
-        let source = if let Some(relation) = aggregate {
-            let (evaluated, dependencies) = self.evaluate_aggregate_view_call(receiver, relation, incoming)?;
-            incoming = evaluated;
-            let root = Root::Temporary {
-                owner: self.owner.clone(),
-                expression: receiver.span,
-                invocation: span,
-            };
-            self.graph.permissions.insert(
-                root.clone(),
-                Permission {
-                    exclusive: true,
-                    writable: true,
-                    transferable: true,
-                },
-            );
-            invocation.receiver_dependencies = dependencies.clone();
-            loans.extend(dependencies);
-            Path {
-                place: Place {
-                    root,
-                    projection: Vec::new(),
-                },
-                through: None,
-            }
+        let source = if self.prospective || self.retaining_call_projection(receiver) {
+            let (source, result) = self.borrowed_call_input(receiver, span, incoming)?;
+            incoming = result.incoming;
+            invocation.receiver_dependencies = result.loans;
+            source
         } else {
-            if let Some(plan) = receiver_value_use {
-                incoming = self.apply_value_use(receiver, plan, incoming)?;
-                let root = Root::Temporary {
-                    owner: self.owner.clone(),
-                    expression: receiver.span,
-                    invocation: span,
-                };
-                self.graph.permissions.insert(
-                    root.clone(),
-                    Permission {
-                        exclusive: true,
-                        writable: true,
-                        transferable: true,
-                    },
-                );
-                Path {
-                    place: Place {
-                        root,
-                        projection: Vec::new(),
-                    },
-                    through: None,
-                }
-            } else {
-                let (source, evaluated) = self.borrowed_input_source(receiver, span, incoming)?;
-                incoming = evaluated;
-                source
-            }
+            let (source, result) = self.executable_borrowed_receiver(receiver, span, receiver_value_use, incoming)?;
+            incoming = result.incoming;
+            invocation.receiver_dependencies = result.loans;
+            source
         };
-        // A `mut self` receiver is Rust's two-phase autoref: outside the whole-body proof it is reserved, as a
-        // shared loan, until the call.
+        // A `mut self` receiver gets its checked reservation in the native borrow profile.
         let mutable = call.receiver == Some(Receiver::Mutable);
         let reserved = mutable && self.checker.native_borrow_pass;
         let loan = self.call_loan(source, mutable && !reserved, mutable && !reserved, receiver.span);
@@ -339,7 +338,6 @@ impl Builder<'_> {
         incoming = self.event(incoming, Event::Borrow(loan), receiver.span);
         let end_node = self.graph.nodes.len();
         incoming = self.event(incoming, Event::Nothing, receiver.span);
-        loans.push(loan);
         invocation.receiver = Some(loan);
         invocation.receiver_evaluation = Some(InputEvaluation {
             start_node,
@@ -349,24 +347,58 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
-    /// Evaluate one written argument in its selected slot and record its access, loan, source and evaluation nodes on
-    /// the invocation. An exclusive reborrow of a `&mut` binding is reserved as a shared loan until the call.
+    /// Keep executable admission on its current proof while deriving the receiver's place and dependencies.
+    fn executable_borrowed_receiver(
+        &mut self,
+        receiver: &Spanned<Expr>,
+        span: Span,
+        receiver_value_use: Option<super::super::value_uses::ValueUsePlan>,
+        incoming: Vec<usize>,
+    ) -> Result<(Path, RetainedResult), Unavailable> {
+        let aggregate = self
+            .call_relation(receiver)?
+            .filter(|relation| !relation.component.is_empty() && relation.carried.is_none());
+        let generic_slot = self.generic_result_slot(receiver);
+        let result = match (aggregate, generic_slot) {
+            (Some(relation), _) => {
+                let (evaluated, dependencies) = self.evaluate_aggregate_view_call(receiver, relation, incoming)?;
+                RetainedResult {
+                    incoming: evaluated,
+                    loans: dependencies,
+                }
+            }
+            (None, Some(slot)) => self.evaluate_generic_result(receiver, slot, incoming)?,
+            (None, None) => {
+                if let Some(plan) = receiver_value_use {
+                    RetainedResult {
+                        incoming: self.apply_value_use(receiver, plan, incoming)?,
+                        loans: Vec::new(),
+                    }
+                } else {
+                    let (source, evaluated) = self.borrowed_input_source(receiver, span, incoming)?;
+                    return Ok((
+                        source,
+                        RetainedResult {
+                            incoming: evaluated,
+                            loans: Vec::new(),
+                        },
+                    ));
+                }
+            }
+        };
+        Ok((self.call_temporary(receiver.span, span), result))
+    }
+
+    /// Evaluate one written argument slot and link its source event and completion marker to the invocation.
     pub(super) fn evaluate_call_argument(
         &mut self,
         site: &CallSite<'_>,
         written_position: usize,
         expression: &Spanned<Expr>,
         slot: Option<usize>,
-        mut incoming: Vec<usize>,
-        (invocation, loans, reservations): CallTracking<'_>,
+        incoming: Vec<usize>,
+        (invocation, reservations): CallTracking<'_>,
     ) -> Result<Vec<usize>, Unavailable> {
-        let CallSite {
-            call,
-            contract,
-            span,
-            selected_result_map_err,
-            path_join_independent_result,
-        } = *site;
         let slot = slot.ok_or(Unavailable {
             span: expression.span,
             reason: "missing selected argument slot".into(),
@@ -374,101 +406,373 @@ impl Builder<'_> {
         let access = self
             .checker
             .type_info
-            .selected_input_access(call, contract, slot)
+            .selected_input_access(site.call, site.contract, slot)
             .map_err(|reason| Unavailable {
                 span: expression.span,
                 reason: reason.into(),
             })?;
-        // A closure local passed on is read where it is passed, through the borrow it holds.
-        if let Some(closure) = self.closure_local(expression) {
-            let (outgoing, argument) =
-                self.closure_argument(&closure, &call.callee, expression, (slot, written_position), incoming)?;
+        // An independent closure uses the selected ordinary slot just like other stored callable values.
+        if let Some(closure) = self.closure_local(expression)
+            && (!self.closures[&closure].borrowed.is_empty()
+                || self.checker.closure_parameter_only_called(&site.call.callee, slot))
+        {
+            let (outgoing, argument) = self.closure_argument(
+                &closure,
+                &site.call.callee,
+                expression,
+                (slot, written_position),
+                incoming,
+            )?;
             invocation.arguments.push(argument);
             return Ok(outgoing);
         }
-        let call_result_field =
-            super::super::call_results::direct_call_field_projection(&self.checker.type_info, expression);
-        let source = if call_result_field.is_some() {
-            None
+        let direct_field =
+            super::super::call_results::direct_call_field_projection(&self.checker.type_info, expression).is_some();
+        let (source, closed_enum_parameter_observer) = if direct_field {
+            (None, false)
         } else {
-            self.optional_place(expression)?.map(|path| path.place)
+            (
+                self.optional_place(expression)?.map(|path| path.place),
+                self.closed_enum_parameter_argument(
+                    expression,
+                    &site.call.parameters[slot],
+                    site.call.kind == InputCallKind::Ordinary,
+                )?,
+            )
         };
-        let closed_enum_parameter_observer = if call_result_field.is_some() {
-            false
-        } else {
-            self.closed_enum_parameter_argument(
-                expression,
-                &call.parameters[slot],
-                call.kind == InputCallKind::Ordinary,
-            )?
-        };
-        // An exclusive reborrow of a `&mut` binding is reserved, as a shared loan, until the call.
-        let reserved = access == IncanInputAccess::Exclusive && self.reborrowed_exclusive_argument(expression)?;
         let start_node = self.graph.nodes.len();
-        incoming = self.event(incoming, Event::Nothing, expression.span);
-        let (outgoing, loan) = self.call_argument(
+        let incoming = self.event(incoming, Event::Nothing, expression.span);
+        let mut value = self.materialize_argument(
+            site,
             expression,
-            &call.parameters[slot],
-            argument_mode(access, reserved),
-            call.kind == InputCallKind::Ordinary,
+            slot,
+            access,
+            source.as_ref(),
             closed_enum_parameter_observer,
-            selected_result_map_err,
-            matches!(call.kind, InputCallKind::Explicit | InputCallKind::Native)
-                || (call.kind == InputCallKind::Ordinary
-                    && self
-                        .checker
-                        .type_info
-                        .constructor_field_binding(expression.span)
-                        .is_some())
-                || path_join_independent_result,
-            span,
             incoming,
         )?;
-        incoming = outgoing;
-        let source_node = if source.is_some() || loan.is_some() {
-            Some(*incoming.first().filter(|_| incoming.len() == 1).ok_or(Unavailable {
+        let (evaluation, incoming) = self.finish_argument_evaluation(
+            expression.span,
+            start_node,
+            source.is_some() || value.loan.is_some(),
+            value.result.incoming,
+        )?;
+        if let Some(loan) = value.loan
+            && value.reserved
+        {
+            reservations.push(Reservation {
+                slot: ReservedSlot::Argument(invocation.arguments.len()),
+                loan,
+                writable: site.call.parameters[slot].is_mut,
                 span: expression.span,
-                reason: "argument source requires one final evaluated event".into(),
-            })?)
-        } else {
-            None
-        };
-        let end_node = self.graph.nodes.len();
-        incoming = self.event(incoming, Event::Nothing, expression.span);
-        if let Some(loan) = loan {
-            loans.push(loan);
-            if reserved {
-                reservations.push(Reservation {
-                    slot: ReservedSlot::Argument(invocation.arguments.len()),
-                    loan,
-                    writable: call.parameters[slot].is_mut,
-                    span: expression.span,
-                });
-            }
+            });
         }
-        let classified_move = self
-            .graph
-            .value_uses
-            .get(&expression.span)
-            .is_some_and(|value_use| value_use.kind == ValueUseKind::Move);
+        if value.access == IncanInputAccess::Inferred
+            && self
+                .graph
+                .value_uses
+                .get(&expression.span)
+                .is_some_and(|use_| use_.kind == ValueUseKind::Move)
+        {
+            value.access = IncanInputAccess::Owned;
+        }
         invocation.arguments.push(InvocationArgument {
             span: expression.span,
             slot,
             written_position,
-            access: match (access, classified_move) {
-                (IncanInputAccess::Inferred, true) => IncanInputAccess::Owned,
-                (access, _) => access,
-            },
-            loan,
-            source: loan.map(|loan| self.graph.loans[loan.0].source.clone()).or(source),
+            access: value.access,
+            loan: value.loan,
+            source: value
+                .loan
+                .map(|loan| self.graph.loans[loan.0].source.clone())
+                .or(source),
+            dependencies: value.result.loans,
             closed_enum_parameter_observer,
-            evaluation: InputEvaluation {
+            evaluation,
+        });
+        Ok(incoming)
+    }
+
+    /// Evaluate exactly one selected input. An executable stop can leave the same graph available to place
+    /// diagnostics when the callee and the checked argument determine which access still needs settlement.
+    fn materialize_argument(
+        &mut self,
+        site: &CallSite<'_>,
+        expression: &Spanned<Expr>,
+        slot: usize,
+        checked_access: IncanInputAccess,
+        source: Option<&super::super::Place>,
+        closed_enum_parameter_observer: bool,
+        incoming: Vec<usize>,
+    ) -> Result<MaterializedArgument, Unavailable> {
+        let CallSite {
+            call,
+            span,
+            selected_result_map_err,
+            path_join_independent_result,
+            ..
+        } = *site;
+        let projecting = self.projecting_ordinary_inputs();
+        let (access, mutable_copy) = if projecting {
+            self.checked_mutable_input(checked_access, call, slot, expression.span)
+        } else {
+            (checked_access, false)
+        };
+        let ordinary = projecting && Self::ordinary_source_input(access, call, slot) || mutable_copy;
+        let held = projecting && Self::ordinary_held_input(access, call, slot);
+        let read = mutable_copy || ((ordinary || held) && self.argument_supplies_copy(expression));
+        if held
+            && !read
+            && let Some(place) = source
+        {
+            self.constrained.insert(place.root.clone());
+        }
+        let reserved = access == IncanInputAccess::Exclusive && self.reborrowed_exclusive_argument(expression)?;
+        let mode = argument_mode(access, reserved);
+        let computed_dependency = self.retaining_call_projection(expression);
+        let mut loan = None;
+        let result = if (projecting || computed_dependency)
+            && let Some(OwnershipMode::Borrowed | OwnershipMode::BorrowedMut) = mode
+        {
+            let (result, id) = self.evaluate_prospective_loan(
+                expression,
+                span,
+                incoming,
+                mode == Some(OwnershipMode::BorrowedMut),
+                call.parameters[slot].is_mut,
+            )?;
+            loan = Some(id);
+            result
+        } else if (projecting || computed_dependency) && source.is_none() {
+            self.evaluate_input_value(expression, incoming, true)?
+        } else if source.is_none() && Self::ordinary_held_input(access, call, slot) {
+            self.evaluate_independent_callable_argument(expression, incoming)?
+        } else if ordinary || held {
+            self.read_ordinary_argument(expression, source, incoming, held && !read)?
+        } else {
+            let ordinary_argument = match call.kind {
+                InputCallKind::Ordinary | InputCallKind::Explicit => Some(OrdinaryArgumentKind::Direct),
+                InputCallKind::Indirect if call.indirect_text_slot(slot) => Some(OrdinaryArgumentKind::CallbackText),
+                _ => None,
+            };
+            match self.call_argument(
+                expression,
+                &call.parameters[slot],
+                mode,
+                ordinary_argument,
+                closed_enum_parameter_observer,
+                selected_result_map_err,
+                matches!(call.kind, InputCallKind::Explicit | InputCallKind::Native)
+                    || (call.kind == InputCallKind::Ordinary
+                        && self
+                            .checker
+                            .type_info
+                            .constructor_field_binding(expression.span)
+                            .is_some())
+                    || path_join_independent_result,
+                span,
+                incoming,
+            )? {
+                super::ArgumentEvaluation::Selected(incoming, id) => {
+                    loan = id;
+                    RetainedResult {
+                        incoming,
+                        loans: Vec::new(),
+                    }
+                }
+                super::ArgumentEvaluation::Inferred(incoming) => {
+                    return self.materialize_inferred_argument(site, expression, slot, access, source, incoming);
+                }
+            }
+        };
+        let access = if read {
+            IncanInputAccess::InferredShared
+        } else if held {
+            IncanInputAccess::Owned
+        } else {
+            access
+        };
+        Ok(MaterializedArgument {
+            access,
+            loan,
+            result,
+            reserved,
+        })
+    }
+
+    /// Continue place analysis after executable admission has stopped at an ordinary argument. Mutation uses the
+    /// checked destination. Observable transfers of noncopyable values defer to the selected Body IR parameter.
+    fn materialize_inferred_argument(
+        &mut self,
+        site: &CallSite<'_>,
+        expression: &Spanned<Expr>,
+        slot: usize,
+        access: IncanInputAccess,
+        source: Option<&super::super::Place>,
+        incoming: Vec<usize>,
+    ) -> Result<MaterializedArgument, Unavailable> {
+        let (resolved, copied) = self.checked_mutable_input(access, site.call, slot, expression.span);
+        let stop = Unavailable {
+            span: expression.span,
+            reason: "ordinary argument requires inferred access or mutable binding facts".into(),
+        };
+        let held = Self::ordinary_held_input(resolved, site.call, slot);
+        if resolved == access && !copied && !held && !Self::ordinary_source_input(resolved, site.call, slot) {
+            return Err(stop);
+        }
+        self.require_source_profile(stop)?;
+        if resolved == IncanInputAccess::Exclusive {
+            let reserved = self.reborrowed_exclusive_argument(expression)?;
+            let (result, loan) = self.evaluate_prospective_loan(expression, site.span, incoming, !reserved, true)?;
+            return Ok(MaterializedArgument {
+                access: resolved,
+                loan: Some(loan),
+                result,
+                reserved,
+            });
+        }
+        let access = if copied || self.argument_supplies_copy(expression) {
+            IncanInputAccess::InferredShared
+        } else if held {
+            IncanInputAccess::Owned
+        } else {
+            resolved
+        };
+        let consume = held && access == IncanInputAccess::Owned;
+        if consume && let Some(place) = source {
+            self.constrained.insert(place.root.clone());
+        }
+        let result = self.read_ordinary_argument(expression, source, incoming, consume)?;
+        Ok(MaterializedArgument {
+            access,
+            loan: None,
+            result,
+            reserved: false,
+        })
+    }
+
+    /// Read a checked argument once, keeping the dependencies of its value through invocation completion.
+    fn read_ordinary_argument(
+        &mut self,
+        expression: &Spanned<Expr>,
+        source: Option<&super::super::Place>,
+        incoming: Vec<usize>,
+        consume: bool,
+    ) -> Result<RetainedResult, Unavailable> {
+        let Some(place) = source else {
+            return self.evaluate_input_value(expression, incoming, consume);
+        };
+        let loans = self.graph.stored_dependencies(place).to_vec();
+        let incoming = self.expression(expression, incoming, consume)?;
+        Ok(RetainedResult { incoming, loans })
+    }
+
+    /// Borrow an evaluated argument once and carry loans inside its value to invocation completion.
+    fn evaluate_prospective_loan(
+        &mut self,
+        expression: &Spanned<Expr>,
+        invocation: Span,
+        incoming: Vec<usize>,
+        exclusive: bool,
+        writable: bool,
+    ) -> Result<(RetainedResult, LoanId), Unavailable> {
+        let (source, mut result) = self.borrowed_call_input(expression, invocation, incoming)?;
+        let loan = self.call_loan(source, exclusive, writable, expression.span);
+        result.incoming = self.event(result.incoming, Event::Borrow(loan), expression.span);
+        Ok((result, loan))
+    }
+
+    /// Anchor one evaluated argument and its source event before later written inputs can start.
+    fn finish_argument_evaluation(
+        &mut self,
+        span: Span,
+        start_node: usize,
+        has_source: bool,
+        incoming: Vec<usize>,
+    ) -> Result<(InputEvaluation, Vec<usize>), Unavailable> {
+        let source_node = if has_source {
+            let &[source] = incoming.as_slice() else {
+                return Err(Unavailable {
+                    span,
+                    reason: "argument source requires one final evaluated event".into(),
+                });
+            };
+            Some(source)
+        } else {
+            None
+        };
+        let end_node = self.graph.nodes.len();
+        let outgoing = self.event(incoming, Event::Nothing, span);
+        Ok((
+            InputEvaluation {
                 start_node,
                 end_node,
                 source_node,
             },
-        });
-        Ok(incoming)
+            outgoing,
+        ))
+    }
+
+    /// Apply the mutation checker's selected caller place to an ordinary mutable slot. Scalar by-value slots
+    /// do not enter that check, because the called function changes its own copy.
+    fn checked_mutable_input(
+        &self,
+        access: IncanInputAccess,
+        call: &InputCall,
+        slot: usize,
+        argument: Span,
+    ) -> (IncanInputAccess, bool) {
+        let parameter = &call.parameters[slot];
+        if access != IncanInputAccess::Inferred || !parameter.is_mut {
+            return (access, false);
+        }
+        match self.checker.mutation.mut_argument_writes_through(argument, slot) {
+            Some(true) => (IncanInputAccess::Exclusive, false),
+            Some(false) => (access, true),
+            None => (
+                access,
+                self.checker
+                    .type_info
+                    .semantic_type(&parameter.ty)
+                    .abi_v0_facts()
+                    .ownership
+                    .is_trivially_copy(),
+            ),
+        }
+    }
+
+    /// Only authored, ordinary immutable slots defer to Body IR. Explicit inputs and checked builtin operations
+    /// already have an access contract in the checker.
+    fn ordinary_source_input(access: IncanInputAccess, call: &InputCall, slot: usize) -> bool {
+        access == IncanInputAccess::Inferred
+            && !call.parameters[slot].is_mut
+            && matches!(call.kind, InputCallKind::Ordinary | InputCallKind::Explicit)
+            && matches!(
+                call.callee.origin,
+                incan_semantics_core::SymbolOrigin::Module(_) | incan_semantics_core::SymbolOrigin::Package { .. }
+            )
+    }
+
+    /// An ordinary slot of a held callable has a fixed value ABI at the checked call site.
+    fn ordinary_held_input(access: IncanInputAccess, call: &InputCall, slot: usize) -> bool {
+        call.kind == InputCallKind::Indirect && access == IncanInputAccess::Inferred && !call.parameters[slot].is_mut
+    }
+
+    /// Once the existing executable proof has stopped, its projected remainder can use ordinary input settlement
+    /// without publishing that access as part of the executable record.
+    fn projecting_ordinary_inputs(&self) -> bool {
+        self.prospective
+    }
+
+    /// A copyable ordinary argument observes its source even when the executable frame takes a by-value input.
+    pub(super) fn argument_supplies_copy(&self, expression: &Spanned<Expr>) -> bool {
+        self.checker.type_info.expr_type(expression.span).is_some_and(|ty| {
+            let value: &ResolvedType = match ty {
+                ResolvedType::Ref(value) | ResolvedType::RefMut(value) => value,
+                value => value,
+            };
+            self.checker.argument_has_checked_copy(value)
+        })
     }
 
     /// Require a compiler-selected `Result.map_err` to retain the exact receiver, callback and invocation route its
@@ -481,7 +785,7 @@ impl Builder<'_> {
     ) -> Result<(), Unavailable> {
         let receiver = receiver.ok_or(Unavailable {
             span,
-            reason: "call has no selected explicit input access facts".into(),
+            reason: "selected Result.map_err has no receiver to evaluate".into(),
         })?;
         if super::super::call_results::retained_result_map_err(
             &self.checker.type_info,
@@ -495,7 +799,7 @@ impl Builder<'_> {
         {
             return Err(Unavailable {
                 span,
-                reason: "call has no selected explicit input access facts".into(),
+                reason: "selected Result.map_err receiver needs checked retained dependency facts".into(),
             });
         }
         Ok(())
@@ -510,6 +814,8 @@ pub(super) struct CallResultShape {
     pub(super) selected_result_map_err: bool,
     /// Whether the canonical `Path.joinpath` returns an independent result at this call.
     pub(super) path_join_independent_result: bool,
+    /// An opaque result must account for loans carried by its evaluated inputs.
+    pub(super) check_retained_sources: bool,
 }
 
 /// One call's selected facts, shared by the evaluation of each of its written arguments.
@@ -522,8 +828,8 @@ pub(super) struct CallSite<'a> {
     pub(super) path_join_independent_result: bool,
 }
 
-/// The invocation being built for a call, the loans it holds, and its reserved two-phase loans.
-pub(super) type CallTracking<'a> = (&'a mut Invocation, &'a mut Vec<LoanId>, &'a mut Vec<Reservation>);
+/// The invocation being built for a call and its reserved two-phase loans.
+pub(super) type CallTracking<'a> = (&'a mut Invocation, &'a mut Vec<Reservation>);
 
 /// Translate authenticated input access into local evaluation mode, reserving an exclusive reborrow as shared.
 fn argument_mode(access: IncanInputAccess, reserved: bool) -> Option<OwnershipMode> {

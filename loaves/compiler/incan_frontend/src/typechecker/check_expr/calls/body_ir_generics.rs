@@ -115,7 +115,7 @@ impl TypeChecker {
         identity: Option<&CanonicalSymbolId>,
         written_type_arguments: bool,
     ) {
-        let names = body_ir_type_parameter_names(info);
+        let names = body_ir_type_parameter_names(&info.type_params, &info.type_param_bound_details);
         if names.is_empty()
             || args
                 .iter()
@@ -146,11 +146,13 @@ impl TypeChecker {
             .params
             .iter()
             .find(|parameter| parameter.kind == crate::ast::ParamKind::RestPositional);
-        for ((expression, parameter), argument) in Self::arguments_with_parameters(&info.params, args)
+        for ((expression, slot), argument) in Self::arguments_with_parameter_slots(&info.params, args)
             .into_iter()
             .zip(args)
         {
-            let parameter = parameter.or_else(|| matches!(argument, CallArg::Positional(_)).then_some(rest).flatten());
+            let parameter = slot
+                .and_then(|slot| info.params.get(slot))
+                .or_else(|| matches!(argument, CallArg::Positional(_)).then_some(rest).flatten());
             let Some(parameter) = parameter else {
                 return;
             };
@@ -161,10 +163,20 @@ impl TypeChecker {
             };
             let expected = normalized(&parameter.ty, &names, self);
             let actual = testing_argument.unwrap_or_else(|| self.body_ir_argument_type(expression, actual));
+            let view = identity
+                .and_then(|identity| self.type_info.declarations.ownership_contracts.get(identity))
+                .zip(slot)
+                .and_then(|(contract, slot)| {
+                    crate::typechecker::ownership_contracts::view_argument_value(contract, slot, &actual)
+                });
             // A native slice is not the source byte buffer used by legacy inference. Preserve the selected
-            // reference at the source instantiation boundary, before argument storage is chosen.
-            let native_slice = self.body_ir_native_slice_argument(expression);
-            let actual = native_slice.as_ref().unwrap_or(&actual);
+            // reference at the source instantiation boundary unless a checked view slot already lends it.
+            let native_slice = if view.is_none() {
+                self.body_ir_native_slice_argument(expression)
+            } else {
+                None
+            };
+            let actual = view.or(native_slice.as_ref()).unwrap_or(&actual);
             if testing_channel {
                 self.type_info
                     .expressions
@@ -216,7 +228,7 @@ impl TypeChecker {
                 self.type_info.calls.inferred_call_result_types.insert(span, result);
             }
         } else {
-            self.retain_open_source_call(info, &names, &bindings, span, identity);
+            self.retain_open_source_call(info, &names, &bindings, legacy_bindings, span, identity);
         }
     }
 
@@ -536,9 +548,12 @@ impl TypeChecker {
 }
 
 /// The Body IR names of a function's type parameters, distinguishing bounded and Rust-capability-bounded binders.
-fn body_ir_type_parameter_names(info: &FunctionInfo) -> Vec<String> {
-    crate::body_ir_parameter_names::parameter_names(info.type_params.iter().map(|name| {
-        let bounds = info.type_param_bound_details.get(name);
+pub(super) fn body_ir_type_parameter_names(
+    parameters: &[String],
+    bound_details: &HashMap<String, Vec<TypeBoundInfo>>,
+) -> Vec<String> {
+    crate::body_ir_parameter_names::parameter_names(parameters.iter().map(|name| {
+        let bounds = bound_details.get(name);
         (
             name.as_str(),
             bounds.is_some_and(|bounds| !bounds.is_empty()),

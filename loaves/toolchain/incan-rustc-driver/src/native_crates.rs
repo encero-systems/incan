@@ -53,14 +53,7 @@ pub(crate) fn native_roots(plan: &Plan) -> BTreeSet<&str> {
         .externals
         .iter()
         .filter_map(|external| callee_root(&external.path))
-        .chain(
-            plan.models
-                .iter()
-                .map(|model| &model.library_item)
-                .chain(plan.enums.iter().map(|value| &value.library_item))
-                .filter_map(|item| item.split("::").next())
-                .filter(|root| !root.is_empty()),
-        )
+        .chain(nominal_paths(plan).filter_map(callee_root))
         .collect();
     roots.extend(body_crate_roots(plan));
     if plan.functions.iter().any(|function| {
@@ -89,6 +82,15 @@ pub(crate) fn native_roots(plan: &Plan) -> BTreeSet<&str> {
         }
     }
     roots
+}
+
+/// Native nominal paths retained by lowered class and enum declarations.
+fn nominal_paths(plan: &Plan) -> impl Iterator<Item = &str> {
+    plan.models
+        .iter()
+        .map(|model| model.library_item.as_str())
+        .chain(plan.enums.iter().map(|value| value.library_item.as_str()))
+        .filter(|path| !path.is_empty())
 }
 
 /// Native wrapper paths in declarations require explicit aliases even when no executable call names their crate.
@@ -167,6 +169,11 @@ pub(crate) fn link_externs(
             .chain(closures.iter().flat_map(|closure| &closure.externs))
             .filter(|(name, _)| name == root);
         let Some((_, artifact)) = candidates.next() else {
+            if let Some(path) = nominal_paths(plan).find(|path| callee_root(path) == Some(root)) {
+                return Err(format!(
+                    "Rust type `{path}` has no public path in the selected native closure"
+                ));
+            }
             return Err(format!(
                 "unsupported Body IR native dependency `{root}` in the selected Loaf closure"
             ));
@@ -306,6 +313,25 @@ mod tests {
     use incan_frontend::loaf_index::NativeAnchors;
     use incan_mir_plan_native::types::source_span;
     use std::collections::BTreeSet;
+
+    /// The native link boundary names a signature type that has no path through a bound crate.
+    #[test]
+    fn rejects_a_native_type_with_no_bound_public_path() -> Result<(), Box<dyn std::error::Error>> {
+        let span = source_span("lib.incn", 1, 1);
+        let mut model =
+            crate::plan::ModelDeclaration::new("Value".into(), false, Vec::new(), Vec::new(), Vec::new(), span.clone());
+        model.library_item = "value_owner::Value".into();
+        let plan = Plan::new(Vec::new(), vec![model], Vec::new(), Vec::new(), span);
+        let linked = link_externs(&plan, &[], &[], &[], &BTreeSet::new(), &NativeAnchors::default());
+        let Err(refusal) = linked else {
+            return Err("unbound Rust type was accepted".into());
+        };
+        assert_eq!(
+            refusal,
+            "Rust type `value_owner::Value` has no public path in the selected native closure",
+        );
+        Ok(())
+    }
 
     /// A library whose root re-exports a Rust item of a crate it reaches only through another Loaf (`pub from
     /// pub::models.keys import read_key`, where `models` links `native`) and whose bodies call nothing passes rustc

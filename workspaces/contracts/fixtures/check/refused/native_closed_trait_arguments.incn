@@ -1,0 +1,16 @@
+# behavior: An imported generic trait bound and a qualified associated call refuse the same impossible conversion.
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::convert import From as RustFrom
+
+
+def admits_int[T with RustFrom[int]](value: T) -> bool:
+    """Require a conversion from the native integer type."""
+    return true
+
+
+def main() -> None:
+    """Require a conversion from int to bool through both call boundaries."""
+    println(admits_int(true))
+    invalid: bool = RustFrom.from(9)
+    println(invalid)

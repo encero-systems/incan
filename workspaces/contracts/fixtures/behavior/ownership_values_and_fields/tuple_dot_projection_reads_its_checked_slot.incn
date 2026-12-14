@@ -1,0 +1,11 @@
+# behavior: A tuple dot-position reads the checked slot of a stored tuple
+# expect-stdout:
+#   ink
+#   true
+
+def main() -> None:
+    row = ("ink", true)
+    snapshot = row[1]
+    label = row.0
+    println(label)
+    println(snapshot)

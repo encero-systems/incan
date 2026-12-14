@@ -1,7 +1,10 @@
 """A project's test and program units link its shared library, which each of them describes the same way."""
 
+from rust::std::process import Command
+from std.environ import get_or
 from std.fs import Path
-from files import make_directory, write
+from engine_protocol_fixtures import json_text_is
+from files import make_directory, parse_json, read, write
 from observation import children
 from project_library import (
     LIBRARY_SUFFIX,
@@ -71,7 +74,7 @@ pub def test_a_test_unit_links_its_projects_shared_library() -> Result[None, str
         src.joinpath("test_writer.incn").0,
     ]
     description = linked.to_json()
-    assert description.get("project_library") != None
+    assert description.get("project_library") is not None
     assert with_project_library(project_unit(root, "reader.incn"))?.project_library == None
     # A source root of tests and entry files alone has nothing to share.
     for name in ["reader.incn", "nested/shape.incn"]:
@@ -176,3 +179,70 @@ pub def test_a_change_inside_a_nested_project_leaves_the_enclosing_observation_u
     assert after.files == before.files
     assert after.directories == before.directories
     return Ok(None)
+
+
+pub def test_a_test_reuses_its_native_unit_in_a_new_execution_root() -> Result[None, str]:
+    """
+    Compile and run one project's test with its shared library. Run it in another execution root using the same
+    Bakery and require zero native compilations and zero linker starts.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), "[project]\nname = \"view_fixture\"\nversion = \"0.1.0\"\n")?
+    write(root.joinpath("src/lib.incn"), "\"\"\"The fixture Loaf.\"\"\"\n")?
+    write(root.joinpath("src/answer.incn"), "pub def answer() -> int:\n    return 17\n")?
+    write(
+        root.joinpath("src/test_view.incn"),
+        "from answer import answer\n\ndef test_shared_value() -> None:\n    assert answer() == 17\n",
+    )?
+
+    cold_compilations, _ = run_project_test(root, "first")?
+    assert cold_compilations > 0, "the fresh fixture produced no native compilation evidence"
+    compilations, links = run_project_test(root, "second")?
+    assert (compilations, links) == (0, 0), f"the unchanged test repeated {compilations} compilations and {links} links"
+    return Ok(None)
+
+
+def run_project_test(root: Path, placement: str) -> Result[tuple[int, int], str]:
+    """Run the same source with a fresh executable view and count the native work issued by that command."""
+    execution = root.joinpath(placement)
+    trace = root.joinpath(f"{placement}-trace")
+    make_directory(execution)?
+    make_directory(trace)?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = Command.new(binary)
+        .args(["test", "src/test_view.incn"])
+        .current_dir(root.0)
+        .env("INCAN_BAKERY", root.joinpath("bakery").0)
+        .env("INCAN_ENGINE_TRACE", trace.0)
+        .env("OVEN_TEST_EXECUTION_ROOT", execution.0)
+        .output()
+        .map_err((error) => str(error))?
+    stdout = result.stdout.decode().map_err((error) => str(error))?
+    stderr = result.stderr.decode().map_err((error) => str(error))?
+    report = stdout + stderr
+    assert result.status.success() and "test_view.incn::test_shared_value PASSED" in report, report
+    return native_test_work(trace)
+
+
+def native_test_work(trace: Path) -> Result[tuple[int, int], str]:
+    """Require the ordinary test invocation observation and count compiler and linker spans issued beneath it."""
+    mut invoked = false
+    mut compiled = 0
+    mut linked = 0
+    for path in io_result(trace.glob("engine-*.jsonl"))?:
+        for line in read(path)?.split("\n"):
+            if line == "":
+                continue
+            row = parse_json(line)?
+            if json_text_is(row, "operation", "cli_start") and json_text_is(row, "key", "test"):
+                invoked = true
+            if not json_text_is(row, "kind", "begin"):
+                continue
+            if json_text_is(row, "function", "incan_rustc_driver::native_compile"):
+                compiled += 1
+            if json_text_is(row, "function", "incan_rustc_driver::run_linker"):
+                linked += 1
+    assert invoked, "the trace did not record the test command"
+    return Ok((compiled, linked))

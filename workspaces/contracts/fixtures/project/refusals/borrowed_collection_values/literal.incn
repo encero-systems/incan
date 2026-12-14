@@ -1,0 +1,7 @@
+model Item:
+    name: str
+
+
+def main() -> None:
+    let item: Borrowed[Item] = {"key": Item(name="one")}["key"]
+    println(item.name)

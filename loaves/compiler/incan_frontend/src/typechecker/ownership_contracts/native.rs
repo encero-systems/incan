@@ -19,7 +19,33 @@ use crate::typechecker::type_info::{ProtocolArtifacts, RustInteropArtifacts};
 pub(super) struct NativeResultDependencies {
     pub(super) call: String,
     pub(super) sources: Vec<SourceSlot>,
-    pub(super) carried: Option<usize>,
+    pub(super) storage: NativeResultStorage,
+}
+
+/// The part of a native result that can retain its signature-proven dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NativeResultStorage {
+    /// The native value itself retains its source.
+    Direct,
+    /// One builtin carrier payload retains its source.
+    Payload(usize),
+    /// Both Result payloads retain the same source.
+    SharedResult,
+}
+
+impl NativeResultDependencies {
+    /// Select a single borrowed payload when no other variant can retain the result loan.
+    pub(super) fn carried_payload(&self) -> Option<usize> {
+        match self.storage {
+            NativeResultStorage::Payload(slot) => Some(slot),
+            NativeResultStorage::Direct | NativeResultStorage::SharedResult => None,
+        }
+    }
+
+    /// A carrier cannot itself be substituted for an existing borrowed place.
+    pub(super) fn holds_direct_loan(&self) -> bool {
+        self.storage == NativeResultStorage::Direct
+    }
 }
 
 /// Retain each native call inside the body at `body`, or every native call when the facts are one body's own, as an
@@ -45,6 +71,28 @@ pub(in crate::typechecker) fn retain_native_input_calls(
     for (span, (call, contract)) in calls {
         protocols.native_input_contracts.insert(call.callee.clone(), contract);
         protocols.explicit_input_calls.insert(span, call);
+    }
+}
+
+/// Restore the checked native calls of each invocation frame from that frame's retained graph.
+pub(in crate::typechecker) fn restore_native_input_calls(
+    protocols: &mut ProtocolArtifacts,
+    rust: &RustInteropArtifacts,
+) {
+    for (owner, flow) in &protocols.explicit_input_flow {
+        let graph = match flow {
+            super::InputFlow::Checked { graph, .. } | super::InputFlow::Invalid { graph, .. } => graph,
+            super::InputFlow::Unavailable(_) => continue,
+        };
+        for &span in graph.invocations.keys() {
+            if !protocols.explicit_input_calls.contains_key(&span)
+                && let Some(checked) = rust.checked_calls.get(&span)
+                && let Some((call, contract)) = native_input_call(owner, span, checked)
+            {
+                protocols.native_input_contracts.insert(call.callee.clone(), contract);
+                protocols.explicit_input_calls.insert(span, call);
+            }
+        }
     }
 }
 
@@ -96,10 +144,12 @@ fn native_input_call(
     let call = InputCall {
         site: span,
         kind: InputCallKind::Native,
+        prospective_only: false,
         owner: Some(owner.clone()),
         callee,
         parameters,
         receiver,
+        generic_result_source: None,
     };
     let contract = CheckedOwnershipContract {
         schema_version: 1,
@@ -186,7 +236,7 @@ impl crate::typechecker::TypeChecker {
         Ok(Some(NativeResultDependencies {
             call: call.callee.declaration_name.clone(),
             sources,
-            carried: None,
+            storage: NativeResultStorage::Direct,
         }))
     }
 
@@ -245,13 +295,15 @@ impl crate::typechecker::TypeChecker {
             return Ok(Some(NativeResultDependencies {
                 call: call.path.clone(),
                 sources: Vec::new(),
-                carried: native_result_payload(self, &call.return_type)?,
+                storage: native_result_storage(self, &call.return_type, false)?,
             }));
         }
         let first_argument = usize::from(call.has_receiver);
         let mut sources = Vec::new();
         for (index, loans) in call.signature_loans[..call.parameters.len()].iter().enumerate() {
-            if !loans.iter().any(|loan| is_evidence(loan) && result.contains(loan)) {
+            if !self.type_holds_native_signature_loan(&call.parameters[index].ty)
+                || !loans.iter().any(|loan| is_evidence(loan) && result.contains(loan))
+            {
                 continue;
             }
             let source = if call.has_receiver && index == 0 {
@@ -286,28 +338,34 @@ impl crate::typechecker::TypeChecker {
                 call.path
             ));
         }
+        let storage = native_result_storage(self, &call.return_type, !lifetime_only && sources.len() == 1)?;
         Ok(Some(NativeResultDependencies {
             call: call.path.clone(),
             sources,
-            carried: native_result_payload(self, &call.return_type)?,
+            storage,
         }))
     }
 }
 
-/// Identify the one builtin carrier payload holding a native loan. Direct references and lifetime-bearing native
-/// owners use no payload; competing borrowed payloads require a richer variant-specific contract and stay refused.
-fn native_result_payload(
+/// Identify the borrowed storage of a native result. Both arms can share one source only when the signature proves
+/// one common owner. A computation that requires different owners per arm still needs variant-specific evidence.
+fn native_result_storage(
     checker: &crate::typechecker::TypeChecker,
     result: &ResolvedType,
-) -> Result<Option<usize>, String> {
+    common_owner: bool,
+) -> Result<NativeResultStorage, String> {
     let ResolvedType::Generic(_, arguments) = result else {
-        return Ok(None);
+        return Ok(NativeResultStorage::Direct);
     };
     if result.is_option() {
-        return Ok(arguments
+        let borrowed = arguments
             .first()
-            .is_some_and(|value| checker.type_holds_native_signature_loan(value))
-            .then_some(0));
+            .is_some_and(|value| checker.type_holds_native_signature_loan(value));
+        return Ok(if borrowed {
+            NativeResultStorage::Payload(0)
+        } else {
+            NativeResultStorage::Direct
+        });
     }
     if result.is_result() {
         let borrowed = arguments
@@ -316,12 +374,13 @@ fn native_result_payload(
             .filter_map(|(index, value)| checker.type_holds_native_signature_loan(value).then_some(index))
             .collect::<Vec<_>>();
         return match borrowed.as_slice() {
-            [] => Ok(None),
-            [payload] => Ok(Some(*payload)),
+            [] => Ok(NativeResultStorage::Direct),
+            [payload] => Ok(NativeResultStorage::Payload(*payload)),
+            [0, 1] if common_owner => Ok(NativeResultStorage::SharedResult),
             _ => Err("native Result carries loans in more than one payload".into()),
         };
     }
-    Ok(None)
+    Ok(NativeResultStorage::Direct)
 }
 
 /// Whether a type holds a native reference at any depth: one input lifetime for Rust's elision.
@@ -379,7 +438,7 @@ mod tests {
             .native_carrier_result_dependencies(span)?
             .ok_or("missing native result")?;
         assert_eq!(relation.sources, [SourceSlot::Parameter(0)]);
-        assert_eq!(relation.carried, Some(0));
+        assert_eq!(relation.carried_payload(), Some(0));
         Ok(())
     }
 }

@@ -1,0 +1,20 @@
+# behavior: A Loaf's generic list probe uses the consumer's element equality (#4160)
+# expect-stdout:
+#   true
+
+from pub::query import has
+from std.derives.comparison import Eq
+
+model Column with Eq:
+    name: str
+
+    def __eq__(self, other: Self) -> bool:
+        return self.name == other.name
+
+
+def forward[T](key: T, values: list[T]) -> bool:
+    return has(key, values)
+
+
+def main() -> None:
+    println(forward(Column(name="status"), [Column(name="status")]))

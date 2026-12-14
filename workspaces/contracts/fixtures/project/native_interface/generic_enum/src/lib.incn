@@ -1,0 +1,8 @@
+pub enum Packet[T]:
+    Empty
+    Data(T)
+
+
+pub def example() -> Packet[int]:
+    """Publish an instance of the provider's generic payload."""
+    return Packet.Data(42)

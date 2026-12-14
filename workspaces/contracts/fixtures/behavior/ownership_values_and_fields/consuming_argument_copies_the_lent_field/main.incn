@@ -1,0 +1,15 @@
+# behavior: A consuming argument permits a separate copy of the simultaneously lent field (#4162)
+# expect-stdout:
+#   4
+#   true
+#   2
+#   true
+
+from rust::std::sync import Mutex
+from behavior import inspect, inspect_list
+
+def main() -> None:
+    owner: tuple[str, Mutex[int]] = ("read", Mutex.new(4))
+    inspect(owner.0, owner)
+    list_owner: tuple[list[int], Mutex[int]] = ([3, 5], Mutex.new(4))
+    inspect_list(list_owner.0, list_owner)

@@ -335,7 +335,7 @@ def matched_members(root: Path, pattern: str) -> Result[list[str], str]:
     for segment in pattern.split("/"):
         mut next: list[str] = []
         for prefix in found:
-            mut directory = root
+            mut directory = root.clone()
             if prefix != "":
                 directory = root.joinpath(prefix)
             if not has_glob(segment):
@@ -380,7 +380,7 @@ def segments_match(parts: list[str], patterns: list[str]) -> bool:
 
 def normalized(path: str) -> str:
     """A member path without a leading `./` or a trailing `/`; the root itself is `.`."""
-    mut text = path
+    mut text = path.clone()
     while text.startswith("./"):
         text = text[2:]
     while text.endswith("/") and len(text) > 1:
@@ -539,7 +539,7 @@ def member_operand(command: str, member: Member) -> Result[str, str]:
     if command not in ["run", "check"]:
         return Ok(member.root.0)
     project = intake_result(read_project(member.root))?
-    source_root = Path(source_root_of(project))
+    source_root = Path(source_root_of(project)?)
     program = source_root.joinpath("main.incn")
     if program.is_file():
         return Ok(program.0)

@@ -10,6 +10,7 @@ use internal_models_bindings::{
     empty_registry, encode_metadata, read_record_at, refusal, row_count, row_descriptions, settle, view_len,
     view_request, write_encoded_rows,
 };
+use std::sync::Arc;
 
 const MAX_WIRE_BYTES: i64 = 67_108_864;
 
@@ -25,14 +26,24 @@ pub(crate) fn write_wire_with_budget(
     value: Value,
     budget: &mut Budget,
 ) -> Result<Vec<u8>, String> {
+    let encoded = encoded_descriptions(descriptions)?;
+    write_prepared_wire(key, &encoded, value, budget)
+}
+
+/// Write the typed row using the exact description bytes admitted by its codec.
+fn write_prepared_wire(
+    key: &[u8],
+    descriptions: &Vec<(Vec<u8>, bool)>,
+    value: Value,
+    budget: &mut Budget,
+) -> Result<Vec<u8>, String> {
     let registry = empty_registry(budget).map_err(|error| crumb_message(&error))?;
     let rows = vec![RowRecord {
         key: key.to_vec(),
         value,
     }];
-    let encoded_set = encoded_descriptions(descriptions)?;
     let encoded =
-        write_encoded_rows(&encoded_set, &rows, &registry, false, budget).map_err(|error| crumb_message(&error))?;
+        write_encoded_rows(descriptions, &rows, &registry, false, budget).map_err(|error| crumb_message(&error))?;
     if record_length(encoded.len()) > MAX_WIRE_BYTES {
         return Err("native plan wire exceeds its byte limit".into());
     }
@@ -63,11 +74,11 @@ pub fn admit_wire(encoded: &[u8], supplied: &Vec<Description>, budget: &mut Budg
     Ok(rows)
 }
 
-/// Retain an exact reference dictionary for repeated field reads of one compiler-owned root.
+/// Retain the encoded descriptions for one compiler-owned root across row reads and writes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PreparedWireReader {
     pub(crate) root: Vec<u8>,
-    pub(crate) dictionary: Vec<Vec<u8>>,
+    dictionary: Arc<Vec<(Vec<u8>, bool)>>,
     pub(crate) name: String,
 }
 crate::incan_debug::incan_debug!(PreparedWireReader { root, dictionary, name });
@@ -98,7 +109,7 @@ impl PreparedWireReader {
         budget: &mut Budget,
         slots: &mut Vec<i64>,
     ) -> Result<RowAdmission, String> {
-        for entry in &self.dictionary {
+        for (entry, _) in self.dictionary.iter() {
             request.supply(entry.clone());
         }
         let (remaining_bytes, remaining_elements) = codec_allowance(budget);
@@ -135,18 +146,35 @@ impl PreparedWireReader {
         Ok(row)
     }
 
-    /// Encode the closed reference dictionary once for every later admission.
+    /// Encode the closed dictionary once for later admissions and writes.
     pub fn create(root: &[u8], descriptions: &[Description], name: &str) -> Result<Self, String> {
         let mut boundary = operation_budget(0)?;
         let dictionary = descriptions
             .iter()
-            .map(|description| encode_metadata(&description.metadata, &mut boundary).map_err(|e| crumb_message(&e)))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|description| {
+                let encoded = encode_metadata(&description.metadata, &mut boundary).map_err(|e| crumb_message(&e))?;
+                Ok((encoded, description.mode == DescriptionMode::Inline))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         Ok(Self {
             root: root.to_vec(),
-            dictionary,
+            dictionary: Arc::new(dictionary),
             name: name.to_owned(),
         })
+    }
+
+    /// Write under the same root and description closure used to admit this value later.
+    pub(crate) fn write(&self, value: Value, budget: &mut Budget) -> Result<Vec<u8>, String> {
+        write_prepared_wire(&self.root, &self.dictionary, value, budget)
+    }
+
+    /// Decode the sole row after checking its root and reference descriptions under the same budget.
+    pub(crate) fn read(&self, encoded: &[u8], budget: &mut Budget) -> Result<Value, String> {
+        let row = self.admit(encoded, budget, &mut Vec::new())?;
+        let (bytes, elements) = codec_allowance(budget);
+        let decoded = row.read_record(0, bytes, elements, depth_allowance(budget));
+        settle(&decoded, budget).map_err(|error| binary_message(&error))?;
+        build_value(decoded).map_err(|error| binary_message(&error))
     }
 }
 

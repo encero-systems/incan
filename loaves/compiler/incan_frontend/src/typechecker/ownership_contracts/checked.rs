@@ -15,6 +15,7 @@ use incan_lang::lang::types::ownership;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod prospective_receiver;
 mod result_headers;
 
 struct Signature<'a> {
@@ -52,10 +53,12 @@ impl TypeChecker {
             super::InputCall {
                 site: span,
                 kind: super::InputCallKind::Ordinary,
+                prospective_only: false,
                 owner: Some(owner),
                 callee,
                 parameters: Vec::new(),
                 receiver: Some(Receiver::Immutable),
+                generic_result_source: None,
             },
         );
     }
@@ -94,26 +97,29 @@ impl TypeChecker {
             super::InputCall {
                 site: span,
                 kind: super::InputCallKind::Ordinary,
+                prospective_only: false,
                 owner: Some(owner),
                 callee,
                 parameters,
                 receiver: Some(Receiver::Immutable),
+                generic_result_source: None,
             },
         );
     }
 
-    /// Retain successful selected calls in the isolated body writer. Ordinary candidates are discarded unless the
-    /// completed body independently needs explicit-input analysis. Candidate speculation is discarded with its
-    /// normal call artifacts, and a caller without annotations still owes its callee's explicit contract.
+    /// Retain successful selected calls in the isolated body writer. Ordinary candidates survive while the
+    /// completed body needs executable input analysis or prospective place checking. Candidate speculation is
+    /// discarded with its normal call artifacts, and every caller still owes a selected explicit contract.
     pub(in crate::typechecker) fn record_explicit_input_call(
         &mut self,
         identity: Option<&CanonicalSymbolId>,
         parameters: &[CallableParam],
         receiver: Option<Receiver>,
+        generic_result_source: Option<SourceSlot>,
         span: Span,
     ) {
         self.type_info.record_call_site_callable_params_exact(span, parameters);
-        if let Some(call) = self.explicit_input_call_fact(identity, parameters, receiver, span) {
+        if let Some(call) = self.explicit_input_call_fact(identity, parameters, receiver, generic_result_source, span) {
             self.type_info.protocols.explicit_input_calls.insert(span, call);
         }
     }
@@ -126,6 +132,7 @@ impl TypeChecker {
         identity: Option<&CanonicalSymbolId>,
         receiver: Option<Receiver>,
         declared: &[CallableParam],
+        generic_result_source: Option<SourceSlot>,
         span: Span,
     ) {
         let parameters = self
@@ -134,7 +141,7 @@ impl TypeChecker {
             .unwrap_or(declared)
             .to_vec();
         self.type_info.record_call_site_callable_params_exact(span, &parameters);
-        let call = self.explicit_input_call_fact(identity, &parameters, receiver, span);
+        let call = self.explicit_input_call_fact(identity, &parameters, receiver, generic_result_source, span);
         if let Some(call) = call {
             self.type_info.protocols.explicit_input_calls.insert(span, call);
         }
@@ -153,15 +160,19 @@ impl TypeChecker {
             return;
         };
         let explicit = self.note_held_function_input_modes(parameters);
-        let callee = if explicit {
-            expression
-                .and_then(|value| self.held_function_source(value))
-                .or_else(|| self.type_info.resolved_identity(callee_span))
-        } else {
-            self.type_info.resolved_identity(callee_span)
+        let callee = expression
+            .and_then(|value| self.held_function_source(value))
+            .or_else(|| self.type_info.resolved_identity(callee_span));
+        let Some(callee) = callee.cloned() else {
+            return;
         };
-        let Some(callee) = callee.cloned() else { return };
-        if callee.kind != SemanticSourceTargetKind::Parameter && !explicit {
+        if !matches!(
+            callee.kind,
+            SemanticSourceTargetKind::Parameter
+                | SemanticSourceTargetKind::Local
+                | SemanticSourceTargetKind::Field
+                | SemanticSourceTargetKind::Static
+        ) {
             return;
         }
         self.type_info.protocols.explicit_input_calls.insert(
@@ -169,10 +180,12 @@ impl TypeChecker {
             super::InputCall {
                 site: span,
                 kind: super::InputCallKind::Indirect,
+                prospective_only: callee.kind != SemanticSourceTargetKind::Parameter && !explicit,
                 owner: Some(owner),
                 callee,
                 parameters: parameters.to_vec(),
                 receiver: None,
+                generic_result_source: None,
             },
         );
     }
@@ -181,10 +194,11 @@ impl TypeChecker {
     /// independently established an explicit obligation. Canonical ordinary functions and methods retain their
     /// selected fixed header; noncanonical and incomplete headers stay staged.
     fn explicit_input_call_fact(
-        &self,
+        &mut self,
         identity: Option<&CanonicalSymbolId>,
         parameters: &[CallableParam],
         receiver: Option<Receiver>,
+        generic_result_source: Option<SourceSlot>,
         site: Span,
     ) -> Option<super::InputCall> {
         let callee = identity?;
@@ -203,16 +217,72 @@ impl TypeChecker {
             self.current_body_identity()?;
             super::InputCallKind::Ordinary
         };
-        let call = super::InputCall {
+
+        let mut call = super::InputCall {
             site,
             kind,
+            prospective_only: false,
             owner: self.current_body_identity().cloned(),
             callee: callee.clone(),
             parameters: parameters.to_vec(),
             receiver,
+            generic_result_source: generic_result_source.filter(|_| {
+                self.type_info
+                    .declarations
+                    .ownership_contracts
+                    .get(callee)
+                    .is_none_or(|contract| contract.result_source.is_none())
+            }),
         };
-        self.type_info.selected_input_contract(&call).ok()?;
+        if self.type_info.selected_input_contract(&call).is_err() {
+            self.type_info.selected_prospective_input_contract(&call).ok()?;
+            call.prospective_only = true;
+        }
         Some(call)
+    }
+
+    /// Select a source from the callee's open signature, using only the already checked type substitution.
+    /// Equal concrete argument types never identify a source. The same declared binder must occur in the result
+    /// and in exactly one input, with every borrowed result binder supplied by that input.
+    pub(in crate::typechecker) fn generic_result_source(
+        &self,
+        result: &ResolvedType,
+        parameters: &[CallableParam],
+        receiver_binders: &[String],
+        bindings: &HashMap<String, ResolvedType>,
+    ) -> Option<SourceSlot> {
+        let borrowed: Vec<_> = bindings
+            .iter()
+            .filter(|(_, argument)| self.type_holds_borrow(argument))
+            .map(|(binder, _)| binder.clone())
+            .collect();
+        if borrowed.is_empty() || self.type_holds_borrow(result) {
+            return None;
+        }
+        let mut returned = Vec::new();
+        Self::collect_named_type_params(result, &borrowed, &mut returned);
+        if returned.is_empty() {
+            return None;
+        }
+        let mut source = None;
+        if returned.iter().any(|binder| receiver_binders.contains(binder)) {
+            if !returned.iter().all(|binder| receiver_binders.contains(binder)) {
+                return None;
+            }
+            source = Some(SourceSlot::Receiver);
+        }
+        for (slot, parameter) in parameters.iter().enumerate() {
+            let mut input = Vec::new();
+            Self::collect_named_type_params(&parameter.ty, &returned, &mut input);
+            if input.is_empty() {
+                continue;
+            }
+            if source.is_some() || input.len() != returned.len() {
+                return None;
+            }
+            source = Some(SourceSlot::Parameter(slot));
+        }
+        source
     }
 
     /// Project only the direct input modes owned by the selected declaration into call-local value types.
@@ -243,7 +313,9 @@ impl TypeChecker {
         let imported = identity.is_some_and(|identity| !self.declared_in_current_module(identity));
         let mut output = None;
         for mode in &contract.modes {
-            let Some(slot) = mode.component.parameter else { continue };
+            let Some(slot) = mode.component.parameter else {
+                continue;
+            };
             if !mode.component.children.is_empty() || mode.mode == ownership::OwnershipMode::Reference {
                 continue;
             }
@@ -454,7 +526,9 @@ impl TypeChecker {
                 let Some((header, receiver_type)) = self.collected_ownership_method(owner, method) else {
                     continue;
                 };
-                let Some(identity) = header.identity else { continue };
+                let Some(identity) = header.identity else {
+                    continue;
+                };
                 let parameters: Vec<_> = header.params.iter().map(|parameter| parameter.ty.clone()).collect();
                 let route = self.result_route(
                     &method.node.params,

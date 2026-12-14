@@ -46,7 +46,7 @@ impl BodyBuilder<'_, '_> {
             if invocation.receiver.is_some() {
                 return Err("explicit method inputs require their checked receiver materialization".into());
             }
-            self.lower_explicit_input_args(invocation, arguments, scope, out)
+            self.lower_explicit_input_args(invocation, arguments, None, scope, out)
         })())
     }
 
@@ -64,68 +64,102 @@ impl BodyBuilder<'_, '_> {
         if !self.type_info.has_explicit_input_invocation(span, target) {
             return None;
         }
-        Some((|| {
-            let target = target.ok_or("explicit method call has no canonical target")?;
-            let proof = self
-                .input_body
-                .as_ref()
-                .map_err(|reason| reason.to_string())?
-                .as_ref()
-                .ok_or("explicit method call has no owning source body proof")?;
-            let mut invocation = proof.invocation(span, target)?;
-            let checked = invocation
-                .receiver
-                .take()
-                .ok_or("explicit method call has no checked receiver")?;
-            let access = if checked.owned {
-                IncanInputAccess::Owned
-            } else if checked.exclusive {
-                IncanInputAccess::Exclusive
-            } else {
-                IncanInputAccess::Shared
-            };
-            let receiver = match (checked.source, checked.owned) {
-                (Some(CheckedInputSource::Place { root, fields, elements }), false) => {
-                    let place = self.lower_expr_to_place(receiver, scope, out);
-                    self.authenticate_input_place(&place, &root, &fields, &elements)?;
-                    self.consume_input_source_read(receiver, &place);
-                    let place = self.through_borrow_local(place, access);
-                    let fact = if checked.exclusive {
-                        bir::OwnershipFact::MutBorrow
-                    } else {
-                        bir::OwnershipFact::Borrow
-                    };
-                    bir::Operand::place(place, fact, false)
-                }
-                (Some(CheckedInputSource::Place { root, fields, elements }), true) => {
-                    let ty = self
-                        .type_info
-                        .expr_type(receiver.span)
-                        .map(|ty| self.checked_type(ty))
-                        .ok_or("explicit method receiver has no checked type")?;
-                    let place = self.lower_expr_to_place(receiver, scope, out);
-                    self.authenticate_input_place(&place, &root, &fields, &elements)?;
-                    self.explicit_place_operand(place, &ty, access, receiver)?
-                }
-                (Some(CheckedInputSource::Temporary) | None, _) => {
-                    let ty = self
-                        .type_info
-                        .expr_type(receiver.span)
-                        .map(|ty| self.checked_type(ty))
-                        .ok_or("explicit method receiver has no checked type")?;
-                    let value = self.lower_boundary_value(receiver, Some(&ty), scope, out);
-                    self.explicit_temporary_operand(value, ty, access, receiver.span, scope, out)?
-                }
-                (Some(CheckedInputSource::CarriedLocal), _) => {
-                    return Err("explicit method receiver cannot use a retained carrier local proof".into());
-                }
-                (Some(CheckedInputSource::NativeReference(_)), _) => {
-                    return Err("explicit method receiver needs its own native reference proof".into());
-                }
-            };
-            let (operands, binding) = self.lower_explicit_input_args(invocation, arguments, scope, out)?;
-            Ok((receiver, operands, binding))
-        })())
+        Some(self.bind_checked_method_input(target, receiver, arguments, None, span, scope, out))
+    }
+
+    /// Lower the two source operands through the same invocation proof and slot materialization as a written call.
+    pub(super) fn bind_checked_operator_input(
+        &mut self,
+        receiver: &ast::Spanned<ast::Expr>,
+        right: &ast::Spanned<ast::Expr>,
+        span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> Option<Result<(bir::Operand, Vec<bir::ArgumentElement>, bir::ArgumentBinding), String>> {
+        let target = self.type_info.resolved_identity(span);
+        let proven = self
+            .input_body
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .is_some_and(|proof| proof.has_invocation(span));
+        if !proven && !self.type_info.has_explicit_input_invocation(span, target) {
+            return None;
+        }
+        Some(self.bind_checked_method_input(target, receiver, &[], Some(right), span, scope, out))
+    }
+
+    /// Materialize the authenticated receiver before binding positional operands or written method arguments.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_checked_method_input(
+        &mut self,
+        target: Option<&CanonicalSymbolId>,
+        receiver: &ast::Spanned<ast::Expr>,
+        arguments: &[ast::CallArg],
+        right_operand: Option<&ast::Spanned<ast::Expr>>,
+        span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> Result<(bir::Operand, Vec<bir::ArgumentElement>, bir::ArgumentBinding), String> {
+        let target = target.ok_or("explicit method call has no canonical target")?;
+        let proof = self
+            .input_body
+            .as_ref()
+            .map_err(|reason| reason.to_string())?
+            .as_ref()
+            .ok_or("explicit method call has no owning source body proof")?;
+        let mut invocation = proof.invocation(span, target)?;
+        let checked = invocation
+            .receiver
+            .take()
+            .ok_or("explicit method call has no checked receiver")?;
+        let access = if checked.owned {
+            IncanInputAccess::Owned
+        } else if checked.exclusive {
+            IncanInputAccess::Exclusive
+        } else {
+            IncanInputAccess::Shared
+        };
+        let receiver = match (checked.source, checked.owned) {
+            (Some(CheckedInputSource::Place { root, fields, elements }), false) => {
+                let place = self.lower_expr_to_place(receiver, scope, out);
+                self.authenticate_input_place(&place, &root, &fields, &elements)?;
+                let place = self.through_borrow_local(place, access);
+                let fact = if checked.exclusive {
+                    bir::OwnershipFact::MutBorrow
+                } else {
+                    bir::OwnershipFact::Borrow
+                };
+                bir::Operand::place(place, fact, false)
+            }
+            (Some(CheckedInputSource::Place { root, fields, elements }), true) => {
+                let ty = self
+                    .type_info
+                    .expr_type(receiver.span)
+                    .map(|ty| self.checked_type(ty))
+                    .ok_or("explicit method receiver has no checked type")?;
+                let place = self.lower_expr_to_place(receiver, scope, out);
+                self.authenticate_input_place(&place, &root, &fields, &elements)?;
+                self.explicit_place_operand(place, &ty, access, receiver)?
+            }
+            (Some(CheckedInputSource::Temporary) | None, _) => {
+                let ty = self
+                    .type_info
+                    .expr_type(receiver.span)
+                    .map(|ty| self.checked_type(ty))
+                    .ok_or("explicit method receiver has no checked type")?;
+                let value = self.lower_boundary_value(receiver, Some(&ty), scope, out);
+                self.explicit_temporary_operand(value, ty, access, receiver.span, scope, out)?
+            }
+            (Some(CheckedInputSource::CarriedLocal), _) => {
+                return Err("explicit method receiver cannot use a retained carrier local proof".into());
+            }
+            (Some(CheckedInputSource::NativeReference(_)), _) => {
+                return Err("explicit method receiver needs its own native reference proof".into());
+            }
+        };
+        let (operands, binding) = self.lower_explicit_input_args(invocation, arguments, right_operand, scope, out)?;
+        Ok((receiver, operands, binding))
     }
 
     /// Evaluate in the graph's authenticated order and retain written positions for the existing binding protocol.
@@ -134,6 +168,7 @@ impl BodyBuilder<'_, '_> {
         &mut self,
         invocation: CheckedInputInvocation<'_>,
         arguments: &[ast::CallArg],
+        right_operand: Option<&ast::Spanned<ast::Expr>>,
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> Result<(Vec<bir::ArgumentElement>, bir::ArgumentBinding), String> {
@@ -142,7 +177,14 @@ impl BodyBuilder<'_, '_> {
             .iter()
             .map(DeclaredSlot::from_checked_param)
             .collect::<Vec<_>>();
-        let planned = plan_declared_args("explicit input call", &slots, arguments)?;
+        let planned = if let Some(right) = right_operand {
+            if slots.len() != 1 || invocation.declaration_order {
+                return Err("checked binary operator requires one receiver-first slot".into());
+            }
+            vec![(0, right)]
+        } else {
+            plan_declared_args("explicit input call", &slots, arguments)?
+        };
         if planned.len() != invocation.arguments.len() {
             return Err("explicit input call does not retain every supplied argument".into());
         }
@@ -188,7 +230,12 @@ impl BodyBuilder<'_, '_> {
                     let place = self.lower_expr_to_place(expression, scope, out);
                     self.authenticate_input_place(&place, &root, &fields, &elements)?;
                     let place = self.through_borrow_local(place, argument.access);
-                    self.explicit_place_operand(place, &ty, argument.access, expression)?
+                    if argument.access == IncanInputAccess::Inferred && argument.copies_if_overlapping {
+                        // Keep the checked ordinary read available for call-copy settlement before its owner moves.
+                        self.source_place_operand(place, &ty, hir_span(expression.span))
+                    } else {
+                        self.explicit_place_operand(place, &ty, argument.access, expression)?
+                    }
                 }
                 Some(CheckedInputSource::CarriedLocal) => {
                     return Err("explicit input argument cannot use a retained carrier local proof".into());
@@ -301,32 +348,48 @@ impl BodyBuilder<'_, '_> {
 
     /// Confirm `place` is the checked source place of an explicit input: a local whose identity is `root`, entered
     /// through a whole borrow local's dereference when there is one, then exactly the checked `fields`, with an index
-    /// at each of the `elements` positions. Any other storage is an error.
+    /// or the checked structural tuple field at each of the `elements` positions.
     pub(super) fn authenticate_input_place(
         &self,
         place: &bir::Place,
         root: &CanonicalSymbolId,
         fields: &[CanonicalSymbolId],
-        elements: &[usize],
+        elements: &[(usize, Option<usize>)],
     ) -> Result<(), String> {
-        let local = place
-            .local_id()
-            .and_then(|id| self.locals.get(id.index()))
-            .ok_or("explicit input has no local owner storage")?;
-        // RFC 164: a place reached through a whole native borrow local starts with that borrow's dereference.
-        let through_borrow = usize::from(
-            matches!(place.projection.first(), Some(bir::PlaceElem::Deref))
-                && matches!(local.ty, IncanType::Ref(_) | IncanType::RefMut(_)),
-        );
-        if local.identity.as_deref() != Some(root)
-            || place.projection.len() != fields.len() + elements.len() + through_borrow
-        {
+        let place = self.indexed_alias_source(place);
+        let (identity, through_borrow) = if let Some(global) = place.global() {
+            (Some(&global.identity), 0)
+        } else {
+            let local = place
+                .local_id()
+                .and_then(|id| self.locals.get(id.index()))
+                .ok_or("explicit input has no owner storage")?;
+            // A whole native reference local adds its physical dereference before the checked projections.
+            let through_borrow = usize::from(
+                matches!(place.projection.first(), Some(bir::PlaceElem::Deref))
+                    && matches!(local.ty, IncanType::Ref(_) | IncanType::RefMut(_)),
+            );
+            (local.identity.as_deref(), through_borrow)
+        };
+        if identity != Some(root) || place.projection.len() != fields.len() + elements.len() + through_borrow {
             return Err("explicit input storage differs from its checked source owner".into());
         }
         let mut fields = fields.iter();
         for (position, projection) in place.projection.iter().enumerate().skip(through_borrow) {
-            if elements.contains(&position) {
-                if !matches!(projection, bir::PlaceElem::Index(_)) {
+            if let Some((_, tuple_slot)) = elements.iter().find(|(at, _)| *at == position) {
+                let expected = match (tuple_slot, projection) {
+                    (None, bir::PlaceElem::Index(_)) => true,
+                    (
+                        Some(slot),
+                        bir::PlaceElem::Field {
+                            name,
+                            canonical: None,
+                            structural: true,
+                        },
+                    ) => name.parse::<usize>() == Ok(*slot),
+                    _ => false,
+                };
+                if !expected {
                     return Err("explicit input storage differs from its checked element projection".into());
                 }
             } else {
@@ -389,7 +452,6 @@ impl BodyBuilder<'_, '_> {
                 return Err("ordinary non-Copy input requires its inferred access proof".into());
             }
         };
-        self.consume_input_source_read(expression, &place);
         Ok(bir::Operand::place(place, fact, last_use))
     }
 

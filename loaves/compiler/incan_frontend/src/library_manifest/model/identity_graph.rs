@@ -6,6 +6,9 @@ use super::{
     SemanticSourceTargetKind, Serialize, SymbolNamespace, SymbolOrigin, export_identity_from_checked,
 };
 use incan_semantics_core::stable_identity::DeclarationSignature;
+use std::collections::BTreeMap;
+
+use crate::rust_abi_cache::NativeDeclaration;
 
 /// Serialized schema version for the public export identity graph.
 pub const LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION: u32 = 2;
@@ -140,6 +143,33 @@ impl LibraryIdentityGraph {
                 .as_ref()
                 .is_some_and(|identity| identity.represents(canonical))
         })
+    }
+
+    /// Resolve a retained type to the provider's current declaration. Module-level nominals have a stable identity
+    /// independent of position. Other declaration forms retain exact matching. Multiple routes to the same
+    /// declaration agree, while competing declarations cannot supply a binding.
+    pub(crate) fn retained_type_declaration(&self, recorded: &CanonicalSymbolId) -> Option<&CanonicalIdentityExport> {
+        let position_independent = matches!(
+            recorded.kind,
+            SemanticSourceTargetKind::Model
+                | SemanticSourceTargetKind::Class
+                | SemanticSourceTargetKind::Trait
+                | SemanticSourceTargetKind::Enum
+                | SemanticSourceTargetKind::Newtype
+        );
+        let mut candidates = self
+            .exports
+            .iter()
+            .filter_map(|export| export.canonical.as_ref())
+            .filter(|identity| {
+                if position_independent {
+                    identity.represents_declaration(recorded)
+                } else {
+                    identity.represents(recorded)
+                }
+            });
+        let selected = candidates.next()?;
+        candidates.all(|candidate| candidate == selected).then_some(selected)
     }
 
     /// Return the declaring compiler's signature for this exact selected function, including overload provenance.
@@ -478,6 +508,15 @@ impl CanonicalIdentityExport {
         let Ok(end) = u64::try_from(identity.declaration_span.end) else {
             return false;
         };
+        self.represents_declaration(identity)
+            && self.declaration_span.start == start
+            && self.declaration_span.end == end
+            && self.declaration_span.expansion == identity.declaration_span.expansion
+    }
+
+    /// Compare the stable declaration fields shared by a module-level nominal and its positioned export.
+    /// Callable overloads also need a signature, and use the exact positioned comparison above.
+    fn represents_declaration(&self, identity: &CanonicalSymbolId) -> bool {
         let origin_matches = match (&self.origin, &identity.origin) {
             (
                 CanonicalIdentityOriginExport::Package { library, module_path },
@@ -496,9 +535,6 @@ impl CanonicalIdentityExport {
             && origin_matches
             && self.declaration_name == identity.declaration_name
             && self.kind == identity.kind.as_str()
-            && self.declaration_span.start == start
-            && self.declaration_span.end == end
-            && self.declaration_span.expansion == identity.declaration_span.expansion
             && identity.scope_discriminant.is_none()
     }
 }
@@ -625,9 +661,15 @@ pub struct LibraryRustAbi {
     /// Canonical Rust item metadata keyed by `RustItemMetadata::canonical_path`.
     #[serde(default)]
     pub items: Vec<RustItemMetadata>,
-    /// Digest of the indexed `<name>.rustabi` asset containing dependency-owned native facts.
+    /// Revision of the independently indexed Rust declarations in the Loaf's record set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_digest: Option<String>,
+    /// Public Rust bindings available directly from the selected declaration set.
+    #[serde(skip)]
+    pub binding_paths: std::collections::BTreeSet<String>,
+    /// Invocation-local witnesses that follow checked items into the declaration record publisher.
+    #[serde(skip)]
+    pub declarations: BTreeMap<String, NativeDeclaration>,
 }
 
 /// Default Rust ABI schema version for manifest payloads that predate explicit serde fields.
@@ -647,6 +689,8 @@ impl LibraryRustAbi {
             schema_version: RUST_ABI_SCHEMA_VERSION,
             items,
             cache_digest: None,
+            binding_paths: Default::default(),
+            declarations: BTreeMap::new(),
         })
     }
 
@@ -654,6 +698,17 @@ impl LibraryRustAbi {
     /// proofs.
     pub fn get(&self, canonical_path: &str) -> Option<&RustItemMetadata> {
         self.items.iter().find(|item| item.canonical_path == canonical_path)
+    }
+
+    /// Reconstruct the native selection from admitted metadata without loading its declaration rows.
+    pub(crate) fn for_index(cache_digest: String, binding_paths: std::collections::BTreeSet<String>) -> Self {
+        Self {
+            schema_version: RUST_ABI_SCHEMA_VERSION,
+            items: Vec::new(),
+            cache_digest: Some(cache_digest),
+            binding_paths,
+            declarations: BTreeMap::new(),
+        }
     }
 }
 

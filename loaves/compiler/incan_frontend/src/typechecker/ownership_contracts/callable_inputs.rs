@@ -1,8 +1,8 @@
 //! Project authored function-type inputs at the checker and executable boundaries.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
 
+use incan_lang::lang::callables;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_lang::lang::types::ownership::{self, OwnershipMode};
 use incan_semantics_core::{
@@ -10,8 +10,10 @@ use incan_semantics_core::{
 };
 
 use crate::ast::{Expr, Span, Spanned};
-use crate::symbols::{CallableParam, ResolvedType};
+use crate::symbols::{CallableParam, ResolvedType, TypeInfo};
 use crate::typechecker::{TypeCheckInfo, TypeChecker};
+
+use super::CallInputOverlap;
 
 /// A named value can accept a shared input without `Clone` only if its settled frame already borrows the slot.
 struct CallableCloneRequirement<'a> {
@@ -25,6 +27,104 @@ struct CallableCloneRequirement<'a> {
     input: &'a ResolvedType,
     /// The function value expression, where the implicit clone would be introduced.
     site: Span,
+    /// The caller lends a membership probe on every comparison.
+    membership: bool,
+    /// The checking obligation applies only if the destination settles as a lending slot.
+    inferred: bool,
+}
+
+/// One source use whose acceptance depends on the selected callable lending an uncopyable input.
+#[derive(Debug, Clone)]
+pub struct CallableInputCheck {
+    target: CanonicalSymbolId,
+    requirement: InputRequirement,
+}
+
+/// Source conditions that depend on the exact selected callable's settled input slots.
+#[derive(Debug, Clone)]
+enum InputRequirement {
+    Lend {
+        slot: usize,
+        parameter: String,
+        value: String,
+        borrowed: Option<String>,
+        site: Span,
+        inferred: bool,
+    },
+    Overlap(CallInputOverlap),
+}
+
+impl CallableInputCheck {
+    /// The declaration whose settled input access is required at this use.
+    pub fn target(&self) -> &CanonicalSymbolId {
+        &self.target
+    }
+
+    /// Locate an inferred conversion in the checked module's function-value storage.
+    pub fn inferred_destination(&self) -> Option<(Span, usize)> {
+        match &self.requirement {
+            InputRequirement::Lend {
+                site,
+                slot,
+                inferred: true,
+                ..
+            } => Some((*site, *slot)),
+            _ => None,
+        }
+    }
+
+    /// A shared frame satisfies the source requirement. A frame taking ownership needs a copy, and a missing
+    /// frame proves neither access mode.
+    pub fn refusal(
+        &self,
+        frame: Option<&incan_semantics_core::body_ir::Body>,
+    ) -> Option<crate::diagnostics::CompileError> {
+        let InputRequirement::Lend {
+            slot,
+            parameter,
+            value,
+            borrowed,
+            site,
+            inferred,
+        } = &self.requirement
+        else {
+            let InputRequirement::Overlap(pair) = &self.requirement else {
+                return None;
+            };
+            return pair.refusal(frame?);
+        };
+        let target = &self.target.declaration_name;
+        let error = match frame.and_then(|frame| frame.params.get(*slot)) {
+            Some(parameter) if parameter.input_access.is_shared() => return None,
+            Some(_) if *inferred => crate::diagnostics::CompileError::type_error(
+                format!("Cannot pass consuming callable '{target}' to a lending input"),
+                *site,
+            )
+            .with_stable_code("INCAN-T0123")
+            .with_primary_label(format!("parameter '{parameter}' needs its own value and {value} cannot be cloned"))
+            .with_hint(format!(
+                "Write '{}[T]' on the slot or pass a reader",
+                OwnershipMode::Owned.as_str()
+            )),
+            Some(_) => match borrowed {
+                Some(borrowed) => crate::diagnostics::errors::borrowed_value_without_clone(borrowed, value, *site)
+                    .with_primary_label(format!("parameter '{parameter}' of '{target}' needs its own value")),
+                None => crate::diagnostics::CompileError::type_error(
+                    format!("Membership cannot compare {value} because its __eq__ takes ownership of its operand"),
+                    *site,
+                )
+                .with_stable_code("INCAN-T0123")
+                .with_note("The searched value must be available to compare against each stored element, and its type cannot be copied"),
+            },
+            None => crate::diagnostics::CompileError::type_error(
+                format!("Cannot prove that '{target}' borrows its parameter '{parameter}'"),
+                *site,
+            )
+            .with_stable_code("INCAN-T0123")
+            .with_note("This callable type lends the value, and its type cannot be cloned"),
+        };
+        Some(error)
+    }
 }
 
 /// Access supported by the fixed frame of an Incan function type.
@@ -79,32 +179,47 @@ impl TypeChecker {
     pub(in crate::typechecker) fn retain_callable_bound_input_call(&mut self, callee: &Spanned<Expr>, span: Span) {
         let Some(crate::typechecker::ResolvedMethodDispatch::Trait {
             trait_name,
-            module_path: Some(module),
+            module_path,
             type_args,
+            receiver_is_mutable: false,
             ..
         }) = self.type_info.resolved_method_call(span).map(|call| &call.dispatch)
         else {
             return;
         };
-        if !type_args.iter().any(|ty| self.function_input_mode(ty).is_some()) {
+        let Some(values) = self.type_info.body_ir_call_site_callable_params(span) else {
+            return;
+        };
+        let callable = module_path
+            .as_deref()
+            .and_then(|module| self.callable_trait_for_identity(module, trait_name))
+            .or_else(|| {
+                let selected = self.type_info.resolved_identity(span)?;
+                let path = self.standard_declaring_module(selected)?;
+                (selected.kind == SemanticSourceTargetKind::Method
+                    && callables::METHOD_NAMES.contains(&selected.declaration_name.as_str())
+                    && callables::module_path_matches(&path))
+                .then(|| callables::for_arity(values.len()))
+                .flatten()
+            });
+        let Some(callable) = callable else {
+            return;
+        };
+        let arity = callables::info_for(callable).arity;
+        if values.len() != arity || type_args.len() != arity + 1 {
             return;
         }
-        let Some(callable) = self.callable_trait_for_identity(module, trait_name) else {
-            return;
-        };
-        let arity = incan_lang::lang::callables::info_for(callable).arity;
-        let Some(values) = self
-            .type_info
-            .call_site_callable_params(span)
-            .filter(|values| values.len() == arity && type_args.len() == arity + 1)
-        else {
-            return;
-        };
         let mut parameters = values.to_vec();
         for (parameter, written) in parameters.iter_mut().zip(type_args) {
             parameter.ty = written.clone();
         }
+        let explicit = parameters
+            .iter()
+            .any(|parameter| self.function_input_mode(&parameter.ty).is_some());
         self.record_indirect_input_call(Some(callee), callee.span, &parameters, span);
+        if !explicit && let Some(call) = self.type_info.protocols.explicit_input_calls.get_mut(&span) {
+            call.prospective_only = true;
+        }
     }
 
     /// Resolve an input wrapper through the active scope before assigning it a callable contract.
@@ -295,8 +410,7 @@ impl TypeChecker {
         }
         if (source, destination) == (Inferred, Shared)
             && !self.type_info.plain_callable_input_lends(value)
-            && !self.input_copy_value(value)
-            && !self.is_clone_type(value)
+            && !self.can_supply_call_copy(value)
         {
             let value = self.diagnostic_type(value);
             let subject = match &expression.node {
@@ -315,20 +429,22 @@ impl TypeChecker {
         None
     }
 
-    /// Collect open clone requirements from contextual named items. Ordinary types and other holders do not need
-    /// to read a settled frame. The declaration type and the contextual callable type are independent checked facts.
+    /// Collect open clone requirements from contextual named items. An ordinary slot's requirement is conditional
+    /// on the settled mode of the checked destination; a written borrowed slot already requires lending.
     fn callable_clone_requirements(&self) -> impl Iterator<Item = CallableCloneRequirement<'_>> {
         self.type_info
             .expressions
-            .body_ir_expr_types
+            .expr_types
             .iter()
-            .flat_map(move |(&site, destination)| {
-                let selected = match (
-                    self.type_info.resolved_identity(site),
-                    self.type_info.expr_type(site),
-                    destination,
-                ) {
-                    (Some(target), Some(ResolvedType::Function(source, _)), ResolvedType::Function(slots, _))
+            .flat_map(move |(&site, actual)| {
+                let destination = self
+                    .type_info
+                    .expressions
+                    .body_ir_expr_types
+                    .get(&site)
+                    .unwrap_or(actual);
+                let selected = match (self.type_info.resolved_identity(site), actual, destination) {
+                    (Some(target), ResolvedType::Function(source, _), ResolvedType::Function(slots, _))
                         if target.kind == SemanticSourceTargetKind::Function && source.len() == slots.len() =>
                     {
                         Some((target, source.iter().zip(slots).enumerate()))
@@ -337,13 +453,16 @@ impl TypeChecker {
                 };
                 selected.into_iter().flat_map(move |(target, parameters)| {
                     parameters.filter_map(move |(slot, (from, to))| {
-                        let (IncanInputAccess::Shared, input) = self.function_input_mode(&to.ty)? else {
-                            return None;
+                        let (input, inferred) = match self.function_input_mode(&to.ty) {
+                            Some((IncanInputAccess::Shared, input)) => (input, false),
+                            None if !to.is_mut && !matches!(to.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_)) => {
+                                (&to.ty, true)
+                            }
+                            _ => return None,
                         };
                         if self.function_input_mode(&from.ty).is_some()
                             || matches!(from.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_))
-                            || self.input_copy_value(input)
-                            || self.is_clone_type(input)
+                            || self.can_supply_call_copy(input)
                         {
                             return None;
                         }
@@ -353,128 +472,112 @@ impl TypeChecker {
                             parameter: from.name.as_deref()?,
                             input,
                             site,
+                            membership: false,
+                            inferred,
                         })
                     })
                 })
             })
     }
 
-    /// Render the same materialization failure as a direct borrowed call, at the function's conversion site.
-    fn callable_clone_diagnostic(
-        &self,
-        requirement: &CallableCloneRequirement<'_>,
-    ) -> crate::diagnostics::CompileError {
-        let value = self.diagnostic_type(requirement.input);
-        let borrowed = self.diagnostic_type(&ResolvedType::Ref(Box::new(requirement.input.clone())));
-        crate::diagnostics::errors::borrowed_value_without_clone(&borrowed, &value, requirement.site)
-            .with_primary_label(format!(
-                "parameter '{}' of '{}' needs its own value",
-                requirement.parameter, requirement.target.declaration_name
-            ))
-    }
-
-    /// A named function requires a settled frame to show that a non-cloneable parameter can stay borrowed.
-    fn unproved_callable_clone(requirement: &CallableCloneRequirement<'_>) -> crate::diagnostics::CompileError {
-        crate::diagnostics::CompileError::type_error(
-            format!(
-                "Cannot prove that '{}' borrows its parameter '{}'",
-                requirement.target.declaration_name, requirement.parameter,
-            ),
-            requirement.site,
-        )
-        .with_stable_code("INCAN-T0123")
-        .with_note("This callable type lends the value, and its type cannot be cloned")
-    }
-
-    /// Ask the normal Body IR input settlement to resolve the named items for which a shared destination cannot
-    /// materialize a clone. A diagnostics-only request ordinarily has no reason to construct executable frames.
-    pub fn check_callable_clone_requirements(
-        &self,
-        module: &crate::parsed_module::ParsedModule,
-        registry_package: &str,
-        library_package: Option<&str>,
-        include_inline_tests: bool,
-    ) -> Vec<crate::diagnostics::CompileError> {
-        let mut requirements = self.callable_clone_requirements().collect::<Vec<_>>();
-        requirements.sort_unstable_by_key(|requirement| (requirement.site, requirement.slot));
-        let mut errors = Vec::new();
-        requirements.retain(|requirement| {
-            let Some(frame) = self
-                .type_info
-                .selected_callable_body(requirement.target.declaration_span)
-                .filter(|frame| frame.canonical.as_ref() == Some(requirement.target))
-            else {
-                return true;
-            };
-            errors.extend(self.check_callable_clone_frame(requirement, Some(frame)));
-            false
-        });
-        if requirements.is_empty() {
-            return errors;
-        }
-        let Ok(provider_operations) = crate::body_ir::ProviderOperationCatalog::from_loaves(&self.loaves) else {
-            errors.extend(requirements.iter().map(Self::unproved_callable_clone));
-            return errors;
+    /// Record a concrete probe that must be lent because its element type cannot be copied.
+    pub(in crate::typechecker) fn note_membership_operand(&mut self, input: &ResolvedType, site: Span) {
+        let input = match input {
+            ResolvedType::Ref(referent) => referent.as_ref(),
+            _ => input,
         };
-        let published = requirements
+        if self.uncopyable_authored_equality(input).is_some() {
+            let operands = self.type_info.calls.membership_operand_checks.entry(site).or_default();
+            if !operands.contains(input) {
+                operands.push(input.clone());
+            }
+        }
+    }
+
+    /// Resolve checked concrete probes to the declaring type's own boolean equality.
+    fn membership_clone_requirements(&self) -> impl Iterator<Item = CallableCloneRequirement<'_>> {
+        self.type_info
+            .calls
+            .membership_operand_checks
             .iter()
-            .map(|requirement| requirement.target)
-            .filter(
-                |target| matches!(&target.origin, SymbolOrigin::Package { library, .. } if library != registry_package),
-            )
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let Ok(dependencies) =
-            crate::executable_resolution::resolve_loaf_declarations(&self.loaves, &published, &BTreeSet::new())
-        else {
-            errors.extend(requirements.iter().map(Self::unproved_callable_clone));
-            return errors;
-        };
-        let context = crate::body_ir::BodyIrContext {
-            modules: (&dependencies.modules).into(),
-            provider_operations: &provider_operations,
-            registry_package: Some(registry_package),
-            library_package,
-            include_inline_tests,
-        };
-        let lowered =
-            crate::body_ir::build_body_ir_module(&module.ast, &module.path_segments, &self.type_info, &context);
-        let frames = std::iter::once(&lowered)
-            .chain(&dependencies.modules)
-            .flat_map(|module| {
-                module
-                    .bodies
-                    .iter()
-                    .filter_map(|body| Some((body.canonical.as_ref()?, body)))
-                    .chain(
-                        module
-                            .loaf_callables
-                            .iter()
-                            .filter_map(|callable| Some((&callable.canonical, callable.declaration_frame()?))),
-                    )
+            .flat_map(move |(&site, operands)| {
+                operands.iter().filter_map(move |input| {
+                    Some(CallableCloneRequirement {
+                        target: self.uncopyable_authored_equality(input)?,
+                        slot: 1,
+                        parameter: "other",
+                        input,
+                        site,
+                        membership: true,
+                        inferred: false,
+                    })
+                })
             })
-            .collect::<HashMap<_, _>>();
-        errors.extend(requirements.iter().filter_map(|requirement| {
-            self.check_callable_clone_frame(requirement, frames.get(requirement.target).copied())
-        }));
-        errors
     }
 
-    /// The settled declaration either borrows the slot or needs its own value. A missing frame proves neither.
-    fn check_callable_clone_frame(
-        &self,
-        requirement: &CallableCloneRequirement<'_>,
-        frame: Option<&incan_semantics_core::body_ir::Body>,
-    ) -> Option<crate::diagnostics::CompileError> {
-        match frame.and_then(|frame| frame.params.get(requirement.slot)) {
-            Some(parameter) if parameter.input_access.is_shared() => None,
-            Some(_) => Some(self.callable_clone_diagnostic(requirement)),
-            None => Some(Self::unproved_callable_clone(requirement)),
+    /// Select only the operand of the same-type authored slot, excluding inherited operator-only comparisons.
+    fn uncopyable_authored_equality(&self, input: &ResolvedType) -> Option<&CanonicalSymbolId> {
+        use incan_lang::lang::magic_methods::{self, MagicMethodId};
+
+        let (ResolvedType::Named(owner) | ResolvedType::Generic(owner, _)) = input else {
+            return None;
+        };
+        let (methods, parameters) = match self.lookup_semantic_type_info(owner)? {
+            TypeInfo::Model(model) => (&model.methods, &model.type_params),
+            TypeInfo::Class(class) => (&class.methods, &class.type_params),
+            TypeInfo::Enum(declaration) => (&declaration.methods, &declaration.type_params),
+            TypeInfo::Newtype(newtype) if !newtype.is_rusttype => (&newtype.methods, &newtype.type_params),
+            _ => return None,
+        };
+        let method = methods.get(magic_methods::as_str(MagicMethodId::Eq))?;
+        if method.owner.as_deref() != Some(owner)
+            || !super::super::derive_contract::standard_comparison_signature(method, owner, parameters)
+            || !self.value_type_cannot_be_copied(input)
+        {
+            return None;
         }
+        method.identity.as_ref()
+    }
+
+    /// Retain the source spellings and exact slot of each use that needs a settled input-access decision.
+    /// The ordinary checked-source Body IR supplies those decisions to every command.
+    pub fn callable_input_checks(&self) -> Vec<CallableInputCheck> {
+        let mut requirements = self.callable_clone_requirements().collect::<Vec<_>>();
+        requirements.extend(self.membership_clone_requirements());
+        requirements.sort_by_key(|requirement| (requirement.site, requirement.slot));
+        requirements
+            .into_iter()
+            .map(|requirement| CallableInputCheck {
+                target: requirement.target.clone(),
+                requirement: InputRequirement::Lend {
+                    slot: requirement.slot,
+                    parameter: requirement.parameter.to_owned(),
+                    value: self.diagnostic_type(requirement.input),
+                    borrowed: (!requirement.membership)
+                        .then(|| self.diagnostic_type(&ResolvedType::Ref(Box::new(requirement.input.clone())))),
+                    site: requirement.site,
+                    inferred: requirement.inferred,
+                },
+            })
+            .collect()
     }
 }
 
 impl TypeCheckInfo {
+    /// Only uncloneable projections can change the outcome of a diagnostic-only call. Restore the obligation from
+    /// checked source facts so a callee edit can use the caller's existing checker product.
+    pub fn call_overlap_checks(&self) -> impl Iterator<Item = CallableInputCheck> + '_ {
+        self.protocols.call_input_overlaps.values().flat_map(|call| {
+            call.pairs
+                .iter()
+                .filter(|pair| pair.requires_refusal_check())
+                .map(|pair| CallableInputCheck {
+                    target: call.target.clone(),
+                    requirement: InputRequirement::Overlap(pair.clone()),
+                })
+        })
+    }
+
     /// Locate the original and contextual types of a held conversion. A named function's contextual type describes
     /// its existing item conversion, so its original declaration remains the authority for selecting its frame.
     pub(crate) fn held_callable_conversion(
@@ -544,6 +647,9 @@ impl TypeCheckInfo {
     /// A module-qualified function keeps its lexical identity and checked function type. A field read needs
     /// storage proof even if one of its recorded facts happens to name a function.
     pub(super) fn immutable_ownership_value(&self, expression: &Spanned<Expr>) -> bool {
+        if self.rust.checked_constants.contains_key(&expression.span) {
+            return true;
+        }
         self.resolved_identity(expression.span)
             .is_some_and(|identity| match expression.node {
                 Expr::Ident(_) | Expr::Field(..) if identity.kind == SemanticSourceTargetKind::Function => {

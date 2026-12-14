@@ -28,6 +28,13 @@ impl TypeChecker {
         let identity = method_info.identity.clone();
         let receiver = method_info.receiver;
         let declared_params = method_info.params.clone();
+        let generic_result_source = if receiver.is_some() {
+            let bindings = self.receiver_type_param_bindings(receiver_ty);
+            let binders = bindings.keys().cloned().collect::<Vec<_>>();
+            self.generic_result_source(&method_info.return_type, &declared_params, &binders, &bindings)
+        } else {
+            None
+        };
         let returns_receiver = method_info.receiver.is_some() && method_info.return_type == ResolvedType::SelfType;
         if let Some(identity) = identity.clone() {
             self.record_selected_method_identity(&method_info, receiver_ty, source_trait, call_site_span, identity);
@@ -50,7 +57,13 @@ impl TypeChecker {
         );
         let site = call_site_span;
         if self.errors.len() == first_error {
-            self.record_selected_method_input_call(identity.as_ref(), receiver, &declared_params, call_site_span);
+            self.record_selected_method_input_call(
+                identity.as_ref(),
+                receiver,
+                &declared_params,
+                generic_result_source,
+                call_site_span,
+            );
         }
         self.type_info.calls.body_ir_self_result_methods.remove(&site);
         if returns_receiver
@@ -370,11 +383,14 @@ impl TypeChecker {
         let project_source = callee_identity
             .as_ref()
             .is_some_and(|identity| self.callable_source_is_in_current_project(identity));
+        let written_arguments =
+            (!explicit_type_args.is_empty()).then(|| Self::arguments_with_parameter_types(&info.params, args));
         self.emit_explicit_bound_errors(
             (func_name, project_source),
             &info.type_param_bounds,
             &info.type_param_bound_details,
             &instantiation,
+            written_arguments.as_deref().unwrap_or(&arguments),
             Self::type_argument_origin(explicit_type_args),
             call_span,
         );
@@ -419,6 +435,23 @@ impl TypeChecker {
                 !explicit_type_args.is_empty(),
             );
         }
+        if explicit_type_args.is_empty() && self.errors.len() == errors_before_call {
+            self.refuse_unsettled_call_type_params(
+                OpenTypeParamCall {
+                    callee: func_name,
+                    method: false,
+                    declaration: callee_identity.as_ref(),
+                    type_params: &info.type_params,
+                    bound_details: &info.type_param_bound_details,
+                    params: &info.params,
+                    return_type: &info.return_type,
+                    args,
+                    bindings: &type_bindings,
+                    span: call_span,
+                },
+                false,
+            );
+        }
         if explicit_arity_ok && self.errors.len() == errors_before_call {
             self.retain_body_ir_parameter_requirements(&resolved_params, args, callee_identity.as_ref());
             let templates =
@@ -430,7 +463,8 @@ impl TypeChecker {
                 self.retain_contextual_literal_type(expression, expected, callee_identity.as_ref(), Some(template));
             }
             self.retain_declared_nominal_result(call_span, &info.return_type, &type_bindings, callee_identity.as_ref());
-            self.record_explicit_input_call(callee_identity.as_ref(), &resolved_params, None, call_span);
+            let source = self.generic_result_source(&info.return_type, &info.params, &[], &type_bindings);
+            self.record_explicit_input_call(callee_identity.as_ref(), &resolved_params, None, source, call_span);
         }
         // Expression checking reads a closed native frozen result through its source frozen view.
         self.type_info

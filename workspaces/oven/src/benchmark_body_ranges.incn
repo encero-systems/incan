@@ -83,7 +83,7 @@ pub def range_key(digest: str, identity: str, offset: int, absolute: int) -> str
 
 pub def needed_ranges(roots: list[BodyDemand], surfaces: Dict[str, Surface], fragment_digests: Dict[str, str]) -> Result[tuple[Dict[str, int], set[str], set[str]], str]:
     """Start with settled roots and follow published type-context, private, transitive and lazy-default edges."""
-    mut pending = roots
+    mut pending = roots.clone()
     mut visited: set[str] = set()
     mut ranges: Dict[str, int] = {}
     mut packages: set[str] = set()
@@ -122,14 +122,14 @@ pub def needed_ranges(roots: list[BodyDemand], surfaces: Dict[str, Surface], fra
                 start = int(offset)
                 size = int(length)
                 ranges[range_key(surface.digest, item.identity, start, surface.prefix + start)] = size
-                for dependency in requirements:
-                    pending.append(BodyDemand(identity=encode_incan_symbol_identity(dependency), requester=package, optional=false))
                 raw = match surface.payload.slice(start, size):
                     Some(part) => part.to_bytes()
                     None => return Err(f"invalid published fragment range: {item.identity}")
                 if surface.sealed and hexlify(sha256.digest(raw)) != fragment_digests.get(package + "\t" + item.identity, ""):
                     return Err(f"fragment differs from its sealed range: {item.identity}")
                 fragment = surface.index.decode_declaration(identity, raw).map_err((error) => str(error))?
+                for dependency in requirements:
+                    pending.append(BodyDemand(identity=encode_incan_symbol_identity(dependency), requester=package, optional=false))
                 match fragment:
                     ExecutableDeclaration.NominalWithTraits(_, implementations) =>
                         for link in implementations:

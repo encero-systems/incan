@@ -10,7 +10,6 @@ use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::plan_index;
 use crate::trait_links::contains;
-use crate::unions::collect_unions;
 
 /// Require one actual Callable1 adoption, one complete checked slot, and its exact immutable source ABI.
 pub fn callable_methods(
@@ -19,6 +18,7 @@ pub fn callable_methods(
     owner: usize,
     native_names: &[String],
     intrinsics: &[EnumDeclaration],
+    unions: &[IncanType],
 ) -> Result<(String, Vec<PlanType>), String> {
     let declaration = &module.nominal_declarations[owner];
     if !native_names.contains(&declaration.name) || !library_item(declaration).is_empty() {
@@ -63,12 +63,11 @@ pub fn callable_methods(
     let enums = &module.enum_declarations;
     let mut signature = Vec::with_capacity(arguments.len());
     for argument in &arguments {
-        let unions = collect_unions(module);
         signature.push(native_source_type(
             constructors,
             nominals,
             enums,
-            &unions,
+            unions,
             argument,
             intrinsics,
             "",
@@ -95,16 +94,7 @@ pub fn callable_methods(
             {
                 continue;
             }
-            let unions = collect_unions(module);
-            let result = native_source_type(
-                constructors,
-                nominals,
-                enums,
-                &unions,
-                &body.return_type,
-                intrinsics,
-                "",
-            )?;
+            let result = native_source_type(constructors, nominals, enums, unions, &body.return_type, intrinsics, "")?;
             if frame_type(constructors, nominals, enums, value, intrinsics, "")? != signature[0]
                 || result != signature[1]
             {

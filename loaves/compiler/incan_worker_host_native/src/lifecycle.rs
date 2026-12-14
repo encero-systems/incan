@@ -51,6 +51,8 @@ pub enum Retirement {
     /// Nothing can reach the worker any more: its socket path leads elsewhere, or its home is gone.
     Unreachable,
     Footprint,
+    /// The home's idle footprint budget needs this worker's bytes.
+    Budget,
     Incompatible,
     /// The caller requested one activation, so successful cleanup is followed by process teardown.
     ActivationComplete,

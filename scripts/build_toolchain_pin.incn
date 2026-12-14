@@ -91,7 +91,7 @@ pub def pin_text(pin: BuildToolchainPin) -> Result[str, str]:
     description = pin_description(work)?
     mut values: list[ValueField] = []
     for field in description.fields:
-        mut text = pin.version
+        mut text = pin.version.clone()
         for target in PIN_TARGETS:
             if field.name == target_field(target):
                 text = pin.reference(target)?

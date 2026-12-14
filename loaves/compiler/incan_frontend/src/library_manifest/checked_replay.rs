@@ -31,6 +31,8 @@ use incan_semantics_core::CanonicalSymbolId;
 /// A reconstructed export shape paired with the manifest kind that must match its exact root identity.
 type ReplayShape = (ExportIdentityKind, CheckedExportKind);
 
+const REPLAY_SCHEMA_VERSION: u32 = 2;
+
 /// Versioned checked export replay, binding each exact public shape to its original checked identity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckedExportReplay {
@@ -108,7 +110,7 @@ impl CheckedExportReplay {
     /// Validate the complete manifest boundary before retaining or consuming its one exact root shape.
     fn from_projection(projection: LibraryManifest) -> Result<Self, LibraryManifestError> {
         let replay = Self {
-            schema_version: 1,
+            schema_version: REPLAY_SCHEMA_VERSION,
             projection,
         };
         replay.to_checked()?;
@@ -117,7 +119,7 @@ impl CheckedExportReplay {
 
     /// Recover one complete export only after validating its version, manifest and unique identity-to-shape binding.
     pub fn to_checked(&self) -> Result<CheckedNamedExport, LibraryManifestError> {
-        if self.schema_version != 1 {
+        if self.schema_version != REPLAY_SCHEMA_VERSION {
             return Err(invalid("unsupported checked export replay version"));
         }
         self.projection.validate_contract()?;
@@ -286,6 +288,8 @@ fn append_remaining_replay_shapes(
                 traits: value.traits.clone(),
                 trait_adoptions: bounds(&value.trait_adoptions),
                 derives: value.derives.clone(),
+                rust_builtin_derives: value.rust_builtin_derives.clone(),
+                derive_list_complete: value.derive_list_complete,
                 is_rusttype: value.is_rusttype,
                 underlying: resolved_type_from_manifest_type_ref(&value.underlying),
                 checked_constructor: value.checked_constructor.clone(),
@@ -832,20 +836,25 @@ fn invalid(message: &str) -> LibraryManifestError {
     LibraryManifestError::Invalid(message.to_string())
 }
 
-/// Use the existing validated transport contract; the semantic model deliberately does not implement serde.
+/// Carry replay's checked export in a typed Crumb value. The outer caller owns its own record framing.
 mod manifest_contract {
+    use super::super::{fact_value, validation::validate_raw_manifest, wire::RawLibraryManifest};
     use super::LibraryManifest;
-    use serde::{Deserialize, Serialize};
+    use serde::Deserialize;
 
     /// Validate before writing a replay projection into its immutable payload.
     pub fn serialize<S: serde::Serializer>(value: &LibraryManifest, serializer: S) -> Result<S::Ok, S::Error> {
-        value.to_json_string().map_err(serde::ser::Error::custom)?;
-        super::super::wire::RawLibraryManifest::from_semantic(value).serialize(serializer)
+        let raw = RawLibraryManifest::from_semantic(value);
+        validate_raw_manifest(&raw).map_err(serde::ser::Error::custom)?;
+        let payload = fact_value::encode(&raw).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_bytes(&payload)
     }
 
-    /// Enter the same manifest version and semantic admission gates as an ordinary `.incnlib` consumer.
+    /// Validate the typed replay shape before reconstructing accepted export facts.
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<LibraryManifest, D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        LibraryManifest::from_json_str(&value.to_string()).map_err(serde::de::Error::custom)
+        let payload = Vec::<u8>::deserialize(deserializer)?;
+        let raw = fact_value::decode(&payload).map_err(serde::de::Error::custom)?;
+        validate_raw_manifest(&raw).map_err(serde::de::Error::custom)?;
+        raw.into_semantic().map_err(serde::de::Error::custom)
     }
 }

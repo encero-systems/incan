@@ -24,7 +24,7 @@ def kept(text: str, limit: int) -> Result[str, str]:
     """Take the text and hand it back marked, or refuse one longer than the limit."""
     if len(text) > limit:
         return Err(f"longer than {limit}")
-    mut marked = text
+    mut marked = text.clone()
     marked += ", kept"
     return Ok(marked)
 

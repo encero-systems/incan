@@ -1,0 +1,10 @@
+[project]
+name = "consumer_rust_reexport"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+digest_provider = { loaf = "digest_provider", path = "rust/digest_provider" }
+sha2 = { loaf = "crates-io/sha2", version = "0.10" }

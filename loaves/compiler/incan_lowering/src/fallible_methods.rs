@@ -12,7 +12,6 @@ use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::plan_index;
 use crate::trait_links::contains;
-use crate::unions::collect_unions;
 
 const SLOTS: [&str; 11] = [
     "__iter__",
@@ -35,6 +34,7 @@ pub fn fallible_methods(
     owner: usize,
     native_names: &[String],
     intrinsics: &[EnumDeclaration],
+    unions: &[IncanType],
 ) -> Result<Option<FallibleIteratorMethods>, String> {
     let declaration = &module.nominal_declarations[owner];
     if !native_names.contains(&declaration.name) || !library_item(declaration).is_empty() {
@@ -108,13 +108,12 @@ pub fn fallible_methods(
             if body.canonical.as_ref() == Some(&identity)
                 && poll_abi(constructors, module, body, owner, &arguments, intrinsics)?
             {
-                let unions = collect_unions(module);
                 let resolve = |ty: &IncanType| {
                     native_source_type(
                         constructors,
                         &module.nominal_declarations,
                         &module.enum_declarations,
-                        &unions,
+                        unions,
                         ty,
                         intrinsics,
                         "",

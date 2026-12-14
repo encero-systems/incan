@@ -1,0 +1,6 @@
+from rust::std::sync import Mutex
+
+pub def inspect(observed: Mutex[int], owner: tuple[Mutex[int], int]) -> None:
+    println(observed.is_poisoned())
+    retained = Some(owner)
+    println(retained.is_some())

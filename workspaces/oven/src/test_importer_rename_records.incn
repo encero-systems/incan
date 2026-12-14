@@ -21,7 +21,7 @@ from std.testing import fixture as test_fixture
 from store_path_conversion import snapshot as store_snapshot
 from pub::incan_platform.store import Snapshot, get
 from error_text import json_result
-from json_fields import required_text
+from json_fields import required_items, required_text
 from pub::incan_platform.error_text import io_result, store_result
 
 # Where each field sits in a `ranked-stage` work key: the stage's identity and its family.
@@ -110,8 +110,8 @@ pub def test_importer_rename_checks_only_its_direct_signature_reader() -> Result
     return Ok(None)
 
 
-pub def test_importer_rename_rebuilds_after_a_nominal_reader_declines_ranked_checking() -> Result[None, str]:
-    """A renamed parameter with an existing method caller rebuilds the importer and preserves its behavior."""
+pub def test_importer_rename_checks_its_nominal_reader_without_rebuilding_the_importer() -> Result[None, str]:
+    """The renamed signature settles its method and free readers while leaving unrelated owners reusable."""
     scratch = scratch_directory()?
     root = scratch.path()
     project = root.joinpath("importer")
@@ -124,33 +124,53 @@ pub def test_importer_rename_rebuilds_after_a_nominal_reader_declines_ranked_che
     seed = importer_nominal_reader_source(project, importer)?
     input = root.joinpath("snapshot.jsonl")
     write(input, '{"record":"header","schema_version":1,"mode":"strict","degraded":false}\n{"record":"file","degraded":false}\n')?
-    trace = root.joinpath("trace")
-    io_result(trace.mkdir(true, true))?
     store = root.joinpath("store")
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    cold = report_fixture_build(binary, project, store, Some(trace))?
+    cold = report_fixture_build(binary, project, store)?
     assert proof_count(cold, "native_bakes")? == 1
     executable = project.joinpath("target/incan/release/bin/codegraph_importer_experiment")
     expected = importer_summary(executable, input)?
     summary = parse_json(expected)?
     assert proof_count(summary, "schema_version")? == 1
     assert proof_count(summary, "file_count")? == 1 and proof_count(summary, "fact_count")? == 1
-    assert importer_nominal_declines(trace)? == 0
+    before = importer_checked_values(store, 12)?
 
     edited = seed.replace("supported_schema(version: int)", "supported_schema(schema_version: int)").replace(
         "return version >= 1 and version <= 9", "return schema_version >= 1 and schema_version <= 9",
     )
     assert edited != seed
     write(importer, edited)?
-    warm_result = report_fixture_build(binary, project, store, Some(trace))
-    stopped = stop_example_engine(binary, store)
-    warm = warm_result?
-    stopped?
-    assert importer_nominal_declines(trace)? == 1, "the edited signature did not reach the prior GraphSummary method"
+    warm = report_fixture_build(binary, project, store)?
+    after = importer_checked_values(store, 12)?
+    assert importer_summary(executable, input)? == expected
+    stop_example_engine(binary, store)?
+    io_result(project.joinpath("target").remove_tree())?
+    control = root.joinpath("cold")
+    _ = report_fixture_build(binary, project, control)?
+    fresh = importer_checked_values(control, 12)?
+    stop_example_engine(binary, control)?
+    assert importer_summary(executable, input)? == expected
+    dirty = sorted([owner.split("|")[0] for owner in fresh.keys() if fresh[owner][2] != before[owner][2]])
+    assert dirty == ["function:importer::import_jsonl", "function:importer::supported_schema",
+        "member/method:importer::add_fact#in(model:importer::GraphSummary)[0]"], f"cold checker dirty set: {dirty:?}"
+    for owner in fresh.keys():
+        assert fresh[owner][:3] == after[owner][:3], f"warm checked values differ for {owner}"
+    assert proof_count(warm, "body_evaluations")? == len(dirty), "only the cold pair's changed owners are checked"
+    # The longer label moves the following function's Body IR coordinates without changing its checker products.
+    shifted = [owner for owner in fresh.keys() if owner.startswith("function:importer::_invalid_snapshot|")]
+    assert len(shifted) == 1 and before[shifted[0]][:3] == fresh[shifted[0]][:3]
+    assert before[shifted[0]][3] != fresh[shifted[0]][3], "the cold pair must move the following frame"
+    work = json_result(warm.require("lowering_work"))?
+    mut evaluated: list[str] = []
+    for row in required_items(work, "body_roots")?:
+        if required_text(row, "authority")? == "compiler-published":
+            evaluated.append(required_text(row, "owner")?.split("|")[0])
+    assert sorted(evaluated) == sorted(dirty + ["function:importer::_invalid_snapshot"]), f"Body IR owners: {evaluated:?}"
+    assert proof_count(warm, "body_ir_evaluations")? == len(evaluated)
     assert proof_count(warm, "native_bakes")? == 1
-    assert proof_count(warm, "plan_function_evaluations")? == proof_count(cold, "plan_function_evaluations")?
-    assert proof_count(warm, "plan_module_reuses")? == 0
-    assert importer_summary(executable, input)? == expected, "the importer output changed after the signature rename"
+    assert proof_count(warm, "lowering_demand_evaluations")? == 1
+    assert proof_count(warm, "plan_function_evaluations")? == 1
+    assert proof_count(warm, "plan_module_reuses")? == 1
     return Ok(None)
 
 
@@ -184,25 +204,6 @@ def importer_summary(executable: Path, input: Path) -> Result[str, str]:
         return Err(f"importer execution: status={outcome.status.code()} stderr={errors}")
     output = from_utf8(outcome.stdout).map_err((error) => str(error))?
     return Ok(str(output))
-
-
-def importer_nominal_declines(trace: Path) -> Result[int, str]:
-    """Count the ordinary rank reader outcome for GraphSummary.add_fact."""
-    reader = "ranked-declined\tnominal-reader\tmember/method:importer::add_fact#in(model:importer::GraphSummary)[0]"
-    mut declines = 0
-    for file in io_result(trace.iterdir())?:
-        if not file.name().startswith("engine-oven-"):
-            continue
-        contents = io_result(file.read_text("utf-8", "strict"))?
-        for line in contents.split("\n"):
-            if "ranked-declined" not in line:
-                continue
-            key = json_result(
-                parse(line).and_then((record) => record.require("key")).and_then((field) => field.expect_str()),
-            )?
-            if key == reader:
-                declines += 1
-    return Ok(declines)
 
 
 def importer_rank_errors(store: Path) -> Result[list[str], str]:
@@ -253,8 +254,8 @@ def importer_rank_matches(
     return Ok(encoded == expected)
 
 
-def importer_checked_values(store: Path) -> Result[Dict[str, list[bytes]], str]:
-    """Read six free owners and both GraphSummary methods' complete checked products from the build-selected graph."""
+def importer_checked_values(store: Path, expected: int = 10) -> Result[Dict[str, list[bytes]], str]:
+    """Read free owners and both GraphSummary methods' complete checked products from the build-selected graph."""
     selected = store_result(store_snapshot(store))?
     origin = "codegraph_importer_experiment"
     scope = OutputSlots(origin=origin, identity_profile=IDENTITY_PROFILE)
@@ -271,16 +272,16 @@ def importer_checked_values(store: Path) -> Result[Dict[str, list[bytes]], str]:
                             root = record_root(value).map_err((error) => f"invalid importer declaration: {error:?}")?
                             assert root == key.context, f"the declaration of {key.identity} has another root"
                             declarations[key.identity] = value
-    assert len(declarations) == 10, f"{len(declarations)} importer declarations were published"
+    assert len(declarations) == expected, f"{len(declarations)} importer declarations were published"
     mut values: Dict[str, list[bytes]] = {}
     for row in select_body_inventory_except(selected, CHECKER_PROFILE, origin, [])?:
         assert row.identity in declarations and row.identity not in values, f"an unmatched body row: {row.identity}"
         values[row.identity] = [declarations[row.identity], row.local, row.final, row.body_ir]
     owners = sorted([owner for owner in values.keys()])
-    assert len([owner for owner in owners if owner.startswith("function:")]) == 8, f"checked owners: {owners:?}"
+    assert len([owner for owner in owners if owner.startswith("function:")]) == expected - 2, f"checked owners: {owners:?}"
     assert "member/method:importer::empty#in(model:importer::GraphSummary)[0]" in values, f"checked owners: {owners:?}"
     assert "member/method:importer::add_fact#in(model:importer::GraphSummary)[0]" in values, f"checked owners: {owners:?}"
-    assert len(values) == 10, f"checked owners: {owners:?}"
+    assert len(values) == expected, f"checked owners: {owners:?}"
     return Ok(values)
 
 

@@ -28,9 +28,17 @@ pub mod graph_crumb_fields;
 mod hex_text;
 mod incan_debug;
 mod input_fields;
+pub mod library_declaration_cells;
+pub mod library_declaration_index;
+pub mod library_declaration_rows;
+pub mod library_documentation;
+pub mod library_fact_values;
+pub mod library_metadata;
+pub use internal_models_bindings::render_compiler_facts;
 pub mod manifest_cache;
 pub mod namespace_headers;
 pub mod namespace_layout_records;
+pub mod namespace_nominal_records;
 pub mod namespace_order;
 pub mod namespace_proof;
 pub mod namespace_references;
@@ -128,7 +136,8 @@ pub use manifest_cache::{
     encode_manifest_inventory,
 };
 pub use namespace_headers::{
-    NamespaceHeaderValue, decode_namespace_header, encode_namespace_header, namespace_header_of,
+    NamespaceHeaderValue, decode_namespace_header, encode_namespace_header, namespace_admission_records,
+    namespace_header_of,
 };
 pub use namespace_order::{
     CHECKING_BASIS, IMPORT_ORDER_FILE, LIBRARY_OWNER_OUTPUT_SUFFIX, NamespaceOrder, certified_namespace_order,
@@ -140,10 +149,10 @@ pub use namespace_proof::{
     encode_namespace_proof, namespace_proof_identity, namespace_proof_output_suffix, read_namespace_proof,
 };
 pub use namespace_references::{
-    NAMESPACE_IDENTITY_PROFILE, NamespaceReference, decode_namespace_references, encode_namespace_references,
-    namespace_header_key, namespace_header_reference_filename, namespace_key, namespace_layout_candidate_filename,
-    namespace_layout_key, namespace_layout_output_directory, namespace_layout_reference_filename,
-    namespace_reference_filename,
+    NAMESPACE_IDENTITY_PROFILE, NAMESPACE_INTERFACE_FAMILY, NamespaceReference, decode_namespace_references,
+    encode_namespace_references, namespace_header_key, namespace_header_reference_filename, namespace_interface_key,
+    namespace_interface_reference_filename, namespace_key, namespace_layout_candidate_filename, namespace_layout_key,
+    namespace_layout_output_directory, namespace_layout_reference_filename, namespace_reference_filename,
 };
 pub use namespace_rows::{
     NamespaceAtom, NamespaceEntry, NamespaceField, NamespaceIdentity, NamespacePublication, PreparedNamespaceReader,

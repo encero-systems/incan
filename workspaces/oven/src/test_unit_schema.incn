@@ -6,6 +6,9 @@ compiler reads the JSON description, and one that names a schema this Oven does 
 from std.fs import Path
 from pub::internal_models.unit_document import unit_schema, unit_schema_fields
 from toolchain import Toolchain, require_known_unit_schema
+from compiler_rust_records import supports_rust_records, supports_rust_witnesses
+from unit import UnitDescription
+from unit_reading import selected_rust_cache
 
 
 def test_only_a_compiler_of_this_ovens_unit_schema_reads_crumb() -> Result[None, str]:
@@ -17,9 +20,24 @@ def test_only_a_compiler_of_this_ovens_unit_schema_reads_crumb() -> Result[None,
     own = unit_schema()
     assert own == fields[len(fields) - 1], own
     assert fixture(true, own).typed_unit_descriptions()
-    for older in ["", fields[len(fields) - 2]]:
+    assert supports_rust_records(fixture(true, own))
+    assert supports_rust_witnesses(fixture(true, own))
+    seed = fields[len(fields) - 2]
+    for older in ["", seed]:
         assert not fixture(true, older).typed_unit_descriptions(), older
+        assert not supports_rust_witnesses(fixture(true, older)), older
+    assert not supports_rust_records(fixture(true, ""))
+    assert supports_rust_records(fixture(true, seed))
     assert not fixture(false, own).typed_unit_descriptions()
+    unit = UnitDescription(
+        source="main.incn", project_root=".", source_root=".", package="fixture", version="0", profile="release",
+        declared_features=[], active_features=[], loaves=[], rust_crates=[], contract_models=[], c_headers=[],
+        graph_rust_cache="facts.rustabi",
+    )
+    for typed, name in [(true, own), (false, seed)]:
+        document = unit.to_json(typed)
+        assert document.get(name) is not None
+        assert selected_rust_cache(document)? == Some("facts.rustabi")
     return Ok(None)
 
 

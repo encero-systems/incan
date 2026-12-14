@@ -1,0 +1,14 @@
+# behavior: An earlier transfer cannot take the owner of a noncloneable field lent by a later argument (#4162)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   cannot be cloned
+#   this argument gives away the owner
+
+from rust::std::sync import Mutex
+from behavior import inspect
+
+def main() -> None:
+    owner: tuple[Mutex[int], int] = (Mutex.new(4), 7)
+    inspect(owner, owner.0)

@@ -101,11 +101,14 @@ impl SourceAccesses<'_, '_> {
         }
     }
 
-    /// Validate one eager-loop iterable evaluation and its retained poll without inferring either access.
+    /// Validate the settled transfer of a taking loop, or the iterable evaluation and retained poll of a read loop.
     fn for_iterable(&mut self, iter: &Spanned<Expr>) -> Result<(), &'static str> {
-        let takes_items = self.proof.facts.for_loop_takes_items(iter.span);
-        let iterable = if takes_items { None } else { self.place(iter)? };
-        self.expression(iter, takes_items)?;
+        let iterable = self.place(iter)?;
+        if self.proof.facts.for_loop_takes_items(iter.span) {
+            let (place, through) = iterable.ok_or("taking loop has no checked iterable owner")?;
+            return self.access(iter.span, &place, through, flow::Access::Move);
+        }
+        self.expression(iter, false)?;
         if let Some((place, through)) = iterable {
             let loan = self
                 .proof

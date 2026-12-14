@@ -2,30 +2,34 @@
 
 use std::sync::Arc;
 
+use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
+
 use super::ModuleDependencyInterface;
 use crate::loaf_index::{LoafIdentity, LoafIndex};
 use crate::typechecker::PublicLibraryTypeIdentity;
 
 impl ModuleDependencyInterface {
-    /// These tables with each compiled type's provider instance replaced by the one `loaves` selects now.
+    /// Install the selected provider instance and declaration position for each retained compiled type.
     ///
-    /// A checked namespace is reused per declaration span, so the Loaf behind one of its compiled types may have been
-    /// rebuilt since the namespace was recorded. The recorded instance would then not compare with the consumer's own
-    /// imports of the same type (#3581). A type the index no longer publishes keeps its recorded instance. The same
-    /// tables are shared when no instance differs.
+    /// A retained namespace can outlive a provider rebuild or a move of an imported nominal within its module.
+    /// Resolve the stable declaration in this request's admitted Loaf before installing its positioned identity.
+    /// Types no longer published keep their recorded binding. An unchanged installation shares the original tables.
     pub fn rebound_to(self: &Arc<Self>, loaves: &LoafIndex) -> Arc<Self> {
         let rebound = self
             .public_library_type_identities
             .iter()
-            .filter_map(|(name, identity)| Some((name.clone(), identity.provider_in(loaves)?.clone())))
+            .filter_map(|(name, identity)| Some((name, identity.binding_in(loaves)?)))
             .collect::<Vec<_>>();
         if rebound.is_empty() {
             return Arc::clone(self);
         }
         let mut identities = self.public_library_type_identities.as_ref().clone();
-        for (name, provider) in rebound {
-            if let Some(identity) = identities.get_mut(&name) {
-                identity.selected_provider = Some(provider);
+        for (name, (provider, moved)) in rebound {
+            if let Some(identity) = identities.get_mut(name) {
+                identity.selected_provider = Some(provider.clone());
+                if let Some(canonical) = moved {
+                    identity.canonical = Some(canonical);
+                }
             }
         }
         Arc::new(Self {
@@ -37,14 +41,34 @@ impl ModuleDependencyInterface {
 }
 
 impl PublicLibraryTypeIdentity {
-    /// The instance `loaves` selects for this type's declaration, when the type names a provider instance and the
-    /// index selects a different one.
-    fn provider_in<'index>(&self, loaves: &'index LoafIndex) -> Option<&'index LoafIdentity> {
+    /// Resolve a changed binding under its declaring package. Legacy bindings keep their dependency-local route.
+    fn binding_in<'index>(
+        &self,
+        loaves: &'index LoafIndex,
+    ) -> Option<(&'index LoafIdentity, Option<CanonicalSymbolId>)> {
         let recorded = self.selected_provider.as_ref()?;
-        let entry = match self.canonical.as_ref() {
-            Some(canonical) => loaves.declaring_loaf(canonical),
-            None => loaves.entry(&self.dependency_key),
-        }?;
-        (entry.artifact.identity != *recorded).then_some(&entry.artifact.identity)
+        let Some(canonical) = &self.canonical else {
+            let current = &loaves.entry(&self.dependency_key)?.artifact.identity;
+            return (current != recorded).then_some((current, None));
+        };
+        let SymbolOrigin::Package { library, .. } = &canonical.origin else {
+            return None;
+        };
+        let mut artifacts = loaves
+            .package_names()
+            .filter(|(_, name)| *name == library)
+            .filter_map(|(key, _)| loaves.entry(key).map(|entry| &entry.artifact));
+        let artifact = artifacts.next()?;
+        if artifact.identity == *recorded || artifacts.any(|other| other.identity != artifact.identity) {
+            return None;
+        }
+        let graph = &artifact.manifest.contract_metadata.identity_graph;
+        let selected = graph.retained_type_declaration(canonical)?;
+        let moved = if selected.represents(canonical) {
+            None
+        } else {
+            Some(selected.hydrate()?)
+        };
+        Some((&artifact.identity, moved))
     }
 }

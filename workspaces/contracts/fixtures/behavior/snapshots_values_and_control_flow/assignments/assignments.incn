@@ -14,7 +14,7 @@ def test_basic_assignments() -> None:
     mut b: int = 2
 
     # Manual swap using temporary
-    temp: int = a
+    temp: int = a.clone()
     a = b
     b = temp
     println(f"{x} {y} {z} {a} {b}")
@@ -53,9 +53,9 @@ def test_collection_assignments() -> None:
 
 def test_multiple_targets() -> None:
     value: int = 5
-    mut x: int = value
-    mut y: int = value
-    mut z: int = value
+    mut x: int = value.clone()
+    mut y: int = value.clone()
+    mut z: int = value.clone()
     x = y = z = 5
     println(f"{x} {y} {z}")
 

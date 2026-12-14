@@ -79,7 +79,7 @@ model Bench:
         checkout = root.joinpath("src")
         io_result(checkout.mkdir(true, false))?
         mut target = checkout.joinpath("hello.incn")
-        mut edited = target
+        mut edited = target.clone()
         mut binary = checkout.joinpath("target/incan/release/bin/hello")
         mut before = "code == 0 or code == 1"
         mut after = "code in [0, 1]"

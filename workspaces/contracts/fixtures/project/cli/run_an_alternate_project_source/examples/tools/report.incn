@@ -1,0 +1,7 @@
+def message() -> str:
+    """Return the message owned by this entry."""
+    return "alternate entry"
+
+def main() -> None:
+    """Call a declaration in this source file."""
+    println(message())

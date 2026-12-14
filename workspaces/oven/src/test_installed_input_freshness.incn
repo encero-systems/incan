@@ -17,7 +17,7 @@ from installation_check import verify_runtime
 from installation_capability import (
     DriverCapabilityIntake, DriverProfiles, driver_profiles, probe_driver_capability, readmit_seed_driver,
 )
-from installation_codec import Installation, decode as decode_installation, encode as encode_installation
+from installation_codec import PROFILE, Installation, decode as decode_installation, encode as encode_installation
 from installation_page import (
     admitted_identity,
     restore_selection,
@@ -28,7 +28,7 @@ from installation_page import (
 )
 from json_fields import required_items
 from observation import matches_recorded_digest, observe
-from page_codec import Reader, put_texts
+from page_codec import Reader, put_text, put_texts
 from scratch import scratch_directory
 from store_path_conversion import payload_path
 from toolchain import (
@@ -36,6 +36,7 @@ from toolchain import (
     InstallationAdmission,
     prepare_installation,
     finish_installation,
+    described_toolchain,
     load_toolchain_at,
     readmit_installation,
     read_toolchain,
@@ -87,6 +88,27 @@ def verify_earlier_digest_receipt(path: Path) -> Result[None, str]:
         recorded = ":".join(current.split(":")[1:])
         assert matches_recorded_digest(path, recorded, current, fingerprint_page(b"driver bytes"))?
         assert not matches_recorded_digest(path, recorded, current, fingerprint_page(b"other bytes"))?
+    return Ok(None)
+
+
+pub def test_installation_page_requires_executable_crumb() -> Result[None, str]:
+    """Refuse an older installation page and a manifest without an affirmative executable graph field."""
+    expected = "Toolchain requires graph_executable_crumb=true. Relink the toolchain."
+    scratch = scratch_directory()?
+    wire = scratch.path().joinpath("installation-page.bin")
+    page = driver_capability_page("/installed/bin/driver", "digest", "stamp", [], FIXTURE_REGISTRY)
+    encoded = encode_installation(page)?
+    older = BytesIO(b"")
+    put_text(older, "incan.installation-page/32")?
+    io_result(older.write_bytes(encoded[8 + len(PROFILE):]))?
+    match decode_page_at(wire, older.getvalue()):
+        Ok(_) => return Err("installation page without the executable graph field was accepted")
+        Err(reason) => assert reason == expected, reason
+    for manifest in ['{}', '{"graph_executable_crumb": false}', '{"graph_executable_crumb": "true"}']:
+        document = json_result(JsonValue.parse(manifest))?
+        match described_toolchain(document, scratch.path()):
+            Ok(_) => return Err("manifest without the required executable graph field was accepted")
+            Err(reason) => assert reason == expected, reason
     return Ok(None)
 
 
@@ -324,7 +346,8 @@ def verify_admitted_library_local_reply(scratch: Path, original: Path) -> Result
     write_installation(stage, original, "temporary compiler", "Local capability fixture")?
     driver = stage.joinpath("driver")
     require_envelope = "[ \"$#\" = 4 ] && [ \"$3\" = --capabilities ] && [ \"$4\" = incan.driver-capabilities/2 ] || exit 98\n"
-    reply = "printf '%s\n' 'incan.driver-capabilities/2' 'x86_64-unknown-linux-gnu' 'incan.plan-module-selection-sha256/1' 'incan.library-local-compiled-body-rows/1' 'incan.checker-free-functions/23'\n"
+    checker_profile: str = CHECKER_PROFILE
+    reply = f"printf '%s\n' 'incan.driver-capabilities/2' 'x86_64-unknown-linux-gnu' 'incan.plan-module-selection-sha256/1' 'incan.library-local-compiled-body-rows/1' '{checker_profile}'\n"
     write_identity_fixture(driver, unsupported_provider_count_reply() + require_envelope + reply)?
     _, original_admission = prepare_installation(stage)?
     proof = probe_driver_capability(driver.0, stage.joinpath("sysroot").0)?
@@ -354,7 +377,8 @@ def verify_admitted_provider_count_reply(scratch: Path, original: Path) -> Resul
     write_installation(stage, original, "temporary compiler", "provider count capability fixture")?
     driver = stage.joinpath("driver")
     envelope = "[ \"$#\" = 4 ] && [ \"$3\" = --capabilities ] && [ \"$4\" = incan.driver-capabilities/3 ] || exit 98\n"
-    reply = "printf '%s\\n' 'incan.driver-capabilities/3' 'x86_64-unknown-linux-gnu' 'incan.plan-module-selection-sha256/1' 'incan.library-local-compiled-body-rows/1' 'incan.checker-free-functions/23' 'incan.checked-body-counts/2'\n"
+    checker_profile: str = CHECKER_PROFILE
+    reply = f"printf '%s\\n' 'incan.driver-capabilities/3' 'x86_64-unknown-linux-gnu' 'incan.plan-module-selection-sha256/1' 'incan.library-local-compiled-body-rows/1' '{checker_profile}' 'incan.checked-body-counts/2'\n"
     write_identity_fixture(driver, envelope + reply)?
     _, prepared = prepare_installation(stage)?
     proof = probe_driver_capability(driver.0, stage.joinpath("sysroot").0)?
@@ -453,13 +477,14 @@ def library_local_capability(
     digest: str, rows: str = "incan.library-local-compiled-body-rows/1",
 ) -> JsonValue:
     """Claim both supported profiles for the exact selected compiler binary."""
+    checker_profile: str = CHECKER_PROFILE
     return JsonValue.object(
         {
             "schema": JsonValue.string("incan.driver-capabilities/2"),
             "driver_sha256": JsonValue.string(digest),
             "plan_selection_profile": JsonValue.string("incan.plan-module-selection-sha256/1"),
             "library_local_profile": JsonValue.string(rows),
-            "checker_profile": JsonValue.string("incan.checker-free-functions/23"),
+            "checker_profile": JsonValue.string(checker_profile),
         },
     )
 
@@ -551,7 +576,7 @@ def write_installation(stage: Path, original: Path, compiler: str, producer: str
     write(stage.joinpath("registry/closure.json"), "{\"externs\":{}}")?
     write(
         stage.joinpath("toolchain.json"),
-        "{\"schema\":\"incan.toolchain/1\",\"driver\":\"driver\",\"sysroot\":\"sysroot\"," + "\"rust_abi\":[\"std.rustabi\"],\"externs\":[{\"name\":\"runtime\",\"path\":\"library.rlib\"}]," + "\"search\":[],\"registry_units\":\"registry/closure.json\",\"codegraph_on_request\":true,\"search_index_crumb\":true,\"worker_protocol_crumb\":true,\"unit_descriptor_crumb\":true,\"unit_descriptor_schema\":\"" + unit_schema() + "\",\"compiler_record_export_crumb\":true,\"checked_body_counts_crumb\":true,\"compiler_records\":{\"root\":\"records\",\"digest\":\"" + fingerprint_page(b"sealed") + "\",\"directory\":\"" + fingerprint_page(b"pages") + ":0:128:" + fingerprint_page(b"page") + "\"}}",
+        "{\"schema\":\"incan.toolchain/1\",\"driver\":\"driver\",\"sysroot\":\"sysroot\"," + "\"rust_abi\":[\"std.rustabi\"],\"externs\":[{\"name\":\"runtime\",\"path\":\"library.rlib\"}]," + "\"search\":[],\"registry_units\":\"registry/closure.json\",\"codegraph_on_request\":true,\"search_index_crumb\":true,\"worker_protocol_crumb\":true,\"unit_descriptor_crumb\":true,\"unit_descriptor_schema\":\"" + unit_schema() + "\",\"graph_executable_crumb\":true,\"compiler_record_export_crumb\":true,\"checked_body_counts_crumb\":true,\"compiler_records\":{\"root\":\"records\",\"digest\":\"" + fingerprint_page(b"sealed") + "\",\"directory\":\"" + fingerprint_page(b"pages") + ":0:128:" + fingerprint_page(b"page") + "\"}}",
     )?
     return Ok(None)
 

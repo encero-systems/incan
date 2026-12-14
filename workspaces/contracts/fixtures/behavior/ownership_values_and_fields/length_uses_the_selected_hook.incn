@@ -1,0 +1,17 @@
+# behavior: Length reads the selected receiver and uses the builtin size for a dictionary
+# expect-stdout:
+#   4
+#   2
+
+model Label:
+    text: str
+
+    def __len__(self) -> int:
+        return len(self.text)
+
+def main() -> None:
+    label = Label(text="blue")
+    kept = label
+    println(len(kept))
+    entries = {"one": 1, "two": 2}
+    println(len(entries))

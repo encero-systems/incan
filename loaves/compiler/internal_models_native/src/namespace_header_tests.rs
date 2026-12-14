@@ -4,7 +4,7 @@ use crate::checker_record_models::{GraphNamespaceValue, SettledCallRead};
 use crate::checker_records::{encode_graph_namespace_value, encode_graph_namespace_with_warnings};
 use crate::namespace_headers::{
     NamespaceHeaderValue, decode_namespace_header, decode_namespace_header_with_warnings, encode_namespace_header,
-    namespace_header_of,
+    namespace_admission_records, namespace_header_of,
 };
 
 /// A current namespace record value: two lowering witness pairs, two package roots, one settled call read, known call
@@ -35,6 +35,10 @@ fn a_namespace_header_carries_the_records_admission_facts_without_its_payloads()
     let value = namespace();
     let record = encode_graph_namespace_value(&value).map_err(|fault| format!("{fault:?}"))?;
     let header = namespace_header_of(&record)?.ok_or("a current namespace record has no header")?;
+    let (selected_header, selected_interface) =
+        namespace_admission_records(&record)?.ok_or("a current namespace has no admission records")?;
+    assert_eq!(selected_header, header);
+    assert_eq!(selected_interface, value.interface);
     assert!(header.len() < record.len());
     for payload in [&value.interface, &value.body_ir] {
         assert!(!header.windows(payload.len()).any(|window| window == payload.as_slice()));
@@ -65,6 +69,7 @@ fn a_namespace_header_needs_a_proof_and_refuses_damage() -> Result<(), String> {
     older.identity_proof.clear();
     let record = encode_graph_namespace_value(&older).map_err(|fault| format!("{fault:?}"))?;
     assert!(namespace_header_of(&record)?.is_none());
+    assert!(namespace_admission_records(&record)?.is_none());
     let record = encode_graph_namespace_value(&namespace()).map_err(|fault| format!("{fault:?}"))?;
     let header = namespace_header_of(&record)?.ok_or("missing header")?;
     assert!(decode_namespace_header(&header[..header.len() - 1]).is_err());
@@ -80,7 +85,8 @@ fn a_namespace_header_needs_a_proof_and_refuses_damage() -> Result<(), String> {
 fn a_namespace_header_has_its_own_key_and_reference_page() -> Result<(), String> {
     use crate::namespace_references::{
         NamespaceReference, decode_namespace_references, encode_namespace_references, namespace_header_key,
-        namespace_header_reference_filename, namespace_key, namespace_reference_filename,
+        namespace_header_reference_filename, namespace_interface_key, namespace_interface_reference_filename,
+        namespace_key, namespace_reference_filename,
     };
     let header = namespace_header_key("app", "src/domain.incn");
     let frame = namespace_key("app", "src/domain.incn");
@@ -97,6 +103,16 @@ fn a_namespace_header_has_its_own_key_and_reference_page() -> Result<(), String>
         value_digest: "cd".repeat(32),
     };
     let page = encode_namespace_references(std::slice::from_ref(&reference))?;
-    assert!(decode_namespace_references(&page)? == vec![reference]);
+    assert_eq!(decode_namespace_references(&page)?, vec![reference.clone()]);
+    let interface = NamespaceReference {
+        key: namespace_interface_key("app", "src/domain.incn"),
+        ..reference
+    };
+    assert_ne!(
+        namespace_interface_reference_filename(),
+        namespace_header_reference_filename()
+    );
+    let page = encode_namespace_references(std::slice::from_ref(&interface))?;
+    assert_eq!(decode_namespace_references(&page)?, vec![interface]);
     Ok(())
 }

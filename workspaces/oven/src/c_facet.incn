@@ -107,7 +107,7 @@ pub def resolve_configuration(facet: CFacet, name: str) -> Result[ResolvedConfig
         names = ", ".join(configuration_names(facet))
         return Err(f"unknown configuration `{name}`; the Clove declares {names}")
     mut chain: list[str] = []
-    mut current = name
+    mut current = name.clone()
     while true:
         chain = [current] + chain
         match facet.configurations[current].base:
@@ -294,7 +294,7 @@ def check_inheritance(configurations: Dict[str, CConfiguration], manifest: str) 
         field = ["c", "configurations", name]
         mut seen: list[str] = [name]
         mut inherited: Dict[str, str] = {}
-        mut current = configurations[name].base
+        mut current = configurations[name].base.clone()
         while true:
             match current:
                 None => break

@@ -1,0 +1,23 @@
+# behavior: An assertion refuses a comparison expression whose result is not bool (#1371)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-once:
+#   type error:
+# expect-stderr-contains:
+#   Comparison method `__eq__` returns `Expression` where a condition requires `bool`
+#   Use a comparison that returns bool
+
+model Expression:
+    text: str
+
+
+model Column:
+    name: str
+
+    def __eq__(self, other: str) -> Expression:
+        return Expression(text=f"{self.name} == {other}")
+
+
+def main() -> None:
+    assert Column(name="status") == "paid"

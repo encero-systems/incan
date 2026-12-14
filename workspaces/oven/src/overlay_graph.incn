@@ -73,6 +73,8 @@ pub def graph_hits(ask: GraphAsk, records: list[JsonValue], overlay: str, progra
     if ask.query == "named":
         return named(ask.name, records, overlay, program)
     wanted = checked_identity_key(ask.identity)?
+    if let Some(native) = rust_definition_query(ask)?:
+        return rust_declaration_hit(native, records, overlay, program)
     if ask.query == "impact":
         return Ok([impact(wanted, records)])
     mut hits: list[JsonValue] = []
@@ -91,6 +93,34 @@ pub def graph_hits(ask: GraphAsk, records: list[JsonValue], overlay: str, progra
             seen.add(field(record, "id"))
             hits.append(found)
     return Ok(sorted_by_place(hits))
+
+
+def rust_declaration_hit(
+    wanted: str, records: list[JsonValue], overlay: str, program: str,
+) -> Result[list[JsonValue], str]:
+    """Find the unique published declaration of the Rust item the checker selected."""
+    mut matches: list[JsonValue] = []
+    for record in records:
+        if field(record, "record") != "declaration" or degraded(record):
+            continue
+        if nested(record, "native_publication").is_null() or field(record, "semantic_digest") == "":
+            continue
+        identity = nested(nested(record, "stable_identity"), "origin")
+        if field(identity, "kind") == "rust_crate" and joined(nested(identity, "path"))? == wanted:
+            matches.append(record)
+    if len(matches) == 1:
+        if let Some(found) = hit(matches[0], overlay, program)?:
+            return Ok([found])
+    return Ok([])
+
+
+pub def rust_definition_query(ask: GraphAsk) -> Result[Option[str], str]:
+    """Rust navigation uses the program's already selected native publication."""
+    if ask.query in ["definition", "prepare"]:
+        origin = nested(ask.identity, "origin")
+        if let Some(native) = origin.get("rust_crate"):
+            return Ok(Some(joined(native)?))
+    return Ok(None)
 
 
 def calls(ask: GraphAsk, records: list[JsonValue], overlay: str, program: str) -> Result[list[JsonValue], str]:
@@ -166,7 +196,7 @@ def named(name: str, records: list[JsonValue], overlay: str, program: str) -> Re
             continue
         module = joined(nested(origin, "path")).unwrap_or("").replace("::", ".")
         if let Some(found) = hit(record, overlay, program)?:
-            mut entry = found
+            mut entry = found.clone()
             json_result(entry.set("module", JsonValue.string(module)))?
             hits.append(entry)
     return Ok(sorted_by_place(hits))
@@ -180,6 +210,9 @@ def hit(record: JsonValue, overlay: str, program: str) -> Result[Option[JsonValu
         signature = field(record, "signature")
         if signature != "":
             fields["signature"] = JsonValue.string(signature)
+        if field(record, "language") == "rust":
+            fields["stable_key"] = nested(record, "stable_key")
+            fields["semantic_digest"] = nested(record, "semantic_digest")
         fields["path"] = nested(place, "path")
         fields["start"] = nested(place, "start")
         fields["end"] = nested(place, "end")
@@ -240,7 +273,7 @@ def exported_identity_key(identity: JsonValue) -> str:
         return ""
     origin = nested(identity, "origin")
     tag = field(origin, "kind")
-    mut place = tag
+    mut place = tag.clone()
     if tag in ["module", "rust_crate"]:
         place = f"{tag}:" + joined(nested(origin, "path")).unwrap_or("")
     elif tag == "package":

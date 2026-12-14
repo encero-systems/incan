@@ -312,6 +312,7 @@ fn item_signature(
         return Err("invalid Body IR function-item parameter count".into());
     }
     let mut signature = Vec::with_capacity(parameters.len() + 1);
+    let generator = builder.program.recorded.is_generator(body)?;
     for (index, parameter) in parameters.iter().enumerate() {
         let declared = &body.params[index];
         if parameter.input_access != declared.input_access {
@@ -330,13 +331,13 @@ fn item_signature(
             parameter.input_access,
         )?;
         // The item names the frame itself, which lends a read-only list as a slice.
-        if lends_list_slice(body, declared) {
+        if lends_list_slice(body, declared, generator) {
             input = read_only_list_slot(input);
         }
-        if body.is_generator() && parameter.input_access != IncanInputAccess::Inferred {
+        if generator && parameter.input_access != IncanInputAccess::Inferred {
             return Err("unsupported Body IR explicit input access in a deferred producer".into());
         }
-        if body.is_generator() && input != component {
+        if generator && input != component {
             return Err("unsupported Body IR generator function item with borrowed parameters".into());
         }
         signature.push(input);

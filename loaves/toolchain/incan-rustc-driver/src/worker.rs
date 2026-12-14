@@ -16,6 +16,7 @@ use std::io::PipeWriter;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 
+use incan_driver::invocation_inputs::{InvocationInputs, InvocationScope};
 use incan_worker_host_native::{
     ActivationOutcome, CallerWatch, CompileRequest, WorkerActivation, WorkerCommand, WorkerHost,
 };
@@ -26,11 +27,24 @@ mod console;
 
 /// Serve the requests the worker host admits until it retires.
 pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut host = incan_worker_host_native::start(arguments)?;
+    let startup = tracing::trace_span!(
+        target: "incan::invocation", "incan_rustc_driver::start_worker",
+        launch_identity = arguments.get(1).map_or("", String::as_str),
+    )
+    .entered();
+    let mut host = incan_worker_host_native::start(arguments, footprint())?;
     let home = incan_worker_host_native::selected_home(&host);
+    drop(startup);
     while let Some(activation) = incan_worker_host_native::next_activation(&mut host) {
         match activation {
             WorkerActivation::Compile(request) => {
+                let _scope = host.take_context().map(|value| {
+                    InvocationScope::enter(InvocationInputs {
+                        oven: value.oven,
+                        temporary: value.temporary,
+                        environment: value.environment,
+                    })
+                });
                 let mut timing = crate::native_timing::Timing::requested();
                 let watch = incan_worker_host_native::caller_watch(&mut host)
                     .map(|watch| Abandonment::watch(watch, request.retire_after));
@@ -44,7 +58,7 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
                     timing.mark("worker_observer_detached");
                 } else {
                     timing.mark("worker_observer_joined");
-                    incan_platform::release_free_heap();
+                    incan_platform_clock::release_free_heap();
                     timing.mark("worker_heap_released");
                 }
                 let resident_bytes = footprint();
@@ -57,16 +71,21 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
                     "compiler worker settlement"
                 );
                 incan_worker_host_native::complete(&mut host, &outcome, resident_bytes, live_bytes);
-                crate::native_timing::record_resident_stores(&resident_stores());
+                crate::native_timing::record_resident_stores(resident_stores);
                 timing.mark("worker_completed");
             }
             WorkerActivation::Record(request) => {
-                let reply = crate::compiler_record_service::activate(request, &home);
+                let context = host.take_context();
+                let authority = context.as_ref().map_or(home.as_str(), |value| value.authority.as_str());
+                let reply = crate::compiler_record_service::activate(request, authority);
                 incan_frontend::loaf_index::settle_retained_loaves(true);
-                incan_platform::release_free_heap();
+                incan_platform_clock::release_free_heap();
                 incan_worker_host_native::complete_record(&mut host, reply, footprint(), live_heap());
             }
-            WorkerActivation::Idle => release_idle(),
+            WorkerActivation::Idle => {
+                release_idle();
+                host.refresh_idle_footprint(footprint());
+            }
         }
     }
     Ok(())
@@ -126,31 +145,36 @@ fn run(
     Ok(ActivationOutcome::Exited(status.into()))
 }
 
-/// The idle turn: drop everything kept for the next request, store by store, and return the freed heap, keeping the
-/// process; the trace records what is left, which is nothing.
+/// The idle turn returns scratch heap and preserves the exact module-sized reuse state selected on later requests.
 fn release_idle() {
-    crate::frontend::decoded_pages::release();
-    crate::frontend::namespace_pages::release_resident();
-    incan_frontend::loaf_index::release_every_loaf_reading();
-    incan_lowering::resident_products::release_resident();
-    incan_platform::release_free_heap();
+    use crate::native_timing::release_idle_owner;
+
+    release_idle_owner("external verification", crate::adapter::release_external_verification);
+    release_idle_owner("checked pages", crate::frontend::decoded_pages::release);
+    release_idle_owner(
+        "namespace scratch",
+        crate::frontend::namespace_pages::release_idle_scratch,
+    );
+    release_idle_owner("Loaf readings", incan_frontend::loaf_index::release_every_loaf_reading);
+    release_idle_owner(
+        "lowering scratch",
+        incan_lowering::resident_products::release_idle_scratch,
+    );
+    incan_platform_clock::release_free_heap();
     tracing::trace!(
         target: "incan::invocation",
         physical_bytes = footprint(),
         live_bytes = live_heap(),
         "compiler worker idle"
     );
-    crate::native_timing::record_resident_stores(&resident_stores());
+    crate::native_timing::record_resident_stores(resident_stores);
 }
 
 /// What this worker keeps between requests, store by store: the values kept and the bytes they were read from.
 fn resident_stores() -> Vec<(&'static str, usize, u64)> {
     let (pages, page_bytes) = crate::frontend::decoded_pages::inventory();
-    let (namespaces, namespace_bytes) = crate::frontend::namespace_pages::resident_inventory();
-    let mut stores = vec![
-        ("checked pages", pages, page_bytes),
-        ("namespace bodies", namespaces, namespace_bytes),
-    ];
+    let mut stores = vec![("checked pages", pages, page_bytes)];
+    stores.extend(crate::frontend::namespace_pages::resident_inventory());
     stores.extend(incan_frontend::loaf_index::retained_inventory());
     stores.extend(incan_lowering::resident_products::resident_inventory());
     stores
@@ -158,7 +182,7 @@ fn resident_stores() -> Vec<(&'static str, usize, u64)> {
 
 /// The process's physical footprint in bytes, or -1 when it cannot be read.
 pub(crate) fn footprint() -> i64 {
-    incan_platform::current_process_footprint()
+    incan_platform_clock::current_process_footprint()
         .ok()
         .and_then(|bytes| i64::try_from(bytes).ok())
         .unwrap_or(-1)

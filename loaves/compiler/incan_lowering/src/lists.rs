@@ -4,6 +4,7 @@ use incan_mir_plan_native::{ListLeaf, PlanType};
 use incan_semantics_core::body_ir::{Block, IterProtocol, MatchArm, Operand, OwnershipFact, Rvalue, StatementKind};
 
 use crate::collections::{collection_reference, leaf_type};
+use crate::layout_types::collection_leaf;
 
 /// An owned or borrowed list's admitted leaf and nesting depth.
 pub fn list_shape(ty: &PlanType) -> Option<(ListLeaf, i64)> {
@@ -26,6 +27,27 @@ pub fn list_element(leaf: &ListLeaf, depth: i64) -> PlanType {
         return PlanType::List(leaf.clone(), depth - 1);
     }
     leaf_type(leaf)
+}
+
+/// Move an immediate element leaf into its canonical list layout, adding a level to existing lists.
+pub fn list_type_for_leaf(element: ListLeaf) -> Result<PlanType, String> {
+    if let ListLeaf::List(leaves, depth) = element {
+        let [leaf] = <[ListLeaf; 1]>::try_from(leaves)
+            .map_err(|_| "invalid Body IR element list without one leaf".to_owned())?;
+        return Ok(PlanType::List(leaf, depth + 1));
+    }
+    Ok(PlanType::List(element, 1))
+}
+
+/// Build the canonical owned list of an exact element carrier, the inverse of `list_element`.
+pub fn list_type_for_element(element: &PlanType) -> Result<PlanType, String> {
+    let list = list_type_for_leaf(collection_leaf(element)?)?;
+    if let PlanType::List(leaf, depth) = &list
+        && list_element(leaf, *depth) == *element
+    {
+        return Ok(list);
+    }
+    Err(format!("unsupported Body IR element without a list layout {element:?}"))
 }
 
 /// All builtin cursor storage; the checked initializer separately chooses borrowed or consuming storage.

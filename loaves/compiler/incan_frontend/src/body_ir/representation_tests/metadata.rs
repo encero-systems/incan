@@ -131,10 +131,7 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
     )?;
     manifest.contract_metadata.api = Some(api);
     let directory = tempfile::tempdir()?;
-    std::fs::write(
-        directory.path().join("incan_stdlib_primitives.incnlib"),
-        manifest.to_json_string()?,
-    )?;
+    manifest.write_checked_interface(&directory.path().join("incan_stdlib_primitives.incnlib"))?;
     let entry = LoafIndex::standard("incan_stdlib_primitives", directory.path())?;
     let mut checker = TypeChecker::new();
     checker.set_current_package_identity(Some("metadata".into()));

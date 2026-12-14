@@ -1,0 +1,26 @@
+# behavior: A reader lends a field to two local names and reads its owner after their last use (#1606)
+# expect-stdout:
+#   6
+#   6
+
+model Written:
+    fields: list[str]
+
+
+def count(fields: list[str]) -> int:
+    """Count the caller's fields."""
+    return len(fields)
+
+
+pub def read_fields(written: Written) -> int:
+    """Read two names for the existing field, then read the owner again."""
+    fields = written.fields
+    same = fields
+    size = count(fields) + count(same)
+    return size + len(written.fields)
+
+
+def main() -> None:
+    written = Written(fields=["one", "two"])
+    println(read_fields(written))
+    println(read_fields(written))

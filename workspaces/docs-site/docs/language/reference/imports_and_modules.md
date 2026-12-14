@@ -293,11 +293,12 @@ from rust::CRATE [@ "VERSION"] [with ["FEATURE", ...]] import ITEMS
 ```
 
 - `@ "VERSION"` is a Cargo SemVer requirement. `with [...]` selects crate features, with or without `@`.
-- Outside a project, a crate imported without `@` that an installed standard package declares in its `loaf.toml` takes that declaration's version and features; any other crate without `@` is refused.
+- Outside a project, a crate imported without `@` that an installed standard package declares as a registry dependency takes that declaration's version and features.
+- An import with no version or feature request can name an installed native support crate. It uses the artifact bound by the selected toolchain if no standard package declares a registry dependency under that name. A crate with no version and neither binding is refused.
 - Annotations are refused on a crate that `loaf.toml` configures.
 - Across files, one crate's versions match, and its features are unioned.
 - Annotations apply to `rust::` imports only.
-- In a project, a `rust::` import may name `std`, a registry Loaf declared under `[dependencies]`, or a sibling path dependency whose Rust facet the package links. The dependency key is the import name, with `-` replaced by `_`. Using an item from any other crate is refused (`INCAN-T0001`).
+- In a project, a `rust::` import may name `std`, an intrinsic toolchain crate, a registry Loaf declared under `[dependencies]`, or a sibling path dependency whose Rust facet the package links. The dependency key is the import name, with `-` replaced by `_`. Using an item from an undeclared crate is refused (`INCAN-T0001`).
 - An empty `@ ""` version requirement, and one that is not a Cargo SemVer requirement, are refused.
 
 These refusals are reported when the project builds (`INCAN-C0001`). `rust::core` and `rust::alloc` are refused (`INCAN-I0001`).

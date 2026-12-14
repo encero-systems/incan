@@ -38,7 +38,7 @@ pub model RegistryBindings:
                 expected = self.payload(store, entry)?
                 if entry not in self.entries:
                     return Err(f"recorded registry entry {entry} with payload {expected} is absent from the catalog")
-                slot = self.entries[entry]
+                slot = self.entries[entry].clone()
                 selected_store = Path(units[slot].directory).parent().parent()
                 selected = self.payload(selected_store, entry)?
                 if selected != expected:

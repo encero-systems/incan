@@ -14,15 +14,15 @@ pub model Costs:
         """Replace scheduling evidence with the bounded optional table; absent storage means no hints."""
         self.values = read_costs(table)
 
-    pub def duration(self, project: Path) -> int:
-        """Use a project's corpus-local name solely as a scheduling hint, never as an artifact identity."""
-        if project.name() in self.values:
-            return self.values[project.name()]
+    pub def duration(self, name: str) -> int:
+        """Use the case or group's stable scratch name solely as a scheduling hint."""
+        if name in self.values:
+            return self.values[name]
         return 0
 
-    pub def include(mut self, project: Path) -> None:
-        """Merge a project's bounded elapsed observation while retaining the larger known cost."""
-        self.values[project.name()] = max([self.duration(project), elapsed_hint(project)])
+    pub def include(mut self, name: str, project: Path) -> None:
+        """Keep the larger elapsed observation under the same name even if the project is nested."""
+        self.values[name] = max([self.duration(name), elapsed_hint(project)])
 
     pub def rows(self) -> list[str]:
         """Render the optional duration table in stable project-name order."""
@@ -67,7 +67,7 @@ def parse_costs(text: str) -> dict[str, int]:
     return costs
 
 
-pub def retain_costs(hint: Option[Path], projects: list[Path], mut costs: Costs) -> None:
+pub def retain_costs(hint: Option[Path], projects: list[tuple[str, Path]], mut costs: Costs) -> None:
     """
     Retain observed command costs without replacing them with the cheaper cost of reuse.
 
@@ -78,8 +78,8 @@ pub def retain_costs(hint: Option[Path], projects: list[Path], mut costs: Costs)
         None => return
         Some(_) => pass
     # 1. Merge local elapsed observations with the family's retained high-water marks.
-    for project in projects:
-        costs.include(project)
+    for name, project in projects:
+        costs.include(name, project)
     rows = costs.rows()
     # 2. Publish one complete optional table; storage errors never change case outcomes.
     match hint:

@@ -92,7 +92,7 @@ pub def test_a_documentation_edit_in_a_dependency_keeps_its_consumers_identities
 
 def library_consumer(program: UnitDescription) -> UnitDescription:
     """The same unit compiled as a library: it compiles against its Loaves and links none of them."""
-    mut library = program
+    mut library = program.clone()
     library.kind = "library"
     return library
 

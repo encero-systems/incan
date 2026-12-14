@@ -341,6 +341,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 out,
             );
         }
+        if let Some(place) = self.checked_callable_alias(callee) {
+            return self.lower_alias_callable_call(callee, place, call, out);
+        }
         if let Some(&local) = self.bindings.get(&name) {
             return self.lower_local_callable_value(callee, &name, local, call, out);
         }
@@ -438,9 +441,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         };
         let slots: Vec<DeclaredSlot> = params.iter().map(DeclaredSlot::from_semantic_param).collect();
 
-        // Source evaluation observes the callable value before its arguments. The target read also performs the
-        // one ownership/last-use decision for that lexical environment, which `CallableTarget::Local` preserves
-        // for a later executor instead of re-deriving it from the local's source spelling.
+        // Source evaluation observes the callable before its arguments. Preserve the checked target place and its
+        // read candidate so liveness can settle its ownership together with the argument reads.
         let mut place = bir::Place::from_local(local);
         super::carrier_projection::retain_checked_narrowing(&mut place, &self.locals[local.index()].ty, &checked);
         let (fact, last_use) = self.ownership_fact_for_place(&place, &self.locals[local.index()].ty.clone());
@@ -561,7 +563,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         } else if factory {
             self.bind_checked_factory_args(&format!("function `{name}`"), declaration.slots, args, scope, out)
         } else {
-            self.bind_declared_args_with_order(&format!("function `{name}`"), declaration.slots, args, scope, out, true)
+            self.bind_declared_args_with_order(
+                &format!("function `{name}`"),
+                declaration.slots,
+                args,
+                scope,
+                out,
+                true,
+                Some(span),
+            )
         };
         let (mut operands, binding) = match bound {
             Ok(bound) => bound,
@@ -824,6 +834,35 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .projection
             .extend(self.lower_checked_field_projections(recv, name, span));
         Some(self.call_stored_callable(place, slots, args, span, scope, out))
+    }
+
+    /// Identify a physical callable loan through the checked binding identity, even when it shadows another local.
+    pub(super) fn checked_callable_alias(&self, expression: &ast::Spanned<ast::Expr>) -> Option<bir::Place> {
+        let identity = self.type_info.resolved_identity(expression.span)?;
+        Some(self.alias_referent_place(self.input_alias(identity)?))
+    }
+
+    /// Invoke a callable through its stored alias using the same read as a direct call through the field.
+    pub(super) fn lower_alias_callable_call(
+        &mut self,
+        expression: &ast::Spanned<ast::Expr>,
+        place: bir::Place,
+        call: &CallLoweringSite<'_>,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let ty = self.resolve_ty(expression.span);
+        if call.type_args.is_empty()
+            && let IncanType::Function { params, .. } = ty
+        {
+            let slots = params.iter().map(DeclaredSlot::from_semantic_param).collect();
+            return self.call_stored_callable(place, slots, call.args, call.span, call.scope, out);
+        }
+        self.unsupported_operand(
+            "callable alias needs a checked function signature without type application".into(),
+            call.scope,
+            call.hir_span,
+            out,
+        )
     }
 
     /// Call a stored instance field in place. A property or module storage read is evaluated by the ordinary

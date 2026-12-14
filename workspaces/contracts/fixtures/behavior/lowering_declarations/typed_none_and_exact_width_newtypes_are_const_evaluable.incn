@@ -1,0 +1,18 @@
+# behavior: A typed None and an exact-width numeric newtype can be baked into frozen constants
+# expect-stdout:
+#   1
+#   true
+#   7
+
+type Octet = newtype u8
+
+const EMPTY_VALUES: FrozenList[Option[int]] = [None]
+const ITEM: Octet = Octet(7)
+const OCTETS: FrozenList[Octet] = [ITEM]
+
+
+def main() -> None:
+    """Read the baked empty option and newtype payload."""
+    println(len(EMPTY_VALUES))
+    println(EMPTY_VALUES[0] is None)
+    println(int(OCTETS[0].0))

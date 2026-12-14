@@ -1,0 +1,39 @@
+# behavior: All commands refuse membership and named callable conversions that consume uncopyable shared inputs (#4160)
+# cli-commands:
+#   check src/main.incn
+#   run src/main.incn
+#   build src/main.incn
+# expect-stdout:
+# expect-stderr-contains:
+#   Membership cannot compare Reading because its __eq__ takes ownership of its operand
+#   error[INCAN-T0123]
+#   println(Reading(values()) in [Reading(values())])
+#   println(has(Reading(values()), [Reading(values())]))
+#   parameter 'value' of 'take' needs its own value
+# expect-exit: 1
+
+type Reading = newtype Generator[int]:
+    def __eq__(self, other: Reading) -> bool:
+        return consume(other)
+
+
+def consume(value: Owned[Reading]) -> bool:
+    return true
+
+
+def values() -> Generator[int]:
+    yield 1
+
+
+def has[T](probe: T, stored: list[T]) -> bool:
+    return probe in stored
+
+
+def take(value: Reading) -> bool:
+    return consume(value)
+
+
+def main() -> None:
+    println(Reading(values()) in [Reading(values())])
+    println(has(Reading(values()), [Reading(values())]))
+    callback: (Borrowed[Reading]) -> bool = take

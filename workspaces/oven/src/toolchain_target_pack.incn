@@ -43,7 +43,7 @@ pub def target_installation(toolchain: Toolchain) -> Result[TargetInstallation, 
     directory = toolchain_directory()?
     document = read_json(directory.joinpath("toolchain.json"))?
     # 1. The support names what its installation ships; the build host's driver stays here.
-    mut shipped = toolchain
+    mut shipped = toolchain.clone()
     shipped.driver = located(directory, field(document, "host_driver", target)?).0
     shipped.registry_units = located(directory, field(document, "host_registry_units", target)?).0
     shipped.registry_lock = located(directory, field(document, "host_registry_lock", target)?).0
@@ -62,7 +62,7 @@ def target_externs(externs: list[NativeCrate], shipped: list[ShippedHostUnit]) -
     """The support's crates, each build host's procedural macro replaced by the target's build of the same crate."""
     mut result: list[NativeCrate] = []
     for native in externs:
-        mut selected = native
+        mut selected = native.clone()
         if native.path.endswith(".dylib") or native.path.endswith(".dll"):
             for unit in shipped:
                 if unit.crate_name == native.name:

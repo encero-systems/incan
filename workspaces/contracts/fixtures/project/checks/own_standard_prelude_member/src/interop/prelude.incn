@@ -1,0 +1,3 @@
+"""Public interop namespace."""
+
+pub from crate.interop.answer import Answer

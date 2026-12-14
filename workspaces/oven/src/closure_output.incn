@@ -181,10 +181,10 @@ def unit_record(unit: RealizedUnit, profile: str, target: str, relative: str) ->
     unit was compiled for: in a cross build, a host-domain unit's is the build host's, not the closure's target.
     """
     source = unit.binding.source
-    mut compiled_for = unit.binding.target
+    mut compiled_for = unit.binding.target.clone()
     if compiled_for == "":
         compiled_for = target
-    mut built_as = profile
+    mut built_as = profile.clone()
     if unit.binding.domain == "host":
         built_as = HOST_UNIT_PROFILE
     mut fields: Dict[str, JsonValue] = {}
@@ -216,7 +216,7 @@ def refused_rows(result: CompletedClosure) -> list[JsonValue]:
                     key = source.key()
                     if key not in rows:
                         rows[key] = FactRefusal(loaf=source.loaf, version=source.version, reasons=set())
-                    mut row = rows[key]
+                    mut row = rows[key].clone()
                     row.reasons.add(reason)
                     rows[key] = row
     mut selected: list[JsonValue] = []

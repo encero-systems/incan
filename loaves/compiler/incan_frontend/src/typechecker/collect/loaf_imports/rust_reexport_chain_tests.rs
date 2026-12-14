@@ -1,6 +1,7 @@
 //! A Rust item re-exported through a chain of `pub from` modules is one public declaration wherever it is imported.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,12 +13,14 @@ use crate::ast::Program;
 use crate::library_exports::{CheckedNamedExport, collect_checked_public_exports};
 use crate::library_manifest::{LibraryManifest, LibraryRustAbi};
 use crate::loaf_index::{LoafEntry, LoafIndex};
+use crate::rust_abi_cache::encode_rust_abi_cache;
 use crate::typechecker::TypeChecker;
 use incan_lang::interop::{
     RustFieldInfo, RustFunctionSig, RustItemKind, RustItemMetadata, RustParam, RustTypeInfo, RustTypeShape,
     RustVisibility,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin};
+use sha2::{Digest, Sha256};
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -125,14 +128,38 @@ pub(super) fn published_root(package: &str, source: &str, loaves: LoafIndex) -> 
     Ok(manifest)
 }
 
-/// Write `manifest` where the index reads a dependency's compiled artifact and admit it under its own name.
+/// Write a compiled dependency's checked interface and admit it under its own name.
 pub(super) fn installed(root: &Path, manifest: &LibraryManifest) -> TestResult<LoafEntry> {
     let directory = root.join(&manifest.name);
-    std::fs::create_dir(&directory)?;
-    std::fs::write(
-        directory.join(format!("{}.incnlib", manifest.name)),
-        manifest.to_json_string()?,
-    )?;
+    fs::create_dir(&directory)?;
+    manifest.write_checked_interface(&directory.join(format!("{}.incnlib", manifest.name)))?;
+    Ok(LoafIndex::dependency(&manifest.name, &manifest.name, &directory)?)
+}
+
+/// Publish the checked interface with the authenticated ABI of the Rust items it re-exports.
+fn installed_with_rust_abi(root: &Path, mut manifest: LibraryManifest) -> TestResult<LoafEntry> {
+    let directory = root.join(&manifest.name);
+    fs::create_dir(&directory)?;
+    let path = directory.join(format!("{}.incnlib", manifest.name));
+    let abi = manifest
+        .rust_abi
+        .as_mut()
+        .ok_or("Rust re-export fixture requires an ABI")?;
+    let items: BTreeMap<_, _> = std::mem::take(&mut abi.items)
+        .into_iter()
+        .map(|item| (item.canonical_path.clone(), item))
+        .collect();
+    abi.binding_paths = items.keys().cloned().collect();
+    let bytes = encode_rust_abi_cache(&items)?;
+    abi.cache_digest = Some(format!("sha256:{:x}", Sha256::digest(&bytes)));
+    let record = TypeChecker::new().loaf_install_record(&manifest.name, &manifest);
+    let sidecar = manifest.prepare_install_record(&record, true)?;
+    let header = manifest.publication_header()?;
+    let facts = manifest.prepare_loaf_facts(&header, Some(sidecar))?;
+    fs::write(path.with_extension("rustabi"), bytes)?;
+    fs::write(path.with_extension("incnfacts"), facts.receipt)?;
+    fs::write(path.with_extension("incnrecords"), facts.records)?;
+    fs::write(&path, header)?;
     Ok(LoafIndex::dependency(&manifest.name, &manifest.name, &directory)?)
 }
 
@@ -160,7 +187,7 @@ pub(super) fn reexport_chain(root: &Path) -> TestResult<[LoafEntry; 3]> {
         native_facts(),
         native_items(),
     )?;
-    let models_entry = installed(root, &models)?;
+    let models_entry = installed_with_rust_abi(root, models)?;
     let facade = published_module(
         "facade",
         "store",
@@ -356,7 +383,7 @@ fn a_rust_item_a_library_reexports_through_a_second_module_keeps_its_identity() 
     manifest.rust_abi = LibraryRustAbi::from_items(native_items());
     let root = tempfile::tempdir()?;
     // Reading the artifact back validates the manifest's identity graph.
-    let web = installed(root.path(), &manifest)?;
+    let web = installed_with_rust_abi(root.path(), manifest)?;
 
     let source = "from pub::web.facade import RecordKey, read_key\n\ndef main() -> int:\n    key = RecordKey(value=5)\n    return read_key(key)\n";
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
@@ -391,7 +418,7 @@ fn a_rust_item_a_library_reexports_through_a_second_module_keeps_its_identity() 
 }
 
 /// Asking whether a package's `rust::` re-export names a nominal type copies none of the Rust metadata the package
-/// ships for it: the item is no nominal type, and only binding it builds the Rust item.
+/// ships for it. Binding the indexed export shares its decoded item within the selected Loaf and request.
 #[test]
 fn a_shipped_rust_reexport_is_classified_without_building_its_rust_item() -> TestResult {
     let target = vec!["rust".to_owned(), "native".to_owned(), "RecordKey".to_owned()];
@@ -416,5 +443,45 @@ fn a_shipped_rust_reexport_is_classified_without_building_its_rust_item() -> Tes
         matches!(&bound, Some(crate::symbols::SymbolKind::RustItem(item)) if item.metadata.is_some()),
         "binding the re-export builds the shipped item: {bound:?}"
     );
+
+    let root = tempfile::tempdir()?;
+    let publish = |name| -> TestResult<LoafEntry> {
+        let manifest = published_module(
+            name,
+            "keys",
+            "pub from rust::native import RecordKey\n",
+            native_facts(),
+            native_items(),
+        )?;
+        installed_with_rust_abi(root.path(), manifest)
+    };
+    let original = publish("rusty")?;
+    let another = publish("another")?;
+    let index = LoafIndex::deferred([original, another].into_iter().map(|entry| {
+        (
+            entry.key,
+            entry.artifact.manifest.name.clone(),
+            entry.artifact.dir,
+            false,
+        )
+    }))?;
+    let path = "native::RecordKey";
+    let first = index
+        .indexed_rust_reexport("rusty", path)
+        .ok_or("missing first re-export")?;
+    let again = index
+        .indexed_rust_reexport("rusty", path)
+        .ok_or("missing reused re-export")?;
+    assert!(Arc::ptr_eq(&first, &again));
+    let other = index
+        .indexed_rust_reexport("another", path)
+        .ok_or("missing other Loaf's re-export")?;
+    assert!(!Arc::ptr_eq(&first, &other));
+    index.release_resolved_rust_items();
+    let restored = index
+        .indexed_rust_reexport("rusty", path)
+        .ok_or("missing released re-export")?;
+    assert!(!Arc::ptr_eq(&first, &restored));
+    index.validate_demands()?;
     Ok(())
 }

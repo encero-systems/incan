@@ -1,0 +1,11 @@
+from rust::std::sync import Mutex
+
+pub def inspect(observed: str, owner: tuple[str, Mutex[int]]) -> None:
+    println(observed.len())
+    retained = Some(owner)
+    println(retained.is_some())
+
+pub def inspect_list(observed: list[int], owner: tuple[list[int], Mutex[int]]) -> None:
+    println(len(observed))
+    retained = Some(owner)
+    println(retained.is_some())

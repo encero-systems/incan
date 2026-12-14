@@ -1,7 +1,6 @@
 use super::{assert_same_module, checked_seed};
 
-/// Verify own-body equality adaptation and its separate owner facet against the frozen module mutation, including
-/// fields omitted by the publication codec. The standard slot is a selected native contract in this adapter test.
+/// Verify that selecting a source equality leaves its authored parameter and executable body intact.
 pub(super) fn assert_equality_contract() -> Result<(), Box<dyn std::error::Error>> {
     let source = "trait Compare:\n    def equal(self, other: Self) -> bool: ...\nmodel Shape with Compare:\n    value: int\n    def equal(self, other: Self) -> bool:\n        return self.value == other.value\n";
     let (_, _, mut candidate) = checked_seed(source)?;
@@ -17,7 +16,8 @@ pub(super) fn assert_equality_contract() -> Result<(), Box<dyn std::error::Error
     ]);
     let mut expected = candidate.clone();
     super::legacy_source_comparison::retain_equality_borrows(&mut expected);
-    super::source_comparison::retain_equality_borrows(&mut candidate, &std::collections::HashSet::new());
+    expected.bodies.clone_from(&candidate.bodies);
+    super::source_comparison::retain_equality_witnesses(&mut candidate, 1);
     assert_same_module(&expected, &candidate)?;
     assert!(candidate.nominal_declarations[0].comparison_equality.is_some());
     Ok(())

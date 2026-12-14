@@ -6,16 +6,17 @@ from rust::std::os::unix::net import UnixStream
 from rust::std::process import Command, Stdio
 from std.encoding.hex import hexlify
 from std.fs import Path
+from pub::incan_platform.children import spawn_unmasked
 from pub::incan_platform.ipc import Connection
 from pub::incan_platform.store import SnapshotAdmission
 from pub::incan_platform.trace import Operation, flush as flush_trace
 from bakery import forget_verified, verification_entries
-from core_process import Process, executable
+from core_process import Process, executable, set_environment
 from compiler_graph_records import ReceiptProjectionCache
 from engine_actions import ExecutionLease, Pending, Ready, finish_request
 from engine_channel import Channel, Envelope
-from engine_endpoint import HANDSHAKE_SECONDS, transport
-from engine_environment import receive_environment
+from engine_endpoint import engine_environment, transport
+from engine_environment import decode_entries, receive_environment
 from engine_epochs import CapturedRequest, observe_submit, required_capture
 from engine_faults import FaultBoundary, fault_at
 from engine_messages import Event, Message, Submit
@@ -24,7 +25,8 @@ from engine_state import service_generation
 from engine_wire import Refusal, RefusalKind, zero_id
 from jec import begin as begin_work, record as record_work
 from observation import trace
-from request_environment import begin_environment, end_environment
+from request_environment import begin_environment, begin_request, end_environment
+from request_directory import serve_from, served
 from store_path_conversion import store_path
 
 # Where each operand of the settlement role sits after its role flag, as `SettlementProgram.start` passes them.
@@ -50,14 +52,19 @@ pub model SettlementProgram:
     pub def start(self, store: Path, producer: str, records: str) -> Result[tuple[Process, Channel], Refusal]:
         """Start a private child and retain its socket and process handles."""
         here, peer = UnixStream.pair().map_err((error) => transport(str(error)))?
-        child = Command
-            .new(self.binary)
+        mut command = Command.new(self.binary)
+        set_environment(command, engine_environment(store).map_err(transport)?)
+        command
             .args(["--internal-engine-settlement", store.0, producer, records, self.generation])
             .stdin(Stdio.from(OwnedFd.from(peer)))
             .stdout(Stdio.null())
-            .spawn()
-            .map_err((error) => transport(f"cannot start engine settlement: {error}"))?
-        return Ok((Process.from_child(child), Channel(transport=Connection.from_stream(here))))
+        mut connected = Connection.from_stream(here).map_err(transport)?
+        mut child = spawn_unmasked(command).map_err((error) => transport(f"cannot start engine settlement: {error}"))?
+        if let Err(error) = connected.watch_process(int(child.id()), "engine settlement"):
+            _ = child.kill()
+            _ = child.wait()
+            return Err(transport(error))
+        return Ok((Process.from_child(child), Channel(transport=connected)))
 
 
 pub def serve(arguments: list[str]) -> Result[None, Refusal]:
@@ -68,7 +75,9 @@ pub def serve(arguments: list[str]) -> Result[None, Refusal]:
     if service_generation(binary).map_err(transport)? != arguments[GENERATION_ARGUMENT]:
         return Err(transport("the installed Oven changed before settlement started"))
     socket = stdin().as_fd().try_clone_to_owned().map_err((error) => transport(str(error)))?
-    channel = Channel(transport=Connection.from_stream(UnixStream.from(socket)))
+    mut connected = Connection.from_stream(UnixStream.from(socket)).map_err(transport)?
+    connected.watch_peer("engine coordinator").map_err(transport)?
+    channel = Channel(transport=connected)
     return Settlement.run(
         Path(arguments[STORE_ARGUMENT]), arguments[PRODUCER_ARGUMENT], arguments[RECORDS_ARGUMENT], channel,
     )
@@ -131,7 +140,10 @@ pub class Settlement:
 
     def settle(mut self, request: bytes, submit: Submit) -> Result[None, Refusal]:
         """Select the caller's transient environment through capture and compilation."""
+        begin_request(decode_entries(submit.runtime_environment)?, submit.temp_root, submit.issuing_oven)
+        serve_from(submit.directory)
         settled = self.settle_with_environment(request, submit)
+        served()
         end_environment()
         return settled
 
@@ -194,10 +206,7 @@ pub class Settlement:
         )?
         if let Some(found) = observed:
             if found.needs_environment():
-                self.channel.transport.wait_at_most(HANDSHAKE_SECONDS)
-                received = receive_environment(self.channel, request)
-                self.channel.transport.wait_at_most(0)
-                entries = received.map_err((reason) => reason.detail)?
+                entries = receive_environment(self.channel, request).map_err((reason) => reason.detail)?
                 if entries is None:
                     return Err("caller withdrew before Rust preparation")
                 begin_environment(entries)

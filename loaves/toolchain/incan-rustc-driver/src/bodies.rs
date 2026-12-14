@@ -165,7 +165,7 @@ pub fn body<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, function: &Function) -> Re
     Ok(body)
 }
 
-/// Give each owned nominal slot runtime storage identity, except a slot that only holds a constant.
+/// Give model storage and mutably borrowed enum storage runtime identity for rustc's promotion pass.
 ///
 /// Treating a nominal slot as an anonymous temp lets PromoteTemps replace a later shared borrow with the slot's initial
 /// value despite an intervening mutable call, so a slot is a user variable to rustc. A temp stored once from a constant
@@ -176,10 +176,18 @@ fn mark_nominal_storage(function: &Function, body: &mut mir::Body<'_>) {
     writes.visit_body(body);
     for (index, local) in function.locals.iter().enumerate() {
         let slot = mir::Local::from_usize(index);
-        let constant_owner = body.local_kind(slot) == mir::LocalKind::Temp
-            && writes.constant_stores.get(&slot) == Some(&1)
-            && writes.mutations.get(&slot) == Some(&1);
-        if !matches!(local.ty, PlanType::Model(..)) || constant_owner {
+        let uses = writes.mutations.get(&slot);
+        let needs_storage = match local.ty {
+            PlanType::Model(..) => {
+                let constant_owner = body.local_kind(slot) == mir::LocalKind::Temp
+                    && writes.constant_stores.get(&slot) == Some(&1)
+                    && uses.is_some_and(|uses| uses.count == 1);
+                !constant_owner
+            }
+            PlanType::Enum(..) => uses.is_some_and(|uses| uses.mutably_borrowed),
+            _ => false,
+        };
+        if !needs_storage {
             continue;
         }
         let declaration = &mut body.local_decls[slot];
@@ -202,20 +210,32 @@ fn mark_nominal_storage(function: &Function, body: &mut mir::Body<'_>) {
 #[derive(Default)]
 struct NominalWrites {
     constant_stores: HashMap<mir::Local, usize>,
-    mutations: HashMap<mir::Local, usize>,
+    mutations: HashMap<mir::Local, NominalMutation>,
+}
+
+/// A slot's mutating uses, including whether it supplies an exclusive reference.
+#[derive(Default)]
+struct NominalMutation {
+    count: usize,
+    mutably_borrowed: bool,
 }
 
 impl<'tcx> Visitor<'tcx> for NominalWrites {
+    /// Retain the root of an exclusive reference, including a reference to a projection of that root.
     fn visit_assign(&mut self, place: &mir::Place<'tcx>, rvalue: &mir::Rvalue<'tcx>, location: mir::Location) {
         if place.projection.is_empty() && matches!(rvalue, mir::Rvalue::Use(mir::Operand::Constant(_), _)) {
             *self.constant_stores.entry(place.local).or_default() += 1;
         }
+        if let mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, referent) = rvalue {
+            self.mutations.entry(referent.local).or_default().mutably_borrowed = true;
+        }
         self.super_assign(place, rvalue, location);
     }
 
+    /// Count assignments and mutable accesses while leaving drop-only promotion rules to rustc.
     fn visit_local(&mut self, local: mir::Local, context: PlaceContext, _location: mir::Location) {
         if context.is_mutating_use() && !context.is_drop() {
-            *self.mutations.entry(local).or_default() += 1;
+            self.mutations.entry(local).or_default().count += 1;
         }
     }
 }

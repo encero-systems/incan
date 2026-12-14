@@ -254,7 +254,7 @@ def extended(statement: Statement, names: list[str]) -> Statement:
 
 def declared_name(line: str) -> str:
     """The name a top-level declaration on `line` introduces, or empty."""
-    mut rest = line
+    mut rest = line.clone()
     if rest.startswith("pub "):
         rest = rest[4:]
     for keyword in DECLARATIONS:

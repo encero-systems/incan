@@ -1,0 +1,12 @@
+# behavior: An alternate entry outside the source root uses its own declarations and the modules it imports (#4156).
+# cli-commands:
+#   run examples/tools/report.incn
+#   run examples/tools/report.incn
+#   run examples/tools/use_local.incn
+# expect-stdout:
+#   alternate entry
+# expect-stderr:
+
+def main() -> None:
+    """Run the project's default program."""
+    println("default entry")

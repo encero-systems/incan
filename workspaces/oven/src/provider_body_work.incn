@@ -27,6 +27,7 @@ pub model ProviderBodyTotal:
     """One request's provider evaluations and first missing tally."""
 
     pub evaluations: int = 0
+    pub rust_unit_builds: int = 0
     pub incomplete: str = ""
 
     pub def with_root(self, root: int) -> tuple[int, str]:
@@ -51,7 +52,19 @@ pub model ProviderBodyWork:
         """Return only the subtotal after dependency preparation has finished."""
         held = self.state.as_ref().borrow()
         total = held.deref()
-        return ProviderBodyTotal(evaluations=total.evaluations, incomplete=total.incomplete)
+        return ProviderBodyTotal(
+            evaluations=total.evaluations, rust_unit_builds=total.rust_unit_builds, incomplete=total.incomplete,
+        )
+
+    pub def record_rust_unit(self) -> None:
+        """Count a completed rustc library producer, excluding reuse and refreshed graph-only products."""
+        mut held = self.state.as_ref().borrow_mut()
+        add_rust_unit(held.deref_mut())
+
+
+def add_rust_unit(mut total: BorrowedMut[ProviderBodyTotal]) -> None:
+    """Increment the count through one mutable access to the request subtotal."""
+    total.rust_unit_builds += 1
 
 
 def add_provider_body_count(mut total: BorrowedMut[ProviderBodyTotal], provider: str, count: ProviderBodyCount) -> None:

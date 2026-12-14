@@ -1,0 +1,11 @@
+# behavior: An empty tuple pattern cannot match the None payload of a Result (#4278)
+# expect-diagnostic: INCAN-T0001
+
+def finish() -> Result[None, str]:
+    return Ok(None)
+
+
+def main() -> None:
+    match finish():
+        Ok(()) => println("finished")
+        Err(reason) => println(reason)

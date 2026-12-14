@@ -1,0 +1,201 @@
+"""Own opaque lowering record frames for the lifetime of one pinned request."""
+
+from rust::std::cell import RefCell
+from rust::std::ops import DerefMut
+from rust::std::rc import Rc
+from compiler_product_requests import prepared_product_request
+from graph_read_demands import note_graph_demand, note_graph_witness_demand
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Lookup, SegmentValue, Snapshot, owned, read_frame
+from pub::incan_platform.store.index import Location, view_digest
+from pub::incan_platform.store.view_layers import visible_entries_for_keys, visible_location
+from pub::incan_mir_plan import PLAN_MODULE_FAMILY
+from pub::internal_models.records import RecordKey, RecordRequest
+from std.encoding.hex import hexlify
+from std.primitives.views import MappedView
+
+pub const LOWERING_PROFILE: str = "incan.lowering-records/13"
+
+
+pub model PlanAuthority:
+    """The selected scalar body's digest and the demand authenticated by its receipt."""
+
+    pub product: str
+    pub demand: str
+
+
+model PlanFrame:
+    """Keep the original authenticated mapping and hash its opaque payload only when requested."""
+
+    value: SegmentValue
+    digest: Option[str] = None
+
+
+pub model PlanReads:
+    """Share one request's frame owner through selection and publication."""
+
+    state: Rc[RefCell[PlanReadState]] = Rc.new(RefCell.new(PlanReadState()))
+    pub shared_graph_inputs: bool = false
+
+    pub def select_locations(self, selected: Snapshot, keys: list[str]) -> Result[None, str]:
+        """Select exact addresses in one authenticated index walk before opening their frames."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().select_locations(selected, keys)
+
+    pub def location(self, selected: Snapshot, key: str) -> Result[Option[Location], str]:
+        """Return this request's exact indexed frame address without opening the value."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().location(selected, key)
+
+    pub def handles(self, key: Borrowed[RecordKey]) -> bool:
+        """Recognize the opaque values published by the lowering settlement."""
+        return key.family in ["lowering-demand", "plan-function", PLAN_MODULE_FAMILY]
+
+    pub def handles_witness(self, request: Borrowed[RecordRequest]) -> bool:
+        """Only reuse the canonical whole-product digest selection."""
+        return self.handles(request.key) and request == prepared_product_request(request.key)
+
+    pub def keep_authority(self, selected: Snapshot, key: str, authority: PlanAuthority) -> Result[None, str]:
+        """Carry the selected evaluation's evidence when its product is dispatched."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().keep_authority(selected, key, authority)
+
+    pub def authority(self, selected: Snapshot, key: str) -> Result[Option[PlanAuthority], str]:
+        """Recover the evaluation evidence supplied for this exact dispatch."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().authority(selected, key)
+
+    pub def verifies(
+        self, selected: Snapshot, key: str, receipt: str, ordinal: int, expected: str,
+    ) -> Result[bool, str]:
+        """Validate the typed witness using this request's backing frame."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().verifies(selected, key, receipt, ordinal, expected)
+
+    pub def value(
+        self, selected: Snapshot, key: str, role: str, location: Option[Location] = None,
+    ) -> Result[Option[bytes], str]:
+        """Copy a selected frame for the consumer that owns its bytes."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().value(selected, key, role, location)
+
+    pub def frame(
+        self, selected: Snapshot, key: str, role: str, location: Option[Location] = None,
+    ) -> Result[Option[MappedView], str]:
+        """Borrow a view of one authenticated frame without copying its payload."""
+        mut held = self.state.as_ref().borrow_mut()
+        match held.deref_mut().frame(selected, key, role, location)?:
+            Some(value) => return Ok(Some(value.view))
+            None => return Ok(None)
+
+
+class PlanReadState:
+    """Keep only the frames and evidence selected in this request, sharing the store's segment mappings."""
+
+    scope: Option[tuple[str, str, str, str, str]] = None
+    frames: Dict[str, PlanFrame] = {}
+    absent: set[str] = set()
+    authorities: Dict[str, PlanAuthority] = {}
+    locations: Dict[str, Option[Location]] = {}
+
+    pub def select_locations(mut self, selected: Snapshot, keys: list[str]) -> Result[None, str]:
+        """Share the exact index paths for all requested keys and remember absent addresses too."""
+        self.bind(selected)?
+        needed = [key for key in keys if key not in self.locations]
+        entries = store_result(visible_entries_for_keys(selected, needed))?
+        for key in needed:
+            self.locations[key] = None
+        for entry in entries:
+            self.locations[entry.key] = entry.location
+        return Ok(None)
+
+    pub def location(mut self, selected: Snapshot, key: str) -> Result[Option[Location], str]:
+        """Resolve an exact key against the same pinned graph, without reading its payload."""
+        self.bind(selected)?
+        match self.locations.get(key):
+            Some(found) => return Ok(found)
+            None => return store_result(visible_location(selected, key))
+
+    pub def keep_authority(mut self, selected: Snapshot, key: str, authority: PlanAuthority) -> Result[None, str]:
+        """Carry the selected evaluation's evidence when its product is dispatched."""
+        self.bind(selected)?
+        self.authorities[key] = authority
+        return Ok(None)
+
+    pub def authority(mut self, selected: Snapshot, key: str) -> Result[Option[PlanAuthority], str]:
+        """Recover the evaluation evidence supplied for this exact dispatch."""
+        self.bind(selected)?
+        return Ok(self.authorities.get(key))
+
+    pub def verifies(
+        mut self, selected: Snapshot, key: str, receipt: str, ordinal: int, expected: str,
+    ) -> Result[bool, str]:
+        """Validate an opaque Plan witness in place and carry its authenticated frame."""
+        self.bind(selected)?
+        if key in self.absent:
+            return Ok(false)
+        if key not in self.frames:
+            note_graph_witness_demand(selected, receipt, ordinal, key)
+            if not self.read(selected, key)?:
+                return Ok(false)
+        mut frame = self.frames[key].clone()
+        if let Some(digest) = frame.digest:
+            return Ok(digest == expected)
+        digest = hexlify(view_digest(frame.value.view))
+        frame.digest = Some(digest)
+        self.frames[key] = frame
+        return Ok(digest == expected)
+
+    pub def value(
+        mut self, selected: Snapshot, key: str, role: str, location: Option[Location] = None,
+    ) -> Result[Option[bytes], str]:
+        """Copy an authenticated value only at the boundary that consumes its bytes."""
+        match self.frame(selected, key, role, location)?:
+            Some(value) => return Ok(Some(owned(value)))
+            None => return Ok(None)
+
+    pub def frame(
+        mut self, selected: Snapshot, key: str, role: str, location: Option[Location] = None,
+    ) -> Result[Option[SegmentValue], str]:
+        """Select one exact frame, recording the demand with its first physical read."""
+        self.bind(selected)?
+        if key in self.absent:
+            return Ok(None)
+        if key not in self.frames:
+            note_graph_demand(role, selected, key)
+            if not self.read(selected, key, location)?:
+                return Ok(None)
+        return Ok(Some(self.frames[key].value))
+
+    def read(mut self, selected: Snapshot, key: str, location: Option[Location] = None) -> Result[bool, str]:
+        """Open the frame through the store's exact-key and integrity checks."""
+        indexed = match location:
+            Some(found) => Some(found)
+            None => self.location(selected, key)?
+        selected_location = match indexed:
+            Some(found) => found
+            None =>
+                self.absent.add(key)
+                return Ok(false)
+        match store_result(read_frame(selected.root, key, selected_location))?:
+            Lookup.Found(value) =>
+                self.frames[key] = PlanFrame(value=value)
+                return Ok(true)
+            Lookup.Absent | Lookup.Deleted =>
+                self.absent.add(key)
+                return Ok(false)
+
+    def bind(mut self, selected: Snapshot) -> Result[None, str]:
+        """Use the first selected index for this reader's whole lifetime."""
+        match self.scope:
+            Some(scope) =>
+                if (
+                    scope[0] != selected.root.value or scope[1] != selected.root.placement or scope[2] != selected.view
+                    or scope[3] != selected.digest or scope[4] != selected.index
+                ):
+                    return Err("Plan reads belong to a different graph snapshot")
+            None =>
+                self.scope = Some(
+                    (selected.root.value, selected.root.placement, selected.view, selected.digest, selected.index),
+                )
+        return Ok(None)

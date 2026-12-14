@@ -12,6 +12,7 @@ from std.json import JsonValue
 from std.toml import TomlValue
 from std.tempfile import TemporaryDirectory
 from pub::internal_models.namespace_order import LIBRARY_OWNER_OUTPUT_SUFFIX
+from pub::internal_models.executable_body_wire import executable_graph_output_marker
 from bakery import (
     bakery,
     claim,
@@ -35,6 +36,7 @@ from rust_units import build_dependencies, closure_search
 from rust_build import BuiltUnit, RustBuild, facet_bindings, incan_artifacts
 from rust_registry import bind_installed_standard_registry, read_registry_units, registry_selection, selected_registry
 from rust_manifest import rust_facet
+from rust_library_items import append_linked_record_sets
 from registry_units import RegistryUnits
 from rust_target import target_configuration
 from search_index import search_index
@@ -50,6 +52,7 @@ from native_references import closure_reference, native_anchors
 from unit_compiler import PreparedUnitCompletion, compile_prepared_unit_completion
 from provider_body_work import ProviderBodyWork
 from callable_products import retain_callable_products
+from compiler_rust_records import bind_provider_rust_records, bind_request_rust_records, supports_rust_records
 from provider_call_shapes import (
     LIBRARY_CALL_SHAPES_PROFILE,
     PROVIDER_CALL_SHAPES,
@@ -57,9 +60,9 @@ from provider_call_shapes import (
     stage_provider_call_shapes,
 )
 from scratch import scratch_directory
-from unit_freshness import Key, artifact_files, unit_key
+from unit_freshness import Key, published_artifact_files, unit_key
 from unit_publication import record_payload
-from compiler_facts import admit_fact
+from compiler_facts import admit_fact, rust_fact_files
 from compiler_refusals import ordinary_compilation, replay_checked_warnings, retain_checked_warnings, warning_identity
 from frozen_inputs import observation as frozen_observation
 from vocabulary import prepare_vocabulary, published_workers, selected_vocabulary_entry, stage_vocabulary
@@ -81,7 +84,7 @@ pub def describe_native(
     # The public v1 unit can reach an independently installed editor that predates Crumb search indexes.
     if toolchain.search_index_crumb and not consumer_crumb:
         ready.search_index = Some(search_index(toolchain, None, false)?)
-    return Ok(ready)
+    return bind_request_rust_records(ready, toolchain)
 
 
 pub def toolchain_for(unit: UnitDescription) -> Result[Toolchain, str]:
@@ -126,6 +129,7 @@ pub def compile_incan_library(
         native = NativeCrate(name=alias, path=artifact)
         if own.kind != "" and alias == own.crate_name:
             unit = add_rust_root(unit, native)?
+            unit.own_rust_facade = alias
             if toolchain.supports_library_checked_local:
                 unit.library_publication = LIBRARY_CALL_SHAPES_PROFILE
         else:
@@ -142,7 +146,7 @@ def rebase_loaves(declared: list[UnitLoaf], providers: list[Tuple[str, str]]) ->
     """Preserve declared aliases while binding every selected source provider to the graph's single artifact."""
     mut result: list[UnitLoaf] = []
     for loaf in declared:
-        mut directory = loaf.dir
+        mut directory = loaf.dir.clone()
         if loaf.is_dependency():
             for name, prepared in providers:
                 if name == loaf.name:
@@ -246,15 +250,20 @@ def select_library(
 
     let private: Borrowed[Option[TemporaryDirectory]] = capture
     rows = match private:
-        Some(directory) => Some(directory.path().joinpath("library-local" + LIBRARY_OWNER_OUTPUT_SUFFIX))
+        Some(directory) => Some(
+            directory.path().joinpath("library-local" + executable_graph_output_marker() + LIBRARY_OWNER_OUTPUT_SUFFIX),
+        )
         None => None
     warning_file = staged.joinpath(".checked-warnings")
     warning_companion = match warnings:
         "" => None
         _ => Some(warning_file)
 
+    mut checked = bind_provider_rust_records(store, library, toolchain)?
+    if checked.own_rust_signature != "":
+        checked = retain_callable_products(checked, toolchain)?
     mut compiled = compile_prepared_unit_completion(
-        library,
+        checked,
         toolchain,
         staged.joinpath(output.name()),
         Some(key),
@@ -268,13 +277,14 @@ def select_library(
         return Ok(compiled)
     # 4. Publication can add an indexed Rust ABI cache, and the new manifest decides whether a vocabulary worker
     #    belongs to the completed set; a partial set is never sealed.
-    for artifact in artifact_files(staged, library.package)?:
+    artifacts = published_artifact_files(staged, library.package)?
+    for artifact in artifacts:
         if not artifact.is_file():
             _ = staged.remove_tree()
             return Err(f"compiler did not publish {directory.joinpath(artifact.name()).0}")
     # 5. Each owned payload carries its producer identity into the fact; a borrowed worker keeps its own.
     borrowed = [worker.0 for worker in published_workers(library, staged)?]
-    for artifact in artifact_files(staged, library.package)?:
+    for artifact in artifacts:
         if artifact.0 not in borrowed:
             record_payload(artifact, key.digest, key.provenance)?
     if let Some(output_rows) = rows:
@@ -296,7 +306,7 @@ def retained_library(
     if library.publication_profile() is not None:
         _ = provider_call_shapes_member(store, fact)?
     if warnings != "":
-        _ = replay_checked_warnings(store, warnings, library.project_root, toolchain.console)?
+        _ = replay_checked_warnings(store, warnings, library.project_root, library.source, toolchain.console)?
     mut completed = PreparedUnitCompletion(code=0)
     completed.library_fact = Some(fact)
     return Ok(completed)
@@ -326,7 +336,7 @@ def compile_unbaked(
     if compiled.code != 0:
         return Ok(compiled)
     borrowed = [worker.0 for worker in published_workers(library, staged)?]
-    for artifact in artifact_files(staged, library.package)?:
+    for artifact in published_artifact_files(staged, library.package)?:
         if not artifact.is_file():
             return Err(f"compiler did not publish {artifact.0}")
         if artifact.0 not in borrowed:
@@ -366,7 +376,7 @@ pub def prepare_native(
     and keying it asks the compiler nothing more.
     """
     # 1. Incan and Rust consumers share one activation graph and one artifact per source provider.
-    mut unit = described
+    mut unit = described.clone()
     unit.unattended = unattended or unit.unattended
     if Path(unit.project_root).joinpath("loaf.toml").is_file():
         unit = resolve_dependencies(unit, toolchain, provider_body_work)?
@@ -412,11 +422,11 @@ pub def prepare_linked_inputs(
     For checked metadata, all source interfaces bind the same validated registration path before export lookup.
 
     1. Name the search index and bind the toolchain's ABI caches, crates, declared libraries and available Loaves.
-    2. Link each Loaf, collecting the directories beyond the toolchain's that its closure searches.
+    2. Link prepared Loaves, collecting the directories beyond the toolchain's that their closures search.
     3. Keep each such directory once and admit ABI facts for installations that require it.
     """
     # 1. Every unit of the toolchain generation names the same index.
-    mut unit = described
+    mut unit = described.clone()
     if metadata_only:
         unit.vocab_entry = selected_vocabulary_entry(unit)?
     unit.search_index = Some(search_index(toolchain, registry)?)
@@ -424,7 +434,7 @@ pub def prepare_linked_inputs(
     unit = with_toolchain_crates(unit, toolchain)
     unit = with_declared_libraries(unit, toolchain)?
     unit.loaves = [loaf for loaf in unit.loaves if standard_available(loaf)]
-    views = [loaf.dir for loaf in unit.loaves] + project_view_paths(
+    views = [loaf.dir for loaf in unit.loaves if loaf.name not in unit.not_prepared_loaves] + project_view_paths(
         [native.path for native in unit.externs] + unit.search,
     )
     unit.view_reads = Some(Rc.new(read_view_locks(views)?))
@@ -432,8 +442,11 @@ pub def prepare_linked_inputs(
     indexed = members(toolchain.search)
     toolchain_crates = [native.name for native in toolchain.externs]
     mut directories = [directory for directory in unit.search if directory not in indexed]
-    loaves = unit.loaves
+    loaves = unit.loaves.clone()
     for loaf in loaves:
+        # Trust preparation retains the Loaf in the description so the caller can see the refusal.
+        if loaf.name in unit.not_prepared_loaves:
+            continue
         # Checking-only exports supply a manifest, never a claim to an executable native artifact.
         if loaf.name in checking_interfaces and not available(loaf_library(loaf)):
             continue
@@ -451,8 +464,10 @@ pub def prepare_linked_inputs(
     # Installed ABI facts were admitted and sealed into the installation page. Synthetic and staged toolchains still
     # need the direct admission path used by installation preparation and focused tests.
     if len(toolchain.compiler_facts) != len(toolchain.rust_abi) + 1:
-        for cache in unit.rust_abi:
+        for cache in rust_fact_files(unit.rust_abi):
             admit_fact(Path(cache))?
+    if supports_rust_records(toolchain):
+        append_linked_record_sets(unit.externs, unit.rust_crates, unit.rust_abi)?
     return Ok(unit)
 
 
@@ -497,7 +512,7 @@ def loaf_library(loaf: UnitLoaf) -> Path:
 
 def with_toolchain_crates(described: UnitDescription, toolchain: Toolchain) -> UnitDescription:
     """The unit with the toolchain's native crates bound; a crate that ships an interface also joins its Loaves."""
-    mut unit = described
+    mut unit = described.clone()
     for native in toolchain.externs:
         if native.name not in [item.name for item in unit.externs]:
             unit.externs.append(native)
@@ -516,7 +531,7 @@ def with_declared_libraries(described: UnitDescription, toolchain: Toolchain) ->
     names, which its `rust::` imports may then name. A unit that links them also records the resolved sysroot its
     executables load them from.
     """
-    mut unit = described
+    mut unit = described.clone()
     for library in declared_libraries(unit.toolchain_access, toolchain)?:
         unit = add_extern(unit, library)?
         if library.name not in unit.rust_crates:
@@ -562,48 +577,48 @@ def resolve_dependencies(
     3. Compile the local units the edges reach.
     4. Bind the project's own crate, then the aliases of its local and registry edges.
     """
-    mut unit = unit
+    mut prepared = unit.clone()
     # 1. A project with no local source or Rust inputs needs no dependency preparation.
-    declared = rust_facet(unit.project_root, false, unit.manifests)?
-    if not needs_local_preparation(unit, declared.kind):
-        return Ok(unit)
+    declared = rust_facet(prepared.project_root, false, prepared.manifests)?
+    if not needs_local_preparation(prepared, declared.kind):
+        return Ok(prepared)
     # 2. The edges are activated for the features the unit already has, against the toolchain's compiled registry.
-    rustc, facets, registry = selected_dependencies(unit, toolchain)?
-    local_trust = decide(facets, unit.project_root, unit.unattended, unit.manifests)?
-    decision = combine_trust(local_trust, decide_registry(registry, unit.project_root, unit.unattended)?)
-    unit.covered_by = decision.covered_by
-    unit.trust_stop = decision.stop()
+    rustc, facets, registry = selected_dependencies(prepared, toolchain)?
+    local_trust = decide(facets, prepared.project_root, prepared.unattended, prepared.manifests)?
+    decision = combine_trust(local_trust, decide_registry(registry, prepared.project_root, prepared.unattended)?)
+    prepared.covered_by = decision.covered_by
+    prepared.trust_stop = decision.stop()
     if len(decision.missing) > 0:
-        return with_prepared_loaves(unit, decision.missing)
+        return with_prepared_loaves(prepared, decision.missing)
     # 3. The local units the edges reach are compiled, each once, before the unit that links them.
     request = RustBuild(
-        project=unit.project_root,
-        profile=unit.profile,
+        project=prepared.project_root,
+        profile=prepared.profile,
         rustc=rustc,
         registry=registry,
-        features=unit.active_features,
+        features=prepared.active_features,
         default_features=false,
         incan_compiler=Some(compile_incan_library),
         provider_body_work=provider_body_work,
         toolchain_search=toolchain.search,
         toolchain=Some(toolchain),
-        manifests=unit.manifests,
-        unattended=unit.unattended,
-        covered_by=unit.covered_by,
+        manifests=prepared.manifests,
+        unattended=prepared.unattended,
+        covered_by=prepared.covered_by,
     )
     built = build_dependencies(request, facets)?
     # 4. The unit searches what was built, names its own crate, and binds each edge under the alias it is written by.
     #    The registry's directories are in the toolchain's search index.
-    mut result = unit
+    mut result = prepared.clone()
     for key in sorted([key for key in built.keys()]):
-        selected = built[key]
+        selected = built[key].clone()
         result.search = result.search + [selected.directory] + selected.search
         if let Some(member) = selected.provider_call_shapes:
             result.provider_call_shapes[selected.directory] = (selected.provider_project, member)
     result.loaves = rebase_loaves(result.loaves, incan_artifacts(built))
-    purpose = root_purpose(facets, unit.project_root)
+    purpose = root_purpose(facets, prepared.project_root)
     for facet in facets:
-        if facet.is_root(unit.project_root, purpose):
+        if facet.is_root(prepared.project_root, purpose):
             if let Some(own) = built.get(facet.key()):
                 result = add_rust_root(result, NativeCrate(name=own.crate_name, path=own.artifact))?
             result = bind_edges(result, facet, built, registry)?
@@ -623,7 +638,7 @@ pub def selected_dependencies(
         features=unit.active_features,
         defaults=false,
     )
-    mut facets = unit.facets
+    mut facets = unit.facets.clone()
     if len(facets) == 0:
         facets = local_facets(demand, configuration, {}, unit.manifests)?
     registry = registry_for_unit(unit, facets, toolchain)?
@@ -633,7 +648,7 @@ pub def selected_dependencies(
 def with_prepared_loaves(unit: UnitDescription, missing: list[MissingTrust]) -> Result[UnitDescription, str]:
     """Mark dependencies unavailable after the trust cut while retaining their source binding descriptions."""
     held = read_view_locks([loaf.dir for loaf in unit.loaves])?
-    mut ready = unit
+    mut ready = unit.clone()
     mut not_prepared = [item.loaf for item in missing]
     for loaf in ready.loaves:
         if not loaf.is_dependency():
@@ -697,7 +712,7 @@ def bind_edges(
     registry: RegistryUnits,
 ) -> Result[UnitDescription, str]:
     """Bind the alias of each local and registry edge of the unit's own facet to the library built for it."""
-    mut result = unit
+    mut result = unit.clone()
     for binding in facet_bindings(facet, built, registry)?:
         result = add_extern(result, binding)?
     return Ok(result)
@@ -730,7 +745,7 @@ pub def add_extern(unit: UnitDescription, native: NativeCrate) -> Result[UnitDes
                 return Ok(unit)
             if not dual_macro_builds(current.path, native.path):
                 return Err(f"Rust crate `{native.name}` names conflicting artifacts: {current.path} and {native.path}")
-    mut result = unit
+    mut result = unit.clone()
     result.externs.append(native)
     return Ok(result)
 
@@ -757,7 +772,7 @@ def expose_macro_crates(
     unit's direct externs. A Loaf that exports such a macro lists them in its native closure; the toolchain's own
     crates, named by `toolchain_crates`, are already bound for every unit and stay as they are.
     """
-    mut result = unit
+    mut result = unit.clone()
     match document.get("macro_externs"):
         None => return Ok(result)
         Some(listed) =>

@@ -1,0 +1,38 @@
+# behavior: An unfixed type parameter is refused at a function or method call, including a chained call (#4209)
+# cli-commands:
+#   check src/main.incn
+#   build src/main.incn
+#   run src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Type parameter 'T' of 'get' is not determined
+#   Type parameter 'T' of 'unused_type' is not determined
+#   Type parameter 'T' of 'independent_type' is not determined
+#   bind the result to an annotated name
+#   receiver.get[...]("a.b")
+#   Result[..., TomlError]
+
+from std.toml import parse, TomlError
+
+
+def unused_type[T]() -> int:
+    return 1
+
+
+def independent_type[T]() -> int:
+    return 2
+
+
+def enclosing_type[T](value: T) -> int:
+    return independent_type()
+
+
+def main() -> Result[None, TomlError]:
+    document = parse("[a]\nb = 1\n")?
+    match document.get("a.b"):
+        Ok(found) => println(found.is_some())
+        Err(error) => println("lookup failed")
+    chained: Result[int, str] = document.get("a.b").map_err((error) => "lookup failed")
+    println(chained.is_ok())
+    println(unused_type())
+    return Ok(None)

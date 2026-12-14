@@ -1,0 +1,17 @@
+# behavior: inferred lending keeps a field alias live when the same call takes its receiver mutably (#4276)
+# expect-diagnostic: INCAN-T0126
+
+model Item:
+    name: str
+
+model Shelf:
+    first: Item
+    labels: list[str]
+
+    def record(mut self, item: Item) -> None:
+        self.labels.append(item.name)
+
+def main() -> None:
+    mut shelf = Shelf(first=Item(name="root"), labels=[])
+    let item: Borrowed[Item] = shelf.first
+    shelf.record(item)

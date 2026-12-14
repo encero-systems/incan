@@ -68,24 +68,41 @@ pub fn is_owned_callable(ty: &PlanType) -> bool {
     )
 }
 
-/// Release loop-local owners on a backedge, requiring enclosing storage to remain initialized for repetition.
+/// Release iteration-local owners and separate conditionally initialized enclosing slots from the fixed backedge set.
+/// The loop was lowered with first-entry owners so its existing Drop edges cover the zero-iteration, replacement,
+/// and unwind paths. rustc elaborates those edges against the actual moves on the backedge.
 pub fn drop_loop_owners(builder: &mut Builder, span: &SourceSpan) -> Result<(), String> {
-    let incoming = builder.loop_owners.last().cloned().unwrap_or_default();
-    for owner in &incoming {
-        if !builder.owned.contains(owner) {
+    let Some(incoming) = builder.loop_owners.last_mut() else {
+        return Err("Body IR backedge has no loop owner state".into());
+    };
+    let mut missing = Vec::new();
+    for owner in &incoming.fixed {
+        if builder.owned.contains(owner) {
+            continue;
+        }
+        if !builder.scoped_locals.iter().any(|(local, _)| local == owner)
+            || builder.locals[table_position(*owner)].ty != PlanType::String
+        {
             return Err("unsupported Body IR loop changes incoming formatting ownership".into());
         }
+        missing.push(*owner);
     }
+    incoming.fixed.retain(|owner| !missing.contains(owner));
+    incoming.carried.extend(missing);
     drop_loop_local_owners(builder, span);
     Ok(())
 }
 
 /// Release only the exited iteration's local storage, retaining its result and all surviving enclosing owners.
 fn drop_loop_local_owners(builder: &mut Builder, span: &SourceSpan) {
-    let incoming = builder.loop_owners.last().cloned().unwrap_or_default();
     let retained = builder.owned.clone();
     for owner in retained.iter().rev() {
-        if !incoming.contains(owner) && loop_local_owner(builder, *owner) {
+        if !builder
+            .loop_owners
+            .last()
+            .is_some_and(|incoming| incoming.contains(owner))
+            && loop_local_owner(builder, *owner)
+        {
             drop_owned(builder, *owner, span);
         }
     }
@@ -407,7 +424,9 @@ fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: 
     builder.select(header);
     let incoming = builder.owned.clone();
     builder.loops.push((header, after));
-    builder.loop_owners.push(incoming.clone());
+    builder
+        .loop_owners
+        .push(crate::frame::LoopOwners::new(incoming.clone()));
     builder.loop_scopes.push(i64::from(body.scope.0));
     builder.loop_exit_blocks.push(Vec::new());
     builder.loop_exit_owners.push(Vec::new());

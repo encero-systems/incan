@@ -6,6 +6,45 @@ use super::{
     selected_graph_record,
 };
 
+use crate::typechecker::executable_frames::{
+    ExecutableOwnerInputs, ExecutableScopeRecords, encode_graph_executable_owner, open_graph_executable_owner,
+    open_graph_executable_scope,
+};
+use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::executable_representation::EncodedOwnerRepresentation;
+
+/// Publish and reopen the same typed owner and independently authenticated scope that the graph selects.
+fn selected_executable_owner(
+    module: &mut BodyIrModule,
+    body_index: usize,
+    source: &str,
+    identity: &str,
+    physical_inputs: Option<[u8; 32]>,
+    coordinates: &[(u32, u32)],
+    call_witness: Option<&[u8]>,
+) -> Result<EncodedOwnerRepresentation, Box<dyn std::error::Error>> {
+    let scopes = ExecutableScopeRecords::pack(source, module)?;
+    let scope_digest = scopes.digests[scopes.slots[body_index]].as_deref();
+    let encoded = encode_graph_executable_owner(
+        ExecutableOwnerInputs {
+            module: &module.module_id,
+            source,
+            identity,
+            physical_inputs,
+            coordinates,
+            call_witness,
+            scope_digest,
+        },
+        &mut module.bodies[body_index],
+    )?;
+    let mut opened = open_graph_executable_owner(&encoded)?;
+    if let Some(digest) = opened.scope_digest {
+        let bytes = scopes.values.get(&digest).ok_or("missing selected scope")?;
+        opened.frame.body.named_type_identities = open_graph_executable_scope(bytes, source, &digest)?;
+    }
+    Ok(opened.frame)
+}
+
 fn lower_graph_test_module(
     parsed: &crate::ast::Program,
     checker: &TypeChecker,
@@ -41,7 +80,7 @@ fn ordinary_nominal_methods_publish_their_own_checked_records() -> Result<(), Bo
         .check_test_program(&parsed)
         .map_err(|errors| format!("{errors:?}"))?;
     assert_eq!(checker.check_work().method_bodies, 2);
-    let lowered = lower_graph_test_module(&parsed, &checker);
+    let mut lowered = lower_graph_test_module(&parsed, &checker);
     let outputs = super::checked_graph_record_outputs(&parsed, &checker, &["main".into()])?;
     assert_eq!(outputs.len(), 2);
     let mut selected = Vec::new();
@@ -66,23 +105,25 @@ fn ordinary_nominal_methods_publish_their_own_checked_records() -> Result<(), Bo
             model.name,
             owner.dependency_reads
         );
-        let body = lowered
+        let body_index = lowered
             .bodies
             .iter()
-            .find(|body| body.span == owner.span)
+            .position(|body| body.span == owner.span)
             .ok_or("missing nominal frame")?;
         let witness = checker
             .graph_body_physical_inputs(&parsed, owner.span)
             .ok_or("missing nominal witness")?;
-        let wire = incan_semantics_core::executable_representation::encode_graph_owner(
-            &lowered.module_id,
+        let frame = selected_executable_owner(
+            &mut lowered,
+            body_index,
             "src/main.incn",
             &owner.identity,
-            body,
             Some(witness),
+            &[],
+            None,
         )?;
         let mut record = selected_graph_record(owner)?;
-        record.body_ir = Some(incan_semantics_core::executable_representation::decode_owner(&wire)?);
+        record.body_ir = Some(frame);
         selected.push(record);
     }
     for (changed, expected_checks) in [
@@ -147,22 +188,23 @@ fn per_owner_call_reads_survive_without_a_namespace_and_refuse_another_reader() 
             _ => None,
         })
         .ok_or("missing caller")?;
-    let body = lowered
+    let body_index = lowered
         .bodies
         .iter()
-        .find(|body| body.name == "caller")
+        .position(|body| body.name == "caller")
         .ok_or("missing kernel caller")?;
     let source = "src/main.incn".to_owned();
-    let wire = incan_semantics_core::executable_representation::encode_graph_owner(
-        &lowered.module_id,
-        &source,
-        &owner.identity,
-        body,
-        Some([1; 32]),
-    )?;
     let mut record = selected_graph_record(owner.clone())?;
     let select = |record: super::GraphBodyRecord| super::GraphBodyRecords::new(vec![record]);
-    record.body_ir = Some(incan_semantics_core::executable_representation::decode_owner(&wire)?);
+    record.body_ir = Some(selected_executable_owner(
+        &mut lowered,
+        body_index,
+        &source,
+        &owner.identity,
+        Some([1; 32]),
+        &[],
+        None,
+    )?);
     assert!(
         select(record.clone())?
             .get(&owner.identity)?
@@ -175,49 +217,67 @@ fn per_owner_call_reads_survive_without_a_namespace_and_refuse_another_reader() 
         target: read.target.clone(),
         digest: read.digest.clone(),
     }];
-    for (identity, allowed) in [(&owner.identity, true), (&"other".to_owned(), false)] {
-        let witness = internal_models::encode_owner_call_reads(identity, &read.reader, &source, &encoded_reads)?;
-        let mut guarded = wire.clone();
-        guarded.extend_from_slice(&witness);
-        record.body_ir = Some(incan_semantics_core::executable_representation::decode_owner(&guarded)?);
-        let mut selected = select(record.clone())?;
-        if allowed {
-            let mut retry = super::GraphBodyRecords::default();
-            retry.retain_current(vec![record.clone()]);
-            assert!(retry.checked_here(&owner.identity));
-            assert!(
-                retry
-                    .get(&owner.identity)?
-                    .ok_or("missing current provider")?
-                    .body_ir
-                    .is_some()
-            );
-            assert_eq!(retry.selected_call_reads(&source)?, reads);
-            assert!(
-                selected
-                    .get(&owner.identity)?
-                    .ok_or("missing current frame")?
-                    .body_ir
-                    .is_some()
-            );
-            assert_eq!(selected.selected_call_reads(&source)?, reads);
-            selected.reopen_callers(
-                [(source.clone(), [read.reader.clone()].into_iter().collect())]
-                    .into_iter()
-                    .collect(),
-            )?;
-            assert!(
-                selected
-                    .get(&owner.identity)?
-                    .ok_or("missing checked pair")?
-                    .body_ir
-                    .is_none()
-            );
-            assert!(selected.selected_call_reads(&source)?.is_empty());
-        } else {
-            assert!(selected.get(&owner.identity).is_err());
-        }
-    }
+    let forged = internal_models::encode_owner_call_reads("other", &read.reader, &source, &encoded_reads)?;
+    let Err(refusal) = selected_executable_owner(
+        &mut lowered,
+        body_index,
+        &source,
+        &owner.identity,
+        Some([1; 32]),
+        &[],
+        Some(&forged),
+    ) else {
+        return Err("typed owner accepted another owner's call witness".into());
+    };
+    assert!(
+        refusal
+            .to_string()
+            .contains("executable call witness belongs to another owner")
+    );
+
+    let witness = internal_models::encode_owner_call_reads(&owner.identity, &read.reader, &source, &encoded_reads)?;
+    record.body_ir = Some(selected_executable_owner(
+        &mut lowered,
+        body_index,
+        &source,
+        &owner.identity,
+        Some([1; 32]),
+        &[],
+        Some(&witness),
+    )?);
+    let mut selected = select(record.clone())?;
+    let mut retry = super::GraphBodyRecords::default();
+    retry.retain_current(vec![record.clone()]);
+    assert!(retry.checked_here(&owner.identity));
+    assert!(
+        retry
+            .get(&owner.identity)?
+            .ok_or("missing current provider")?
+            .body_ir
+            .is_some()
+    );
+    assert_eq!(retry.selected_call_reads(&source)?, reads);
+    assert!(
+        selected
+            .get(&owner.identity)?
+            .ok_or("missing current frame")?
+            .body_ir
+            .is_some()
+    );
+    assert_eq!(selected.selected_call_reads(&source)?, reads);
+    selected.reopen_callers(
+        [(source.clone(), [read.reader.clone()].into_iter().collect())]
+            .into_iter()
+            .collect(),
+    )?;
+    assert!(
+        selected
+            .get(&owner.identity)?
+            .ok_or("missing checked pair")?
+            .body_ir
+            .is_none()
+    );
+    assert!(selected.selected_call_reads(&source)?.is_empty());
     Ok(())
 }
 
@@ -308,8 +368,7 @@ fn selected_graph_body_requires_current_physical_inputs() -> Result<(), Box<dyn 
     let [CheckedOwnerRecordOutput::Value(owner)] = checked.as_slice() else {
         return Err("missing checked native owner".into());
     };
-    let lowered = lower_graph_test_module(&original, &cold);
-    let body = lowered.bodies.first().ok_or("missing lowered body")?;
+    let mut lowered = lower_graph_test_module(&original, &cold);
     let witness = cold
         .graph_body_physical_inputs(&original, owner.span)
         .ok_or("missing positioned producer witness")?;
@@ -323,14 +382,15 @@ fn selected_graph_body_requires_current_physical_inputs() -> Result<(), Box<dyn 
         ),
         (format!("# moved\n{source}"), true, false),
     ] {
-        let encoded = incan_semantics_core::executable_representation::encode_graph_owner(
-            &lowered.module_id,
+        let frame = selected_executable_owner(
+            &mut lowered,
+            0,
             "src/main.incn",
             &owner.identity,
-            body,
             guarded.then_some(witness),
+            &[],
+            None,
         )?;
-        let frame = incan_semantics_core::executable_representation::decode_owner(&encoded)?;
         let mut record = selected_graph_record(owner.clone())?;
         record.body_ir = Some(frame);
         let parsed = program(&input)?;
@@ -354,7 +414,6 @@ fn selected_graph_body_requires_current_physical_inputs() -> Result<(), Box<dyn 
 /// Rebinding source positions must reproduce fresh bodies and reject invalid physical and parameter evidence.
 #[test]
 fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<dyn std::error::Error>> {
-    use incan_semantics_core::executable_representation::{append_owner_coordinates, decode_owner, encode_graph_owner};
     let src = concat!(
         "def pick[T](items: list[T]) -> T:\n    return items[0]\n\n",
         "def greeting() -> str:\n    return \"hello\"\n\n",
@@ -382,19 +441,18 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
         let CheckedOwnerRecordOutput::Value(owner) = output else {
             return Err("required scalar owner missing".into());
         };
-        let body = native
+        let body_index = native
             .bodies
             .iter()
-            .find(|body| body.name == owner.name)
+            .position(|body| body.name == owner.name)
             .ok_or("missing native body")?;
+        let body = &native.bodies[body_index];
         let positioned = TypeChecker::graph_body_has_scalar_placement(body);
         assert_eq!(positioned, owner.name != "pick", "producer gate for {}", owner.name);
         let (proof, coordinates) = first
             .graph_body_inputs(&parsed, owner.span, positioned)
             .ok_or("missing checked placement")?;
         assert_eq!(!coordinates.is_empty(), positioned);
-        let mut bytes = encode_graph_owner(&native.module_id, "main.incn", &owner.identity, body, Some(proof))?;
-        append_owner_coordinates(&mut bytes, &coordinates);
         let reader = body.direct_call_id.path();
         let calls = reads
             .iter()
@@ -405,13 +463,16 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
                 digest: read.digest.clone(),
             })
             .collect::<Vec<_>>();
-        bytes.extend_from_slice(&internal_models::encode_owner_call_reads(
-            &owner.identity,
-            reader,
+        let witness = internal_models::encode_owner_call_reads(&owner.identity, reader, "main.incn", &calls)?;
+        let frame = selected_executable_owner(
+            &mut native,
+            body_index,
             "main.incn",
-            &calls,
-        )?);
-        let frame = decode_owner(&bytes)?;
+            &owner.identity,
+            Some(proof),
+            &coordinates,
+            Some(&witness),
+        )?;
         assert_eq!(frame.coordinates, coordinates);
         let mut record = selected_graph_record(owner)?;
         record.body_ir = Some(frame);
@@ -457,7 +518,7 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
             after
                 .declarations
                 .iter()
-                .all(|decl| refused.type_info().selected_callable_body(decl.span).is_none())
+                .all(|decl| { refused.type_info().selected_callable_body(decl.span).is_none() })
         );
     }
     let mut wrong_parameter = records;
@@ -498,7 +559,6 @@ fn change_parameter_scope(records: &mut [GraphBodyRecord]) -> Result<(), Box<dyn
 #[test]
 fn graph_body_republication_with_a_competing_scalar_product() -> Result<(), Box<dyn std::error::Error>> {
     use crate::declaration_interface::{CallableBodyInputs, ValidatedCallableBodies};
-    use incan_semantics_core::executable_representation::{decode_owner, encode_graph_owner};
 
     let source = "def greeting() -> int:\n    return 1\n\ndef twice(value: int) -> int:\n    return  value + value\n";
     let module = vec!["main".to_owned()];
@@ -518,7 +578,7 @@ fn graph_body_republication_with_a_competing_scalar_product() -> Result<(), Box<
     let baseline = check(&original, vec![], None)?;
     let lowered = lower_graph_test_module(&original, &baseline);
     let products =
-        CallableBodyInputs::from_checked_for_unit(&original, source, &baseline, "fixture")?.finish(&lowered)?;
+        CallableBodyInputs::from_checked_for_unit(&original, source, &baseline, "fixture", false)?.finish(&lowered)?;
     let owner = checked_owner_record_outputs(&original, &baseline, &module)?
         .into_iter()
         .find_map(|output| match output {
@@ -528,24 +588,29 @@ fn graph_body_republication_with_a_competing_scalar_product() -> Result<(), Box<
         .ok_or("missing checked peer")?;
     let publish =
         |parsed: &crate::ast::Program, checker: &TypeChecker| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-            let lowered = lower_graph_test_module(parsed, checker);
+            let mut lowered = lower_graph_test_module(parsed, checker);
             let body = lowered
                 .bodies
-                .iter()
+                .iter_mut()
                 .find(|body| body.name == "twice")
                 .ok_or("missing lowered peer")?;
             let physical = checker
                 .graph_body_physical_inputs(parsed, body.span)
                 .ok_or("missing current physical inputs")?;
-            Ok(encode_graph_owner(
-                &lowered.module_id,
-                "main.incn",
-                &owner.identity,
+            Ok(encode_graph_executable_owner(
+                ExecutableOwnerInputs {
+                    module: &lowered.module_id,
+                    source: "main.incn",
+                    identity: &owner.identity,
+                    physical_inputs: Some(physical),
+                    coordinates: &[],
+                    call_witness: None,
+                    scope_digest: None,
+                },
                 body,
-                Some(physical),
             )?)
         };
-    let frame = decode_owner(&publish(&original, &baseline)?)?;
+    let frame = open_graph_executable_owner(&publish(&original, &baseline)?)?.frame;
     let valid = frame.physical_inputs.ok_or("missing baseline proof")?;
     let mut corrupt = valid;
     corrupt[0] ^= 1;
@@ -614,7 +679,7 @@ fn physical_owner_frames_follow_selected_callable_handles() -> Result<(), Box<dy
     };
     let original = program(source)?;
     let cold = check(&original, vec![])?;
-    let lowered = lower_graph_test_module(&original, &cold);
+    let mut lowered = lower_graph_test_module(&original, &cold);
     let mut inputs = Vec::new();
     for output in checked_owner_record_outputs(&original, &cold, &module)? {
         let CheckedOwnerRecordOutput::Value(owner) = output else {
@@ -623,23 +688,25 @@ fn physical_owner_frames_follow_selected_callable_handles() -> Result<(), Box<dy
         if owner.name == "provider" {
             continue;
         }
-        let body = lowered
+        let body_index = lowered
             .bodies
             .iter()
-            .find(|body| body.name == owner.name)
+            .position(|body| body.name == owner.name)
             .ok_or("missing lowered owner")?;
         let witness = cold
             .graph_body_physical_inputs(&original, owner.span)
             .ok_or("missing physical inputs")?;
-        let bytes = incan_semantics_core::executable_representation::encode_graph_owner(
-            &lowered.module_id,
+        let frame = selected_executable_owner(
+            &mut lowered,
+            body_index,
             "src/main.incn",
             &owner.identity,
-            body,
             Some(witness),
+            &[],
+            None,
         )?;
         let mut input = selected_graph_record(owner)?;
-        input.body_ir = Some(incan_semantics_core::executable_representation::decode_owner(&bytes)?);
+        input.body_ir = Some(frame);
         inputs.push(input);
     }
     let edited = program(&source.replace("return 20", "return 2000"))?;

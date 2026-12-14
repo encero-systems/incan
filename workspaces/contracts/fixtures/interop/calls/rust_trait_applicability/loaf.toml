@@ -1,0 +1,9 @@
+[project]
+name = "rust_trait_applicability"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+foreign_payload = { loaf = "foreign_payload", path = "rust/foreign_payload" }

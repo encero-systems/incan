@@ -9,12 +9,25 @@ yet views that unit's evidence first, keys the unit from it, and finds the unit 
 from std.fs import Path
 from std.primitives.locking import LockGuard
 from bakery import bakery, claim, fact_member, find, lookup, prior_size, reached, seal, staging, view, view_directory
+from bakery import selected_library_directory
 from bakery_records import Fact
 from bakery_roots import register_root
 from files import make_directory
 from observation import trace
+from rust_build import BuiltUnit
 from unit_freshness import fingerprint
 from unit_publication import record_payload, record_path
+
+
+pub def stored_library(unit: BuiltUnit) -> Result[Option[BuiltUnit], str]:
+    """Bind the store-owned filenames, returning a miss when a project marker names an absent unit."""
+    directory = match selected_library_directory(bakery()?, Path(unit.directory))?:
+        Some(found) => found
+        None => return Ok(None)
+    mut stored = unit.clone()
+    stored.artifact = directory.joinpath(Path(unit.artifact).name()).0
+    stored.directory = directory.0
+    return Ok(Some(stored))
 
 
 pub def rust_unit_name(kind: str, crate_name: str, context: str) -> str:

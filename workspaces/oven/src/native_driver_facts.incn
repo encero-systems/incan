@@ -4,8 +4,9 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from bakery import fact_member, find_executable_payload
+from bakery import fact_member, find, find_executable_payload
 from bakery_records import Fact, layout_fact_text
+from bakery_roots import lease_unit
 from files import json_text, parse_json
 from home_paths import select_bakery
 from observation import FileMetadata, file_metadata, matches_recorded_digest
@@ -23,15 +24,25 @@ pub def retain_release_driver_facts(
         return Err("release compiler evidence requires the reported driver and development linker views")
     # Readmission itself uses the candidate home. The compiler's build resolved its Bakery using the compiler home.
     store = select_bakery(get_or("INCAN_BAKERY", ""), Ok(compiler_home))?.path
-    return retain_binary_pair(store, driver, linker, destination)
+    _ = retain_binary_pair(store, driver, linker, destination)?
+    return Ok(None)
 
 
-pub def retain_binary_pair(store: Path, driver: Path, linker: Path, destination: Path) -> Result[None, str]:
-    """Publish a completed two-Fact report to a new path after verifying both placed binaries and scans."""
+pub def retain_binary_pair(store: Path, driver: Path, linker: Path, destination: Path) -> Result[bool, str]:
+    """Verify both binary and scan pairs, returning false without a report if a producing unit is absent."""
     if driver.name() == linker.name():
         return Err("a native binary pair must have two distinct binary names")
-    primary = retain_binary_fact(store, driver)?
-    companion = retain_binary_fact(store, linker)?
+    primary = selected_binary_fact(store, driver)?
+    companion = selected_binary_fact(store, linker)?
+    match (primary, companion):
+        (Some(driver_fact), Some(linker_fact)) =>
+            write_pair_report(destination, driver_fact, linker_fact)?
+            return Ok(true)
+        _ => return Ok(false)
+
+
+def write_pair_report(destination: Path, primary: JsonValue, companion: JsonValue) -> Result[None, str]:
+    """Publish the complete pair together at a previously unused report path."""
     report = JsonValue.object({
         "schema": JsonValue.string("incan.release-driver-facts/1"),
         "driver": primary,
@@ -44,16 +55,20 @@ pub def retain_binary_pair(store: Path, driver: Path, linker: Path, destination:
     return io_result(destination.hardlink_to(pending))
 
 
-def retain_binary_fact(store: Path, binary: Path) -> Result[JsonValue, str]:
-    """Select the complete stored Fact by the exact view's unit and executable digest."""
+def selected_binary_fact(store: Path, binary: Path) -> Result[Option[JsonValue], str]:
+    """Select and lease the exact view's Fact, distinguishing a removed unit from a mismatched Fact."""
     scan = Path(f"{binary.0}.d")
     executable, executable_info = selected_view(binary)?
     dependencies, dependency_info = selected_view(scan)?
     if executable.identity != dependencies.identity:
         return Err(f"native binary and dependency scan name different producers: {binary.0}")
+    held = lease_unit(store, executable.identity)?
     fact = match find_executable_payload(store, executable.identity, binary.name(), executable.payload)?:
         Some(selected) => selected
-        None => return Err(f"the producing Bakery has no exact executable Fact for {binary.0}")
+        None =>
+            if find(store, executable.identity)? is not None:
+                return Err(f"the producing Bakery has no exact executable Fact for {binary.0}")
+            return Ok(None)
     if (
         fact.identity != executable.identity
         or fact.name != rust_unit_name("binary", binary.name(), "")
@@ -65,7 +80,7 @@ def retain_binary_fact(store: Path, binary: Path) -> Result[JsonValue, str]:
     require_member(fact, binary.name(), executable, executable_info, true)?
     require_member(fact, scan.name(), dependencies, dependency_info, false)?
     document = parse_json(layout_fact_text(fact, "rust binary")?)?
-    return Ok(JsonValue.object({"fact": document, "mode": JsonValue.int(executable_info.mode % 4096)}))
+    return Ok(Some(JsonValue.object({"fact": document, "mode": JsonValue.int(executable_info.mode % 4096)})))
 
 
 def selected_view(path: Path) -> Result[tuple[PayloadAdmission, FileMetadata], str]:

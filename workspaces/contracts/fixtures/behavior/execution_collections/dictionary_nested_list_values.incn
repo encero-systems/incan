@@ -1,0 +1,13 @@
+# behavior: Dictionary values preserve the nesting and contents of their element lists (#4230).
+# expect-stdout:
+#   1
+
+def main() -> None:
+    """Collect and inspect list-valued dictionary entries."""
+    values: dict[str, list[int]] = {"present": [4]}
+    println(len(values.values()))
+    collected: list[list[int]] = values.values()
+    assert collected[0][0] == 4
+    deeper: dict[str, list[list[int]]] = {"present": [[5]]}
+    snapshot = deeper.values()
+    assert snapshot[0][0][0] == 5

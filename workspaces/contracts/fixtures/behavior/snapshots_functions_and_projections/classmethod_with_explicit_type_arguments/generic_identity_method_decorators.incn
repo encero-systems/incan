@@ -1,0 +1,40 @@
+"""Verify that a generic identity decorator keeps both method receiver modes."""
+
+static decorations: int = 0
+
+
+def keep[F](callback: F) -> F:
+    """Count each application and return the original callable."""
+    decorations += 1
+    return callback
+
+
+model Counter:
+    total: int
+
+    @keep
+    def offset(self, value: int) -> int:
+        return self.total + value
+
+    @keep
+    def add(mut self, value: int) -> int:
+        self.total += value
+        return self.total
+
+
+pub def main() -> None:
+    """
+    1. Check that each method is decorated before the first call.
+    2. Call both methods twice and check the receiver state and decoration count.
+    """
+    # 1. Both bindings are initialized before use.
+    assert decorations == 2
+    # 2. Only the mutable receiver changes the counter.
+    mut counter = Counter(total=4)
+    assert counter.offset(1) == 5
+    assert counter.offset(2) == 6
+    assert counter.total == 4
+    assert counter.add(1) == 5
+    assert counter.add(2) == 7
+    assert counter.total == 7
+    assert decorations == 2

@@ -1,0 +1,40 @@
+"""Read live native retention roots from the Bakery's authenticated current views."""
+
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Snapshot, get, keys_with_prefix, view_snapshot
+from pub::incan_platform.store.segment_reads import begin_segment_reads, end_segment_reads
+from engine_program_records import (
+    STANDALONE_PROGRAM_PREFIX, decode_program, program_key, selected_program_handle,
+)
+
+
+pub def native_selection_roots(current: Snapshot) -> Result[list[str], str]:
+    """Read the standalone indexes and current program selections from the same manifest."""
+    begin_segment_reads()
+    roots = selected_roots(current)
+    end_segment_reads()
+    return roots
+
+
+def selected_roots(current: Snapshot) -> Result[list[str], str]:
+    """Keep finalized selections and their warning units while their selectors are live."""
+    mut roots: set[str] = set()
+    for key in store_result(keys_with_prefix(current, STANDALONE_PROGRAM_PREFIX))?:
+        keep_descriptor(current, key, roots)?
+    for entry in current.views.as_ref():
+        if entry.root == "":
+            continue
+        selected = store_result(view_snapshot(current, entry.view))?
+        if let Some(handle) = selected_program_handle(selected)?:
+            keep_descriptor(selected, program_key(handle), roots)?
+    return Ok(sorted([identity for identity in roots]))
+
+
+def keep_descriptor(selected: Snapshot, key: str, mut roots: set[str]) -> Result[None, str]:
+    """Mark the units named by a live, successfully decoded descriptor."""
+    if let Some(data) = store_result(get(selected, key))?:
+        unit = decode_program(key, data)?
+        roots.add(unit.identity)
+        if unit.warnings != "":
+            roots.add(unit.warnings)
+    return Ok(None)

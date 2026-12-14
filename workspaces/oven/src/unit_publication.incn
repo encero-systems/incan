@@ -6,7 +6,7 @@ from std.hash import sha256
 from files import json_text, read_bytes, read_json
 from json_fields import array_value, required_text, string_value
 from std.json import JsonValue
-from observation import Observation, file_digest, matches_recorded_digest, observe
+from observation import Observation, file_digest, matches_recorded_digest, observe, verify_watched_payload
 from publication import publish, publish_binary
 from pub::internal_models.unit_admission import encode_unit_admission, decode_unit_admission
 from home_paths import home
@@ -144,7 +144,8 @@ pub def record_verified_payload(
     """
     if observe(path)?.stamp != observation:
         return Err(f"{path.0}: verified payload changed before publication")
-    mut origins = provenance
+    verify_watched_payload(path, observation)
+    mut origins = provenance.clone()
     if record_path(path).is_file():
         previous = read_json(record_path(path))?
         if required_text(previous, "unit")? == identity and required_text(previous, "payload")? == payload:
@@ -287,6 +288,26 @@ pub def publication(path: Path) -> Result[tuple[str, str], str]:
     return Ok((accepted_identity(proof)?, proof.payload))
 
 
+pub def packing_payload(path: Path, stamp: str) -> Result[PayloadAdmission, str]:
+    """Select an existing publication proof for this generation without reading or readmitting the payload."""
+    admitted = frozen_payload(path)?
+    if let Some(proof) = admitted:
+        return packing_generation(path, stamp, proof)
+    location = record_path(path)
+    if not location.is_file():
+        return Err(missing_producer(path))
+    return packing_generation(path, stamp, read_evidence(location, path)?)
+
+
+def packing_generation(path: Path, stamp: str, proof: PayloadAdmission) -> Result[PayloadAdmission, str]:
+    """Require the selected producer's content identity to cover the generation the pack will stream."""
+    if proof.observation != stamp or proof.payload == "":
+        return Err(f"{path.0}: packing requires a current payload publication")
+    if proof.refusal != "":
+        return Err(proof.refusal)
+    return Ok(proof)
+
+
 pub def import_publication(path: Path) -> Result[None, str]:
     """Verify a transported producer record before an installed toolchain can name its relocated artifact."""
     document = read_json(record_path(path))?
@@ -397,7 +418,7 @@ def publish_record(
             [JsonValue.string(origin) for origin in provenance],
         ), "refusal": JsonValue.string(refusal)},
     )
-    mut facts = retained_facts
+    mut facts = retained_facts.clone()
     if facts == "":
         if let Some(published) = manifest_facts(path, payload)?:
             facts = published

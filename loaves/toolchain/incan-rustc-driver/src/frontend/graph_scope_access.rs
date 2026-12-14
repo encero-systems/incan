@@ -153,13 +153,13 @@ impl std::fmt::Debug for GraphScopeAccess {
 }
 
 impl GraphScopeAccess {
-    /// Admit the typed executable transport selected by Oven before consulting any resident record.
-    pub(super) fn requested(request: &Path) -> Result<bool, String> {
+    /// Refuse an explicit request for another executable format before consulting resident records.
+    pub(super) fn validate_format(request: &Path) -> Result<(), String> {
         const FORMAT: &[u8] = b"incan.graph.checked-executable/1";
         let path = request.join("executable-graph-format");
         let file = match std::fs::File::open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
                 return Err(format!(
                     "cannot open executable graph format {}: {error}",
@@ -174,7 +174,7 @@ impl GraphScopeAccess {
         if bytes != FORMAT {
             return Err("unsupported selected executable graph format".into());
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Bind the request's graph anchor lazily. A metadata-only route never opens a scope snapshot.
@@ -187,13 +187,13 @@ impl GraphScopeAccess {
     }
 
     /// Share one checked scope per module and complete digest for the lifetime of this request.
-    pub(super) fn resolve(&self, source: &str, digest: &str) -> Result<SharedIdentities, String> {
-        self.select(source, digest, None).map(|scope| scope.bindings)
+    pub(super) fn resolve(&self, source: &str, digest: &str, reason: &str) -> Result<SharedIdentities, String> {
+        self.select(source, digest, None, reason).map(|scope| scope.bindings)
     }
 
     /// Keep the scope's checked bindings and exact selected frame for subsequent resident namespace admissions.
     pub(super) fn resolve_witness(&self, source: &str, digest: &str) -> Result<ExecutableScopeWitness, String> {
-        let scope = self.select(source, digest, None)?;
+        let scope = self.select(source, digest, None, "namespace executable requested")?;
         Ok(ExecutableScopeWitness {
             digest: digest.to_owned(),
             revision: Some(scope.revision),
@@ -207,20 +207,31 @@ impl GraphScopeAccess {
             revision: witness.revision.take(),
             bindings: Arc::clone(&witness.bindings),
         };
-        let scope = self.select(source, &witness.digest, Some(retained))?;
+        let scope = self.select(
+            source,
+            &witness.digest,
+            Some(retained),
+            "resident namespace executable requested",
+        )?;
         witness.revision = Some(scope.revision);
         Ok(())
     }
 
     /// Open and authenticate an immutable scope only once per request. A resident value already has its typed bindings.
-    fn select(&self, source: &str, digest: &str, retained: Option<RetainedScope>) -> Result<ScopeValue, String> {
+    fn select(
+        &self,
+        source: &str,
+        digest: &str,
+        retained: Option<RetainedScope>,
+        reason: &str,
+    ) -> Result<ScopeValue, String> {
         let mut state = self.state.lock().map_err(|_| "executable scope cache is poisoned")?;
         if let Some(value) = state.decoded.get(source).and_then(|scopes| scopes.get(digest)) {
             return Ok(value.clone());
         }
         let _restore = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::restore_executable_scope",
-            module = source, digest, resident = retained.is_some(),
+            module = source, digest, reason, resident = retained.is_some(),
         )
         .entered();
         let reader = state

@@ -28,7 +28,7 @@ def main() -> None:
     """Read each write back from the static."""
     counts[1] = 20
     println(counts[1])
+    counts[index()] = replacement()
     let alias = counts
-    alias[index()] = replacement()
-    println(counts[1])
-    println(counts[2])
+    println(alias[1])
+    println(alias[2])

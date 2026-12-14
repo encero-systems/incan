@@ -1,0 +1,8 @@
+# behavior: A standard Loaf's tests bind its public std imports to its own source declarations (#4068)
+# cli-commands:
+#   test tests/test_local_date.incn --profile release --fail-on-empty -j 1
+# expect-exit: 0
+# expect-stdout-contains:
+#   test_local_date.incn::test_local_date PASSED
+
+"""Identify the Loaf that owns the test."""

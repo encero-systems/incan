@@ -1,0 +1,57 @@
+# behavior: Read methods accept enum member literals, variant constructors, call results, and names (#3713)
+# expect-stdout:
+#   on
+
+pub enum Mode(str):
+    On = "on"
+    Off = "off"
+
+    pub def shown(self) -> str:
+        return self.value()
+
+    pub def active() -> Self:
+        return Mode.On
+
+
+enum Signal:
+    Start
+    Stop
+
+    def shown(self) -> str:
+        match self:
+            Signal.Start => return "start"
+            Signal.Stop => return "stop"
+
+    def active() -> Self:
+        return Signal.Start
+
+
+enum Message:
+    Text(str)
+    Empty
+
+    def shown(self) -> str:
+        match self:
+            Message.Text(label) => return label
+            Message.Empty => return ""
+
+    def greeting() -> Self:
+        return Message.Text("hello")
+
+
+def main() -> None:
+    println(Mode.On.shown())
+    assert Mode.active().shown() == "on"
+    mode = Mode.On
+    assert mode.shown() == "on"
+
+    assert Signal.Start.shown() == "start"
+    assert Signal.active().shown() == "start"
+    signal = Signal.Start
+    assert signal.shown() == "start"
+
+    assert Message.Text("hello").shown() == "hello"
+    assert Message.greeting().shown() == "hello"
+    message = Message.Text("hello")
+    assert message.shown() == "hello"
+    assert Message.Empty.shown() == ""

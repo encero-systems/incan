@@ -1,0 +1,24 @@
+# behavior: A set element's same-type equality must return bool even when the element provides Hash (#1371)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   error[INCAN-T0114]
+#   declares `def __eq__(self, other: Self) -> Expression`, which cannot supply `Eq`
+#   Use a type that provides `Eq`
+
+model Expression:
+    text: str
+
+
+@derive(Hash)
+model Column:
+    name: str
+
+    def __eq__(self, other: Self) -> Expression:
+        return Expression(text=f"{self.name} == {other.name}")
+
+
+def main() -> None:
+    columns = {Column(name="status")}
+    println(len(columns))

@@ -1,0 +1,17 @@
+# behavior: Discarding a result evaluates the call once and introduces no local storage
+# expect-stdout:
+#   3
+#   2
+#   7
+
+def append_score(mut scores: list[int]) -> int:
+    scores.append(7)
+    return len(scores)
+
+def main() -> None:
+    mut scores = [3]
+    first = scores[0]
+    println(first)
+    _ = append_score(scores)
+    println(len(scores))
+    println(scores[1])

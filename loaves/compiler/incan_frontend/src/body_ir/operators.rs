@@ -9,7 +9,7 @@ use super::primitives::{
     string_helper_for_binop,
 };
 use super::{
-    AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, CompoundIndexRead, HirSourceSpan, IncanPrimitiveType,
+    AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, CompoundPlaceRead, HirSourceSpan, IncanPrimitiveType,
     IncanType, ResolvedOperatorKind, SemanticSourceTargetKind, ast, bir, hir_span, numeric_destinations,
 };
 
@@ -142,19 +142,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let Some(dispatch) = self.type_info.resolved_operator_call(span)
             && dispatch.kind == ResolvedOperatorKind::Contains
         {
-            let method = dispatch.method.clone();
-            let value = self.lower_operator_dispatch(&method, rhs, &[lhs], result_ty.clone(), span, scope, out);
-            return if op == ast::BinaryOp::NotIn {
-                self.push_assign_temp(
-                    bir::Rvalue::UnaryOp(bir::UnOp::Not, value),
-                    result_ty,
-                    scope,
-                    hir_span_value,
-                    out,
-                )
-            } else {
-                value
-            };
+            return self.lower_resolved_membership(&dispatch.method, lhs, op, rhs, result_ty, span, scope, out);
         }
 
         // A user-defined operator is a method call, not a primitive operation. The typechecker already resolved
@@ -164,6 +152,27 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             && dispatch.kind == ResolvedOperatorKind::Binary
         {
             let method = dispatch.method.clone();
+            if op == ast::BinaryOp::Eq
+                && let Some(lowered) = self.bind_checked_operator_input(lhs, rhs, span, scope, out)
+            {
+                return match lowered {
+                    Ok((receiver, mut operands, binding)) => {
+                        operands.insert(0, bir::ArgumentElement::One(receiver));
+                        let mut target = self.checked_operator_target(&method, 1, span);
+                        target.binding = binding;
+                        self.push_call_temp(
+                            bir::Callee::Method(target),
+                            operands,
+                            result_ty,
+                            scope,
+                            hir_span_value,
+                            false,
+                            out,
+                        )
+                    }
+                    Err(reason) => self.unsupported_operand(reason, scope, hir_span_value, out),
+                };
+            }
             return self.lower_operator_dispatch(&method, lhs, &[rhs], result_ty, span, scope, out);
         }
 
@@ -230,6 +239,32 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         )
     }
 
+    /// Call the checked membership method on the right operand, then invert its result for `not in`.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_resolved_membership(
+        &mut self,
+        method: &str,
+        probe: &ast::Spanned<ast::Expr>,
+        op: ast::BinaryOp,
+        collection: &ast::Spanned<ast::Expr>,
+        result: IncanType,
+        span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let value = self.lower_operator_dispatch(method, collection, &[probe], result.clone(), span, scope, out);
+        if op == ast::BinaryOp::NotIn {
+            return self.push_assign_temp(
+                bir::Rvalue::UnaryOp(bir::UnOp::Not, value),
+                result,
+                scope,
+                hir_span(span),
+                out,
+            );
+        }
+        value
+    }
+
     /// Borrow local text and a static read with no later effect between the read and comparison. Other projected
     /// values keep their evaluation-point snapshot. The comparison never transfers the compared owner.
     fn lower_text_comparison_operand(
@@ -265,7 +300,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         let place = self.lower_expr_to_place(expr, scope, out);
-        let _ = self.consume_place_read(&place);
         bir::Operand::place(place, bir::OwnershipFact::Borrow, false)
     }
 
@@ -382,6 +416,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        if self.type_info.is_standard_equality_operator(operator_span) {
+            let mut operand = self.lower_expr_to_operand(argument, scope, out);
+            if let bir::Operand::Place(read) = &mut operand {
+                self.retain_argument_borrow(read, false);
+            }
+            return operand;
+        }
         let by_value = self
             .type_info
             .body_ir_newtypes
@@ -540,7 +581,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 Some(self.lower_operator_dispatch(&method, operand, &[], ty, expr.span, scope, out))
             }
             (ast::Expr::Index(base, index), ResolvedOperatorKind::Index) => {
-                if let Some(CompoundIndexRead::Hook(receiver, index)) = self.take_compound_index_read(expr.span) {
+                if let Some(CompoundPlaceRead::Hook(receiver, index)) = self.take_compound_place_read(expr.span) {
                     let elements = vec![bir::ArgumentElement::One(receiver), bir::ArgumentElement::One(index)];
                     return Some(self.emit_operator_dispatch(&method, elements, ty, expr.span, scope, out));
                 }

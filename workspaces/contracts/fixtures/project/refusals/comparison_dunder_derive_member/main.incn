@@ -1,0 +1,26 @@
+# behavior: A derived comparison cannot compare a field through its expression-building dunder (#1371)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   declares `def __eq__(self, other: Self) -> Expression`, which cannot supply `Eq`
+#   Use a type that provides `Eq`
+
+model Expression:
+    text: str
+
+
+model Column:
+    name: str
+
+    def __eq__(self, other: Self) -> Expression:
+        return Expression(text=f"{self.name} == {other.name}")
+
+
+@derive(Eq)
+model Query:
+    column: Column
+
+
+def main() -> None:
+    pass

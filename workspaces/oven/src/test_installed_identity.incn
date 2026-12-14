@@ -43,10 +43,10 @@ pub def test_a_compiler_record_pin_leaves_unit_identities_alone() -> Result[None
     scratch = scratch_directory()?
     setup = fixture(scratch.path())?
     built = unit_key(setup.unit, setup.toolchain)?.digest
-    mut installed = setup.toolchain
+    mut installed = setup.toolchain.clone()
     installed.compiler_records = Some(CompilerRecordPin(root="compiler-records", digest=fingerprint(["one set"])?))
     assert unit_key(setup.unit, installed)?.digest == built, "a compiler-record pin rekeyed the unit"
-    mut repacked = installed
+    mut repacked = installed.clone()
     repacked.compiler_records = Some(CompilerRecordPin(root="compiler-records", digest=fingerprint(["another set"])?))
     assert unit_key(setup.unit, repacked)?.digest == built, "another pack's record set rekeyed the unit"
     compiler = compiler_fingerprint(installed)?
@@ -67,7 +67,7 @@ pub def test_a_transported_loaf_keys_its_consumers_as_where_it_was_built() -> Re
     scratch = scratch_directory()?
     setup = fixture(scratch.path())?
     manifest = Path(setup.unit.loaves[1].dir).joinpath("std.incnlib")
-    mut library = setup.unit
+    mut library = setup.unit.clone()
     library.kind = "library"
     # 1. Where the Loaf was built.
     write(manifest, "{\"fixture\":\"standard\"}")?

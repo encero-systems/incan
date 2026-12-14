@@ -519,7 +519,11 @@ fn compare_publication(
     }
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     for path in file_access::read_dir(&directories.report)? {
-        if path.is_file() {
+        if path.is_file()
+            && path
+                .file_name()
+                .is_none_or(|name| name != incan_lowering::INTERFACE_COST)
+        {
             let bytes = file_access::read_file(&path)?;
             files.push((
                 path.file_name().unwrap_or_default().to_string_lossy().into_owned(),

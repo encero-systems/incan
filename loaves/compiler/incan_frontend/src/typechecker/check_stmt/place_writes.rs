@@ -57,7 +57,13 @@ impl TypeChecker {
             return false;
         }
         if let Some(binding) = self.symbols.identity_of(symbol_id).cloned()
-            && self.note_inferred_field_capture_write(&binding, span)
+            && self
+                .type_info
+                .protocols
+                .explicit_local_modes
+                .get(&binding)
+                .is_some_and(|mode| mode.writable)
+            && self.note_place_capture_write(&binding)
         {
             return false;
         }
@@ -262,8 +268,12 @@ impl TypeChecker {
     /// integer literal written to an element of a `list[float]` takes the float type, as it does in a declaration
     /// (#1854), and a value written to an `Option` slot is recorded for lowering to wrap (#1858).
     pub(super) fn check_index_assignment(&mut self, index_assign: &IndexAssignmentStmt, span: Span) {
+        let errors_before = self.errors.len();
         // Check the object expression (should be a collection)
         let obj_ty = self.check_expr(&index_assign.object);
+        let obj_ty = self
+            .settled_empty_collection_receiver(&index_assign.object)
+            .unwrap_or(obj_ty);
         self.note_mut_param_write(&index_assign.object);
         self.refuse_mut_param_held_by(&index_assign.value);
         if let Some(place) = Self::self_rooted_place(&index_assign.object) {
@@ -324,6 +334,14 @@ impl TypeChecker {
                         &self.diagnostic_type(&value_ty),
                         index_assign.value.span,
                     ));
+                }
+                if self.errors.len() == errors_before {
+                    self.retain_body_ir_empty_dict_entry(
+                        &index_assign.object,
+                        &index_assign.index,
+                        &index_ty,
+                        &value_ty,
+                    );
                 }
             }
             ResolvedType::Unknown => {

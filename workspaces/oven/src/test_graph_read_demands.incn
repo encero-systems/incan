@@ -4,7 +4,9 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
-from pub::incan_platform.store import Snapshot, begin, commit, put
+from pub::incan_platform.store import (
+    Snapshot, begin, begin_request_reads, commit, end_request_reads, finish_frame_reads, get, measure_frame_reads, put,
+)
 from pub::incan_platform.store.index import find
 from pub::internal_models import encode_read_receipt
 from pub::internal_models.records import (
@@ -72,6 +74,33 @@ pub def test_graph_oracle_selects_a_past_revision_without_read_counters() -> Res
             assert frames.lengths[wanted] == 15
     typed_receipt_controls(store, later)?
     return Ok(None)
+
+
+pub def test_request_reads_share_authentication_without_hiding_a_new_revision() -> Result[None, str]:
+    """Two clients of the same frame share an opening, even across views, and an edit opens a different frame."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    empty = store_result(snapshot(store))?
+    first = store_result(commit(put(begin(empty), "wanted", b"a")))?
+    second = store_result(commit(put(begin(first), "other", b"b")))?
+    third = store_result(commit(put(begin(second), "wanted", b"changed")))?
+    begin_request_reads()
+    measure_frame_reads(true)
+    selected = shared_request_values(first, second, third)
+    frames = finish_frame_reads()
+    end_request_reads()
+    assert selected? == [Some(b"a"), Some(b"a"), Some(b"changed"), Some(b"a")]
+    assert len(frames) == 2
+    for frame in frames:
+        assert frame.reads == 1
+    return Ok(None)
+
+
+def shared_request_values(
+    first: Snapshot, second: Snapshot, third: Snapshot,
+) -> Result[list[Option[bytes]], str]:
+    """Read selected immutable revisions in a sequence that revisits the first frame after the edit."""
+    return Ok([store_result(get(view, "wanted"))? for view in [first, second, third, first]])
 
 
 def typed_receipt_controls(store: Path, start: Snapshot) -> Result[None, str]:

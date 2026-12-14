@@ -1,0 +1,18 @@
+# behavior: A projection of a computed value reads its inputs and evaluates the index once
+# expect-stdout:
+#   4
+#   warm
+#   2
+
+def next_index(mut calls: list[int]) -> int:
+    calls.append(1)
+    return 1
+
+def main() -> None:
+    words = ["blue"]
+    first = words[0]
+    println(len(first))
+    mut calls = [0]
+    picked = "cold/warm".split("/")[next_index(calls)]
+    println(picked)
+    println(len(calls))

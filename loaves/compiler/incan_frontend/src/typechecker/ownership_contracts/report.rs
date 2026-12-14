@@ -270,7 +270,8 @@ fn builtin_result_conflict(
     error.with_hint(reader.hint(&source, ongoing))
 }
 
-/// One source-level lazy reader, named when the retained value itself has a local binding.
+/// One source-level lazy reader, named when the retained value itself has a local binding, or the local alias whose
+/// borrow the conflict keeps.
 struct LazyReader {
     name: Option<String>,
     kind: &'static str,
@@ -317,6 +318,11 @@ impl LazyReader {
                 "finish using {reader} before {ongoing} `{source}`, or iterate over `{source}.clone()` to use a copy"
             );
         }
+        if self.kind == "borrow" {
+            return format!(
+                "finish using {reader} before {ongoing} `{source}`, or initialize {reader} from `{source}.clone()` when it should own an independent value"
+            );
+        }
         format!(
             "finish using {reader} before {ongoing} `{source}`, or write `{source}.clone().iter()` to iterate over a copy"
         )
@@ -341,10 +347,38 @@ fn lazy_reader(graph: &Graph, facts: &TypeCheckInfo, conflict: LoanId, used: Opt
     let name = graph.dependent_locals.iter().find_map(|(local, dependencies)| {
         (dependencies.contains(&selected) && lazy_local(facts, local)).then(|| local.declaration_name.clone())
     });
+    if name.is_none()
+        && let Some(alias) = local_alias(graph, facts, selected).or_else(|| local_alias(graph, facts, conflict))
+    {
+        return alias;
+    }
     let (kind, span) = lazy_origin(graph, facts, selected)
         .or_else(|| lazy_origin(graph, facts, conflict))
         .unwrap_or(("iterator", graph.loans[conflict.0].span));
     LazyReader { name, kind, span }
+}
+
+/// Name the local whose own borrow is the retained loan or the nearest loan it derives from, before any lazy origin.
+/// A local initialized from a place borrows it (RFC 129): the reader is that local, not the expression it borrows.
+fn local_alias(graph: &Graph, facts: &TypeCheckInfo, start: LoanId) -> Option<LazyReader> {
+    for id in std::iter::successors(Some(start), |id| graph.loans.get(id.0).and_then(|loan| loan.parent)) {
+        let loan = graph.loans.get(id.0)?;
+        if let Some(local) = graph
+            .local_loans
+            .iter()
+            .find_map(|(local, loan)| (*loan == id).then_some(local))
+        {
+            return Some(LazyReader {
+                name: Some(local.declaration_name.clone()),
+                kind: "borrow",
+                span: loan.span,
+            });
+        }
+        if lazy_kind(facts, loan).is_some() {
+            return None;
+        }
+    }
+    None
 }
 
 /// Return whether a dependent local itself is the lazy reader rather than an aggregate carrying one.
@@ -361,18 +395,23 @@ fn lazy_origin(graph: &Graph, facts: &TypeCheckInfo, start: LoanId) -> Option<(&
     let mut current = Some(start);
     while let Some(id) = current {
         let loan = graph.loans.get(id.0)?;
-        if super::builtins::retained_iterator_method(facts, loan.span).is_some() {
-            return Some(("iterator", loan.span));
-        }
-        if matches!(facts.expr_type(loan.span),
-            Some(crate::symbols::ResolvedType::Generic(name, _))
-                if collections::from_str(name) == Some(CollectionTypeId::Generator))
-        {
-            return Some(("generator expression", loan.span));
+        if let Some(kind) = lazy_kind(facts, loan) {
+            return Some((kind, loan.span));
         }
         current = loan.parent;
     }
     None
+}
+
+/// The kind of lazy reader one loan itself creates: an iterator call or a generator value.
+fn lazy_kind(facts: &TypeCheckInfo, loan: &super::flow::Loan) -> Option<&'static str> {
+    if super::builtins::retained_iterator_method(facts, loan.span).is_some() {
+        return Some("iterator");
+    }
+    matches!(facts.expr_type(loan.span),
+        Some(crate::symbols::ResolvedType::Generic(name, _))
+            if collections::from_str(name) == Some(CollectionTypeId::Generator))
+    .then_some("generator expression")
 }
 
 /// Render a canonical source place without reconstructing it from source spelling.
@@ -475,7 +514,7 @@ fn captured_shared_field_origin(
 
 /// Find one reachable dependent access that witnesses a conflicting loan's liveness. Traversal is restricted to
 /// live paths and terminates across loop back-edges; reborrow accesses also keep their ancestors live.
-fn dependent_use(graph: &Graph, analysis: &Analysis, conflict: usize, loan: LoanId) -> Option<DependentUse> {
+pub(super) fn dependent_use(graph: &Graph, analysis: &Analysis, conflict: usize, loan: LoanId) -> Option<DependentUse> {
     let mut pending: VecDeque<_> = graph.nodes[conflict].successors.iter().copied().collect();
     let mut visited = BTreeSet::new();
     while let Some(index) = pending.pop_front() {
@@ -504,7 +543,7 @@ fn dependent_use(graph: &Graph, analysis: &Analysis, conflict: usize, loan: Loan
 }
 
 /// One later access and the exact retained loan through which it reads.
-struct DependentUse {
-    span: Span,
+pub(super) struct DependentUse {
+    pub(super) span: Span,
     loan: LoanId,
 }

@@ -1,0 +1,68 @@
+# behavior: Shared functions observe dictionaries, sets, tuple fields with byte iteration, Option and Result (#1605)
+# expect-stdout:
+#   17
+#   17
+#   3
+#   3
+
+pub def dict_size(values: dict[str, int]) -> int:
+    """Count the caller's entries."""
+    return len(values)
+
+
+pub def set_size(values: set[str]) -> int:
+    """Count the caller's unique values."""
+    return len(values)
+
+
+pub def tuple_size(value: tuple[int, str]) -> int:
+    """Read both fields of the caller's tuple."""
+    return value.0 + len(value.1)
+
+
+pub def tuple_bytes_size(marker: tuple[bool, bytes]) -> int:
+    """Iterate bytes directly from the caller's tuple."""
+    mut size = 0
+    if marker[0]:
+        for _ in marker[1]:
+            size += 1
+    return size
+
+
+def owned_pair(value: Owned[tuple[int, str]]) -> tuple[int, str]:
+    return value
+
+
+def pair_through_branch(value: tuple[int, str], take_original: bool) -> int:
+    if take_original:
+        return tuple_size(value)
+    selected = owned_pair(value)
+    return tuple_size(selected)
+
+
+pub def option_size(value: Option[str]) -> int:
+    """Measure the payload behind the selected tag."""
+    match value:
+        Some(label) => return len(label)
+        None => return 0
+
+
+pub def result_size(value: Result[int, str]) -> int:
+    """Observe either payload without transferring the result."""
+    match value:
+        Ok(number) => return number
+        Err(reason) => return len(reason)
+
+
+def main() -> None:
+    entries = {"one": 1}
+    unique = {"one", "two"}
+    pair = (2, "abc")
+    selected = Some("leaf")
+    outcome: Result[int, str] = Ok(5)
+    for take_original in [true, false]:
+        size = dict_size(entries) + set_size(unique) + pair_through_branch(pair, take_original)
+        println(size + option_size(selected) + result_size(outcome))
+    marker = (true, b"abc")
+    println(tuple_bytes_size(marker))
+    println(tuple_bytes_size(marker))

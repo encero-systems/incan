@@ -1,0 +1,21 @@
+"""A callable can own one input and lend another when its named function uses the opposite modes."""
+
+from std.fs import Path
+
+
+def take_and_read(taken: Path, read: Path) -> bool:
+    """Store the first path and inspect the second path."""
+    saved = Some(taken)
+    return saved.is_some() and read.name() == "reader"
+
+
+def call_and_keep(callback: (Path, Path) -> bool) -> bool:
+    """Keep using the first path after passing both parameters to the callable."""
+    path = Path("release")
+    accepted = callback(path, Path("reader"))
+    return accepted and path.name() == "release"
+
+
+pub def main() -> None:
+    """Observe the named function's result and the caller's retained path."""
+    println(call_and_keep(take_and_read))

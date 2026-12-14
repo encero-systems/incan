@@ -12,7 +12,7 @@ fn scoped_artifacts_retain_their_producer_name() -> Result<(), Box<dyn std::erro
         let manifest = LibraryManifest::new(name, "1.0.0");
         let stem = artifact_stem(name);
         let path = directory.path().join(format!("{stem}.incnlib"));
-        std::fs::write(&path, manifest.to_json_string()?)?;
+        manifest.write_checked_interface(&path)?;
         for _ in 0..2 {
             let artifact = LoafArtifact::read(directory.path(), name)?;
             assert_eq!(artifact.manifest.name, name);
@@ -72,7 +72,7 @@ fn released_loaf_readings_do_not_outlive_their_request() -> Result<(), Box<dyn s
     let name = "released/catalog";
     let manifest = LibraryManifest::new(name, "1.0.0");
     let path = directory.path().join(format!("{}.incnlib", artifact_stem(name)));
-    std::fs::write(&path, manifest.to_json_string()?)?;
+    manifest.write_checked_interface(&path)?;
     LoafArtifact::read(directory.path(), name)?;
     assert!(super::retained::retains_artifact(directory.path(), name));
     super::release_retained_loaves();

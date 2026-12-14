@@ -1,0 +1,16 @@
+# behavior: Interpolating a stored value invokes its selected string method at each use
+# expect-stdout:
+#   label=blue
+#   blue
+
+model Label:
+    text: str
+
+    def __str__(self) -> str:
+        return self.text.clone()
+
+def main() -> None:
+    label = Label(text="blue")
+    kept = label
+    println(f"label={kept}")
+    println(f"{kept}")

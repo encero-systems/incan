@@ -1,0 +1,21 @@
+# behavior: A checked computed receiver and argument are evaluated once and keep their storage through the call (#3531).
+# expect-stdout:
+#   9
+# expect-stderr:
+
+model Meter:
+    count: int
+
+    def read(self) -> int:
+        return self.count
+
+def meter(count: int) -> Meter:
+    return Meter(count=count)
+
+def measure(input: Meter) -> int:
+    return input.count
+
+def main() -> None:
+    seed = 4
+    let reading = seed
+    println(meter(reading).read() + measure(meter(reading + 1)))

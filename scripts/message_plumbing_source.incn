@@ -141,7 +141,7 @@ pub class Source:
         The expression is a primary followed by attribute names, calls, indexing and `?`, possibly continued on lines
         that begin with `.`. A primary is a name, a string literal, or a parenthesized or bracketed group.
         """
-        mut position = end
+        mut position = end.clone()
         while position > 0:
             previous = position - 1
             if self.regions[previous] == Region.Text:
@@ -178,7 +178,7 @@ pub class Source:
         opening = self.opening(end - 1)
         if opening <= start:
             return None
-        mut name_end = opening
+        mut name_end = opening.clone()
         if self.at(opening - 1) == "]" and self.is_code(opening - 1):
             name_end = self.opening(opening - 1)
         if name_end <= start or not (self.at(name_end - 1) in IDENTIFIER):
@@ -198,7 +198,7 @@ pub class Source:
         """The spans of the top-level comma-separated arguments between `start` and `end`, trimmed of blanks."""
         mut spans: list[tuple[int, int]] = []
         mut depth = 0
-        mut first = start
+        mut first = start.clone()
         for index in range(start, end + 1):
             if index == end or (depth == 0 and self.chars[index] == "," and self.is_code(index)):
                 left = self.after_blank(first)
@@ -214,35 +214,35 @@ pub class Source:
 
     pub def word_at(self, index: int) -> str:
         """The identifier that begins at `index`, or empty."""
-        mut end = index
+        mut end = index.clone()
         while end < len(self.chars) and self.chars[end] in IDENTIFIER and self.is_code(end):
             end += 1
         return self.text(index, end)
 
     pub def before_blank(self, index: int) -> int:
         """Just past the last character before `index` that is neither blank nor comment."""
-        mut position = index
+        mut position = index.clone()
         while position > 0 and (self.chars[position - 1] in BLANK or self.regions[position - 1] == Region.Comment):
             position -= 1
         return position
 
     pub def after_blank(self, index: int) -> int:
         """The first position from `index` that is not blank."""
-        mut position = index
+        mut position = index.clone()
         while position < len(self.chars) and self.chars[position] in BLANK:
             position += 1
         return position
 
     pub def line_start(self, index: int) -> int:
         """The first position of the line that holds `index`."""
-        mut position = index
+        mut position = index.clone()
         while position > 0 and self.chars[position - 1] != "\n":
             position -= 1
         return position
 
     pub def line_end(self, index: int) -> int:
         """The position of the line break that ends the line holding `index`, or the end of the text."""
-        mut position = index
+        mut position = index.clone()
         while position < len(self.chars) and self.chars[position] != "\n":
             position += 1
         return position
@@ -250,7 +250,7 @@ pub class Source:
     pub def indentation(self, index: int) -> int:
         """The number of spaces that begin the line holding `index`."""
         start = self.line_start(index)
-        mut position = start
+        mut position = start.clone()
         while position < len(self.chars) and self.chars[position] == " ":
             position += 1
         return position - start
@@ -267,7 +267,7 @@ pub class Source:
             if first - position >= indent:
                 continue
             indent = first - position
-            mut word = first
+            mut word = first.clone()
             for modifier in ["pub", "async"]:
                 if self.word_at(word) == modifier:
                     word = self.after_blank(word + len(modifier))
@@ -278,7 +278,7 @@ pub class Source:
     pub def line_number(self, index: int) -> int:
         """The one-based line number of `index`."""
         mut lines = 1
-        mut last = index
+        mut last = index.clone()
         if last > len(self.chars):
             last = len(self.chars)
         for position in range(last):
@@ -295,7 +295,7 @@ pub class Source:
         in a string or a comment keeps the span on its lines.
         """
         mut pieces: list[str] = []
-        mut position = start
+        mut position = start.clone()
         while position < end:
             character = self.chars[position]
             if self.regions[position] == Region.Comment:
@@ -331,7 +331,7 @@ pub class Source:
     def opening(self, closing: int) -> int:
         """The bracket that `closing` matches, counting only code brackets, or -1."""
         mut depth = 0
-        mut position = closing
+        mut position = closing.clone()
         while position >= 0:
             if self.is_code(position):
                 character = self.chars[position]
@@ -368,7 +368,7 @@ pub class Source:
 
     def identifier_start(self, last: int) -> int:
         """The first character of the identifier whose last character is at `last`."""
-        mut position = last
+        mut position = last.clone()
         while position > 0 and self.chars[position - 1] in IDENTIFIER and self.is_code(position - 1):
             position -= 1
         return position
@@ -414,7 +414,7 @@ class Scanner:
         flags = "".join(self.chars[prefix:opening]).lower()
         raw = "r" in flags
         formatted = "f" in flags
-        quote = self.chars[opening]
+        quote = self.chars[opening].clone()
         triple = self.at(opening + 1) == quote and self.at(opening + 2) == quote
         mut width = 1
         if triple:
@@ -455,7 +455,7 @@ class Scanner:
 
     def prefix_start(self, opening: int) -> int:
         """The first prefix letter of the literal whose quote is at `opening`, such as the `f` of `f"…"`."""
-        mut start = opening
+        mut start = opening.clone()
         while start > 0 and opening - start < 2 and self.chars[start - 1] in STRING_PREFIXES:
             start -= 1
         if start > 0 and self.chars[start - 1] in IDENTIFIER:

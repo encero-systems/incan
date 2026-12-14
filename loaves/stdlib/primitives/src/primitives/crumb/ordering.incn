@@ -273,7 +273,7 @@ pub def order_values(items: Borrowed[list[Value]], projection: Projection, mut b
             middle = first + min([width, len(items) - first])
             end = middle + min([width, len(items) - middle])
             mut a = first
-            mut b = middle
+            mut b = middle.clone()
             while a < middle or b < end:
                 budget.charge_elements(1)?
                 budget.charge_bytes(8)?
@@ -316,7 +316,7 @@ pub def order_entries(
             middle = first + min([width, len(items) - first])
             end = middle + min([width, len(items) - middle])
             mut a = first
-            mut b = middle
+            mut b = middle.clone()
             while a < middle or b < end:
                 budget.charge_elements(1)?
                 budget.charge_bytes(8)?

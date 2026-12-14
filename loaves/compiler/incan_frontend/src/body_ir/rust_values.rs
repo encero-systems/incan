@@ -9,6 +9,8 @@
 
 use super::{IncanType, TypeCheckInfo, bir};
 use incan_lang::lang::derives::{self, DeriveId};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Retain selected native layouts using their checked field identities, visibility and type binders. The adapter
 /// verifies the complete instantiated foreign layout; these facts never authorize a guessed partial field projection.
@@ -28,6 +30,7 @@ pub(super) fn declarations(facts: &TypeCheckInfo) -> Vec<bir::NominalDeclaration
                 .iter()
                 .map(|field| super::parameter_types::checked_parameter_type(&field.ty, facts, &layout.type_parameters))
                 .collect();
+            declaration.named_type_identities = layout_bindings(declaration.field_types.iter(), facts);
             declaration.field_public = layout.field_public.clone();
             if layout.is_copy {
                 declaration.derives.push(derives::as_str(DeriveId::Copy).into());
@@ -61,12 +64,32 @@ pub(super) fn enum_declarations(facts: &TypeCheckInfo) -> Vec<bir::EnumDeclarati
                 })
                 .collect();
             let mut declaration = bir::native_enum_declaration(path, layout.type_parameters.clone(), variants)?;
+            declaration.named_type_identities =
+                layout_bindings(declaration.variants.iter().flat_map(|variant| &variant.fields), facts);
             if layout.is_copy {
                 declaration.derives.push(derives::as_str(DeriveId::Copy).into());
             }
             Some(declaration)
         })
         .collect()
+}
+
+/// A native layout carries the Incan carrier owners its checked fields select. Rust item paths already identify
+/// their field storage, and other source aliases do not enter a native layout's retained bindings.
+fn layout_bindings<'a>(fields: impl Iterator<Item = &'a IncanType>, facts: &TypeCheckInfo) -> bir::SharedIdentities {
+    let known = super::parameter_types::shared_retained_type_identities(facts);
+    let mut selected = BTreeMap::new();
+    for field in fields {
+        field.visit_nominal_names(&mut |name| {
+            if name.starts_with(bir::NOMINAL_CARRIER_KEY_PREFIX)
+                && let Some(identity) = known.get(name)
+                && !selected.contains_key(name)
+            {
+                selected.insert(name.to_owned(), identity.clone());
+            }
+        });
+    }
+    Arc::new(selected)
 }
 
 /// Copy the accepting checker's structural storage. Bare native item paths already carry their complete identity;

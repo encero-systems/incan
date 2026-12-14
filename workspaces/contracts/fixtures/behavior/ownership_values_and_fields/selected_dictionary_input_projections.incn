@@ -1,0 +1,14 @@
+# behavior: Dictionary key and value projections and a computed lookup default preserve selected call access (#3531).
+# expect-stdout:
+#   3
+# expect-stderr:
+
+def fallback(seed: int) -> int:
+    return seed + 1
+
+def count(values: dict[str, int], index: str) -> int:
+    let key = index
+    return len(values.keys()) + len(values.values()) + values.get(key, fallback(0))
+
+def main() -> None:
+    println(count({"present": 4}, "missing"))

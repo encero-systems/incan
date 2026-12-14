@@ -4,9 +4,8 @@ use super::{
     DeriveId, HashMap, ResolvedType, SymbolKind, TraitId, TypeBoundInfo, TypeChecker, TypeInfo, builtin_traits,
     derives, numerics, substitute_resolved_type,
 };
-use crate::api_metadata::ApiDeclaration;
 use crate::ast::BinaryOp;
-use crate::library_manifest::declaration_records::DeclarationFacet;
+use crate::library_manifest::declaration_records::qualified_name;
 use crate::typechecker::check_expr::binary_operator_dunder;
 use incan_lang::lang::stdlib;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
@@ -164,28 +163,14 @@ impl TypeChecker {
         }
 
         let (loaf, module) = self.loaf_module(module_path)?;
-        let declaration = module
-            .iter()
-            .map(String::as_str)
-            .chain(std::iter::once(name))
-            .collect::<Vec<_>>()
-            .join("::");
-        let Ok(Some(mut facts)) = self
-            .loaves
-            .declaration_facts(&loaf, DeclarationFacet::Signature, &declaration)
-        else {
+        let declaration = qualified_name(&module, name);
+        let SymbolKind::Trait(info) = self.build_authored_layout(&loaf, &declaration)? else {
             return None;
         };
-        if facts.len() != 1 {
+        if info.type_params.len() != 2 || info.methods.len() != 1 {
             return None;
         }
-        let Some(Ok(ApiDeclaration::Trait(trait_decl))) = facts.pop().map(serde_json::from_value) else {
-            return None;
-        };
-        match trait_decl.methods.as_slice() {
-            [method] if trait_decl.type_params.len() == 2 => operator(&method.name),
-            _ => None,
-        }
+        info.methods.keys().next().and_then(|method| operator(method))
     }
 
     /// An executable's modules and a library's own source share requirements through their checked declarations.
@@ -545,6 +530,43 @@ impl TypeChecker {
             return true;
         }
 
+        self.visit_nominal_trait_arguments(owner_type_params, adoptions, concrete_type_args, bound, |args| {
+            self.trait_args_match(args, expected_args)
+        })
+    }
+
+    /// Read a nominal's uniquely determined arguments for an applied source trait. Multiple distinct adoptions
+    /// leave inference open so a declaration order cannot choose a type parameter.
+    pub(in crate::typechecker) fn unique_nominal_trait_arguments(
+        &self,
+        type_name: &str,
+        concrete_type_args: &[ResolvedType],
+        bound: &TypeBoundInfo,
+    ) -> Option<Vec<ResolvedType>> {
+        let (owner_type_params, adoptions) = self.semantic_type_params_and_adoptions(type_name)?;
+        let mut selected: Option<Vec<ResolvedType>> = None;
+        let ambiguous =
+            self.visit_nominal_trait_arguments(owner_type_params, adoptions, concrete_type_args, bound, |candidate| {
+                match &selected {
+                    Some(previous) => previous != candidate,
+                    None => {
+                        selected = Some(candidate.to_vec());
+                        false
+                    }
+                }
+            });
+        if ambiguous { None } else { selected }
+    }
+
+    /// Visit each authenticated direct or inherited instantiation of a bound until its consumer accepts one.
+    fn visit_nominal_trait_arguments(
+        &self,
+        owner_type_params: &[String],
+        adoptions: &[TypeBoundInfo],
+        concrete_type_args: &[ResolvedType],
+        bound: &TypeBoundInfo,
+        mut accept: impl FnMut(&[ResolvedType]) -> bool,
+    ) -> bool {
         let owner_subst = crate::resolved_type_subst::type_param_subst_map(owner_type_params, concrete_type_args);
         for adoption in adoptions {
             // An applied adoption already carries all of its arguments and its declaring trait. A consumer that only
@@ -563,7 +585,7 @@ impl TypeChecker {
                     continue;
                 }
             }
-            if self.type_bound_names_match(adoption, bound) && self.trait_args_match(&direct_args, expected_args) {
+            if self.type_bound_names_match(adoption, bound) && accept(&direct_args) {
                 return true;
             }
             let Some(adopted_info) = adopted_info.or_else(|| self.lookup_trait_adoption_info(adoption)) else {
@@ -583,7 +605,7 @@ impl TypeChecker {
                     .iter()
                     .map(|arg| substitute_resolved_type(arg, &subst))
                     .collect::<Vec<_>>();
-                if self.trait_args_match(&instantiated, expected_args) {
+                if accept(&instantiated) {
                     return true;
                 }
             }

@@ -15,14 +15,20 @@ pub def support_runtime(repository: Path) -> Path:
 
 
 pub def support_facets(repository: Path, rustc: str, packages: list[StandardPackage]) -> Result[list[LocalFacet], str]:
-    """Select the runtime and standard packages' native facets once, refusing divergent feature demands."""
+    """Select the native support facets and compiler-owned derives once, refusing divergent feature demands."""
     configuration = target_configuration(rustc)?
     mut session = local_facet_session(configuration)
     mut facets: Dict[str, LocalFacet] = {}
     mut native: Dict[str, bool] = {}
-    roots = [package.root for package in packages] + [support_runtime(repository).0]
-    for root in roots:
-        demand = LocalDemand(project=root, domain=DependencyDomain.Target, features=[], defaults=true)
+    # Native lowering loads this macro directly, without a Rust dependency edge to select its host domain.
+    # Keeping it out of the primitives Rust facet lets the installed runtime and a rebuilt standard facade
+    # share the same primitives carrier across Apple SDKs.
+    derives = repository.joinpath("loaves/stdlib/derive/incan_derive")
+    mut roots = [(package.root, DependencyDomain.Target) for package in packages]
+    roots.append((support_runtime(repository).0, DependencyDomain.Target))
+    roots.append((derives.0, DependencyDomain.Host))
+    for root, domain in roots:
+        demand = LocalDemand(project=root, domain=domain, features=[], defaults=true)
         for facet in session.facets(demand)?:
             if not native_support_owner(native, facet.project)?:
                 continue

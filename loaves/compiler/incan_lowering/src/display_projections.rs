@@ -299,6 +299,18 @@ fn list_element_place(
     dereferenced_place(&output, element.clone(), span)
 }
 
+/// Evaluate the key once and borrow the corresponding value in an indexed source place.
+pub(crate) fn shared_dictionary_element(
+    builder: &mut Builder,
+    container: Place,
+    index: &SourceOperand,
+    span: &SourceSpan,
+) -> Result<Place, String> {
+    let [key, _] = dictionary_types(&place_type(&builder.locals, &container))?;
+    let (_, probe) = dictionary_probe(builder, index, &key, false, span)?;
+    dictionary_element(builder, container, probe, span)
+}
+
 /// Borrow the stored value through the standard lookup, retaining its missing-key behavior without cloning the value.
 fn dictionary_element(
     builder: &mut Builder,

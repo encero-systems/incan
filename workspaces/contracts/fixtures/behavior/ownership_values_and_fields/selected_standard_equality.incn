@@ -1,0 +1,37 @@
+# behavior: A selected standard equality reads owned generic results and leaves the right operand available (#3531).
+# expect-stdout:
+#   true
+#   true
+#   false
+#   true
+
+def cloned[T with Clone](value: Borrowed[T]) -> Owned[T]:
+    """Produce a fresh owned value from its borrowed source."""
+    return value.clone()
+
+
+def same[T with (Clone, Eq)](left: Borrowed[T], right: Borrowed[T]) -> bool:
+    """Compare two fresh results through the selected Eq slot."""
+    return cloned(left) == cloned(right)
+
+
+def same_twice[T with (Clone, Eq)](left: Borrowed[T], right: Borrowed[T]) -> bool:
+    """Compare with a stored right operand and read it again."""
+    let expected: Owned[T] = cloned(right)
+    equal = cloned(left) == expected
+    return equal and cloned(left) == expected
+
+
+def cloned_plain[T with Clone](value: Borrowed[T]) -> T:
+    return value.clone()
+
+
+def same_plain[T with (Clone, Eq)](left: Borrowed[T], right: Borrowed[T]) -> bool:
+    return cloned_plain(left) == cloned_plain(right)
+
+
+def main() -> None:
+    println(same("same", "same"))
+    println(same_twice("same", "same"))
+    println(same_twice("left", "right"))
+    println(same_plain("same", "same"))

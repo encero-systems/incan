@@ -1,6 +1,5 @@
 """Temporary directories for the contracts that write files."""
 
-from rust::std::env import temp_dir
 from rust::std::thread import sleep
 from rust::std::time import Duration
 from std.environ import get_or
@@ -8,9 +7,8 @@ from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from observation import FileMetadata, ObservationClock, file_metadata
-
-# A test step's own directory for its tests' scratch, which it removes when they have exited.
-const STEP_SCRATCH: str = "OVEN_TEST_SCRATCH"
+from request_directory import working_directory
+from request_environment import STEP_SCRATCH, environment_value, temporary_root
 
 
 model ResidentScratch:
@@ -39,19 +37,28 @@ pub def scratch_directory() -> Result[TemporaryDirectory, str]:
         directory = temporary_scratch(Path(RESIDENT_SCRATCH.directory))?
         _ = directory.persist().map_err((error) => error.message())?
         return Ok(directory)
-    return temporary_scratch(Path(get_or(STEP_SCRATCH, str(temp_dir().display()))))
+    return temporary_scratch(scratch_root()?)
 
 
 pub def open_resident_scratch() -> None:
     """Keep the fixture's allocations until teardown without changing the environment its build children inherit."""
     assert RESIDENT_SCRATCH.directory == "", "a test already owns this scratch scope"
-    root = Path(get_or(STEP_SCRATCH, str(temp_dir().display())))
-    match temporary_scratch(root):
+    match scratch_root().and_then(temporary_scratch):
         Ok(directory) =>
             match directory.persist():
                 Ok(path) => RESIDENT_SCRATCH.select(path.0)
                 Err(error) => assert false, error.message()
         Err(message) => assert false, message
+
+
+def scratch_root() -> Result[Path, str]:
+    """The request's scratch override, relative to its working directory, or its temporary root."""
+    match environment_value(STEP_SCRATCH)?:
+        None => return Ok(Path(temporary_root()?))
+        Some(root) =>
+            if root.startswith("/"):
+                return Ok(Path(root))
+            return Ok(Path(working_directory()?).joinpath(root))
 
 
 pub def close_resident_scratch() -> None:

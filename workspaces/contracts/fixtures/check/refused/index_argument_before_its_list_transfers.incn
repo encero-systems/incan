@@ -1,0 +1,12 @@
+# behavior: The earlier argument needs an independent value before its owner transfers (#4158).
+# expect-diagnostic: INCAN-T0126
+
+from rust::std::sync import Mutex
+
+def inspect_then_take(observed: Mutex[int], owner: Option[list[Mutex[int]]]) -> None:
+    println(observed.is_poisoned())
+    println(owner.is_some())
+
+def main() -> None:
+    locks: list[Mutex[int]] = [Mutex.new(4)]
+    inspect_then_take(locks[0], Some(locks))

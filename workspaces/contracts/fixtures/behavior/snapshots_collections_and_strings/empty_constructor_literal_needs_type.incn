@@ -1,0 +1,8 @@
+# behavior: List, set, and dict constructors need a destination type for an empty source literal (#4189)
+# expect-diagnostic: INCAN-T0001
+
+def main() -> None:
+    """Use empty conversion sources without a destination type."""
+    seen = set([])
+    names = list([])
+    scores = dict({})

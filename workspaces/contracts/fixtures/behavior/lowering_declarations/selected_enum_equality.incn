@@ -1,0 +1,27 @@
+# behavior: Selected equality calls the authored enum comparison even when its tags differ (#3531).
+# expect-stdout:
+#   true
+#   true
+#   true
+
+@derive(Clone)
+enum Equivalent:
+    First
+    Second
+
+    def __eq__(self, other: Self) -> bool:
+        return true
+
+
+def cloned[T with Clone](value: Borrowed[T]) -> Owned[T]:
+    return value.clone()
+
+
+def same[T with (Clone, Eq)](left: Borrowed[T], right: Borrowed[T]) -> bool:
+    return cloned(left) == cloned(right)
+
+
+def main() -> None:
+    println(Equivalent.First == Equivalent.Second)
+    println(Equivalent.First.__eq__(Equivalent.Second))
+    println(same(Equivalent.First, Equivalent.Second))

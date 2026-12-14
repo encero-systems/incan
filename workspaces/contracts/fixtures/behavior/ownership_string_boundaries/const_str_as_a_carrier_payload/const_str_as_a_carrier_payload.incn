@@ -19,7 +19,7 @@ pub def main() -> None:
         Err(error) => println(error)
     match fallback():
         Some(text) =>
-            mut owned = text
+            mut owned = text.clone()
             owned += "!"
             println(owned)
         None => println("none")

@@ -1,6 +1,6 @@
 """Disk placement for the shared segment-store engine."""
 
-from rust::std::fs import metadata
+from rust::std::fs import File, metadata
 from rust::std::os::unix::fs import MetadataExt
 from std.primitives.hash import sha256
 from std.primitives.locking import LockGuard
@@ -8,6 +8,7 @@ from std.primitives.fs import MappedFile, Path, exclusive, map_read, try_exclusi
 from std.primitives.fs import open_read, read_chunk
 from crate.durability import barrier, sync_ordered
 from crate.store.path import StoreContextRef, StorePath, StorePathOps, store_context
+from crate.store.segment_data import SegmentData
 
 
 pub def root(value: str) -> StorePath:
@@ -28,6 +29,7 @@ def _operations() -> StorePathOps:
         create_directory=_create_directory,
         read_all=_read_all,
         write_all=_write_all,
+        write_segment=_write_segment,
         children=_children,
         length=_length,
         copy=_copy,
@@ -100,6 +102,12 @@ def _read_all(_context: StoreContextRef, path: str) -> Result[bytes, str]:
 def _write_all(_context: StoreContextRef, path: str, data: bytes) -> Result[None, str]:
     """Replace one complete disk file."""
     return _path(path).write_all(data)
+
+
+def _write_segment(_context: StoreContextRef, path: str, data: SegmentData) -> Result[str, str]:
+    """Write large frames directly and coalesce small writes in a bounded host buffer."""
+    file = File.create(path).map_err((error) => str(error))?
+    return data.write_file(file)
 
 
 def _children(_context: StoreContextRef, path: str) -> Result[list[str], str]:

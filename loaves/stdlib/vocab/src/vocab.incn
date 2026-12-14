@@ -73,7 +73,7 @@ pub from std.primitives.vocab import (
 )
 # Compatibility constants mirror the primitive authority; importing a const creates a second public declaration.
 pub const VOCAB_METADATA_VERSION: int = 1
-pub const VOCAB_SYNTAX_VERSION: int = 3
+pub const VOCAB_SYNTAX_VERSION: int = 4
 
 
 pub def registration_metadata(registration: VocabRegistration) -> JsonValue:
@@ -84,7 +84,7 @@ pub def registration_metadata(registration: VocabRegistration) -> JsonValue:
     2. Encode the registration using the descriptor reader's schema.
     """
     # 1. Parser keywords come from the same foundational declaration descriptors.
-    mut registrations = registration.keyword_registrations
+    mut registrations = registration.keyword_registrations.clone()
     for surface in registration.dsl_surfaces:
         registrations.append(surface.keyword_registration())
     # 2. Publication keeps the existing schema and executable marker above the foundational contracts.

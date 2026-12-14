@@ -322,7 +322,7 @@ impl TypeChecker {
         record: &LoafInstallRecord,
         root_remapping: &HashMap<String, String>,
     ) {
-        for (module_index, module) in record.modules.iter().enumerate() {
+        for module in &record.modules {
             let mut scope = None;
             for declared in &module.declarations {
                 if is_package_root_module(&module.module_path)
@@ -362,11 +362,7 @@ impl TypeChecker {
                     module_scope.extend(self.recorded_declaration_scope(library, record, &module.module_path));
                     Arc::new(module_scope)
                 });
-                let position = LayoutDeclaration::Api {
-                    qualified: qualified_name(&module.module_path, &declared.name),
-                    module: module_index,
-                    declaration: declared.position,
-                };
+                let position = LayoutDeclaration::Api(qualified_name(&module.module_path, &declared.name));
                 let scope = Arc::clone(scope);
                 self.cache_declared_library_type(library, key, declared, position, scope);
             }

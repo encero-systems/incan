@@ -1,0 +1,64 @@
+"""Compare the native-interface bytes of the two compiler requests for each plan-producing contract."""
+
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue, parse
+from families import command, read_program
+from files import io_result, string_of
+from fixture import Fixture, materialize_copy
+from run import invoke, surface
+
+
+pub def compare_plans(producer: str, scratch: Path, fixture: Fixture) -> Result[list[str], str]:
+    """Build the case's executable commands through both routes and leave both reports in scratch."""
+    if fixture.family in ["format", "graph"]:
+        return Ok(["not comparable\tcommand produces no native plan"])
+    program = read_program(fixture)?
+    mut commands = [command(fixture, program.header)]
+    if program.header.declares("cli-commands"):
+        commands = [[part for part in line.split(" ") if part != ""] for line in program.header.items("cli-commands")]
+        commands.extend(
+            [[part for part in line.split(" ") if part != ""] for line in program.header.items("cli-concurrent")],
+        )
+    directory = fixture.case_path(scratch)
+    mut rows: list[str] = []
+    for index in range(len(commands)):
+        _name, arguments = surface(commands[index])
+        if len(arguments) == 0 or arguments[0] not in ["run", "build", "test"]:
+            continue
+        attempt = directory.joinpath(str(index))
+        project = materialize_copy(fixture, attempt.joinpath("project"))?
+        output = io_result(attempt.absolute())?.joinpath("operands")
+        outcome = invoke(producer, [output.0] + arguments, project, program.header.items("environment"))?
+        if outcome.code != Some(0):
+            return Err(f"plan producer {outcome.exit_text()}: {outcome.stdout}\n{outcome.stderr}")
+        rows.append(compare_operand_row(parse(outcome.stdout.strip()).map_err((error) => error.message())?)?)
+    if len(rows) == 0:
+        rows.append("not comparable\tcommand produces no native plan")
+    return Ok(rows)
+
+
+def compare_operand_row(row: JsonValue) -> Result[str, str]:
+    """Read both complete records and report exact lengths, digests and the first differing offset."""
+    if let Some(reason) = row.get("reason"):
+        return Ok("not comparable\t" + string_of(reason)?)
+    whole = io_result(Path(operand_path(row, "whole")?).read_bytes())?
+    keyed = io_result(Path(operand_path(row, "keyed")?).read_bytes())?
+    if whole == keyed:
+        return Ok(f"equal\t{len(whole)}\t{hexlify(sha256.digest(whole))}")
+    mut offset = 0
+    limit = min([len(whole), len(keyed)])
+    while offset < limit and whole[offset] == keyed[offset]:
+        offset += 1
+    whole_sample = hexlify(whole[offset:min([offset + 16, len(whole)])])
+    keyed_sample = hexlify(keyed[offset:min([offset + 16, len(keyed)])])
+    return Ok(f"different\t{offset}\t{len(whole)}\t{hexlify(sha256.digest(whole))}"
+        + f"\t{len(keyed)}\t{hexlify(sha256.digest(keyed))}\t{whole_sample}\t{keyed_sample}")
+
+
+def operand_path(row: JsonValue, name: str) -> Result[str, str]:
+    """Read one operand's path from the completed compiler producer."""
+    match row.get(name):
+        Some(value) => return string_of(value)
+        None => return Err(f"plan producer did not name its {name} operand")

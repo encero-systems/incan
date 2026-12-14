@@ -26,7 +26,7 @@ pub def prepare_rust_inputs(
         if let FactVariableValue.Out(_) = variable.value:
             restore = true
     mut out: Option[PreparedOut] = None
-    mut effective = environment
+    mut effective = environment.clone()
     if restore:
         prepared = restore_out(source, fact.out, output_destination(source, fact)?)?
         effective["OUT_DIR"] = prepared.root.0

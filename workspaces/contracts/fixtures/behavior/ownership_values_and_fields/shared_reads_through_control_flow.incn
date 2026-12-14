@@ -1,0 +1,30 @@
+# behavior: Private and public readers preserve the model through assignments, calls, loops, assertions and unsafe regions (#1605)
+# expect-stdout:
+#   7 7 4
+
+model Reading:
+    offsets: list[int]
+    limit: int
+
+def offset(value: Reading) -> int:
+    return value.limit
+
+pub def count(value: Reading) -> int:
+    mut total = 0
+    unsafe:
+        total = offset(value)
+    for position in value.offsets:
+        if position < 0:
+            continue
+        if position > value.limit:
+            break
+        total -= -position
+    assert total >= value.limit
+    return total
+
+def private_count(value: Reading) -> int:
+    return count(value)
+
+def main() -> None:
+    reading = Reading(offsets=[-1, 1, 2, 8, 3], limit=4)
+    println(count(reading), private_count(reading), offset(reading))

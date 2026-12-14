@@ -16,7 +16,9 @@ use crate::api_metadata::{
     checked_api_modules_for_public_namespace, checked_api_public_module_paths,
 };
 use crate::library_manifest::LibraryManifest;
-use crate::loaf_index::{LoafEntry, LoafIndex, LoafNamespace};
+use crate::library_manifest::compiler_records::RecordFamily;
+use crate::library_manifest::{ExportIdentity, FunctionExport, declaration_key};
+use crate::loaf_index::{LoafEntry, LoafIndex, LoafIndexError, LoafNamespace};
 
 /// The identity of a program's Loaf closure: each Loaf's key and stable identity, in key order, read from the admitted
 /// inventory without decoding a manifest. The program's editor documents and its Loaf index name the same digest.
@@ -38,6 +40,58 @@ pub fn editor_loaves(index: &LoafIndex) -> EditorLoaves {
         digest: loaves_digest(index),
         loaves: index.entries().map(editor_loaf).collect(),
     }
+}
+
+/// Render a public callable's retained signature without opening unrelated declarations.
+pub fn callable_signature(
+    index: &LoafIndex,
+    library: &str,
+    module: &[String],
+    name: &str,
+) -> Result<Option<String>, LoafIndexError> {
+    if module.is_empty() {
+        let Some(rows) = index.root_declaration_records(library, RecordFamily::Function, name)? else {
+            return Ok(None);
+        };
+        let [value] = rows.as_slice() else { return Ok(None) };
+        let Ok(callable) = <FunctionExport as serde::Deserialize>::deserialize(value) else {
+            return Ok(None);
+        };
+        let signature = super::api_markdown::format_function_signature(
+            &callable.name,
+            callable.is_async,
+            &callable.type_params,
+            &callable.params,
+            &callable.return_type,
+            callable.ownership.as_ref(),
+        );
+        return Ok(Some(format!("pub {signature}:")));
+    }
+
+    let Some(namespace) = index.public_namespace(library, module)? else {
+        return Ok(None);
+    };
+    let Some(identities) = namespace.get("identities") else {
+        return Ok(None);
+    };
+    let Ok(exports) = <Vec<ExportIdentity> as serde::Deserialize>::deserialize(identities) else {
+        return Ok(None);
+    };
+    let mut keys = exports
+        .into_iter()
+        .filter(|export| export.public_name == name)
+        .filter_map(|export| declaration_key(&export.canonical?.hydrate()?, export.source_signature));
+    let Some(key) = keys.next().filter(|_| keys.next().is_none()) else {
+        return Ok(None);
+    };
+    let Some(declaration) = index.scoped_declaration(library, &key)? else {
+        return Ok(None);
+    };
+    let ApiDeclaration::Function(function) = declaration.as_ref() else {
+        return Ok(None);
+    };
+    let signature = super::api_markdown::format_api_function_signature(function);
+    Ok(Some(format!("pub {signature}:")))
 }
 
 /// One Loaf: its namespace, public modules and flat exports.

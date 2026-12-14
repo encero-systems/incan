@@ -3,7 +3,7 @@
 use super::{TypeChecker, parse};
 
 /// Publish a small standard Loaf with the same declaring-module and prelude-reexport paths as the installed SDK.
-fn published_prelude(
+pub(crate) fn published_prelude(
     source: &str,
     module: &str,
     directory: &std::path::Path,
@@ -64,7 +64,7 @@ fn published_prelude(
         &[(path, protocol_exports), (prelude, prelude_exports)],
     )?;
     manifest.contract_metadata.api = Some(api);
-    std::fs::write(directory.join(format!("{package}.incnlib")), manifest.to_json_string()?)?;
+    manifest.write_checked_interface(&directory.join(format!("{package}.incnlib")))?;
     Ok(std::sync::Arc::new(LoafIndex::new([LoafIndex::standard(
         package, directory,
     )?])?))
@@ -380,4 +380,63 @@ def main() -> None:
     )
 "#,
     )
+}
+
+/// `Reconstruct` names `Walk` in the standard module that declares both. A model that adopts only `Reconstruct`
+/// keeps an implementation record for `Walk`'s slot, filled by its own method, so a standard Loaf's generic `Walk`
+/// bound reaches it (#4308).
+#[test]
+fn a_supertrait_named_in_a_standard_module_keeps_the_adopters_slot_records() -> Result<(), Box<dyn std::error::Error>> {
+    let protocols = r#"
+pub trait Walk:
+    def walk(self) -> int: ...
+
+pub trait Reconstruct with Walk:
+    @staticmethod
+    def build() -> Self: ...
+"#;
+    let adopter = r#"
+from std.reflection import Reconstruct
+
+
+model Item with Reconstruct:
+    value: int
+
+    def walk(self) -> int:
+        return self.value
+
+    @staticmethod
+    def build() -> Item:
+        return Item(value=1)
+"#;
+    let directory = tempfile::tempdir()?;
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(published_prelude(protocols, "reflection", directory.path())?);
+    let program = parse(adopter)?;
+    checker
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let facts = checker.into_type_info();
+    let providers = crate::body_ir::ProviderOperationCatalog::new();
+    let context = crate::body_ir::BodyIrContext {
+        modules: crate::body_ir::ContextModules::default(),
+        provider_operations: &providers,
+        registry_package: None,
+        library_package: None,
+        include_inline_tests: false,
+    };
+    let module = crate::body_ir::build_body_ir_module(&program, &[], &facts, &context);
+    let slots = module
+        .trait_implementations
+        .iter()
+        .map(|record| {
+            (
+                record.method.declaration_name.as_str(),
+                record.implementation.declaration_name.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(slots.contains(&("walk", "walk")), "{slots:?}");
+    assert!(slots.contains(&("build", "build")), "{slots:?}");
+    Ok(())
 }

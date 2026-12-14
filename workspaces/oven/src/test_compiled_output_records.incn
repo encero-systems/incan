@@ -1,9 +1,12 @@
 """Compiler output publication: successful compiles publish reusable body pairs, executable reads require the current
 callee contract, and a rechecked namespace reads the imports whose bodies were retained."""
 
-from checker_record_fixtures import empty_checker_record
+from checker_record_fixtures import empty_checker_record, executable_namespace, executable_owner
+from compiler_body_rows import PROJECT_SOURCE_MODULES_FILE, PROJECT_SOURCE_MODULES_MARKER
 from compiler_graph_record_fixtures import required
 from store_selection_records import read_binding
+from std.encoding.hex import hexlify
+from std.primitives.hash import sha256
 from pub::incan_platform.store import (
     Snapshot,
     begin,
@@ -11,6 +14,7 @@ from pub::incan_platform.store import (
     delete,
     finish_frame_reads,
     get,
+    keys_with_prefix,
     measure_frame_reads,
     put,
     read_counts,
@@ -36,11 +40,15 @@ from pub::internal_models import (
     encode_compiled_body_rows,
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily
+from pub::internal_models.namespace_references import (
+    namespace_interface_key,
+    namespace_layout_key,
+    namespace_layout_output_directory,
+)
 from compiler_namespace_products import contract_key, interface_key, member_key
 from compiler_graph_records import reusable_evaluation
 from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inputs
 from compiler_body_keys import namespace_header_key, namespace_key, project_declaration_slot
-from compiler_owner_records import read_eligibility
 from compiler_body_values import (
     invalid_namespace_modules,
     encode_body_inventory,
@@ -49,7 +57,9 @@ from compiler_body_values import (
 )
 from compiler_captured_sources import publish_captured_source_inputs
 from compiler_body_projection import projection_refusals
-from compiler_body_publication import prepare_captured_source_inputs, prepare_compiled_bodies, publish_compiled_bodies
+from compiler_body_publication import (
+    CapturedPosition, prepare_captured_source_inputs, prepare_compiled_bodies, publish_compiled_bodies,
+)
 from engine_capture import (
     CaptureOutcome, CaptureRequest, CapturedInput, InputRole, InputSelection, admitted_home, capture,
 )
@@ -109,7 +119,7 @@ def check_positioned_namespace_products() -> Result[None, str]:
 
 def staged_namespace_values(row: CompiledNamespaceValue, stable: str) -> Result[list[bytes], str]:
     """Select just the semantic interface and member products from an independently committed graph."""
-    mut namespace = row
+    mut namespace = row.clone()
     namespace.member_witnesses.append(["sibling native event", "method:fixture::Counter::reset", "separate sibling meaning"])
     fresh = store_result(store_snapshot(memory_root()))?
     mut transaction = begin(fresh)
@@ -182,14 +192,17 @@ pub def test_successful_compile_outputs_publish_reusable_body_pairs() -> Result[
     final = empty_checker_record(identity, CheckedFamily.Final)?
     helper_symbol = "function:helper::value"
     helper_signature = helper_symbol + "|incan.source-signature/2:sha256:2d80b426dc13f3912758ac2c52ad2a1235531fa8b4afe5446164ac2275fee1ea"
-    output = scratch.path().joinpath("compiled-body-output")
+    output = scratch.path().joinpath("compiled-body-output" + PROJECT_SOURCE_MODULES_MARKER)
     publish_test_body_pair(output, identity, fallback_identity, declaration, local, final, helper_symbol, helper_signature)?
+    bindings = "{\"helper\":\"src/helper.incn\",\"lib\":\"src/main.incn\"}"
+    io_result(output.joinpath(PROJECT_SOURCE_MODULES_FILE).write_text(bindings, "utf-8", "strict", None))?
     empty = store_result(store_snapshot(memory_root()))?
     provider = publish_source_projection(empty, project_source("provider", "lib", provider_source)?)?
     before = provider.snapshot
     published = publish_compiled_bodies(before, unit, output)?
     assert published.bodies == 1 and published.fallbacks == 1
     assert published.checking_evaluations == 2 and published.body_ir_evaluations == 2
+    assert store_result(keys_with_prefix(published.snapshot, "eligibility\t"))? == []
     assert published.snapshot.generation == before.generation + 1, "one compiled body publication used more than one generation"
     assert not output.is_file()
     check_dependency_refusals(scratch.path(), unit, published.snapshot, identity, declaration, local, final)?
@@ -221,7 +234,7 @@ def publish_test_body_pair(
                     declaration=declaration,
                     local=local,
                     final=final,
-                    body_ir=b"owner-frame",
+                    body_ir=executable_owner("src/main.incn", "main", identity)?,
                     dependency_reads=[
                         CompiledBodyDependencyRead(
                             package=None,
@@ -295,7 +308,7 @@ def check_dependency_refusals(
                     declaration=declaration,
                     local=local,
                     final=final,
-                    body_ir=b"owner-frame",
+                    body_ir=executable_owner("src/main.incn", "main", identity)?,
                     dependency_reads=[
                         CompiledBodyDependencyRead(
                             package=Some("provider"),
@@ -327,7 +340,7 @@ def check_dependency_refusals(
                 declaration=declaration,
                 local=local,
                 final=final,
-                body_ir=b"owner-frame",
+                body_ir=executable_owner("src/main.incn", "main", identity)?,
                 dependency_reads=[
                     CompiledBodyDependencyRead(
                         package=Some("provider"),
@@ -346,6 +359,7 @@ def check_dependency_refusals(
                 ],
             ),
         ],
+        {},
     )
     assert len(listed) == 2, str(listed)
     assert listed[0].contains("reference_subject=expr:engine_programs#120..131"), listed[0]
@@ -357,15 +371,6 @@ def check_fallback_lowering(
     scratch: Path, unit: UnitDescription, graph: Snapshot, fallback_identity: str,
 ) -> Result[None, str]:
     """Check the published fallback and the authority required for its lowering products."""
-    fallback_key = RecordKey(
-        family="eligibility",
-        identity_profile="incan.stable-declaration/1",
-        origin="app",
-        identity=fallback_identity,
-        facet="other",
-        context="checker-record",
-    )
-    assert read_eligibility(fallback_key, required(graph, encode_record_key(fallback_key)?)?)? == Some("local record output refused: Unsupported(\"fixture\")")
     assert fallback_reasons(
         [CompiledBodyFallback(module="src/main.incn", name="other", identity=None, reason="exact producer refusal")],
     ) == ["src/main.incn::other: exact producer refusal"]
@@ -581,7 +586,7 @@ pub def test_a_rechecked_namespace_reads_imports_whose_bodies_were_retained() ->
         module="main.incn",
         interface=b"interface",
         semantic_interface=b"01234567890123456789012345678901",
-        body_ir=b"namespace-frame",
+        body_ir=executable_namespace("main.incn")?,
         dependencies=["helper.incn"],
     )
     output = scratch.path().joinpath("compiled-body-output")
@@ -646,14 +651,16 @@ pub def test_overloads_of_one_spelling_share_one_declaration_slot() -> Result[No
         declaration=empty_checker_record(identity, CheckedFamily.Declaration)?,
         local=empty_checker_record(identity, CheckedFamily.Local)?,
         final=empty_checker_record(identity, CheckedFamily.Final)?,
-        body_ir=b"owner-frame",
+        body_ir=executable_owner("main.incn", "main", identity)?,
         dependency_reads=[
             CompiledBodyDependencyRead(package=None, module="helper", name="cast", identity=first, reference_subject="expr:main#60..67"),
             CompiledBodyDependencyRead(package=None, module="helper", name="cast", identity=second, reference_subject="expr:main#70..79"),
         ],
     )
-    output = scratch.path().joinpath("compiled-body-output")
+    output = scratch.path().joinpath("compiled-body-output" + PROJECT_SOURCE_MODULES_MARKER)
     publish_compiled_output(output, CompiledBodyOutputs(values=[value], fallbacks=[]))?
+    bindings = "{\"helper\":\"helper.incn\"}"
+    io_result(output.joinpath(PROJECT_SOURCE_MODULES_FILE).write_text(bindings, "utf-8", "strict", None))?
     empty = store_result(store_snapshot(memory_root()))?
     published = publish_compiled_bodies(empty, unit, output)?
     assert published.bodies == 1
@@ -693,6 +700,11 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     assert len(declarations) == 2, "symlinked roots dropped captured declaration witnesses"
     assert declarations[0].origin == "app" and declarations[0].identity == "src/main.incn"
     assert declarations[1].origin == "provider" and declarations[1].identity == "lib"
+    assert len(prepared.positioned) == 2, "a fresh capture dropped a positioned write"
+    for slot in prepared.positioned.keys():
+        match prepared.positioned[slot]:
+            CapturedPosition.Staged(write) => assert write.as_ref().key == slot
+            _ => return Err("a fresh capture did not retain its staged write")
     first = store_result(commit(prepared.transaction))?
     path = paths[0]
     original = io_result(path.read_text("utf-8", "strict"))?
@@ -707,7 +719,9 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     assert len(carried.keys) == 0, "an unchanged capture reported changed source records"
     assert len(carried.positioned) == 2, "an unchanged capture dropped a positioned record"
     for slot in carried.positioned.keys():
-        assert Some(carried.positioned[slot]) == store_result(get(first, slot))?
+        match carried.positioned[slot]:
+            CapturedPosition.Carried(value) => assert Some(value) == store_result(get(first, slot))?
+            _ => return Err("an unchanged capture did not keep its selected value")
     capture_keys = [
         encode_record_key(captured_source_key("app", "src/main.incn"))?,
         encode_record_key(captured_source_key("provider", "lib"))?,
@@ -949,8 +963,7 @@ def publish_compiled_output(output: Path, outputs: CompiledBodyOutputs) -> Resul
 
 
 pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[None, str]:
-    """A namespace published with the compiler's identity proof has a small header record beside its frame, with the
-    same reads: it is reusable exactly while the namespace is, and carries the module but not its payloads."""
+    """The header, positioned interface and planning companion share the executable namespace's selected inputs."""
     scratch = scratch_directory()?
     root = scratch.path().joinpath("program")
     io_result(root.mkdir(true, true))?
@@ -964,19 +977,32 @@ pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[Non
         module="main.incn",
         interface=b"interface",
         semantic_interface=b"01234567890123456789012345678901",
-        body_ir=b"namespace-frame",
+        body_ir=executable_namespace("main.incn")?,
         dependencies=[],
         identity_proof=b"compiler identity proof",
     )
     output = scratch.path().joinpath("compiled-body-output")
     publish_compiled_output(output, CompiledBodyOutputs(namespaces=[namespace], values=[], fallbacks=[]))?
+    layouts = output.joinpath(namespace_layout_output_directory())
+    io_result(layouts.mkdir(true, true))?
+    publish_binary(layouts.joinpath(hexlify(sha256.digest("main.incn".encode("utf-8")))), b"compiler planning facts")?
     empty = store_result(store_snapshot(memory_root()))?
     published = publish_compiled_bodies(empty, unit, output)?
     header = match reusable_evaluation(published.snapshot, namespace_header_key("main", "main.incn"), CHECKER_PROFILE)?:
         Some(found) => decode_namespace_header(found.value).map_err((error) => error)?
         None => return Err("a published namespace has no reusable header")
     assert header.module == "main.incn" and header.identity_proof == b"compiler identity proof"
+    interface_key = namespace_interface_key("main", "main.incn")
+    match reusable_evaluation(published.snapshot, interface_key, CHECKER_PROFILE)?:
+        Some(found) => assert found.value == b"interface"
+        None => return Err("a published namespace has no positioned interface")
+    layout_key = namespace_layout_key("main", "main.incn")
+    match reusable_evaluation(published.snapshot, layout_key, CHECKER_PROFILE)?:
+        Some(found) => assert found.value == b"compiler planning facts"
+        None => return Err("a published namespace has no planning companion")
     edited = publish_source_projection(published.snapshot, project_source("main", "main.incn", "def main() -> None:\n    \"\"\"Docs.\"\"\"\n    println(\"edited\")\n")?)?
     assert reusable_evaluation(edited.snapshot, namespace_key("main", "main.incn"), CHECKER_PROFILE)?.is_none()
     assert reusable_evaluation(edited.snapshot, namespace_header_key("main", "main.incn"), CHECKER_PROFILE)?.is_none()
+    assert reusable_evaluation(edited.snapshot, interface_key, CHECKER_PROFILE)?.is_none()
+    assert reusable_evaluation(edited.snapshot, layout_key, CHECKER_PROFILE)?.is_none()
     return Ok(None)

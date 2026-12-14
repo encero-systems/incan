@@ -3,7 +3,9 @@
 use super::{
     AdmittedLayoutFrame, BTreeMap, Body, CanonicalSymbolId, DeclarationCoverage, ExecutableDeclaration,
     ExecutableRepresentationError, MAX_SURFACE_INDEX_BYTES, PublishedDeclaration, PublishedSource, SurfaceIndex,
-    SurfaceReader, linked_layout_codec, malformed, publication, require_supported_version, restore_trait_fields,
+    SurfaceReader, TraitFieldBindings,
+    crumb_projection::{self, Kind},
+    linked_layout_codec, malformed, publication, require_supported_version, restore_trait_fields,
 };
 
 impl SurfaceIndex {
@@ -69,11 +71,11 @@ impl SurfaceIndex {
         Ok(())
     }
 
-    /// Decode a bounded index. The caller must already have accepted the stable envelope version.
+    /// Decode the bounded Crumb index and refuse aliases or duplicate map keys before any range selection.
     pub fn decode(bytes: &[u8], payload_length: u64) -> Result<Self, ExecutableRepresentationError> {
-        let index: Self = postcard::from_bytes(bytes).map_err(|error| malformed(error.to_string()))?;
+        let index: Self = crumb_projection::read(Kind::Index, bytes)?;
         // Re-encoding checks map ordering and duplicates, which serde's BTreeMap decoder otherwise normalizes.
-        if postcard::to_allocvec(&index).map_err(|error| malformed(error.to_string()))? != bytes {
+        if crumb_projection::write(Kind::Index, &index)? != bytes {
             return Err(malformed("noncanonical or duplicate index entries"));
         }
         index.validate(payload_length)?;
@@ -163,23 +165,51 @@ impl SurfaceIndex {
         if u64::try_from(bytes.len()).ok() != Some(*length) {
             return Err(malformed("selected fragment length differs from its index"));
         }
-        let (mut declaration, remainder): (ExecutableDeclaration, _) =
-            postcard::take_from_bytes(bytes).map_err(|error| malformed(error.to_string()))?;
-        let (source, remainder) = PublishedSource::read(remainder)?;
-        if source.is_some() && declaration.portable_body().is_none() {
+        decode_selected_declaration(identity, bytes, admitted)
+    }
+}
+
+/// Restore the selected wire fragment and validate its producer identity independently of how the range was addressed.
+pub(super) fn decode_selected_declaration(
+    identity: &CanonicalSymbolId,
+    bytes: &[u8],
+    admitted: Option<&crate::body_ir::LinkedLayoutWitness>,
+) -> Result<PublishedDeclaration, ExecutableRepresentationError> {
+    let (mut declaration, source, layout, fields): (
+        ExecutableDeclaration,
+        Option<PublishedSource>,
+        Option<(String, String)>,
+        Vec<TraitFieldBindings>,
+    ) = crumb_projection::read(Kind::Declaration, bytes)?;
+    if let Some(source) = &source {
+        source.validate()?;
+        if declaration.portable_body().is_none() {
             return Err(malformed("source coordinates have no executable body"));
         }
-        let remainder = linked_layout_codec::restore(&mut declaration, remainder, admitted)?;
-        match declaration.nominal_mut() {
-            Some(nominal) => restore_trait_fields(std::slice::from_mut(nominal), remainder)?,
-            None if !remainder.is_empty() => return Err(malformed("unexpected declaration trailer")),
-            None => {}
-        }
-        if declaration.identity() != Some(identity) {
-            return Err(malformed("fragment identity differs from its index"));
-        }
-        Ok(PublishedDeclaration { declaration, source })
     }
+    linked_layout_codec::restore(&mut declaration, layout, admitted)?;
+    match declaration.nominal_mut() {
+        Some(nominal) => restore_trait_fields(std::slice::from_mut(nominal), fields)?,
+        None if !fields.is_empty() => return Err(malformed("required-field witness has no nominal owner")),
+        None => {}
+    }
+    if declaration.identity() != Some(identity) {
+        return Err(malformed("fragment identity differs from its index"));
+    }
+    Ok(PublishedDeclaration { declaration, source })
+}
+
+/// Read a Loaf's Crumb index from its file without opening any declaration records.
+pub fn read_surface_index(
+    reader: &mut impl std::io::Read,
+    declaration_end: u64,
+) -> Result<(SurfaceIndex, u64), ExecutableRepresentationError> {
+    let encoded = crumb_projection::read_prefix(reader, MAX_SURFACE_INDEX_BYTES)?;
+    let offset = u64::try_from(encoded.len()).map_err(|_| malformed("index length overflow"))?;
+    let payload_length = declaration_end
+        .checked_sub(offset)
+        .ok_or_else(|| malformed("index extends beyond representation"))?;
+    Ok((SurfaceIndex::decode(&encoded, payload_length)?, offset))
 }
 
 /// Recognize the canonical address shared by a checked Validate constructor and its model.
@@ -196,24 +226,7 @@ impl<'bytes> SurfaceReader<'bytes> {
     /// Refuse the stable prefix first, then decode only the bounded metadata index.
     pub fn open(bytes: &'bytes [u8]) -> Result<Self, ExecutableRepresentationError> {
         require_supported_version(bytes)?;
-        let (_, remainder) = postcard::take_from_bytes::<u32>(bytes).map_err(|error| malformed(error.to_string()))?;
-        let length_bytes: [u8; 8] = remainder
-            .get(..8)
-            .ok_or_else(|| malformed("missing index length"))?
-            .try_into()
-            .map_err(|_| malformed("invalid index length"))?;
-        let declared_index_length = u64::from_le_bytes(length_bytes);
-        if declared_index_length > MAX_SURFACE_INDEX_BYTES {
-            return Err(malformed("index length exceeds its bounded envelope"));
-        }
-        let index_length = usize::try_from(declared_index_length).map_err(|_| malformed("index too large"))?;
-        let end = 8usize
-            .checked_add(index_length)
-            .ok_or_else(|| malformed("index length overflow"))?;
-        let encoded_index = remainder
-            .get(8..end)
-            .ok_or_else(|| malformed("index extends beyond representation"))?;
-        let payload = remainder.get(end..).ok_or_else(|| malformed("missing payload"))?;
+        let (encoded_index, payload) = crumb_projection::split(bytes, MAX_SURFACE_INDEX_BYTES)?;
         let index = SurfaceIndex::decode(
             encoded_index,
             u64::try_from(payload.len()).map_err(|_| malformed("payload too large"))?,

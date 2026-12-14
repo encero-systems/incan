@@ -41,6 +41,9 @@ pub struct RuntimeRedirects {
     pub native: BTreeMap<String, bool>,
     pub deferred: BTreeMap<String, bool>,
     pub missing: Vec<RuntimeRequirement>,
+    /// Ordered prefixes settled under the attempt's fixed runtime declaration scope.
+    externals_checked: usize,
+    futures_checked: usize,
 }
 
 /// An empty redirect index, before any runtime signature of the unit is settled.
@@ -339,8 +342,18 @@ pub fn retain_runtime_instances(
         intrinsics,
         unions,
     } = inventories;
+    let external_start = redirects.externals_checked;
+    let future_start = redirects.futures_checked;
+    if external_start > externals.len() || future_start > functions.len() {
+        return Err("runtime inventories changed before the checked prefix".into());
+    }
     // Defer missing declarations first, so no step below binds a call to a declaration this attempt lacks.
-    defer_missing_runtime(module, externals, functions, redirects)?;
+    defer_missing_runtime(
+        module,
+        &externals[external_start..],
+        &functions[future_start..],
+        redirects,
+    )?;
     if !redirects.missing.is_empty() {
         return Ok(());
     }
@@ -349,36 +362,31 @@ pub fn retain_runtime_instances(
     retain_runtime_future_instances(
         &constructors,
         module,
-        functions,
+        &mut functions[future_start..],
         frames.instances,
         &intrinsics[..],
         &unions[..],
         redirects,
     )?;
+    redirects.futures_checked = functions.len();
     // 2. Register each implementation; each exact signature settles once.
     let mut governed = GovernedRuntime {
         frames,
         intrinsics,
         unions,
     };
-    let mut keep: Vec<bool> = Vec::with_capacity(externals.len());
-    let mut dropped = false;
     let mut linked: Vec<ExternalFunction> = Vec::new();
-    for position in 0..externals.len() {
-        let external = externals[position].clone();
+    let pending = externals.split_off(external_start);
+    for external in pending {
         if settled_native(redirects, &external) || redirects.deferred.contains_key(&external.path) {
-            keep.push(true);
+            externals.push(external);
             continue;
         }
         if runtime_redirect(redirects, &runtime_selection(&external)).is_some() {
-            keep.push(false);
-            dropped = true;
             continue;
         }
         if let Some(body) = runtime_body(module, &external.path)? {
             retain_governed_body(module, &mut governed, functions, &external, &body, redirects)?;
-            keep.push(false);
-            dropped = true;
             continue;
         }
         let constructors = governed.frames.program.constructors.clone();
@@ -389,23 +397,13 @@ pub fn retain_runtime_instances(
             unions: governed.unions,
         };
         if retain_runtime_frame_call(&frame, functions, &mut linked, &external, redirects)? {
-            keep.push(false);
-            dropped = true;
             continue;
         }
         settle_native(redirects, &external);
-        keep.push(true);
+        externals.push(external);
     }
-    // 3. Keep only the external ABI calls that still need native linkage, then the compiled callees frames link.
-    if dropped {
-        let retained: Vec<ExternalFunction> = externals
-            .iter()
-            .zip(&keep)
-            .filter(|(_, kept)| **kept)
-            .map(|(external, _)| external.clone())
-            .collect();
-        *externals = retained;
-    }
+    // 3. Appended compiled callees remain eligible for the next turn. The checked prefix keeps its order and owner.
+    redirects.externals_checked = externals.len();
     merge_externals(externals, linked)
 }
 
@@ -462,7 +460,14 @@ fn retain_governed_body(
     }
     let file = external.span.file.to_string();
     let constructors = frames.program.constructors.clone();
-    retain_body_carriers(&constructors, module, governed.intrinsics, &closed, &file)?;
+    retain_body_carriers(
+        &constructors,
+        module,
+        governed.intrinsics,
+        &closed,
+        &file,
+        &frames.program.recorded,
+    )?;
     let nominals = &module.nominal_declarations;
     let enums = &module.enum_declarations;
     let symbol = function_name(module, &closed);
@@ -707,6 +712,9 @@ fn retain_runtime_redirect(
 
 /// Rewrite every redirected runtime call, preserving operands and edges and refusing reentry.
 pub fn redirect_runtime_calls(functions: &mut [FunctionSlot], redirects: &RuntimeRedirects) -> Result<(), String> {
+    if redirects.entries.is_empty() {
+        return Ok(());
+    }
     for function in functions.iter_mut() {
         for position in 0..function.blocks.len() {
             let TerminatorKind::Call(callee, ..) = &function.blocks[position].terminator.kind else {

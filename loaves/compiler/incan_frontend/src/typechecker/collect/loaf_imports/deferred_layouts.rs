@@ -1,9 +1,9 @@
 //! Deferred layouts of a compiled Loaf's declarations: what an install records instead of building each layout, and
 //! the build a lookup runs the first time it reads one.
 
-use super::{ApiDeclaration, Arc, CanonicalSymbolId, HashMap, LibraryManifest, SymbolKind, TypeChecker, TypeInfo};
+use super::{Arc, CanonicalSymbolId, HashMap, SymbolKind, TypeChecker, TypeInfo};
 use crate::library_manifest::compiler_records::RecordFamily;
-use crate::library_manifest::declaration_records::{qualified_name, restored_nominal_declaration};
+use crate::library_manifest::declaration_records::{DeclarationSource, qualified_name};
 use crate::library_manifest::install_record::LoafInstallRecord;
 use crate::typechecker::TransitiveLayout;
 use crate::typechecker::transitive_layouts::{LayoutDeclaration, LayoutRecipe, LayoutValue};
@@ -28,25 +28,15 @@ impl TypeChecker {
     }
 
     /// Build one deferred layout's symbol kind exactly as its install would have: the declaration, each remapping in
-    /// order, then the compiled class field provider. Installed layouts use their admitted records, with the root
-    /// projection and the canonical declaration addressed independently. Legacy Loaves use their manifests.
+    /// order, then the compiled class field provider. Authored spellings select the same declaration rows as direct
+    /// readers.
     pub(in crate::typechecker) fn build_deferred_layout(&self, recipe: &LayoutRecipe) -> Option<SymbolKind> {
         let mut kind = match &recipe.declaration {
             LayoutDeclaration::Root { family, name } => self.build_root_layout(&recipe.library, *family, name)?,
-            LayoutDeclaration::Api {
-                qualified,
-                module,
-                declaration,
-            } => self.build_authored_layout(&recipe.library, qualified, |manifest| {
-                let api = manifest.contract_metadata.api.as_ref()?;
-                api.modules.get(*module)?.declarations.get(*declaration)
-            })?,
+            LayoutDeclaration::Api(qualified) => self.build_authored_layout(&recipe.library, qualified)?,
             LayoutDeclaration::ApiPath(path) => {
                 let (module, name) = Self::normalized_api_declaration_target(path)?;
-                let qualified = qualified_name(&module, &name);
-                self.build_authored_layout(&recipe.library, &qualified, |manifest| {
-                    Self::api_declaration_for_target_path(manifest, path)
-                })?
+                self.build_authored_layout(&recipe.library, &qualified_name(&module, &name))?
             }
         };
         for remapping in &recipe.remappings {
@@ -61,7 +51,7 @@ impl TypeChecker {
     /// Read one root projection by the name it is admitted under. Its member identities are carried by the
     /// projection, independently of that public spelling. Legacy Loaves use the same projection in their manifest.
     fn build_root_layout(&self, library: &str, family: RecordFamily, name: &str) -> Option<SymbolKind> {
-        if let Some(values) = self.loaves.named_layout_records(library, family, name).ok()? {
+        if let Some(values) = self.loaves.root_declaration_records(library, family, name).ok()? {
             let [value] = values.as_slice() else {
                 return None;
             };
@@ -121,60 +111,22 @@ impl TypeChecker {
         }
     }
 
-    /// Read one authored declaration's facets. Only absence of an admitted signature selects the legacy lookup.
-    fn build_authored_layout(
-        &self,
-        library: &str,
-        qualified: &str,
-        legacy_declaration: impl for<'a> FnOnce(&'a LibraryManifest) -> Option<&'a ApiDeclaration>,
-    ) -> Option<SymbolKind> {
-        let signatures = self
-            .loaves
-            .named_layout_records(library, RecordFamily::DeclarationSignature, qualified)
-            .ok()?;
-        let Some(signatures) = signatures else {
-            let manifest = self.loaves.manifest(library)?;
-            return self.symbol_kind_from_api_declaration(
-                manifest.contract_metadata.api.as_ref(),
-                legacy_declaration(manifest)?,
-            );
-        };
-        let layouts = self
-            .loaves
-            .named_layout_records(library, RecordFamily::Layout, qualified)
-            .ok()?;
-        let defaults = self
-            .loaves
-            .named_layout_records(library, RecordFamily::Default, qualified)
-            .ok()?;
-        self.layout_from_declaration_records(
-            signatures.as_slice(),
-            layouts.as_deref().map_or(&[], Vec::as_slice),
-            defaults.as_deref().map_or(&[], Vec::as_slice),
-        )
-    }
-
-    /// Reassemble a nominal or trait layout with its authored name and identities. Each optional facet has at most
-    /// one value. The signature is copied into the reconstruction so the named records stay immutable for readers.
-    pub(super) fn layout_from_declaration_records(
-        &self,
-        signatures: &[Value],
-        layouts: &[Value],
-        defaults: &[Value],
-    ) -> Option<SymbolKind> {
-        let [signature] = signatures else {
-            return None;
-        };
-        if layouts.len() > 1 || defaults.len() > 1 {
-            return None;
+    /// Build a nominal layout from the complete checked declaration selected by its authored spelling.
+    pub(in crate::typechecker) fn build_authored_layout(&self, library: &str, qualified: &str) -> Option<SymbolKind> {
+        let sources = self.loaves.declaration_sources(library, qualified).ok()??;
+        let [source] = sources.as_slice() else { return None };
+        match source {
+            DeclarationSource::Root { kind, name } => {
+                let family = RecordFamily::ALL
+                    .into_iter()
+                    .find(|family| family.as_str() == kind.name())?;
+                self.build_root_layout(library, family, name)
+            }
+            DeclarationSource::Scoped(key) => {
+                let declaration = self.loaves.scoped_declaration(library, key).ok()??;
+                self.symbol_kind_from_api_declaration(None, &declaration)
+            }
         }
-        let declaration = serde_json::from_value(restored_nominal_declaration(
-            signature.clone(),
-            layouts.first(),
-            defaults.first(),
-        ))
-        .ok()?;
-        self.symbol_kind_from_api_declaration(None, &declaration)
     }
 
     /// The scope of the module that declares `canonical` in the identity graph `graph` of `library`, as

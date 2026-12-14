@@ -9,8 +9,7 @@
 //! - `**` yields `Int` only for non-negative int literal exponents; otherwise `Float`
 
 use crate::ast::{
-    BinaryOp, CallArg, ConstDecl, DictEntry, Expr, IntLiteral, ListEntry, Literal, SliceExpr, Span, Spanned, Type,
-    UnaryOp,
+    BinaryOp, CallArg, ConstDecl, DictEntry, Expr, ListEntry, Literal, SliceExpr, Span, Spanned, Type, UnaryOp,
 };
 use crate::diagnostics::{CompileError, errors};
 use crate::numeric_adapters::{numeric_op_from_ast, numeric_ty_from_resolved, pow_exponent_kind_from_ast};
@@ -57,6 +56,18 @@ pub enum ConstValue {
     FrozenBytes(Vec<u8>),
 }
 
+impl ConstValue {
+    /// Share a checked numeric value through the provider's existing structural constant table.
+    pub(crate) fn registry_numeric_value(&self) -> Option<incan_semantics_core::SemanticRegistryValue> {
+        use incan_semantics_core::SemanticRegistryValue;
+        match self {
+            Self::Int(value) => Some(SemanticRegistryValue::Int(*value)),
+            Self::Float(value) => Some(SemanticRegistryValue::Float(value.to_string())),
+            _ => None,
+        }
+    }
+}
+
 /// A constant initializer's type, publication category and optional known value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConstEvalResult {
@@ -80,7 +91,10 @@ pub(crate) enum BakedConst {
     /// A checked model construction with canonical field names. The declaration supplies storage order.
     Model(incan_semantics_core::CanonicalSymbolId, BTreeMap<String, Arc<Self>>),
     /// A checked numeric newtype with its one positional field.
-    Newtype(incan_semantics_core::CanonicalSymbolId, u128),
+    Newtype(
+        incan_semantics_core::CanonicalSymbolId,
+        incan_semantics_core::body_ir::TypedNumericConstant,
+    ),
     /// An exact integer literal outside the legacy evaluator's signed 64-bit domain.
     WideInteger(u128, bool),
     /// The checked empty variant of an Option.
@@ -136,17 +150,6 @@ fn const_float(value: &ConstValue) -> Option<f64> {
     match value {
         ConstValue::Float(value) => Some(*value),
         _ => None,
-    }
-}
-
-/// Return whether a non-negative integer literal can initialize a sized numeric type.
-fn unsigned_int_literal_fits_numeric_target(lit: &IntLiteral, id: NumericTypeId) -> bool {
-    match integer_bounds(id) {
-        Some(IntegerBounds::Signed { maximum, .. }) => {
-            u128::try_from(maximum).is_ok_and(|maximum| lit.magnitude <= maximum)
-        }
-        Some(IntegerBounds::Unsigned { maximum }) => lit.magnitude <= maximum,
-        None => false,
     }
 }
 

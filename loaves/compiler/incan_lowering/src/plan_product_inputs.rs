@@ -1,20 +1,101 @@
 //! The checked inputs that key a body's plan product, shared by ordinary frames and closed generic instances.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use incan_mir_plan_native::native_crate;
-use incan_semantics_core::body_ir::{Body, BodyIrModule};
+use incan_mir_plan_native::{SourceSpan, native_crate, source_span};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault};
 use incan_semantics_core::semantic_digest::semantic_digest;
-use incan_semantics_core::{CompilerNodeId, SymbolNamespace};
+use incan_semantics_core::stable_identity::StableDeclarationId;
+use incan_semantics_core::stable_identity::source_signature::SourceSignatureContext;
+use incan_semantics_core::{
+    CompilerNodeId, IncanCallableParam, SemanticSourceTargetKind, SymbolNamespace, encode_incan_symbol_identity,
+};
+use internal_models_native::namespace_layout_records::PlanFrameWitness;
 use sha2::{Digest, Sha256};
 
 use crate::async_::evaluator_name;
-use crate::body_positions::body_position_map;
-use crate::checked_values::location;
+use crate::body_positions::{body_position_map, indexed_body_positions};
+use crate::checked_values::{indexed_location, line_starts, location};
+use crate::classes::body_module_identity;
+use crate::nominal_records::RecordedLayouts;
 use crate::scalar_store::{record_scalar_inputs, scalar_inputs};
 
-/// A body's product key inputs and, for a records key, its node position map.
-pub type ProductInputs = (Vec<String>, Vec<(i64, i64)>);
+/// One located product demand, shared by lookup and publication of the exact same product.
+pub struct ProductInputs<'a> {
+    /// Ordered inputs of the retained function key.
+    pub key: Vec<String>,
+    /// Current coordinates of the function's declaration.
+    pub span: SourceSpan,
+    /// Positions relative to the declaration, in stable node order.
+    pub positions: Cow<'a, [(i64, i64)]>,
+}
+
+impl<'a> ProductInputs<'a> {
+    /// Assemble a records key from a checked meaning and an independently placed frame.
+    fn recorded(
+        meaning: &str,
+        name: &str,
+        span: SourceSpan,
+        positions: Cow<'a, [(i64, i64)]>,
+        overflow_checks: bool,
+        witness: &str,
+        generation: &str,
+    ) -> Self {
+        let mut key = record_scalar_inputs(meaning, name, &span, overflow_checks, witness, positions.len());
+        key.push(generation.to_owned());
+        Self { key, span, positions }
+    }
+}
+
+/// Project positioned key facts from the exact published source frames. Their record must be bound to the same
+/// checked namespace as the witnesses that establish eligibility.
+pub fn namespace_plan_frames(
+    module: &BodyIrModule,
+    source: &str,
+    admitted: &BTreeSet<&CompilerNodeId>,
+) -> Vec<PlanFrameWitness> {
+    let mut frames = Vec::new();
+    let mut lines = None;
+    for body in &module.bodies {
+        if !admitted.contains(&body.direct_call_id) {
+            continue;
+        }
+        let Some(canonical) = &body.canonical else {
+            continue;
+        };
+        let Ok(meaning) = semantic_digest(body) else {
+            continue;
+        };
+        let starts = lines.get_or_insert_with(|| line_starts(source));
+        let span = indexed_location(starts, &body.span, "");
+        frames.push(PlanFrameWitness {
+            owner: body.direct_call_id.path().to_owned(),
+            declaration: signed_template(body).map_or_else(
+                || encode_incan_symbol_identity(canonical),
+                |identity| identity.render_compact(),
+            ),
+            meaning,
+            line: span.line,
+            column: span.column,
+            positions: indexed_body_positions(body, starts, "", &span),
+        });
+    }
+    frames.sort_unstable_by(|left, right| left.owner.cmp(&right.owner));
+    frames
+}
+
+/// Whether joining or specializing the unit preserves the source frame represented by a namespace record.
+pub(crate) fn recorded_source_frame(body: &Body) -> bool {
+    graph_owner(body)
+        && body
+            .canonical
+            .as_ref()
+            .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Function)
+        && body.nominal_instantiation.is_empty()
+        && body.trait_default_instantiation.is_none()
+        && body.declaring_receiver_type().is_none()
+}
 
 /// The crates the unit links, as its checked external callables and runtime bindings name them: a restored product may
 /// name a function of these crates and no other.
@@ -50,7 +131,7 @@ pub fn producer_generation(products: Option<&str>) -> Option<String> {
 /// body no consumer checks, such as a toolchain runtime generic, keys by `unchecked` in place of a witness. `Ok(None)`
 /// is a body with no product.
 #[allow(clippy::too_many_arguments)]
-pub fn ordinary_product_inputs(
+pub fn ordinary_product_inputs<'a>(
     context: &BodyIrModule,
     body: &Body,
     source: &str,
@@ -61,42 +142,133 @@ pub fn ordinary_product_inputs(
     records: bool,
     generation: Option<&str>,
     unchecked: Option<&str>,
-) -> Result<Option<ProductInputs>, String> {
+    recorded: &'a RecordedLayouts,
+) -> Result<Option<ProductInputs<'a>>, String> {
     if products.is_none() {
         return Ok(None);
     }
     let witness = match admitted.get(&body.direct_call_id) {
-        Some(value) => value.clone(),
+        Some(value) => value.as_str(),
         None => match unchecked {
-            Some(value) => value.to_owned(),
+            Some(value) => value,
             None => return Ok(None),
         },
     };
-    let span = location(&body.span, source, file);
     let name = evaluator_name(context, body);
     if records {
         // A records key is the checked meaning; positions travel beside it, and without a producer profile the body
         // has no product.
-        let Ok(meaning) = semantic_digest(body) else {
-            return Ok(None);
-        };
-        let positions = body_position_map(body, source, file, &span);
         let Some(profile) = generation else {
             return Ok(None);
         };
-        let mut inputs = record_scalar_inputs(&meaning, &name, &span, overflow_checks, &witness, positions.len());
-        inputs.push(profile.to_owned());
-        return Ok(Some((inputs, positions)));
+        if let Some(frame) = recorded_frame(recorded, body)? {
+            let meaning = recorded_meaning(frame, body)?;
+            return Ok(Some(ProductInputs::recorded(
+                &meaning,
+                &name,
+                source_span(file, frame.line, frame.column),
+                Cow::Borrowed(&frame.positions),
+                overflow_checks,
+                witness,
+                profile,
+            )));
+        }
+        if recorded.is_deferred(body) {
+            return Ok(None);
+        }
+        let Ok(meaning) = semantic_digest(body) else {
+            return Ok(None);
+        };
+        let span = location(&body.span, source, file);
+        let positions = body_position_map(body, source, file, &span);
+        return Ok(Some(ProductInputs::recorded(
+            &meaning,
+            &name,
+            span,
+            Cow::Owned(positions),
+            overflow_checks,
+            witness,
+            profile,
+        )));
+    }
+    if recorded.is_deferred(body) {
+        return Ok(None);
     }
     // The cold scalar witness includes all checked fields and physical positions; only its digest enters the graph.
     let Ok(encoded) = postcard::to_allocvec(body) else {
         return Ok(None);
     };
+    let span = location(&body.span, source, file);
     let exact = format!("sha256:{}", hex::encode(Sha256::digest(&encoded)));
-    Ok(Some((
-        scalar_inputs(&exact, &name, &span, overflow_checks, &witness),
-        Vec::new(),
-    )))
+    Ok(Some(ProductInputs {
+        key: scalar_inputs(&exact, &name, &span, overflow_checks, witness),
+        span,
+        positions: Cow::Borrowed(&[]),
+    }))
+}
+
+/// Select the admitted checked position and meaning, which must describe this exact source frame.
+pub(crate) fn recorded_frame<'a>(
+    records: &'a RecordedLayouts,
+    body: &Body,
+) -> Result<Option<&'a PlanFrameWitness>, String> {
+    if body.canonical.is_none() {
+        return Ok(None);
+    }
+    records.plan_frame(&body_module_identity(body)?, &body.direct_call_id)
+}
+
+/// Qualify a source body's recorded executable meaning with the checked types of its closed planning frame.
+///
+/// Trait adoption, inheritance and nominal closure preserve the statement sequence while substituting types.
+/// These bindings therefore enter the key independently of the original executable payload.
+pub(crate) fn recorded_meaning<'a>(frame: &'a PlanFrameWitness, body: &Body) -> Result<Cow<'a, str>, String> {
+    if recorded_source_frame(body) {
+        return Ok(Cow::Borrowed(&frame.meaning));
+    }
+    let locals = body.locals.iter().map(|local| &local.ty).collect::<Vec<_>>();
+    let parameters = body.params.iter().map(|parameter| &parameter.ty).collect::<Vec<_>>();
+    let adoption = body
+        .trait_default_instantiation
+        .as_ref()
+        .map(|adoption| (&adoption.receiver_type, &adoption.arguments));
+    semantic_digest(&(
+        &frame.meaning,
+        &body.type_parameters,
+        &body.nominal_instantiation,
+        adoption,
+        locals,
+        parameters,
+        &body.return_type,
+        &body.checked_input_profile,
+    ))
+    .map(Cow::Owned)
+    .map_err(|error| error.to_string())
+}
+
+/// Project the checked overload through the same source signature used by the checker and instance requests.
+pub fn signed_template(body: &Body) -> Option<StableDeclarationId> {
+    let canonical = body.canonical.as_ref()?;
+    let parameters: Vec<IncanCallableParam> = body
+        .params
+        .iter()
+        .map(|param| IncanCallableParam {
+            name: None,
+            ty: param.ty.clone(),
+            kind: param.kind.clone(),
+            has_default: !matches!(param.default, CallableParamDefault::Required),
+            is_partial_preset: false,
+            is_mut: param.mutable,
+            native_owned: param.native_owned,
+            input_access: param.input_access,
+        })
+        .collect();
+    let signature = SourceSignatureContext {
+        nominals: body.named_type_identities.as_ref(),
+        binders: &body.type_parameters,
+    };
+    let value = signature.method(&parameters, &body.return_type, body.is_async, &body.implements)?;
+    StableDeclarationId::from_canonical(canonical, Some(value), None)
 }
 
 /// Whether the compiled graph records this body as an owner: a module-level declaration, never a member.

@@ -1,65 +1,47 @@
 // Settle runtime dependencies against preserved ordinary frames. Included by `lowering.rs`.
 
-/// Resume preserved ordinary frames against the exact runtime declaration closure the frontend resolved. The shared
-/// completion validates the introduced declarations after it narrows both invocation paths to their new facts.
-pub fn resume_unit_plan(
+/// Borrow the exact runtime delta in selection order. An ordinary retry checks the entry and source conversion
+/// placement. A recorded batch already authenticated the same request's selection against its ordinary frames.
+pub fn resume_runtime_selection(
     continuation: UnitContinuation,
-    modules: &[BodyIrModule],
-    inputs: &UnitInputs<'_>,
-    published: &mut Vec<NativeUnionDeclaration>,
-) -> Result<UnitPlanning, crate::LoweringError> {
-    let entry = checked_entry(modules, inputs.entry)?;
-    if inputs.sources.len() != modules.len() || inputs.files.len() != modules.len() {
-        return Err("invalid Body IR project source provenance".into());
-    }
-    validate_program_entry_selection(modules, entry, &continuation.context)?;
-    validate_conversion_placement(modules, entry)?;
-    let modules: Vec<_> = modules
-        .iter()
-        .zip(inputs.sources.iter().zip(inputs.files))
-        .map(|(module, (source, file))| RuntimeModule { module, source, file })
-        .collect();
-    complete_runtime_plan(
-        continuation,
-        &modules,
-        entry,
-        inputs.kind,
-        inputs.tests,
-        inputs.package_versions,
-        inputs.linked_static_exports,
-        inputs.dependency_diagnostics,
-        published,
-    )
-}
-
-/// Borrow the exact checked delta from the same request. The shared completion validates introduced facts before
-/// projection and resumes the ordinary frames already validated by this request.
-pub fn complete_recorded_runtime_plan(
-    continuation: UnitContinuation,
-    inputs: &crate::RecordedRuntimeInputs<'_>,
-    published: &mut Vec<NativeUnionDeclaration>,
-) -> Result<UnitPlanning, crate::LoweringError> {
-    let mut modules = Vec::with_capacity(inputs.selected.len());
+    inputs: &crate::RuntimeInputs<'_>,
+    validate_selection: bool,
+) -> Result<UnitAttempt, crate::LoweringError> {
+    let count = inputs.selected.map_or(inputs.modules.len(), <[usize]>::len);
+    let mut modules = Vec::with_capacity(count);
     let mut entry = None;
-    for &index in inputs.selected {
-        let module = inputs.modules.get(index).ok_or("recorded runtime module is missing")?;
-        let source = inputs.sources.get(index).ok_or("recorded runtime source is missing")?;
-        let file = inputs.files.get(index).ok_or("recorded runtime file is missing")?;
+    for position in 0..count {
+        let index = inputs.selected.map_or(position, |selected| selected[position]);
+        let module = inputs
+            .modules
+            .get(index)
+            .ok_or("lowering continuation selected a missing Body IR module")?;
+        let source = inputs
+            .sources
+            .get(index)
+            .ok_or("lowering continuation selected missing source provenance")?;
+        let file = inputs
+            .files
+            .get(index)
+            .ok_or("lowering continuation selected missing file provenance")?;
         if index == inputs.entry {
             entry = Some(modules.len());
         }
         modules.push(RuntimeModule { module, source, file });
     }
+    let entry = entry.ok_or("lowering continuation omitted the entry module")?;
+    if validate_selection {
+        let selected = modules.iter().map(|row| row.module);
+        validate_program_entry_selection(selected.clone(), modules[entry].module, &continuation.context)?;
+        validate_conversion_placement(selected, entry)?;
+    }
     complete_runtime_plan(
         continuation,
         &modules,
-        entry.ok_or("recorded runtime selection omitted the entry")?,
+        entry,
         inputs.kind,
-        inputs.tests,
         inputs.package_versions,
-        inputs.linked_static_exports,
         inputs.dependency_diagnostics,
-        published,
     )
 }
 
@@ -70,12 +52,9 @@ fn complete_runtime_plan(
     modules: &[RuntimeModule<'_>],
     entry: usize,
     kind: &str,
-    tests: &[String],
     package_versions: &BTreeMap<String, String>,
-    linked_static_exports: &BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
     dependency_diagnostics: &Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
-    published: &mut Vec<NativeUnionDeclaration>,
-) -> Result<UnitPlanning, crate::LoweringError> {
+) -> Result<UnitAttempt, crate::LoweringError> {
     let trace = traced("INCAN_TRACE_LOWERING");
     let source_files = runtime_source_files(modules)?;
     let previous_nominal_count = continuation.context.nominal_declarations.len();
@@ -132,9 +111,9 @@ fn complete_runtime_plan(
         c.functions = inventories.functions;
         c.externals = inventories.externals;
         c.instances = inventories.instances;
-        return Ok(UnitPlanning::NeedsRuntime(continuation, requirements));
+        return Ok(UnitAttempt::NeedsRuntime(continuation, requirements));
     }
-    finish_unit_plan(
+    close_unit_frames(
         Finishing {
             template_constructors: continuation.template_constructors,
             constructors: continuation.constructors,
@@ -157,9 +136,6 @@ fn complete_runtime_plan(
             products: continuation.instance_products,
         },
         kind,
-        tests,
-        linked_static_exports,
-        published,
         trace,
     )
 }
@@ -200,7 +176,9 @@ fn extend_continuation_for_entry(
             package_versions,
             &c.context,
             &c.template_constructors,
+            &c.program.recorded,
         )?;
+        Arc::make_mut(&mut c.program.nominal_signatures).extend(added.nominal_signatures);
         extend_continuation_context(
             Arc::make_mut(&mut c.source_context),
             Arc::make_mut(&mut c.context),
@@ -250,6 +228,7 @@ fn refresh_continuation_layouts(
             std::mem::take(&mut c.intrinsic_layouts),
             "continuation",
             Some(&mut c.closed_carrier_signatures),
+            &c.program.recorded,
         )?;
     }
     Ok(retained_union_count)

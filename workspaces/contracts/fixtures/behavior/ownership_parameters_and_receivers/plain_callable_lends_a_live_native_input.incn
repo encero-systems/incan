@@ -1,0 +1,22 @@
+# behavior: A plain callable lends a native value that the caller uses again (#3895).
+# expect-stdout:
+#   true
+
+from rust::std::sync import Mutex
+
+
+def read(item: Mutex[int]) -> bool:
+    """Read the native value without taking it."""
+    return not item.is_poisoned()
+
+
+def read_and_keep(predicate: (Mutex[int]) -> bool) -> bool:
+    """Use the original owner after the call through the predicate."""
+    item = Mutex.new(7)
+    accepted = predicate(item)
+    return accepted and not item.is_poisoned()
+
+
+def main() -> None:
+    """Call the predicate through a plain slot."""
+    println(read_and_keep(read))

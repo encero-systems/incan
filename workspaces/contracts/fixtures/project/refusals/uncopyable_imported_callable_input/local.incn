@@ -1,0 +1,10 @@
+pub type Reading = newtype Generator[int]
+
+def consume(value: Owned[Reading]) -> bool:
+    return true
+
+pub def take(value: Reading) -> bool:
+    return consume(value)
+
+def main() -> None:
+    callback: (Borrowed[Reading]) -> bool = take

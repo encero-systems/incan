@@ -15,10 +15,11 @@ use thin_vec::{ThinVec, thin_vec};
 struct ComparisonMethods<'a> {
     name: &'a str,
     comparison_methods: &'a [String],
+    copy_equality_operand: bool,
 }
 
 /// Validate every concrete bridge signature before injecting any trait implementation.
-fn validate(plan: &Plan, owner: usize, model: &ModelDeclaration) -> Result<i64, PlanError> {
+fn validate(plan: &Plan, owner: usize, model: &ModelDeclaration) -> Result<(i64, bool), PlanError> {
     let refused = |reason: &str| PlanError::Invalid {
         function: model.name.clone(),
         reason: format!("unsupported native comparison bridge: {reason}"),
@@ -44,26 +45,36 @@ fn validate(plan: &Plan, owner: usize, model: &ModelDeclaration) -> Result<i64, 
         return Err(refused("ordering requires the retained native Clone"));
     }
     let reference = PlanType::ModelRef(owner, model.name.clone());
+    let value = PlanType::Model(owner, model.name.clone());
+    let cloneable = model
+        .derives
+        .iter()
+        .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone));
+    let mut copy_equality_operand = false;
     for (slot, symbol) in model.comparison_methods.iter().enumerate() {
         let mut candidates = plan.functions.iter().filter(|function| &function.name == symbol);
         let Some(function) = candidates.next() else {
             return Err(refused("selected body is absent"));
         };
-        let other = if slot == 0 {
-            reference.clone()
+        let operand = function.parameters.get(1).map(|param| &param.ty);
+        if slot == 0 {
+            copy_equality_operand = operand == Some(&value) && cloneable;
+        }
+        let other = if slot == 0 && !copy_equality_operand {
+            &reference
         } else {
-            PlanType::Model(owner, model.name.clone())
+            &value
         };
         if candidates.next().is_some()
             || function.parameters.len() != 2
             || function.parameters[0].ty != reference
-            || function.parameters[1].ty != other
+            || operand != Some(other)
             || function.return_type != PlanType::Bool
         {
             return Err(refused("selected body has a different input or result ABI"));
         }
     }
-    Ok(owner)
+    Ok((owner, copy_equality_operand))
 }
 
 /// Grant hashed layout admission only when the exact native equality bridge and all of its referenced signatures
@@ -85,11 +96,12 @@ pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, Plan
         if model.comparison_methods.is_empty() {
             continue;
         }
-        let owner = validate(plan, owner, model)?;
+        let (owner, copy_equality_operand) = validate(plan, owner, model)?;
         let reference = crate::declarations::ty(&PlanType::ModelRef(owner, model.name.clone()), span);
         let methods = ComparisonMethods {
             name: &model.name,
             comparison_methods: &model.comparison_methods,
+            copy_equality_operand,
         };
         result.extend(bridge_items(&methods, reference, span));
     }
@@ -97,11 +109,12 @@ pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, Plan
         if declaration.comparison_methods.is_empty() {
             continue;
         }
-        let owner = validate_enum(plan, owner, declaration)?;
+        let (owner, copy_equality_operand) = validate_enum(plan, owner, declaration)?;
         let reference = crate::declarations::ty(&PlanType::EnumRef(owner, declaration.name.clone()), span);
         let methods = ComparisonMethods {
             name: &declaration.name,
             comparison_methods: &declaration.comparison_methods,
+            copy_equality_operand,
         };
         result.extend(bridge_items(&methods, reference, span));
     }
@@ -109,7 +122,7 @@ pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, Plan
 }
 
 /// Validate a source enum's exact selected signatures and Clone authority before granting native comparison traits.
-fn validate_enum(plan: &Plan, owner: usize, declaration: &EnumDeclaration) -> Result<i64, PlanError> {
+fn validate_enum(plan: &Plan, owner: usize, declaration: &EnumDeclaration) -> Result<(i64, bool), PlanError> {
     let refused = |reason: &str| PlanError::Unsupported {
         function: declaration.name.clone(),
         reason: format!("native enum comparison bridge: {reason}"),
@@ -135,31 +148,47 @@ fn validate_enum(plan: &Plan, owner: usize, declaration: &EnumDeclaration) -> Re
         return Err(refused("ordering requires retained Clone"));
     }
     let reference = PlanType::EnumRef(owner, declaration.name.clone());
+    let value = PlanType::Enum(owner, declaration.name.clone());
+    let cloneable = declaration
+        .derives
+        .iter()
+        .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone));
+    let mut copy_equality_operand = false;
     for (slot, symbol) in declaration.comparison_methods.iter().enumerate() {
         let mut candidates = plan.functions.iter().filter(|function| &function.name == symbol);
         let Some(function) = candidates.next() else {
             return Err(refused("selected body is absent"));
         };
-        let other = if slot == 0 {
-            reference.clone()
+        let operand = function.parameters.get(1).map(|param| &param.ty);
+        if slot == 0 {
+            copy_equality_operand = operand == Some(&value) && cloneable;
+        }
+        let other = if slot == 0 && !copy_equality_operand {
+            &reference
         } else {
-            PlanType::Enum(owner, declaration.name.clone())
+            &value
         };
         if candidates.next().is_some()
             || function.parameters.len() != 2
             || function.parameters[0].ty != reference
-            || function.parameters[1].ty != other
+            || operand != Some(other)
             || function.return_type != PlanType::Bool
         {
             return Err(refused("selected body has a different input or result ABI"));
         }
     }
-    Ok(owner)
+    Ok((owner, copy_equality_operand))
 }
 
 /// Inject shared comparison AST only after the owner's source signatures have been validated.
 fn bridge_items(model: &ComparisonMethods<'_>, reference: Box<ast::Ty>, span: Span) -> Vec<Box<ast::Item>> {
-    let equality = planned(model, 0, self_value(span), local("argument", span), span);
+    let argument = local("argument", span);
+    let other = if model.copy_equality_operand {
+        cloned(argument, span)
+    } else {
+        argument
+    };
+    let equality = planned(model, 0, self_value(span), other, span);
     let mut result = vec![
         implementation(
             model,
@@ -196,7 +225,7 @@ fn planned(
     )
 }
 
-/// Clone the owned input required by a source ordering method; equality never uses this conversion.
+/// Clone a shared operand when the selected source comparison frame takes an owned value.
 fn cloned(value: Box<ast::Expr>, span: Span) -> Box<ast::Expr> {
     expression(
         ast::ExprKind::MethodCall(Box::new(ast::MethodCall {

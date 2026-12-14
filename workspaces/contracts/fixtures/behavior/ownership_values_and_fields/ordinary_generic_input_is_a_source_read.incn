@@ -1,0 +1,13 @@
+# behavior: A checked generic call observes its copyable ordinary input (#3531).
+# expect-stdout:
+#   7
+# expect-stderr:
+
+def identity[T](value: T) -> T:
+    return value
+
+
+def main() -> None:
+    seed = 7
+    let reading = seed
+    println(identity(reading))

@@ -1,0 +1,18 @@
+# behavior: a shared string slice can return str from this module or another module
+# expect-stdout:
+#   borrowed str slices passed
+
+from text_slices import every_other
+
+
+def tail(text: Borrowed[str]) -> str:
+    return text[1:]
+
+
+def main() -> None:
+    text = "aé日🙂z"
+    assert tail(text) == "é日🙂z"
+    assert text == "aé日🙂z"
+    assert every_other(text, 1, 5, 2) == "é🙂"
+    assert text == "aé日🙂z"
+    println("borrowed str slices passed")

@@ -2,7 +2,7 @@
 
 use super::{
     CallArg, CollectionTypeId, Expr, HelperOp, MethodCallSite, ResolvedType, SEMAPHORE_ACQUIRE_ERROR_TYPE_NAME,
-    SEMAPHORE_PERMIT_TYPE_NAME, StringMethodId, SurfaceTypeId, TypeChecker, bytes_methods, collection_type_id,
+    SEMAPHORE_PERMIT_TYPE_NAME, StringMethodId, SurfaceTypeId, TraitId, TypeChecker, bytes_methods, collection_type_id,
     dict_methods, errors, float_methods, frozen_bytes_methods, frozen_dict_methods, frozen_list_methods,
     frozen_set_methods, generator_ty, is_frozen_bytes, is_frozen_str, iterator_methods, list_methods, list_ty,
     option_methods, option_ty, result_methods, runtime_string_method_identity_and_return, set_methods,
@@ -232,6 +232,8 @@ impl TypeChecker {
                 if !call.args.is_empty() {
                     self.errors
                         .push(errors::builtin_arity("Option.as_mut", 0, call.args.len(), call.span));
+                } else {
+                    self.record_prospective_receiver_input_call(call.span, crate::ast::Receiver::Mutable);
                 }
                 Some(option_ty(ResolvedType::RefMut(Box::new(inner))))
             }
@@ -339,7 +341,7 @@ impl TypeChecker {
             CollectionTypeId::List => self.check_list_collection_method(call, arguments, arg_types),
             CollectionTypeId::Dict => self.check_dict_collection_method(call, arguments, arg_types),
             CollectionTypeId::Set => Some(match set_methods::from_str(call.method)? {
-                set_methods::SetMethodId::Add => ResolvedType::Unit,
+                set_methods::SetMethodId::Add | set_methods::SetMethodId::Clear => ResolvedType::Unit,
                 set_methods::SetMethodId::Contains => ResolvedType::Bool,
             }),
             CollectionTypeId::Option if call.method == "clone" => Some(self.check_option_clone_call(call, arguments)),
@@ -392,7 +394,19 @@ impl TypeChecker {
         let element = arguments.first().cloned().unwrap_or(ResolvedType::Unknown);
         Some(match list_methods::from_str(call.method)? {
             list_methods::ListMethodId::Append => {
-                let clone_ty = arg_types.first().unwrap_or(&element);
+                let argument_ty = arg_types.first().unwrap_or(&element);
+                // A reference can be Copy while the element it supplies cannot. Validate the stored element at
+                // that boundary, and keep the list annotation's spelling for a scoped generic binder.
+                let clone_ty = match argument_ty {
+                    ResolvedType::Ref(_) | ResolvedType::RefMut(_) => &element,
+                    _ if self
+                        .generic_placeholder_name(&element)
+                        .is_some_and(|binder| self.generic_placeholder_name(argument_ty) == Some(binder)) =>
+                    {
+                        &element
+                    }
+                    _ => argument_ty,
+                };
                 if let Some(argument) = arg_types.first()
                     && !self.types_compatible(argument, &element)
                 {
@@ -414,8 +428,14 @@ impl TypeChecker {
                     _ => None,
                 };
                 let fresh = value.is_some_and(|value| self.is_fresh_value(value));
-                if !fresh && !self.is_copy_type(clone_ty) && !self.is_clone_type(clone_ty) {
-                    let element = self.diagnostic_type(clone_ty);
+                if !fresh
+                    && !self.is_copy_type(clone_ty)
+                    && !self.generic_placeholder_name(clone_ty).map_or_else(
+                        || self.is_clone_type(clone_ty),
+                        |binder| self.active_type_param_has_builtin_bound(binder, TraitId::Clone),
+                    )
+                {
+                    let element = self.diagnostic_source_type(clone_ty);
                     if !value.is_some_and(|value| self.retain_appended_binding(call.span, value, &element)) {
                         self.errors
                             .push(errors::list_append_requires_clone(&element, call.span));
@@ -452,11 +472,20 @@ impl TypeChecker {
                 list_ty(element.clone())
             }
             list_methods::ListMethodId::Pop => element,
-            list_methods::ListMethodId::Contains => ResolvedType::Bool,
+            list_methods::ListMethodId::Contains => {
+                self.refuse_operator_only_comparison(
+                    &element,
+                    incan_lang::lang::derives::DeriveId::PartialEq,
+                    call.method,
+                    call.span,
+                );
+                ResolvedType::Bool
+            }
             list_methods::ListMethodId::Swap
             | list_methods::ListMethodId::Reserve
             | list_methods::ListMethodId::ReserveExact
-            | list_methods::ListMethodId::Remove => ResolvedType::Unit,
+            | list_methods::ListMethodId::Remove
+            | list_methods::ListMethodId::Clear => ResolvedType::Unit,
             list_methods::ListMethodId::Count | list_methods::ListMethodId::Index => ResolvedType::Int,
         })
     }
@@ -492,7 +521,7 @@ impl TypeChecker {
                 self.note_dict_lookup_value(call.span, &value);
                 option_ty(value.clone())
             }
-            dict_methods::DictMethodId::Insert => ResolvedType::Unit,
+            dict_methods::DictMethodId::Insert | dict_methods::DictMethodId::Clear => ResolvedType::Unit,
             dict_methods::DictMethodId::ContainsKey => {
                 self.validate_membership_probe_call("Dict.contains_key", &key, false, call.args, arg_types);
                 ResolvedType::Bool

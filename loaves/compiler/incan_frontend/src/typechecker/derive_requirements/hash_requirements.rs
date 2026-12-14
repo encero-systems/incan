@@ -256,7 +256,7 @@ impl TypeChecker {
             self.hash_remedy(&holder),
             span,
         );
-        self.push_error_once(error);
+        self.push_error_once(self.explain_operator_only_comparison(error, &holder, DeriveId::Eq));
     }
 
     /// Whether a destination annotation's element or key type lacks `Eq` or `Hash`, so its annotation was refused.
@@ -388,7 +388,7 @@ impl TypeChecker {
             self.hash_remedy(&holder),
             span,
         );
-        self.push_error_once(error);
+        self.push_error_once(self.explain_operator_only_comparison(error, &holder, DeriveId::Eq));
     }
 
     /// Return a generic call's type-parameter bindings with each open one closed from a literal argument, for the

@@ -563,7 +563,8 @@ fn negated_result(builder: &mut Builder, output: Place, span: &SourceSpan) -> Op
     read_place(negated, false, span)
 }
 
-/// Select structural comparison for payload enums and exact native carriers; true preserves Rust's own ne.
+/// Select native comparison from the enum declaration, including the bridge to a checked authored body.
+/// The returned flag preserves a native carrier's own `ne`; source enums otherwise negate equality.
 fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp) -> Result<Option<bool>, String> {
     if owner < 0 {
         return Err("invalid Body IR enum comparison owner".into());
@@ -584,6 +585,9 @@ fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp)
     };
     if native_enum_owner(builder, owner) {
         return Ok(if equality { Some(true) } else { None });
+    }
+    if equality && builder.program.enum_equality_bridges.contains(&owner) {
+        return Ok(Some(false));
     }
     if declaration.variants.iter().all(|variant| variant.fields.is_empty()) {
         return Ok(None);
@@ -607,7 +611,7 @@ fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp)
     Ok(None)
 }
 
-/// Borrow payload enums and native carriers for the structural comparison selected by their checked derives.
+/// Borrow enums and native carriers for their checked derive or retained authored comparison bridge.
 fn native_enum_comparison(
     builder: &mut Builder,
     operator: BinOp,

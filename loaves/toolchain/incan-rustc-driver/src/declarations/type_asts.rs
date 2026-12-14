@@ -4,6 +4,7 @@ use super::{
     Carrier, ListLeaf, PlanType, RuntimeCarrier, Span, ThinVec, ast, hashed_type, ident, list_leaf_type, numeric_ty,
     range_field_types, thin_vec, tuple_element_type, type_token_ty, zip_signature_ty,
 };
+use rustc_span::Symbol;
 
 /// Physical `std::iter::Iterator` trait that owns the `Item` projection for uninhabited values.
 const RUST_STD_ITER_ITERATOR_SYMBOL: &str = "Iterator";
@@ -210,6 +211,11 @@ pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind
         PlanType::String => ast::TyKind::Path(None, standard_path(&["string", "String"], span)),
         PlanType::NativeStr => ast::TyKind::Path(None, ast::Path::from_ident(ident("str", span))),
         PlanType::StrRef => reference_ast(ty(&PlanType::NativeStr, span), false),
+        PlanType::NativeArray(elements, length) => native_array_ast(elements, *length, span),
+        PlanType::NativeArrayRef(elements, length) | PlanType::NativeArrayMutRef(elements, length) => reference_ast(
+            ty(&PlanType::NativeArray(elements.clone(), *length), span),
+            matches!(kind, PlanType::NativeArrayMutRef(..)),
+        ),
         PlanType::NativeSlice(elements) => elements
             .first()
             .map_or(ast::TyKind::Infer, |element| ast::TyKind::Slice(ty(element, span))),
@@ -289,6 +295,30 @@ pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind
         PlanType::CheckedInt => ast::TyKind::Tup(thin_vec![ty(&PlanType::Int, span), ty(&PlanType::Bool, span)]),
         other => primitive_or_nominal_ty(other, span),
     }
+}
+
+/// Declare the same element and constant length as the native MIR array. Plan validation admits one element
+/// and a nonnegative length before either side constructs its type.
+fn native_array_ast(elements: &[PlanType], length: i64, span: Span) -> ast::TyKind {
+    let [element] = elements else {
+        return ast::TyKind::Infer;
+    };
+    let length = crate::ast_build::expression(
+        ast::ExprKind::Lit(ast::token::Lit::new(
+            ast::token::LitKind::Integer,
+            Symbol::intern(&length.to_string()),
+            None,
+        )),
+        span,
+    );
+    ast::TyKind::Array(
+        ty(element, span),
+        ast::AnonConst {
+            id: ast::DUMMY_NODE_ID,
+            value: length,
+            mgca_disambiguation: ast::MgcaDisambiguation::Direct,
+        },
+    )
 }
 
 /// Use Rust's direct `!` spelling in function and function-pointer returns, where it is stable.

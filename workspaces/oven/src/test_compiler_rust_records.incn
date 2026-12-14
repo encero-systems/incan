@@ -1,0 +1,227 @@
+"""Records invalidation follows the Rust items a checked Incan owner reads."""
+
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from std.testing import fixture
+from compiler_rust_records import own_rust_slot
+from features import FeatureRequest
+from files import make_directory, parse_json, read, write
+from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
+from rust_library_item_paths import linked_record_path
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from toolchain_types import NativeCrate
+from unit_rust import describe_native, toolchain_for
+
+
+pub def test_a_program_description_selects_shipped_rust_imports_from_sibling_modules() -> Result[None, str]:
+    """Describe a script that reaches shipped Rust support through an Incan module and reuse its selected records."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    source = root.joinpath("src")
+    make_directory(source)?
+    write(
+        root.joinpath("loaf.toml"),
+        '[project]\nname = "described_f32"\nversion = "0.1.0"\n[project.scripts]\nmain = "src/main.incn"\n',
+    )?
+    entry = source.joinpath("main.incn")
+    write(entry, "from reading import narrow\n\ndef main() -> None:\n    println(narrow())\n")?
+    write(
+        source.joinpath("reading.incn"),
+        "from rust::incan_std_primitives::num import require_finite_f32\n\n"
+        + "pub def narrow() -> f32:\n    return require_finite_f32(17.25f32)\n",
+    )?
+    first = describe_native(entry, "release", FeatureRequest())?
+    assert first.rust_crates == []
+    assert first.graph_rust_cache != "", "the descriptor has no selected Rust facts"
+    slots = read(Path(first.graph_rust_slots))?
+    assert "incan_std_primitives::num::require_finite_f32" in slots, slots
+    repeated = describe_native(entry, "release", FeatureRequest())?
+    assert repeated.graph_rust_cache == first.graph_rust_cache
+    assert repeated.graph_rust_slots == first.graph_rust_slots
+    return Ok(None)
+
+
+pub def test_a_standalone_program_description_binds_installed_rust_support() -> Result[None, str]:
+    """Describe a source outside a Loaf that imports a shipped crate without a version."""
+    scratch = scratch_directory()?
+    entry = scratch.path().joinpath("main.incn")
+    write(
+        entry,
+        "from rust::incan_std_primitives::num import require_finite_f32\n\n"
+        + "def main() -> None:\n    println(require_finite_f32(17.25f32))\n",
+    )?
+    described = describe_native(entry, "release", FeatureRequest())?
+    toolchain = toolchain_for(described)?
+    name = "incan_std_primitives"
+    installed = [native.path for native in toolchain.externs if native.name == name]
+    bound = [native.path for native in described.externs if native.name == name]
+    assert len(installed) == 1
+    assert bound == installed
+    assert described.rust_crates == []
+    assert described.graph_rust_slots != ""
+    slots = read(Path(described.graph_rust_slots))?
+    assert "incan_std_primitives::num::require_finite_f32" in slots, slots
+    return Ok(None)
+
+
+pub def test_rust_edits_reach_only_the_owners_that_read_the_items() -> Result[None, str]:
+    """Build fresh hybrid source and measure three Rust edits and one Incan body edit through the engine report."""
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("item-readers")
+    store = scratch.path().joinpath("bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    source = hybrid_source(project)?
+    native = project.joinpath("rust/src/lib.rs")
+    borrowed = "pub fn selected(text: &str) -> i64 { text.len() as i64 + 270 }\n"
+    other = "pub fn independent() -> i64 { 97 }\n"
+    write(native, borrowed + other)?
+    _ = lowering_example_run(binary, source, store, "273\n97")?
+    edited = borrowed.replace("+ 270", "+ 279")
+    write(native, edited + other)?
+    body = lowering_example_run(binary, source, store, "282\n97")?
+    assert proof_count(body, "body_evaluations")? == 0, f"{body:?}"
+    assert proof_count(body, "body_ir_evaluations")? == 0, f"{body:?}"
+    assert proof_count(body, "rust_unit_builds")? == 1, f"{body:?}"
+    assert proof_count(body, "native_bakes")? == 1, f"{body:?}"
+    changed = edited.replace("-> i64", "-> i32").replace("as i64", "as i32")
+    write(native, changed + other)?
+    signature = lowering_example_run(binary, source, store, "282\n97")?
+    assert proof_count(signature, "body_evaluations")? == 1, f"{signature:?}"
+    write(native, changed.replace("&str", "String") + other)?
+    borrow_shape = lowering_example_run(binary, source, store, "282\n97")?
+    assert proof_count(borrow_shape, "body_evaluations")? == 1, f"{borrow_shape:?}"
+    write(source, project_source().replace("println(independent())", "println(independent() + 11)"))?
+    incan_edit = lowering_example_run(binary, source, store, "282\n108")?
+    assert proof_count(incan_edit, "rust_unit_builds")? == 0, f"{incan_edit:?}"
+    return stop_example_engine(binary, store)
+
+
+pub def test_only_the_winning_own_rust_definition_authorizes_facet_reuse() -> Result[None, str]:
+    """Verify Oven's origin decision for an own definition, a foreign alias, and a winning indexed re-export."""
+    own = slot("provider_native", "")
+    alias = slot("other_native", "provider_native::native_len")
+    indexed = slot("indexed_native", "provider_native::native_len")
+    assert own_rust_slot(own, "provider_native")
+    assert not own_rust_slot(alias, "provider_native")
+    assert not own_rust_slot(indexed, "provider_native")
+    assert not own_rust_slot(slot("provider_native", "provider_native::native_len"), "provider_native")
+    assert not own_rust_slot(parse_json('{"path":"provider_native::native_len"}')?, "provider_native")
+    return Ok(None)
+
+
+pub def test_library_activation_reuses_own_rust_facts_until_the_definition_changes() -> Result[None, str]:
+    """Prove warm provider reuse and rechecking after an equal-signature foreign re-export."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = activate_rust_provider(binary, root, store)
+    if store.is_dir():
+        stopped = stop_example_engine(binary, store)
+        if result.is_ok():
+            return stopped
+    return result
+
+
+def activate_rust_provider(binary: str, root: Path, store: Path) -> Result[None, str]:
+    """Exercise one warm build, one native-only edit and one change of defining crate."""
+    app, native = rust_provider_example(root)?
+    own = "#[inline(never)]\npub fn native_len(text: &str) -> i64 { text.len() as i64 + 307 }\n"
+    write(native, own)?
+    _ = lowering_example_run(binary, app, store, "310")?
+    warm = lowering_example_run(binary, app, store, "310")?
+    assert proof_count(warm, "body_evaluations")? == 0, f"{warm:?}"
+    assert proof_count(warm, "rust_unit_builds")? == 0, f"{warm:?}"
+    write(native, own.replace("+ 307", "+ 311"))?
+    body = lowering_example_run(binary, app, store, "314")?
+    assert proof_count(body, "body_evaluations")? == 0, f"{body:?}"
+    assert proof_count(body, "rust_unit_builds")? == 1, f"{body:?}"
+    write(native, "pub use foreign_provider::native_len;\n")?
+    origin = lowering_example_run(binary, app, store, "823")?
+    assert proof_count(origin, "body_evaluations")? >= 1, f"{origin:?}"
+    assert proof_count(origin, "rust_unit_builds")? == 1, f"{origin:?}"
+    return Ok(None)
+
+
+def rust_provider_example(root: Path) -> Result[tuple[Path, Path], str]:
+    """Write a consumer, its hybrid provider and an independent Rust crate with the same checked signature."""
+    app = root.joinpath("app")
+    provider = root.joinpath("provider")
+    foreign = root.joinpath("foreign_provider")
+    for path in [app.joinpath("src"), provider.joinpath("src"), provider.joinpath("rust/src"), foreign.joinpath("src")]:
+        make_directory(path)?
+    write(root.joinpath("loaf.toml"), '[workspace]\nmembers = ["app", "provider", "foreign_provider"]\n')?
+    write(
+        app.joinpath("loaf.toml"),
+        '[project]\nname = "provider_app"\nversion = "0.1.0"\n[project.scripts]\nmain = "src/main.incn"\n'
+        + '[dependencies]\nprovider = { path = "../provider" }\n',
+    )?
+    write(
+        provider.joinpath("loaf.toml"),
+        '[project]\nname = "provider"\nversion = "0.1.0"\n'
+        + '[dependencies]\nforeign_provider = { loaf = "foreign_provider", path = "../foreign_provider" }\n'
+        + '[rust]\nname = "provider_native"\ntype = "lib"\nbuild-script = false\n[rust.source]\nroot = "rust"\n',
+    )?
+    write(
+        foreign.joinpath("loaf.toml"),
+        '[project]\nname = "foreign_provider"\nversion = "0.1.0"\n[rust]\ntype = "lib"\nbuild-script = false\n',
+    )?
+    write(
+        foreign.joinpath("src/lib.rs"),
+        "#[inline(never)]\npub fn native_len(text: &str) -> i64 { 820 + text.len() as i64 }\n",
+    )?
+    write(
+        provider.joinpath("src/lib.incn"),
+        'from rust::provider_native import native_len\n\npub def value() -> int:\n    return native_len("ink")\n',
+    )?
+    main = app.joinpath("src/main.incn")
+    write(main, "from pub::provider import value\n\ndef main() -> None:\n    println(value())\n")?
+    return Ok((main, provider.joinpath("rust/src/lib.rs")))
+
+
+def slot(defining: str, alias: str) -> JsonValue:
+    """Keep the requested path and signature constant while choosing a different defining crate."""
+    return JsonValue.object(
+        {"path": JsonValue.string("provider_native::native_len"),
+         "identity": JsonValue.string(f"{defining}::native_len|fn(&str)"),
+         "defining_library": JsonValue.string(defining), "alias": JsonValue.string(alias)},
+    )
+
+
+def hybrid_source(root: Path) -> Result[Path, str]:
+    """Create one hybrid program with two independent native readers in the same Incan module."""
+    make_directory(root.joinpath("src"))?
+    make_directory(root.joinpath("rust/src"))?
+    manifest = "[project]\nname = 'item_readers'\nversion = '0.1.0'\n"
+    scripts = "[project.scripts]\nmain = 'src/main.incn'\n"
+    facet = "[rust]\nname = 'item_readers_native'\ntype = 'lib'\nbuild-script = false\n[rust.source]\nroot = 'rust'\n"
+    write(root.joinpath("loaf.toml"), manifest + scripts + facet)?
+    source = root.joinpath("src/main.incn")
+    write(source, project_source())?
+    return Ok(source)
+
+
+def project_source() -> str:
+    """Only the first callable reads the native item whose signature the fixture changes."""
+    imports = "from rust::item_readers_native import selected, independent\n\n"
+    first = "def first() -> None:\n    println(selected(\"ink\"))\n\n"
+    second = "def second() -> None:\n    println(independent())\n\n"
+    return imports + first + second + "def main() -> None:\n    first()\n    second()\n"
+
+
+@fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting the private scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()
+
+
+pub def test_a_renamed_native_binding_uses_its_producers_record_path() -> None:
+    """A consumer alias does not rename the declaration set published with the compiled library."""
+    directory = Path("published")
+    expected = directory.joinpath("producer.incngraph.rustabi")
+    for archive in ["libproducer.rlib", "libproducer-123.rlib", "libproducer-123.dylib"]:
+        binding = NativeCrate(name="renamed", path=directory.joinpath(archive).0)
+        assert linked_record_path(binding).0 == expected.0

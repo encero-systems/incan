@@ -235,6 +235,11 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             }
             Ok(1)
         }
+        "return-value" => match (selector, values) {
+            ("name", [name]) if node && !name.is_empty() => Ok(1),
+            ("expression", [present]) if node && present == "true" => Ok(1),
+            _ => Err(Malformed),
+        },
         "parameter" => type_end(values, 0, 0),
         "identifier" if selector == "namespace" => match values {
             [kind] if node && matches!(kind.as_str(), "module" | "rust-import") => Ok(1),
@@ -265,6 +270,19 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             "argument-type" | "result-type" if node => type_end(values, 0, 0),
             "empty" if !node && values == ["true"] => Ok(1),
             _ => unsupported("native-call"),
+        },
+        "native-read" if !node && !selector.is_empty() => match values {
+            [outcome] if matches!(outcome.as_str(), "absent" | "projection") => Ok(1),
+            [outcome, kind, identity, _]
+                if outcome == "declaration"
+                    && crate::library_declaration_rows::LIBRARY_DECLARATION_KINDS
+                        .iter()
+                        .any(|known| known.name() == kind)
+                    && !identity.is_empty() =>
+            {
+                Ok(4)
+            }
+            _ => Err(Malformed),
         },
         "native-value" => {
             if !node || selector != "type" || values.len() < 2 || values[0].is_empty() {

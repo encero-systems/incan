@@ -1,6 +1,7 @@
 //! The small admission record beside one checked namespace frame (DD-0015 §9): what checking and lowering admit an
 //! unchanged namespace by, without reading its interface or Body IR.
 
+use crate::checker_record_models::GraphNamespaceView;
 use crate::checker_record_models::SettledCallRead;
 use crate::checker_records::decode_owned_namespace_view;
 use crate::crumb_rows::{ModelField, decode_rows, model_description, required_value};
@@ -168,6 +169,18 @@ pub fn decode_namespace_header_with_warnings(encoded: &[u8]) -> Result<(Namespac
 /// record (known call reads and a compiler identity proof) has a header; an older one is admitted from its frame.
 pub fn namespace_header_of(record: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let view = decode_owned_namespace_view(record).map_err(|fault| format!("{fault:?}"))?;
+    header_from_view(view)
+}
+
+/// Publish the positioned interface alongside its admission header, projecting both from one compiler output.
+pub fn namespace_admission_records(record: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+    let view = decode_owned_namespace_view(record).map_err(|fault| format!("{fault:?}"))?;
+    let interface = view.interface.clone();
+    header_from_view(view).map(|header| header.map(|header| (header, interface.0.as_bytes().to_vec())))
+}
+
+/// Project the header without materializing either payload of the producer envelope.
+fn header_from_view(view: GraphNamespaceView) -> Result<Option<Vec<u8>>, String> {
     if !view.call_reads_known || view.identity_proof.is_empty() {
         return Ok(None);
     }

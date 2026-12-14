@@ -13,7 +13,7 @@ def mergesort(arr: List[int]) -> List[int]:
     #
     # This is closer to how you'd implement a fast mergesort in Rust/C: a single scratch buffer is allocated once and
     # reused throughout the recursion.
-    mut out = arr
+    mut out = arr.clone()
 
     # Allocate scratch once (same length as `out`) and reuse it for all merges.
     mut temp: List[int] = []
@@ -41,9 +41,9 @@ def merge_range(mut arr: List[int], mut temp: List[int], lo: int, mid: int, hi: 
     """Merge two sorted halves through scratch, keeping equal items in order."""
     # Merge arr[lo:mid) and arr[mid:hi) into temp[lo:hi), then copy back.
     # (So `arr` is what ends up sorted.)
-    mut i = lo
-    mut j = mid
-    mut k = lo
+    mut i = lo.clone()
+    mut j = mid.clone()
+    mut k = lo.clone()
 
     while i < mid and j < hi:
         if arr[i] <= arr[j]:
@@ -70,7 +70,7 @@ def merge_range(mut arr: List[int], mut temp: List[int], lo: int, mid: int, hi: 
 def generate_random_array(size: int, seed: int) -> List[int]:
     """Generate reproducible sort input from a fixed size and seed."""
     mut arr: List[int] = []
-    mut state = seed
+    mut state = seed.clone()
     for _ in range(size):
         state = (state * 1103515245 + 12345) % 2147483648
         arr.append(state % 1000000)

@@ -1,0 +1,28 @@
+# behavior: Path equality and hash keys use the path text as written (#4157)
+# expect-stdout:
+#   true
+#   true
+#   true
+#   true
+#   true
+#   1
+
+from std.fs import Path
+
+def same[T with Eq](left: T, right: T) -> bool:
+    """Compare two values using their equality bound."""
+    return left == right
+
+def main() -> None:
+    """Compare paths as written and use them as hashed keys."""
+    println(Path(".") == Path("."))
+    println(Path(".") in [Path(".")])
+    println(Path("a") != Path("b"))
+    println(Path("a") not in [Path("b")])
+    mut seen: set[Path] = set()
+    seen.add(Path("a"))
+    println(Path("a") in seen)
+    held: dict[Path, int] = {Path("a"): 1}
+    println(held[Path("a")])
+    assert Path("./a") != Path("a")
+    assert same(Path("a"), Path("a"))

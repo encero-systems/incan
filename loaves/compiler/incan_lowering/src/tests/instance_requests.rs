@@ -1,14 +1,26 @@
 //! Generic instance requests a keyed product carries restore the exact overload they were made for.
 
-use incan_mir_plan_native::{decode_instance_request, encode_instance_request};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use incan_mir_plan_native::{
+    NominalKind, NominalReference, decode_instance_request, describe_nominals, encode_instance_request,
+};
 use incan_semantics_core::body_ir::{BodyIrModule, CallableParam, CallableParamDefault, LocalId};
 use incan_semantics_core::{
-    CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanCallableParamKind, IncanInputAccess,
-    SemanticSourceTargetKind,
+    CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType,
+    IncanType, SemanticSourceTargetKind, SymbolOrigin,
 };
+use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
 
 use super::bodies::empty_body;
-use crate::instance_products::{request_identity, restore_requests};
+use super::model_types::nominal;
+use crate::instance_products::{InstanceProducts, InstanceSource, instance_key, request_identity, restore_requests};
+use crate::native_type_identity::constructor_index;
+use crate::nominal_instances::retain_frame_nominals;
+use crate::nominal_records::{PlanDependencySource, product_nominal_table, sync_product_models, unit_product_nominals};
+use crate::program_context::{retain_nominal_tables, synthetic_program_context};
+use crate::symbols::model_symbol;
 use crate::type_parameters::Instance;
 
 fn function_identity(name: &str, start: usize, end: usize) -> CanonicalSymbolId {
@@ -27,6 +39,103 @@ fn instance(body: incan_semantics_core::body_ir::Body) -> Instance {
         owned_callable_slots: Vec::new(),
         original_callable: false,
     }
+}
+
+/// A TOML decoder product can name a document slot that only its closed instance adds to the unit.
+#[test]
+fn governed_instance_products_include_late_nominal_layouts() -> Result<(), String> {
+    let mut identity = CanonicalSymbolId::module_declaration(
+        vec!["toml".into()],
+        "_Decoded",
+        SemanticSourceTargetKind::Model,
+        HirSourceSpan::new(0, 10),
+    );
+    identity.origin = SymbolOrigin::Package {
+        library: "incan_stdlib_data".into(),
+        module_path: vec!["toml".into()],
+    };
+    let mut template = nominal(identity, "_Decoded", &[]);
+    template.type_parameters.push("T".into());
+    template.type_parameter_count = 1;
+    template.name = template.template_carrier_name();
+    let concrete = IncanType::Generic {
+        base: template.name.clone(),
+        args: vec![IncanType::Primitive(IncanPrimitiveType::Str)],
+    };
+    let mut templates = BodyIrModule::declarations_only("pub::incan_stdlib_data::toml".into());
+    templates.nominal_declarations.push(template);
+    let template_index = constructor_index(&templates.nominal_declarations);
+    let mut context = BodyIrModule::declarations_only("app".into());
+    let mut program = synthetic_program_context(&context, Arc::default());
+    let mut products = product_nominal_table(&mut program, &[], Some("products"));
+    let mut decode = empty_body("_decode_at");
+    decode.return_type = concrete;
+    let added = retain_frame_nominals(&template_index, &context, &templates, &decode, &mut Vec::new())?;
+    assert_eq!(added.len(), 1);
+    let reference = NominalReference {
+        kind: NominalKind::Model,
+        index: 0,
+        name: model_symbol(&added[0].name),
+    };
+    context.nominal_declarations.extend(added);
+    retain_nominal_tables(&mut program, &context)?;
+    sync_product_models(&mut program, &mut products)?;
+    let independently_described = unit_product_nominals(&mut program, &[]);
+    let references = [reference];
+    assert_eq!(
+        describe_nominals(&references, &products)?,
+        describe_nominals(&references, &independently_described)?,
+    );
+    Ok(())
+}
+
+/// A checked dependency has a selected manifest and no Rust declaration lookups.
+#[derive(Debug)]
+struct Provider;
+
+impl PlanDependencySource for Provider {
+    /// There is no native item in this unit.
+    fn definition(&self, _path: &str) -> Option<(String, LibraryDeclarationKey)> {
+        None
+    }
+
+    /// Only the selected package supplies a checked template generation.
+    fn package_generation(&self, library: &str) -> Option<Arc<str>> {
+        (library == "provider").then(|| Arc::from("provider@1#current"))
+    }
+}
+
+/// The consumer need not check a body again when its exact governed provider supplies the instance witness.
+#[test]
+fn governed_generic_instances_use_the_selected_provider_witness() -> Result<(), String> {
+    let mut template = empty_body("pick");
+    let mut canonical = function_identity("pick", 0, 10);
+    canonical.origin = SymbolOrigin::Package {
+        library: "provider".into(),
+        module_path: vec!["lib".into()],
+    };
+    template.canonical = Some(canonical);
+    template.type_parameters.push("T".into());
+    let request = instance(template);
+    let mut module = BodyIrModule::declarations_only("app".into());
+    module.bodies.push(request.body.clone());
+    let mut program = synthetic_program_context(&module, Arc::default());
+    let products = InstanceProducts {
+        directory: "products".into(),
+        generation: Some("compiler".into()),
+        admitted: BTreeMap::new(),
+        report: Some("report".into()),
+        overflow_checks: false,
+        linked: BTreeSet::new(),
+    };
+    let source = InstanceSource {
+        source: "",
+        file: "provider/lib.incn",
+    };
+    assert!(instance_key(&products, &module, &program, &request, &source)?.is_err());
+    Arc::make_mut(&mut program.recorded).select_dependencies(Arc::new(Provider));
+    assert!(instance_key(&products, &module, &program, &request, &source)?.is_ok());
+    Ok(())
 }
 
 /// Reordering overloads preserves signed requests. An old unsigned request requires a unique match.
@@ -89,5 +198,68 @@ fn generic_instance_requests_select_the_exact_overload() -> Result<(), String> {
         restore_requests(&[long], &module, None).is_none(),
         "two current bodies had the same signed identity"
     );
+    verify_frozen_member()
+}
+
+/// A checked dependency retains a method closed over its own parameters or over its receiver's parameters.
+fn verify_frozen_member() -> Result<(), String> {
+    use std::sync::Arc;
+
+    use incan_semantics_core::body_ir::{LocalDecl, LocalOrigin, ScopeId, TraitTypeArgument};
+    use incan_semantics_core::{IncanPrimitiveType, IncanType, SymbolOrigin};
+
+    use crate::body_index::body_index;
+    use crate::instance_products::encode_requests;
+    use crate::program_context::synthetic_program_context;
+    use crate::type_parameters::{enqueue_instances, instance_queue};
+
+    let mut nominal = function_identity("Table", 0, 40);
+    nominal.origin = SymbolOrigin::Package {
+        library: "provider".into(),
+        module_path: vec!["lib".into()],
+    };
+    let mut member = empty_body("get");
+    member.canonical = Some(nominal.generated_member("get", SemanticSourceTargetKind::Method));
+    member.type_parameters = vec!["T".into()];
+    member.locals.push(LocalDecl {
+        id: LocalId(0),
+        name: Some("self".into()),
+        identity: None,
+        ty: incan_semantics_core::IncanType::Named("Table".into()),
+        origin: LocalOrigin::Receiver { mutable: false },
+        scope: ScopeId(0),
+        span: member.span,
+    });
+    let mut module = BodyIrModule::declarations_only("consumer".into());
+    module.bodies.push(member.clone());
+    let mut program = synthetic_program_context(&module, Arc::default());
+    program.body_indices = body_index(&module);
+    let request = instance(member);
+    let encoded = encode_requests(std::slice::from_ref(&request), &module, &program)?;
+    assert_eq!(restore_requests(&encoded, &module, Some(&program)), Some(vec![request]));
+    module.bodies.push(module.bodies[0].clone());
+    program.body_indices = body_index(&module);
+    assert!(restore_requests(&encoded, &module, Some(&program)).is_none());
+
+    let mut member = module.bodies[0].clone();
+    member.type_parameters.clear();
+    member.nominal_instantiation.push(TraitTypeArgument {
+        parameter: "T".into(),
+        argument: IncanType::Primitive(IncanPrimitiveType::Int),
+    });
+    let mut another = member.clone();
+    another.nominal_instantiation[0].argument = IncanType::Primitive(IncanPrimitiveType::Str);
+    module.bodies = vec![another.clone(), member.clone()];
+    program.body_indices = body_index(&module);
+    let requests = vec![instance(member), instance(another)];
+    let encoded = encode_requests(&requests, &module, &program)?;
+    assert_ne!(encoded[0], encoded[1]);
+    let restored =
+        restore_requests(&encoded, &module, Some(&program)).ok_or("closed receiver requests did not restore")?;
+    assert_eq!(restored, requests);
+    let mut queue = instance_queue();
+    let mut restored = restored;
+    enqueue_instances(&mut queue, &mut restored);
+    assert!(queue.pending.into_iter().eq(requests));
     Ok(())
 }

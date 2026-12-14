@@ -1,16 +1,14 @@
 """
 Where the home's resident processes listen.
 
-A resident is a compiler worker or an engine. Its lock lives in a private directory of the home; its socket lives in the
-user's private endpoint directory, named after a digest of that directory, so a deep home still has a short socket path.
-Which endpoint directory that is depends on its starter's environment, so each resident's socket is also recorded beside
-its home or store, where a stop from any environment finds it. A stale socket (nothing listens) is removed; a socket
+A resident is a compiler worker or an engine. Its lock and socket live in a private directory of the home. A long
+directory path uses a short, user-private prefix keyed by the directory's physical identity. A stale socket
+(nothing listens) is removed; a socket
 that something refuses, or an ordinary file in its place, is left alone.
 """
 
 from rust::std::fs import Permissions, metadata, set_permissions, symlink_metadata
 from rust::std::os::unix::fs import FileTypeExt, MetadataExt, PermissionsExt
-from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.ipc import Connection, dial_live
 from files import discard_file
@@ -23,7 +21,7 @@ const MAX_SOCKET_PATH: int = 100
 const PRIVATE_DIRECTORY: u32 = 448
 # The suffix of a resident's socket file name.
 const SOCKET_SUFFIX: str = ".sock"
-# Where the user's endpoint directory is made when no environment root can keep every endpoint bounded.
+# Where the user's endpoint directory is made when the home cannot keep every endpoint bounded.
 const ENDPOINT_ROOT: str = "/tmp"
 # The digits of a directory's digest that name its sockets in the endpoint directory.
 const DIRECTORY_DIGITS: int = 12
@@ -135,7 +133,7 @@ pub def recorded_socket(record: str) -> Option[str]:
 
 pub def bindable(socket: str) -> Result[None, str]:
     """Refuse a socket path longer than the system can bind, naming it."""
-    if len(socket) > MAX_SOCKET_PATH:
+    if len(socket.encode()) > MAX_SOCKET_PATH:
         return Err(f"the socket path {socket} is longer than the system allows")
     return Ok(None)
 
@@ -145,20 +143,22 @@ pub def socket_prefix(directory: str) -> Result[str, str]:
     The short, depth-independent path prefix of the sockets that belong to the private `directory`.
 
     1. Make `directory` private; the user who owns it owns its sockets.
-    2. Select an absolute environment root only when the longest endpoint still fits, otherwise use `/tmp`.
-    3. Make that user's private endpoint directory: `i-<uid>` under the selected root.
-    4. Name the sockets by the physical identity of `directory`, so aliases share one and different homes never do.
+    2. Resolve its canonical spelling so aliases use the same path and length decision.
+    3. If the longest endpoint cannot fit, use the short private prefix for that directory's physical identity.
     """
     # 1. The directory the sockets belong to is private to its user before anything is named after it.
     prepare_directory(directory)?
-    uid = owner_of(directory)?
-    # 2. and 3. The endpoint directory belongs to the same user and nobody else can enter it.
-    endpoints = f"{endpoint_root(uid)}/i-{uid}"
-    prepare_endpoints(endpoints, uid)?
-    # 4. Device and inode identify the locked directory even when `/var` and `/private/var` spell it differently.
+    # 2. Count the bytes the OS must store in a Unix socket address.
+    resolved = Path(directory).resolve().map_err((error) => f"cannot {error.message()}")?
     physical = metadata(f"{directory}").map_err((error) => f"{directory}: {error}")?
-    identity = fingerprint([str(physical.dev()), str(physical.ino())])?
-    return Ok(f"{endpoints}/{identity[0:DIRECTORY_DIGITS]}-")
+    identity = fingerprint([str(physical.dev()), str(physical.ino())])?[0:DIRECTORY_DIGITS]
+    if len(resolved.0.encode()) + DIRECTORY_DIGITS + 2 + MAX_ENDPOINT_NAME <= MAX_SOCKET_PATH:
+        return Ok(f"{resolved.0}/{identity}-")
+    # 3. Device and inode identify the directory independently of its spelling.
+    uid = owner_of(directory)?
+    endpoints = f"{ENDPOINT_ROOT}/i-{uid}"
+    prepare_endpoints(endpoints, uid)?
+    return Ok(f"{endpoints}/{identity}-")
 
 
 pub def prepare_directory(directory: str) -> Result[None, str]:
@@ -182,24 +182,6 @@ pub def prepare_directory(directory: str) -> Result[None, str]:
             if int(found.permissions().mode()) % 64 != 0:
                 return Err(f"{directory} is accessible to others")
     return Ok(None)
-
-
-def endpoint_root(uid: u32) -> str:
-    """The first absolute environment root whose longest fixed endpoint fits, else the fixed short root."""
-    for configured in [get_or("XDG_RUNTIME_DIR", ""), get_or("TMPDIR", "")]:
-        root = without_trailing_slashes(configured)
-        prefix_length = len(root) + len(f"/i-{uid}/") + DIRECTORY_DIGITS + 1
-        if root.startswith("/") and prefix_length + MAX_ENDPOINT_NAME <= MAX_SOCKET_PATH:
-            return root
-    return ENDPOINT_ROOT
-
-
-def without_trailing_slashes(path: str) -> str:
-    """Remove incidental trailing separators without changing the filesystem location."""
-    mut normalized = path
-    while len(normalized) > 1 and normalized.endswith("/"):
-        normalized = normalized[:-1]
-    return normalized
 
 
 def owner_of(directory: str) -> Result[u32, str]:

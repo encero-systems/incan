@@ -1,0 +1,17 @@
+"""Use the provider's declarations through separate imports."""
+
+from pub::provider.ipc import Listener, AcceptError
+from pub::provider.ipc import listen
+
+
+pub def opened() -> Listener:
+    """Pass the exact listener type to the consumer using a wrapped import."""
+    return listen()
+
+
+pub def describe(listener: Listener) -> str:
+    """Read the exact error variant through the separately imported name."""
+    match listener.poll():
+        Ok(value) => return f"{value}"
+        Err(AcceptError.Closed) => return "closed"
+        Err(AcceptError.Failed(reason)) => return reason

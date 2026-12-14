@@ -1,0 +1,20 @@
+# behavior: A temporary selection can be read before changing the source it borrows (#4200)
+# expect-stdout:
+#   1
+#   2
+
+class Graph:
+    pub value: int
+
+class Selection[R]:
+    pub reader: R
+    pub key: int
+
+def select(reader: Borrowed[Graph]) -> Selection[Borrowed[Graph]] from reader:
+    return Selection[Borrowed[Graph]](reader=reader, key=1)
+
+def main() -> None:
+    mut graph = Graph(value=1)
+    println(select(graph).reader.value)
+    graph.value = 2
+    println(select(graph).reader.value)

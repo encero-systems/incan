@@ -5,9 +5,10 @@ from rust::std::process import Command
 from std.fs import Path
 from std.json import JsonValue, parse
 from protocol_peer import Peer, decode, start
-from files import io_result, json_result, json_text, optional_text, parse_json, read, required, required_text, write
+from files import io_result, items, json_result, json_text, optional_text, parse_json, read, required, required_text, write
 from run import invoke
 from graph_mcp_contract import mcp_graph_answers
+from graph_mixed_contract import selected_record
 
 
 pub def check_lsp(incan: str, project: Path) -> Result[None, str]:
@@ -47,6 +48,107 @@ pub def check_lsp(incan: str, project: Path) -> Result[None, str]:
     if len(matches) != 1:
         return Err("more than one editor view matched the ordinary session")
     return check_profile(incan, project, source_path, matches[0])
+
+
+pub def check_mixed_lsp(incan: str, project: Path) -> Result[None, str]:
+    """Check Rust hover and definition through real LSP requests against the declaration returned by the CLI."""
+    binary = match lsp_binary():
+        Some(value) => value
+        None => return Ok(None)
+    source_path = project.joinpath("src/main.incn")
+    declaration = selected_record(incan, project, "defs", "receipt_value", "declaration", "rust")?
+    span = required(declaration, "span")?
+    rust_source = required_text(span, "file")?
+    line = json_result(required(span, "start_line")?.expect_int())? - 1
+    source = read(source_path)?
+    signature = mixed_checked_definition(incan, project, source_path, source, declaration)?
+    uri = file_uri(source_path)
+    mut peer = start(binary, project, arguments=["--profile", "debug"])?
+    _ = peer.request(
+        1, "initialize",
+        JsonValue.object({"processId": JsonValue.null(), "rootUri": JsonValue.string(file_uri(project)),
+                          "capabilities": JsonValue.object({})}),
+    )?
+    peer.notify("initialized", JsonValue.object({}))?
+    peer.notify(
+        "textDocument/didOpen",
+        JsonValue.object({"textDocument": JsonValue.object({
+            "uri": JsonValue.string(uri), "languageId": JsonValue.string("incan"),
+            "version": JsonValue.int(1), "text": JsonValue.string(source),
+        })}),
+    )?
+    peer.diagnostics(uri, 1)?
+    position = cursor(uri, source, "return receipt_value()", "receipt_value")?
+    definition = peer.request(2, "textDocument/definition", position)
+    hover = peer.request(3, "textDocument/hover", position)
+    _ = peer.request(4, "shutdown", JsonValue.null())?
+    peer.notify("exit", JsonValue.null())?
+    peer.finish()?
+    found = definition?
+    if required_text(found, "uri")? != file_uri(Path(rust_source)):
+        return Err("the editor definition names another Rust source")
+    start = required(required(found, "range")?, "start")?
+    if required(start, "line")?.as_int() != Some(line):
+        return Err("the editor definition and CLI disagree on the Rust declaration's line")
+    rendered = required_text(required(hover?, "contents")?, "value")?
+    identity = "`rust::mixed_receipt_native::receipt_value`"
+    if f"def receipt_value() -> {signature}" not in rendered or identity not in rendered:
+        return Err("the editor hover omitted the selected Rust function signature")
+    return Ok(None)
+
+
+def mixed_checked_definition(
+    incan: str, project: Path, source_path: Path, source: str, declaration: JsonValue,
+) -> Result[str, str]:
+    """Compare the editor service's checked-call identity and definition hit with the CLI's declaration record."""
+    mut peer = start(incan, project, arguments=["check", "--overlay-serve"], framing="jsonl")?
+    answer = mixed_overlay_definition(peer, source_path, source, declaration)
+    closed = peer.finish()
+    signature = answer?
+    closed?
+    return Ok(signature)
+
+
+def mixed_overlay_definition(
+    mut peer: Peer, source_path: Path, source: str, declaration: JsonValue,
+) -> Result[str, str]:
+    """Use the occurrence at the call token for the same definition request the live editor sends."""
+    mut request = {"source": JsonValue.string(source_path.0), "buffer": JsonValue.string(source_path.0),
+                   "version": JsonValue.int(1)}
+    checked = peer.exchange_line(JsonValue.object(request.clone()))?
+    document = required(checked, "document")?
+    if required_text(document, "state")? != "checked":
+        return Err("the Rust call has no checked editor document")
+    token = len(source.split("return receipt_value()")[0].encode("utf-8")) + len("return ")
+    occurrences = items(required(document, "occurrences")?)?
+    identities = [required(value, "identity")? for value in occurrences
+                  if required(required(value, "span")?, "start")?.as_int() == Some(token)]
+    if len(identities) != 1:
+        return Err(f"expected one checked identity at the Rust call, got {len(identities)}")
+    checked_path = required(required(identities[0], "origin")?, "rust_crate")?
+    declared_origin = required(required(declaration, "stable_identity")?, "origin")?
+    if json_text(checked_path)? != json_text(required(declared_origin, "path")?)?:
+        return Err("the checked occurrence names another Rust definition")
+    request["graph"] = JsonValue.object(
+        {"query": JsonValue.string("definition"), "identity": identities[0]},
+    )
+    answer = peer.exchange_line(JsonValue.object(request))?
+    hits = items(required(answer, "hits")?)?
+    if len(hits) != 1:
+        return Err(f"the checked Rust identity returned {len(hits)} editor definitions")
+    for field in ["id", "stable_key", "semantic_digest", "signature"]:
+        if required_text(hits[0], field)? != required_text(declaration, field)?:
+            return Err(f"the editor and CLI selected different Rust declarations for {field}")
+    calls = items(required(document, "rust_calls")?)?
+    if len(calls) != 1 or required_text(calls[0], "path")? != "mixed_receipt_native::receipt_value":
+        return Err("the checked editor call selected another Rust function")
+    signature = required_text(calls[0], "return_type")?
+    # Rust's i64 is projected to the checker's Int type in the editor document.
+    if signature != "Int" or required_text(declaration, "signature")? != "fn() -> i64":
+        return Err("the checked Rust call and CLI declaration disagree on receipt_value's signature")
+    if len(items(required(calls[0], "parameters")?)?) != 0:
+        return Err("the checked editor call added parameters to receipt_value")
+    return Ok(signature)
 
 
 pub def check_untrusted_vocabulary(incan: str, project: Path) -> Result[None, str]:
@@ -242,7 +344,7 @@ def observe_editor(
     check_typed_hover(peer, uri, revised)?
     check_independent_document(peer, project)?
     check_model_command(peer, project)?
-    mut matches = observed[0]
+    mut matches = observed[0].clone()
     for view in observed[1:]:
         matches = [candidate for candidate in matches if candidate in view]
     return Ok(matches)

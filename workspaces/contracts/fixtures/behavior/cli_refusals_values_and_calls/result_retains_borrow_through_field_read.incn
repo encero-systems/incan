@@ -1,0 +1,18 @@
+# behavior: A stored selection retains its borrow through a later field read (#4200)
+# expect-diagnostic: INCAN-T0126
+
+class Graph:
+    pub value: int
+
+class Selection[R]:
+    pub reader: R
+    pub key: int
+
+def select(reader: Borrowed[Graph]) -> Selection[Borrowed[Graph]] from reader:
+    return Selection[Borrowed[Graph]](reader=reader, key=1)
+
+def main() -> None:
+    mut graph = Graph(value=1)
+    selection = select(graph)
+    graph.value = 2
+    println(selection.reader.value)

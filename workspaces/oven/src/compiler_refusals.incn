@@ -7,14 +7,14 @@ missing linked artifacts and inputs that changed while the compiler ran are neve
 
 Each is a fact of the home bakery, baked once under its identity.
 
-A retained stream names the producing project's locations relative to its root, and a replay renders them under the
-requesting project's root, so the same identity replays at any path exactly as a fresh compiler run there prints.
+A retained stream names the entry by its role and the other locations relative to the project root. A replay renders
+those locations in the requesting project's paths.
 """
 
 from rust::std::io import Write, stderr, stdout
-from rust::std::process import Command, Stdio, id
+from rust::std::process import Stdio, id
 from rust::std::string import String as RustString
-from std.environ import get_or
+from request_environment import get_or
 from std.fs import Path
 from std.io import BytesIO
 from std.json import JsonValue
@@ -25,7 +25,7 @@ from driver_command import driver_command
 from compiler_worker import Completion, captured_resident, observe_plan_module_dispatch, show_compiler_warnings
 from files import json_text, open_stream, read_bytes
 from observation import trace
-from core_process import status_code
+from core_process import capture_command, status_code
 from publication import publish_binary
 from toolchain import Toolchain
 from unit import UnitDescription
@@ -33,7 +33,7 @@ from unit_freshness import Key, artifact_available, artifact_files, fingerprint,
 from pub::incan_platform.trace import Operation
 from jec import begin, record, invocation_key
 
-const RECORD_SCHEMA: str = "incan.oven.outcome/2"
+pub const RECORD_SCHEMA: str = "incan.oven.outcome/3"
 # Where each number sits in an outcome record's `code:output:error` header: the exit code and the byte lengths of the
 # two streams that follow it.
 const CODE_FIELD: int = 0
@@ -41,12 +41,13 @@ const OUTPUT_LENGTH_FIELD: int = 1
 const ERROR_LENGTH_FIELD: int = 2
 const REFUSAL_RECEIPT: str = "incan.compiler-refusal/1\n"
 const CHECK_RECEIPT: str = "incan.compiler-check/1\n"
-const CHECK_DOMAIN: str = "incan.oven.check/2"
-const REFUSAL_DOMAIN: str = "incan.oven.refusal/2"
-const WARNING_DOMAIN: str = "incan.oven.checked-warnings/1"
+const CHECK_DOMAIN: str = "incan.oven.check/3"
+const REFUSAL_DOMAIN: str = "incan.oven.refusal/3"
+const WARNING_DOMAIN: str = "incan.oven.checked-warnings/2"
 const OUTCOME: str = "outcome"
 # Stands for the producing project's root in a retained stream; a replay writes the requesting project's root there.
 const PROJECT_ROOT: str = "{incan.oven:project-root}"
+const ENTRY_SOURCE: str = "{incan.oven:entry-source}"
 const MAX_STATUS: int = 255
 
 
@@ -59,6 +60,7 @@ pub def compile_or_replay(
     key: Key,
     reason: str,
     checked_warnings: Option[Path] = None,
+    selected_rust: str = "",
 ) -> Result[i32, str]:
     """
     Preserve compiler outcomes and retain only certified, normally exited refusals of unchanged inputs.
@@ -71,10 +73,10 @@ pub def compile_or_replay(
     3. Publish a certified refusal only if the complete input identity is still unchanged.
     """
     # 1. Replay a complete matching refusal unless a caller requested compiler side effects.
-    refused = refusal_identity(key)?
+    refused = refusal_identity(key, selected_rust)?
     cacheable = key.refusal == "" and ordinary_compilation() and complete_artifacts(unit)?
     if cacheable:
-        if let Some(refusal) = load_outcome(store, refused, unit.project_root)?:
+        if let Some(refusal) = load_outcome(store, refused, unit.project_root, unit.source)?:
             trace(f"unit {unit.package} {unit.kind}: replayed refusal")
             return show(refusal, toolchain.console)
     # 2. The worker and a single process capture the same streams; only the compiler's receipt certifies a refusal.
@@ -86,7 +88,7 @@ pub def compile_or_replay(
     # 3. Publish a certified refusal only if the complete input identity is still unchanged.
     if cacheable and refusal.exited and refusal.code == 1 and certified(certificate, REFUSAL_RECEIPT):
         if still_keyed(unit, toolchain, key):
-            _ = retain_outcome(store, refused, "refusal", outcome_name(unit, ""), refusal, unit.project_root)
+            _ = retain_outcome(store, refused, "refusal", outcome_name(unit, ""), refusal, unit)
     withdraw(certificate)
     if let Some(destination) = checked_warnings:
         if refusal.exited and refusal.code == 0 and companion.is_file():
@@ -102,10 +104,10 @@ pub def warning_identity(key: Key) -> Result[str, str]:
 
 
 pub def replay_checked_warnings(
-    store: Path, identity: str, root: str, console: str, preparation: bytes = b"",
+    store: Path, identity: str, root: str, entry: str, console: str, preparation: bytes = b"",
 ) -> Result[bool, str]:
     """Replay the selected checker's portable warning stream, distinguishing a silent check from missing evidence."""
-    if let Some(found) = load_outcome(store, identity, root)?:
+    if let Some(found) = load_outcome(store, identity, root, entry)?:
         if found.code == 0 and len(found.output) == 0:
             show_compiler_warnings(preparation, console)?
             show_compiler_warnings(found.error, console)?
@@ -129,7 +131,7 @@ pub def retain_checked_warnings(
     warning_bytes = read_bytes(companion)?
     companion.unlink().map_err((error) => f"cannot {error.message()}")?
     outcome = Completion(code=0, exited=true, output=b"", error=warning_bytes)
-    if let Some(relative) = relative_outcome(outcome, unit.project_root):
+    if let Some(relative) = relative_outcome(outcome, unit.project_root, unit.source):
         held = claim(store, identity)?
         return retain_warning_outcome(store, identity, unit, relative, held, defer_publication)
     return Ok(None)
@@ -150,7 +152,9 @@ pub def check_for_warnings(
     mut held: Option[LockGuard] = None
     if ordinary_compilation():
         held = Some(claim(store, identity)?)
-        if len(product_options) == 0 and replay_checked_warnings(store, identity, unit.project_root, toolchain.console)?:
+        if len(product_options) == 0 and replay_checked_warnings(
+            store, identity, unit.project_root, unit.source, toolchain.console,
+        )?:
             return Ok(None)
     # 2. The certificate covers the check's actual stderr. Its success message stays private to the check.
     certificate = fresh_certificate(store, identity)?
@@ -164,7 +168,7 @@ pub def check_for_warnings(
         return Err("cannot certify diagnostics for the selected executable's source")
     mut prepared: Option[PreparedWarnings] = None
     if let Some(warning_claim) = held:
-        if let Some(relative) = relative_outcome(warnings, unit.project_root):
+        if let Some(relative) = relative_outcome(warnings, unit.project_root, unit.source):
             prepared = retain_warning_outcome(store, identity, unit, relative, warning_claim, defer_publication)?
     _ = show(warnings, toolchain.console)?
     return Ok(prepared)
@@ -219,7 +223,7 @@ pub def check_or_replay(
     # 1. A stored report of this identity is shown as the compiler printed it, in this project's paths.
     cacheable = key.refusal == "" and ordinary_compilation() and complete_artifacts(unit)?
     if cacheable:
-        if let Some(report) = load_outcome(store, identity, unit.project_root)?:
+        if let Some(report) = load_outcome(store, identity, unit.project_root, unit.source)?:
             trace(f"{label}: replayed")
             return show(report, toolchain.console)
     # 2. The compiler certifies only a pass or a refusal by source diagnostics.
@@ -229,7 +233,7 @@ pub def check_or_replay(
     # 3. A crash, a signal, an uncertified failure or an edit made meanwhile is checked again next time.
     if cacheable and reported(report) and certified(certificate, CHECK_RECEIPT):
         if still_keyed(unit, toolchain, key):
-            _ = retain_outcome(store, identity, "check", outcome_name(unit, format), report, unit.project_root)
+            _ = retain_outcome(store, identity, "check", outcome_name(unit, format), report, unit)
     withdraw(certificate)
     return show(report, toolchain.console)
 
@@ -294,15 +298,15 @@ def cold_completion(toolchain: Toolchain, arguments: list[str]) -> Result[Comple
     for argument in arguments:
         command.arg(argument)
     clock = begin()
-    result = command.output().map_err((error) => f"cannot run {toolchain.driver}: {error}")?
+    status, output, error = capture_command(command, toolchain.driver)?
     record(Operation.DriverSpawn, invocation_key(arguments), clock)
     observe_plan_module_dispatch(arguments, "cold")
     mut code: i32 = 1
     mut exited = false
-    if let Some(status) = result.status.code():
-        code = status
+    if let Some(exited_code) = status.code():
+        code = exited_code
         exited = true
-    return Ok(Completion(code=code, exited=exited, output=result.stdout, error=result.stderr))
+    return Ok(Completion(code=code, exited=exited, output=output, error=error))
 
 
 def fresh_certificate(store: Path, identity: str, warnings: bool = false) -> Result[Path, str]:
@@ -369,15 +373,14 @@ def retain_outcome(
     kind: str,
     name: str,
     outcome: Completion,
-    root: str,
+    unit: UnitDescription,
 ) -> Result[None, str]:
     """
     Bake a certified outcome as the fact of `identity`, once: a concurrent retention of the same outcome waits.
 
-    The fact names the locations under the project's `root` relative to it; an outcome that cannot be stated that way
-    is not retained, so it is produced again rather than replayed with another project's locations.
+    The fact names the entry by its role and other locations under the project relative to its root.
     """
-    match relative_outcome(outcome, root):
+    match relative_outcome(outcome, unit.project_root, unit.source):
         None => return Ok(None)
         Some(relative) =>
             held = claim(store, identity)?
@@ -400,14 +403,14 @@ def stage_outcome(store: Path, identity: str, relative: Completion) -> Result[Op
     return Ok(None)
 
 
-def relative_outcome(outcome: Completion, root: str) -> Option[Completion]:
-    """The outcome with both streams relative to the project's `root`, or None when either cannot be."""
+def relative_outcome(outcome: Completion, root: str, entry: str) -> Option[Completion]:
+    """The outcome with both streams stated in portable diagnostic locations, if both can be relocated."""
     if not relocatable_root(root):
         return None
-    match relative_stream(outcome.output, root):
+    match relative_stream(outcome.output, root, entry):
         None => return None
         Some(output) =>
-            match relative_stream(outcome.error, root):
+            match relative_stream(outcome.error, root, entry):
                 None => return None
                 Some(error) =>
                     return Some(Completion(code=outcome.code, exited=outcome.exited, output=output, error=error))
@@ -423,7 +426,7 @@ def relocatable_root(root: str) -> bool:
         Err(_) => return false
 
 
-def relative_stream(stream: bytes, root: str) -> Option[bytes]:
+def relative_stream(stream: bytes, root: str, entry: str) -> Option[bytes]:
     """
     A stream with each location under `root` named from the placeholder, or None when that would not replay exactly.
 
@@ -432,39 +435,50 @@ def relative_stream(stream: bytes, root: str) -> Option[bytes]:
     """
     match stream.decode("utf-8", "strict"):
         Ok(text) =>
-            if PROJECT_ROOT in text:
+            if PROJECT_ROOT in text or ENTRY_SOURCE in text:
                 return None
             if root not in text:
                 return Some(stream)
-            relative = text.replace(f"{root}/", f"{PROJECT_ROOT}/")
+            relative = replace_entry_location(text, entry, ENTRY_SOURCE).replace(f"{root}/", f"{PROJECT_ROOT}/")
             if root in relative:
                 return None
             return Some(relative.encode("utf-8"))
         Err(_) =>
             match stream.decode("utf-8", "replace"):
                 Ok(lossy) =>
-                    if PROJECT_ROOT in lossy or root in lossy:
+                    if PROJECT_ROOT in lossy or ENTRY_SOURCE in lossy or root in lossy:
                         return None
                     return Some(stream)
                 Err(_) => return None
 
 
-def rendered(outcome: Completion, root: str) -> Completion:
-    """A retained outcome with its locations under the requesting project's `root`; only the record is read."""
+def replace_entry_location(text: str, previous: str, replacement: str) -> str:
+    """Substitute the entry path in a human diagnostic location or a JSON diagnostic's file field."""
+    if previous == "":
+        return text
+    previous_json = json_text(JsonValue.string(previous)).unwrap_or("")
+    replacement_json = json_text(JsonValue.string(replacement)).unwrap_or("")
+    return text.replace(f"--> {previous}:", f"--> {replacement}:").replace(
+        f'"file":{previous_json}', f'"file":{replacement_json}',
+    ).replace(f'"file": {previous_json}', f'"file": {replacement_json}')
+
+
+def rendered(outcome: Completion, root: str, entry: str) -> Completion:
+    """A retained outcome with its locations in the requesting project; only the record is read."""
     return Completion(
         code=outcome.code,
         exited=outcome.exited,
-        output=rendered_stream(outcome.output, root),
-        error=rendered_stream(outcome.error, root),
+        output=rendered_stream(outcome.output, root, entry),
+        error=rendered_stream(outcome.error, root, entry),
     )
 
 
-def rendered_stream(stream: bytes, root: str) -> bytes:
-    """A retained stream with the placeholder replaced by `root`; a stream without it is shown as stored."""
+def rendered_stream(stream: bytes, root: str, entry: str) -> bytes:
+    """Restore portable locations without decoding diagnostic-free streams again into owned text."""
     match stream.decode("utf-8", "strict"):
         Ok(text) =>
-            if PROJECT_ROOT in text:
-                return text.replace(PROJECT_ROOT, root).encode("utf-8")
+            if PROJECT_ROOT in text or ENTRY_SOURCE in text:
+                return replace_entry_location(text.replace(PROJECT_ROOT, root), ENTRY_SOURCE, entry).encode("utf-8")
         Err(_) => pass
     return stream
 
@@ -476,9 +490,11 @@ pub def outcome_record(store: Path, identity: str) -> Result[Option[Path], str]:
         None => return Ok(None)
 
 
-pub def refusal_identity(key: Key) -> Result[str, str]:
-    """The identity a compilation's certified refusal is retained under: its raw identity, since a refusal shows source."""
-    return fingerprint([REFUSAL_DOMAIN, key.replayed()])
+pub def refusal_identity(key: Key, selected_rust: str = "") -> Result[str, str]:
+    """Identify a refusal by its positioned source and the Rust declaration payload the compiler read."""
+    if selected_rust == "":
+        return fingerprint([REFUSAL_DOMAIN, key.replayed()])
+    return fingerprint([REFUSAL_DOMAIN, key.replayed(), selected_rust])
 
 
 def save_outcome(path: Path, identity: str, outcome: Completion) -> Result[None, str]:
@@ -491,7 +507,7 @@ def save_outcome(path: Path, identity: str, outcome: Completion) -> Result[None,
     return publish_binary(path, content.getvalue())
 
 
-def load_outcome(store: Path, identity: str, root: str) -> Result[Option[Completion], str]:
+def load_outcome(store: Path, identity: str, root: str, entry: str) -> Result[Option[Completion], str]:
     """A retained outcome rendered under the project's `root`; a missing, malformed or damaged record is a miss."""
     match outcome_record(store, identity)?:
         None => return Ok(None)
@@ -501,7 +517,7 @@ def load_outcome(store: Path, identity: str, root: str) -> Result[Option[Complet
                 Ok(found) =>
                     match found:
                         None => return Ok(None)
-                        Some(outcome) => return Ok(Some(rendered(outcome, root)))
+                        Some(outcome) => return Ok(Some(rendered(outcome, root, entry)))
 
 
 def read_outcome(path: Path, identity: str) -> Result[Option[Completion], str]:

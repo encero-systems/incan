@@ -320,6 +320,8 @@ pub(super) fn api_newtype(
         traits: export.traits.clone(),
         trait_adoptions: export.trait_adoptions.iter().map(type_bound).collect(),
         derives: export.derives.clone(),
+        rust_builtin_derives: export.rust_builtin_derives.clone(),
+        derive_list_complete: export.derive_list_complete,
         is_rusttype: export.is_rusttype,
         underlying: type_ref_from_resolved(&export.underlying),
         checked_constructor: export.checked_constructor.clone(),
@@ -370,7 +372,10 @@ pub(super) fn api_const(
         name: export.name.clone(),
         anchor: anchor(module_path, name, span),
         ty: type_ref_from_resolved(&export.ty),
-        value: checker.type_info().const_value(name).map(safe_value_from_const),
+        value: checker
+            .type_info()
+            .evaluated_const_scalar(name)
+            .map(safe_value_from_const),
     }
 }
 

@@ -88,6 +88,23 @@ pub fn retained_receiver_argument_call<E>(
     body: &incan_semantics_core::body_ir::Body,
     mut requires_owner: impl FnMut(&CanonicalSymbolId, usize) -> Result<bool, E>,
 ) -> Result<Option<incan_semantics_core::HirSourceSpan>, E> {
+    let mut result = Ok(None);
+    visit_receiver_argument_calls(body, |target, slot, span| {
+        if matches!(result, Ok(None)) {
+            match requires_owner(target, slot) {
+                Ok(false) => {}
+                found => result = found.map(|_| Some(span)),
+            }
+        }
+    });
+    result
+}
+
+/// Visit exact calls that pass a body's receiver to an explicit argument, in checked statement order.
+pub fn visit_receiver_argument_calls(
+    body: &incan_semantics_core::body_ir::Body,
+    mut visit: impl FnMut(&CanonicalSymbolId, usize, incan_semantics_core::HirSourceSpan),
+) {
     use incan_semantics_core::body_ir::{CallableTarget, Callee, LocalOrigin, Operand, StatementKind};
 
     let Some(receiver) = body
@@ -95,13 +112,9 @@ pub fn retained_receiver_argument_call<E>(
         .first()
         .filter(|local| matches!(local.origin, LocalOrigin::Receiver { .. }))
     else {
-        return Ok(None);
+        return;
     };
-    let mut result = Ok(None);
     super::shared_reads::walk(&body.block.stmts, &mut |statement| {
-        if !matches!(result, Ok(None)) {
-            return;
-        }
         let StatementKind::Call { callee, args, .. } = &statement.kind else {
             return;
         };
@@ -120,14 +133,7 @@ pub fn retained_receiver_argument_call<E>(
             if read.place.local_id() != Some(receiver.id) || !read.place.projection.is_empty() {
                 continue;
             }
-            match requires_owner(target, binding.slot + offset) {
-                Ok(false) => {}
-                found => {
-                    result = found.map(|_| Some(statement.span));
-                    break;
-                }
-            }
+            visit(target, binding.slot + offset, statement.span);
         }
     });
-    result
 }

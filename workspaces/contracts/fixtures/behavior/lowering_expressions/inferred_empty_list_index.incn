@@ -1,0 +1,8 @@
+# behavior: An indexed read takes the type established by appending to an empty list (#4147)
+# expect-stdout:
+#   42
+
+def main() -> None:
+    mut gates = []
+    gates.append(41)
+    println(gates[0] + 1)

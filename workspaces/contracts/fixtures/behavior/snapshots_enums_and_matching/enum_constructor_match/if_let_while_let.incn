@@ -11,7 +11,7 @@ def first(opt: Option[int]) -> int:
 
 def sum_once(opt: Option[int]) -> int:
     mut total = 0
-    mut current = opt
+    mut current = opt.clone()
     while let Some(value) = current:
         total += value
         current = None

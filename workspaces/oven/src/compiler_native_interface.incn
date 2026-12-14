@@ -1,0 +1,127 @@
+"""Select and publish a compiler interface's immutable parts with its successful native unit."""
+
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.primitives.hash import sha256
+from pub::incan_mir_plan import INTERFACE_REPORT, decode_native_interface
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Snapshot, Transaction, get, stage_delete, stage_put
+from compiler_body_values import SelectedBodyPage
+from compiler_plan_reads import PlanReads
+from files import read_bytes
+from unit import UnitDescription
+
+const FAMILY: str = "incan.engine.native-interface/1"
+const INDEX: str = "native-interface.parts"
+const PART: str = ".interface-part"
+
+
+pub model SelectedInterface:
+    """The predecessor's content bindings in the request's pinned graph."""
+
+    pub key: str
+    pub index: bytes = b""
+    pub parts: Dict[str, str] = {}
+
+    @staticmethod
+    pub def select(graph: Snapshot, origin: str, unit: Borrowed[UnitDescription]) -> Result[SelectedInterface, str]:
+        """Keep separate banks for program entries and profiles within the same graph view."""
+        key = f"{FAMILY}\t{origin}\t{unit.source}\t{unit.profile}"
+        index = store_result(get(graph, key + "\tindex"))?.unwrap_or(b"")
+        return Ok(SelectedInterface(key=key, index=index, parts=index_parts(index)?))
+
+    pub def inputs(self, graph: Snapshot, reads: PlanReads) -> Result[list[SelectedBodyPage], str]:
+        """Send the prior index and selected extents, leaving unopened payloads in the store."""
+        if len(self.parts) == 0:
+            return Ok([])
+        parts = sorted([part for part in self.parts.keys()])
+        keys = [self.part_key(part) for part in parts]
+        reads.select_locations(graph, keys)?
+        mut pages = [SelectedBodyPage(key=INDEX, value=self.index)]
+        for part in parts:
+            pages.append(self.part_input(graph, reads, part)?)
+        return Ok(pages)
+
+    pub def publish(self, mut transaction: Transaction, graph: Snapshot, report: Path) -> Result[None, str]:
+        """Commit changed parts and their selection beside the completed unit, retiring removed module slots."""
+        root = report.joinpath(INTERFACE_REPORT)
+        index = report.joinpath(INDEX)
+        # A seed driver can publish the former self-contained interface during toolchain bootstrap.
+        if not root.is_file() or not index.is_file():
+            return Ok(None)
+        encoded = read_bytes(root)?
+        _ = decode_native_interface(encoded)?
+        inventory = read_bytes(index)?
+        parts = index_parts(inventory)?
+        for part in sorted([part for part in parts.keys()]):
+            if self.parts.get(part) == Some(parts[part]):
+                continue
+            value = read_bytes(report.joinpath(part + PART))?
+            if hexlify(sha256.digest(value)) != parts[part]:
+                return Err("native interface part differs from its reported digest")
+            stage_put(transaction, self.part_key(part), value)
+        for part in sorted([part for part in self.parts.keys()]):
+            if part not in parts:
+                stage_delete(transaction, self.part_key(part))
+        if inventory != self.index:
+            stage_put(transaction, self.key + "\tindex", inventory)
+        if store_result(get(graph, self.key))? != Some(encoded):
+            stage_put(transaction, self.key, encoded)
+        return Ok(None)
+
+    def part_key(self, part: str) -> str:
+        """Name a current part slot within the unit's own graph view."""
+        return self.key + "\tpart\t" + part
+
+    def part_input(self, graph: Snapshot, reads: PlanReads, part: str) -> Result[SelectedBodyPage, str]:
+        """Offer disk-backed parts by extent and memory-backed parts by value."""
+        key = self.part_key(part)
+        digest = self.parts[part]
+        name = part + PART
+        if not graph.root.placement.startswith("memory:"):
+            if let Some(location) = reads.location(graph, key)?:
+                if not location.tombstone:
+                    prefix = 8 + len(key.encode("utf-8"))
+                    segment = graph.root.joinpath("segments").joinpath(f"{location.segment}.seg").value
+                    return Ok(SelectedBodyPage(
+                        key=name, value=b"", digest=digest,
+                        segment=segment, offset=location.offset + prefix, length=location.length - prefix,
+                    ))
+        match reads.value(graph, key, "native-interface-part")?:
+            Some(value) => return Ok(SelectedBodyPage(key=name, value=value, digest=digest))
+            None => return Err("native interface index selects a missing part")
+
+
+def index_parts(encoded: bytes) -> Result[Dict[str, str], str]:
+    """Admit canonical part identifiers before using them as store keys and report file names."""
+    if len(encoded) == 0:
+        return Ok({})
+    raw = encoded.decode("utf-8").map_err((error) => str(error))?
+    mut parts: Dict[str, str] = {}
+    for line in raw.strip().split("\n"):
+        bits = line.split("\t")
+        if len(bits) != 2:
+            return Err("invalid native interface part binding")
+        part = bits[0]
+        if part in parts or not part_name(part) or not digest_text(bits[1]):
+            return Err("invalid or duplicate native interface part binding")
+        parts[part] = bits[1]
+    return Ok(parts)
+
+
+def digest_text(value: str) -> bool:
+    """Recognize the canonical lowercase SHA-256 spelling."""
+    return len(value) == 64 and characters_in(value, "0123456789abcdef")
+
+def part_name(value: str) -> bool:
+    """A module digest or a unit table name is safe as a single path component."""
+    if value.startswith("unit-"):
+        return len(value) > 5 and characters_in(value[5:], "abcdefghijklmnopqrstuvwxyz-")
+    return digest_text(value)
+
+def characters_in(value: str, alphabet: str) -> bool:
+    """Check a report path component without building a list of character tests."""
+    for letter in value:
+        if letter not in alphabet:
+            return false
+    return true

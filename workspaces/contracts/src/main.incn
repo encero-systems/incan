@@ -2,7 +2,7 @@
 The contract table runner.
 
     contracts INCAN FIXTURES_ROOT [--scratch DIR] [--isolated] [--no-group-hints] [--serial-families]
-              [--jobs N] [--timeout SECONDS]
+              [--jobs N] [--timeout SECONDS] [--plan-operands PRODUCER]
               [SELECTOR...]
 
 Runs every case of every family under FIXTURES_ROOT with the `incan` at INCAN, or only the cases a selector names
@@ -35,6 +35,7 @@ from timing import report as report_time
 from files import io_result, make_directory
 from workers import Background, Invocation, finish_background, invoke_many, start_background
 from protocols import ProtocolRunner, forwarded_lines, protocol_case, run_protocols
+from plan_comparison import compare_plans
 
 # A timeout of this many digits or fewer fits an integer; a job count of this many digits stays under 10,000.
 const TIMEOUT_DIGITS: int = 18
@@ -53,6 +54,10 @@ pub model Tally:
     pub pending: int
     # Cases another host runs (`# hosts:`); reported, never counted as passed.
     pub skipped: int = 0
+    plan_equal: int = 0
+    plan_different: int = 0
+    plan_excluded: int = 0
+    plan_refused: int = 0
 
     pub def line(self, label: str) -> str:
         """The summary line for `label`."""
@@ -60,6 +65,38 @@ pub model Tally:
         if self.skipped > 0:
             line = line + f", {self.skipped} skipped"
         return line
+
+    pub def observe_plan(mut self, line: str) -> bool:
+        """Count a local or forwarded Plan row and return whether the comparison failed."""
+        fields = line.split("\t")
+        status = match len(fields) >= 3:
+            true => fields[2]
+            false => ""
+        if status == "equal":
+            self.plan_equal += 1
+            return false
+        if status == "not comparable":
+            self.plan_excluded += 1
+            return false
+        if status == "different":
+            self.plan_different += 1
+        else:
+            self.plan_refused += 1
+        return true
+
+    pub def successful(self, refused: int) -> bool:
+        """Require completed case checks and any requested Plan comparisons."""
+        return self.failed + self.plan_different + self.plan_refused + refused == 0
+
+    pub def plan_summary(self) -> Option[str]:
+        """Summarize the requested comparisons, including exclusions and unavailable operands."""
+        compared = self.plan_equal + self.plan_different
+        if compared + self.plan_excluded + self.plan_refused == 0:
+            return None
+        return Some(
+            f"Plan comparisons: {compared} compared, {self.plan_equal} equal, {self.plan_different} different, "
+            + f"{self.plan_excluded} not comparable, {self.plan_refused} refused",
+        )
 
 
 pub enum Verdict:
@@ -92,6 +129,7 @@ model Settings:
     timeout: Option[int] = None
     serial_families: bool = false
     family_worker: bool = false
+    plan_operands: Option[str] = None
 
 
 model Units:
@@ -158,7 +196,7 @@ def main() -> None:
 def usage() -> str:
     """The runner's usage."""
     flags = "[--scratch DIR] [--isolated] [--no-group-hints] [--serial-families] [--jobs N] [--timeout SECONDS]"
-    return f"usage: contracts INCAN FIXTURES_ROOT {flags} [SELECTOR...]"
+    return f"usage: contracts INCAN FIXTURES_ROOT {flags} [--plan-operands PRODUCER] [SELECTOR...]"
 
 
 def parse_settings(arguments: list[str]) -> Result[Settings, str]:
@@ -172,6 +210,11 @@ def parse_settings(arguments: list[str]) -> Result[Settings, str]:
             index += 2
         elif argument == "--jobs":
             settings.jobs = job_count(arguments, index)?
+            index += 2
+        elif argument == "--plan-operands":
+            if index + 1 >= len(arguments):
+                return Err("--plan-operands requires an operand producer executable")
+            settings.plan_operands = Some(io_result(Path(arguments[index + 1]).resolve())?.0)
             index += 2
         elif argument == "--isolated":
             settings.isolated = true
@@ -232,7 +275,7 @@ def digits_only(text: str) -> bool:
 
 def selector_of(argument: str) -> str:
     """A selector without the trailing slashes a directory name carries."""
-    mut selector = argument
+    mut selector = argument.clone()
     while selector.endswith("/"):
         selector = selector[0:len(selector) - 1]
     return selector
@@ -272,7 +315,7 @@ def run_all(settings: Settings, scratch: Path) -> bool:
     report_total(total, units, refused)
     if settings.family_worker:
         println("CONTRACT FAMILY COMPLETE")
-    return total.failed == 0 and refused == 0
+    return total.successful(refused)
 
 
 def start_graph_worker(settings: Settings, scratch: Path) -> Result[Background, str]:
@@ -302,6 +345,7 @@ def run_graph_beside(settings: Settings, scratch: Path, families: list[str], wor
         timeout=settings.timeout,
         serial_families=settings.serial_families,
         family_worker=settings.family_worker,
+        plan_operands=settings.plan_operands,
     )
     set_case_jobs(chain.jobs)
     mut total = Tally(passed=0, failed=0, pending=0)
@@ -312,7 +356,7 @@ def run_graph_beside(settings: Settings, scratch: Path, families: list[str], wor
     refused += forward_family("graph", finish_background(worker), total, units)
     # 3. The same closing lines as a run in turn.
     report_total(total, units, refused)
-    return total.failed == 0 and refused == 0
+    return total.successful(refused)
 
 
 def run_in_turn(settings: Settings, scratch: Path, families: list[str], mut total: Tally, mut units: Units) -> int:
@@ -320,9 +364,9 @@ def run_in_turn(settings: Settings, scratch: Path, families: list[str], mut tota
     mut refused = 0
     for family in families:
         clock = Instant.now()
-        compiled = units.compiled
-        reused = units.reused
-        replayed = units.replayed
+        compiled = units.compiled.clone()
+        reused = units.reused.clone()
+        replayed = units.replayed.clone()
         # 1. A family a selector reaches is discovered, and one that cannot be read is refused and counted.
         match discover_family(settings.root, family):
             Err(reason) =>
@@ -335,10 +379,30 @@ def run_in_turn(settings: Settings, scratch: Path, families: list[str], mut tota
                 protocols = protocol_outcomes(settings, scratch, selected)
                 outcomes = family_outcomes(settings, scratch, family, fixtures, selected, units, protocols)
                 report_family(settings.incan, scratch, family, selected, outcomes, total, units, protocols)
+                if let Some(producer) = settings.plan_operands:
+                    report_plans(producer, scratch.joinpath("plan-comparison"), selected, total)
         mut detail = f" compiled={units.compiled - compiled} reused={units.reused - reused}"
         detail += f" replayed={units.replayed - replayed}"
         report_time(f"family {family}", clock, detail)
     return refused
+
+
+def report_plans(producer: str, scratch: Path, fixtures: list[Fixture], mut total: Tally) -> None:
+    """Report unequal and unavailable operands without changing the original case verdict."""
+    for fixture in fixtures:
+        if not runs_on_this_host(fixture):
+            continue
+        name = fixture.case_name()
+        match compare_plans(producer, scratch, fixture):
+            Err(reason) =>
+                line = f"PLAN\t{name}\trefused\t{reason}"
+                println(line)
+                _ = total.observe_plan(line)
+            Ok(rows) =>
+                for row in rows:
+                    line = f"PLAN\t{name}\t{row}"
+                    println(line)
+                    _ = total.observe_plan(line)
 
 
 def run_family_workers(settings: Settings, scratch: Path, families: list[str]) -> bool:
@@ -378,7 +442,7 @@ def run_family_workers(settings: Settings, scratch: Path, families: list[str]) -
                     if order[index] == family:
                         refused += forward_family(family, results[index], total, units)
             report_total(total, units, refused)
-            return total.failed == 0 and refused == 0
+            return total.successful(refused)
 
 
 def report_total(total: Tally, units: Units, refused: int) -> None:
@@ -388,6 +452,8 @@ def report_total(total: Tally, units: Units, refused: int) -> None:
         println(f"oven: {units.compiled} units compiled, {units.reused} reused, {units.replayed} refusals replayed")
     if refused > 0:
         println(f"{refused} families could not be read")
+    if let Some(summary) = total.plan_summary():
+        println(summary)
 
 
 def family_work_order(settings: Settings, families: list[str]) -> list[str]:
@@ -409,7 +475,7 @@ def worker_runner(settings: Settings) -> Result[ProtocolRunner, str]:
     """This runner as a family or protocol worker starts it: absolute paths and the flags every worker keeps."""
     executable = current_exe().map_err((error) => str(error))?
     root = io_result(settings.root.resolve())?
-    mut incan = settings.incan
+    mut incan = settings.incan.clone()
     if "/" in incan:
         incan = io_result(Path(incan).absolute())?.0
     mut flags: list[str] = []
@@ -419,6 +485,8 @@ def worker_runner(settings: Settings) -> Result[ProtocolRunner, str]:
         flags.append("--no-group-hints")
     if let Some(seconds) = settings.timeout:
         flags.extend(["--timeout", str(seconds)])
+    if let Some(producer) = settings.plan_operands:
+        flags.extend(["--plan-operands", producer])
     # A worker records its own work where the runner does; its case commands run untraced.
     own = [f"INCAN_ENGINE_TRACE={get_or("INCAN_ENGINE_TRACE", "")}"]
     return Ok(ProtocolRunner(program=f"{executable.display()}", incan=incan, root=root.0, flags=flags, environment=own))
@@ -535,6 +603,9 @@ def forward_family(
                     total.pending += 1
                 elif line.startswith("REFUSED "):
                     refused += 1
+                elif line.startswith("PLAN\t"):
+                    if total.observe_plan(line):
+                        failed += 1
                 elif line.startswith("  oven: unit "):
                     units.observe(line)
             mut expected = Some(0)
@@ -550,7 +621,7 @@ def forward_family(
 
 def worker_footer(line: str) -> bool:
     """Suppress only a worker's aggregate footer; indented diagnostic and unit lines remain untouched."""
-    if line == "" or line.startswith("total:") or line.startswith("oven:"):
+    if line == "" or line.startswith("total:") or line.startswith("oven:") or line.startswith("Plan comparisons:"):
         return true
     return not line.startswith(" ") and line.endswith(" families could not be read")
 
@@ -763,7 +834,7 @@ def case_failures(
             Err(reason) => failures.append(reason)
             Ok(found) => failures = found
     elif fixture.family == "graph":
-        match compare_graph(incan, project, header):
+        match compare_graph(incan, project, header, mixed_receipt=fixture.case_name() == "graph/rust/mixed_receipt"):
             Err(reason) => failures.append(reason)
             Ok(found) => failures = found
     else:

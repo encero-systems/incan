@@ -14,20 +14,16 @@ use crate::records::wire_body_records::{
     StoredConstant, StoredFieldStep, StoredFrozenValue, StoredOperand, StoredPlace, StoredProjection, StoredRead,
     StoredRvalue, StoredSpan, StoredStatement, StoredStatementKind, StoredType,
 };
-use crate::types::{PlanType, SourceSpan, source_span};
+use crate::types::{PlanType, SourceSpan};
 
 /// Retain file text and both one-based coordinates without exposing an allocation identity.
 pub(crate) fn store_span(span: &SourceSpan) -> StoredSpan {
-    StoredSpan {
-        file: span.file.as_str().to_owned(),
-        line: span.line,
-        column: span.column,
-    }
+    span.clone()
 }
 
 /// Use the plan owner's shared-file constructor for restored diagnostic locations.
 pub(crate) fn restore_span(span: &StoredSpan) -> SourceSpan {
-    source_span(&span.file, span.line, span.column)
+    span.clone()
 }
 
 /// Retain a complete layout type.

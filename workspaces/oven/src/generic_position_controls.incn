@@ -4,10 +4,10 @@ from std.fs import Path
 from pub::incan_platform.store import Snapshot, get
 from pub::incan_mir_plan import PLAN_MODULE_FAMILY, decode_lowering_event, decode_plan_module
 from pub::internal_models.checker_records import CHECKER_PROFILE
-from pub::internal_models.executable_body_wire import NamespaceAtom, decode_executable_owner_frame
+from pub::internal_models.executable_body_wire import NamespaceAtom, decode_executable_owner_frame, prepare_executable_owner_reader
 from pub::internal_models.records import ReadWitness, RecordKey, encode_record_key
 from compiler_body_keys import EXECUTABLE_BODY_PROFILE, IDENTITY_PROFILE, body_key
-from compiler_executable_metadata import typed_owner_metadata, typed_owner_reader
+from compiler_executable_metadata import typed_owner_metadata
 from compiler_graph_records import OutputSlots, readers_of, reusable_evaluation, reusable_family_records
 from compiler_owner_records import read_body_frame
 from compiler_plan_values import LOWERING_PROFILE
@@ -150,7 +150,7 @@ def checked_fixture_owners(graph: Snapshot, seed: bool) -> Result[Dict[str, Sele
     """Read the exact named owners and require placement evidence on the seed's two unchanged callers."""
     scope = OutputSlots(origin="main", identity_profile=EXECUTABLE_BODY_PROFILE)
     records = reusable_family_records(graph, "body-ir", CHECKER_PROFILE, Some(scope))?
-    reader = typed_owner_reader()?
+    reader = prepare_executable_owner_reader()?
     mut owners: Dict[str, SelectedFact] = {}
     for record in records:
         frame = read_body_frame(record.key, CHECKER_PROFILE, record.value)?

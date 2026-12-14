@@ -1,0 +1,16 @@
+# behavior: An if-let binding of a writable payload writes through to the matched owner
+# expect-stdout:
+#   7
+#   7
+
+model Counter:
+    value: Option[int]
+
+def main() -> None:
+    """Write back through the selected payload and read it again through its owner."""
+    mut counter = Counter(value=Some(6))
+    if let Some(mut value) = counter.value:
+        let original = value
+        value = original + 1
+        println(value)
+    println(counter.value.unwrap_or(0))

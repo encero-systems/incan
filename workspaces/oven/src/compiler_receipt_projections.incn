@@ -7,6 +7,7 @@ from pub::internal_models import decode_read_receipt_view
 from pub::internal_models.records import encode_record_key
 from std.primitives.views import MappedView
 from compiler_graph_rows import Evaluation
+from compiler_plan_reads import PlanReads
 from graph_read_demands import note_graph_demand
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.error_text import store_result
@@ -15,9 +16,14 @@ const MAX_RECEIPT_PROJECTIONS: int = 1024
 const RECEIPT_PROJECTION_BYTES: int = 2097152
 
 
+pub def receipt_record_key(receipt_root: str) -> str:
+    """Address the immutable receipt of one completed evaluation."""
+    return "incan.engine.receipt\t" + receipt_root
+
+
 pub def authenticated_receipt(selected: Snapshot, receipt_root: str) -> Result[MappedView, str]:
     """Borrow one receipt from the exact frame named by the pinned graph."""
-    key = "incan.engine.receipt\t" + receipt_root
+    key = receipt_record_key(receipt_root)
     location = receipt_location(selected, key)?
     return receipt_frame(selected, key, location)
 
@@ -33,7 +39,7 @@ def receipt_frame(selected: Snapshot, key: str, location: Location) -> Result[Ma
     """Authenticate the selected key and digest against the physical frame."""
     note_graph_demand("receipt-frame", selected, key)
     match store_result(read_frame(selected.root, key, location))?:
-        Lookup.Found(mapped) => return Ok(mapped)
+        Lookup.Found(mapped) => return Ok(mapped.view)
         Lookup.Deleted | Lookup.Absent => return Err("selected compiler evaluation is incomplete")
 
 
@@ -90,10 +96,12 @@ pub class ReceiptProjectionCache:
         """Count the physical backing observations made by the current inventory."""
         return self.observations
 
-    pub def certificate(mut self, selected: Snapshot, evaluation: Evaluation) -> Result[str, str]:
+    pub def certificate(mut self, selected: Snapshot, evaluation: Evaluation, frames: PlanReads) -> Result[str, str]:
         """Reuse verified metadata at the pinned frame revision and the current backing generation."""
-        key = "incan.engine.receipt\t" + evaluation.receipt_root
-        location = receipt_location(selected, key)?
+        key = receipt_record_key(evaluation.receipt_root)
+        location = match frames.location(selected, key)?:
+            Some(found) if not found.tombstone => found
+            _ => return Err("selected compiler evaluation is incomplete")
         mut generation: Option[str] = None
         if self.view == (selected.root.value, selected.root.placement, selected.view):
             generation = self.observe_segment(selected, location.segment)
@@ -102,7 +110,9 @@ pub class ReceiptProjectionCache:
                 if prior.matches(location, stamp):
                     validate_receipt_authority(prior.profile, prior.output, evaluation)?
                     return Ok(prior.certificate)
-        mapped = receipt_frame(selected, key, location)?
+        mapped = match frames.frame(selected, key, "receipt-frame", Some(location))?:
+            Some(found) => found
+            None => return Err("selected compiler evaluation is incomplete")
         receipt = decode_read_receipt_view(mapped)?
         output = encode_record_key(receipt.preparation.output)?
         certificate = receipt.preparation.rank_certificate

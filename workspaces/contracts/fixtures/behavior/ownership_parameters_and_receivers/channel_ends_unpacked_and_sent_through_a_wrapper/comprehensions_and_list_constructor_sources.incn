@@ -31,7 +31,7 @@ def bound() -> int:
 def uniform_ranges() -> None:
     """Observe exact scalar fills, empty ranges, independent storage and non-unit fallback iteration."""
     mut flags = [true for item in range(bound())]
-    copy = flags
+    copy = flags.clone()
     println(f"{len(flags)} {flags[-1]} {sum(flags)}")
     flags[1] = false
     println(f"{sum(flags)} {sum(copy)}")

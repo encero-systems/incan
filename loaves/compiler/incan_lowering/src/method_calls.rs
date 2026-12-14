@@ -3,8 +3,7 @@
 use incan_lang::lang::magic_methods::{self, MagicMethodId};
 use incan_lang::lang::surface::iterator_methods::{IteratorMethodId, as_str as iterator_method_name};
 use incan_mir_plan_native::{
-    CalleeKind, Function, Operand, Parameter, Place, PlanType, Projection, RvalueKind, SourceSpan, TerminatorKind,
-    UnaryOp, assign as plan_assign, place as plan_place,
+    CalleeKind, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, UnaryOp, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, Body, BodyIrModule, MethodTarget, Operand as SourceOperand, OwnershipFact,
@@ -20,17 +19,18 @@ use crate::call_arguments::{SlotPolicy, call_parameter_type, has_defaulted_slots
 use crate::callable_calls::{checked_type_arguments, emit_selected_body_call};
 use crate::checked_values::scalar_place;
 use crate::classes::{frame_type, function_name, receiver_mode};
-use crate::closure_lifting::{lifted_frame, synthesize};
-use crate::comparison_methods::{source_equality_value, standard_comparison_slot};
+use crate::comparison_methods::standard_comparison_slot;
 use crate::decls::{library_enum_item, library_item};
 use crate::defaults::{DefaultCall, default_arguments};
 use crate::derived_methods::is_derived_display;
 use crate::element_borrows::{element_method_owner, element_method_receiver};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::explicit_arguments::parameter_accesses;
-use crate::frame::{Builder, dereferenced_place, drop_all_owned, place_type, read_place, temporary, terminate_call};
+use crate::frame::{Builder, dereferenced_place, place_type, read_place, temporary, terminate_call};
 use crate::generic_callables::owned_callable_slots;
-use crate::iterator_methods::standard_protocol as standard_iterator_protocol;
+use crate::iterator_methods::{
+    is_iterator_adapter, retain_adapter_result, standard_protocol as standard_iterator_protocol,
+};
 use crate::layout_types::native_source_type;
 use crate::library_methods::{lower_library_method, lower_standard_slot};
 use crate::list_methods::materialized_receiver;
@@ -438,7 +438,7 @@ pub fn nominal_owner(module: &BodyIrModule, actual: &PlanType) -> Option<PlanTyp
         PlanType::Model(owner, name) | PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => {
             Some(PlanType::Model(*owner, name.clone()))
         }
-        PlanType::Enum(owner, name) | PlanType::EnumRef(owner, name)
+        PlanType::Enum(owner, name) | PlanType::EnumRef(owner, name) | PlanType::EnumMutRef(owner, name)
             if table_position(*owner) < module.enum_declarations.len() =>
         {
             Some(PlanType::Enum(*owner, name.clone()))
@@ -619,7 +619,9 @@ fn receiver_matches(receiver: &PlanType, owner: &PlanType) -> bool {
         (PlanType::Model(owner_index, _), PlanType::ModelRef(index, _) | PlanType::ModelMutRef(index, _)) => {
             index == owner_index
         }
-        (PlanType::Enum(owner_index, _), PlanType::EnumRef(index, _)) => index == owner_index,
+        (PlanType::Enum(owner_index, _), PlanType::EnumRef(index, _) | PlanType::EnumMutRef(index, _)) => {
+            index == owner_index
+        }
         _ => false,
     }
 }
@@ -673,12 +675,16 @@ fn method_receiver(
                 let referent = dereferenced_place(&receiver, PlanType::Enum(*owner, name.clone()), span)?;
                 return Ok((receiver_type, RvalueKind::Borrow(referent)));
             }
+            PlanType::EnumMutRef(owner, name) => {
+                let referent = dereferenced_place(&receiver, PlanType::Enum(*owner, name.clone()), span)?;
+                return Ok((receiver_type, RvalueKind::MutBorrow(referent)));
+            }
             _ => {}
         }
     }
     match &receiver_type {
         PlanType::ModelRef(..) | PlanType::EnumRef(..) => Ok((receiver_type, RvalueKind::Borrow(receiver))),
-        PlanType::ModelMutRef(..) => Ok((receiver_type, RvalueKind::MutBorrow(receiver))),
+        PlanType::ModelMutRef(..) | PlanType::EnumMutRef(..) => Ok((receiver_type, RvalueKind::MutBorrow(receiver))),
         _ => Err("invalid Body IR Method receiver type".into()),
     }
 }
@@ -697,7 +703,7 @@ fn call_method_body(
 ) -> Result<(), String> {
     let typed = instantiated_method_body(module, builder, target, index, arguments, span)?;
     let body = &typed;
-    retain_sdk_factory_result(module, builder, target, body, destination, span)?;
+    retain_method_factory_result(module, builder, target, body, destination, span)?;
     let ordinary = method_ordinary_operands(module, builder, target, arguments, body, span)?;
     let mut operands = vec![read_place(reference, true, span)];
     operands.extend(ordinary);
@@ -708,12 +714,12 @@ fn call_method_body(
         let output = scalar_place(builder, place, span)?;
         return construct_future(module, builder, body, operands, output, span);
     }
-    let callee = CalleeKind::Planned(source_method_symbol(module, builder, target, body, span)?);
+    let callee = CalleeKind::Planned(function_name(module, body));
     emit_selected_body_call(module, builder, body, callee, operands, destination, span)
 }
 
-/// Keep a selected SDK default's concrete result where its checked interface still uses a tuple iterator frame.
-fn retain_sdk_factory_result(
+/// Keep a selected SDK default's concrete adapter result through its abstract Iterator interface.
+fn retain_method_factory_result(
     module: &BodyIrModule,
     builder: &mut Builder,
     target: &MethodTarget,
@@ -721,13 +727,14 @@ fn retain_sdk_factory_result(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if target.loaf_trait.is_none() || body.canonical != target.canonical || !target.has_valid_native_trait_selection() {
+    if body.canonical != target.canonical || !target.has_valid_native_trait_selection() {
         return Ok(());
     }
-    let Some(delegation) = &target.native_trait_delegation else {
-        return Ok(());
-    };
-    if target.canonical.as_ref() != Some(&delegation.canonical) {
+    let selected_sdk = target
+        .native_trait_delegation
+        .as_ref()
+        .filter(|delegation| target.loaf_trait.is_some() && target.canonical.as_ref() == Some(&delegation.canonical));
+    if selected_sdk.is_none() && !is_iterator_adapter(module, target) {
         return Ok(());
     }
     let Some(place) = destination else {
@@ -737,7 +744,10 @@ fn retain_sdk_factory_result(
     if output.projection != Projection::Whole {
         return Ok(());
     }
-    if !matches!(place_type(&builder.locals, &output), PlanType::ZipIterator(..)) {
+    if !matches!(
+        place_type(&builder.locals, &output),
+        PlanType::ZipIterator(..) | PlanType::Generator(..)
+    ) {
         return Ok(());
     }
     let result = native_source_type(
@@ -749,29 +759,25 @@ fn retain_sdk_factory_result(
         &builder.intrinsics,
         "",
     )?;
-    let PlanType::Model(owner, _) = &result else {
-        return Ok(());
-    };
-    if library_item(&module.nominal_declarations[table_position(*owner)]).is_empty() {
-        return Ok(());
+    if let Some(delegation) = selected_sdk {
+        let declared = checked_type_arguments(builder, std::slice::from_ref(&delegation.return_type))?;
+        let Some(declared) = declared.first() else {
+            return Err("the standard library factory result differs from its destination type".into());
+        };
+        let expected = native_source_type(
+            builder.constructors(),
+            builder.nominals(),
+            builder.enums(),
+            &builder.unions,
+            declared,
+            &builder.intrinsics,
+            "",
+        )?;
+        if expected != place_type(&builder.locals, &output) {
+            return Err("the standard library factory result differs from its destination type".into());
+        }
     }
-    let declared = checked_type_arguments(builder, std::slice::from_ref(&delegation.return_type))?;
-    let Some(declared) = declared.first() else {
-        return Err("the standard library factory result differs from its destination type".into());
-    };
-    let expected = native_source_type(
-        builder.constructors(),
-        builder.nominals(),
-        builder.enums(),
-        &builder.unions,
-        declared,
-        &builder.intrinsics,
-        "",
-    )?;
-    if expected != place_type(&builder.locals, &output) {
-        return Err("the standard library factory result differs from its destination type".into());
-    }
-    builder.locals[table_position(output.local)].ty = result;
+    retain_adapter_result(builder, &output, &result);
     Ok(())
 }
 
@@ -791,10 +797,9 @@ pub fn method_ordinary_operands(
         return Ok(Vec::new());
     }
     let mut types = Vec::with_capacity(body.params.len().saturating_sub(1));
-    let owned_equality = source_equality_value(module, target, body);
     for parameter in body.params.iter().skip(1) {
         let declared = call_parameter_type(builder, body, parameter)?;
-        types.push(owned_equality.clone().unwrap_or(declared));
+        types.push(declared);
     }
     if let Some(values) = method_partial_arguments(module, builder, target, arguments, body, &types, span)? {
         return Ok(values);
@@ -997,66 +1002,6 @@ fn iterator_default_pair(
             && protocol.declaration_span.start <= caller.declaration_span.start
             && caller.declaration_span.end <= protocol.declaration_span.end
     })
-}
-
-/// Preserve an explicit equality source member's owned input and drop timing while its native trait slot borrows.
-pub fn source_method_symbol(
-    module: &BodyIrModule,
-    builder: &mut Builder,
-    target: &MethodTarget,
-    body: &Body,
-    span: &SourceSpan,
-) -> Result<String, String> {
-    let symbol = function_name(module, body);
-    let Some(value) = source_equality_value(module, target, body) else {
-        return Ok(symbol);
-    };
-    let reference = match &value {
-        PlanType::Model(owner, name) => PlanType::ModelRef(*owner, name.clone()),
-        PlanType::Enum(owner, name) => PlanType::EnumRef(*owner, name.clone()),
-        _ => return Ok(symbol),
-    };
-    let wrapper_name = format!("{}__owned_equality_{symbol}", builder.name);
-    let inputs = [reference.clone(), value.clone()];
-    let mut wrapper = lifted_frame(builder, &wrapper_name, &inputs, PlanType::Bool, span);
-    wrapper.locals.truncate(3);
-    wrapper.local_offset = 0;
-    wrapper.scoped_locals = Vec::new();
-    wrapper.scope_parents = Vec::new();
-    wrapper.owned = vec![2];
-    let other = temporary(&mut wrapper, reference.clone(), span);
-    wrapper.emit(plan_assign(
-        other.clone(),
-        RvalueKind::Borrow(plan_place(2, span)),
-        span,
-    ));
-    terminate_call(
-        &mut wrapper,
-        CalleeKind::Planned(symbol),
-        vec![
-            read_place(plan_place(1, span), false, span),
-            read_place(other, false, span),
-        ],
-        plan_place(0, span),
-        span,
-    );
-    drop_all_owned(&mut wrapper, span);
-    wrapper.finish(TerminatorKind::Return, span);
-    let parameter = |name: &str, ty: PlanType| Parameter {
-        name: name.into(),
-        ty,
-        span: span.clone(),
-    };
-    let function = Function::new(
-        wrapper_name.clone(),
-        vec![parameter("__incan_self", reference), parameter("other", value)],
-        PlanType::Bool,
-        wrapper.locals,
-        wrapper.blocks,
-        span.clone(),
-    );
-    synthesize(builder, function);
-    Ok(wrapper_name)
 }
 
 /// Prefer retained Incan Iterator identity and collection defaults absent from the native SDK trait.

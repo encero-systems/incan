@@ -1,0 +1,28 @@
+# behavior: Generated calls use public helpers, aliases, facade re-exports, partials and an active keyword (#759).
+# expect-stdout:
+#   40
+#   40
+#   42
+#   43
+#   44
+
+from pub::recipes import marker
+
+
+def main() -> None:
+    """Run generated calls without importing any helper into the caller."""
+    ordinary_value = ordinary:
+        pass
+    alias_value = alternate:
+        pass
+    facade_value = projected:
+        pass
+    keyword_value = stamp:
+        pass
+    partial_value = prepared:
+        pass
+    println(ordinary_value)
+    println(alias_value)
+    println(facade_value)
+    println(keyword_value)
+    println(partial_value)

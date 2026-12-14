@@ -1,0 +1,20 @@
+# behavior: An imported Sized bound refuses a nominal Rust path whose native layout has an unsized tail.
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::marker import Sized as RustSized
+from rust::std::path import Path
+
+
+def needs_sized[T with RustSized](value: Borrowed[T]) -> bool:
+    """Require a statically sized type behind a shared borrow."""
+    return true
+
+
+def refuse(value: Borrowed[Path]) -> bool:
+    """Pass the native type as a borrow without trying to own it."""
+    return needs_sized(value)
+
+
+def main() -> None:
+    """Check the closed imported bound in refuse."""
+    pass

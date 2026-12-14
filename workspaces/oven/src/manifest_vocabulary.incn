@@ -10,7 +10,7 @@ from std.fs import Path
 from std.json import JsonValue
 from graph_queries import nested
 from retained_reading_records import DESUGARER, VOCABULARY
-from retained_readings import retained_reading
+from retained_readings import library_publication_reading
 
 
 pub model ManifestVocabulary:
@@ -26,7 +26,7 @@ pub model ManifestVocabulary:
 
 pub def manifest_vocabulary(manifest: Path) -> Result[ManifestVocabulary, str]:
     """The vocabulary facts of one published manifest, read from the manifest only when its identity changed."""
-    reading = retained_reading(manifest, [DESUGARER, VOCABULARY])?
+    reading = library_publication_reading(manifest)?
     return Ok(
         ManifestVocabulary(
             published=nested(reading.fields, VOCABULARY).expect_int().is_ok(),

@@ -1,13 +1,15 @@
 //! Read, assign, and call methods on sets and dictionaries.
 
 use incan_lang::lang::surface::dict_methods::DictMethodId;
+use incan_lang::lang::surface::methods::CLEAR;
 use incan_lang::lang::surface::set_methods::SetMethodId;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
     Carrier, Constant, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, UnaryOp, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentElement, DictEntry, OwnershipFact, Place as SourcePlace, PlaceElem, PlaceOperand, Rvalue,
+    AggregateKind, ArgumentElement, DictEntry, Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
+    PlaceElem, PlaceOperand, Rvalue,
 };
 
 use crate::builtins::list_call;
@@ -32,8 +34,9 @@ use crate::sequence_builtins::argument_type;
 use crate::statements::is_nominal_type;
 use crate::static_guards::{
     GuardedCollection, GuardedOperation, guarded_collection, guarded_collection_call, guarded_dictionary_receiver,
-    guarded_insert,
+    guarded_dictionary_write, guarded_insert,
 };
+use crate::static_projections;
 use crate::static_storage::persist_static_value;
 
 /// Materialize a checked collection read while preserving caller-owned bindings.
@@ -100,7 +103,7 @@ pub fn cloned_collection(builder: &mut Builder, place: Place, span: &SourceSpan)
     Ok(read_place(output, true, span))
 }
 
-/// Read checked literal operands before the collection module constructs their exact layout.
+/// Read checked literal operands and materialize an owned copy when the checker selected Clone.
 pub fn collection_assignment(
     builder: &mut Builder,
     destination: Place,
@@ -116,7 +119,7 @@ pub fn collection_assignment(
     }
     match value {
         Rvalue::Use(value) => {
-            let argument = value_operand(builder, value, span)?;
+            let argument = assigned_collection_value(builder, &destination, value, span)?;
             transfer_collection(builder, &destination, argument, span)
         }
         Rvalue::Aggregate(kind, elements) => {
@@ -164,6 +167,28 @@ pub fn collection_assignment(
         }
         _ => Err("unsupported Body IR collection assignment rvalue".into()),
     }
+}
+
+/// Read the referent for a checked Clone into an owning slot, preserving reference copies in other contexts.
+fn assigned_collection_value(
+    builder: &mut Builder,
+    destination: &Place,
+    value: &SourceOperand,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    if let SourceOperand::Place(read) = value
+        && read.fact == OwnershipFact::Clone
+        && read.place.projection.is_empty()
+        && read.place.local_id().is_some()
+    {
+        let source = list_base_place(builder, &read.place, span)?;
+        let source_type = place_type(&builder.locals, &source);
+        let destination_type = place_type(&builder.locals, destination);
+        if source_type != destination_type && collection_owned(&source_type) == destination_type {
+            return collection_place_value(builder, source, read.fact, span);
+        }
+    }
+    value_operand(builder, value, span)
 }
 
 /// Lower canonical len without transferring container ownership.
@@ -384,6 +409,7 @@ pub fn set_method(
     span: &SourceSpan,
 ) -> Result<(), String> {
     match method {
+        SetMethodId::Clear => clear_collection(builder, arguments, destination, span),
         SetMethodId::Contains => collection_contains(builder, false, arguments, destination, span),
         SetMethodId::Add => collection_insert_method(builder, "Set.add", arguments, destination, span),
     }
@@ -397,6 +423,9 @@ pub fn dictionary_method(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    if method == DictMethodId::Clear {
+        return clear_collection(builder, arguments, destination, span);
+    }
     if method == DictMethodId::ContainsKey {
         return collection_contains(builder, false, arguments, destination, span);
     }
@@ -479,6 +508,73 @@ fn guarded_dictionary_method(
     guarded_collection_call(builder, guarded, request, output, span)
 }
 
+/// Empty the checked hash collection through its existing exclusive receiver.
+fn clear_collection(
+    builder: &mut Builder,
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    if arguments.len() != 1 {
+        return Err("unsupported Body IR collection clear arity".into());
+    }
+    require_mutable_receiver(arguments)?;
+    let output = call_destination(builder, destination, PlanType::Unit, span)?;
+    if let Some(source) = static_projections::mutable_receiver(arguments)? {
+        return static_projections::mutate_collection(
+            builder,
+            source,
+            Vec::new(),
+            output,
+            span,
+            |frame, receiver, _, output| {
+                let ty = place_type(&frame.locals, &receiver);
+                let reference = borrow_collection(frame, &receiver, true, span)?;
+                collection_call(
+                    frame,
+                    &ty,
+                    CLEAR,
+                    vec![collection_reference(&ty, true)],
+                    PlanType::Unit,
+                    vec![reference],
+                    output,
+                    span,
+                )
+            },
+        );
+    }
+    if let Some((slot, ty)) = guarded_dictionary_receiver(builder, arguments)? {
+        guarded_dictionary_write(builder, slot, &ty, CLEAR, &[], Vec::new(), span)?;
+        builder.emit(plan_assign(
+            output,
+            RvalueKind::Use(literal(Constant::Unit, span)),
+            span,
+        ));
+        return Ok(());
+    }
+    let cell = static_collection_receiver(builder, arguments, true, span)?;
+    let receiver = match &cell {
+        Some((_, receiver)) => receiver.clone(),
+        None => argument_place(builder, arguments, 0, span)?,
+    };
+    let ty = place_type(&builder.locals, &receiver);
+    let reference = borrow_collection(builder, &receiver, true, span)?;
+    collection_call(
+        builder,
+        &ty,
+        CLEAR,
+        vec![collection_reference(&ty, true)],
+        PlanType::Unit,
+        vec![reference],
+        output,
+        span,
+    )?;
+    if let Some((global, receiver)) = cell {
+        persist_static_value(builder, &global, receiver, span)?;
+    }
+    Ok(())
+}
+
 /// Insert the evaluated arguments into a set or dictionary receiver.
 ///
 /// A static receiver's snapshot is read only after the arguments and committed after the insertion, as a static list
@@ -503,6 +599,24 @@ fn collection_insert_method(
         operands.push(element_plan_operand(builder, argument, ty, span)?);
     }
     let output = call_destination(builder, destination, PlanType::Unit, span)?;
+    if let Some(source) = static_projections::mutable_receiver(arguments)? {
+        return static_projections::mutate_collection(
+            builder,
+            source,
+            operands,
+            output,
+            span,
+            |frame, receiver, operands, output| {
+                insert_collection(frame, &receiver, operands, span)?;
+                frame.emit(plan_assign(
+                    output,
+                    RvalueKind::Use(literal(Constant::Unit, span)),
+                    span,
+                ));
+                Ok(())
+            },
+        );
+    }
     // A dictionary static's own cell takes the entry under its exclusive guard, so nothing else is copied.
     if let Some((slot, ty)) = guarded_dictionary_receiver(builder, arguments)? {
         let mut entry = operands.into_iter();

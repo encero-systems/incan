@@ -1,0 +1,48 @@
+# behavior: Copyable Rust enums retain their native identity across owned and borrowed returns, fields, comparison, and matches (#4176)
+# expect-stdout:
+#   true
+#   true
+#   true
+#   greater
+
+from rust::std::cmp import Ordering
+
+model Comparison:
+    """Store the ordering of two values."""
+    value: Ordering
+
+def snapshot(value: Borrowed[Ordering]) -> Ordering:
+    """Copy the ordering out of a borrow."""
+    return value
+
+def forward(value: Owned[Ordering]) -> Owned[Ordering]:
+    """Pass an owned ordering to the caller."""
+    return value
+
+def name(value: Ordering) -> str:
+    """Name the native variant."""
+    match value:
+        Ordering.Less => return "less"
+        Ordering.Equal => return "equal"
+        Ordering.Greater => return "greater"
+        _ => return "unknown"
+
+def show_owned() -> None:
+    """Pass an enum value into and out of an explicit owned call."""
+    println(forward(Ordering.Less).is_lt())
+
+def show_field() -> None:
+    """Compare and match an ordering stored in a model field."""
+    held = Comparison(value=Ordering.Greater)
+    println(held.value == Ordering.Greater)
+    println(name(held.value))
+
+def show_borrowed() -> None:
+    """Copy the ordering received by a borrowed parameter."""
+    println(snapshot(Ordering.Less).is_lt())
+
+def main() -> None:
+    """Observe the native enum through each value form."""
+    show_borrowed()
+    show_owned()
+    show_field()

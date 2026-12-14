@@ -13,18 +13,22 @@ use crate::types::{PlanType, SourceSpan, source_span};
 fn reads_and_constructions_bind_to_current_owners() -> Result<(), String> {
     let span = source_span("nominal_operations.incn", 3, 1);
     let before = unit_nominals(
-        vec![point()],
+        vec![point(), field_info()],
         vec![shape()],
-        vec!["Point_0_37".to_owned()],
+        vec!["Point_0_37".to_owned(), "FieldInfo".to_owned()],
         vec!["Shape_39_75".to_owned()],
     );
     let captured = operations(0, 0, "Point_0_37", "Shape_39_75", &span);
     let named = describe_nominals(&product_nominals(&captured, &[], &[])?, &before)?;
     let product = encode_product(&captured, &[], &named, &[])?;
     let after = unit_nominals(
-        vec![nominal(NominalKind::Model, "model:app::Line", "line-v1"), point()],
+        vec![
+            nominal(NominalKind::Model, "model:app::Line", "line-v1"),
+            point(),
+            field_info(),
+        ],
         vec![nominal(NominalKind::Enum, "enum:app::Color", "color-v1"), shape()],
-        vec!["Line_0_20".to_owned(), "Point_22_59".to_owned()],
+        vec!["Line_0_20".to_owned(), "Point_22_59".to_owned(), "FieldInfo".to_owned()],
         vec!["Color_61_90".to_owned(), "Shape_92_128".to_owned()],
     );
     let moved = operations(1, 1, "Point_22_59", "Shape_92_128", &span);
@@ -109,6 +113,16 @@ fn operations(
         1,
         Unwind::Continue,
     );
+    let reflect = TerminatorKind::Call(
+        Callee {
+            kind: CalleeKind::FieldMetadata(model_position, model_position + 1),
+            span: span.clone(),
+        },
+        Vec::new(),
+        place_at(8, whole(), span),
+        2,
+        Unwind::Continue,
+    );
     Function::new(
         "operate".to_owned(),
         Vec::new(),
@@ -122,12 +136,27 @@ fn operations(
             local(PlanType::Bool, span),
             local(PlanType::Tuple(Vec::new()), span),
             local(point_type, span),
+            local(
+                PlanType::FrozenCollection(
+                    "FrozenList".into(),
+                    vec![PlanType::Model(model_position + 1, "FieldInfo".into())],
+                ),
+                span,
+            ),
         ],
         vec![
             block(
                 statements,
                 Terminator {
                     kind: clone,
+                    span: span.clone(),
+                },
+                span,
+            ),
+            block(
+                Vec::new(),
+                Terminator {
+                    kind: reflect,
                     span: span.clone(),
                 },
                 span,
@@ -150,6 +179,11 @@ fn nominal(kind: NominalKind, identity: &str, digest: &str) -> ProductNominal {
 /// The `Point` model declaration.
 fn point() -> ProductNominal {
     nominal(NominalKind::Model, "model:app::Point", "point-v1")
+}
+
+/// The separate storage model that owns the reflected field metadata.
+fn field_info() -> ProductNominal {
+    nominal(NominalKind::Model, "model:stdlib::FieldInfo", "field-info-v1")
 }
 
 /// The `Shape` enum declaration.

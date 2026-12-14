@@ -6,7 +6,7 @@ use incan_lang::lang::builtins::BuiltinFnId;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, SemanticSourceTargetKind};
 
 use super::{CheckedInputBody, flow};
-use crate::ast::{AssertKind, CallArg, Condition, Expr, FStringPart, ListEntry, MatchBody, Span, Spanned, Statement};
+use crate::ast::{CallArg, Condition, Expr, FStringPart, ListEntry, MatchBody, Span, Spanned, Statement};
 use crate::typechecker::ownership_contracts::CallableSource;
 use crate::typechecker::type_info::CheckedCallTarget;
 
@@ -138,9 +138,8 @@ impl CheckedInputBody<'_> {
                     return Ok(false);
                 }
                 Statement::Assert(value) => {
-                    let AssertKind::Condition(condition) = &value.kind else {
-                        return Err("operation coverage requires a checked ordinary assertion");
-                    };
+                    let condition = super::super::assertion_observation(&value.kind)
+                        .ok_or("operation coverage requires an assertion without payload bindings")?;
                     self.visit_operation_expression(condition, parameters, execution, seen)?;
                     if let Some(message) = &value.message {
                         self.visit_operation_expression(message, parameters, execution, seen)?;
@@ -255,6 +254,10 @@ impl CheckedInputBody<'_> {
             Expr::Binary(left, _, right) => {
                 self.visit_operation_expression(left, parameters, execution, seen)?;
                 self.visit_operation_expression(right, parameters, execution, seen)?;
+                if self.facts.selected_equality_input_call(expression.span).is_some() {
+                    self.authenticate_method_receiver(expression, left)?;
+                    return self.record_invocation(expression.span, &[], Some(right), seen);
+                }
                 self.require_operation(
                     expression.span,
                     &[left.as_ref(), right.as_ref()],
@@ -264,17 +267,7 @@ impl CheckedInputBody<'_> {
                 )?;
             }
             Expr::FString(parts) => {
-                let operands = parts
-                    .iter()
-                    .filter_map(|part| match part {
-                        FStringPart::Expr { expr, .. } => Some(expr),
-                        FStringPart::Literal(_) => None,
-                    })
-                    .collect::<Vec<_>>();
-                for operand in &operands {
-                    self.visit_operation_expression(operand, parameters, execution, seen)?;
-                }
-                self.require_operation(expression.span, &operands, parameters, execution, seen)?;
+                self.visit_format_operation(expression.span, parts, parameters, execution, seen)?;
             }
             Expr::Call(callee, _, arguments) => match self.facts.checked_call_target(callee) {
                 CheckedCallTarget::Direct(callee) | CheckedCallTarget::Indexed(callee) => {
@@ -340,6 +333,28 @@ impl CheckedInputBody<'_> {
         Ok(())
     }
 
+    /// Verify the evaluations embedded in an interpolated string before requiring its formatting operation proof.
+    fn visit_format_operation(
+        &self,
+        span: Span,
+        parts: &[FStringPart],
+        parameters: &BTreeSet<CanonicalSymbolId>,
+        execution: &[usize],
+        seen: &mut SourceCoverage,
+    ) -> Result<(), &'static str> {
+        let operands = parts
+            .iter()
+            .filter_map(|part| match part {
+                FStringPart::Expr { expr, .. } => Some(expr),
+                FStringPart::Literal(_) => None,
+            })
+            .collect::<Vec<_>>();
+        for operand in &operands {
+            self.visit_operation_expression(operand, parameters, execution, seen)?;
+        }
+        self.require_operation(span, &operands, parameters, execution, seen)
+    }
+
     /// Validate one free call from its selected builtin operands or explicit invocation record.
     fn visit_call_operation(
         &self,
@@ -350,6 +365,12 @@ impl CheckedInputBody<'_> {
         execution: &[usize],
         seen: &mut SourceCoverage,
     ) -> Result<(), &'static str> {
+        if self.facts.selected_length_input_call(expression.span).is_some() {
+            let [CallArg::Positional(receiver) | CallArg::Named(_, receiver)] = arguments else {
+                return Err("selected length hook has no single receiver");
+            };
+            return self.visit_method_operation(expression, receiver, &[], parameters, execution, seen);
+        }
         self.visit_operation_expression(callee, parameters, execution, seen)?;
         let builtin = self.facts.resolved_builtin_call(expression.span);
         let mut operands = Vec::new();
@@ -367,7 +388,7 @@ impl CheckedInputBody<'_> {
             return self.require_operation(expression.span, &operands, parameters, execution, seen);
         }
         if self.facts.protocols.explicit_input_calls.contains_key(&expression.span) {
-            self.record_invocation(expression.span, arguments, seen)?;
+            self.record_invocation(expression.span, arguments, None, seen)?;
         }
         Ok(())
     }
@@ -426,7 +447,7 @@ impl CheckedInputBody<'_> {
         {
             self.authenticate_method_receiver(expression, receiver)?;
         }
-        self.record_invocation(expression.span, arguments, seen)
+        self.record_invocation(expression.span, arguments, None, seen)
     }
 
     /// Prove that a checked borrowed receiver names the written place or its authenticated chained temporary.
@@ -484,9 +505,10 @@ impl CheckedInputBody<'_> {
         &self,
         span: HirSourceSpan,
         arguments: &[CallArg],
+        right_operand: Option<&Spanned<Expr>>,
         seen: &mut SourceCoverage,
     ) -> Result<(), &'static str> {
-        self.validate_call_expression(span, arguments)?;
+        self.validate_call_expression(span, arguments, right_operand)?;
         if !seen.invocations.insert(span) {
             return Err("source call has duplicate retained evaluation");
         }

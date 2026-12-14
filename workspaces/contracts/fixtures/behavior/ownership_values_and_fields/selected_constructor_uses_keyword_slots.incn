@@ -1,0 +1,14 @@
+# behavior: A named constructor argument uses the selected field slot after a place declaration (#3531).
+# expect-stdout:
+#   story
+# expect-stderr:
+
+model Card:
+    text: str
+
+
+def main() -> None:
+    source = "story"
+    let reading = source
+    card = Card(text=reading)
+    println(card.text)

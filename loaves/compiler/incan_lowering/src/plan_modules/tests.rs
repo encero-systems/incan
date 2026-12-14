@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{
     AdmittedFunction, AdmittedPlacement, EventPosition, EventReference, Function, Local, LoweringEvent,
-    MAX_PLAN_MODULE_SELECTION_BYTES, PLAN_MODULE_SELECTION_PAGE, PlanModuleFunction, PlanModuleValue, PlanType,
-    TerminatorKind, block, encode_plan_module, encode_product, source_span,
+    MAX_PLAN_MODULE_SELECTION_BYTES, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE, PlanModuleFunction,
+    PlanModuleValue, PlanType, TerminatorKind, block, encode_plan_module, encode_product, source_span,
 };
 
 use super::{
-    AdmittedProduct, FRAME_LIST, PlanAdmissions, PlanModuleSelection, admitted_page, admitted_plan_page, read_admitted,
-    report_admitted, staged_page, staged_page_reads,
+    AdmittedProduct, FRAME_LIST, PlanAdmissions, PlanModuleSelection, SegmentRange, admitted_page, admitted_plan_page,
+    listed_frame, read_admitted, report_admitted, staged_page, staged_page_reads,
 };
 use crate::LoweringError;
 use crate::file_access;
@@ -151,11 +151,12 @@ fn restored_payload() -> Result<AdmittedPayload, String> {
         positions: Vec::new(),
     };
     Ok(AdmittedPayload {
-        function: placed,
+        function: crate::scalar_store::AdmittedPlanFunction::retain(placed),
         requests: Vec::new(),
         event,
         coordinates_match: true,
         digest: evidence(&[]).digest,
+        wire_bytes: 0,
     })
 }
 
@@ -217,8 +218,8 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                     .modules()
                     .get(module)
                     .ok_or("request did not retain its admission")?;
-                assert_eq!(stored.note.functions, whole);
-                assert_eq!(stored.products, carried);
+                assert_eq!(stored.members.note.functions, whole);
+                assert_eq!(stored.members.products, carried);
             }
             assert!(
                 report_admitted(
@@ -310,8 +311,8 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 "an unchanged page was read again"
             );
             assert!(first.inspect_placement && first.event("a").is_some());
-            // The kept page holds no event bytes; each request reads them from its own copy of the page.
-            assert!(first.event("a").is_some_and(|event| event.event.is_empty()));
+            // The kept page holds event ranges into authenticated request bytes.
+            assert!(first.event("a").is_some_and(|event| event.event.len() == 1));
             assert_eq!(again.event_bytes("a"), Some([2_u8].as_slice()));
             // The same bytes under another module name stay refused, and placed bytes are another page.
             let other = root.join(format!("{}.incnmodule.positioned", hex::encode("resident_delta")));
@@ -326,13 +327,14 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             let placed = admitted_page(Some(&products), "resident_gamma", Some("profile"));
             assert!(!Arc::ptr_eq(first.resident(), placed.resident()) && !placed.inspect_placement);
             let inputs = RestoreInputs {
-                frame: "a".into(),
-                file: "resident.incn".into(),
+                frame: "a",
+                file: "resident.incn",
                 line: 30,
                 overflow: true,
-                reads: "reads".into(),
-                generation: "profile".into(),
-                positions: Some(vec![(0, 1), (1, 5)]),
+                reads: "reads",
+                generation: "profile",
+                meaning: Some("sha256:original"),
+                positions: Some(&[(0, 1), (1, 5)]),
             };
             let mut restores = 0;
             let made = first.restored(&inputs, || {
@@ -347,10 +349,11 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 Arc::ptr_eq(&made, &kept) && restores == 1,
                 "a kept product was restored again"
             );
-            let moved = RestoreInputs {
-                line: 31,
-                ..inputs.clone()
-            };
+            assert!(
+                matches!(&kept.function, crate::scalar_store::AdmittedPlanFunction::Independent(slot) if slot.keeps_placement()),
+                "a frame that is independent of the unit retained its second body representation"
+            );
+            let moved = RestoreInputs { line: 31, ..inputs };
             first.restored(&moved, || {
                 restores += 1;
                 restored_payload()
@@ -359,6 +362,15 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 restores, 2,
                 "a product restored at another line was read from the worker"
             );
+            let changed = RestoreInputs {
+                meaning: Some("sha256:changed"),
+                ..inputs
+            };
+            first.restored(&changed, || {
+                restores += 1;
+                restored_payload()
+            })?;
+            assert_eq!(restores, 3, "a different checked meaning reused the stored restore");
             let _ = std::fs::remove_dir_all(&root);
             Ok(())
         },
@@ -445,7 +457,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 Ok(path)
             };
             let first = offer("resident_kappa", &encode_plan_module(&page("resident_kappa", 1))?)?;
-            let second = offer("resident_lambda", &encode_plan_module(&page("resident_lambda", 2))?)?;
+            let second = offer("resident_closure", &encode_plan_module(&page("resident_closure", 2))?)?;
             let reads = || staged_page_reads(&first) + staged_page_reads(&second);
             for path in [&first, &second] {
                 admitted_plan_page(path)?;
@@ -456,7 +468,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             }
             assert_eq!(reads(), 2, "a page the worker holds was read again");
             // One page changes: the next request reads and hashes that page alone.
-            let changed = offer("resident_lambda", &encode_plan_module(&page("resident_lambda", 3))?)?;
+            let changed = offer("resident_closure", &encode_plan_module(&page("resident_closure", 3))?)?;
             assert_eq!(changed, second);
             assert_eq!(admitted_plan_page(&first)?.functions[0].event, vec![1]);
             assert_eq!(admitted_plan_page(&second)?.functions[0].event, vec![3]);
@@ -545,7 +557,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 stored.extend_from_slice(encoded);
                 stored.extend_from_slice(b"the next frame");
                 file_access::write_file(&segment, &stored)?;
-                let path = root.join(format!("{}.incnmodule.reposition", hex::encode(module)));
+                let path = root.join(format!("{}{}", hex::encode(module), POSITIONED_MODULE_PAGE));
                 list_frame(&path, &segment, offset, encoded.len(), &Sha256::digest(named))?;
                 Ok(path)
             };
@@ -565,6 +577,14 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             let admitted = admitted_page(Some(&products), "framed_eta", Some("profile"));
             assert!(admitted.event("a").is_some());
             assert_eq!(admitted.event_bytes("a"), Some(&[5u8][..]));
+            for _ in 0..2 {
+                let current = admitted_page(Some(&products), "framed_eta", Some("profile"));
+                assert!(current.current_positioned_bytes());
+            }
+            // An unchanged selection cannot lend a resident product if its current segment was replaced.
+            offer("framed_eta", &vec![0; encoded.len()], &encoded)?;
+            let replaced = admitted_page(Some(&products), "framed_eta", Some("profile"));
+            assert!(!replaced.current_positioned_bytes());
             // A frame whose bytes are not the content the page is named by admits nothing.
             let other = encode_plan_module(&page("framed_theta"))?;
             offer("framed_theta", &other, b"another page")?;
@@ -573,6 +593,76 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                     .events
                     .is_empty()
             );
+            let _ = std::fs::remove_dir_all(&root);
+            Ok(())
+        },
+    },
+    SourceMutRow {
+        name: "an_equal_segment_stamp_without_freshness_does_not_lend_a_positioned_page",
+        source: "segment-same-stamp",
+        check: |_source, root| {
+            let module = "segment_same_stamp";
+            let page = PlanModuleValue {
+                module: module.into(),
+                functions: vec![PlanModuleFunction {
+                    identity: format!("pub::{module}::a"),
+                    symbol: format!("pub::{module}::a"),
+                    function: "a".into(),
+                    key: "ab".repeat(32),
+                    event: vec![6],
+                }],
+            };
+            let encoded = encode_plan_module(&page)?;
+            let segment = root.join("positioned.seg");
+            let path = root.join(format!("{}{}", hex::encode(module), POSITIONED_MODULE_PAGE));
+            file_access::write_file(&segment, &encoded)?;
+            list_frame(&path, &segment, 0, encoded.len(), &Sha256::digest(&encoded))?;
+            let products = root.to_string_lossy();
+            let original = admitted_page(Some(&products), module, Some("profile"));
+            assert!(original.current_positioned_bytes());
+
+            file_access::write_file(&segment, vec![0; encoded.len()])?;
+            let frame = listed_frame(&path).ok_or("missing frame")?;
+            let file = std::fs::File::open(&segment).map_err(|error| error.to_string())?;
+            // Model a clock that did not advance: the remembered stamp is exactly the one the rewrite reports.
+            if let Some(equal_stamp) = SegmentRange::observe(&frame, &file) {
+                original.resident().remember_segment(equal_stamp);
+            }
+            let replaced = admitted_page(Some(&products), module, Some("profile"));
+            assert!(Arc::ptr_eq(original.resident(), replaced.resident()));
+            assert!(!replaced.current_positioned_bytes());
+            let _ = std::fs::remove_dir_all(&root);
+            Ok(())
+        },
+    },
+    SourceMutRow {
+        name: "a_frame_list_replaced_with_the_same_length_and_mtime_is_read_again",
+        source: "list-same-mtime",
+        check: |_source, root| {
+            let page = root.join("before");
+            let replacement = root.join("after_");
+            let list = root.join(FRAME_LIST);
+            let segment = root.join("positioned.seg");
+            let digest = Sha256::digest(b"page bytes");
+            list_frame(&page, &segment, 0, 10, &digest)?;
+            assert!(listed_frame(&page).is_some());
+
+            let original = std::fs::metadata(&list).map_err(|error| error.to_string())?;
+            let modified = original.modified().map_err(|error| error.to_string())?;
+            let text = std::fs::read_to_string(&list).map_err(|error| error.to_string())?;
+            let text = text.replacen("before\t", "after_\t", 1);
+            file_access::write_file(&list, text)?;
+            let current = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&list)
+                .map_err(|error| error.to_string())?;
+            current.set_modified(modified).map_err(|error| error.to_string())?;
+            let current = current.metadata().map_err(|error| error.to_string())?;
+            assert_eq!(current.len(), original.len());
+            assert_eq!(current.modified().map_err(|error| error.to_string())?, modified);
+
+            assert!(listed_frame(&page).is_none());
+            assert!(listed_frame(&replacement).is_some());
             let _ = std::fs::remove_dir_all(&root);
             Ok(())
         },

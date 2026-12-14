@@ -514,8 +514,8 @@ def matched(seed: Owned[int]) -> int:
 }
 
 /// Only an input whose checked type has a shared executable form borrows at entry. A generator that the callee
-/// advances and a dictionary that a standard method reads keep their by-value inputs, while the model, text, bytes
-/// and list inputs beside them borrow.
+/// advances keeps its by-value input, while the dictionary a standard method reads and the model, text, bytes and
+/// list inputs beside it borrow.
 #[test]
 fn shared_inputs_require_a_shared_executable_form() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
@@ -542,7 +542,7 @@ def lookup(table: dict[str, int], item: Item, text: str, data: bytes, items: lis
     let shared = incan_semantics_core::IncanInputAccess::InferredShared;
     let expected = vec![
         ("advance", vec![inferred, shared]),
-        ("lookup", vec![inferred, shared, shared, shared, shared]),
+        ("lookup", vec![shared, shared, shared, shared, shared]),
     ];
     let mut actual = Vec::new();
     for (name, _) in &expected {
@@ -567,7 +567,9 @@ def lookup(table: dict[str, int], item: Item, text: str, data: bytes, items: lis
 }
 
 /// A parameter its body consumes on any path keeps its by-value input, so a caller's last use moves it; forwarding it
-/// to such a callee consumes it too. Only a parameter the body never consumes, on any path, borrows at entry.
+/// to such a callee consumes it too. An explicit clone of a plain parameter at its last use is an unobservable copy,
+/// so the body takes the parameter and moves it instead (RFC 129). Only a parameter the body never consumes, on any
+/// path, borrows at entry. The model's automatic `Clone` comes from the standard prelude, as in an installed SDK.
 #[test]
 fn inputs_consumed_on_any_path_keep_their_by_value_input() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
@@ -584,7 +586,7 @@ def make(item: Native) -> Holder:
     return create(item)
 
 def owned_local(item: Native) -> int:
-    mut current = item
+    mut current = item.clone()
     current.value = 1
     return current.value
 
@@ -609,7 +611,8 @@ def read_if(item: Native, enabled: bool) -> int:
 def read(item: Native) -> int:
     return item.value
 "#;
-    let (_, _, mut module) = checked_seed(source)?;
+    let clone = "pub trait Clone:\n    def clone(self) -> Self: ...\n";
+    let (_, _, mut module) = super::checked_seed_with_standard(source, "derives.copying", clone)?;
     super::shared_reads::retain_modules(
         std::slice::from_mut(&mut module),
         crate::body_ir::ContextModules::default(),

@@ -1,0 +1,10 @@
+# behavior: A selected text method reads its receiver and argument without retaining either place (#3531).
+# expect-stdout:
+#   true
+# expect-stderr:
+
+def main() -> None:
+    text = "readable"
+    prefix = "read"
+    let sample = text
+    println(sample.startswith(prefix))

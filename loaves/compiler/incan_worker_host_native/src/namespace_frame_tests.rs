@@ -1,7 +1,7 @@
 //! A namespace frame read through the worker's frame reader is authenticated once, by the platform store's frame
 //! check, and a payload whose bytes changed in the segment is refused there.
 
-use incan_worker_host_bindings::{begin, commit, disk_root, find, owned, put, store_error_text, store_snapshot};
+use incan_worker_host_bindings::{begin, commit, disk_root, find, put, store_error_text, store_snapshot};
 use internal_models_native::namespace_references::NamespaceReference;
 use internal_models_native::records::{RecordKey, encode_record_key};
 use sha2::{Digest, Sha256};
@@ -68,7 +68,8 @@ fn a_namespace_frame_whose_payload_changed_is_refused() -> Result<(), String> {
     let (scratch, reference) = stored_namespace("tampered", &payload)?;
     let root = scratch.0.to_string_lossy().into_owned();
     let view = read_namespace_frame(&mut namespace_frame_reader(&root), &reference)?;
-    assert_eq!(owned(&view), payload);
+    assert_eq!(view.0.as_bytes(), payload);
+    drop(view);
 
     let segment = scratch.0.join("segments").join(format!("{}.seg", reference.segment));
     let mut bytes = std::fs::read(&segment).map_err(|error| format!("cannot read {}: {error}", segment.display()))?;

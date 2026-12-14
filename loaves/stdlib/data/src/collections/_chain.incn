@@ -157,7 +157,7 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
         """
         if len(self.layers) == 0:
             return OrderedDict(entries=[])
-        layer = self.layers[0]
+        layer = self.layers[0].clone()
         self.layers.remove(0)
         return layer
 

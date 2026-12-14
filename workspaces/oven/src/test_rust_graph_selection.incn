@@ -1,0 +1,110 @@
+"""Exercise mixed-Loaf Rust publication selection through the installed compiler."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from files import parse_json, read, write
+from graph_queries import text
+from json_fields import array_value
+from lowering_record_fixtures import stop_example_engine
+from pub::incan_platform.error_text import io_result
+from scratch import scratch_directory
+
+
+const QUERY: FrozenList[str] = ["inspect", "codegraph", ".", "--query", "defs", "receipt_value", "--format", "json"]
+
+
+model CommandOutput:
+    """The successful invocation's result and any diagnostics it reported."""
+
+    stdout: str
+    stderr: str
+
+
+pub def test_a_definition_query_sees_the_first_native_publication() -> Result[None, str]:
+    """The first recorded Rust library replaces the unchecked answer to the same definition query."""
+    return graph_selection_case(check_setting=false)
+
+
+pub def test_a_retained_resident_uses_the_callers_rust_iteration_policy() -> Result[None, str]:
+    """A qualification resident publishes the iteration identity for an ordinary debug caller."""
+    return graph_selection_case(check_setting=true)
+
+
+def graph_selection_case(check_setting: bool) -> Result[None, str]:
+    """Copy the authored project and shut down its private resident even if verification fails."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    project = root.joinpath("mixed_receipt")
+    io_result(Path("tests/fixtures/mixed_receipt").copy(project, true, false))?
+    store = root.joinpath("bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = match check_setting:
+        true => verify_iteration(binary, project, store)
+        false => verify_first_publication(binary, project, store)
+    if store.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, store)?
+    return result
+
+
+def verify_first_publication(binary: str, project: Path, store: Path) -> Result[None, str]:
+    """Require one checked Rust definition in the refreshed answer and its published producer graph."""
+    before = run_command(binary, project, store, [arg for arg in QUERY])?
+    if len(array_value(parse_json(before.stdout)?)?) != 1:
+        return Err("the unbuilt project already returned a definition")
+    output = run_command(binary, project, store, ["run", "src/main.incn"])?
+    if output.stdout != "917\n":
+        return Err(f"the mixed program did not run: {output.stdout}")
+    _ = publication_directory(project)?
+    after = run_command(binary, project, store, [arg for arg in QUERY])?
+    records = array_value(parse_json(after.stdout)?)?
+    definitions = [
+        record for record in records
+        if text(record, "record") == "declaration" and text(record, "language") == "rust"
+    ]
+    if len(definitions) != 1 or "mixed_receipt_native" in after.stderr:
+        return Err(f"expected one published Rust declaration, found {len(definitions)} with warnings {after.stderr}")
+    return Ok(None)
+
+
+def verify_iteration(binary: str, project: Path, store: Path) -> Result[None, str]:
+    """Warm the resident under qualification, then inspect the publication made for a debug request."""
+    starter = project.parent().joinpath("starter.incn")
+    write(starter, "def main() -> None:\n    pass\n")?
+    _ = run_command(binary, project, store, ["check", starter.0, "--profile", "debug"], qualification=true)?
+    output = run_command(binary, project, store, ["run", "src/main.incn", "--profile", "debug"])?
+    if output.stdout != "917\n":
+        return Err(f"the debug caller did not run: {output.stdout}")
+    directory = publication_directory(project)?
+    proof = read(directory.joinpath("library.portable-inputs"))?
+    if "symbols incan.oven.rust-library/1" not in proof:
+        return Err("the debug request did not publish an iteration identity")
+    _ = run_command(binary, project, store, ["tools", "metadata", "api", "src/main.incn", "--format", "json"])?
+    return Ok(None)
+
+
+def publication_directory(project: Path) -> Result[Path, str]:
+    """Locate the root Rust build view that carries the expected checked graph."""
+    output = project.joinpath("target/incan/rust/debug")
+    for directory in io_result(output.iterdir())?:
+        if directory.joinpath("mixed_receipt_native.incngraph").is_file():
+            return Ok(directory)
+    return Err("the debug build published no Rust library graph")
+
+
+def run_command(
+    binary: str, project: Path, store: Path, arguments: list[str], qualification: bool = false,
+) -> Result[CommandOutput, str]:
+    """Run the public CLI with the project's private Bakery and the specified caller policy."""
+    mut command = Command.new(binary)
+    command.current_dir(project.0).args(arguments).env("INCAN_BAKERY", store.0)
+    if qualification:
+        command.env("INCAN_RUST_INCREMENTAL", "0")
+    else:
+        command.env_remove("INCAN_RUST_INCREMENTAL")
+    output = command.output().map_err((error) => str(error))?
+    errors = str(from_utf8(output.stderr).map_err((error) => str(error))?)
+    if not output.status.success():
+        return Err(f"{arguments} failed: {errors}")
+    return Ok(CommandOutput(stdout=str(from_utf8(output.stdout).map_err((error) => str(error))?), stderr=errors))

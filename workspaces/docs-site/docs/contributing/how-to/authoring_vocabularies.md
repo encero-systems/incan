@@ -90,6 +90,24 @@ def main() -> None:
 
 Run `incan run path/to/query_consumer/src/main.incn`. This prints `8`. Provider diagnostics point at the requesting source node. For error conditions and execution bounds, see the [entry reference](../../tooling/reference/vocabulary.md#publication-and-execution).
 
+## Call a public helper from an expansion
+
+Import the producer module that exposes the helper. For a helper published by `src/lib.incn`, use `import crate.lib as api` in the vocabulary entry. Pass the qualified callable directly to `IncanExpr.helper`, then build the call with `IncanExpr.call`.
+
+```incan
+import crate.lib as api
+from std.vocab import IncanExpr
+
+# Inside the declaration arm of desugar:
+helper = IncanExpr.helper(api.marker, declaration.span)
+expression = IncanExpr.call(helper, [])
+return Ok(DesugarResponse(output=DesugarOutput.Expression(expression)))
+```
+
+The provider build checks that the name selects one public callable in its package. An exported alias, a re-export through a facade, and a public partial can each supply that callable. The expansion carries its checked declaration identity. Importing the provider to activate the vocabulary gives the expansion access to that declaration, so the consumer needs no helper import.
+
+When migrating from a companion's helper keys, replace each key with the corresponding qualified reference and remove the helper table. Rebuild the provider to publish the current worker schema before building its consumers.
+
 ## Choose an output position
 
 Set `desugars_to_expression()`, `desugars_to_statements()` or `desugars_to_declarations()` on the declaration descriptor, and return the matching `DesugarOutput` variant. Use declaration output at compilation-unit scope to introduce functions, models or constants through `IncanDeclaration`. Keep each generated declaration's genuine source range; its fields, annotations and body values retain their own ranges. See [declaration output](../../language/reference/stdlib/vocab.md#compilation-unit-output) for the accepted shapes.

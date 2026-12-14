@@ -4,7 +4,7 @@ use super::{
     CallArg, CallableParam, CompileError, ParamKind, ResolvedType, Span, Spanned, TraitId, Type, TypeArgumentOrigin,
     TypeChecker, builtin_traits, callables, derives, errors, is_hash_key_bound, substitute_resolved_type,
 };
-use crate::typechecker::hash_key_inference::{inferred_operator, operator_requirement_refusal};
+use crate::typechecker::hash_key_inference::{comparison_requirement, inferred_operator, operator_requirement_refusal};
 
 impl TypeChecker {
     /// Project a generic `CallableN` bound into the contextual function type used to check a callback argument.
@@ -237,10 +237,8 @@ impl TypeChecker {
             return self.iterable_protocol_element_type(actual).map(|element| vec![element]);
         }
         match actual {
-            ResolvedType::Named(name) => self.instantiated_trait_args_for_type(name, &[], &bound.name),
-            ResolvedType::Generic(name, arguments) => {
-                self.instantiated_trait_args_for_type(name, arguments, &bound.name)
-            }
+            ResolvedType::Named(name) => self.unique_nominal_trait_arguments(name, &[], bound),
+            ResolvedType::Generic(name, arguments) => self.unique_nominal_trait_arguments(name, arguments, bound),
             ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => self.source_bound_arguments(inner, bound),
             ResolvedType::SelfType => self.active_trait_self_bound(bound).map(|active| active.type_args),
             _ => None,
@@ -411,6 +409,7 @@ impl TypeChecker {
         bounds_by_param: &std::collections::HashMap<String, Vec<String>>,
         bound_details_by_param: &std::collections::HashMap<String, Vec<crate::symbols::TypeBoundInfo>>,
         bindings: &std::collections::HashMap<String, ResolvedType>,
+        arguments: &[(&Spanned<crate::ast::Expr>, &ResolvedType)],
         actual_origin: TypeArgumentOrigin,
         call_span: Span,
     ) {
@@ -452,11 +451,40 @@ impl TypeChecker {
                     .iter()
                     .filter(|bound| !(bound.inferred && is_hash_key_bound(bound)))
                 {
-                    let satisfies = if project_source {
+                    if bound.type_args.is_empty()
+                        && let Some(marker) = self.native_thread_marker(&bound.name)
+                        && self.native_thread_safety_evidence(actual_ty, marker).1
+                    {
+                        self.errors.push(errors::rust_thread_safety_evidence_missing(
+                            &self.diagnostic_type(actual_ty),
+                            marker,
+                            call_span,
+                        ));
+                        continue;
+                    }
+                    let value_evidence =
+                        match self.checked_native_bound_argument(type_param, actual_ty, bound, bindings, arguments) {
+                            Ok(proof) => proof,
+                            Err(missing) => {
+                                self.errors.push(errors::rust_trait_evidence_missing(
+                                    &self.diagnostic_source_type(actual_ty),
+                                    &self.type_bound_display(bound, bindings),
+                                    &missing,
+                                    call_span,
+                                ));
+                                continue;
+                            }
+                        };
+                    let satisfies = if let Some(satisfies) = value_evidence {
+                        satisfies
+                    } else if project_source {
                         self.type_satisfies_explicit_bound_info(actual_ty, bound, bindings)
                     } else {
                         self.type_argument_satisfies_declared_bound_info(actual_ty, bound, bindings)
                     };
+                    if satisfies && inferred_operator(bound) == Some(incan_lang::lang::operators::OperatorId::In) {
+                        self.note_membership_operand(actual_ty, call_span);
+                    }
                     if !satisfies {
                         if let Some(operator) = inferred_operator(bound) {
                             let error = operator_requirement_refusal(
@@ -466,6 +494,11 @@ impl TypeChecker {
                                 operator,
                                 call_span,
                             );
+                            let error = if let Some(derive) = comparison_requirement(operator) {
+                                self.explain_comparison_bound(error, actual_ty, derives::as_str(derive))
+                            } else {
+                                error
+                            };
                             self.errors.push(error);
                             continue;
                         }
@@ -482,7 +515,8 @@ impl TypeChecker {
                                     call_span,
                                 )
                             });
-                        self.errors.push(error);
+                        self.errors
+                            .push(self.explain_comparison_bound(error, actual_ty, &bound.name));
                     }
                 }
                 continue;
@@ -502,9 +536,52 @@ impl TypeChecker {
                                 call_span,
                             )
                         });
-                    self.errors.push(error);
+                    self.errors.push(self.explain_comparison_bound(error, actual_ty, bound));
                 }
             }
         }
+    }
+
+    /// Evaluate a native bound on the actual value at each direct parameter slot. A generic callable argument keeps
+    /// its own environment here, even when other arguments have the same source function type.
+    fn checked_native_bound_argument(
+        &self,
+        parameter: &str,
+        ty: &ResolvedType,
+        bound: &crate::symbols::TypeBoundInfo,
+        bindings: &std::collections::HashMap<String, ResolvedType>,
+        arguments: &[(&Spanned<crate::ast::Expr>, &ResolvedType)],
+    ) -> Result<Option<bool>, String> {
+        let Some((path, true)) = self.imported_native_bound(&bound.name) else {
+            return Ok(None);
+        };
+        let mut values = arguments.iter().filter_map(|(value, template)| {
+            let template = match *template {
+                ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => inner.as_ref(),
+                other => other,
+            };
+            matches!(template, ResolvedType::TypeVar(name) | ResolvedType::Named(name) if name == parameter)
+                .then_some(*value)
+        });
+        let arguments = bound
+            .type_args
+            .iter()
+            .map(|arg| substitute_resolved_type(arg, bindings))
+            .collect::<Vec<_>>();
+        let first = values.next();
+        let mut proof = self.native_trait_value_proof(ty, path, &arguments, first);
+        for value in values {
+            if proof == Ok(Some(false)) {
+                break;
+            }
+            let next = self.native_trait_value_proof(ty, path, &arguments, Some(value));
+            proof = match (proof, next) {
+                (_, Ok(Some(false))) => Ok(Some(false)),
+                (Err(missing), _) | (_, Err(missing)) => Err(missing),
+                (Ok(Some(true)), Ok(Some(true))) => Ok(Some(true)),
+                _ => Ok(None),
+            };
+        }
+        proof
     }
 }

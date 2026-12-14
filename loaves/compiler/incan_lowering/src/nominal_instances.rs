@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, EnumDeclaration, LocalOrigin, NominalDeclaration, TraitImplementation, TraitTypeArgument,
+    Body, BodyIrModule, EnumDeclaration, NominalDeclaration, TraitImplementation, TraitTypeArgument,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
@@ -12,8 +12,12 @@ use crate::native_type_identity::{
     ConstructorIndex, argument_identities, named_positions, native_owner, representation_arguments,
 };
 use crate::nominal_frames::{
-    SelectedMember, authored_nominal_frames, called_members, closed_arguments, declaration_storage,
+    NominalFrame, SelectedMember, closed_arguments, computed_static_frames, declaration_storage,
     instantiated_nominal_frames,
+};
+use crate::nominal_records::RecordedLayouts;
+use crate::signature_lifetimes::{
+    NominalSignature, NominalSignatureKey, NominalSignatures, SignatureLayouts, stored_signature_lifetimes,
 };
 use crate::symbols::type_component;
 use crate::type_parameters::{close_result_requirements, close_trait_environment, substitute};
@@ -116,24 +120,14 @@ pub fn specialize_nominals_with_instances(
     constructors: &ConstructorIndex,
     module: &mut BodyIrModule,
     enum_layouts: &[EnumDeclaration],
+    signatures: &mut NominalSignatures,
+    recorded: &RecordedLayouts,
 ) -> Result<Vec<NominalInstance>, String> {
     let mut instances: Vec<NominalInstance> = Vec::new();
     let mut selected: Vec<SelectedMember> = Vec::new();
     collect_declared_instances(constructors, module, enum_layouts, &mut instances)?;
-    let instantiated = instantiated_nominal_frames(constructors, module)?;
-    let mut borrowed_frames = 0;
-    for body in authored_nominal_frames(module).chain(&instantiated) {
-        borrowed_frames += 1;
-        if owner_template(constructors, module, body)?.is_none()
-            && closed_arguments(std::slice::from_ref(&body.return_type))
-        {
-            retain_selected_members(body, &mut selected);
-        }
-        for local in &body.locals {
-            collect_nominal_type(constructors, module, &local.ty, &mut instances, &[])?;
-        }
-        collect_nominal_type(constructors, module, &body.return_type, &mut instances, &[])?;
-    }
+    let (visited, instantiated_count) =
+        discover_frame_layouts(constructors, module, recorded, &mut instances, &mut selected)?;
     let mut declarations: Vec<NominalDeclaration> = Vec::new();
     let mut implementations = nongeneric_implementations(module);
     for declaration in &module.nominal_declarations {
@@ -189,6 +183,35 @@ pub fn specialize_nominals_with_instances(
                 if instance.declaration.canonical == *canonical {
                     let closed = close_owner_body(body, instance)?;
                     if retained_body_types(constructors, module, &closed, &instances)? {
+                        if body.type_parameters.is_empty()
+                            && let Some(key) = NominalSignatureKey::for_body(&closed)
+                        {
+                            let loans = if body.returned_view.is_none() {
+                                stored_signature_lifetimes(
+                                    body,
+                                    &instance.declaration.type_parameters,
+                                    &instance.arguments,
+                                    module,
+                                    constructors,
+                                )?
+                            } else {
+                                Vec::new()
+                            };
+                            let linked = SignatureLayouts { module, constructors }.linked_loans(
+                                body,
+                                &instance.declaration.type_parameters,
+                                &instance.arguments,
+                            );
+                            if !loans.is_empty() || !linked.is_empty() {
+                                signatures.insert(
+                                    key,
+                                    NominalSignature {
+                                        lifetimes: loans,
+                                        linked,
+                                    },
+                                );
+                            }
+                        }
                         frames.push(closed);
                     }
                 }
@@ -197,12 +220,12 @@ pub fn specialize_nominals_with_instances(
         replacements.push((index, frames));
     }
     let retained_bodies = module.bodies.len() - replacements.len();
-    let inherited = specialize_classes(module, &declarations)?;
+    let inherited = specialize_classes(module, &declarations, recorded)?;
     replace_template_bodies(module, inherited, replacements);
     if crate::trace_channel::tracing_products() {
         let row = serde_json::json!({
-            "borrowed_source_frames": borrowed_frames - instantiated.len(),
-            "instantiated_frames": instantiated.len(),
+            "borrowed_source_frames": visited - instantiated_count,
+            "instantiated_frames": instantiated_count,
             "retained_source_bodies": retained_bodies,
         });
         crate::trace_channel::emit("nominal_frame_ownership", "", &row.to_string());
@@ -210,6 +233,53 @@ pub fn specialize_nominals_with_instances(
     module.nominal_declarations = declarations;
     module.trait_implementations = implementations;
     Ok(instances)
+}
+
+/// Discover storage and member closures from the same checked frame inputs on a fresh and a retained request.
+fn discover_frame_layouts(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    recorded: &RecordedLayouts,
+    instances: &mut Vec<NominalInstance>,
+    selected: &mut Vec<SelectedMember>,
+) -> Result<(usize, usize), String> {
+    let instantiated = instantiated_nominal_frames(constructors, module, recorded)?;
+    let instantiated_count = instantiated.len();
+    let mut visited = 0;
+    let authored = module.bodies.iter().map(|body| {
+        recorded.namespace_frame(body).map(|facts| {
+            facts.map_or(NominalFrame::Authored(body), |selection| {
+                NominalFrame::Projected(body, selection.facts)
+            })
+        })
+    });
+    let statics = computed_static_frames(module).map(|body| Ok(NominalFrame::Authored(body)));
+    for frame in authored.chain(statics).chain(instantiated.into_iter().map(Ok)) {
+        let frame = frame?;
+        visited += 1;
+        let closed_result;
+        let receiver = frame.receiver();
+        let result = if frame.result().contains_self_type()
+            && let Some(receiver) = receiver.filter(|ty| **ty != IncanType::SelfType)
+        {
+            let mut ty = frame.result().clone();
+            ty.bind_self_type(receiver);
+            closed_result = ty;
+            &closed_result
+        } else {
+            frame.result()
+        };
+        if receiver_template(constructors, module, receiver)?.is_none()
+            && closed_arguments(std::slice::from_ref(result))
+        {
+            frame.retain_called_members(selected);
+        }
+        for ty in frame.local_types() {
+            collect_nominal_type(constructors, module, ty, instances, &[])?;
+        }
+        collect_nominal_type(constructors, module, result, instances, &[])?;
+    }
+    Ok((visited, instantiated_count))
 }
 
 /// Collect the instances the module's declared signatures, storage, enum payloads and statics name, before any frame
@@ -287,7 +357,10 @@ fn close_instance_dependencies(
 fn replace_template_bodies(module: &mut BodyIrModule, inherited: Vec<Body>, replacements: Vec<(usize, Vec<Body>)>) {
     if !inherited.is_empty() || !replacements.is_empty() {
         let mut bodies = inherited;
-        let mut original = std::mem::take(&mut module.bodies).into_iter();
+        let mut original = std::mem::take(&mut module.bodies).into_iter().map(|mut body| {
+            body.bind_declaring_receiver_signature();
+            body
+        });
         let mut position = 0;
         for (index, specialized) in replacements {
             bodies.extend(original.by_ref().take(index - position));
@@ -297,6 +370,10 @@ fn replace_template_bodies(module: &mut BodyIrModule, inherited: Vec<Body>, repl
         }
         bodies.extend(original);
         module.bodies = bodies;
+    } else {
+        for body in &mut module.bodies {
+            body.bind_declaring_receiver_signature();
+        }
     }
 }
 
@@ -428,7 +505,7 @@ fn collect_owner_body_types(
             continue;
         }
         let closed = close_owner_body(body, instance)?;
-        retain_selected_members(&closed, selected);
+        NominalFrame::Authored(&closed).retain_called_members(selected);
         for local in &closed.locals {
             collect_nominal_type(constructors, module, &local.ty, instances, ancestors)?;
         }
@@ -453,6 +530,9 @@ fn selected_owner_body(
     {
         return true;
     }
+    if instance.declaration.comparison_equality.as_ref() == Some(identity) {
+        return true;
+    }
     for implementation in &module.trait_implementations {
         if implementation.owner != instance.declaration.canonical || implementation.implementation != *identity {
             continue;
@@ -464,18 +544,6 @@ fn selected_owner_body(
         }
     }
     false
-}
-
-/// Keep invocation pairs distinct when the same protocol default is called on several owners.
-fn retain_selected_members(body: &Body, selected: &mut Vec<SelectedMember>) {
-    for member in called_members(body) {
-        if !selected
-            .iter()
-            .any(|retained| retained.identity == member.identity && retained.receiver == member.receiver)
-        {
-            selected.push(member);
-        }
-    }
 }
 
 /// Match the exact checked receiver against a borrowed owner, stripping only reference carriers.
@@ -500,6 +568,15 @@ fn collect_nominal_type(
     match ty {
         IncanType::Generic { base, args } => {
             return collect_generic_nominal_type(constructors, module, base, args, instances, ancestors);
+        }
+        IncanType::Named(base)
+            if constructors
+                .generic_owners
+                .get(base)
+                .and_then(|index| module.nominal_declarations.get(*index))
+                .is_some_and(opaque_rust_template) =>
+        {
+            return collect_generic_nominal_type(constructors, module, base, &[], instances, ancestors);
         }
         IncanType::Tuple(elements) => {
             for element in elements {
@@ -557,7 +634,7 @@ fn retained_type(
                 if !admitted_owner(declaration) {
                     continue;
                 }
-                if declaration.type_parameters.len() != args.len() {
+                if !nominal_instance_arity_admits(declaration, args.len()) {
                     return Err(format!("unsupported Body IR nominal type argument arity on {base}"));
                 }
                 let mut retained_arguments = args.clone();
@@ -612,7 +689,7 @@ fn collect_generic_nominal_type(
         if !admitted_owner(declaration) {
             continue;
         }
-        if declaration.type_parameters.len() != arguments.len() {
+        if !nominal_instance_arity_admits(declaration, arguments.len()) {
             return Err(format!("unsupported Body IR nominal type argument arity on {base}"));
         }
         return retain_nominal_instance(
@@ -625,6 +702,17 @@ fn collect_generic_nominal_type(
         );
     }
     Ok(())
+}
+
+/// Opaque Rust storage has no source fields to substitute. The native driver verifies omitted rustc defaults.
+pub(crate) fn opaque_rust_template(declaration: &NominalDeclaration) -> bool {
+    native_owner(declaration) && declaration.fields.is_empty() && declaration.derives.is_empty()
+}
+
+/// Keep authored layouts exact, while an opaque Rust application's written arguments may omit trailing defaults.
+fn nominal_instance_arity_admits(declaration: &NominalDeclaration, supplied: usize) -> bool {
+    let template = declaration.type_parameters.len();
+    template == supplied || (supplied < template && opaque_rust_template(declaration))
 }
 
 /// Reuse exact source or physical native instances before rejecting a recursive field expansion of their owner.
@@ -684,7 +772,12 @@ pub fn close_layout(instance: &NominalInstance) -> Result<NominalDeclaration, St
             identities.entry(key.clone()).or_insert_with(|| identity.clone());
         }
     }
-    result.name = nominal_symbol(&template.name, &instance.arguments);
+    if instance.arguments.is_empty() && !template.type_parameters.is_empty() && opaque_rust_template(template) {
+        result.type_parameters.clear();
+        result.type_parameter_count = 0;
+    } else {
+        result.name = nominal_symbol(&template.name, &instance.arguments);
+    }
     result.field_types.clear();
     for ty in &template.field_types {
         result.field_types.push(substitute(ty, names, &instance.arguments)?);
@@ -715,10 +808,16 @@ fn owner_template(
     module: &BodyIrModule,
     body: &Body,
 ) -> Result<Option<usize>, String> {
-    if body.locals.is_empty() || !matches!(body.locals[0].origin, LocalOrigin::Receiver { .. }) {
-        return Ok(None);
-    }
-    if let IncanType::Generic { base, .. } = &body.locals[0].ty {
+    receiver_template(constructors, module, NominalFrame::Authored(body).receiver())
+}
+
+/// Resolve an authored or closed receiver against the same source declaration table.
+fn receiver_template(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    receiver: Option<&IncanType>,
+) -> Result<Option<usize>, String> {
+    if let Some(IncanType::Generic { base, .. }) = receiver {
         for index in named_declarations(constructors, module, base)? {
             let declaration = &module.nominal_declarations[index];
             if admitted_owner(declaration) && !declaration.type_parameters.is_empty() {
@@ -751,7 +850,9 @@ fn admitted_owner(declaration: &NominalDeclaration) -> bool {
 
 /// Close receiver and field-dependent frame types while leaving the method's own parameters open for scheduling.
 pub fn close_owner_body(body: &Body, instance: &NominalInstance) -> Result<Body, String> {
-    close_owner_body_at(body, &instance.declaration.type_parameters, &instance.arguments)
+    let mut closed = close_owner_body_at(body, &instance.declaration.type_parameters, &instance.arguments)?;
+    closed.bind_declaring_receiver_signature();
+    Ok(closed)
 }
 
 /// Close the declaring owner's binders before a selected frame runs on a specialized receiver.

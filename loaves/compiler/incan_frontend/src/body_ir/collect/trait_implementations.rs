@@ -749,7 +749,8 @@ pub(super) fn adopted_slots<'facts>(
 ///
 /// Dependency-only slots use their provider-qualified key, while an explicitly imported supertrait can retain only its
 /// visible binding. Both forms must carry the checked standard slot identities from the registry's module. A source
-/// trait with the same spelling grants no inherited standard slots.
+/// trait with the same spelling grants no inherited standard slots. A supertrait outside the registry, as `Walk` is
+/// for `Reconstruct`, is the one the standard module declaring the subtrait names (#4308).
 pub(super) fn standard_supertrait_keys(type_info: &TypeCheckInfo, name: &str) -> Vec<String> {
     let mut keys = Vec::new();
     let mut pending = vec![name.to_owned()];
@@ -762,7 +763,9 @@ pub(super) fn standard_supertrait_keys(type_info: &TypeCheckInfo, name: &str) ->
             if !arguments.is_empty() {
                 continue;
             }
-            let Some(segments) = incan_lang::lang::stdlib::trait_method_module_segments(supertrait) else {
+            let Some(segments) = incan_lang::lang::stdlib::trait_method_module_segments(supertrait)
+                .or_else(|| standard_declaring_segments(type_info, &current))
+            else {
                 continue;
             };
             let Some(key) = retained_standard_trait_key(type_info, supertrait, &segments) else {
@@ -773,6 +776,27 @@ pub(super) fn standard_supertrait_keys(type_info: &TypeCheckInfo, name: &str) ->
         }
     }
     keys
+}
+
+/// The standard module that declares the checked standard slots retained under `key`.
+fn standard_declaring_segments(type_info: &TypeCheckInfo, key: &str) -> Option<Vec<String>> {
+    let root = incan_lang::lang::stdlib::STDLIB_ROOT;
+    type_info
+        .traits
+        .method_identities
+        .iter()
+        .filter(|((owner, _), identity)| owner == key && type_info.traits.is_standard_slot(identity))
+        .find_map(|(_, identity)| match &identity.origin {
+            incan_semantics_core::SymbolOrigin::Package { module_path, .. } => Some(
+                std::iter::once(root.to_owned())
+                    .chain(module_path.iter().cloned())
+                    .collect(),
+            ),
+            incan_semantics_core::SymbolOrigin::Module(path) if path.first().map(String::as_str) == Some(root) => {
+                Some(path.clone())
+            }
+            _ => None,
+        })
 }
 
 /// Resolve an already checked standard edge to its actual slot key, requiring the registered declaring module and an

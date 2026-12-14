@@ -1,0 +1,14 @@
+[project]
+name = "mixed_receipt"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[rust]
+name = "mixed_receipt_native"
+type = "lib"
+build-script = false
+
+[rust.source]
+root = "rust"

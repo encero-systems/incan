@@ -1,6 +1,5 @@
 """Read the pinned Rust compiler's target facts and cache immutable installation probes."""
 
-from rust::std::env import vars_os
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
@@ -9,6 +8,14 @@ from retained_reading_records import ReadingKind
 from retained_readings import file_reading
 from rust_activation import CfgSnapshot, TargetConfiguration
 from target_selection import build_host, cross_target, toolchain_host
+from request_environment import environment_value, rust_environment
+
+# rustc_session/src/session.rs reads the selection from the process. rustc_target/src/spec/base/apple/mod.rs
+# defines the exact environment names for the supported Apple OS targets.
+pub const DEPLOYMENT_INPUTS = [
+    "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET",
+    "TVOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET",
+]
 
 
 pub def target_configuration(rustc: str) -> Result[TargetConfiguration, str]:
@@ -92,6 +99,7 @@ def probed(rustc: str, arguments: list[str], settings: list[tuple[str, str]] = [
 pub def run_text(program: str, arguments: list[str], settings: list[tuple[str, str]]) -> Result[str, str]:
     """Run a program to completion with `settings` in its environment and return its stdout; a failure its stderr."""
     mut command = Command.new(program)
+    rust_environment(command)
     for argument in arguments:
         command.arg(argument)
     for name, value in settings:
@@ -120,11 +128,9 @@ pub def deployment_target(rustc: str, compiler: str, selection: list[tuple[str, 
 pub def inherited_deployment_selection() -> Result[list[tuple[str, str]], str]:
     """Every `*_DEPLOYMENT_TARGET` setting this process inherited, by name and exact value."""
     mut entries: list[tuple[str, str]] = []
-    for key, value in vars_os():
-        name = key.into_string().map_err((_) => "an environment name is not Unicode")?
-        if name.ends_with("_DEPLOYMENT_TARGET"):
-            setting = value.into_string().map_err((_) => "a deployment setting is not Unicode")?
-            entries.append((str(name), str(setting)))
+    for name in DEPLOYMENT_INPUTS:
+        if let Some(setting) = environment_value(name)?:
+            entries.append((name, setting))
     return Ok(entries)
 
 

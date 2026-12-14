@@ -1,0 +1,12 @@
+# behavior: Decoding bytes reads its checked source and returns independent text
+# expect-stdout:
+#   ink
+#   3
+
+def main() -> None:
+    source = b"ink"
+    data = source
+    match data.decode("utf-8", "strict"):
+        Ok(label) => println(label)
+        Err(_) => println("decode failed")
+    println(len(source))

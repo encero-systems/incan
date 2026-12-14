@@ -397,6 +397,16 @@ pub fn rusttype_forwarding_requires_metadata(type_name: &str, trait_name: &str, 
     .with_hint("Provide Rust ABI metadata for the backing type or use a local newtype wrapper instead")
 }
 
+/// An auto-trait obligation could not be decided from the admitted native storage facts.
+pub fn rust_thread_safety_evidence_missing(backing_type: &str, marker: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("Rust thread-safety evidence for `{backing_type}` is missing for `{marker}`"),
+        span,
+    )
+    .with_stable_code("INCAN-T0138")
+    .with_hint("Build with the selected native dependencies to admit their Rust facts")
+}
+
 /// Metadata proves the backing type does not satisfy a body-less rusttype trait adoption.
 pub fn rusttype_forwarding_trait_not_implemented(
     type_name: &str,

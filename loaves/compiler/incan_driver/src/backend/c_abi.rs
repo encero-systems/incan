@@ -5,7 +5,6 @@
 //! signature, or searches the host for a matching library.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::Write;
@@ -210,7 +209,9 @@ impl ClangToolchain {
 
     /// The verification's compiler and, when the platform's tool selects one for the target, the SDK's name.
     fn select(plan: &CAbiVerificationPlan) -> Result<(Self, Option<String>), CAbiVerificationError> {
-        if let Some(executable) = env::var_os("INCAN_C_ABI_CLANG").filter(|value| !value.is_empty()) {
+        if let Some(executable) =
+            crate::invocation_inputs::setting("INCAN_C_ABI_CLANG").filter(|value| !value.is_empty())
+        {
             let toolchain = Self {
                 executable: PathBuf::from(executable),
                 arguments: Vec::new(),

@@ -1,0 +1,5 @@
+"""Supply the facade's declaration."""
+
+pub def finish() -> int:
+    """Return the facade's result."""
+    return 42

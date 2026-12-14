@@ -74,7 +74,7 @@ def test_reservations_share_physical_memory_less_the_headroom() -> Result[None, 
 
 
 def test_explicit_options_override_the_defaults() -> Result[None, str]:
-    """`--jobs` selects the count and `--memory` the shared memory in GiB, before or after the operands."""
+    """The jobs, memory and per-invocation timeout can precede or follow the operands."""
     options = parse_options(["--jobs", "5", "oven", "evidence"], "2", 18, 7 * GIB)?
     assert options.jobs == 5
     assert options.memory == 6 * GIB
@@ -84,6 +84,8 @@ def test_explicit_options_override_the_defaults() -> Result[None, str]:
     assert parse_options(["oven", "evidence"], "2", 18, 4 * GIB)?.jobs == 2
     assert parse_options(["oven", "evidence", "--jobs", "1"], "", 18, 0)?.jobs == 1
     assert parse_options(["oven", "evidence", "--memory", "15"], "", 18, 128 * GIB)?.memory == 15 * GIB
+    assert parse_options(["oven", "evidence", "--timeout", "11"], "", 18, 0)?.timeout_seconds == 11
+    assert parse_options(["oven", "evidence", "--timeout", "0"], "", 18, 0).is_err()
     return Ok(None)
 
 
@@ -289,6 +291,7 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     fixture(root)?
+    write(root, "workspaces/oven/src/test_own_workspace.incn", "")?
     evidence = root.joinpath("evidence")
     logs = evidence.joinpath("oven-tests")
     planned = invocations(root, evidence, logs, 2)?
@@ -302,16 +305,20 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
         ["test", "src/test_alpha.incn"],
         ["test", "src/test_beta.incn"],
         ["test", "src/test_engine_protocol.incn"],
+        ["test", "src/test_own_workspace.incn"],
         ["test", models.joinpath("tests/test_record_scope.incn").0, "--profile", "release"],
         ["test", lowering.joinpath("tests/test_three.incn").0, "--profile", "release"],
         ["test", loaf_b.joinpath("tests/test_one.incn").0, "--profile", "release"],
         ["test", loaf_a.joinpath("tests/test_one.incn").0, "--profile", "release"],
         ["test", loaf_a.joinpath("tests/test_two.incn").0, "--profile", "release"],
     ]
-    assert [item.directory for item in planned] == ["", "", "", models.0, lowering.0, loaf_b.0, loaf_a.0, loaf_a.0]
+    assert [item.directory for item in planned] == [
+        "", "", "", root.joinpath("workspaces/oven").0, models.0, lowering.0, loaf_b.0, loaf_a.0, loaf_a.0,
+    ]
     assert oven_test_state_root(root, "").0 == root.joinpath(".agents/state/release-oven-tests").0
     assert oven_test_state_root(root, "/outside/oven-tests").0 == "/outside/oven-tests"
     assert [item.reservation for item in planned] == [
+        4 * GIB,
         4 * GIB,
         4 * GIB,
         4 * GIB,
@@ -321,9 +328,9 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
         4 * GIB,
         4 * GIB,
     ]
-    assert [item.alone for item in planned] == [false, false, true, false, false, false, false, false]
+    assert [item.alone for item in planned] == [false, false, true, false, false, false, false, false, false]
     workers = [oven_a.0, oven_b.0]
-    assert [item.workers for item in planned] == [workers, workers, workers, [], [], [], [], []]
+    assert [item.workers for item in planned] == [workers, workers, workers, [], [], [], [], [], []]
     assert oven_a.joinpath("src/test_beta.incn").is_file()
     assert oven_b.joinpath("src/test_alpha.incn").is_file()
     assert oven_a.joinpath("tests/fixture.txt").is_file()
@@ -336,7 +343,7 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
         assert contracts_projects.is_symlink()
         driver_fixture = contracts_projects.joinpath("refusals/unstable_facet/facet/main.rs")
         assert read(driver_fixture)? == "shared binary fixture"
-    assert planned[3].log.0 == logs.joinpath("003-test_record_scope.log").0
+    assert planned[4].log.0 == logs.joinpath("004-test_record_scope.log").0
     # Every invocation has exited before the worker checkouts go; the Loaf projects they name are not theirs to remove.
     remove_worker_projects(planned)?
     assert not oven_a.parent().parent().exists() and not oven_b.parent().parent().exists()
@@ -700,13 +707,36 @@ def test_a_running_invocation_is_probed_for_its_process_tree_at_most_once_a_seco
 
 
 def test_first_failure_stops_later_admission_and_cancels_a_running_child_tree() -> Result[None, str]:
-    """One real failure prevents queued work and stops a concurrently running shell plus its child."""
+    """The failure is diagnosed before cancellation, which stops a running tree without admitting queued work."""
+    scenario = "INCAN_OVEN_FAILURE_FIXTURE"
+    if get_or(scenario, "") == "1":
+        return check_first_failure_cancellation()
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    mut command = Command.new(executable)
+    test = "test_first_failure_stops_later_admission_and_cancels_a_running_child_tree"
+    command.args(["--exact", test, "--nocapture"]).env(scenario, "1")
+    output = command.output().map_err((error) => str(error))?
+    diagnostic = RustString.from_utf8_lossy(output.stderr).into_owned()
+    assert output.status.success(), diagnostic + str(RustString.from_utf8_lossy(output.stdout))
+    lines = [line for line in diagnostic.split("\n") if line != ""]
+    assert len(lines) >= 3, diagnostic
+    assert lines[0].startswith("driver-integration failed:") and lines[0].endswith("000-failure.log"), diagnostic
+    assert lines[1] == "first gate error" and lines[2] == "gate error detail", diagnostic
+    return Ok(None)
+
+
+def check_first_failure_cancellation() -> Result[None, str]:
+    """Run the scheduler with one failing command, one owned tree, and one queued command."""
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     logs = root.joinpath("logs")
     make_directory(logs)?
     failure = Invocation(
-        arguments=["-c", "while [ ! -e ready ]; do sleep 0.01; done; exit 1"],
+        name="driver-integration",
+        arguments=[
+            "-c",
+            "while [ ! -e ready ]; do sleep 0.01; done; printf 'first gate error\\ngate error detail\\n'; exit 1",
+        ],
         directory=root.0,
         reservation=GIB,
         log=logs.joinpath("000-failure.log"),
@@ -834,12 +864,12 @@ def test_start_error_drains_every_owned_process_tree() -> Result[None, str]:
     make_directory(logs)?
     mut planned: list[Invocation] = []
     for index in range(2):
+        # The drain signals the group and its leader. Record the first TERM without spawning a command inside the trap.
+        trap = f"trap 'trap \"\" TERM; wait \"$child\" || :; : > stopped-{index}; exit 0' TERM; "
+        shell = trap + f"echo $$ > root-{index}.pid; sleep 60 & child=$!; echo $child > child-{index}.pid; "
         planned.append(
             Invocation(
-                arguments=[
-                    "-c",
-                    f"trap 'touch stopped-{index}; exit 0' TERM; echo $$ > root-{index}.pid; " + f"sleep 60 & echo $! > child-{index}.pid; touch ready-{index}; wait",
-                ],
+                arguments=["-c", shell + f": > ready-{index}; wait"],
                 directory=root.0,
                 reservation=GIB,
                 log=logs.joinpath(f"00{index}-running.log"),
@@ -863,15 +893,16 @@ def test_start_error_drains_every_owned_process_tree() -> Result[None, str]:
     )
     message = refusal(run_all_failures("/bin/sh", planned, 3, 0))
     assert message.contains("cannot start `/bin/sh`"), message
-    assert root.joinpath("stopped-0").exists()
-    assert root.joinpath("stopped-1").exists()
     pids = [
         read_pid(root.joinpath("root-0.pid"))?,
         read_pid(root.joinpath("child-0.pid"))?,
         read_pid(root.joinpath("root-1.pid"))?,
         read_pid(root.joinpath("child-1.pid"))?,
     ]
-    assert live_pids(pids)? == [], f"start-error cleanup left processes alive: {pids}"
+    stopped = [index for index in range(2) if root.joinpath(f"stopped-{index}").is_file()]
+    alive = live_pids(pids)?
+    assert stopped == [0, 1], f"TERM markers found for invocations {stopped}; live PIDs {alive}; {message}"
+    assert alive == [], f"start-error cleanup left processes alive: {alive}"
     return Ok(None)
 
 
@@ -896,6 +927,39 @@ def test_timeout_stops_the_complete_child_tree_and_later_admission() -> Result[N
     )
     assert run_all_failures("/bin/sh", [timed, queued], 1, 0)? == [0]
     assert not root.joinpath("queued").exists()
+    pids = [read_pid(root.joinpath("root.pid"))?, read_pid(root.joinpath("child.pid"))?]
+    assert live_pids(pids)? == [], f"timeout cancellation left processes alive: {pids}"
+    return Ok(None)
+
+
+def test_timed_out_invoke_names_the_test_and_continues_the_inventory() -> Result[None, str]:
+    """The installed inventory kills a TERM-resistant test and its child, retains the timeout log, and continues."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    options = parse_options(["/bin/sh", root.0, "--timeout", "1", "--keep-going"], "", 1, 0)?
+    timed = Invocation(
+        name="test_stalled.incn",
+        arguments=["-c", "trap '' TERM; echo $$ > root.pid; sleep 60 & echo $! > child.pid; echo stalled; wait"],
+        directory=root.0,
+        reservation=GIB,
+        log=root.joinpath("stalled.log"),
+        timeout_seconds=options.timeout_seconds,
+    )
+    later = Invocation(
+        name="test_later.incn",
+        arguments=["-c", "echo 'test_later.incn::test_finishes PASSED'"],
+        directory=root.0,
+        reservation=GIB,
+        log=root.joinpath("later.log"),
+        timeout_seconds=options.timeout_seconds,
+    )
+    outcome = planned_outcome(options.oven, [timed, later], options.jobs, options.memory, options.keep_going)?
+    assert not outcome.succeeded
+    assert len(outcome.started) == 2
+    joined = join_logs(outcome.started, root.joinpath("joined.log"))?
+    assert "Oven invocation timed out: test_stalled.incn after 1s; log: " + timed.log.0 in joined
+    counts = summarize(joined, "test_later.incn::test_finishes\n")?
+    assert counts.failed == 1 and counts.passed == 1
     pids = [read_pid(root.joinpath("root.pid"))?, read_pid(root.joinpath("child.pid"))?]
     assert live_pids(pids)? == [], f"timeout cancellation left processes alive: {pids}"
     return Ok(None)

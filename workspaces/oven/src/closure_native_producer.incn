@@ -105,7 +105,7 @@ def compile_facet(
     archives = prepare_archives(selected.unit, inputs.out, selected.work, configuration)?
     if let Some(out) = inputs.out:
         verify_restored_out(out)?
-    mut request = base
+    mut request = base.clone()
     if selected.unit.activation.facet.domain == DependencyDomain.Host:
         request.profile = HOST_UNIT_PROFILE
     request.publisher = Some(

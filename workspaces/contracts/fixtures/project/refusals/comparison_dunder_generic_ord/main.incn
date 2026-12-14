@@ -1,0 +1,24 @@
+# behavior: A bool-returning ordering method with a different operand type cannot satisfy Ord (#1371)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   declares `def __gt__(self, other: Str) -> Bool`, which cannot supply `Ord`
+#   Use a type that provides `Ord`
+
+from std.derives.comparison import Ord
+
+
+model Column:
+    name: str
+
+    def __gt__(self, other: str) -> bool:
+        return self.name > other
+
+
+def greater[T with Ord](left: T, right: T) -> bool:
+    return left > right
+
+
+def main() -> None:
+    println(greater(Column(name="status"), Column(name="amount")))

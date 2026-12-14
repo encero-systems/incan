@@ -1,0 +1,23 @@
+# behavior: Both fields of a destructured dictionary tuple survive conditional use (#4135)
+# expect-stdout:
+#   ["one=one left", "one=one right"]
+#   ["one=one left"]
+
+def labels(keys: list[str], include_right: bool) -> list[str]:
+    mut entries: Dict[str, tuple[str, str]] = {}
+    for key in keys:
+        left = key + " left"
+        right = key + " right"
+        entries[key] = (left, right)
+    mut result: list[str] = []
+    for key in keys:
+        left, right = entries[key]
+        result.append(f"{key}={left}")
+        if include_right:
+            result.append(f"{key}={right}")
+    return result
+
+
+def main() -> None:
+    println(labels(["one"], true))
+    println(labels(["one"], false))

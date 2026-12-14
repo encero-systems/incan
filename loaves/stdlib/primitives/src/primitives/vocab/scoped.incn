@@ -1,5 +1,6 @@
 """Describe import-owned glyphs and leading-dot paths without assigning them host-language semantics."""
 
+from std.derives.copying import Clone
 from rust::serde import Deserialize as RustDeserialize, Serialize as RustSerialize
 from crate.primitives.vocab.transport import decode_vocab, encode_vocab
 
@@ -89,18 +90,18 @@ pub model ScopedSurfaceDescriptor:
 
     pub def with_eligibilities(self, eligible_in: list[ScopedSurfaceEligibility]) -> Self:
         """Append positive positions in declaration order."""
-        mut result = self
+        mut result = self.clone()
         result.eligible_in = result.eligible_in + eligible_in
         return result
 
     pub def with_receiver(self, receiver: ScopedSurfaceReceiver) -> Self:
         """Set the receiver policy retained in accepted leading-dot syntax."""
-        mut result = self
+        mut result = self.clone()
         result.receiver = Some(receiver)
         return result
 
     pub def pairwise_chain(self) -> Self:
         """Preserve repeated operator occurrences as pairwise links for formatting."""
-        mut result = self
+        mut result = self.clone()
         result.pairwise = true
         return result

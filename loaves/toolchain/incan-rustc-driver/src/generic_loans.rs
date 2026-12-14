@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use crate::error::PlanError;
-use crate::plan::GenericLoan;
+use crate::plan::{GenericLoan, PlanType};
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeFoldable, TypeFolder, TypeSuperFoldable, TypeVisitable, TypeVisitor};
 
 /// Bind only the native regions at retained source type-parameter occurrences. Equal native carriers do not imply
@@ -33,7 +33,11 @@ pub(crate) fn signature<'tcx>(
             .get_mut(slot)
             .ok_or_else(|| invalid("generic loan slot exceeds its signature"))?;
         let expected = crate::types::native_type(tcx, &site.ty)?;
-        if expected.visit_with(&mut ErasedLoans).is_continue() {
+        // A linked provider's model type argument can store an erased reference directly. Its source slot is
+        // authenticated by the same checked generic path as an erased lifetime inside a native ADT.
+        let linked_reference = matches!(site.ty, PlanType::ModelRef(..) | PlanType::ModelMutRef(..))
+            && matches!(expected.kind(), ty::Ref(region, _, _) if region.is_erased());
+        if !linked_reference && expected.visit_with(&mut ErasedLoans).is_continue() {
             continue;
         }
         loans.parameter = parameter;

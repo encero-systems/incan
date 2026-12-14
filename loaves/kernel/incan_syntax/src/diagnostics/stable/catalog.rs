@@ -730,21 +730,6 @@ pub(super) const RESULT_SOURCE_INVALID: DiagnosticCatalogEntry = DiagnosticCatal
     docs_url: None,
 };
 
-pub(super) const PLACE_BINDING_MIGRATION: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
-    code: "INCAN-T0125",
-    title: "Local binding copies a place that a place binding borrows",
-    severity: "warning",
-    phase: "typecheck",
-    summary: "This local receives an independent value from a place that a read-only or writable place binding borrows.",
-    explanation: "Under place bindings, bare and let declarations from a place borrow it read-only and mut declarations borrow it with write-through replacement. This declaration receives an independent value, and the warning does not change runtime behavior. Type annotations do not request copies; an explicit clone states an independent value.",
-    examples: &["mut title: str = page.title", "let saved = page.title"],
-    common_causes: &["Creating a local from an existing local, parameter, stored field or collection element."],
-    fixes: &[
-        "Use an explicit clone for an independent snapshot, or preserve the source through the borrow's last use.",
-    ],
-    docs_url: None,
-};
-
 pub(super) const EXPLICIT_OWNERSHIP_CONFLICT: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     code: "INCAN-T0126",
     title: "Explicit ownership access conflicts with a source dependency",
@@ -926,12 +911,13 @@ pub(super) const RUST_ITEM_WITHOUT_ADMITTED_FACTS: DiagnosticCatalogEntry = Diag
     title: "Rust item without admitted facts",
     severity: "error",
     phase: "typecheck",
-    summary: "Checked metadata found no admitted Rust facts for an item a `rust::` import names from a local crate.",
-    explanation: "Checked metadata starts no native work: it neither compiles a local Rust crate nor runs rustc to describe its items. It reads the facts a build of the project admitted for the crate. When no build admitted facts for the crate, or an input of the crate's library changed since it was built, an import of its item is refused, naming the crate and what changed. A build of the project admits the facts, after which checked metadata reads them without native work.",
+    summary: "The selected Rust facts lack an imported item or evidence for a required auto trait.",
+    explanation: "Checked metadata reads the facts a build of the project admitted. When a crate has no admitted facts, an import of its item is refused, naming the crate and any changed inputs. For a required Send or Sync obligation, a public type signature may be present while its storage evidence is missing. A build of the project can admit the evidence from the selected native dependencies.",
     examples: &["from rust::leafy import value"],
     common_causes: &[
         "The project was never built since the local Rust crate was added.",
         "The crate's sources, compile command, environment or linked libraries changed since the last build.",
+        "A published Rust cache provides the public item without its thread-safety evidence.",
     ],
     fixes: &["Build the project once, then ask for its metadata again."],
     docs_url: Some("https://encero-systems.github.io/incan/tooling/reference/checked_api_metadata/"),
@@ -966,10 +952,77 @@ pub(super) const STATIC_VALUE_CANNOT_BE_COPIED: DiagnosticCatalogEntry = Diagnos
     docs_url: Some("https://encero-systems.github.io/incan/language/reference/static_storage/"),
 };
 
+pub(super) const STATIC_TYPE_CANNOT_BE_SHARED: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0141",
+    title: "Static type cannot be shared by every thread",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A static's declared type must be safe to share between threads.",
+    explanation: "Every thread shares the module's static storage cell. A generator cannot be shared between threads, even when it is nested inside the declared type or the initializer does not populate it.",
+    examples: &["static pending: dict[str, Generator[int]] = {}"],
+    common_causes: &["A generator stored directly or through a field, element, payload, or type argument."],
+    fixes: &["Keep the generator local to a function, or consume it there and store its items in a thread-safe type."],
+    docs_url: Some("https://encero-systems.github.io/incan/language/reference/static_storage/"),
+};
+
+const CONST_ZERO_DIVISOR: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0144",
+    title: "Zero divisor in a const initializer",
+    severity: "error",
+    phase: "typecheck",
+    summary: "The divisor of a constant division, floor division or remainder is zero.",
+    explanation: "A const initializer must evaluate during checking. Dividing by zero does not produce a constant value.",
+    examples: &["const VALUE = 1 // 0"],
+    common_causes: &["The divisor is a literal zero or a constant expression that evaluates to zero."],
+    fixes: &["Use a nonzero divisor."],
+    docs_url: Some("https://encero-systems.github.io/incan/language/explanation/consts/"),
+};
+
+const CONST_NEWTYPE_RUNTIME_VALIDATION: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0142",
+    title: "Runtime newtype validation in a const initializer",
+    severity: "error",
+    phase: "typecheck",
+    summary: "Constructing the newtype requires a runtime validation hook.",
+    explanation: "A const initializer cannot execute an ordinary function, including a newtype's checked construction hook.",
+    examples: &[],
+    common_causes: &["A const calls a newtype constructor that must run from_underlying."],
+    fixes: &["Construct and validate the value at runtime."],
+    docs_url: Some("https://encero-systems.github.io/incan/language/explanation/consts/"),
+};
+
+const CONST_RUST_ITEM_UNPROVEN: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0143",
+    title: "Rust import does not establish a constant",
+    severity: "error",
+    phase: "typecheck",
+    summary: "The Rust import does not supply a metadata-proven constant value.",
+    explanation: "A Rust import in a const initializer must resolve to an item with checked constant metadata. Importing a function does not give it the type of the destination.",
+    examples: &["from rust::std::mem import size_of\nconst VALUE: int = size_of"],
+    common_causes: &["The imported item is a function, or its Rust item metadata is unavailable."],
+    fixes: &[
+        "Import a Rust constant with the required type.",
+        "Use the item in runtime code.",
+    ],
+    docs_url: Some("https://encero-systems.github.io/incan/language/explanation/consts/"),
+};
+
+const LOCAL_BINDING_SHADOWED: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0145",
+    title: "Local declaration shadows an existing binding",
+    severity: "warning",
+    phase: "typecheck",
+    summary: "An explicit local declaration hides a visible local or parameter in the same callable.",
+    explanation: "The initializer uses the prior binding. After the declaration, its name resolves to the new binding until that declaration's scope ends. The warning identifies both declaration sites.",
+    examples: &["def next(count: int) -> int:\n    let count = count + 1\n    return count"],
+    common_causes: &["A let or mut declaration reuses the name of a local or parameter."],
+    fixes: &["Give the new binding a distinct name if both values are needed."],
+    docs_url: Some("https://encero-systems.github.io/incan/language/reference/assignments/"),
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     OWNERSHIP_BOUNDARY_UNPROVABLE,
     RESULT_SOURCE_INVALID,
-    PLACE_BINDING_MIGRATION,
     EXPLICIT_OWNERSHIP_CONFLICT,
     STORE_RESERVED_MODEL_FIELD,
     RECORD_MEMBER_IDENTITY_COLLISION,
@@ -983,12 +1036,17 @@ pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     RUST_ITEM_WITHOUT_ADMITTED_FACTS,
     EXPRESSION_WITHOUT_TYPE,
     STATIC_VALUE_CANNOT_BE_COPIED,
+    STATIC_TYPE_CANNOT_BE_SHARED,
+    CONST_ZERO_DIVISOR,
+    CONST_NEWTYPE_RUNTIME_VALIDATION,
+    CONST_RUST_ITEM_UNPROVEN,
     PARSER_SYNTAX,
     BIDIRECTIONAL_CONTROL_IN_SOURCE,
     MALFORMED_UNICODE_SCALAR_ESCAPE,
     TYPECHECK,
     UNREACHABLE_CODE,
     CONFUSABLE_IDENTIFIER,
+    LOCAL_BINDING_SHADOWED,
     RUST_BORROW_SPELLING,
     SELF_MUTATION_REQUIRES_MUT_SELF,
     VALUE_WITHOUT_PRINTED_FORM,

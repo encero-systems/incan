@@ -1,0 +1,65 @@
+# behavior: Owning returns preserve a selected field, values taken on either branch or a loop exit, a captured value, and a list built over repeated iterations
+# expect-stdout:
+#   3
+#   4
+#   5
+#   6
+#   7
+#   [0, 1, 2]
+
+enum Value:
+    Count(int)
+
+model Decoded:
+    value: Value
+    metadata: list[int]
+
+def decode(count: int) -> Decoded:
+    return Decoded(value=Value.Count(count), metadata=[0])
+
+def field_out() -> Value:
+    decoded = decode(3)
+    return decoded.value
+
+def choose(flag: bool, count: int) -> Value:
+    value = Value.Count(count)
+    mut selected = Value.Count(0)
+    if flag:
+        selected = value
+    else:
+        selected = value
+    return selected
+
+def loop_exit() -> Value:
+    value = Value.Count(6)
+    mut remaining = 2
+    mut selected = Value.Count(0)
+    while true:
+        remaining -= 1
+        if remaining == 0:
+            selected = value
+            break
+    return selected
+
+def number(value: Value) -> int:
+    match value:
+        Value.Count(count) => return count
+
+def capture() -> int:
+    value = Value.Count(7)
+    callback = () => number(value)
+    return callback()
+
+def collect() -> list[int]:
+    mut values: list[int] = []
+    for index in range(3):
+        values.append(index)
+    return values
+
+def main() -> None:
+    println(number(field_out()))
+    println(number(choose(true, 4)))
+    println(number(choose(false, 5)))
+    println(number(loop_exit()))
+    println(capture())
+    println(collect())

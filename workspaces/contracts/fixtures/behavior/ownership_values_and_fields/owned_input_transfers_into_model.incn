@@ -1,0 +1,13 @@
+# behavior: An owned string transfers into a model field (#4199)
+# expect-stdout:
+#   a
+
+model Tag:
+    pub name: str
+
+def make(name: Owned[str]) -> Owned[Tag]:
+    return Tag(name=name)
+
+def main() -> None:
+    tag = make("a")
+    println(tag.name)

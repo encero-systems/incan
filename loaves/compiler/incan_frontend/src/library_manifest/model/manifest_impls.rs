@@ -4,37 +4,21 @@ use super::{
     CheckedExportKind, CheckedExportProjection, CheckedNamedExport, LIBRARY_MANIFEST_FORMAT, LibraryContractMetadata,
     LibraryExports, LibraryIdentityGraph, LibraryManifest, LibraryManifestError, Path, RawLibraryManifest,
     SoftKeywordExports, alias_export_from_checked, class_export_from_checked, const_export_from_checked,
-    enum_export_from_checked, fs, function_export_from_checked, model_export_from_checked, newtype_export_from_checked,
-    partial_export_from_checked, retained, rewrite_type_ref_names, static_export_from_checked,
-    trait_export_from_checked, type_alias_export_from_checked, validate_raw_manifest,
+    enum_export_from_checked, function_export_from_checked, model_export_from_checked, newtype_export_from_checked,
+    partial_export_from_checked, rewrite_type_ref_names, static_export_from_checked, trait_export_from_checked,
+    type_alias_export_from_checked, validate_raw_manifest,
 };
 
 impl LibraryManifest {
-    /// Encode one independently addressed compiler-record value through the generation-bound compact transport.
-    ///
-    /// Installation first validates the complete ordinary manifest with this compiler. The sealed record profile then
-    /// uses this self-describing encoding for each declaration or metadata value separately; it never combines them
-    /// into a selectable whole-manifest cache.
-    pub fn encode_compiler_record_value<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, LibraryManifestError> {
-        retained::encode_value(value).map_err(LibraryManifestError::Serialize)
+    /// The published format includes the version gate for explicit ownership declarations.
+    pub(crate) fn publication_format(&self) -> u32 {
+        if self.manifest_format == LIBRARY_MANIFEST_FORMAT && self.has_explicit_ownership_contracts() {
+            super::OWNERSHIP_MANIFEST_FORMAT
+        } else {
+            self.manifest_format
+        }
     }
 
-    /// Decode one authenticated compiler-record value into the family selected by its sealed record identity.
-    pub(crate) fn decode_compiler_record_value<T: serde::de::DeserializeOwned>(
-        content: &[u8],
-    ) -> Result<T, LibraryManifestError> {
-        retained::decode_value(content).map_err(LibraryManifestError::Parse)
-    }
-
-    /// Encode already admitted facts for a private generation-bound cache, preserving the public JSON contract.
-    pub(crate) fn encode_retained(&self) -> Result<Vec<u8>, String> {
-        super::retained::encode(self)
-    }
-
-    /// Decode a private cache after its caller verifies the exact compiler and source-file generations.
-    pub(crate) fn decode_retained(bytes: &[u8]) -> Result<Self, String> {
-        super::retained::decode(bytes)
-    }
     /// Create a new manifest seeded with the current compiler version and format version.
     pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
         Self {
@@ -76,90 +60,14 @@ impl LibraryManifest {
         manifest
     }
 
-    /// Validate and encode this manifest before a caller atomically publishes it beside immutable sidecars.
-    pub fn to_json_string(&self) -> Result<String, LibraryManifestError> {
-        let raw = RawLibraryManifest::from_semantic(self);
-        validate_raw_manifest(&raw)?;
-        let content =
-            serde_json::to_string_pretty(&raw).map_err(|error| LibraryManifestError::Serialize(error.to_string()))?;
-        Ok(format!("{content}\n"))
-    }
-
-    /// Validate the ordinary manifest contract without rendering its public JSON presentation.
+    /// Validate the checked library contract before publishing or replaying facts.
     pub(crate) fn validate_contract(&self) -> Result<(), LibraryManifestError> {
         validate_raw_manifest(&RawLibraryManifest::from_semantic(self))
     }
 
-    /// Read, decode, validate, and convert a manifest from disk.
+    /// Read the checked facts selected by a library publication marker.
     pub fn read_from_path(path: &Path) -> Result<Self, LibraryManifestError> {
-        let content = fs::read_to_string(path).map_err(|source| LibraryManifestError::Read {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Self::from_json_str(&content)
-    }
-
-    /// Decode, validate, and convert a manifest from JSON text.
-    ///
-    /// The format gate runs before the full decode, and the order is the point. `RawLibraryManifest` deserializes
-    /// every typed field, so a manifest written by a newer compiler fails inside serde on a variant this build has
-    /// never heard of, and it fails there *before* `validate_manifest_version` can say which format it is. The
-    /// reader then reports an opaque parse error for what is really a version mismatch, which is the one case the
-    /// format number exists to make legible. Reading just that number first keeps the designed refusal reachable
-    /// however far the shape has moved. See #1339.
-    pub fn from_json_str(content: &str) -> Result<Self, LibraryManifestError> {
-        Self::require_supported_manifest_format(content)?;
-        Self::decode_validated_json(content)
-    }
-
-    /// Decode records produced and sealed by this exact compiler generation.
-    ///
-    /// The compiler-record profile is already the format gate, so this path avoids scanning the assembled document
-    /// once for its format and a second time for its typed fields. Semantic manifest validation remains unchanged.
-    pub(crate) fn from_compiler_record_json(content: &str) -> Result<Self, LibraryManifestError> {
-        Self::decode_validated_json(content)
-    }
-
-    /// Decode and validate one manifest after the caller has applied its transport-specific format gate.
-    fn decode_validated_json(content: &str) -> Result<Self, LibraryManifestError> {
-        let raw: RawLibraryManifest = {
-            let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_frontend::decode_manifest_json", bytes = content.len()).entered();
-            serde_json::from_str(content).map_err(|err| LibraryManifestError::Parse(err.to_string()))?
-        };
-        {
-            let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_frontend::validate_manifest", loaf = %raw.name).entered();
-            validate_raw_manifest(&raw)?;
-        }
-        let _invocation =
-            tracing::trace_span!(target: "incan::invocation", "incan_frontend::convert_manifest", loaf = %raw.name)
-                .entered();
-        raw.into_semantic()
-    }
-
-    /// Refuse a manifest whose declared format this build does not implement, before decoding its body.
-    ///
-    /// Only `manifest_format` is read. Serde ignores the unknown fields around it, so this succeeds on any shape a
-    /// future compiler writes, which is exactly what lets the refusal name the format instead of the first field
-    /// that failed to parse. A manifest with no `manifest_format` at all is left to the full decode to reject, so
-    /// this adds a refusal and never replaces one.
-    fn require_supported_manifest_format(content: &str) -> Result<(), LibraryManifestError> {
-        #[derive(serde::Deserialize)]
-        struct DeclaredFormat {
-            manifest_format: u32,
-        }
-        let Ok(declared) = serde_json::from_str::<DeclaredFormat>(content) else {
-            return Ok(());
-        };
-        if !matches!(
-            declared.manifest_format,
-            LIBRARY_MANIFEST_FORMAT | super::OWNERSHIP_MANIFEST_FORMAT
-        ) {
-            return Err(LibraryManifestError::Invalid(format!(
-                "unsupported manifest_format {} (expected {})",
-                declared.manifest_format, LIBRARY_MANIFEST_FORMAT
-            )));
-        }
-        Ok(())
+        crate::loaf_index::read_fact_manifest(path, false)
     }
 }
 

@@ -10,7 +10,7 @@ from store_path_conversion import snapshot
 pub def text(found: Result[Lookup, StoreError]) -> str:
     """A lookup as text: the value, `<deleted>`, `<absent>`, or `<integrity>` and the like for an error."""
     match found:
-        Err(error) => return f"<{error.kind}>"
+        Err(error) => return f"<{error.kind.value()}>"
         Ok(outcome) =>
             match outcome:
                 Lookup.Found(value) =>

@@ -1,0 +1,28 @@
+# behavior: A consuming callable cannot supply a lending input when the native value cannot be cloned (#3895).
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Cannot pass consuming callable 'consume' to a lending input
+#   cannot be cloned
+#   Write 'Owned[T]' on the slot or pass a reader
+
+from rust::std::sync import Mutex
+
+
+def consume(item: Mutex[int]) -> bool:
+    """Take ownership of the native input."""
+    saved = Some(item)
+    return saved.is_some()
+
+
+def call_and_keep(predicate: (Mutex[int]) -> bool) -> bool:
+    """Use the original owner after the call through the predicate."""
+    item = Mutex.new(7)
+    accepted = predicate(item)
+    return accepted and not item.is_poisoned()
+
+
+def main() -> None:
+    """Try to give a lending slot a callback that keeps the value."""
+    println(call_and_keep(consume))

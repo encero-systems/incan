@@ -1,0 +1,18 @@
+# behavior: Slicing bytes through a local reads the source and evaluates its dynamic bound once
+# expect-stdout:
+#   true
+#   true
+#   2
+
+def bound(mut counts: list[int]) -> int:
+    counts.append(1)
+    return 1
+
+def main() -> None:
+    data = b"abcd"
+    view = data
+    mut counts = [0]
+    selected = view[bound(counts):3]
+    println(selected == b"bc")
+    println(data == b"abcd")
+    println(len(counts))

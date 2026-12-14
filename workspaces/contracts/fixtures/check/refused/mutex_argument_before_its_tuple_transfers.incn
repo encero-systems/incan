@@ -1,0 +1,12 @@
+# behavior: A mutex tuple field cannot be copied before the tuple transfers in the same call (#4158).
+# expect-diagnostic: INCAN-T0126
+
+from rust::std::sync import Mutex
+
+def inspect(value: Mutex[int], owner: Option[tuple[Mutex[int], int]]) -> None:
+    println(value.is_poisoned())
+    println(owner.is_some())
+
+def main() -> None:
+    owner: tuple[Mutex[int], int] = (Mutex.new(4), 7)
+    inspect(owner.0, Some(owner))

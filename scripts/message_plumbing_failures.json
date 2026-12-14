@@ -89,7 +89,7 @@
     "_decode_text": "IoError",
     "activate_unit": "IntakeError",
     "admit": "StoreError",
-    "admit_content_revisions": "StoreError",
+    "verify_content_revisions": "StoreError",
     "admit_dictionary": "CrumbError",
     "args": "EnvironError",
     "b64decode": "EncodingError",

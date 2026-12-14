@@ -75,8 +75,9 @@ fn checked_graph(source: &str, owner: &str) -> Result<flow::Graph, Box<dyn std::
 /// Exact classified places, loan paths and match roles cannot be replaced while retaining an access tag or span.
 #[test]
 fn signature_block_value_use_mutations_reject_access_substitution() -> Result<(), Box<dyn std::error::Error>> {
+    // RFC 129: `header` borrows the element read-only, so the classified accesses are the two reads through it.
     let snapshot = checked_graph(
-        "enum Family:\n    Local\ndef read_family(value: str) -> Result[Family, str]:\n    return Ok(Family.Local)\ndef collect(seed: Owned[int], rows: list[list[str]]) -> Result[Family, str]:\n    header = rows[0]\n    family = read_family(header[3])?\n    return Ok(family)\n",
+        "enum Family:\n    Local\ndef read_family(value: str) -> Result[Family, str]:\n    return Ok(Family.Local)\ndef collect(seed: Owned[int], rows: list[list[str]]) -> Result[Family, str]:\n    header = rows[0]\n    family = read_family(header[3])?\n    fallback = read_family(header[2])?\n    return Ok(family)\n",
         "collect",
     )?;
     let retained = snapshot
@@ -181,12 +182,30 @@ fn signature_block_classifies_snapshot_and_element_field_reads() -> Result<(), B
         "@derive(Clone)\nmodel Cell:\n    value: str\ndef keep(value: str) -> str:\n    return value\ndef decode(seed: Owned[int]) -> str:\n    values = [Cell(value=\"a\")]\n    return keep(values[0].value)\n",
     )?;
 
-    require_unavailable(
+    // RFC 129: `header` borrows the element read-only, so the source flow reads through that borrow. An element of
+    // an explicit Owned input is still not a classified read, and admission refuses the ordinary argument.
+    let owned_rows = checked(
         "enum Family:\n    Local\ndef read_family(value: str) -> Result[Family, str]:\n    return Ok(Family.Local)\ndef collect(seed: Owned[int], rows: Owned[list[list[str]]]) -> Result[Family, str]:\n    header = rows[0]\n    family = read_family(header[3])?\n    return Ok(family)\n",
-        "collect",
-        "ordinary argument requires inferred access or mutable binding facts",
-        "header[3]",
     )?;
+    let owned_flow = owned_rows
+        .type_info
+        .protocols
+        .explicit_input_flow
+        .iter()
+        .find(|(identity, _)| identity.declaration_name == "collect")
+        .map(|(_, flow)| flow);
+    let Some(InputFlow::Checked { graph, .. }) = owned_flow else {
+        return Err(format!("owned collect lost its source flow: {owned_flow:?}").into());
+    };
+    assert!(graph.value_uses.is_empty(), "an Owned input's element was classified");
+    assert!(
+        matches!(owned_rows.errors.as_slice(), [error]
+            if error.stable_code() == Some("INCAN-T0123")
+                && error.message
+                    == "Ownership contract cannot be proved: ordinary non-Copy input requires its inferred access proof"),
+        "{:?}",
+        owned_rows.errors
+    );
     require_unavailable(
         "@derive(Clone)\nmodel Cell:\n    value: str\ndef keep(value: str) -> str:\n    return value\ndef decode(values: Borrowed[list[Cell]], proof: Owned[int] = 0) -> str:\n    return keep(values[0].value)\n",
         "decode",
@@ -351,18 +370,29 @@ fn signature_block_refuses_open_or_dependent_call_result_fields() -> Result<(), 
         "expression is not a stored place",
         "view(value)",
     )?;
-    require_unavailable(
-        "@derive(Clone)\nmodel Metadata:\n    value: str\nmodel Envelope:\n    metadata: Borrowed[Metadata]\ndef make(value: Borrowed[Metadata]) -> Envelope from value:\n    return Envelope(metadata=value)\ndef observe(value: Metadata) -> int:\n    return 1\ndef inspect(seed: Owned[int], value: Borrowed[Metadata]) -> int:\n    return observe(make(value).metadata)\n",
-        "inspect",
-        "expression is not a stored place",
-        "make(value)",
-    )?;
-    require_unavailable(
-        "@derive(Clone)\nmodel Metadata:\n    value: str\n@derive(Clone)\nmodel Description:\n    metadata: Metadata\ndef make(value: Borrowed[Description]) -> Owned[Description] from value:\n    return Description(metadata=value.metadata)\ndef observe(value: Metadata) -> int:\n    return 1\ndef inspect(seed: Owned[int], value: Borrowed[Description]) -> int:\n    return observe(make(value).metadata)\n",
-        "inspect",
-        "expression is not a stored place",
-        "make(value)",
-    )
+    Ok(())
+}
+
+/// Projection from dependent result storage reads its source loan through the last projection.
+#[test]
+fn signature_block_reads_owned_result_projection_under_its_source_loan() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"model Description:
+    value: int
+def make(value: Borrowed[Description]) -> Owned[Description] from value:
+    return Description(value=value.value)
+def inspect(value: Borrowed[Description]) -> int:
+    return make(value).value
+"#;
+    let graph = checked_graph(source, "inspect")?;
+    assert_eq!(graph.invocations.len(), 1);
+    assert!(graph.nodes.iter().any(|node| {
+        matches!(&node.event, flow::Event::Access { access: flow::Access::Read, through: Some(id), .. }
+        if source.get(node.span.start..node.span.end) == Some("make(value).value")
+            && graph.loans.get(id.0).is_some_and(|loan| {
+                source.get(loan.span.start..loan.span.end) == Some("make(value)")
+            }))
+    }));
+    Ok(())
 }
 
 /// The outer canonical Field identity is part of classification authority; changing it after checking must close the
@@ -693,19 +723,19 @@ fn signature_block_refuses_open_payload_variant_fresh_ordinary_route() -> Result
     )
 }
 
-/// A payload-variant constructor used as a function value cannot impersonate a checked fieldless enum value.
+/// A payload-variant constructor used as a callback needs proved access at the argument.
 #[test]
 fn signature_block_refuses_payload_variant_callback_fresh_ordinary_route() -> Result<(), Box<dyn std::error::Error>> {
     require_unavailable(
         "enum Projection:\n    Named(str)\ndef invoke(factory: (str) -> Projection) -> Projection:\n    return factory(\"value\")\ndef inspect(seed: Owned[int]) -> Projection:\n    return invoke(Projection.Named)\n",
         "inspect",
-        "call result needs retained dependency facts",
-        "invoke(Projection.Named)",
+        "ordinary argument requires inferred access or mutable binding facts",
+        "Projection.Named",
     )
 }
 
-/// Constructor fields consume exact whole transferable values once. Borrowed and explicitly owned parameters do not
-/// borrow this route, and a second use after the admitted move remains a checked T0126 conflict.
+/// Constructor fields consume exact whole transferable values once. Borrowed inputs remain refused, and a second
+/// use after either an explicit or inferred move remains a checked T0126 conflict.
 #[test]
 fn signature_block_classifies_enum_parameter_and_local_list_moves() -> Result<(), Box<dyn std::error::Error>> {
     let enum_value = checked(
@@ -724,15 +754,14 @@ fn signature_block_classifies_enum_parameter_and_local_list_moves() -> Result<()
         source::BORROWED_VALUE_IN_OWNED_FIELD,
         "family",
     )?;
-    require_unavailable(
+    let owned_value = checked(
         "enum Family:\n    Local\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Owned[Family]) -> Field:\n    return Field(family=family)\n",
-        "collect",
-        "non-Copy constructor field needs checked ownership transfer materialization",
-        "family",
     )?;
+    require_checked(&owned_value, "collect")?;
 
     for source in [
         "enum Family:\n    Local\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Family) -> Field:\n    first = Field(family=family)\n    second = Field(family=family)\n    return second\n",
+        "model Field:\n    value: str\ndef collect(value: Owned[str]) -> Field:\n    first = Field(value=value)\n    return Field(value=value)\n",
     ] {
         let checker = checked(source)?;
         assert!(

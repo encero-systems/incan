@@ -6,9 +6,9 @@ use super::TypeChecker;
 use crate::ast::{CallArg, Expr, Spanned};
 use crate::diagnostics::errors;
 use crate::resolved_type_subst::map_resolved_type_leaves;
-use crate::symbols::{CallableParam, ResolvedType, TypeInfo};
-use incan_lang::interop::{RustFunctionSig, RustItemKind, rust_auto_trait, rust_callable_trait};
-use incan_lang::lang::types::collections::{self, CollectionTypeId};
+use crate::symbols::{CallableParam, ResolvedType};
+use incan_lang::interop::{RustFunctionSig, rust_auto_trait, rust_callable_trait};
+use incan_lang::lang::traits::TraitId;
 use incan_semantics_core::body_ir::NativeClosureStorage;
 
 impl TypeChecker {
@@ -151,7 +151,7 @@ impl TypeChecker {
                 } else {
                     ty.clone()
                 };
-                self.check_rust_callback_storage(signature, &parameter.type_display, expression);
+                self.check_rust_callback_storage(signature, owner_path, &parameter.type_display, expression, &checked);
                 checked
             })
             .collect()
@@ -197,13 +197,15 @@ impl TypeChecker {
         true
     }
 
-    /// Retain owned environments only after each requested auto trait is proved for every captured value.
+    /// Validate the selected callable storage before retaining the environment's native admission.
     /// Unbounded native binders still have no callable storage contract; missing evidence names the capture.
     fn check_rust_callback_storage(
         &mut self,
         signature: &RustFunctionSig,
+        callee: &str,
         parameter: &str,
         expression: &Spanned<Expr>,
+        checked: &ResolvedType,
     ) {
         if signature.type_params.iter().any(|declared| declared == parameter)
             && self.rust_bound_callable_type(signature, parameter).is_none()
@@ -230,7 +232,10 @@ impl TypeChecker {
             }
             return;
         };
-        let Some(captures) = self.capturing_callables.captures.get(&origin).cloned() else {
+        if self.refuse_owned_callback_duplication(signature, callee, parameter, expression, origin, checked) {
+            return;
+        }
+        let Some(captures) = self.capturing_callables.captures.get(&origin) else {
             return;
         };
         let mut storage = NativeClosureStorage {
@@ -249,8 +254,23 @@ impl TypeChecker {
                 }
                 _ => continue,
             };
-            for capture in &captures {
-                if !self.capture_has_native_auto_trait(&capture.ty, marker, 0) {
+            for capture in captures {
+                let borrowed = matches!(capture.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_));
+                let proven = if borrowed {
+                    Some(false)
+                } else {
+                    self.native_thread_safety(&capture.ty, marker)
+                };
+                if proven.is_none() {
+                    self.errors
+                        .push(crate::diagnostics::errors::rust_thread_safety_evidence_missing(
+                            &self.diagnostic_type(&capture.ty),
+                            marker,
+                            expression.span,
+                        ));
+                    return;
+                }
+                if proven == Some(false) {
                     self.errors
                         .push(crate::diagnostics::errors::rust_callback_capture_missing_auto_trait(
                             &capture.name,
@@ -268,6 +288,42 @@ impl TypeChecker {
         retained.sync |= storage.sync;
     }
 
+    /// Native callback lowering passes capture-free functions as pointers and owns capturing environments in a box.
+    /// The box's callable interface does not supply Copy or Clone, even if its hidden fields satisfy the bound.
+    fn refuse_owned_callback_duplication(
+        &mut self,
+        signature: &RustFunctionSig,
+        callee: &str,
+        parameter: &str,
+        expression: &Spanned<Expr>,
+        origin: crate::ast::Span,
+        checked: &ResolvedType,
+    ) -> bool {
+        if self.closure_has_capture_environment(origin) != Some(true)
+            || self.rust_bound_callable_type(signature, parameter).is_none()
+        {
+            return false;
+        }
+        let Some(bound) = signature.bounds.iter().find(|bound| {
+            bound.self_type == parameter
+                && bound.type_arguments.is_empty()
+                && bound.associated_type_bindings.is_empty()
+                && (self.rust_copy_trait(&bound.path) || self.rust_trait_matches(&bound.path, TraitId::Clone))
+        }) else {
+            return false;
+        };
+        self.errors.push(errors::generic_bound_not_satisfied(
+            callee,
+            parameter,
+            &bound.path,
+            errors::GenericBoundTarget::Trait,
+            &self.diagnostic_source_type(checked),
+            errors::TypeArgumentOrigin::Inferred,
+            expression.span,
+        ));
+        true
+    }
+
     /// Find the originating closure behind parentheses and immutable local aliases, preserving lexical identity.
     pub(in crate::typechecker) fn native_closure_origin(&self, expression: &Spanned<Expr>) -> Option<crate::ast::Span> {
         match &expression.node {
@@ -280,200 +336,73 @@ impl TypeChecker {
             _ => None,
         }
     }
+}
 
-    /// Prove a captured native carrier from exact retained impl templates, recursively satisfying their conditions.
-    /// Reference captures cannot authorize escaping borrowed storage, and incomplete evidence stays fail-closed.
-    pub(in crate::typechecker) fn capture_has_native_auto_trait(
-        &self,
-        ty: &ResolvedType,
-        marker: &str,
-        depth: usize,
-    ) -> bool {
-        if depth > 24 || matches!(ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_)) {
-            return false;
-        }
-        if self.has_forwarded_auto_trait_evidence(ty, marker) {
-            return true;
-        }
-        if let ResolvedType::Generic(name, arguments) = ty
-            && matches!(
-                collections::from_str(name),
-                Some(
-                    CollectionTypeId::List
-                        | CollectionTypeId::Dict
-                        | CollectionTypeId::Set
-                        | CollectionTypeId::Option
-                        | CollectionTypeId::Result
-                        | CollectionTypeId::FrozenList
-                        | CollectionTypeId::FrozenDict
-                        | CollectionTypeId::FrozenSet
-                )
-            )
-        {
-            return arguments
-                .iter()
-                .all(|argument| self.capture_has_native_auto_trait(argument, marker, depth + 1));
-        }
-        if let ResolvedType::Tuple(arguments) = ty {
-            return arguments
-                .iter()
-                .all(|argument| self.capture_has_native_auto_trait(argument, marker, depth + 1));
-        }
-        if let Some(proven) = self.source_capture_has_native_auto_trait(ty, marker, depth) {
-            return proven;
-        }
-        let native = self.auto_trait_native_type(ty);
-        if matches!(marker, "Send" | "Sync")
-            && let Some((base, definition, arguments, _)) = self.rust_identity_for_type(&native)
-        {
-            let owner = definition.as_deref().unwrap_or(&base);
-            if arguments.len() == 1 {
-                if matches!(owner, "std::sync::Arc" | "alloc::sync::Arc") {
-                    return self.capture_has_native_auto_trait(&arguments[0], "Send", depth + 1)
-                        && self.capture_has_native_auto_trait(&arguments[0], "Sync", depth + 1);
-                }
-                if matches!(
-                    owner,
-                    "std::sync::Mutex" | "std::sync::poison::mutex::Mutex" | "std::sync::mutex::Mutex"
-                ) {
-                    return self.capture_has_native_auto_trait(&arguments[0], "Send", depth + 1);
-                }
-                if matches!(
-                    owner,
-                    "std::vec::Vec" | "alloc::vec::Vec" | "std::option::Option" | "core::option::Option"
-                ) {
-                    return self.capture_has_native_auto_trait(&arguments[0], marker, depth + 1);
-                }
-            }
-            if arguments.len() == 2
-                && matches!(
-                    owner,
-                    "std::collections::BTreeMap"
-                        | "alloc::collections::BTreeMap"
-                        | "alloc::collections::btree::map::BTreeMap"
-                )
-            {
-                return arguments
-                    .iter()
-                    .all(|argument| self.capture_has_native_auto_trait(argument, marker, depth + 1));
-            }
-        }
-        let Some(path) = self.rust_canonical_path_for_receiver_type(&native) else {
-            return false;
+#[cfg(test)]
+mod tests {
+    use super::{Expr, TypeChecker};
+    use crate::ast::{Declaration, Statement};
+    use incan_lang::interop::{RustAssociatedTypeBinding, RustFunctionSig, RustTraitBound};
+
+    /// Equal call signatures use different ownership evidence when one callback carries an environment.
+    #[test]
+    fn native_callback_ownership_checks_the_selected_environment() -> Result<(), Box<dyn std::error::Error>> {
+        let source = "def read(value: int) -> int:\n    plain = () => 11\n    captured = () => value\n    return plain() + captured()\n";
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let Declaration::Function(function) = &program.declarations.first().ok_or("missing read")?.node else {
+            return Err("expected function".into());
         };
-        let Some(metadata) = self.rust_item_metadata_for_complete_type(&path) else {
-            return false;
-        };
-        let RustItemKind::Type(info) = &metadata.kind else {
-            return false;
-        };
-        // Primitive lookup uses its Rust cache key, while impl matching keeps the checker's canonical scalar.
-        let native = if matches!(
-            ty,
-            ResolvedType::Int | ResolvedType::Float | ResolvedType::Bool | ResolvedType::Numeric(_)
-        ) {
-            ty.clone()
-        } else {
-            native
-        };
-        info.implemented_traits.iter().any(|implementation| {
-            if rust_auto_trait(&implementation.path) != Some(marker) {
-                return false;
-            }
-            let Some(bindings) = self.rust_impl_self_bindings(implementation, &native) else {
-                return false;
+        let mut closures = function.body.iter().filter_map(|statement| {
+            let Statement::Assignment(assignment) = &statement.node else {
+                return None;
             };
-            implementation.bounds.iter().all(|bound| {
-                if matches!(bound.path.as_str(), "std::marker::Sized" | "core::marker::Sized") {
-                    return true;
-                }
-                let Some(required) = rust_auto_trait(&bound.path) else {
-                    return false;
+            matches!(assignment.value.node, Expr::Closure(..)).then_some(&assignment.value)
+        });
+        let plain = closures.next().ok_or("missing capture-free callback")?;
+        let captured = closures.next().ok_or("missing capturing callback")?;
+        assert!(closures.next().is_none());
+        for (expression, expected) in [(plain, 0), (captured, 1)] {
+            let checked = checker
+                .type_info
+                .expr_type(expression.span)
+                .cloned()
+                .ok_or("missing callback type")?;
+            for ownership in ["core::marker::Copy", "core::clone::Clone"] {
+                let signature = RustFunctionSig {
+                    receiver_contract: None,
+                    type_params: vec!["F".into()],
+                    bounds: vec![
+                        RustTraitBound {
+                            self_type: "F".into(),
+                            path: "core::ops::Fn".into(),
+                            type_arguments: vec!["()".into()],
+                            associated_type_bindings: vec![RustAssociatedTypeBinding {
+                                name: "Output".into(),
+                                value_path: "i64".into(),
+                            }],
+                        },
+                        RustTraitBound {
+                            self_type: "F".into(),
+                            path: ownership.into(),
+                            type_arguments: Vec::new(),
+                            associated_type_bindings: Vec::new(),
+                        },
+                    ],
+                    params: Vec::new(),
+                    return_type: "i64".into(),
+                    is_async: false,
+                    is_unsafe: false,
                 };
-                let subject = self.native_rust_signature_type(&bound.self_type, "");
-                let subject = crate::resolved_type_subst::substitute_resolved_type(&subject, &bindings);
-                self.capture_has_native_auto_trait(&subject, required, depth + 1)
-            })
-        })
-    }
-
-    /// The native Rust type whose auto-trait implementations decide a capture of `ty`: a scalar's Rust primitive or
-    /// owned buffer, else the type's `rusttype` target, else the type itself.
-    fn auto_trait_native_type(&self, ty: &ResolvedType) -> ResolvedType {
-        match ty {
-            ResolvedType::Int => ResolvedType::RustPath("i64".into()),
-            ResolvedType::Float => ResolvedType::RustPath("f64".into()),
-            ResolvedType::Bool => ResolvedType::RustPath("bool".into()),
-            ResolvedType::Str => ResolvedType::RustPath("std::string::String".into()),
-            ResolvedType::Bytes => ResolvedType::RustPath("std::vec::Vec<u8>".into()),
-            ResolvedType::Numeric(kind) => {
-                ResolvedType::RustPath(incan_lang::lang::types::numerics::rust_name(*kind).into())
+                let checkpoint = checker.errors.len();
+                checker.check_rust_callback_storage(&signature, "demo::callback", "F", expression, &checked);
+                assert_eq!(checker.errors.len() - checkpoint, expected, "{ownership}");
             }
-            _ => self.rusttype_native_target(ty).unwrap_or_else(|| ty.clone()),
         }
-    }
-
-    /// Prove one closed source nominal structurally, including transparent newtype storage.
-    /// Returning `None` keeps native carriers on the retained Rust-metadata path below this source-only boundary.
-    fn source_capture_has_native_auto_trait(&self, ty: &ResolvedType, marker: &str, depth: usize) -> Option<bool> {
-        let source = match ty {
-            ResolvedType::Named(name) => self.lookup_semantic_type_info(name),
-            ResolvedType::RustPath(path) => path
-                .rsplit("::")
-                .next()
-                .and_then(|name| self.lookup_semantic_type_info(name)),
-            _ => None,
-        }?;
-        Some(match source {
-            TypeInfo::Model(model) => model
-                .fields
-                .values()
-                .all(|field| self.capture_has_native_auto_trait(&field.ty, marker, depth + 1)),
-            TypeInfo::Class(class) => class
-                .fields
-                .values()
-                .all(|field| self.capture_has_native_auto_trait(&field.ty, marker, depth + 1)),
-            TypeInfo::Enum(enum_info) => enum_info
-                .variant_fields
-                .values()
-                .flatten()
-                .all(|field| self.capture_has_native_auto_trait(field, marker, depth + 1)),
-            TypeInfo::Newtype(newtype) if newtype.is_rusttype => newtype.trait_adoptions.iter().any(|adoption| {
-                adoption.name == marker
-                    || adoption
-                        .name
-                        .rsplit(['.', ':'])
-                        .find(|segment| !segment.is_empty())
-                        .is_some_and(|name| name == marker)
-            }),
-            TypeInfo::Newtype(newtype) if !newtype.is_rusttype => {
-                self.capture_has_native_auto_trait(&newtype.underlying, marker, depth + 1)
-            }
-            _ => return None,
-        })
-    }
-
-    /// Reuse an admitted transparent rusttype's native proof after a Rust owner has projected the alias to storage.
-    /// The declaration check already proved the backing Rust carrier implements the marker; wrappers such as Arc
-    /// retain that carrier rather than its source spelling when their conditional auto-trait bounds are solved.
-    fn has_forwarded_auto_trait_evidence(&self, ty: &ResolvedType, marker: &str) -> bool {
-        self.type_info
-            .rust
-            .rusttype_forwarded_trait_adoptions
-            .iter()
-            .filter(|(_, trait_name)| {
-                trait_name == marker
-                    || trait_name
-                        .rsplit(['.', ':'])
-                        .find(|segment| !segment.is_empty())
-                        .is_some_and(|name| name == marker)
-            })
-            .any(|(name, _)| {
-                let source = ResolvedType::Named(name.clone());
-                source == *ty
-                    || self
-                        .rusttype_native_target(&source)
-                        .is_some_and(|target| self.rust_trait_carriers_match(&target, ty))
-            })
+        Ok(())
     }
 }

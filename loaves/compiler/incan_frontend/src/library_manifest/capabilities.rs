@@ -1,5 +1,5 @@
 //! Exact roster and global parser/checker contribution facts of an installed standard package scope (#2946).
-use super::{LibraryManifest, LibraryManifestError};
+use super::LibraryManifestError;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,16 +66,12 @@ impl CapabilityCatalog {
     /// Records one installed package's published contribution facts, decoded from its compiler record. Refuses a record
     /// that names another package, or a package already in the catalog.
     pub fn insert(&mut self, name: &str, bytes: &[u8]) -> Result<(), CapabilityCatalogError> {
-        #[derive(Deserialize)]
-        struct Metadata {
-            name: String,
-            vocabulary: bool,
-            provider_operations: bool,
-        }
-        let published: Metadata =
-            LibraryManifest::decode_compiler_record_value(bytes).map_err(|source| CapabilityCatalogError::Record {
-                package: name.to_owned(),
-                source,
+        let published =
+            internal_models_native::library_metadata::decode_library_metadata(bytes, name).map_err(|error| {
+                CapabilityCatalogError::Record {
+                    package: name.to_owned(),
+                    source: LibraryManifestError::Parse(error),
+                }
             })?;
         if published.name != name {
             return Err(CapabilityCatalogError::WrongPackage {

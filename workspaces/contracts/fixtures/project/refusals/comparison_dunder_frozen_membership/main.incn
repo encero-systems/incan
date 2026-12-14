@@ -1,0 +1,33 @@
+# behavior: Membership in each frozen collection requires standard equality for the probe type (#1371)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   declares `def __eq__(self, other: Self) -> Expression`, which cannot supply `PartialEq`
+#   Use a type that provides `PartialEq`
+
+model Expression:
+    text: str
+
+
+model Column:
+    name: str
+
+    def __eq__(self, other: Self) -> Expression:
+        return Expression(text=f"{self.name} == {other.name}")
+
+
+def has_list(columns: FrozenList[Column], key: Column) -> bool:
+    return key in columns
+
+
+def has_set(columns: FrozenSet[Column], key: Column) -> bool:
+    return key in columns
+
+
+def has_dict(columns: FrozenDict[Column, str], key: Column) -> bool:
+    return key in columns
+
+
+def main() -> None:
+    pass

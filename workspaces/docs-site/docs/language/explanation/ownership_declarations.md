@@ -30,6 +30,16 @@ Failure is not rollback. When `?` propagates an error, the changes made before t
 
 A Loaf's published metadata carries each callable's modes and result sources by parameter identity, so a consumer checks its calls without the provider's bodies and a renamed parameter does not change what a result depends on. Providers that carry ownership contracts use library manifest format 7, which older compilers refuse rather than silently reading a contract without its source relationships; providers without explicit contracts keep format 6. Compiled providers record the executable representation they were built with, and a provider built for a different representation is rebuilt with matching compiler assets rather than reinterpreted.
 
-## Preparing ordinary bindings for borrowing
+## Local aliases and snapshots
 
-A mutable local initialized directly from a stored string field receives an independent value. For example, `mut title = page.title` followed by `title = "new"` leaves `page.title` unchanged. Under the planned place-binding rules, a `mut` local initialized from a place is a write-through borrow of that place and a bare or `let` local borrows it read-only. The [migration warning](../reference/explicit_ownership.md#place-binding-migration-warning) describes the copies `INCAN-T0125` can flag. Use an explicit clone when code depends on an independent value. Explicit ownership annotations continue to state their own access.
+`let title = page.title` gives the field a shorter name for reading. While a later use still needs `title`, replacing `page.title` would invalidate the borrow. `mut title = page.title` gives the field a shorter name for editing, so assigning to `title` updates the field.
+
+When code needs to compare a field with its old value after an update, clone it before the update:
+
+```incan
+let before = page.title.clone()
+page.title = "Revised"
+println(before)
+```
+
+The explicit clone owns the snapshot. See the [local binding rules](../reference/explicit_ownership.md#local-bindings-from-a-place).

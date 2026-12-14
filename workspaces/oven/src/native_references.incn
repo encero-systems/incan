@@ -12,6 +12,8 @@ from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.error_text import io_result
 from home_paths import bakery, toolchain_directory
+from json_fields import field, strings
+from native_closure_input import NativeClosureInput
 from toolchain import located
 from toolchain_types import NativeCrate
 
@@ -129,3 +131,20 @@ pub def rust_native_document(bindings: list[NativeCrate], search: list[str], anc
             directories,
         )},
     )
+
+
+pub def native_search(closure: Path, readings: NativeClosureInput = NativeClosureInput()) -> Result[list[str], str]:
+    """Read a Loaf's transitive search directories, resolving packed paths relative to its artifact directory."""
+    if not closure.is_file():
+        return Ok([])
+    return closure_search(closure, readings.read(closure)?)
+
+
+pub def closure_search(closure: Path, document: JsonValue) -> Result[list[str], str]:
+    """The search directories of the native closure `document` read from `closure`, resolved in the current home."""
+    match strings(field(document, "search", []).map_err((_) => f"{closure.0}: missing search")?, ["search"]):
+        Err(field_path) =>
+            return Err(f"{closure.0}: search is not a list of directories at `{".".join(field_path)}`")
+        Ok(directories) =>
+            anchors = native_anchors()?
+            return Ok([closure_reference(closure.parent(), directory, anchors)? for directory in directories])
