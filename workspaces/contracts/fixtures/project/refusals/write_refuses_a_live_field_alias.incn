@@ -1,0 +1,20 @@
+# behavior: Replacing a field is refused while an inferred alias still reads it (#1606).
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   error[INCAN-T0126]
+#   conflicts with a live borrow
+#   fields = written.fields
+#   written.fields = ["two"]
+#   this reachable use keeps the borrow live
+
+model Written:
+    fields: list[str]
+
+
+def main() -> None:
+    mut written = Written(fields=["one"])
+    fields = written.fields
+    written.fields = ["two"]
+    println(len(fields))

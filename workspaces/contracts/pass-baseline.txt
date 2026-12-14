@@ -858,3 +858,4 @@ testing/std/test_file_mapping
 check/accepted/rust_std_methods_beside_a_native_library_import
 behavior/ownership_values_and_fields/append_after_the_last_view_use
 project/refusals/append_refuses_a_live_local_view
+project/refusals/write_refuses_a_live_field_alias

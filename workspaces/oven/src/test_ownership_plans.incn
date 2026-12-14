@@ -245,6 +245,39 @@ pub def test_a_published_function_that_builds_from_a_projected_read_borrows_its_
     return Ok(None)
 
 
+const SHARED_FIELD: str = """model Written:
+    fields: list[str]
+
+
+def count(fields: list[str]) -> int:
+    return len(fields)
+
+
+pub def read_fields(written: Written) -> int:
+    fields = written.fields
+    same = fields
+    size = count(fields) + count(same)
+    return size + len(written.fields)
+
+
+def read_twice(written: Written) -> int:
+    return read_fields(written) + read_fields(written)
+
+
+def main() -> None:
+    println(read_twice(Written(fields=["one", "two"])))
+"""
+
+
+pub def test_a_shared_field_read_lends_the_owner_and_its_list() -> Result[None, str]:
+    """Two aliases read the field before the owner is used again, with zero list or owner clones (#1606)."""
+    report = plan_report("shared_field", SHARED_FIELD, "12")?
+    assert plan_counts(report, "read_fields", ["list-clones"])? == 0, "read_fields copies the field's list"
+    assert clones(report, "read_twice")? == 0, "read_twice copies the owner for a call to read_fields"
+    assert returning_drops(report, "read_fields")? == 0, "read_fields owns the parameter or a copy of the field"
+    return Ok(None)
+
+
 const PATH_READS: str = """pub enum Value:
     Empty
     Many(str, list[Value])
