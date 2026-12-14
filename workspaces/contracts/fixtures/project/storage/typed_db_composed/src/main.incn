@@ -356,7 +356,8 @@ def verify_rows(database: db.Database) -> Result[None, str]:
     verify_maintained(database, snapshot, family, ids)?
     verify_legacy_migration(store, ids[4:])?
     verify_reopened_links(store, family, ids[3])?
-    return verify_reopened_links(store, family, ids[4])
+    verify_reopened_links(store, family, ids[4])?
+    return verify_claim_authority(store, family, ids[4])
 
 
 def verify_maintained(
@@ -405,6 +406,35 @@ def verify_reopened_links(store: db.Store, family: db.Family[Function], identity
         _ => return Err("the reopened link did not resolve in the successor snapshot")
     old = view.follow_observation(family, value.historical).map_err(db_error)?
     assert old.value.key == b"attachment-115976"
+    return Ok(None)
+
+
+def verify_claim_authority(store: db.Store, family: db.Family[Function], identity: str) -> Result[None, str]:
+    """Refuse a reconstructed claim outside its store or after its revision is released."""
+    view = store.view("home").map_err(db_error)?
+    selected = view.snapshot().map_err(db_error)?
+    links = selected.family[FunctionLinks](TYPED_LINKS).map_err(db_error)?
+    record = selected.record_id(links, identity).map_err(db_error)?
+    value = match selected.get(links, record).map_err(db_error)?:
+        db.RecordState.Present(row) => row.value
+        _ => return Err("the migrated link is absent")
+    foreign_store = db.memory().acquire().map_err(db_error)?
+    foreign = foreign_store.view("home").map_err(db_error)?
+    foreign_snapshot = foreign.snapshot().map_err(db_error)?
+    match foreign_snapshot.follow(family, value.current[0]):
+        Err(error) => assert error.kind == db.DbFailure.Scope
+        Ok(_) => return Err("a reconstructed logical claim crossed stores")
+    match foreign.follow_observation(family, value.historical):
+        Err(error) => assert error.kind == db.DbFailure.Scope
+        Ok(_) => return Err("a reconstructed observation crossed stores")
+    archived = view.snapshot_at(value.historical.snapshot).map_err(db_error)?
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0)))).map_err(db_error)?
+    match view.follow_observation(family, value.historical):
+        Err(error) => assert error.kind == db.DbFailure.Unavailable
+        Ok(_) => return Err("an inert observation retained its historical revision")
+    match archived.follow(family, value.current[0]).map_err(db_error)?:
+        db.RecordState.Present(row) => assert row.value.key == b"attachment-115976"
+        _ => return Err("the independently leased revision was lost")
     return Ok(None)
 
 
