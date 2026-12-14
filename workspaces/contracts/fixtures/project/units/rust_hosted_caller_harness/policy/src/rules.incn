@@ -1,0 +1,3 @@
+pub def evaluate(requested: int) -> int:
+    """Return the permitted quantity."""
+    return requested + 1

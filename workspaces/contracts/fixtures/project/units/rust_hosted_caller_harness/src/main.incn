@@ -1,4 +1,4 @@
-# behavior: A Rust integration harness can infer a caller edge from its own source (RFC 097)
+# behavior: A Rust integration harness infers the caller edge for a checked Incan import alias and preserves its declaration identity (RFC 097)
 # fresh-project:
 # environment:
 #   INCAN_BAKERY=target/case-bakery
