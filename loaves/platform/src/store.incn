@@ -77,7 +77,8 @@ from loaf.store.manifest import MANAGED_MANIFEST_SCHEMA, MANIFEST_SCHEMA, check_
 pub from loaf.store.manifest import manifest_path
 from loaf.store.path import StorePath as Path
 from loaf.store.payloads import store_ordered_payloads
-from loaf.store.pending import pending_writes
+from loaf.store.pending import PendingWrites, pending_writes
+from loaf.store.record_journal import RecordObservation, RecordObservations
 from loaf.store.repair import readmit_ordered_payload
 from loaf.store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
 pub from loaf.store.segment_reads import SegmentValue
@@ -178,6 +179,8 @@ pub model Transaction:
     pub id: str
     pub writes: list[Rc[Write]]
     pub payloads: list[PreparedPayload] = []
+    # Requested change feeds derive their before and after revisions from this commit's selected frames.
+    pub observations: list[RecordObservation] = []
     # The view revision a compared publication read; it publishes only while the view still has that revision.
     pub compared: Option[str] = None
     pub history_default: Option[HistoryPolicy] = None
@@ -878,6 +881,7 @@ pub class PublicationOrder:
         mut writes: Dict[str, list[Rc[Write]]] = {}
         mut compared: Dict[str, str] = {}
         mut defaults: dict[str, HistoryPolicy] = {}
+        mut observations: Dict[str, RecordObservations] = {}
         for transaction in transactions:
             if (
                 transaction.root.placement != root.placement
@@ -888,12 +892,15 @@ pub class PublicationOrder:
             check_view_key(transaction.view)?
             if transaction.view not in writes:
                 writes[transaction.view] = []
+                observations[transaction.view] = RecordObservations()
             writes[transaction.view].extend(transaction.writes)
             if let Some(revision) = transaction.compared:
                 compared[transaction.view] = revision
             if let Some(policy) = transaction.history_default:
                 defaults[transaction.view] = policy
-        mut changed: Dict[str, tuple[Snapshot, list[Rc[Write]]]] = {}
+            if len(transaction.observations) > 0:
+                observations[transaction.view].add(transaction.observations)
+        mut changed: Dict[str, tuple[Snapshot, PendingWrites]] = {}
         for view in sorted([name for name in writes.keys()]):
             current = match view == selected_view:
                 true => latest
@@ -902,8 +909,9 @@ pub class PublicationOrder:
             if require_unchanged and base_moved:
                 return Err(revision_conflict(view))
             validate_layer_writes(current, writes[view])?
-            remaining = pending_writes(current, writes[view])?
-            if len(remaining) > 0:
+            let observed: Borrowed[RecordObservations] = observations[view]
+            remaining = pending_writes(current, writes[view], observed.keys)?
+            if len(remaining.writes) > 0:
                 if base_moved:
                     return Err(revision_conflict(view))
                 changed[view] = (current, remaining)
@@ -919,7 +927,8 @@ pub class PublicationOrder:
             directory = staged.joinpath(hexlify(sha256.digest(name.encode("utf-8"))))
             change = changed[name]
             current, remaining = change
-            staged_roots[name] = stage_view(root, current, remaining, directory, writer)?
+            let observed: Borrowed[RecordObservations] = observations[name]
+            staged_roots[name] = stage_view(root, current, remaining, observed, directory, writer)?
         installing = begin_work()
         pages = staged.joinpath("pages")
         ensure_directory(page_directory(root))?
@@ -970,23 +979,30 @@ pub def durable_commits() -> int:
 def stage_view(
     root: Path,
     latest: Snapshot,
-    writes: list[Rc[Write]],
+    pending: PendingWrites,
+    observed: Borrowed[RecordObservations],
     staged: Path,
     writer: PageWriter,
 ) -> Result[str, StoreError]:
     """
-    Install a view's segment and place its new index pages in the request's pack, without selecting them; the caller
+    Install a view's changed records and place new index pages in the request's pack without selecting them. The caller
     holds publication's lock. The returned root names a page inside that pack until the pack is installed. The view's
     `store_pages_stage` span is its pages' placement; the request's own span is the pack's installation.
     """
     staging = begin_work()
-    data, encoded = encoded_frames(writes)?
+    data, encoded = encoded_frames(pending.writes)?
+    journal = observed.journal_writes(latest, pending.before, encoded)?
     delta = staged.joinpath("delta.seg")
     segment = install_segment(root, delta, data)?
+    mut additions = leaf_entries(encoded, segment)
+    if len(journal) > 0:
+        journal_data, journal_frames = encoded_frames(journal)?
+        history = install_segment(root, staged.joinpath("journal.seg"), journal_data)?
+        additions.extend(leaf_entries(journal_frames, history))
     record_work(Operation.StoreDeltaStage, delta.value, staging)
     publication_boundary("segment-installed")
     paging = begin_work()
-    index = insert(root, latest.index, writer, leaf_entries(encoded, segment)).map_err(index_failure)?
+    index = insert(root, latest.index, writer, additions).map_err(index_failure)?
     record_work(Operation.StorePagesStage, staged.value, paging)
     publication_boundary("pages-staged")
     return Ok(index)
