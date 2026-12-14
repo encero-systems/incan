@@ -40,7 +40,7 @@ mod rustc_queries;
 pub(crate) mod stable_link;
 
 pub(crate) use active_plan::PlanReader;
-pub(crate) use external_verification::VerifiedExternals;
+pub(crate) use external_verification::{VerifiedExternals, verify_signature};
 pub(crate) use late_hir::active as mixed_active;
 pub(crate) use late_hir::is_incan as mixed_incan_definition;
 pub(crate) use late_hir::item as mixed_plan_item;

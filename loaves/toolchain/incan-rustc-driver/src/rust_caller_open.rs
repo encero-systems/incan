@@ -16,6 +16,7 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 /// One selected library's open publication request and each declaration's exact outcome.
 #[derive(Default)]
 pub(crate) struct OpenCallables {
+    enabled: bool,
     declarations: BTreeMap<CanonicalSymbolId, OpenDeclaration>,
     outcomes: BTreeMap<String, String>,
     traits: crate::rust_caller_traits::SourceTraits,
@@ -29,6 +30,7 @@ impl OpenCallables {
         };
         let graph = &manifest.contract_metadata.identity_graph;
         let mut publication = Self {
+            enabled,
             traits: crate::rust_caller_traits::SourceTraits::checked(manifest),
             ..Self::default()
         };
@@ -65,7 +67,13 @@ impl OpenCallables {
             .classes
             .iter()
             .map(|model| (&model.name, &model.type_params, &model.methods));
-        for (name, binders, methods) in models.chain(classes) {
+        let newtypes = manifest
+            .exports
+            .newtypes
+            .iter()
+            .filter(|value| !value.is_rusttype)
+            .map(|value| (&value.name, &value.type_params, &value.methods));
+        for (name, binders, methods) in models.chain(classes).chain(newtypes) {
             if !binders.is_empty()
                 && let Some(nominal) = graph.canonical_for_public_name(name)
             {
@@ -141,6 +149,7 @@ impl OpenCallables {
                     SemanticSourceTargetKind::Function
                         | SemanticSourceTargetKind::Model
                         | SemanticSourceTargetKind::Class
+                        | SemanticSourceTargetKind::Newtype
                 )
             {
                 continue;
@@ -175,6 +184,12 @@ impl OpenCallables {
                         &class.type_params,
                         class.methods.iter().map(Method::from_api),
                     ),
+                    ApiDeclaration::Newtype(value) if !value.is_rusttype && !value.type_params.is_empty() => self
+                        .add_methods(
+                            identity.clone(),
+                            &value.type_params,
+                            value.methods.iter().map(Method::from_api),
+                        ),
                     _ => {}
                 }
             }
@@ -220,6 +235,9 @@ impl OpenCallables {
         sources: &[String],
         files: &[String],
     ) -> Result<(), String> {
+        if self.enabled {
+            ready.enable_open_native_layouts();
+        }
         if self.declarations.is_empty() {
             return Ok(());
         }
