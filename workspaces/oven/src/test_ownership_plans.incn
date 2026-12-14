@@ -278,6 +278,74 @@ pub def test_a_shared_field_read_lends_the_owner_and_its_list() -> Result[None, 
     return Ok(None)
 
 
+const ITERATOR_ITEM: str = """from std.derives.collection import Iterator
+
+
+model Item:
+    value: int
+
+
+model Items with Iterator[Item]:
+    remaining: int
+
+    def __next__(mut self) -> Option[Item]:
+        if self.remaining == 0:
+            return None
+        self.remaining -= 1
+        return Some(Item(value=self.remaining))
+
+
+def keep(item: Item) -> bool:
+    return item.value > 0
+
+
+"""
+
+
+pub def test_filter_lends_each_item_to_its_predicate() -> Result[None, str]:
+    """Filter yields accepted model items with zero item clones in its polling frame (#3895)."""
+    return iterator_item_has_no_clone("filter", "__next__", adapter_program("filter"), "2\n1")
+
+
+pub def test_take_while_lends_each_item_to_its_predicate() -> Result[None, str]:
+    """Take-while yields the accepted prefix with zero item clones in its polling frame (#3895)."""
+    return iterator_item_has_no_clone("take_while", "__next__", adapter_program("take_while"), "2\n1")
+
+
+pub def test_skip_while_lends_each_item_to_its_predicate() -> Result[None, str]:
+    """Skip-while yields the first rejected item with zero item clones in its polling frame (#3895)."""
+    return iterator_item_has_no_clone("skip_while", "__next__", adapter_program("skip_while"), "0")
+
+
+pub def test_find_lends_each_item_to_its_predicate() -> Result[None, str]:
+    """Find returns the first matching item with zero item clones in the terminal frame (#3895)."""
+    program = """def main() -> None:
+    mut finding = Items(remaining=3)
+    match finding.find(keep):
+        Some(item) => println(item.value)
+        None => println(-1)
+"""
+    return iterator_item_has_no_clone("find", "find", program, "2")
+
+
+def adapter_program(adapter: str) -> str:
+    """Select an adapter on a concrete model iterator, using its public polling route."""
+    return f"def main() -> None:\n    for item in Items(remaining=3).{adapter}(keep):\n        println(item.value)\n"
+
+
+def iterator_item_has_no_clone(adapter: str, method: str, main: str, expected: str) -> Result[None, str]:
+    """Require one instantiated standard-library method and count only item clones in that method."""
+    report = plan_report(adapter, ITERATOR_ITEM + main, expected)?
+    method_key = f"_method_{len(method)}_{encoded_name(method)}_params_"
+    names = plan_function_names(report)
+    frames = [name for name in names if name.startswith("__incan_module_") and method_key in name]
+    if len(frames) != 1:
+        return Err(f"{adapter}: expected one {method} frame, found {len(frames)}")
+    copies = clones(report, frames[0])?
+    assert copies == 0, f"{adapter} copies its model item {copies} times"
+    return Ok(None)
+
+
 const PATH_READS: str = """pub enum Value:
     Empty
     Many(str, list[Value])
