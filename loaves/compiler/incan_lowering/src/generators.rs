@@ -174,6 +174,7 @@ fn swap_rvalue(value: &mut RvalueKind, handle: i64) {
         | RvalueKind::Tuple(values)
         | RvalueKind::Range(values)
         | RvalueKind::Model(_, values)
+        | RvalueKind::OpenModel(_, values)
         | RvalueKind::Enum(_, _, values) => swap_operands(values, handle),
         RvalueKind::Discriminant(place)
         | RvalueKind::IsVariant(place, _)

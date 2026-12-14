@@ -331,6 +331,11 @@ fn record_main_signature<'tcx>(
 
 /// Borrow the admitted mixed owner or the exact declaration of an ordinary native partition.
 pub(super) fn planned_function(tcx: TyCtxt<'_>, def: LocalDefId, plan: &PlanReader) -> Option<FunctionSlot> {
+    if !super::late_hir::active()
+        && let Some(function) = plan.open_method_at(tcx, def)
+    {
+        return Some(function);
+    }
     let name = if super::late_hir::active() {
         super::native_frames::function_name(tcx, def)?
     } else {

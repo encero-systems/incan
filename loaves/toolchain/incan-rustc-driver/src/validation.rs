@@ -17,6 +17,7 @@ use crate::plan::{
 mod calls_and_terminators;
 mod function_bodies;
 mod nominal_layouts;
+mod open_layouts;
 mod rvalues;
 mod signature_types;
 mod type_declarations;
@@ -79,6 +80,8 @@ fn numeric(kind: &SizedNumeric) -> Numeric {
 /// A local comparison vocabulary; the public types remain the Incan Loaf's own types.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Scalar {
+    Parameter(u32, String),
+    Applied(String, Vec<Scalar>),
     CChar,
     RawPointer(bool, Vec<Scalar>),
     // An owned heap box around exactly one referent.
@@ -186,6 +189,8 @@ enum Scalar {
 /// Comparison mirror of scalar and tuple leaves; the public plan remains Incan-authored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Leaf {
+    Parameter(u32, String),
+    Applied(String, Vec<Scalar>),
     Closure(Vec<Scalar>),
     ExclusiveClosure(Vec<Scalar>),
     /// One exact shared-reference carrier, never an owned copy of its referent.
@@ -224,6 +229,8 @@ impl Leaf {
     fn of(leaf: &ListLeaf) -> Self {
         match leaf {
             ListLeaf::Int => Leaf::Int,
+            ListLeaf::Parameter(slot, name) => Leaf::Parameter(*slot, name.clone()),
+            ListLeaf::Applied(path, args) => Leaf::Applied(path.clone(), args.iter().map(scalar).collect()),
             ListLeaf::Float => Leaf::Float,
             ListLeaf::Bool => Leaf::Bool,
             ListLeaf::Str => Leaf::Str,
@@ -266,6 +273,8 @@ fn tuple_leaf(element: &crate::plan::TupleElement) -> Leaf {
 /// Compare source-authored types without requiring a Rust derive on Incan types.
 fn scalar(ty: &PlanType) -> Scalar {
     match ty {
+        PlanType::Parameter(slot, name) => Scalar::Parameter(*slot, name.clone()),
+        PlanType::Applied(path, args) => Scalar::Applied(path.clone(), args.iter().map(scalar).collect()),
         PlanType::CChar => Scalar::CChar,
         PlanType::RawPointer(mutable, elements) => Scalar::RawPointer(*mutable, elements.iter().map(scalar).collect()),
         PlanType::Boxed(elements) => Scalar::Boxed(elements.iter().map(scalar).collect()),
@@ -466,9 +475,20 @@ fn validate_declarations(
             external.path.clone(),
             external.type_arguments.iter().map(scalar).collect::<Vec<_>>(),
         );
+        let open_local = external.path.strip_prefix("crate::").is_some_and(|name| {
+            if let Some((owner, slot)) = name.split_once("::") {
+                return plan.open_traits.iter().any(|definition| {
+                    definition.name == owner && definition.methods.iter().any(|method| method.name == slot)
+                });
+            }
+            plan.functions.iter().any(|frame| {
+                frame.name == name && (name.starts_with("__incan_open_") || !frame.open_parameters.is_empty())
+            })
+        });
         if incan_semantics_core::body_ir::rust_item_identity(&external.path).is_none()
             || !segments
                 .iter()
+                .skip(usize::from(open_local))
                 .filter(|segment| **segment != "[]")
                 .all(|segment| identifier(segment))
             || paths.contains(&path_key)
