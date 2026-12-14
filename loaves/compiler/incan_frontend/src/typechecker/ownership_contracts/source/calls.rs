@@ -276,19 +276,28 @@ impl Builder<'_> {
                 && !self.transparent_selected_call_argument(value)
                 && !self.builtin_list_concat_argument(value)
             {
-                self.require_source_profile(Unavailable {
-                    span: value.span,
-                    reason: "a non-Copy builtin method argument needs checked ownership transfer materialization"
-                        .into(),
-                })?;
                 let slot = operation
-                    .and_then(|method| builtin_input(method, self.checker.type_info.expr_type(receiver.span), index))
-                    .ok_or(Unavailable {
+                    .and_then(|method| builtin_input(method, self.checker.type_info.expr_type(receiver.span), index));
+                let settles_store = matches!(slot, Some(BuiltinInput::Store(_))) && self.builtin_store_owner(value);
+                if !settles_store {
+                    self.require_source_profile(Unavailable {
                         span: value.span,
-                        reason: "builtin method store has no checked argument slot".into(),
+                        reason: "a non-Copy builtin method argument needs checked ownership transfer materialization"
+                            .into(),
                     })?;
+                }
+                let slot = slot.ok_or(Unavailable {
+                    span: value.span,
+                    reason: "builtin method store has no checked argument slot".into(),
+                })?;
                 incoming = match slot {
-                    BuiltinInput::Store(destination) => self.stored_value(value, destination, incoming)?,
+                    BuiltinInput::Store(destination) => {
+                        let outgoing = self.stored_value(value, destination, incoming)?;
+                        if settles_store {
+                            self.record_builtin_store(value, &outgoing);
+                        }
+                        outgoing
+                    }
                     BuiltinInput::Extend(element) => self.extend_stored_values(value, element, incoming)?,
                     BuiltinInput::Observe => self.expression(value, incoming, false)?,
                 };

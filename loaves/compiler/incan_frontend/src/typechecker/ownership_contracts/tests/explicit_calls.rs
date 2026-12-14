@@ -1,7 +1,63 @@
 //! Explicit ownership contracts across methods, headers, call arguments, call replay and call-site facts.
 
-use super::{InputCallKind, InputFlow, OwnershipMode, ResolvedType, TypeChecker, checked, flow, source_graph};
+use super::{
+    InputCallKind, InputFlow, OwnershipMode, ResolvedType, TypeChecker, checked, flow, flow_summary, source_graph,
+};
 use crate::test_rows::{SourceRow, run_source_rows};
+
+/// An owned argument to a held Callable follows the same source loan analysis as a direct owned call.
+#[test]
+fn owned_callable_arguments_cannot_move_a_live_view_owner() -> Result<(), Box<dyn std::error::Error>> {
+    let prefix = r#"model Item:
+    name: str
+
+def peek(item: Item) -> int:
+    return len(item.name)
+
+def run(consume: (Owned[Item]) -> None) -> None:
+    x = Item(name="c")
+    view: Borrowed[Item] = x
+"#;
+    let source = format!("{prefix}    consume(x)\n    println(peek(view))\n");
+    let checker = checked(&source)?;
+    let conflict = checker
+        .errors
+        .iter()
+        .find(|error| error.stable_code() == Some("INCAN-T0126"))
+        .ok_or_else(|| {
+            format!(
+                "no owned Callable conflict: {:?} {:?}",
+                checker.errors,
+                flow_summary(&checker)
+            )
+        })?;
+    assert_eq!(source.get(conflict.span.start..conflict.span.end), Some("x"));
+    assert_eq!(conflict.related_spans().len(), 2);
+
+    let source = format!("{prefix}    println(peek(view))\n    consume(x)\n");
+    let checker = checked(&source)?;
+    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+
+    let caller = r#"
+def keep(item: Owned[Item]) -> None:
+    pass
+
+def main() -> None:
+    x = Item(name="c")
+    view: Borrowed[Item] = x
+    println(peek(view))
+    keep(x)
+    run(keep)
+"#;
+    let checker = checked(&format!("{source}{caller}"))?;
+    assert!(
+        checker.errors.is_empty(),
+        "{:?} {:?}",
+        checker.errors,
+        flow_summary(&checker)
+    );
+    Ok(())
+}
 
 /// Methods retain their own receiver and parameter identities; local loans must not disappear merely because
 /// their callable lives inside a model rather than at module scope.

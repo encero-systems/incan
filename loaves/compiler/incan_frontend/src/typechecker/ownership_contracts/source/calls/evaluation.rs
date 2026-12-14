@@ -468,6 +468,22 @@ impl Builder<'_> {
             source.is_some() || value.loan.is_some(),
             value.result.incoming,
         )?;
+        // A held Callable's owned slot takes its argument even when the ordinary source projection observes a
+        // cloneable value as a read. Use its evaluated source event so the loan analysis sees the transfer.
+        if site.call.kind == InputCallKind::Indirect
+            && value.access == IncanInputAccess::Owned
+            && source.is_some()
+            && let Some(node) = evaluation.source_node
+            && self
+                .checker
+                .type_info
+                .expr_type(expression.span)
+                .is_some_and(|ty| !self.copy_value(ty))
+            && let Event::Access { access, .. } = &mut self.graph.nodes[node].event
+            && *access == Access::Read
+        {
+            *access = Access::Move;
+        }
         if let Some(loan) = value.loan
             && value.reserved
         {

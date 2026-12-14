@@ -48,6 +48,22 @@ impl Builder<'_> {
             None if self.copy_value(&parameter.ty) && !parameter.is_mut => self
                 .expression(expression, incoming, false)
                 .map(|outgoing| ArgumentEvaluation::Selected(outgoing, None)),
+            // A selected function item has no caller-owned storage or capture to check. The checked call already
+            // validated its signature against the receiving Callable slot.
+            None if ordinary_callee
+                && !parameter.is_mut
+                && matches!(&parameter.ty, ResolvedType::Function(..))
+                && self
+                    .checker
+                    .type_info
+                    .resolved_identity(expression.span)
+                    .is_some_and(|identity| {
+                        identity.kind == incan_semantics_core::SemanticSourceTargetKind::Function
+                    })
+                && self.checker.type_info.immutable_ownership_value(expression) =>
+            {
+                Ok(ArgumentEvaluation::Selected(incoming, None))
+            }
             // `Result.map_err` invokes its one checked callback without retaining it. A capture-free closure literal
             // therefore evaluates no caller-owned storage; capturing callbacks still need the ordinary local-closure
             // route so their loans remain live through invocation.

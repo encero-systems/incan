@@ -6,7 +6,9 @@ use incan_lang::lang::surface::{dict_methods::DictMethodId, list_methods::ListMe
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::SymbolOrigin;
 
-use super::{Access, Builder, Event, Expr, Path, ResolvedType, Span, Spanned, Unavailable};
+use super::{
+    Access, Builder, Event, Expr, Path, ResolvedType, Root, SemanticSourceTargetKind, Span, Spanned, Unavailable,
+};
 use crate::ast::{CallArg, DictEntry, ListEntry};
 
 /// A checked builtin's argument stores one slot, copies a sequence of elements, or only observes its input.
@@ -54,6 +56,42 @@ fn value_type(mut ty: &ResolvedType) -> &ResolvedType {
 }
 
 impl Builder<'_> {
+    /// A selected builtin store can settle transfer of a whole local that a checked view already reaches.
+    /// A store through an alias or from a projection uses its existing access rules.
+    pub(super) fn builtin_store_owner(&self, value: &Spanned<Expr>) -> bool {
+        let value = ungroup_store(value);
+        if self.graph.local_loans.is_empty() || !matches!(&value.node, Expr::Ident(_)) {
+            return false;
+        }
+        let Some(binding) = self.checker.type_info.resolved_identity(value.span) else {
+            return false;
+        };
+        binding.kind == SemanticSourceTargetKind::Local
+            && !self.graph.local_loans.contains_key(binding)
+            && self
+                .graph
+                .local_loans
+                .values()
+                .any(|loan| matches!(&self.graph.loans[loan.0].source.root, Root::Binding(owned) if owned == binding))
+    }
+
+    /// Retain the precise checked read of the builtin's source. Settlement can turn this event into an owned
+    /// transfer without changing expression evaluation or the store's destination.
+    pub(super) fn record_builtin_store(&mut self, value: &Spanned<Expr>, frontier: &[usize]) {
+        let source = ungroup_store(value);
+        if let [node] = frontier
+            && self.graph.nodes[*node].span == source.span
+            && let Event::Access {
+                place,
+                access: Access::Read,
+                through: None,
+            } = &self.graph.nodes[*node].event
+            && place.projection.is_empty()
+        {
+            self.graph.builtin_store_reads.insert(*node);
+        }
+    }
+
     /// A list extension copies elements from the source list. A dependency-bearing element requires a checked
     /// receiving list that can retain each contributed loan.
     pub(super) fn extend_stored_values(
@@ -314,6 +352,14 @@ impl Builder<'_> {
         }
         Ok(incoming)
     }
+}
+
+/// Read a store source at its inner expression, where the checked place and access event are recorded.
+fn ungroup_store(mut value: &Spanned<Expr>) -> &Spanned<Expr> {
+    while let Expr::Paren(inner) = &value.node {
+        value = inner;
+    }
+    value
 }
 
 /// Retain the checked component type of a literal's exact collection family.

@@ -406,6 +406,8 @@ pub(in crate::typechecker) struct Graph {
     pub(in crate::typechecker) place_binding_read_only_indices: BTreeMap<HirSourceSpan, ReadOnlyIndex>,
     /// Current executable transfers into aggregate storage that the source contract observes as shared reads.
     pub(in crate::typechecker) prospective_store_reads: BTreeSet<usize>,
+    /// Current-source builtin stores that can transfer a whole local with a checked view.
+    pub(in crate::typechecker) builtin_store_reads: BTreeSet<usize>,
     /// Noncopyable source reads that can transfer only if the binding's settled pattern takes the value.
     pub(in crate::typechecker) pattern_reads: BTreeMap<usize, HirSourceSpan>,
     /// Owned locals whose values keep one or more checked source loans alive through their last value use.
@@ -487,6 +489,7 @@ impl Graph {
             pending_alias_accesses: Vec::new(),
             place_binding_read_only_indices: BTreeMap::new(),
             prospective_store_reads: BTreeSet::new(),
+            builtin_store_reads: BTreeSet::new(),
             pattern_reads: BTreeMap::new(),
             dependent_locals: BTreeMap::new(),
             dependent_values: BTreeSet::new(),

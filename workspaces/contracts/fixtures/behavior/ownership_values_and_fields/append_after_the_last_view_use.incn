@@ -1,0 +1,20 @@
+# behavior: A list append can move the owner after the view's last use (#3922).
+# expect-stdout:
+#   1
+#   1
+
+model Item:
+    name: str
+
+
+def peek(v: Item) -> int:
+    return len(v.name)
+
+
+def main() -> None:
+    mut items: list[Item] = []
+    x = Item(name="c")
+    v: Borrowed[Item] = x
+    println(peek(v))
+    items.append(x)
+    println(len(items))

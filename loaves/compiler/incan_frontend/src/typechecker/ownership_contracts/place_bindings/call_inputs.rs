@@ -208,11 +208,25 @@ fn can_observe_transfer(graph: &Graph, analysis: &Analysis, event: usize, source
     analysis.live_after[event]
         .iter()
         .any(|loan| graph.loans[loan.0].source.overlaps(source))
-        || used_after(graph, event, source)
+        || used_after(graph, event, source, true)
 }
 
-/// Find a reachable use of the current value. A whole replacement ends the old value on that path.
-fn used_after(graph: &Graph, completion: usize, source: &Place) -> bool {
+/// A builtin store transfers a whole owner at its last direct use. Only an independent later use calls for a copy.
+/// A view alone cannot make the move legal, so leave that conflict to the same analysis as an explicit owned call.
+pub(in crate::typechecker::ownership_contracts) fn settle_builtin_stores(graph: &mut Graph) {
+    for event in std::mem::take(&mut graph.builtin_store_reads) {
+        if let Event::Access { place, .. } = &graph.nodes[event].event
+            && !used_after(graph, event, place, false)
+            && let Event::Access { access, .. } = &mut graph.nodes[event].event
+        {
+            *access = Access::Move;
+        }
+    }
+}
+
+/// Find a reachable use of the current value. A whole replacement ends the old value on that path. An access
+/// through an existing loan does not request another owned value when deciding whether a store needs a copy.
+fn used_after(graph: &Graph, completion: usize, source: &Place, include_views: bool) -> bool {
     let mut pending = VecDeque::from_iter(graph.nodes[completion].successors.iter().copied());
     let mut visited = BTreeSet::new();
     while let Some(node) = pending.pop_front() {
@@ -226,8 +240,15 @@ fn used_after(graph: &Graph, completion: usize, source: &Place) -> bool {
                 access: Access::Replace,
                 ..
             } if place.contains(source) => continue,
-            Event::Access { place, .. } if place.overlaps(source) => return true,
-            Event::Borrow(loan) if graph.loans[loan.0].source.overlaps(source) => return true,
+            Event::Access { place, through, .. } if (include_views || through.is_none()) && place.overlaps(source) => {
+                return true;
+            }
+            Event::Borrow(loan) => {
+                let loan = &graph.loans[loan.0];
+                if (include_views || loan.parent.is_none()) && loan.source.overlaps(source) {
+                    return true;
+                }
+            }
             _ => {}
         }
         pending.extend(&step.successors);

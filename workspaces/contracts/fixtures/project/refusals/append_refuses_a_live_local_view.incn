@@ -1,0 +1,28 @@
+# behavior: A list append cannot move a value with a live local view (#3922).
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   error[INCAN-T0126]
+#   Moving this value conflicts with a live borrow
+#   items.append(x)
+#   v: Borrowed[Item] = x
+#   conflicting borrow starts here
+#   println(peek(v))
+#   this reachable use keeps the borrow live
+
+model Item:
+    name: str
+
+
+def peek(v: Item) -> int:
+    return 1
+
+
+def main() -> None:
+    mut items: list[Item] = []
+    x = Item(name="c")
+    v: Borrowed[Item] = x
+    items.append(x)
+    println(peek(v))
+    println(len(items))

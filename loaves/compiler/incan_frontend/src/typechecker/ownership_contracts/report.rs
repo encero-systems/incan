@@ -71,6 +71,17 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
         }
         let message = match conflict.kind {
             ConflictKind::Permission => "This operation requires access not granted by its ownership contract",
+            ConflictKind::ActiveLoan(_)
+                if matches!(
+                    operation.event,
+                    Event::Access {
+                        access: Access::Move,
+                        ..
+                    }
+                ) =>
+            {
+                "Moving this value conflicts with a live borrow of the same storage"
+            }
             ConflictKind::ActiveLoan(_) => "This operation conflicts with a live borrow of the same storage",
             ConflictKind::Moved(_) => "This storage may already have been moved on a path reaching this operation",
             ConflictKind::UnavailableLoan(_) => "This borrow has not been established on every path reaching its use",

@@ -1,4 +1,4 @@
-# behavior: An owned call cannot move a value with a live local view (#3922).
+# behavior: Direct and held owned calls cannot move a value with a live local view (#3922).
 # cli-commands:
 #   check src/main.incn
 # expect-exit: 1
@@ -7,6 +7,8 @@
 #   conflicts with a live borrow
 #   conflicting borrow starts here
 #   this reachable use keeps the borrow live
+#   keep(x)
+#   consume(x)
 
 model Item:
     name: str
@@ -25,3 +27,10 @@ def main() -> None:
 
 def keep(value: Owned[Item]) -> None:
     pass
+
+
+def invoke(consume: (Owned[Item]) -> None) -> None:
+    x = Item(name="c")
+    v: Borrowed[Item] = x
+    consume(x)
+    println(peek(v))
