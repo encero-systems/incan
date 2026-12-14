@@ -640,7 +640,7 @@ pub def test_the_name_record_answers_the_latest_identity_of_a_name() -> Result[N
 
 
 pub def test_a_graph_query_uses_source_when_its_bakery_has_no_view_unit() -> Result[None, str]:
-    """A foreign project view grants no compiled interface and remains reusable in its original Bakery."""
+    """A foreign project view grants no compiled interface, including after collection of its checked graph."""
     scratch = scratch_directory()?
     root = scratch.path()
     project = root.joinpath("app")
@@ -660,6 +660,16 @@ pub def test_a_graph_query_uses_source_when_its_bakery_has_no_view_unit() -> Res
         assert graph_project_command(binary, project, second, arguments)? == expected
         assert read_bytes(marker)? == selected
         assert graph_project_command(binary, project, first, arguments)? == expected
+    arguments = ["inspect", "codegraph", "src/main.incn"]
+    before = graph_project_command(binary, project, second, arguments)?
+    bindings = second.joinpath("graphs")
+    assert len(io_result(bindings.iterdir())?) > 0
+    collector = f"{get_or("INCAN_HOME", "")}/bin/oven"
+    collection = ["bakery", "gc", "--keep-days", "0"]
+    _ = graph_project_command(collector, project, second, collection)?
+    _ = graph_project_command(collector, project, second, collection)?
+    assert len(io_result(bindings.iterdir())?) == 0, "collection left a bound graph with no unit record"
+    assert graph_project_command(binary, project, second, arguments)? == before
     return Ok(None)
 
 

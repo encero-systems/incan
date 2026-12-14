@@ -1,14 +1,17 @@
 """The inspection CLI selects units and presents the compiler's single graph representation."""
 
 from rust::std::io import Write, stderr
+from rust::std::rc import Rc
 from rust::std::string import String as RustString
 from rust::std::time import Instant
 from std.fs import Path
+from std.fs.locking import FileLock
 from std.json import JsonValue, parse
 from bakery import bakery, claim
 from codegen import rust_iteration
 from features import FeatureRequest
 from files import json_text, parse_json, read
+from graph_bindings import read_graph_bindings
 from graph_cache import (
     VIEW_CHANGED,
     pin_graph_views,
@@ -394,6 +397,7 @@ pub model PreparedInspection:
     # The request's page identity (empty when its answers are not paged), and the page that answers it when warm.
     pub key: str = ""
     pub page: Option[GraphPage] = None
+    pub graph_reads: Option[Rc[FileLock]] = None
 
     pub def snapshot(self) -> Result[str, str]:
         """Identify the exact prepared inputs used by context preferences."""
@@ -479,6 +483,7 @@ def prepare_cold(selected: GraphOptions, key: str, toolchain: Toolchain) -> Resu
     started = Instant.now()
     path = selected.inspected_path()?
     # 2. Select the graph, then pin its views before returning a request that can render or cache its answer.
+    graph_reads = Rc.new(read_graph_bindings()?)
     mut paths: list[GraphUnit] = []
     while true:
         if key != "":
@@ -494,7 +499,9 @@ def prepare_cold(selected: GraphOptions, key: str, toolchain: Toolchain) -> Resu
                     return Err(reason)
     trace(f"graph preparation: {started.elapsed().as_millis()} ms")
     # 3. CLI and service consumers share the same rendered facts and freshness checks.
-    return Ok(PreparedInspection(paths=paths, root=path.0, selected=selected, toolchain=toolchain, key=key))
+    return Ok(PreparedInspection(
+        paths=paths, root=path.0, selected=selected, toolchain=toolchain, key=key, graph_reads=Some(graph_reads),
+    ))
 
 
 def inspection_graphs(path: Path, selected: GraphOptions, toolchain: Toolchain) -> Result[list[GraphUnit], str]:

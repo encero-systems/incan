@@ -18,6 +18,7 @@ from json_fields import required_text
 from scratch import scratch_directory
 from cli_help import render
 from graph_dependencies import prepare_metadata_unit
+from graph_bindings import read_graph_bindings
 from graph_incan import inspect_prepared, interface_directory
 from intake import ManifestReader, entry_source
 from loaf_local_graph import LocalDemand, local_facets
@@ -287,6 +288,7 @@ def caller_document(path: Path, profile: str) -> Result[JsonValue, str]:
     """Project the current checked eligibility for CLI and editor consumers without producing a native artifact."""
     if path.is_file() and path.name().endswith(".incnlib"):
         return checked_caller_facts(path, load_toolchain()?)
+    graph_reads = read_graph_bindings()?
     unit = described_library(path, profile)?
     toolchain = toolchain_for(unit)?
     prepared = prepare_metadata_unit(unit, toolchain)?
@@ -313,6 +315,7 @@ def checked_interface(
     path: Path, include_vocabulary: bool, directory: Path, profile: str = "debug",
 ) -> Result[UnitDescription, str]:
     """Write the selected library's checked interface and graph while the caller owns the scratch lifetime."""
+    graph_reads = read_graph_bindings()?
     # 1. Every declaration a library would export is checked exactly as a dependent sees it.
     unit = described_library(path, profile)?
     toolchain = toolchain_for(unit)?
