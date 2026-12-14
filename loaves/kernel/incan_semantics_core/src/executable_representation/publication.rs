@@ -698,6 +698,7 @@ struct PublicationAudit<'a> {
     nominal_types: BTreeMap<String, CanonicalSymbolId>,
     checked_nominal_types: &'a BTreeMap<String, CanonicalSymbolId>,
     nominal_declarations: &'a [crate::body_ir::NominalDeclaration],
+    trait_declarations: &'a [CanonicalSymbolId],
     /// Metadata-selected native storage uses the same item inventory as executable layout planning.
     native_types: BTreeMap<String, CanonicalSymbolId>,
     used_nominal_types: BTreeMap<String, CanonicalSymbolId>,
