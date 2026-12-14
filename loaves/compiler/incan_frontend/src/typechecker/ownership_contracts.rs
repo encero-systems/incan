@@ -558,6 +558,7 @@ impl TypeChecker {
                 if graph.ordinary_place_aliases {
                     graph.retain_observable_store_accesses();
                 }
+                place_bindings::settle_builtin_stores(&mut graph);
                 match flow::analyze(&graph) {
                     Ok(analysis) => {
                         if graph.ordinary_place_aliases && analysis.conflicts.is_empty() {
