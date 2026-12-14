@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    CalleeKind, EnumDeclaration, ExternalFunction, Function, OpenOwner, OpenParameter, PlanExport, PlanType,
-    TerminatorKind, list_leaf_type, tuple_element_type,
+    CalleeKind, EnumDeclaration, ExternalFunction, Function, GenericLayoutType, OpenBound, OpenOwner, OpenParameter,
+    PlanExport, PlanType, TerminatorKind, list_leaf_type, tuple_element_type,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule, PrimitiveTraitAdapter};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, encode_incan_symbol_identity};
@@ -14,12 +14,22 @@ use crate::decorator_caches::DecoratorFrame;
 use crate::frame_instances::{external_index, merge_indexed};
 use crate::function_frames::{LoweredFrame, lower_function};
 use crate::lowering::Inventories;
+use crate::open_source_traits::{NominalScope, OpenSourceBound};
 use crate::program_context::ProgramContext;
+
+/// One checked source binder with its declaration's predicates, before selecting their native argument types.
+#[derive(Clone)]
+pub struct OpenBinder {
+    /// Name used by the source body and the native declaration.
+    pub name: String,
+    /// Checked trait applications in authored order.
+    pub bounds: Vec<OpenSourceBound>,
+}
 
 /// One checked callable to publish in its declaring native library.
 pub struct OpenDeclaration {
     /// Ordered owner binders followed by callable binders.
-    pub parameters: Vec<OpenParameter>,
+    pub parameters: Vec<OpenBinder>,
     /// The checked owner of an inherent method or associated function.
     pub method: Option<OpenMethod>,
     /// Self scope of a checked source trait body or implementation.
@@ -278,7 +288,7 @@ fn private_helpers(
                 .type_parameters
                 .iter()
                 .cloned()
-                .map(|name| OpenParameter {
+                .map(|name| OpenBinder {
                     name,
                     bounds: Vec::new(),
                 })
@@ -289,7 +299,7 @@ fn private_helpers(
             .iter()
             .filter(|name| !parameters.iter().any(|binder| &binder.name == *name))
             .cloned()
-            .map(|name| OpenParameter {
+            .map(|name| OpenBinder {
                 name,
                 bounds: Vec::new(),
             })
@@ -434,7 +444,8 @@ fn settle_forwarding(
             let before = predicate_count(function);
             for (argument, parameter) in reader.arguments.iter().zip(&parameters) {
                 for bound in &parameter.bounds {
-                    retain_predicate(&mut function.open_parameters, argument, bound);
+                    let bound = substitute_bound(bound, &parameters, &reader.arguments);
+                    retain_bound(&mut function.open_parameters, argument, &bound);
                 }
             }
             if predicate_count(function) != before {
@@ -554,6 +565,7 @@ fn lower(
             .collect::<Result<Vec<_>, String>>()?;
         constructors.open_self = Some(PlanType::Applied(format!("crate::{}", method.item), arguments));
     }
+    let parameters = native_binders(declaration, body, constructors, templates)?;
     let previous = intrinsics.len();
     if let Err(reason) = crate::options::retain_open_frame_carriers(constructors, context, intrinsics, body, file) {
         intrinsics.truncate(previous);
@@ -581,10 +593,45 @@ fn lower(
         intrinsics.truncate(previous);
     }
     let (mut frame, externals, instances, lifted) = lowered.map_err(|reason| reason.to_string())?;
-    frame.open_parameters.clone_from(&declaration.parameters);
+    frame.open_parameters = parameters;
     frame.open_owner = owner;
     infer_predicates(&mut frame, &externals, native_slots);
     Ok((frame, externals, instances, lifted))
+}
+
+/// Resolve authored predicate arguments before retaining or lowering the frame's owned carrier inventory.
+fn native_binders(
+    declaration: &OpenDeclaration,
+    body: &Body,
+    constructors: &crate::native_type_identity::ConstructorIndex,
+    templates: &BodyIrModule,
+) -> Result<Vec<OpenParameter>, String> {
+    let names = &constructors.binders;
+    let has_arguments = declaration
+        .parameters
+        .iter()
+        .flat_map(|binder| &binder.bounds)
+        .any(|bound| !bound.arguments.is_empty());
+    let scope = body
+        .canonical
+        .as_ref()
+        .filter(|_| has_arguments)
+        .map(|id| NominalScope::checked(id, templates));
+    declaration
+        .parameters
+        .iter()
+        .map(|binder| {
+            let bounds = binder
+                .bounds
+                .iter()
+                .map(|bound| bound.native(scope.as_ref(), constructors, templates, names))
+                .collect::<Result<_, _>>()?;
+            Ok(OpenParameter {
+                name: binder.name.clone(),
+                bounds,
+            })
+        })
+        .collect()
 }
 
 /// Retain requirements of the exact native operations selected by lowering.
@@ -607,10 +654,14 @@ fn infer_predicates(
                 retain_predicate(&mut frame.open_parameters, argument, owner);
             }
         }
-        if let [argument] = external.type_arguments.as_slice()
+        if let Some((argument, arguments)) = external.type_arguments.split_first()
             && source_slots.values().any(|slot| slot.path == external.path)
         {
-            retain_predicate(&mut frame.open_parameters, argument, owner);
+            let bound = OpenBound {
+                path: owner.into(),
+                arguments: arguments.iter().map(bound_argument).collect(),
+            };
+            retain_bound(&mut frame.open_parameters, argument, &bound);
         }
         retain_runtime_predicates(&mut frame.open_parameters, external);
     }
@@ -625,6 +676,66 @@ fn infer_predicates(
             };
             retain_predicate(&mut frame.open_parameters, ty, bound);
         }
+    }
+}
+
+/// Keep bare binders and applied nominal arguments in the same form as authored predicate types.
+fn bound_argument(ty: &PlanType) -> GenericLayoutType {
+    match ty {
+        PlanType::Parameter(_, name) => GenericLayoutType::Parameter(name.clone()),
+        PlanType::Applied(path, arguments) => {
+            GenericLayoutType::Applied(path.clone(), arguments.iter().map(bound_argument).collect())
+        }
+        PlanType::Tuple(elements) => GenericLayoutType::Tuple(
+            elements
+                .iter()
+                .map(|element| bound_argument(&tuple_element_type(element)))
+                .collect(),
+        ),
+        PlanType::List(element, depth) => (0..*depth).fold(bound_argument(&list_leaf_type(element)), |ty, _| {
+            GenericLayoutType::Applied("std::vec::Vec".into(), vec![ty])
+        }),
+        PlanType::ScalarRef(types) if types.len() == 1 => {
+            GenericLayoutType::SharedReference(Box::new(bound_argument(&types[0])))
+        }
+        _ => GenericLayoutType::Concrete(ty.clone()),
+    }
+}
+
+/// Rebind a reached callee's predicate arguments to the caller's checked instantiation.
+fn substitute_bound(bound: &OpenBound, parameters: &[OpenParameter], arguments: &[PlanType]) -> OpenBound {
+    let replace = |ty: &GenericLayoutType| substitute_bound_type(ty, parameters, arguments);
+    OpenBound {
+        path: bound.path.clone(),
+        arguments: bound.arguments.iter().map(replace).collect(),
+    }
+}
+
+/// Walk the typed predicate without reconstructing the trait name or changing its argument shape.
+fn substitute_bound_type(
+    ty: &GenericLayoutType,
+    parameters: &[OpenParameter],
+    arguments: &[PlanType],
+) -> GenericLayoutType {
+    let replace = |ty: &GenericLayoutType| substitute_bound_type(ty, parameters, arguments);
+    match ty {
+        GenericLayoutType::Parameter(name) => parameters
+            .iter()
+            .position(|binder| binder.name == *name)
+            .and_then(|slot| arguments.get(slot))
+            .map_or_else(|| ty.clone(), bound_argument),
+        GenericLayoutType::Applied(path, types) => {
+            GenericLayoutType::Applied(path.clone(), types.iter().map(replace).collect())
+        }
+        GenericLayoutType::Tuple(types) => GenericLayoutType::Tuple(types.iter().map(replace).collect()),
+        GenericLayoutType::FunctionPointer(types) => {
+            GenericLayoutType::FunctionPointer(types.iter().map(replace).collect())
+        }
+        GenericLayoutType::CallableView(types, exclusive) => {
+            GenericLayoutType::CallableView(types.iter().map(replace).collect(), *exclusive)
+        }
+        GenericLayoutType::SharedReference(inner) => GenericLayoutType::SharedReference(Box::new(replace(inner))),
+        GenericLayoutType::Concrete(_) => ty.clone(),
     }
 }
 
@@ -692,28 +803,34 @@ fn retain_runtime_predicates(parameters: &mut [OpenParameter], function: &Extern
 
 /// Type arguments of the admitted Rust aggregates carry the same ownership and formatting requirements.
 fn retain_predicate(parameters: &mut [OpenParameter], ty: &PlanType, bound: &str) {
+    retain_bound(parameters, ty, &OpenBound::plain(bound));
+}
+
+/// Apply a checked predicate to its native binder. Only known bare aggregate predicates reach stored elements.
+fn retain_bound(parameters: &mut [OpenParameter], ty: &PlanType, bound: &OpenBound) {
     match ty {
         PlanType::Parameter(slot, _) => {
             if let Some(parameter) = parameters.get_mut(*slot as usize)
-                && !parameter.bounds.iter().any(|existing| existing == bound)
+                && !parameter.bounds.contains(bound)
             {
-                parameter.bounds.push(bound.to_owned());
+                parameter.bounds.push(bound.clone());
             }
         }
+        _ if !bound.arguments.is_empty() => {}
         PlanType::List(leaf, _) | PlanType::ListRef(leaf, _) | PlanType::ListMutRef(leaf, _) => {
-            retain_predicate(parameters, &list_leaf_type(leaf), bound)
+            retain_bound(parameters, &list_leaf_type(leaf), bound)
         }
         PlanType::Tuple(elements) | PlanType::TupleRef(elements) | PlanType::TupleMutRef(elements) => {
             for element in elements {
-                retain_predicate(parameters, &tuple_element_type(element), bound);
+                retain_bound(parameters, &tuple_element_type(element), bound);
             }
         }
         PlanType::Set(leaf) | PlanType::SetRef(leaf) | PlanType::SetMutRef(leaf) => {
-            retain_predicate(parameters, &list_leaf_type(leaf), bound)
+            retain_bound(parameters, &list_leaf_type(leaf), bound)
         }
         PlanType::Dict(key, value) | PlanType::DictRef(key, value) | PlanType::DictMutRef(key, value) => {
-            retain_predicate(parameters, &list_leaf_type(key), bound);
-            retain_predicate(parameters, &list_leaf_type(value), bound);
+            retain_bound(parameters, &list_leaf_type(key), bound);
+            retain_bound(parameters, &list_leaf_type(value), bound);
         }
         PlanType::ScalarRef(types)
         | PlanType::ScalarMutRef(types)
@@ -721,7 +838,7 @@ fn retain_predicate(parameters: &mut [OpenParameter], ty: &PlanType, bound: &str
         | PlanType::SliceRef(types)
         | PlanType::SliceMutRef(types) => {
             for ty in types {
-                retain_predicate(parameters, ty, bound);
+                retain_bound(parameters, ty, bound);
             }
         }
         _ => {}

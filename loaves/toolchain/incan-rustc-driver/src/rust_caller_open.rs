@@ -10,8 +10,7 @@ use incan_lang::interop::RustFunctionSig;
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::operators::{self, OperatorId};
 use incan_lang::lang::traits::{self, TraitId};
-use incan_lowering::{OpenDeclaration, OpenMethod};
-use incan_mir_plan_native::OpenParameter;
+use incan_lowering::{OpenBinder, OpenDeclaration, OpenMethod, OpenSourceBound};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin, encode_incan_symbol_identity};
 
 /// One selected library's open publication request and each declaration's exact outcome.
@@ -96,7 +95,7 @@ impl OpenCallables {
                     .iter()
                     .map(|bound| native_bound(bound, &self.traits))
                     .collect::<Result<_, _>>()?;
-                Ok(OpenParameter {
+                Ok(OpenBinder {
                     name: parameter.name.clone(),
                     bounds,
                 })
@@ -292,31 +291,39 @@ impl<'a> Method<'a> {
 pub(crate) fn native_bound(
     bound: &TypeBoundExport,
     source: &crate::rust_caller_traits::SourceTraits,
-) -> Result<String, String> {
+) -> Result<OpenSourceBound, String> {
     let written = bound.source_name.as_deref().unwrap_or(&bound.name);
     if bound.inferred
         && let Some(operator) = operators::from_str(&bound.name)
     {
-        return inferred_operator_bound(operator);
+        return inferred_operator_bound(operator).map(|path| OpenSourceBound {
+            path,
+            arguments: Vec::new(),
+        });
     }
-    if !bound.type_args.is_empty() {
-        return Err(format!("bound `{written}` requires native trait arguments"));
-    }
-    if let Some(path) = source.bound(bound) {
-        return Ok(path);
-    }
-    let path = traits::from_bound_str(&bound.name)
-        .and_then(native_builtin_bound)
+    let path = source
+        .bound(bound)
         .or_else(|| {
-            let copy = derives::as_str(DeriveId::Copy);
-            (written == copy && bound.module_path == incan_lang::lang::stdlib::trait_method_module_segments(copy))
-                .then(|| derives::rust_ownership_trait_paths(DeriveId::Copy).first().copied())
-                .flatten()
+            traits::from_bound_str(&bound.name)
+                .and_then(native_builtin_bound)
+                .or_else(|| {
+                    let copy = derives::as_str(DeriveId::Copy);
+                    (written == copy
+                        && bound.module_path == incan_lang::lang::stdlib::trait_method_module_segments(copy))
+                    .then(|| derives::rust_ownership_trait_paths(DeriveId::Copy).first().copied())
+                    .flatten()
+                })
+                .or_else(|| bound.name.strip_prefix("rust::"))
+                .or_else(|| bound.name.strip_prefix("::"))
+                .map(str::to_owned)
         })
-        .or_else(|| bound.name.strip_prefix("rust::"))
-        .or_else(|| bound.name.strip_prefix("::"));
-    path.map(str::to_owned)
-        .ok_or_else(|| format!("bound `{written}` has no Rust trait the host can name"))
+        .ok_or_else(|| format!("bound `{written}` has no Rust trait the host can name"))?;
+    let arguments = bound
+        .type_args
+        .iter()
+        .map(crate::rust_caller_traits::semantic_type)
+        .collect();
+    Ok(OpenSourceBound { path, arguments })
 }
 
 /// Keep checker-inferred comparisons and refuse arithmetic whose operation depends on the concrete type.
