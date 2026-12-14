@@ -13,9 +13,8 @@ use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin, body_ir::loaf_item_p
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::rust_caller::{
-    NativeInputs, ProviderAuthority, SUPPORT_CRATE, boundary_call, caller_site, primitive, scalar_scope,
-};
+use crate::rust_caller::{NativeInputs, ProviderAuthority, boundary_call, caller_site, primitive, scalar_scope};
+use crate::rust_caller_result::CallResult;
 
 /// An authored spelling bound to the same native item Incan itself links, with its checked public source anchor.
 struct Export {
@@ -81,6 +80,7 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
         .collect::<BTreeSet<_>>();
     let native = inputs.describe(paths)?;
     let mut tree = Module::default();
+    let mut errors = Module::default();
     let mut anchors = BTreeMap::new();
     let mut modes = BTreeMap::new();
     let mut requirements = BTreeMap::new();
@@ -104,9 +104,17 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
                         .ok_or_else(|| format!("standard caller export `{public_path}` has no admitted capability"))?;
                     authority = Some(standard_authority(&export, function, operation, definition)?);
                 }
-                if let Some(wrapped) =
-                    standard_boundary(&export, name, &public_path, function, authority.as_ref(), receipt)
+                if let Some((wrapped, error)) =
+                    standard_boundary(&export, &spelling, function, authority.as_ref(), receipt)
                 {
+                    if let Some(error) = error {
+                        let error_path = spelling
+                            .iter()
+                            .cloned()
+                            .chain(["CallError".to_owned()])
+                            .collect::<Vec<_>>();
+                        errors.add(&error_path, error)?;
+                    }
                     (
                         wrapped,
                         if export.is_async(function) {
@@ -141,6 +149,9 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
     }
     let mut source = String::new();
     tree.render(&mut source);
+    source.push_str("mod __incan_caller_errors {\n");
+    errors.render(&mut source);
+    source.push_str("}\n");
     let abi_shape = format!("{:x}", abi.finalize());
     println!(
         "{}",
@@ -192,12 +203,11 @@ impl Export {
 /// Wrap concrete Incan-authored standard functions using their existing Rust signature and the common caller policy.
 fn standard_boundary(
     export: &Export,
-    name: &str,
-    path: &str,
+    spelling: &[String],
     function: &RustFunctionSig,
     authority: Option<&ProviderAuthority>,
     receipt: &str,
-) -> Option<String> {
+) -> Option<(String, Option<String>)> {
     let CanonicalIdentityOriginExport::Package { library, .. } = &export.anchor.origin else {
         return None;
     };
@@ -219,13 +229,27 @@ fn standard_boundary(
         parameters.push(format!("{binding}: {ty}"));
         arguments.push(binding);
     }
-    let site = caller_site(library, name, &format!("incan::{path}"), &export.anchor, receipt);
+    let name = spelling.last()?;
+    let path = format!("incan::{}", spelling.join("::"));
+    let site = caller_site(library, name, &path, &export.anchor, receipt);
     let guard = authority.map_or_else(String::new, |authority| authority.guard(&site));
     let expression = format!("::{}({})", export.native, arguments.join(", "));
     let (mode, body) = boundary_call(&site, &expression, export.is_async(function));
-    Some(format!(
-        "pub {mode}fn r#{name}({}) -> ::core::result::Result<{result}, ::{SUPPORT_CRATE}::errors::caller::CallerError> {{ {guard}{body} }}\n",
-        parameters.join(", "),
+    let result = CallResult::new(result);
+    let module = spelling
+        .iter()
+        .map(|part| format!("r#{part}"))
+        .collect::<Vec<_>>()
+        .join("::");
+    let error_module = format!("crate::__incan_caller_errors::{module}");
+    Some((
+        format!(
+            "pub {mode}fn r#{name}({}) -> {} {{ {guard}{} }}\n",
+            parameters.join(", "),
+            result.signature(&error_module),
+            result.body(&body, &error_module),
+        ),
+        result.error_declaration(&path),
     ))
 }
 
