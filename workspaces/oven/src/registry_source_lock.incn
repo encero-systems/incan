@@ -8,7 +8,7 @@ from closure_sources import IssuedManifest, LockedSource, archive_digest, coordi
 from loaf_local_graph import LocalFacet
 from lock_format import LockDependency, LockFeatures, LockLoaf, LockToolchain, OvenLock, graph_identity, lock_path, read_lock, write_lock
 from observation import file_digest
-from project_lock import LockCommand, LockResult, root_project, selected_mode, toolchain_entry
+from project_lock import LockCommand, LockResult, check_source_lock, root_project, selected_mode, toolchain_entry
 from publication import publish
 from rust_activation import DependencyDomain, TargetConfiguration
 
@@ -36,19 +36,23 @@ pub def lock_issued_project(
         previous = Some(read_lock(path)?)
     mode = selected_mode(previous, command.mode)
     selected = activate(root, configuration, mode, manifests)?
-    lock = source_lock(root, toolchain, configuration.triple, mode, selected, installed)?
+    mut lock = source_lock(root, toolchain, configuration.triple, mode, selected, installed)?
     _ = verify_bootstrap_lock(lock, pins, installed)?
-    resolution = root.joinpath("source-resolution.json")
-    if resolution.is_symlink():
-        return Err(f"{resolution.0}: expected a regular staged source acquisition document")
-    encoded = issued_source_resolution(lock)?
-    changed = match previous:
-        None => true
-        Some(old) => old.format != lock.format or old.mode != lock.mode or old.graph != lock.graph
-    if changed:
-        write_lock(path, lock)?
-    if not resolution.is_file() or read(resolution)? != encoded:
-        publish(resolution, encoded)?
+    mut changed = false
+    if command.check:
+        check_source_lock(path, previous, lock, toolchain.identity)?
+    else:
+        resolution = root.joinpath("source-resolution.json")
+        if resolution.is_symlink():
+            return Err(f"{resolution.0}: expected a regular staged source acquisition document")
+        encoded = issued_source_resolution(lock)?
+        changed = match previous:
+            None => true
+            Some(old) => old.format != lock.format or old.mode != lock.mode or old.graph != lock.graph
+        if changed:
+            write_lock(path, lock)?
+        if not resolution.is_file() or read(resolution)? != encoded:
+            publish(resolution, encoded)?
     for loaf in lock.loaves:
         if loaf.origin == "root":
             return Ok(LockResult(name=loaf.name, version=loaf.version, mode=mode, changed=changed, untested=selected.untested))
