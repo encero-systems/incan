@@ -1,0 +1,93 @@
+"""Find the processes that can serve an observed candidate build through its Bakery and compiler home."""
+
+from std.environ import get_or
+from std.fs import Path
+from std.toml import TomlValue
+from pub::incan_platform.native_source_evidence import fingerprint
+from pub::incan_platform.resident_processes import ENGINE_ROLE, engine_store, process_rows
+from check_support import io_result, read
+from release_residents import compiler_worker_of
+from release_support import builder_bakery
+
+# These are the per-generation records published while an engine holds its service lock.
+const ENGINE_IDENTITY_PREFIX: str = "identity-"
+const ENGINE_IDENTITY_FIELDS: int = 4
+const ENGINE_IDENTITY_SHORT: int = 20
+
+
+pub model CandidateResidents:
+    """The build's compiler home and work Bakery, which may have residents outside the build tree."""
+
+    home: Path
+    bakery: Path
+
+    @staticmethod
+    pub def select(home: Path, directory: Path) -> Result[CandidateResidents, str]:
+        """Resolve the Bakery selection in the build child's directory without opening the store."""
+        override = get_or("INCAN_BAKERY", "")
+        requested = match override:
+            "" => configured_bakery(home)?
+            path => directory.joinpath(path)
+        return Ok(CandidateResidents(home=home, bakery=physical_bakery(requested)?))
+
+    pub def roots(self) -> Result[list[int], str]:
+        """
+        Find recorded Bakery engines and compiler workers in the current census.
+
+        Include every generation recorded for this Bakery and snapshot workers serving it. Ordinary compiler
+        workers are owned by the selected home and can also serve another build there.
+        """
+        stores = [self.bakery.0]
+        mut roots: list[int] = []
+        for row in process_rows()?:
+            if compiler_worker_of(row.command, self.home, stores) or recorded_engine(row.command, stores)?:
+                roots.append(int(row.pid))
+        return Ok(roots)
+
+
+def configured_bakery(home: Path) -> Result[Path, str]:
+    """Read the root selected by the home config. Oven validates the rest of the storage policy."""
+    config = home.joinpath("config.toml")
+    if config.is_file():
+        document = TomlValue.parse(read(config)?).map_err((error) => f"{config.0}: {error.message()}")?
+        table = document.as_table().map_err((error) => f"{config.0}: {error.message()}")?
+        if "storage" in table:
+            storage = table["storage"].as_table().map_err((error) => f"{config.0}: {error.message()}")?
+            if "root" in storage:
+                root = storage["root"].as_str().map_err((error) => f"{config.0}: {error.message()}")?
+                if root == "":
+                    return Err(f"{config.0}: storage.root must be nonempty")
+                return Ok(home.joinpath(root))
+    return Ok(Path(builder_bakery("", home)))
+
+
+def physical_bakery(path: Path) -> Result[Path, str]:
+    """Resolve existing ancestors of the absolute store path, even before the builder creates the Bakery."""
+    if path.exists():
+        return io_result(path.resolve())
+    parent = physical_bakery(path.parent())?
+    return Ok(parent.joinpath(path.name()))
+
+
+def recorded_engine(command: str, stores: list[str]) -> Result[bool, str]:
+    """Match a live coordinator to the identity record that Oven's owner command uses for this Bakery."""
+    parts = command.split(ENGINE_ROLE)
+    if len(parts) != 2:
+        return Ok(false)
+    if let Some(store) = engine_store(command):
+        if store in stores:
+            words = parts[1].split(" ")
+            idle_argument = len(words) - 1
+            identity = words[idle_argument - ENGINE_IDENTITY_FIELDS:idle_argument]
+            short = fingerprint(identity)?[:ENGINE_IDENTITY_SHORT]
+            record = Path(store).joinpath("engine").joinpath(ENGINE_IDENTITY_PREFIX + short)
+            match read(record):
+                Ok(text) =>
+                    if text.strip().split("\n") == identity:
+                        return Ok(true)
+                    return Err(f"engine identity disagrees with its live process: {record.0}")
+                # The engine may have yet to publish its record, or withdrawn it since the census.
+                Err(message) =>
+                    if record.exists():
+                        return Err(message)
+    return Ok(false)

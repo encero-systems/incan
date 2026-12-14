@@ -1,9 +1,10 @@
 """Verify memory-budget process custody, options and report contracts."""
 
 from rust::std::process import Command, Stdio
+from rust::std::string import String as RustString
 from std.environ import get_or
 from pub::incan_platform.probes import ProcessResource, parse_process_table
-from pub::incan_platform.resident_processes import process_rows, worker_home
+from pub::incan_platform.resident_processes import ENGINE_ROLE, engine_store, process_rows, worker_home
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
@@ -29,6 +30,12 @@ def test_cold_measurement_does_not_use_a_workers_previous_process_tree() -> Resu
     """Prime the compiler before the measured child exists and require a measured worker or a named refusal."""
     temporary = io_result(TemporaryDirectory.try_new())?
     scratch = io_result(temporary.path().resolve())?
+    residents = sampler_fixture(scratch)?
+    return residents.finish(check_primed_measurement(residents, scratch))
+
+
+def sampler_fixture(scratch: Path) -> Result[ReleaseResidents, str]:
+    """Give each process test its own writable home and Bakery with the installed compiler."""
     installed = Path(get_or("INCAN_HOME", ""))
     home = scratch.joinpath("home")
     oven = home.joinpath("bin/incan")
@@ -36,8 +43,7 @@ def test_cold_measurement_does_not_use_a_workers_previous_process_tree() -> Resu
     make_directory(oven.parent())?
     io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
     _ = io_result(installed.joinpath("bin/incan").copy(oven, true, true))?
-    residents = ReleaseResidents(oven=oven, home=home, bakery=bakery.0)
-    return residents.finish(check_primed_measurement(residents, scratch))
+    return Ok(ReleaseResidents(oven=oven, home=home, bakery=bakery.0))
 
 
 def check_primed_measurement(residents: ReleaseResidents, scratch: Path) -> Result[None, str]:
@@ -108,6 +114,71 @@ def test_an_existing_oven_observation_replaces_only_the_duplicate_oven_build() -
     assert "exit_status\t0\n" in sample
     assert "shipped_oven_native\tmissing native compilation record in" in sample, "the observer omitted the native capture result"
     verify_native_capture(temporary.path())?
+    return Ok(None)
+
+
+def test_candidate_observation_records_the_already_running_engine() -> Result[None, str]:
+    """A priming build's engine stays live and appears in serving evidence during the candidate build."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    scratch = io_result(temporary.path().resolve())?
+    residents = sampler_fixture(scratch)?
+    return residents.finish(check_candidate_engine(residents, scratch))
+
+
+def check_candidate_engine(residents: ReleaseResidents, scratch: Path) -> Result[None, str]:
+    """Prime the Bakery, invoke the release observer, then check the recorded scopes by PID."""
+    root = repository_root()?
+    observer = root.joinpath("scripts/memory_budget.incn")
+    candidate = scratch.joinpath("candidate")
+    make_directory(candidate.joinpath("src"))?
+    mut manifest = "[project]\nname = \"observed_candidate\"\nversion = \"0.1.0\"\n"
+    manifest += "\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(candidate.joinpath("loaf.toml"), manifest)?
+    write(candidate.joinpath("src/main.incn"), "def main() -> None:\n    println(\"observed candidate\")\n")?
+    run_sampler_command(residents, root, ["build", observer.0, "--profile", "release"])?
+    primed = candidate_engines(residents)?
+    if len(primed) != 1:
+        return Err(f"expected one engine for the priming build, found {primed}")
+    engine = primed[0]
+    log = scratch.joinpath("oven-build.log")
+    prefix = scratch.joinpath("memory-oven-1")
+    observed = run_sampler_command(residents, root, [
+        "run", "--profile", "release", observer.0, "--", "--observe-oven",
+        residents.oven.0, candidate.0, root.0, log.0, prefix.0,
+    ])
+    if let Err(message) = observed:
+        return Err(message + "\n" + read(log).unwrap_or(""))
+    summary = read(Path(prefix.0 + ".summary.txt"))?
+    if not summary.contains("\nserving_peak_footprint_upper_bound_bytes\t"):
+        return Err("candidate summary omitted the serving footprint upper bound")
+    tree = read(Path(prefix.0 + ".processes.tsv"))?
+    serving = read(Path(prefix.0 + ".serving-processes.tsv"))?
+    if tree.contains(f"\n{engine}\t") or not serving.contains(f"\n{engine}\t"):
+        return Err(f"the priming engine PID {engine} was not recorded in the separate serving sample")
+    if "incan-rustc-dri" in tree or "incan-rustc-dri" not in serving:
+        return Err("the worker that compiled the candidate was not recorded in the separate serving sample")
+    if engine not in candidate_engines(residents)?:
+        return Err(f"the candidate observation retired the priming engine PID {engine}")
+    return Ok(None)
+
+
+def candidate_engines(residents: ReleaseResidents) -> Result[list[str], str]:
+    """List only the coordinators serving the fixture's Bakery."""
+    return Ok([
+        row.pid for row in process_rows()?
+        if row.command.contains(ENGINE_ROLE) and engine_store(row.command) == Some(residents.bakery)
+    ])
+
+
+def run_sampler_command(residents: ReleaseResidents, root: Path, arguments: list[str]) -> Result[None, str]:
+    """Run a fixture command with the same build and engine launcher as the observer's child."""
+    mut child = Command.new(residents.oven.0)
+    child.args(arguments).current_dir(root.0).stdin(Stdio.null())
+    child.env("INCAN_HOME", residents.home.0).env("INCAN_BAKERY", residents.bakery)
+    child.env("OVEN_ENGINE_BINARY", residents.oven.0)
+    output = child.output().map_err((error) => str(error))?
+    if not output.status.success():
+        return Err(f"candidate observer command failed: {RustString.from_utf8_lossy(output.stderr)}")
     return Ok(None)
 
 
@@ -185,14 +256,19 @@ def test_budget_and_records_keep_exact_bytes_and_human_units_distinct() -> Resul
     """The machine record keeps bytes while the human report alone renders MiB and whole seconds."""
     under = measured("oven", 1, 2048 * MIB, 90_000)
     over = measured("contracts", 2, 2048 * MIB + 1, 1_500)
+    mut candidate = measured("oven", 3, 32 * MIB, 200_000)
+    candidate.serving_peak_bytes = Some(6200 * MIB)
     assert budget_outcome(under.tree_peak_bytes, 2048 * MIB) == "under"
     assert budget_outcome(over.tree_peak_bytes, 2048 * MIB) == "over"
-    tsv = measurements_tsv([under, over], 2048 * MIB)
-    assert tsv.startswith("command\trun\ttree_peak_bytes\tlargest_process\tlargest_process_peak_bytes\tbudget_bytes\n")
-    assert f"contracts\t2\t{2048 * MIB + 1}\tincan-rustc-driver\t{2048 * MIB + 1}\t{2048 * MIB}\n" in tsv
-    report = measurements_report([under, over], 2048 * MIB)
-    assert "oven\t1\t2048\tincan-rustc-driver\t2048\t90\tunder" in report
-    assert "contracts\t2\t2048\tincan-rustc-driver\t2048\t1\tover" in report
+    results = [under, over, candidate]
+    tsv = measurements_tsv(results, 2048 * MIB)
+    assert tsv.split("\n")[0].endswith("\tserving_peak_upper_bound_bytes")
+    assert f"contracts\t2\t{2048 * MIB + 1}\tincan-rustc-driver\t{2048 * MIB + 1}\t{2048 * MIB}\t\n" in tsv
+    assert f"oven\t3\t{32 * MIB}\tincan-rustc-driver\t{32 * MIB}\t{6144 * MIB}\t{6200 * MIB}\n" in tsv
+    report = measurements_report(results, 2048 * MIB)
+    assert "oven\t1\t2048\tincan-rustc-driver\t2048\t90\tunder\t\n" in report
+    assert "contracts\t2\t2048\tincan-rustc-driver\t2048\t1\tover\t\n" in report
+    assert "oven\t3\t32\tincan-rustc-driver\t32\t200\tover\t6200\n" in report
     return Ok(None)
 
 
@@ -202,7 +278,7 @@ def test_oven_is_reported_against_the_lowering_budget() -> Result[None, str]:
     lowering = 6144 * MIB
     within = measured("oven", 1, lowering, 300_000)
     over = measured("oven", 2, lowering + 1, 300_000)
-    assert f"oven\t2\t{lowering + 1}\tincan-rustc-driver\t{lowering + 1}\t{lowering}\n" in measurements_tsv(
+    assert f"oven\t2\t{lowering + 1}\tincan-rustc-driver\t{lowering + 1}\t{lowering}\t\n" in measurements_tsv(
         [over],
         budget,
     )
