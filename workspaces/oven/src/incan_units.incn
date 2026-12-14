@@ -844,14 +844,19 @@ pub class ProgramLaunch:
 
     pub def start(
         self, mut command: BorrowedMut[Command], stdin: Stdio, stdout: Stdio, stderr: Stdio,
-        cases: Option[str] = None,
+        cases: Option[str] = None, temporary: Option[str] = None,
     ) -> Result[Child, str]:
-        """Start the selected program under the same request for CLI runs and both kinds of test harness."""
+        """
+        Start the selected program under the same request for CLI runs and both kinds of test harness. A contained
+        test's private `temporary` directory is the one place it may write besides its policy's grants.
+        """
         match self.authority:
             Some(selected) =>
                 if selected.contained:
                     physical = Path(self.program).resolve().map_err((error) => error.message())?
-                    return start_governed(physical.0, command, selected, self.loader_files, stdin, stdout, stderr, cases)
+                    return start_governed(
+                        physical.0, command, selected, self.loader_files, stdin, stdout, stderr, cases, temporary,
+                    )
                 transport_policy(command, Some(selected.policy))
             None => transport_policy(command, None)
         if let Some(group) = cases:

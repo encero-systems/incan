@@ -96,20 +96,32 @@ pub def transport_policy(mut command: BorrowedMut[Command], selected: Option[str
 pub def start_governed(
     program: str, mut command: BorrowedMut[Command], authority: Borrowed[LaunchAuthority],
     loader_files: list[str], stdin: Stdio, stdout: Stdio, stderr: Stdio, cases: Option[str] = None,
+    temporary: Option[str] = None,
 ) -> Result[Child, str]:
-    """Apply the selected policy through the shared native platform before any authored code can run."""
+    """
+    Apply the selected policy through the shared native platform before any authored code can run. A test launch's
+    private `temporary` directory is its `TMPDIR` and its only write beyond the policy's, for its directory fixtures.
+    """
     for path in loader_files:
         if not Path(path).is_file():
             return Err(f"governed launch loader dependency is not a regular file: {path}")
     mut environment: list[tuple[OsString, OsString]] = []
     for key, value in vars_os():
+        if temporary is not None:
+            if let Some(text) = key.to_str():
+                if str(text) == "TMPDIR":
+                    continue
         if admitted_key(key, authority.environment):
             environment.append((key, value))
     environment.append((OsString.from(str(INVOCATION_AUTHORITY_CHANNEL)), OsString.from(authority.policy)))
     if let Some(group) = cases:
         environment.append((OsString.from("INCAN_TEST_CASES"), OsString.from(group)))
+    mut private: list[str] = []
+    if let Some(directory) = temporary:
+        environment.append((OsString.from("TMPDIR"), OsString.from(directory)))
+        private = [directory]
     return start_contained_program(
-        command, program, authority.read + loader_files, authority.write, authority.execute,
+        command, program, authority.read + loader_files, authority.write + private, authority.execute,
         environment, stdin, stdout, stderr,
     ).map_err(
         (error) => f"cannot launch governed program: {error}",
