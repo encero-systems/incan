@@ -1,0 +1,159 @@
+"""Publish the standard caller artifact once for each installed target and profile."""
+
+from rust::incan_loaf_names import artifact_stem, native_crate_name
+from rust::incan_lang::lang::stdlib::facets import PRIMITIVES
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from codegen import rust_arguments
+from error_text import json_result
+from files import json_text, parse_json, write
+from home import standard_packages
+from json_fields import required_text
+from native_references import native_anchors, native_search, rust_native_document
+from pub::incan_platform.error_text import io_result
+from publication import publish
+from rust_bakery import baked_rust, claim_rust, rust_store, seal_rust
+from rust_build import native_compiler_fingerprint
+from rust_caller import CallerNativeSelection, caller_native_document, compile_caller
+from rust_caller_graph import caller_driver
+from rust_caller_receipt import (
+    CALLER_ABI, CALLER_RECEIPT, CALLER_RECEIPT_SCHEMA, STANDARD_CALLER_CRATE, STANDARD_CALLER_LOAF,
+)
+from rust_target import target_configuration
+from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler, toolchain_directory
+from unit_freshness import fingerprint
+from unit_publication import publication
+
+
+pub def install_standard_caller(arguments: list[str]) -> Result[i32, str]:
+    """Build the eager facade after the standard Loaves are admitted in the installation being assembled."""
+    if len(arguments) != 1 or arguments[0] not in ["debug", "release"]:
+        return Err("standard caller installation expects the debug or release profile")
+    profile = arguments[0]
+    directory = io_result(toolchain_directory()?.resolve())?
+    toolchain = load_toolchain()?
+    rustc = rust_compiler(toolchain)
+    target = target_configuration(rustc)?.triple
+    inputs = standard_inputs(directory, profile, toolchain)?
+    compiler = native_compiler_fingerprint(rustc)?
+    key = fingerprint(
+        [CALLER_RECEIPT_SCHEMA, STANDARD_CALLER_LOAF, compiler, toolchain.driver_observation, target, profile] +
+        toolchain.compiler_facts + inputs.identities + rust_arguments(profile),
+    )?
+    destination = directory.joinpath("loaves").joinpath(STANDARD_CALLER_LOAF).joinpath(profile)
+    store = rust_store()?
+    name = f"{STANDARD_CALLER_LOAF}-{target}-{profile}"
+    if baked_rust(store, key, destination, directory.0, name)?:
+        return Ok(0)
+    held = claim_rust(store, name)?
+    if not baked_rust(store, key, destination, directory.0, name)?:
+        selected = CallerNativeSelection(
+            crate_name=STANDARD_CALLER_CRATE, key=key, profile=profile, bindings=inputs.bindings, search=inputs.search,
+        )
+        materialize_standard(store, destination, directory, name, target, inputs, selected, rustc, toolchain)?
+        println(f"compiled standard caller facade ({target}, {profile})")
+    return Ok(0)
+
+
+model StandardInputs:
+    """Admitted checked manifests and native bindings of the complete standard ring."""
+
+    pub manifests: list[str]
+    pub bindings: list[NativeCrate]
+    pub search: list[str]
+    pub identities: list[str]
+    pub units: JsonValue
+
+
+def standard_inputs(directory: Path, profile: str, toolchain: Toolchain) -> Result[StandardInputs, str]:
+    """Read each already-built standard package and its transitive native search paths in package order."""
+    packages = sorted([package.name for package in standard_packages()?])
+    mut manifests: list[str] = []
+    mut bindings = toolchain.externs.clone()
+    mut search = set(toolchain.search)
+    mut identities: list[str] = []
+    mut units: Dict[str, JsonValue] = {}
+    for package in packages:
+        stem = artifact_stem(package)
+        base = directory.joinpath("loaves").joinpath(stem).joinpath(profile)
+        manifest = base.joinpath(f"{stem}.incnlib")
+        artifact = base.joinpath(f"lib{native_crate_name(package)}.rlib")
+        callee, payload = publication(artifact)?
+        interface, interface_payload = publication(manifest)?
+        units[package] = JsonValue.object({
+            "callee_unit": JsonValue.string(callee),
+            "callee_payload": JsonValue.string(payload),
+        })
+        identities.extend([package, callee, payload, interface, interface_payload])
+        bindings.append(NativeCrate(name=native_crate_name(package), path=artifact.0))
+        manifests.append(manifest.0)
+        search.add(base.0)
+        for path in native_search(base.joinpath(f"{stem}.native.json"), toolchain.native_closures)?:
+            search.add(path)
+    return Ok(StandardInputs(
+        manifests=manifests, bindings=bindings, search=sorted([path for path in search]),
+        identities=identities, units=JsonValue.object(units),
+    ))
+
+
+def materialize_standard(
+    store: Path, destination: Path, directory: Path, name: str, target: str, inputs: StandardInputs,
+    selected: CallerNativeSelection, rustc: str, toolchain: Toolchain,
+) -> Result[None, str]:
+    """
+    1. Ask the same compiler to project checked standard declarations onto existing Rust identities.
+    2. Materialize the complete namespace with the ordinary caller compiler invocation.
+    3. Seal the carrier, native closure, and metadata into the installation together.
+    """
+    # 1. The input file names the immutable native generation, independent of application use.
+    temporary = io_result(TemporaryDirectory.try_new_with(".std-caller-", "", Some(store.parent())))?
+    stage = temporary.path()
+    request = stage.joinpath("selection.json")
+    write(request, json_text(caller_native_document(selected, inputs.manifests, target, toolchain))?)?
+    surface = parse_json(caller_driver(toolchain, ["--rust-caller-standard", request.0, selected.key])?)?
+    # 2. Keep the public receipt beside its generated Rust consumer.
+    receipt = stage.joinpath(CALLER_RECEIPT)
+    source_map = json_result(surface.require("source_map"))?
+    modes = json_result(surface.require("modes"))?
+    capabilities = json_result(surface.require("host_capabilities"))?
+    shape = fingerprint([CALLER_ABI, STANDARD_CALLER_LOAF, json_text(modes)?, json_text(capabilities)?])?
+    facet = fingerprint([CALLER_ABI, STANDARD_CALLER_LOAF])?
+    compiler = required_text(surface, "compiler")?
+    publish(receipt, json_text(JsonValue.object({
+        "schema": JsonValue.string(CALLER_RECEIPT_SCHEMA),
+        "abi": JsonValue.string(CALLER_ABI),
+        "caller_facet_id": JsonValue.string(facet),
+        "caller_abi_version": JsonValue.string(f"{CALLER_ABI}:{shape}"),
+        "compiler_version_range": JsonValue.string(f"={compiler}"),
+        "manifest_schema_version": JsonValue.string(CALLER_RECEIPT_SCHEMA),
+        "caller_unit": JsonValue.string(selected.key),
+        "oven_receipt": JsonValue.string(selected.key),
+        "package_name": JsonValue.string(STANDARD_CALLER_LOAF),
+        "package_version": JsonValue.string(compiler),
+        "target": JsonValue.string(target),
+        "profile": JsonValue.string(selected.profile),
+        "callees": inputs.units,
+        "source_map": source_map,
+        "modes": modes,
+        "host_capabilities": capabilities,
+    }))?)?
+    source = stage.joinpath("standard.rs")
+    artifact = stage.joinpath(f"lib{STANDARD_CALLER_CRATE}.rlib")
+    metadata = (
+        "pub mod caller {\n"
+        + f"    pub use ::{PRIMITIVES}::errors::caller::{{CallerError, CallerErrorKind, CallerSite}};\n"
+        + f'    pub const RECEIPT_ID: &str = "{selected.key}";\n'
+        + '    pub const METADATA: &str = include_str!("caller.json");\n'
+        + "}\n"
+    )
+    write(source, required_text(surface, "source")? + metadata)?
+    compile_caller(selected, source, artifact, rustc, toolchain)?
+    # 3. The packer restates this native closure relative to the installed standard Loaves.
+    closure = stage.joinpath(f"{STANDARD_CALLER_CRATE}.native.json")
+    publish(closure, json_text(rust_native_document(selected.bindings, selected.search, native_anchors()?))?)?
+    _ = seal_rust(
+        store, selected.key, name, selected.key, [], destination, [artifact, receipt, closure], [], directory.0,
+        [binding.path for binding in selected.bindings],
+    )?
+    return Ok(None)

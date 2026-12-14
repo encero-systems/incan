@@ -26,7 +26,7 @@ from loaf_local_graph import LocalFacet
 from preparation_evidence import PreparationEvidence
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
 from rust_activation import ActivationPurpose, DependencyDomain
-from rust_caller_receipt import CallerArtifact
+from rust_caller_receipt import CallerArtifact, STANDARD_CALLER_CRATE
 from target_link import ShippedHostUnit, cross_link, shipped_host_units
 from target_selection import cross_target, output_profile, rustc_target_arguments, toolchain_host
 from registry_units import RegistryUnits, is_dynamic_library, sole_library
@@ -496,6 +496,10 @@ pub def facet_search(facet: LocalFacet, built: Dict[str, BuiltUnit]) -> Result[l
         for directory in locations:
             if directory not in directories:
                 directories.append(directory)
+    if let Some(standard) = facet.standard_caller:
+        for directory in standard.search:
+            if directory not in directories:
+                directories.append(directory)
     return Ok(sorted(directories))
 
 
@@ -525,6 +529,8 @@ def local_bindings(facet: LocalFacet, built: Dict[str, BuiltUnit]) -> Result[lis
             carrier.require_callee(facet.package, unit.loaf, Path(unit.artifact))?
             path = carrier.artifact
         bindings.append(NativeCrate(name=alias, path=path))
+    if let Some(standard) = facet.standard_caller:
+        bindings.append(NativeCrate(name=STANDARD_CALLER_CRATE, path=standard.artifact.artifact))
     return Ok(bindings)
 
 
@@ -547,7 +553,7 @@ def registry_bindings(facet: LocalFacet, registry: RegistryUnits) -> Result[list
     return Ok(bindings)
 
 
-def extern_arguments(bindings: list[NativeCrate]) -> list[str]:
+pub def extern_arguments(bindings: list[NativeCrate]) -> list[str]:
     """
     Render selected structured bindings once at rustc's argument boundary. A procedural macro of a cross build is
     bound twice, to its host and its target build: rustc's dual loading takes from the same crate name's paths the
