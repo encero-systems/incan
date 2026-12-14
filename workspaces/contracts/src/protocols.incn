@@ -80,6 +80,7 @@ pub def run_protocols(
                 project=retained,
                 selector=None,
                 environment=runner.environment,
+                supervises_commands=true,
             ),
         )
     results = invoke_many(requests, protocols_at_once(jobs, len(cases)))
@@ -109,7 +110,7 @@ pub def forwarded_lines(result: Result[Outcome, str]) -> Result[list[str], str]:
     if failed:
         expected = Some(1)
     if completed != 1 or outcome.code != expected or outcome.stderr != "":
-        return Err(f"the case's runner did not complete its report (exit {outcome.exit_text()}): {outcome.stderr}")
+        return Err("\n".join(["the case's runner did not complete its report"] + outcome.report().lines()))
     return Ok(lines)
 
 

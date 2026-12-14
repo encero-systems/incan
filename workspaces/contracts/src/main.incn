@@ -22,6 +22,8 @@ from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from compare import compare
+from command_report import begin_commands, end_commands
+from header import Header
 from families import AdmittedProgram, FAMILIES, command, graph_beside, read_program, work_order
 from fixture import Fixture, begin_fresh_run, discover_family, materialize
 from run import Outcome, clear_trace, invoke, set_case_jobs, set_timeout, trace_file, unit_notes
@@ -36,6 +38,7 @@ from timing import report as report_time
 from files import io_result, make_directory
 from workers import Background, Invocation, finish_background, invoke_many, start_background
 from protocols import ProtocolRunner, forwarded_lines, protocol_case, run_protocols
+from protocol_peer import finish_open_peers
 from plan_comparison import compare_plans
 
 # A timeout of this many digits or fewer fits an integer; a job count of this many digits stays under 10,000.
@@ -767,8 +770,13 @@ def run_case(incan: str, scratch: Path, fixture: Fixture, batched: Option[Result
             match prepare_case(fixture, scratch, batched):
                 Err(reason) => return CaseResult(verdict=Verdict.Fail([reason]), notes=[])
                 Ok(project) =>
+                    begin_commands()
                     verdict = run_project(incan, project, fixture, program, batched)
-                    return CaseResult(verdict=verdict, notes=unit_notes(trace_file(project)))
+                    finish_open_peers()
+                    return CaseResult(
+                        verdict=with_command_report(verdict, batched),
+                        notes=unit_notes(trace_file(project)),
+                    )
 
 
 def prepare_case(fixture: Fixture, scratch: Path, batched: Option[Result[Outcome, str]]) -> Result[Path, str]:
@@ -779,6 +787,24 @@ def prepare_case(fixture: Fixture, scratch: Path, batched: Option[Result[Outcome
     project = materialize(fixture, scratch)?
     clear_trace(project)?
     return Ok(project)
+
+
+def with_command_report(verdict: Verdict, batched: Option[Result[Outcome, str]]) -> Verdict:
+    """Release the case's captures and append their report only to a failed verdict."""
+    match verdict:
+        Verdict.Fail(reasons) =>
+            mut lines = reasons.clone()
+            if let Some(result) = batched:
+                if let Ok(outcome) = result:
+                    if let Some(prerequisite) = outcome.prerequisite:
+                        lines.extend(prerequisite.lines())
+                    lines.extend(outcome.report().lines())
+            return Verdict.Fail(lines + end_commands(true))
+        _ =>
+            cleanup = end_commands(false)
+            if len(cleanup) > 0:
+                return Verdict.Fail(cleanup)
+            return verdict
 
 
 def run_project(
@@ -851,16 +877,13 @@ def case_failures(
             Err(reason) => failures.append(reason)
             Ok(found) => failures = found
     else:
-        mut result: Result[Outcome, str] = Err("case did not run")
-        match batched:
-            Some(outcome) => result = outcome
-            None => result = invoke(incan, command(fixture, header), project, fixture.launch_environment(project))
+        result = match batched:
+            Some(outcome) => outcome
+            None => invoke(incan, command(fixture, header), project, fixture.launch_environment(project))
         match result:
             Err(reason) => failures.append(reason)
             Ok(outcome) =>
                 failures = compare(fixture.family, header, outcome, project)
-                if len(failures) > 0 and outcome.stderr.strip() != "":
-                    failures.append(f"stderr:\n{tail(outcome.stderr)}")
     return failures
 
 
@@ -882,15 +905,6 @@ def selected_case(name: str, selectors: list[str]) -> bool:
         if name == selector or name.startswith(f"{selector}/"):
             return true
     return false
-
-
-def tail(text: str) -> str:
-    """The last 40 lines of `text`, as a report shows them."""
-    lines = text.strip().split("\n")
-    mut start = 0
-    if len(lines) > 40:
-        start = len(lines) - 40
-    return "\n".join([f"    {line}" for line in lines[start:]])
 
 
 def indented(text: str) -> str:
