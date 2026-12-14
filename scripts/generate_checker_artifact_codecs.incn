@@ -278,7 +278,7 @@ pub(super) fn restore(
 __PARTS__
 """.replace("__SCHEMA__", schema).replace("__GENERATOR_DIGEST__", generator_digest).replace(
         "__PROJECTED__", projected,
-    ).replace("__RESTORED__", restored).replace("__PARTS__", parts) + generated_tests_source()
+    ).replace("__RESTORED__", restored).replace("__PARTS__", parts) + generated_tests_source(len(fields))
 
 
 def field_groups(fields: list[ArtifactField]) -> list[list[ArtifactField]]:
@@ -326,20 +326,21 @@ __ARMS__        _ => return Ok(false),
 """.replace("__INDEX__", f"{index}").replace("__ARMS__", arms)
 
 
-def generated_tests_source() -> str:
-    """Render the generated module's freshness, schema round-trip and value round-trip tests."""
+def generated_tests_source(field_count: int) -> str:
+    """Render the codec tests with the expected count taken from the authoritative field list."""
     return """
 #[cfg(test)]
 mod generated_tests {
     use super::{CALL_ARTIFACT_SCHEMA, GENERATOR_SHA256};
 
+    /// Require the generated schema to match the generator digest and field count.
     #[test]
     fn generated_call_artifact_schema_is_fresh() -> std::io::Result<()> {
         use sha2::{Digest, Sha256};
 
         let source = crate::read_workspace_fixture("scripts/generate_checker_artifact_codecs.incn")?;
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
-        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 44);
+        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), __CALL_FIELD_COUNT__);
         Ok(())
     }
 
@@ -420,7 +421,7 @@ mod generated_tests {
         Ok(())
     }
 }
-"""
+""".replace("__CALL_FIELD_COUNT__", str(field_count))
 
 
 def coercion_tags() -> list[tuple[str, str]]:
