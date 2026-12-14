@@ -39,17 +39,19 @@ pub def test_an_unchanged_namespace_is_admitted_by_its_header_and_a_changed_cont
     """Track which namespace interfaces checking opens after the callee or caller changes.
 
     An internal callee edit leaves its caller checked. Repeated caller edits reuse the authenticated callee interface.
-    A changed call contract rechecks the caller and the next caller edit opens the replacement. Every run prints 3.
+    A changed call contract rechecks the caller and the next caller edit opens the replacement. A separate caller
+    edit must still be able to omit both a computed default and a literal default. Every run prints 3.
     """
     scratch = scratch_directory()?
     root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    exercise_computed_default(binary, root.joinpath("computed-default"))?
     project = root.joinpath("project")
     io_result(project.mkdir(true, true))?
     main = project.joinpath("main.incn")
     write(main, caller_source("println(str(first(box)))"))?
     callee = project.joinpath("scale.incn")
     write(callee, callee_source("return item.value"))?
-    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     store = root.joinpath("store")
     exercised = exercise_admission(binary, root, store, main, callee)
     if store.joinpath("CURRENT").is_file():
@@ -230,6 +232,31 @@ def callee_source(first: str) -> str:
     declarations and owners stay the same in every edit, so only the body, and with it `first`'s settled call
     contract, can change."""
     return f"pub model Box:\n    pub value: int\n\ndef take(item: Box) -> Box:\n    return item\n\npub def first(item: Box) -> int:\n    {first}\n"
+
+
+def exercise_computed_default(binary: str, root: Path) -> Result[None, str]:
+    """Keep the caller's omitted arguments valid when an edit makes it read the retained provider signature."""
+    observations = root.joinpath("observations")
+    io_result(observations.mkdir(true, true))?
+    write(
+        root.joinpath("loaf.toml"),
+        '[project]\nname = "computed_default"\nversion = "0.1.0"\n\n[project.scripts]\nmain = "main.incn"\n',
+    )?
+    write(
+        root.joinpath("values.incn"),
+        "pub def read(spared: Result[list[int], str] = Ok([]), verbose: bool = false) -> int:\n"
+        + "    return match spared:\n        Ok(items) => 3 + len(items)\n        Err(_) => -1\n",
+    )?
+    main = root.joinpath("main.incn")
+    store = root.joinpath("store")
+    caller = "from values import read\n\ndef main() -> None:\n"
+    write(main, caller + "    println(read())\n")?
+    run(binary, store, main, observations, "computed-default-cold", profile="release")?
+    write(main, caller + "    println(read() + 0)\n")?
+    edited = run(binary, store, main, observations, "computed-default-caller-edit", profile="release")
+    stopped = stop_engine(store, binary)
+    edited?
+    return stopped
 
 
 def exercise_admission(binary: str, root: Path, store: Path, main: Path, callee: Path) -> Result[None, str]:

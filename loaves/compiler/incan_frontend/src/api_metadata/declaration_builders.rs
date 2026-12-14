@@ -6,7 +6,7 @@ use super::{
     CheckedEnumExport, CheckedFunctionExport, CheckedModelExport, CheckedNewtypeExport, CheckedPartialExport,
     CheckedPartialTargetKind, CheckedPresetValue, CheckedTraitExport, CheckedTypeAliasExport, ClassDecl, Declaration,
     EnumDecl, EnumValueExport, EnumValueTypeExport, FieldExport, FunctionDecl, ImportDecl, ImportItem, ImportKind,
-    ModelDecl, NewtypeConstraintExport, NewtypeDecl, PartialPresetExport, PartialTargetKindExport,
+    ModelDecl, NewtypeConstraintExport, NewtypeDecl, ParameterDefaults, PartialPresetExport, PartialTargetKindExport,
     PresetDictEntryExport, PresetModelFieldExport, PresetValueExport, Span, SymbolOrigin, TraitDecl, TypeAliasDecl,
     TypeAliasExport, TypeChecker, anchor, canonical_identity_export, canonicalize_source_module_segments,
     decorator_resolution, decorators_metadata, field, fields_in_source_order, function_docstring, methods,
@@ -95,6 +95,7 @@ pub(super) fn api_function(
     signature: &FunctionBindingInfo,
     checker: &TypeChecker,
     module_path: &[String],
+    defaults: ParameterDefaults,
 ) -> ApiFunction {
     let docstring = function_docstring(&function.body);
     let mut callable = ApiCallableMetadata {
@@ -103,7 +104,7 @@ pub(super) fn api_function(
         anchor: anchor(module_path, &export.name, span),
         type_params: type_params(&export.type_params),
         receiver: None,
-        params: params_from_checked(&signature.params, &export.param_defaults),
+        params: defaults.project(&signature.params, &export.param_defaults),
         return_type: type_ref_from_resolved(&signature.return_type),
         is_async: signature.is_async,
     };
@@ -133,6 +134,7 @@ pub(super) fn api_model(
     export: &CheckedModelExport,
     checker: &TypeChecker,
     module_path: &[String],
+    defaults: ParameterDefaults,
 ) -> ApiModel {
     let docstring = model.docstring.clone();
     ApiModel {
@@ -154,6 +156,7 @@ pub(super) fn api_model(
             checker,
             module_path,
             &export.name,
+            defaults,
         ),
     }
 }
@@ -165,6 +168,7 @@ pub(super) fn api_class(
     export: &CheckedClassExport,
     checker: &TypeChecker,
     module_path: &[String],
+    defaults: ParameterDefaults,
 ) -> ApiClass {
     let docstring = class.docstring.clone();
     ApiClass {
@@ -190,6 +194,7 @@ pub(super) fn api_class(
             checker,
             module_path,
             &export.name,
+            defaults,
         ),
     }
 }
@@ -201,6 +206,7 @@ pub(super) fn api_trait(
     export: &CheckedTraitExport,
     checker: &TypeChecker,
     module_path: &[String],
+    defaults: ParameterDefaults,
 ) -> ApiTrait {
     let docstring = trait_decl.docstring.clone();
     ApiTrait {
@@ -242,6 +248,7 @@ pub(super) fn api_trait(
             checker,
             module_path,
             &export.name,
+            defaults,
         ),
     }
 }
@@ -253,6 +260,7 @@ pub(super) fn api_enum(
     export: &CheckedEnumExport,
     checker: &TypeChecker,
     module_path: &[String],
+    defaults: ParameterDefaults,
 ) -> ApiEnum {
     let docstring = enum_decl.docstring.clone();
     ApiEnum {
@@ -296,6 +304,7 @@ pub(super) fn api_enum(
             checker,
             module_path,
             &export.name,
+            defaults,
         ),
         derives: export.derives.clone(),
     }
@@ -308,6 +317,7 @@ pub(super) fn api_newtype(
     export: &CheckedNewtypeExport,
     checker: &TypeChecker,
     module_path: &[String],
+    defaults: ParameterDefaults,
 ) -> ApiNewtype {
     let docstring = newtype.docstring.clone();
     ApiNewtype {
@@ -338,6 +348,7 @@ pub(super) fn api_newtype(
             checker,
             module_path,
             &export.name,
+            defaults,
         ),
     }
 }
