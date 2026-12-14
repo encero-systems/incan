@@ -7,6 +7,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
+from pub::incan_platform.resident_processes import process_rows, remove_resident_scratch
 from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY
 from native_build import runtime_root, share_seed_generations
 from registry_checksums import REGISTRY_CHECKSUMS
@@ -170,10 +171,12 @@ def test_release_driver_build_uses_the_readmitted_predecessor() -> Result[None, 
     toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
     seed = installed_toolchain(installed)?
     make_directory(toolchain)?
-    for member in ["loaves", "native", "registry", "rust-abi"]:
+    for member in ["loaves", "native", "registry", "rust-abi", "sysroot"]:
         io_result(toolchain.joinpath(member).symlink_to(seed.joinpath(member)))?
-    io_result(root.joinpath("oven").symlink_to(installed.joinpath("bin/incan")))?
-    io_result(root.joinpath("real-driver").symlink_to(Path(manifest_path(seed, "driver")?)))?
+    oven = root.joinpath("oven")
+    _ = io_result(installed.joinpath("bin/incan").copy(oven, true, true))?
+    make_directory(toolchain.joinpath("bin"))?
+    installed_driver = Path(manifest_path(seed, "driver")?)
     builder = root.joinpath("builder")
     executable(builder, HANDOFF_BUILDER)?
     relink = Relink(
@@ -186,28 +189,32 @@ def test_release_driver_build_uses_the_readmitted_predecessor() -> Result[None, 
     residents = ReleaseResidents(
         oven=root.joinpath("oven"), home=relink.compiler_home(), bakery=root.joinpath("bakery").0,
     )
-    return residents.finish(exercise_handoff(relink, toolchain, manifest))
+    _ = io_result(temporary.persist())?
+    outcome = residents.finish(exercise_handoff(relink, toolchain, manifest, installed_driver))
+    remove_resident_scratch(oven, root)?
+    return outcome
 
 
-def exercise_handoff(relink: Relink, toolchain: Path, manifest: JsonValue) -> Result[None, str]:
+def exercise_handoff(relink: Relink, toolchain: Path, manifest: JsonValue, installed_driver: Path) -> Result[None, str]:
     """Observe both admitted predecessors through builds in the same fixture compiler home."""
     for generation in ["stage", "candidate"]:
-        require_handoff_driver(relink, toolchain, manifest, generation)?
+        driver = toolchain.joinpath(f"bin/incan-rustc-driver-{generation}")
+        _ = io_result(installed_driver.copy(driver, true, true))?
+        require_handoff_driver(relink, toolchain, manifest, generation, driver)?
     return Ok(None)
 
 
-def require_handoff_driver(relink: Relink, toolchain: Path, manifest: JsonValue, generation: str) -> Result[None, str]:
-    """Give each driver a distinct observable path and build fresh source through the release relink entry point."""
+def require_handoff_driver(
+    relink: Relink, toolchain: Path, manifest: JsonValue, generation: str, driver: Path,
+) -> Result[None, str]:
+    """Supply a native driver with the installed layout and observe the worker selected for a fresh build."""
     root = relink.repo
-    driver = root.joinpath(generation)
-    executable(driver, HANDOFF_DRIVER.replace("GENERATION", generation))?
     mut fields = json_result(manifest.expect_object())?
     fields["driver"] = JsonValue.string(driver.0)
     sysroot = io_result(Path(relink.stdlib).parent().joinpath("sysroot").resolve())?
     fields["sysroot"] = JsonValue.string(sysroot.0)
     write_manifest(toolchain, json_result(JsonValue.object(fields).to_pretty_json())?)?
     write(root.joinpath("probe.incn"), f"def main() -> None:\n    println(\"{generation}\")\n")?
-    write(root.joinpath("used"), "")?
     match run(relink):
         Ok(_) => return Err("the fixture must stop after the probe build")
         Err(reason) => assert "driver build failed" in reason, reason
@@ -215,8 +222,9 @@ def require_handoff_driver(relink: Relink, toolchain: Path, manifest: JsonValue,
     assert "handoff probe built" in log, log
     compiler = relink.toolchain_home.joinpath("compiler-build").joinpath(TOOLCHAIN_DIRECTORY)
     assert manifest_path(compiler, "driver")? == driver.0
-    used = read(root.joinpath("used"))?
-    assert used.strip() == generation, f"expected {generation} from the admitted page, saw {used}"
+    worker_prefix = driver.0 + " --resident "
+    workers = [process.command for process in process_rows()? if process.command.startswith(worker_prefix)]
+    assert len(workers) > 0, f"the admitted {generation} driver did not serve the probe"
     return Ok(None)
 
 
@@ -227,13 +235,6 @@ export INCAN_BAKERY="$root/bakery" OVEN_ENGINE_BINARY="$root/oven"
 "$root/oven" build "$root/probe.incn" --profile release || exit 1
 echo 'handoff probe built'
 exit 1
-"""
-
-
-const HANDOFF_DRIVER: str = """#!/bin/sh
-root=$(dirname "$0")
-if [ "$1" = --resident ]; then printf '%s\n' GENERATION > "$root/used"; fi
-exec "$root/real-driver" "$@"
 """
 
 
