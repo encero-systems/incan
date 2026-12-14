@@ -123,7 +123,16 @@ fn call_operand<'tcx>(
     if let Some(owner) = open_owner
         && arguments.has_param()
     {
-        callees::verify_bounds_in(tcx, definition, arguments, TypingEnv::non_body_analysis(tcx, owner))?;
+        let environment = TypingEnv::non_body_analysis(tcx, owner);
+        if let crate::plan::CalleeKind::Instantiated(path, types) = &callee.kind
+            && !definition.is_local()
+        {
+            let plan = crate::adapter::active_plan().map_err(|_| PlanError::UnknownCallee(path.clone()))?;
+            let external = plan.external(tcx, path, types, crate::adapter::ExternalSite::Signature)?;
+            crate::adapter::verify_signature(tcx, definition, arguments, external, None, environment)?;
+        } else {
+            callees::verify_bounds_in(tcx, definition, arguments, environment)?;
+        }
     }
     Ok(mir::Operand::function_handle(
         tcx,
