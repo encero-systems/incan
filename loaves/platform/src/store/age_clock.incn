@@ -10,7 +10,7 @@ from std.primitives.hex import hexlify
 from crate.store import sync_durable
 from crate.store.failure_kind import StoreFailure
 from crate.store.files import StoreError, decode_text, ensure_directory, failure, io_failure, natural
-from crate.store.files import place_synced, read_text, sync_directory
+from crate.store.files import place_barriered, read_text, sync_directory
 from crate.store.path import StorePath as Path
 
 const SCHEMA: str = "incan.store.age/1"
@@ -48,7 +48,7 @@ pub model AgeCheckpoint:
         values = f"{stamp // NANOS} {stamp % NANOS} {age // NANOS} {age % NANOS}"
         body = f"{SCHEMA}\n{self.origin.session} {values}\n"
         digest = hexlify(sha256.digest(body.encode("utf-8")))
-        place_synced(path, (digest + "\n" + body).encode("utf-8"))?
+        place_barriered(path, (digest + "\n" + body).encode("utf-8"))?
         sync_directory(path.parent())?
         return sync_durable(path)
 
