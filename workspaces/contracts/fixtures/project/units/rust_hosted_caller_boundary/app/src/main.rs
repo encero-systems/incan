@@ -1,3 +1,4 @@
+use caller_boundary_policy::caller::errors::{admit_process, evaluate, later};
 use caller_boundary_policy::caller::{CallerErrorKind, METADATA, RECEIPT_ID};
 use caller_boundary_policy::caller::incan::{
     Mode, Request, Status, accept, admit_process, byte_count, carriers, evaluate, keep_delay, later,
@@ -9,9 +10,9 @@ use std::task::{Context, Poll, Waker};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let absent = Request { value: 7, messages: vec![] };
-    assert_eq!(evaluate(absent)?, Err("message required".to_owned()));
+    assert!(matches!(evaluate(absent), Err(evaluate::CallError::Domain(reason)) if reason == "message required"));
     let accepted = Request { value: 7, messages: vec!["hello".to_owned()] };
-    assert_eq!(evaluate(accepted)?, Ok(Some(7)));
+    assert_eq!(evaluate(accepted)?, Some(7));
     let (): () = accept(true)?;
     assert_eq!(std::mem::size_of_val(&score()?), std::mem::size_of::<i64>());
     let delay = std::time::Duration::from_secs(2);
@@ -35,13 +36,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(failure.site.receipt, RECEIPT_ID);
     assert!(METADATA.contains(RECEIPT_ID));
     assert!(METADATA.contains("source_map"));
-    let denied = admit_process("fixture".to_owned()).err().ok_or("expected a host capability refusal")?;
-    assert_eq!(denied.kind, CallerErrorKind::Capability);
-    assert_eq!(denied.site.export, "admit_process");
+    match admit_process("fixture".to_owned()) {
+        Err(admit_process::CallError::Boundary(denied)) => {
+            assert_eq!(denied.kind, CallerErrorKind::Capability);
+            assert_eq!(denied.site.export, "admit_process");
+        }
+        _ => return Err("expected a host capability refusal".into()),
+    }
 
     let mut pending = std::pin::pin!(later(6));
     let mut context = Context::from_waker(Waker::noop());
     assert!(matches!(pending.as_mut().poll(&mut context), Poll::Ready(Ok(7))));
+    let mut pending = std::pin::pin!(later(-1));
+    assert!(matches!(
+        pending.as_mut().poll(&mut context),
+        Poll::Ready(Err(later::CallError::Domain(reason))) if reason == "negative value"
+    ));
     println!("domain, runtime, provenance, async, capability");
     Ok(())
 }

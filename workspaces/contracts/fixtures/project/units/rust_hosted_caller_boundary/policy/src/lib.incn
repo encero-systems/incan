@@ -21,9 +21,11 @@ pub def ratio(denominator: int) -> int:
     return 12 // denominator
 
 
-pub async def later(value: int) -> int:
+pub async def later(value: int) -> Result[int, str]:
     """Return a value when the host polls this async export."""
-    return value + 1
+    if value < 0:
+        return Err("negative value")
+    return Ok(value + 1)
 
 
 pub enum Status:

@@ -11,7 +11,7 @@ from unit_publication import publication
 
 pub const CALLER_RECEIPT: str = "caller.json"
 pub const CALLER_RECEIPT_SCHEMA: str = "incan.oven.rust-caller/2"
-pub const CALLER_ABI: str = "incan.rust-caller/2"
+pub const CALLER_ABI: str = "incan.rust-caller/3"
 pub const STANDARD_CALLER_LOAF: str = "incan_caller_std"
 pub const STANDARD_CALLER_CRATE: str = "incan"
 
