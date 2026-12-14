@@ -1,0 +1,71 @@
+"""Exact identity lookups and their pinned record revisions."""
+
+from loaf.error_text import store_result
+from loaf.store import (
+    BindingLookup, begin_compared, commit, lookup_binding, read_counts, snapshot, stage_delete, stage_put,
+)
+from loaf.store.memory import root
+from loaf.store.record_index import RecordIndex
+
+
+pub def test_identity_index_reads_one_mapping_and_one_record_at_the_selected_revision() -> Result[None, str]:
+    """Look up a checked identity exactly and keep an earlier mapping visible across a replacement."""
+    store = root()
+    empty = store_result(snapshot(store))?
+    mut writes = begin_compared(empty)
+    mut index = RecordIndex.open(empty, "declarations")
+    store_result(index.replace("root::main at span 1", None, Some("main")))?
+    store_result(index.replace("root::helper at span 3", None, Some("helper")))?
+    store_result(index.replace("other::helper at span 1", None, Some("other")))?
+    stage_put(writes, "main", b"first body")
+    stage_put(writes, "helper", b"helper body")
+    stage_put(writes, "other", b"other body")
+    store_result(index.stage(writes))?
+    initial = store_result(commit(writes))?
+
+    reader = RecordIndex.open(initial, "declarations")
+    before = read_counts()
+    found = match store_result(reader.lookup("root::main at span 1"))?:
+        Some(record) => record
+        None => return Err("canonical identity returned no declaration")
+    after = read_counts()
+    assert after.records - before.records == 2, "expected exactly one mapping and one record frame"
+    assert after.listed == before.listed, "point lookup listed record keys"
+    println(f"identity point lookup: {after.records - before.records} frames, {after.bytes - before.bytes} bytes")
+    assert found.key == "main" and found.binding.value == b"first body"
+    direct = store_result(lookup_binding(initial, "main"))?
+    match direct:
+        BindingLookup.Present(binding) => assert binding.revision == found.binding.revision
+        _ => return Err("direct declaration lookup returned no record")
+
+    mut replacement = begin_compared(initial)
+    mut changed = RecordIndex.open(initial, "declarations")
+    store_result(changed.replace("root::main at span 1", Some("main"), None))?
+    store_result(changed.replace("root::main at span 8", None, Some("main")))?
+    stage_put(replacement, "main", b"second body")
+    store_result(changed.stage(replacement))?
+    latest = store_result(commit(replacement))?
+    current = RecordIndex.open(latest, "declarations")
+    assert store_result(current.lookup("root::main at span 1"))? is None
+    assert store_result(reader.lookup("root::main at span 1"))?.is_some()
+    found_now = match store_result(current.lookup("root::main at span 8"))?:
+        Some(record) => record
+        None => return Err("canonical identity was not updated")
+    assert found_now.binding.value == b"second body"
+    records = store_result(current.matching("root::"))?
+    assert [record.key for record in records] == ["helper", "main"]
+
+    mut retire = begin_compared(latest)
+    mut removed = RecordIndex.open(latest, "declarations")
+    store_result(removed.replace("root::main at span 8", Some("main"), None))?
+    stage_delete(retire, "main")
+    store_result(removed.stage(retire))?
+    retired = store_result(commit(retire))?
+    assert store_result(RecordIndex.open(retired, "declarations").lookup("root::main at span 8"))? is None
+    mut unchanged = begin_compared(retired)
+    mut equal = RecordIndex.open(retired, "declarations")
+    store_result(equal.replace("root::helper at span 3", Some("helper"), Some("helper")))?
+    store_result(equal.stage(unchanged))?
+    assert len(unchanged.writes) == 0
+    assert store_result(commit(unchanged))?.digest == retired.digest
+    return Ok(None)
