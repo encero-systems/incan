@@ -10711,6 +10711,7 @@
 <h2 id="storage">Storage<a class="headerlink" href="#storage" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Each <code>static</code> declaration is one storage cell of its module.</li>
+<li>Every thread shares that cell. Its declared type must be safe to move between threads and to share between threads. This requirement applies to fields, elements, payloads, and type arguments at any depth, even when the initializer is empty.</li>
 <li>A read of the static observes the cell's current value.</li>
 <li>An assignment, a compound assignment, a mutating method call, and a field or index assignment through the static change the cell.</li>
 <li>Inside its module, a static is assigned and compound-assigned by its name, without <code>mut</code>. <code>mut</code> is not written on a <code>static</code> declaration.</li>
@@ -10750,21 +10751,21 @@
     <span class="k">return</span> <span class="n">counts</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">name</span><span class="p">)</span>      <span class="c1"># accepted</span>
 </code></pre></div>
 <h2 id="aliases">Aliases<a class="headerlink" href="#aliases" title="Permanent link">&para;</a></h2>
-<p>A new local bound directly to a static, <code>x = s</code>, <code>let x = s</code> or <code>mut x = s</code>, is an alias of the static's cell. The same holds when the binding is annotated with the static's type, spelled directly or through a type alias.</p>
+<p>A new local bound directly to a static with <code>x = s</code> or <code>let x = s</code> is a read-only alias of the cell. The same holds when the binding is annotated with the static's type, spelled directly or through a type alias.</p>
 <p>Returning a static's value from a function or passing it as an ordinary value argument copies the cell's current value.</p>
 <ul>
-<li>A mutating method call and a field or index assignment through the alias change the static.</li>
+<li>Mutating method calls and field or index assignments use the static's name. They are refused while an overlapping alias is still needed.</li>
 <li>A <code>for</code> loop, a comprehension or a pattern that changes the static's items through a name it binds, over the alias as over the static, is refused (<code>INCAN-T0001</code>; see <a href="../assignments/#refusals">Assignments</a>).</li>
-<li>An assignment to the alias rebinds the local; the static keeps its value.</li>
+<li>A read-only alias cannot be reassigned. A writable alias declaration of guarded static storage is refused with <code>INCAN-T0126</code>.</li>
 <li>A binding annotated with another type that accepts the static's value, such as <code>Option[int]</code> for an <code>int</code> static, holds a copy of the value.</li>
 </ul>
 <div class="language-incan highlight"><pre><span></span><code><span class="n">static</span> <span class="n">items</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">add_defaults</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-    <span class="k">let</span> <span class="n">live_items</span> <span class="o">=</span> <span class="n">items</span>
-    <span class="n">live_items</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>         <span class="c1"># accepted</span>
+    <span class="n">items</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+    <span class="n">items</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="mi">2</span><span class="p">)</span>
     <span class="n">annotated</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">items</span>
-    <span class="n">annotated</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="mi">2</span><span class="p">)</span>          <span class="c1"># accepted</span>
+    <span class="nb">println</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">annotated</span><span class="p">))</span>
 </code></pre></div>
 <h2 id="imports">Imports<a class="headerlink" href="#imports" title="Permanent link">&para;</a></h2>
 <div class="language-incan highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">counters</span><span class="w"> </span><span class="kn">import</span> <span class="n">hits</span>
@@ -10830,7 +10831,11 @@
 <td><code>INCAN-T0001</code></td>
 </tr>
 <tr>
-<td><code>get</code> on a static dict, or on a dict field of a static, whose value type cannot be copied, such as a <code>Generator</code> (see <a href="../language/#kept-and-in-place-dict-lookups">Kept and in-place dict lookups</a>)</td>
+<td>A static type known to be unsafe to share between threads, such as <code>dict[str, Generator[int]]</code>. The diagnostic points to the type annotation.</td>
+<td><code>INCAN-T0141</code></td>
+</tr>
+<tr>
+<td><code>get</code> on a static dict, or on a dict field of a static, whose value type cannot be copied (see <a href="../language/#kept-and-in-place-dict-lookups">Kept and in-place dict lookups</a>)</td>
 <td><code>INCAN-T0118</code></td>
 </tr>
 <tr>

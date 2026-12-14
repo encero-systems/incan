@@ -10589,44 +10589,46 @@
 </tr>
 <tr>
 <td><code>__eq__</code></td>
-<td><code>(self, other: Self) -&gt; bool</code></td>
+<td><code>(self, other: Operand) -&gt; Output</code></td>
 <td><code>==</code></td>
 <td><code>Eq</code></td>
 </tr>
 <tr>
 <td><code>__ne__</code></td>
-<td><code>(self, other: Self) -&gt; bool</code></td>
+<td><code>(self, other: Operand) -&gt; Output</code></td>
 <td><code>!=</code></td>
 <td><code>Eq</code></td>
 </tr>
 <tr>
 <td><code>__lt__</code></td>
-<td><code>(self, other: Self) -&gt; bool</code></td>
+<td><code>(self, other: Operand) -&gt; Output</code></td>
 <td><code>&lt;</code></td>
 <td><code>Ord</code></td>
 </tr>
 <tr>
 <td><code>__le__</code></td>
-<td><code>(self, other: Self) -&gt; bool</code></td>
+<td><code>(self, other: Operand) -&gt; Output</code></td>
 <td><code>&lt;=</code></td>
 <td><code>Ord</code></td>
 </tr>
 <tr>
 <td><code>__gt__</code></td>
-<td><code>(self, other: Self) -&gt; bool</code></td>
+<td><code>(self, other: Operand) -&gt; Output</code></td>
 <td><code>&gt;</code></td>
 <td><code>Ord</code></td>
 </tr>
 <tr>
 <td><code>__ge__</code></td>
-<td><code>(self, other: Self) -&gt; bool</code></td>
+<td><code>(self, other: Operand) -&gt; Output</code></td>
 <td><code>&gt;=</code></td>
 <td><code>Ord</code></td>
 </tr>
 </tbody>
 </table>
 <ul>
-<li>A dunder in the table is declared with its signature; one declared with another signature, including a <code>mut self</code> receiver, is refused (<code>INCAN-T0001</code>). <code>other</code> is written <code>Self</code> or as the declaring type with its own type parameters.</li>
+<li>Each dunder takes the shared <code>self</code> receiver. A comparison takes one operand, whose type is the declared <code>Operand</code>. The operator calls the left operand's dunder with the right operand as its argument and yields the declared <code>Output</code>. Dispatch in the reverse operand order requires a comparison on that order's left operand.</li>
+<li>A comparison that implements a standard equality or ordering trait takes <code>other: Self</code> and returns <code>bool</code>. <code>Self</code> may be spelled as the declaring type with its own type parameters. A comparison with any other operand or result type supplies its operator alone.</li>
+<li>A comparison used directly as an <code>if</code>, <code>while</code>, or <code>assert</code> condition must return <code>bool</code> (<code>INCAN-T0001</code>). The rule also applies inside parentheses and to result types that provide <code>__bool__</code>.</li>
 <li>Each dunder defines only its own operator. Adopting <code>std.derives.comparison.Eq</code> supplies <code>__ne__</code> from <code>__eq__</code>, and adopting <code>std.derives.comparison.Ord</code> supplies <code>__le__</code>, <code>__gt__</code> and <code>__ge__</code> from <code>__lt__</code> and <code>__eq__</code> (see <a href="../comparison/">Comparison</a>).</li>
 <li>A type does not both define a dunder in the table and derive its matching derive; such a type is refused (<code>INCAN-T0001</code>). <code>PartialEq</code> matches as <code>Eq</code> does and <code>PartialOrd</code> as <code>Ord</code> does, and a derive matches whether it is written in <code>@derive(...)</code>, implied by another derive (<code>Ord</code> implies <code>Eq</code>) or spelled in <code>@rust.derive(...)</code>.</li>
 <li><code>Debug</code>, <code>Clone</code>, <code>Copy</code>, <code>Default</code> and <code>Hash</code> have no dunder. A method named <code>__hash__</code> is an ordinary method: it does not provide <code>Hash</code>, and a set or dict does not call it.</li>

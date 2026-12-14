@@ -3333,10 +3333,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#place-binding-migration-warning" class="md-nav__link">
+  <a href="#local-bindings-from-a-place" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Place-binding migration warning
+        Local bindings from a place
       
     </span>
   </a>
@@ -10901,10 +10901,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#place-binding-migration-warning" class="md-nav__link">
+  <a href="#local-bindings-from-a-place" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Place-binding migration warning
+        Local bindings from a place
       
     </span>
   </a>
@@ -11011,7 +11011,8 @@
     <span class="k">return</span> <span class="nb">Err</span><span class="p">(</span><span class="n">error</span><span class="p">)</span>
 </code></pre></div>
 <h2 id="locals">Locals<a class="headerlink" href="#locals" title="Permanent link">&para;</a></h2>
-<p>A local declared <code>Borrowed[T]</code> or <code>BorrowedMut[T]</code> is an alias of a checked local or stored-field place. Reads and writes use that original place; the alias does not allocate an independent value or acquire a separate drop obligation. Assigning through a writable alias writes through to its target; it does not retarget the alias. Reading a Copy referent produces a value. Reading a non-Copy referent retains the borrow and cannot transfer or return its ownership.</p>
+<p>A local declared <code>Borrowed[T]</code> or <code>BorrowedMut[T]</code> aliases a checked place, such as a local, a stored field, a list element, or a dictionary entry. A shared borrow can follow nested indices and fields, including through a call that returns a view with a checked source. Reads and writes use the selected place. The alias has no independent value or separate drop obligation. Assigning through a writable alias writes through to its target. Reading a Copy referent produces a value. Reading a non-Copy referent retains the borrow and cannot transfer or return its ownership.</p>
+<p>A subscript that produces a value, such as a list slice or a lookup on a dictionary returned by value, is refused as a borrow initializer with <code>INCAN-T0123</code>. A borrow of a stored element requires its stored type. An implicit value conversion, such as widening a dictionary entry from <code>u8</code> to <code>int</code>, also produces <code>INCAN-T0123</code>. Bind the computed or converted value to a local first, then borrow from it.</p>
 <p>A local <code>Owned[T]</code> initializer creates independent destination storage. A whole non-Copy source transfers and cannot be used afterward; a Copy source remains usable. A fresh initializer supplies its new value directly. Initializing from a shared non-Copy source or from a source with a conflicting live borrow is refused.</p>
 <div class="language-incan highlight"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">size</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
     <span class="n">original</span> <span class="o">=</span> <span class="s2">&quot;payload&quot;</span>
@@ -11082,6 +11083,7 @@
 <p>A returned view can itself be the source of a further view or a fluent call; every derived view keeps the original source dependency. A view placed in a <code>Result</code>, an <code>Option</code>, a tuple or another value keeps its dependency through that value.</p>
 <h3 id="carried-views">Carried views<a class="headerlink" href="#carried-views" title="Permanent link">&para;</a></h3>
 <p>A model or class type parameter can be instantiated with <code>Borrowed[T]</code> or <code>Reference[T]</code>. A result whose type contains that instantiation and whose <code>from</code> clause names the view source carries the source dependency through the user-defined value. A field declared as that type parameter stores shared or exclusive access according to the instantiated mode; constructing the value from the source place, an alias of it or a view of it does not copy the referent. Binding, moving, passing, returning, field access, method calls and storage inside another aggregate preserve the dependency through the carrying value's last use. A method can return another generic carrier <code>from self</code>, and that carrier also retains every source dependency already held by <code>self</code>.</p>
+<p>A generic callable can forward a type parameter from a single input or receiver into its result. When the type argument holds a borrow, the result keeps that input's source dependency through its last use. Replacing the source before that use produces <code>INCAN-T0126</code>. A forwarded type argument without a borrow adds no source dependency.</p>
 <p>For a type parameter with a trait bound, <code>Borrowed[T]</code> satisfies the bound when <code>T</code> satisfies it and every method available through the trait and its supertraits has a <code>self</code> receiver. <code>Reference[T]</code> also satisfies a bound that includes <code>mut self</code> methods. A method call through either view dispatches to the referent and retains the view's source dependency.</p>
 <div class="language-incan highlight"><pre><span></span><code><span class="k">class</span><span class="w"> </span><span class="nc">GraphState</span><span class="p">:</span>
     <span class="k">pub</span> <span class="n">size</span><span class="p">:</span> <span class="nb">int</span>
@@ -11286,18 +11288,20 @@
 </code></pre></div>
 <p><code>INCAN-T0124</code> reports a missing or invalid result source: no source clause on a borrowed result, a root outside the callable's parameters or receiver, a source that cannot grant the result's access, a return that does not come from the source, and borrowed components that need independent sources.</p>
 <p><code>INCAN-T0123</code> reports an ownership boundary that the contract cannot express or prove: an ownership annotation used as a constructor, a borrow that would outlive its source, a callable annotation or native lifetime relationship that cannot represent a dependency, and suspension whose lifetime or thread-safety requirements cannot be proved. The program is refused; no copy, lease or weaker mode is substituted.</p>
-<h2 id="place-binding-migration-warning">Place-binding migration warning<a class="headerlink" href="#place-binding-migration-warning" title="Permanent link">&para;</a></h2>
-<p>A mutable local initialized directly from a stored string field receives an independent value. Assigning to <code>title</code> in this example leaves <code>page.title</code> unchanged:</p>
+<h2 id="local-bindings-from-a-place">Local bindings from a place<a class="headerlink" href="#local-bindings-from-a-place" title="Permanent link">&para;</a></h2>
+<p>A place names existing storage, such as a local, parameter, field, or stored element. A bare first declaration <code>title = page.title</code> and an explicit <code>let title = page.title</code> borrow that place read-only. A read-only local prevents writes through it, including writes to nested fields or elements. Multiple read-only aliases may borrow the same place.</p>
+<p><code>mut title = page.title</code> borrows the place exclusively and requires a writable source. Assignment through the local replaces the value in that same place. A plain assignment to an already declared name uses the existing binding.</p>
+<p>An exclusive borrow conflicts with overlapping access through a separate path. A read-only borrow conflicts with overlapping mutation, exclusive borrowing, or invalidation. The borrow lasts through its last dependent use, and <code>INCAN-T0126</code> reports conflicts and missing write permission.</p>
+<p>An ordinary value-type annotation preserves these binding rules. Explicit ownership annotations specify their access. Constructors and explicit clones supply owned values. For example, an independent mutable local initialized from a field is:</p>
 <div class="language-incan highlight"><pre><span></span><code><span class="k">model</span> <span class="nc">Page</span><span class="p">:</span>
     <span class="n">title</span><span class="p">:</span> <span class="nb">str</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
     <span class="n">page</span> <span class="o">=</span> <span class="nc">Page</span><span class="p">(</span><span class="n">title</span><span class="o">=</span><span class="s2">&quot;old&quot;</span><span class="p">)</span>
-    <span class="k">mut</span> <span class="n">title</span> <span class="o">=</span> <span class="n">page</span><span class="o">.</span><span class="n">title</span>
+    <span class="k">mut</span> <span class="n">title</span> <span class="o">=</span> <span class="n">page</span><span class="o">.</span><span class="n">title</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
     <span class="n">title</span> <span class="o">=</span> <span class="s2">&quot;new&quot;</span>
 </code></pre></div>
-<p><code>INCAN-T0125</code> warns about recognized copies of existing locals, parameters, stored fields and list or dictionary elements in bare, <code>let</code> and <code>mut</code> declarations. An ordinary local initialized from <code>self.field</code> can still receive an independent value without this warning. Ordinary value-type annotations such as <code>int</code> do not suppress the warning. An explicit ownership annotation states its own access request and does not receive this warning. Calls, constructor results, computed properties and explicit clone results do not receive this warning. The warning does not alter runtime behavior. An explicit clone states an independent value.</p>
 <h2 id="related-explanation">Related explanation<a class="headerlink" href="#related-explanation" title="Permanent link">&para;</a></h2>
 <p><a href="../../explanation/ownership_declarations/">Ownership declarations</a> explains why explicit modes exist alongside inferred borrowing, how views differ from retained readers and how contracts cross library boundaries.</p>
 

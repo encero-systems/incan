@@ -10686,11 +10686,15 @@
 </tr>
 <tr>
 <td><code>&lt;name&gt;.incnbody</code></td>
-<td>checked declarations and the governed bodies that a caller instantiates</td>
+<td>checked declarations and authenticated addresses of callable bodies available for instantiation</td>
+</tr>
+<tr>
+<td><code>&lt;name&gt;.incnchecked</code></td>
+<td>the archive of checked callable bodies</td>
 </tr>
 <tr>
 <td><code>lib&lt;name&gt;.rlib</code></td>
-<td>the library unit: every other body, compiled once, with a crate-root export for each public name</td>
+<td>the library unit, with compiled implementations and their crate-root exports</td>
 </tr>
 <tr>
 <td><code>&lt;name&gt;.native.json</code></td>
@@ -10709,12 +10713,12 @@
 <h3 id="calling-into-a-loaf">Calling into a Loaf<a class="headerlink" href="#calling-into-a-loaf" title="Permanent link">&para;</a></h3>
 <p>A consumer names declarations without redeclaring them; every type and compiled function/method is exported at the crate root under its encoded canonical identity, with the crate name lowercased and non-ASCII-alphanumeric characters replaced by <code>_</code>, eliminating per-call identity records.</p>
 <p>The checked, unambiguous nongeneric callable and nominal names at a package root also alias their canonical Loaf items for Rust consumers; these facade aliases add no layout or implementation. Explicit Rust item reexports retain their checked Rust targets, including target-owned type parameters.</p>
-<p>Every public callable's <code>.incnbody</code> declaration supplies parameters, default computations, and type parameters for consumer call checking and omitted arguments. The driver verifies compiled calls against rlib metadata. Functions with type parameters, open trait defaults, and inheritable class members retain governed bodies. An inheritance edge selects the bodies the child can instantiate for its receiver, including private helpers those bodies reach on <code>self</code>. An ordinary call on the declaring class uses its compiled declaration frame and links the provider's implementation.</p>
+<p>Every public callable's <code>.incnbody</code> declaration supplies parameters, default computations, and type parameters for consumer call checking and omitted arguments. The checked body archive holds each callable's checked body. The executable representation grants access through its public execution closure. The compiler opens its authenticated range when the consumer needs to instantiate it. For example, an inheritance edge selects the bodies a child instantiates for its receiver, including private helpers those bodies reach on <code>self</code>. The driver verifies ordinary calls against rlib metadata and links the provider's implementation using the independently readable declaration frame.</p>
 <p>Published unions retain checked semantic carriers, public native owners, canonical nominal payload identities, and physical variant order; consumers use that representation for construction, narrowing, and tests, refusing conflicting owners instead of inventing wrappers or import-dependent order.</p>
 <p>Source enum carriers retain their checked owner across module and artifact boundaries; equal source names do not merge owners.</p>
 <p>Each public model/class with type parameters has one native ADT preserving binders and authored field order; provider and consumer layouts alias its instantiations, with otherwise unused parameters retained by a private, validated zero-sized marker excluded from Debug output, which shows authored fields under the source name.</p>
 <p>A callable union member owns its captured environment. Its checked signature and producer-owned callable object type cross the artifact boundary with the union representation; consumers preserve that ownership during injection, narrowing, invocation, and cloning.</p>
-<p>A compiled callable retains its checked declaration frame even when its implementation cannot be published as a governed body. That frame authorizes calling the canonical rlib item, never compiling a consumer copy of its implementation.</p>
+<p>The checked declaration frame authorizes calling a compiled callable's canonical rlib item. Instantiation requires the checked body and its retained dependency authority.</p>
 <p>Every package identity takes this one route. No Body IR record, lowering branch or driver path is specific to the standard packages.</p>
 <h3 id="the-standard-library">The standard library<a class="headerlink" href="#the-standard-library" title="Permanent link">&para;</a></h3>
 <p>The <code>std</code> namespace is a dedicated virtual namespace over ordinary Loaves, not a separate kind of library or compiler consumption path.</p>

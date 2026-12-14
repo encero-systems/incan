@@ -11138,7 +11138,7 @@
     <span class="n">bad</span> <span class="o">=</span> <span class="n">names</span><span class="o">.</span><span class="n">iter</span><span class="p">()</span><span class="o">.</span><span class="n">map</span><span class="p">((</span><span class="n">name</span><span class="p">)</span> <span class="o">=&gt;</span> <span class="n">name</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">collect</span><span class="p">()</span>           <span class="c1"># refused: str + int (INCAN-T0001)</span>
 </code></pre></div>
 <h3 id="expressions-that-never-return">Expressions that never return<a class="headerlink" href="#expressions-that-never-return" title="Permanent link">&para;</a></h3>
-<p>A call to <code>rust::std::process::exit</code> has the inferred type <code>Never</code> because control never returns to its caller. An expression that must evaluate a <code>Never</code> operand before performing its operation also has type <code>Never</code>. For a call, arguments are evaluated in written order until evaluation reaches a diverging argument. The remaining arguments and the call body are unreachable.</p>
+<p>A call to <code>rust::std::process::exit</code> has the inferred type <code>Never</code>, and control does not return from it to its caller. An expression that must evaluate a <code>Never</code> operand before performing its operation also has type <code>Never</code>. For a call, arguments are evaluated in written order until evaluation reaches a diverging argument. The remaining arguments and the call body are unreachable.</p>
 <p>An inferred slot of type <code>Never</code> can appear in a callable signature, binding or aggregate layout. Such a slot holds no value. An empty collection can still exist and be used when its inferred element or value type is <code>Never</code>.</p>
 <p>Writing <code>Never</code> in a type annotation reports an unknown symbol.</p>
 <h3 id="callableparams-r"><code>Callable[Params, R]</code><a class="headerlink" href="#callableparams-r" title="Permanent link">&para;</a></h3>
@@ -11698,8 +11698,8 @@
 <li><code>int</code>, <code>float</code>, <code>bool</code>, <code>str</code>, <code>bytes</code> and the sized numeric types have both.</li>
 <li>A <code>list</code>, <code>dict</code>, <code>set</code>, <code>Option</code>, <code>Result</code>, frozen collection or tuple has it when each of its type arguments or elements has it.</li>
 <li>A model or class has it when every field has it, an enum when every variant payload has it, and a newtype when its underlying type has it.</li>
-<li>A <code>rusttype</code> has it when its declaration adopts it, as in <code>with Send, Sync</code>.</li>
-<li>A Rust <code>Arc[T]</code> has <code>Send</code> and <code>Sync</code> when <code>T</code> has both, and a Rust <code>Mutex[T]</code> has both when <code>T</code> has <code>Send</code>. Another Rust type has it when its Rust implementation does.</li>
+<li>A <code>rusttype</code> uses the thread-safety evidence for its Rust backing type.</li>
+<li>For a Rust type, an explicit implementation decides whether it has the property. When Rust derives the property from the type’s storage, every stored part must have it, including private fields and enum payloads. A shared Rust reference requires <code>Sync</code> on its referent for either property. A mutable reference requires the same property on its referent. Rust function pointers have both properties and raw pointers have neither.</li>
 <li>A borrowed capture never has it.</li>
 </ul>
 <p>A capture without the property is refused with <code>Captured value 'NAME' of type 'TYPE' lacks retained `MARKER` evidence for this Rust callback</code>.</p>

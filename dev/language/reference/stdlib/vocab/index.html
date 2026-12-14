@@ -11045,7 +11045,7 @@
 <tr>
 <td><code>VOCAB_SYNTAX_VERSION</code></td>
 <td><code>int</code></td>
-<td><code>3</code></td>
+<td><code>4</code></td>
 </tr>
 </tbody>
 </table>
@@ -11625,6 +11625,11 @@
 <td>Explicit range; splits dotted names into path segments.</td>
 </tr>
 <tr>
+<td><code>helper(reference, span: Span)</code></td>
+<td><code>Self</code></td>
+<td>Explicit range. The reference must be a qualified public callable in the vocabulary's own package.</td>
+</tr>
+<tr>
 <td><code>call(callee: IncanExpr, arguments: list[IncanExpr])</code></td>
 <td><code>Self</code></td>
 <td>Inherits the callee's range; retains each argument's range.</td>
@@ -11653,7 +11658,9 @@
     <span class="nc">Unary</span><span class="p">(</span><span class="nb">str</span><span class="p">,</span> <span class="nb">list</span><span class="p">[</span><span class="nc">IncanExpr</span><span class="p">])</span>
     <span class="nc">Embedded</span><span class="p">(</span><span class="nc">VocabFragment</span><span class="p">)</span>
     <span class="nc">Scoped</span><span class="p">(</span><span class="nc">VocabScopedSurface</span><span class="p">)</span>
+    <span class="nc">Helper</span><span class="p">(</span><span class="nb">bytes</span><span class="p">)</span>
 </code></pre></div>
+<p><code>IncanExpr.helper</code> checks the reference at the provider build. It accepts a function, callable alias, facade re-export or partial reached through an imported module binding. A missing, private, ambiguous or non-callable member is refused. The <code>Helper</code> payload contains the compiler's canonical declaration identity. Construct it through <code>IncanExpr.helper</code>.</p>
 <p><code>Path</code> requires at least one segment. <code>Call</code> contains the callee followed by positional arguments. <code>Attribute</code> has one receiver; <code>Index</code> and <code>Binary</code> have two operands; <code>Unary</code> has one. Invalid operand counts are refused. Integer payloads must fit a signed 64-bit value; floating payloads must be finite JSON numbers.</p>
 <p>Binary operator spellings are <code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>//</code>, <code>%</code>, <code>**</code>, <code>@</code>, <code>|&gt;</code>, <code>&lt;|</code>, <code>&amp;</code>, <code>|</code>, <code>^</code>, <code>&lt;&lt;</code>, <code>&gt;&gt;</code>, <code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&gt;</code>, <code>&lt;=</code>, <code>&gt;=</code>, <code>and</code>, <code>or</code>, <code>in</code>, <code>not in</code>, <code>is</code> and <code>is not</code>. Unary spellings are <code>-</code>, <code>not</code> and <code>~</code>. Unknown operators are refused. Ordinary type and effect checks apply to the resulting expression.</p>
 <p><code>Embedded</code> and <code>Scoped</code> are input payloads. A custom expansion must replace them with ordinary output syntax. Passing either through in a response is refused. Input expressions admit the ordinary alternatives above, parentheses, descriptor-owned glyphs and leading-dot paths, and calls without type arguments or non-positional arguments. Spreads and other unrepresented expression forms are refused.</p>

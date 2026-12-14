@@ -10726,6 +10726,7 @@
 <h2 id="build-and-inspection">Build and inspection<a class="headerlink" href="#build-and-inspection" title="Permanent link">&para;</a></h2>
 <p><code>incan build PATH</code> describes and compiles a unit or Rust project. <code>incan run PATH</code> builds and executes a source program. Unchanged executables and resident project preparation can be reused. Tests still execute afresh.</p>
 <p><code>incan inspect codegraph</code> exposes checked declaration and call relationships across Incan and Rust. It can return parseable facts for units that fail checking, with explicit warnings and degraded state. Strict inspection refuses those units.</p>
+<p>A Rust declaration from a built Loaf carries the Oven identity of the native artifact that supplied it. This lets a source-level interop call be traced to its build receipt. Compatibility imports carry the provenance of the imported facts.</p>
 <p>See <a href="../layering/">Layering</a>, <a href="../../../tooling/reference/cli_reference/">CLI reference</a> and <a href="https://github.com/encero-systems/incan/blob/main/workspaces/contracts/README.md">contract families</a>.</p>
 
 

@@ -12342,6 +12342,12 @@
 <td>-</td>
 </tr>
 <tr>
+<td><code>std.mcp</code></td>
+<td><code>incan_std_data</code></td>
+<td>-</td>
+<td>-</td>
+</tr>
+<tr>
 <td><code>std.toml</code></td>
 <td>-</td>
 <td>-</td>
@@ -13033,6 +13039,15 @@
 <td></td>
 <td>Attach one checked RFC 104 capability requirement to a provider function.</td>
 <td>RFC 104</td>
+<td>0.6</td>
+<td>Stable</td>
+</tr>
+<tr>
+<td>MadePrivate</td>
+<td><code>@made_private</code></td>
+<td></td>
+<td>Describe the supported replacement for a declaration that used to be public.</td>
+<td>RFC 150</td>
 <td>0.6</td>
 <td>Stable</td>
 </tr>
@@ -15175,6 +15190,15 @@
 <td>0.1</td>
 <td>Stable</td>
 </tr>
+<tr>
+<td>Clear</td>
+<td><code>clear</code></td>
+<td></td>
+<td>Remove all elements from the list in place.</td>
+<td>RFC 129</td>
+<td>0.6</td>
+<td>Stable</td>
+</tr>
 </tbody>
 </table>
 <h3 id="dict-methods">Dict methods<a class="headerlink" href="#dict-methods" title="Permanent link">&para;</a></h3>
@@ -15236,6 +15260,15 @@
 <td>0.6</td>
 <td>Stable</td>
 </tr>
+<tr>
+<td>Clear</td>
+<td><code>clear</code></td>
+<td></td>
+<td>Remove all elements from the dict in place.</td>
+<td>RFC 129</td>
+<td>0.6</td>
+<td>Stable</td>
+</tr>
 </tbody>
 </table>
 <h4 id="kept-and-in-place-dict-lookups">Kept and in-place dict lookups<a class="headerlink" href="#kept-and-in-place-dict-lookups" title="Permanent link">&para;</a></h4>
@@ -15278,6 +15311,15 @@
 <td>Return true if the set contains a value.</td>
 <td>RFC 009</td>
 <td>0.1</td>
+<td>Stable</td>
+</tr>
+<tr>
+<td>Clear</td>
+<td><code>clear</code></td>
+<td></td>
+<td>Remove all elements from the set in place.</td>
+<td>RFC 129</td>
+<td>0.6</td>
 <td>Stable</td>
 </tr>
 </tbody>
@@ -15328,6 +15370,33 @@
 <td><code>unwrap</code></td>
 <td></td>
 <td>Return the contained value or panic.</td>
+<td>RFC 000</td>
+<td>0.1</td>
+<td>Stable</td>
+</tr>
+<tr>
+<td>IsSome</td>
+<td><code>is_some</code></td>
+<td></td>
+<td>Return whether the option contains a payload.</td>
+<td>RFC 000</td>
+<td>0.1</td>
+<td>Stable</td>
+</tr>
+<tr>
+<td>IsNone</td>
+<td><code>is_none</code></td>
+<td></td>
+<td>Return whether the option contains no payload.</td>
+<td>RFC 000</td>
+<td>0.1</td>
+<td>Stable</td>
+</tr>
+<tr>
+<td>Clone</td>
+<td><code>clone</code></td>
+<td></td>
+<td>Clone the option and its present payload.</td>
 <td>RFC 000</td>
 <td>0.1</td>
 <td>Stable</td>
@@ -15416,6 +15485,24 @@
 <td><code>unwrap_or</code></td>
 <td></td>
 <td>Return the Ok payload or a default value.</td>
+<td>RFC 000</td>
+<td>0.1</td>
+<td>Stable</td>
+</tr>
+<tr>
+<td>IsOk</td>
+<td><code>is_ok</code></td>
+<td></td>
+<td>Return whether the result contains an Ok payload.</td>
+<td>RFC 000</td>
+<td>0.1</td>
+<td>Stable</td>
+</tr>
+<tr>
+<td>IsErr</td>
+<td><code>is_err</code></td>
+<td></td>
+<td>Return whether the result contains an Err payload.</td>
 <td>RFC 000</td>
 <td>0.1</td>
 <td>Stable</td>
@@ -15770,6 +15857,15 @@
 <td>0.6</td>
 <td>Stable</td>
 </tr>
+<tr>
+<td>AsSlice</td>
+<td><code>as_slice</code></td>
+<td></td>
+<td>Borrow the runtime byte buffer as an immutable native byte slice.</td>
+<td>RFC 009</td>
+<td>0.6</td>
+<td>Stable</td>
+</tr>
 </tbody>
 </table>
 <h3 id="frozenbytes-methods">FrozenBytes methods<a class="headerlink" href="#frozenbytes-methods" title="Permanent link">&para;</a></h3>
@@ -15802,6 +15898,15 @@
 <td>Return true if the byte string is empty.</td>
 <td>RFC 009</td>
 <td>0.1</td>
+<td>Stable</td>
+</tr>
+<tr>
+<td>Decode</td>
+<td><code>decode</code></td>
+<td></td>
+<td>Return the frozen bytes decoded as UTF-8 text through the public codec result.</td>
+<td>RFC 009</td>
+<td>0.6</td>
 <td>Stable</td>
 </tr>
 </tbody>

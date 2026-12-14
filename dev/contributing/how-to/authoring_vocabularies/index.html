@@ -8257,6 +8257,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#call-a-public-helper-from-an-expansion" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Call a public helper from an expansion
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#choose-an-output-position" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10602,6 +10613,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#call-a-public-helper-from-an-expansion" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Call a public helper from an expansion
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#choose-an-output-position" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10719,6 +10741,18 @@
     <span class="nb">println</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
 </code></pre></div>
 <p>Run <code>incan run path/to/query_consumer/src/main.incn</code>. This prints <code>8</code>. Provider diagnostics point at the requesting source node. For error conditions and execution bounds, see the <a href="../../../tooling/reference/vocabulary/#publication-and-execution">entry reference</a>.</p>
+<h2 id="call-a-public-helper-from-an-expansion">Call a public helper from an expansion<a class="headerlink" href="#call-a-public-helper-from-an-expansion" title="Permanent link">&para;</a></h2>
+<p>Import the producer module that exposes the helper. For a helper published by <code>src/lib.incn</code>, use <code>import crate.lib as api</code> in the vocabulary entry. Pass the qualified callable directly to <code>IncanExpr.helper</code>, then build the call with <code>IncanExpr.call</code>.</p>
+<div class="language-incan highlight"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="nn">crate.lib</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">api</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">std.vocab</span><span class="w"> </span><span class="kn">import</span> <span class="nc">IncanExpr</span>
+
+<span class="c1"># Inside the declaration arm of desugar:</span>
+<span class="n">helper</span> <span class="o">=</span> <span class="nc">IncanExpr</span><span class="o">.</span><span class="n">helper</span><span class="p">(</span><span class="n">api</span><span class="o">.</span><span class="n">marker</span><span class="p">,</span> <span class="n">declaration</span><span class="o">.</span><span class="n">span</span><span class="p">)</span>
+<span class="n">expression</span> <span class="o">=</span> <span class="nc">IncanExpr</span><span class="o">.</span><span class="n">call</span><span class="p">(</span><span class="n">helper</span><span class="p">,</span> <span class="p">[])</span>
+<span class="k">return</span> <span class="nb">Ok</span><span class="p">(</span><span class="nc">DesugarResponse</span><span class="p">(</span><span class="n">output</span><span class="o">=</span><span class="nc">DesugarOutput</span><span class="o">.</span><span class="nc">Expression</span><span class="p">(</span><span class="n">expression</span><span class="p">)))</span>
+</code></pre></div>
+<p>The provider build checks that the name selects one public callable in its package. An exported alias, a re-export through a facade, and a public partial can each supply that callable. The expansion carries its checked declaration identity. Importing the provider to activate the vocabulary gives the expansion access to that declaration, so the consumer needs no helper import.</p>
+<p>When migrating from a companion's helper keys, replace each key with the corresponding qualified reference and remove the helper table. Rebuild the provider to publish the current worker schema before building its consumers.</p>
 <h2 id="choose-an-output-position">Choose an output position<a class="headerlink" href="#choose-an-output-position" title="Permanent link">&para;</a></h2>
 <p>Set <code>desugars_to_expression()</code>, <code>desugars_to_statements()</code> or <code>desugars_to_declarations()</code> on the declaration descriptor, and return the matching <code>DesugarOutput</code> variant. Use declaration output at compilation-unit scope to introduce functions, models or constants through <code>IncanDeclaration</code>. Keep each generated declaration's genuine source range; its fields, annotations and body values retain their own ranges. See <a href="../../../language/reference/stdlib/vocab/#compilation-unit-output">declaration output</a> for the accepted shapes.</p>
 <p>For scoped glyphs or leading-dot paths, register <code>ScopedSurfaceDescriptor</code> values with <code>DslSurface.with_scoped_surfaces(...)</code>, and give each an eligible position with <code>in_declaration_body(...)</code> or <code>with_eligibilities(...)</code>. Match the request's <code>IncanExprKind.Scoped</code> values by their descriptor identity and return ordinary Incan syntax. The querykit, routekit and studiokit entries under <code>examples/pro/</code> contain complete implementations.</p>

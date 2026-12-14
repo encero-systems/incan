@@ -10680,20 +10680,21 @@
 
 <h1 id="derives-comparison-reference">Derives: Comparison (reference)<a class="headerlink" href="#derives-comparison-reference" title="Permanent link">&para;</a></h1>
 <p>This page specifies <code>Eq</code>, <code>PartialEq</code>, <code>Ord</code>, <code>PartialOrd</code> and <code>Hash</code>, and the types a <code>set</code> element or <code>dict</code> key may have. The derive catalog and the automatic derives are in <a href="../../derives_and_traits/">Derives and traits</a>.</p>
-<p>A comparison operator is available on a type through a derive below, an adopted trait, or the operator's own dunder. An operator the type does not provide is refused (<code>INCAN-T0001</code>), and so is a derive on a type that does not meet its <strong>Requires</strong> entry.</p>
+<p>A comparison operator is available through a derive below, an adopted trait, or a dunder the left operand's type declares or inherits. A dunder accepts its declared operand type and yields its declared return type. In an inherited method, <code>Self</code> names the receiving class in parameters and results. The signatures below apply to trait implementations. An operator the type does not provide is refused (<code>INCAN-T0001</code>), and so is a derive on a type that does not meet its <strong>Requires</strong> entry. See <a href="../custom_behavior/#dunders">Custom behavior</a> for operator signatures.</p>
+<p>A type that declares or inherits <code>__eq__</code> or <code>__ne__</code> cannot derive <code>Eq</code>, <code>PartialEq</code>, or <code>Ord</code> (<code>INCAN-T0001</code>). A type that declares or inherits <code>__lt__</code>, <code>__le__</code>, <code>__gt__</code>, or <code>__ge__</code> cannot derive <code>Ord</code> or <code>PartialOrd</code> (<code>INCAN-T0001</code>). These rules also apply to <code>@rust.derive(...)</code>. A refusal for an inherited dunder names the class that declares it.</p>
 <h2 id="eq">Eq<a class="headerlink" href="#eq" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Provides</strong>: <code>==</code> and <code>!=</code>. A type that implements <code>Eq</code> and <code>Hash</code> can be a <code>set</code> element or <code>dict</code> key.</li>
-<li><strong>Provided by</strong>: <code>@derive(Eq)</code> or <code>@derive(Ord)</code>; <code>Eq</code> or <code>Ord</code> in <code>@rust.derive(...)</code>; adopting <code>std.derives.comparison.Eq</code> and defining <code>__eq__</code>; adopting <code>std.derives.comparison.Ord</code> and defining <code>__eq__</code> and <code>__lt__</code>; a fieldless or value <code>enum</code>, or an <code>enum</code> whose payloads have the automatic <code>Eq</code> shapes listed under <a href="../../derives_and_traits/#automatic-derives">automatic derives</a>.</li>
-<li><strong>Behavior</strong>: two values are equal when every field is equal.</li>
-<li><strong>Dunder</strong>: <code>__eq__(self, other: Self) -&gt; bool</code> defines <code>==</code>, and <code>__ne__(self, other: Self) -&gt; bool</code> defines <code>!=</code>. Adopting <code>Eq</code> supplies <code>__ne__</code> as <code>not self.__eq__(other)</code>.</li>
-<li><strong>Requires</strong>: every field type implements <code>Eq</code>. A type does not both define <code>__eq__</code> and derive <code>Eq</code> (<code>INCAN-T0001</code>).</li>
+<li><strong>Provided by</strong>: <code>@derive(Eq)</code> or <code>@derive(Ord)</code>; <code>Eq</code> or <code>Ord</code> in <code>@rust.derive(...)</code>; adopting <code>std.derives.comparison.Eq</code> and defining <code>__eq__</code>; adopting <code>std.derives.comparison.Ord</code> and defining <code>__eq__</code> and <code>__lt__</code>; a fieldless or value <code>enum</code> with automatic equality, or an <code>enum</code> whose payloads have the <code>Eq</code> shapes listed under <a href="../../derives_and_traits/#automatic-derives">automatic derives</a>. An <code>enum</code> with an operator-only <code>__eq__</code> does not get automatic equality.</li>
+<li><strong>Behavior</strong>: derived equality holds when every field is equal. Authored equality uses <code>__eq__</code>.</li>
+<li><strong>Dunder</strong>: <code>__eq__(self, other: Self) -&gt; bool</code> defines <code>==</code>, and <code>__ne__(self, other: Self) -&gt; bool</code> defines <code>!=</code>. Adopting <code>Eq</code> supplies <code>__ne__</code> as <code>not self.__eq__(other)</code>. With an operator-only <code>__eq__</code>, <code>!=</code> requires its own <code>__ne__</code>.</li>
+<li><strong>Requires</strong>: every field type implements <code>Eq</code>.</li>
 </ul>
 <h2 id="partialeq">PartialEq<a class="headerlink" href="#partialeq" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Provides</strong>: <code>==</code> and <code>!=</code>.</li>
-<li><strong>Provided by</strong>: <code>@derive(PartialEq)</code>; <code>PartialEq</code> in <code>@rust.derive(...)</code>; <code>Eq</code> and <code>Ord</code>, which imply it; a <code>__eq__</code> method; every <code>enum</code> whose payload types are numbers, <code>bool</code>, <code>str</code> or <code>bytes</code>, or a <code>list</code>, <code>set</code>, <code>dict</code>, <code>Option</code>, <code>Result</code> or tuple of those.</li>
-<li><strong>Behavior</strong>: two values are equal when every field is equal.</li>
+<li><strong>Provided by</strong>: <code>@derive(PartialEq)</code>; <code>PartialEq</code> in <code>@rust.derive(...)</code>; <code>Eq</code> and <code>Ord</code>, which imply it; a <code>__eq__(self, other: Self) -&gt; bool</code> method; an <code>enum</code> with automatic equality whose payload types are numbers, <code>bool</code>, <code>str</code> or <code>bytes</code>, or a <code>list</code>, <code>set</code>, <code>dict</code>, <code>Option</code>, <code>Result</code> or tuple of those.</li>
+<li><strong>Behavior</strong>: derived equality holds when every field is equal. Authored equality uses <code>__eq__</code>. List membership (<code>value in values</code> and <code>value not in values</code>) compares each tested stored element against <code>value</code>, as <code>values.count(value)</code> does. Each comparison supplies the searched value explicitly. When <code>__eq__</code> takes ownership of that operand, each comparison receives its own copy. Membership is refused for a searched value that cannot be copied in this case.</li>
 <li><strong>Dunder</strong>: as for <code>Eq</code>.</li>
 <li><strong>Requires</strong>: every field type implements <code>PartialEq</code>.</li>
 </ul>
@@ -10701,19 +10702,20 @@
 <ul>
 <li><strong>Provides</strong>: <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code> and <code>&gt;=</code>, <code>sorted(values)</code> of a <code>list</code> of the type, and what <code>Eq</code> provides.</li>
 <li><strong>Provided by</strong>: <code>@derive(Ord)</code>; <code>Ord</code> in <code>@rust.derive(...)</code>; adopting <code>std.derives.comparison.Ord</code> and defining <code>__eq__</code> and <code>__lt__</code>.</li>
-<li><strong>Behavior</strong>: values compare field by field, in declaration order.</li>
+<li><strong>Behavior</strong>: derived ordering compares fields in declaration order. Authored ordering uses its declared comparison methods.</li>
 <li><strong>Dunder</strong>: <code>__lt__</code>, <code>__le__</code>, <code>__gt__</code> and <code>__ge__</code>, each <code>(self, other: Self) -&gt; bool</code>, define <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code> and <code>&gt;=</code>. Adopting <code>Ord</code> supplies <code>__le__</code>, <code>__gt__</code> and <code>__ge__</code> from <code>__lt__</code> and <code>__eq__</code>.</li>
-<li><strong>Requires</strong>: every field type implements <code>Ord</code>. A type does not both define <code>__lt__</code> and derive <code>Ord</code> (<code>INCAN-T0001</code>).</li>
+<li><strong>Requires</strong>: every field type implements <code>Ord</code>.</li>
 <li><strong>Refused</strong>: <code>sorted(values)</code> over a <code>list</code> whose element type does not implement <code>Ord</code> (<code>INCAN-T0001</code>).</li>
 </ul>
 <h2 id="partialord">PartialOrd<a class="headerlink" href="#partialord" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Provides</strong>: <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code> and <code>&gt;=</code>.</li>
 <li><strong>Provided by</strong>: <code>@derive(PartialEq, PartialOrd)</code>; <code>PartialOrd</code> in <code>@rust.derive(...)</code>; <code>Ord</code>, which implies it.</li>
-<li><strong>Behavior</strong>: values compare field by field, in declaration order.</li>
+<li><strong>Behavior</strong>: derived ordering compares fields in declaration order.</li>
 <li><strong>Dunder</strong>: as for <code>Ord</code>.</li>
-<li><strong>Requires</strong>: <code>PartialEq</code>, through a derive or <code>__eq__</code>; every field type implements <code>PartialOrd</code>.</li>
+<li><strong>Requires</strong>: <code>PartialEq</code>, through a derive or <code>__eq__(self, other: Self) -&gt; bool</code>; every field type implements <code>PartialOrd</code>.</li>
 </ul>
+<p>A comparison dunder with an operand type other than <code>Self</code> or a return type other than <code>bool</code> supplies only the named operator. Generic comparison bounds and derived comparisons of fields require their standard comparison traits. Membership in a list or frozen collection requires <code>PartialEq</code> of the element or key. List <code>contains(value)</code>, <code>count(value)</code>, and <code>index(value)</code> require <code>PartialEq</code> of the element.</p>
 <h2 id="hash">Hash<a class="headerlink" href="#hash" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Provides</strong>: with <code>Eq</code>, use as a <code>set</code> element or <code>dict</code> key.</li>
@@ -10790,7 +10792,7 @@
 <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
     <span class="n">labels</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nc">Label</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span><span class="nc">Label</span><span class="o">.</span><span class="nc">A</span><span class="p">}</span>        <span class="c1"># accepted</span>
     <span class="n">keys</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nc">UserKey</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span><span class="nc">UserKey</span><span class="p">(</span><span class="nb">id</span><span class="o">=</span><span class="mi">1</span><span class="p">)}</span>  <span class="c1"># accepted</span>
-    <span class="n">tags</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nc">Tag</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span><span class="nc">Tag</span><span class="o">.</span><span class="nc">A</span><span class="p">}</span>              <span class="c1"># refused: Tag does not implement Eq and Hash (INCAN-T0114)</span>
+    <span class="n">tags</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nc">Tag</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span><span class="nc">Tag</span><span class="o">.</span><span class="nc">A</span><span class="p">}</span>              <span class="c1"># refused: Tag does not implement Hash (INCAN-T0114)</span>
     <span class="n">seen</span> <span class="o">=</span> <span class="n">unique</span><span class="p">([</span><span class="nc">Label</span><span class="o">.</span><span class="nc">A</span><span class="p">])</span>              <span class="c1"># accepted</span>
     <span class="n">kinds</span> <span class="o">=</span> <span class="n">unique</span><span class="p">([</span><span class="nc">Tag</span><span class="o">.</span><span class="nc">A</span><span class="p">])</span>               <span class="c1"># refused: unique uses T as a set element (INCAN-T0114)</span>
 </code></pre></div>

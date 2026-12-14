@@ -10909,6 +10909,8 @@
 <h2 id="binding-and-tuple-patterns">Binding and tuple patterns<a class="headerlink" href="#binding-and-tuple-patterns" title="Permanent link">&para;</a></h2>
 <ul>
 <li>A binding pattern <code>name</code> binds its name to the matched value as an immutable binding: the name is not assigned to.</li>
+<li>A match on a stored field or list element lends payloads to arms that only read them and copies the selected payload when an arm needs its own value, keeping a copy of the evaluated list element if a guard changes its storage.</li>
+<li>When this match has both a moving arm and a reading arm, selection borrows the subject, and the selected arm moves an independent copy of the payload or borrows the payload according to its use.</li>
 <li>A writable binding pattern <code>mut name</code> binds a name that is assigned to, changed in place, and passed where a mutable value is required. <code>mut</code> is followed by a plain name.</li>
 <li>A writable binding whose subject is a value of its own (a call result, a literal, a constructed value) owns the matched value.</li>
 <li>A writable binding whose subject is a place (a binding, or a field or list element of one) borrows the matched part of that place writably: an in-place change, an assignment and a compound assignment through the name change the place. The place permits mutation: a <code>mut</code> binding or parameter, <code>self</code> in a <code>mut self</code> method, or a field or list element of one.</li>
@@ -10977,8 +10979,8 @@
 </tr>
 <tr>
 <td><code>None</code></td>
-<td><code>Option[T]</code></td>
-<td></td>
+<td><code>None</code>, <code>Option[T]</code></td>
+<td>Matches the sole value of <code>None</code> and the absent variant of <code>Option[T]</code>.</td>
 </tr>
 <tr>
 <td>Decimal, such as <code>1.5d</code></td>
@@ -10994,6 +10996,7 @@
 </table>
 <p>A literal's position is the subject, or the payload, element, or field the literal sits in. An integer literal is an <code>int</code> and never matches a float position.</p>
 <p>Refused (<code>INCAN-T0001</code>): a literal in a position its type does not admit, an integer or float literal outside its position's range, and every decimal and bytes literal.</p>
+<p>An empty tuple pattern <code>()</code> in a <code>None</code> position is refused with <code>INCAN-T0001</code>.</p>
 <div class="language-incan highlight"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">small</span><span class="p">(</span><span class="kt">byte</span><span class="p">:</span> <span class="kt">u8</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
     <span class="k">match</span> <span class="kt">byte</span><span class="p">:</span>
         <span class="mi">255</span> <span class="o">=&gt;</span> <span class="k">return</span> <span class="s2">&quot;max&quot;</span>         <span class="c1"># accepted</span>

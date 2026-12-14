@@ -5344,10 +5344,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#preparing-ordinary-bindings-for-borrowing" class="md-nav__link">
+  <a href="#local-aliases-and-snapshots" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Preparing ordinary bindings for borrowing
+        Local aliases and snapshots
       
     </span>
   </a>
@@ -10624,10 +10624,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#preparing-ordinary-bindings-for-borrowing" class="md-nav__link">
+  <a href="#local-aliases-and-snapshots" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Preparing ordinary bindings for borrowing
+        Local aliases and snapshots
       
     </span>
   </a>
@@ -10670,8 +10670,14 @@
 <p>Failure is not rollback. When <code>?</code> propagates an error, the changes made before the failure remain. An error that carries no borrow releases the source, so the caller can repair it and retry through the original owner; an error that carries a view keeps that view's source borrowed until the error's last use.</p>
 <h2 id="library-boundaries">Library boundaries<a class="headerlink" href="#library-boundaries" title="Permanent link">&para;</a></h2>
 <p>A Loaf's published metadata carries each callable's modes and result sources by parameter identity, so a consumer checks its calls without the provider's bodies and a renamed parameter does not change what a result depends on. Providers that carry ownership contracts use library manifest format 7, which older compilers refuse rather than silently reading a contract without its source relationships; providers without explicit contracts keep format 6. Compiled providers record the executable representation they were built with, and a provider built for a different representation is rebuilt with matching compiler assets rather than reinterpreted.</p>
-<h2 id="preparing-ordinary-bindings-for-borrowing">Preparing ordinary bindings for borrowing<a class="headerlink" href="#preparing-ordinary-bindings-for-borrowing" title="Permanent link">&para;</a></h2>
-<p>A mutable local initialized directly from a stored string field receives an independent value. For example, <code>mut title = page.title</code> followed by <code>title = "new"</code> leaves <code>page.title</code> unchanged. Under the planned place-binding rules, a <code>mut</code> local initialized from a place is a write-through borrow of that place and a bare or <code>let</code> local borrows it read-only. The <a href="../../reference/explicit_ownership/#place-binding-migration-warning">migration warning</a> describes the copies <code>INCAN-T0125</code> can flag. Use an explicit clone when code depends on an independent value. Explicit ownership annotations continue to state their own access.</p>
+<h2 id="local-aliases-and-snapshots">Local aliases and snapshots<a class="headerlink" href="#local-aliases-and-snapshots" title="Permanent link">&para;</a></h2>
+<p><code>let title = page.title</code> gives the field a shorter name for reading. While a later use still needs <code>title</code>, replacing <code>page.title</code> would invalidate the borrow. <code>mut title = page.title</code> gives the field a shorter name for editing, so assigning to <code>title</code> updates the field.</p>
+<p>When code needs to compare a field with its old value after an update, clone it before the update:</p>
+<div class="language-incan highlight"><pre><span></span><code><span class="k">let</span> <span class="n">before</span> <span class="o">=</span> <span class="n">page</span><span class="o">.</span><span class="n">title</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
+<span class="n">page</span><span class="o">.</span><span class="n">title</span> <span class="o">=</span> <span class="s2">&quot;Revised&quot;</span>
+<span class="nb">println</span><span class="p">(</span><span class="n">before</span><span class="p">)</span>
+</code></pre></div>
+<p>The explicit clone owns the snapshot. See the <a href="../../reference/explicit_ownership/#local-bindings-from-a-place">local binding rules</a>.</p>
 
 
 

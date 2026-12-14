@@ -10659,14 +10659,16 @@
 </table>
 <h2 id="rules">Rules<a class="headerlink" href="#rules" title="Permanent link">&para;</a></h2>
 <ul>
-<li>A <code>let</code> or <code>mut</code> declaration in an inner scope shadows an outer binding of the same name until the end of that scope.</li>
+<li>A <code>let</code> or <code>mut</code> declaration introduces a binding in the current scope after its initializer resolves. An existing local or parameter of the same callable that the new declaration hides produces warning <code>INCAN-T0145</code>. The warning points to both declarations. A qualified field such as <code>self.items</code> is independent of the local name <code>items</code>.</li>
+<li><code>let name = place</code> and a first <code>name = place</code> declare a read-only alias. <code>mut name = place</code> declares a writable alias and requires a writable source. Explicit clones and constructed values initialize owned locals. See <a href="../explicit_ownership/#local-bindings-from-a-place">Local bindings from a place</a>.</li>
 <li>A reassigned local binding is <code>mut</code>. A <code>static</code> of the module is reassigned without <code>mut</code> (see <a href="../static_storage/">Static storage</a>).</li>
 <li>In <code>a, b = value</code> and <code>a = b = value</code>, each name target follows <code>name = value</code>: an existing binding is reassigned, and any other name is declared.</li>
+<li>An assignment to an existing writable local alias writes to its borrowed place. The same place is used for plain assignment, compound assignment, chained assignment, and tuple unpacking.</li>
 <li>In <code>a, b = value</code>, when the first target is a name, every target is a name.</li>
 <li>The right side of an assignment is evaluated once, before any target is written; a chained assignment of a literal value to targets of different types, below, is the exception.</li>
 <li>In a chained assignment, each target receives the value in its own type. When the targets have different types, a value built only from literals and empty constructors (<code>None</code>, <code>[]</code>, <code>{}</code>, <code>list()</code>, a number) is evaluated once for each target, in that target's type.</li>
 <li>A field or element write through <code>self</code> inside a method, compound forms included, requires a <code>mut self</code> receiver (<code>INCAN-T0102</code>).</li>
-<li>A field write, a <code>list</code> element or <code>dict</code> entry write, and a call of a method that changes its receiver (a method declared <code>mut self</code>, or a <code>list</code>, <code>dict</code> or <code>set</code> method that changes the collection), through any other name, compound and tuple forms included, requires that name to be declared <code>mut</code>: a binding declared with <code>mut</code>, or a parameter marked <code>mut</code>. A local bound directly to a module <code>static</code> writes through to the static (see <a href="../static_storage/#aliases">Static storage</a>).</li>
+<li>A field write, a <code>list</code> element or <code>dict</code> entry write, and a call of a method that changes its receiver (a method declared <code>mut self</code>, or a <code>list</code>, <code>dict</code> or <code>set</code> method that changes the collection), through a local or parameter, compound and tuple forms included, requires that name to be declared <code>mut</code> and allow writable access. Statics have their own rules (see <a href="../static_storage/">Static storage</a>).</li>
 <li>A <code>for</code> loop, list or dict comprehension or pattern binding changes the item it binds in the place the item belongs to. A <code>for</code> loop reads its items in place when its body changes one through its variable and it iterates a place: a binding, a field or element of one, <code>enumerate</code> or <code>zip</code> over one, or <code>values()</code> of a dict. A list or dict comprehension reads its items in place when its element, key, value or filter changes an item a name of its <code>for</code> clause binds and it iterates such a place (see <a href="../match_patterns/#changes-through-bound-names">Changes through bound names</a> for pattern bindings). A comprehension over any other iterable, such as a call's result or a literal, changes items of its own.</li>
 <li>A generator expression holds copies of the items of a place it iterates.</li>
 <li>A closure does not change an outer local it reads (see <a href="../functions/#closure-captures">Closure captures</a>).</li>
@@ -10711,6 +10713,11 @@
 <td>Any</td>
 <td>A declared name is <code>print</code> or <code>println</code></td>
 <td><code>INCAN-T0001</code></td>
+</tr>
+<tr>
+<td>Any</td>
+<td>The operation needs permission a source does not grant, or conflicts with a live local borrow</td>
+<td><code>INCAN-T0126</code></td>
 </tr>
 <tr>
 <td><code>target.field = value</code></td>
@@ -10793,7 +10800,7 @@
     <span class="k">mut</span> <span class="n">b</span> <span class="o">=</span> <span class="mi">1</span>
     <span class="n">a</span><span class="p">,</span> <span class="n">b</span> <span class="o">=</span> <span class="p">(</span><span class="n">b</span><span class="p">,</span> <span class="n">a</span> <span class="o">+</span> <span class="n">b</span><span class="p">)</span>                  <span class="c1"># accepted</span>
     <span class="n">a</span><span class="p">,</span> <span class="n">b</span> <span class="o">=</span> <span class="n">b</span><span class="p">,</span> <span class="n">a</span>                        <span class="c1"># accepted</span>
-    <span class="k">mut</span> <span class="kt">result</span> <span class="o">=</span> <span class="n">items</span>
+    <span class="k">mut</span> <span class="kt">result</span> <span class="o">=</span> <span class="n">items</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
     <span class="kt">result</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="kt">result</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="kt">result</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="kt">result</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>   <span class="c1"># accepted</span>
     <span class="kt">result</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">=</span> <span class="mi">5</span>                      <span class="c1"># accepted</span>
     <span class="kt">result</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>                     <span class="c1"># accepted</span>
@@ -10806,7 +10813,7 @@
     <span class="n">rows</span> <span class="o">=</span> <span class="p">[[</span><span class="mi">1</span><span class="p">]]</span>
     <span class="k">for</span> <span class="n">row</span> <span class="ow">in</span> <span class="n">rows</span><span class="p">:</span>
         <span class="n">row</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="mi">2</span><span class="p">)</span>                  <span class="c1"># refused: rows is not mut</span>
-    <span class="k">mut</span> <span class="n">limit</span><span class="p">:</span> <span class="kt">Option</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">maybe</span>
+    <span class="k">mut</span> <span class="n">limit</span><span class="p">:</span> <span class="kt">Option</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">maybe</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
     <span class="n">a</span> <span class="o">=</span> <span class="n">limit</span> <span class="o">=</span> <span class="mi">5</span>                      <span class="c1"># accepted</span>
     <span class="k">let</span> <span class="n">fixed</span> <span class="o">=</span> <span class="mi">10</span>
     <span class="n">fixed</span> <span class="o">=</span> <span class="mi">11</span>                         <span class="c1"># refused: fixed is not mut</span>

@@ -10799,7 +10799,7 @@
 
 
 <h1 id="const-bindings">Const bindings<a class="headerlink" href="#const-bindings" title="Permanent link">&para;</a></h1>
-<p><code>const</code> declares a <strong>compile-time constant</strong>: a name whose value is validated during compilation and can be baked into the output program.</p>
+<p><code>const</code> declares a <strong>compile-time constant</strong>. Its initializer must be const-evaluable, and its result is exposed as a read-only (frozen) value.</p>
 <h2 id="why-is-const-a-thing">Why is <code>const</code> a thing?<a class="headerlink" href="#why-is-const-a-thing" title="Permanent link">&para;</a></h2>
 <p>In Incan, <code>const</code> exists to make intent explicit and to unlock compiler guarantees:</p>
 <ul>
@@ -10821,7 +10821,7 @@
 </ul>
 <div class="admonition tip">
 <p class="admonition-title">Rule of thumb</p>
-<p>If you can’t evaluate the initializer without running the program (IO, time, function calls, loops), it doesn’t belong in a <code>const</code>.</p>
+<p>A <code>const</code> initializer uses the compile-time forms listed below. Keep I/O, time, ordinary function calls, and loops in runtime code.</p>
 </div>
 <h2 id="how-is-const-different-from-a-regular-variable">How is <code>const</code> different from a regular variable?<a class="headerlink" href="#how-is-const-different-from-a-regular-variable" title="Permanent link">&para;</a></h2>
 <ul>
@@ -10864,19 +10864,42 @@
 <li><a href="../../how-to/module_state/">Module state (how-to)</a></li>
 </ul>
 <h2 id="what-can-a-const-initializer-do">What can a <code>const</code> initializer do?<a class="headerlink" href="#what-can-a-const-initializer-do" title="Permanent link">&para;</a></h2>
-<p><em>Allowed</em>:</p>
+<p><strong>Allowed</strong></p>
 <ul>
-<li>literals: <code>int</code>, <code>float</code>, <code>bool</code>, <code>str</code>, <code>bytes</code></li>
-<li>simple unary/binary ops on const literals: <code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>%</code>, comparisons, boolean ops, string concatenation</li>
-<li>tuple/list/dict/set literals whose elements/keys/values are themselves const-evaluable</li>
-<li>references to other <code>const</code> bindings</li>
-<li>model construction with every field supplied explicitly and initialized by a const-evaluable expression</li>
+<li>Integer and floating-point literals, including exact-width numeric suffixes, as well as Boolean, string, and byte literals. Decimal literals require a <code>decimal[p, s]</code> destination.</li>
+<li>
+<p><code>None</code> where the destination supplies its option type. The destination can be the binding itself or a member of an annotated tuple or collection. Here the list annotation supplies <code>Option[int]</code> for the element.</p>
+<div class="language-incan highlight"><pre><span></span><code><span class="k">const</span> <span class="nc">VALUES</span><span class="p">:</span> <span class="kt">FrozenList</span><span class="p">[</span><span class="kt">Option</span><span class="p">[</span><span class="nb">int</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[</span><span class="kc">None</span><span class="p">]</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="nb">println</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="nc">VALUES</span><span class="p">))</span>
+    <span class="nb">println</span><span class="p">(</span><span class="nc">VALUES</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">)</span>
+</code></pre></div>
+</li>
+<li>
+<p>Unary negation, Boolean <code>not</code>, integer bitwise complement (<code>~</code>), arithmetic (<code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>//</code>, <code>%</code>, <code>**</code>), integer bitwise and shift operators (<code>&amp;</code>, <code>|</code>, <code>^</code>, <code>&lt;&lt;</code>, <code>&gt;&gt;</code>), comparisons, and Boolean <code>and</code> and <code>or</code>. Operands must be const-evaluable and have types the operator supports. Parentheses group expressions without changing whether they can be evaluated. Division, floor division, and remainder require a nonzero divisor.</p>
+</li>
+<li>String concatenation with <code>+</code>, substring tests with <code>in</code> and <code>not in</code>, and string indexing and slicing. The string and its operands must be const-evaluable. Index and slice operands must be integers.</li>
+<li>Tuple, list, dict, and set literals composed of const-evaluable elements, keys, or values. Supply each entry directly. Give empty collections a frozen collection type.</li>
+<li>References to other <code>const</code> bindings, including names brought into scope by an import and module-qualified references. The referenced declaration supplies its type. A directly imported Rust constant can also be used when Rust metadata establishes its type and it matches the destination.</li>
+<li>Model construction with every field supplied by name from const-evaluable expressions. A model constructor partial can supply fields through its presets. Supply any remaining fields in the call.</li>
+<li>
+<p>Construction of an exact-width integer newtype without a validation hook from a const-evaluable argument of its underlying type or an in-range contextual integer literal. The constructor supplies the result type when the binding has no annotation.</p>
+<div class="language-incan highlight"><pre><span></span><code><span class="nb">type</span> <span class="nc">Octet</span> <span class="o">=</span> <span class="k">newtype</span> <span class="kt">u8</span>
+<span class="k">const</span> <span class="nc">ITEM</span><span class="p">:</span> <span class="nc">Octet</span> <span class="o">=</span> <span class="nc">Octet</span><span class="p">(</span><span class="mi">7</span><span class="p">)</span>
+<span class="k">const</span> <span class="nc">VALUES</span><span class="p">:</span> <span class="kt">FrozenList</span><span class="p">[</span><span class="nc">Octet</span><span class="p">]</span> <span class="o">=</span> <span class="p">[</span><span class="nc">ITEM</span><span class="p">]</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="nb">println</span><span class="p">(</span><span class="nb">int</span><span class="p">(</span><span class="nc">VALUES</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="mf">.0</span><span class="p">))</span>
+</code></pre></div>
+</li>
 </ul>
-<p><em>Disallowed</em>:</p>
+<p><strong>Disallowed</strong></p>
 <ul>
-<li>ordinary function and method calls, including builtins</li>
-<li>comprehensions, ranges, f-strings</li>
-<li>accessing non-const variables or runtime state</li>
+<li>Ordinary function and method calls, including builtins, and model field defaults.</li>
+<li>Newtype construction that requires a runtime validation hook.</li>
+<li>Comprehensions, ranges, f-strings, and collection spreads.</li>
+<li>Accessing non-const variables or runtime state.</li>
 </ul>
 <p>If the initializer is not const-evaluable, the compiler emits an error at the binding site.</p>
 <h2 id="why-are-there-rust-native-vs-frozen-consts">Why are there “Rust-native” vs “Frozen” consts?<a class="headerlink" href="#why-are-there-rust-native-vs-frozen-consts" title="Permanent link">&para;</a></h2>
@@ -10921,7 +10944,7 @@
 </code></pre></div>
 <h2 id="errors">Errors<a class="headerlink" href="#errors" title="Permanent link">&para;</a></h2>
 <ul>
-<li>If the initializer is not const-evaluable (calls, comprehensions, ranges, f-strings, non-const variables).</li>
+<li>If the initializer uses an expression outside the forms above, such as an ordinary function call, a comprehension, a range, an f-string, or a non-const variable.</li>
 <li>If a const dependency cycle exists (consts reference each other in a loop).</li>
 <li>If types do not match (explicit type annotation incompatible with the initializer).</li>
 <li>If a <code>const</code> is annotated with a mutable container type (<code>list[T]</code>, <code>dict[K, V]</code>, <code>set[T]</code>); the diagnostic points at the annotation and names the frozen type to write instead.</li>
