@@ -149,12 +149,23 @@ fn complete_plan_round_trip() -> Result<(), String> {
     let shared = TupleElement::Closure(vec![PlanType::Int, PlanType::Int]);
     let exclusive = TupleElement::ExclusiveClosure(vec![PlanType::Unit]);
     let callable_tuple = PlanType::Tuple(vec![shared.clone(), exclusive]);
+    let shared_list = ListLeaf::Closure(vec![PlanType::Int, PlanType::Int]);
+    let exclusive_list = ListLeaf::ExclusiveClosure(vec![PlanType::Unit]);
     let mixed = PlanType::Tuple(vec![
         TupleElement::Never,
         TupleElement::List(ListLeaf::Never, 1),
+        TupleElement::List(shared_list.clone(), 1),
         shared,
     ]);
-    for ty in [empty_list, tuple, nested, callable_tuple, mixed] {
+    for ty in [
+        empty_list,
+        tuple,
+        nested,
+        callable_tuple,
+        PlanType::List(shared_list, 1),
+        PlanType::List(exclusive_list, 1),
+        mixed,
+    ] {
         plan.models[0].fields[0].ty = ty;
         assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
     }

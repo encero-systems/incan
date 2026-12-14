@@ -297,16 +297,6 @@ pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF: Shape = Sha
             &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
         ),
         variant(
-            b"\xe9\x0da}+U",
-            "Closure",
-            &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
-        ),
-        variant(
-            EXCLUSIVE_CLOSURE,
-            "ExclusiveClosure",
-            &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
-        ),
-        variant(
             b"\xeb\x90\x0dwd\xd0",
             "TypeToken",
             &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
@@ -906,8 +896,8 @@ pub(crate) const LENDING_CLOSURE_REF: &[u8] = b"\x20\xdb\xa6\x11\x50\x48";
 pub(crate) const NEVER: &[u8] = b"c\x00\xef\x80\x0b\xb8";
 /// The one-step extension of the two owned aggregate descriptions.
 pub(crate) const OWNED_NEVER_VARIANT: &[ShapeVariant] = &[variant(NEVER, "Never", &[])];
-/// Extend tuple layouts only when a stored tuple holds a callable view.
-pub(crate) const TUPLE_CALLABLE_VARIANTS: &[ShapeVariant] = &[
+/// Extend an aggregate description only when that aggregate stores a callable view.
+pub(crate) const AGGREGATE_CALLABLE_VARIANTS: &[ShapeVariant] = &[
     variant(NEVER, "Never", &[]),
     variant(
         CLOSURE,
