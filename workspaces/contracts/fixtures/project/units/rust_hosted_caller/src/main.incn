@@ -1,4 +1,4 @@
-# behavior: Oven compiles a Rust workspace binary against a sibling Loaf's checked caller facet (RFC 097)
+# behavior: A Rust workspace binary can use both functions and the declared derives of its sibling Incan library (RFC 097)
 # fresh-project:
 # environment:
 #   INCAN_BAKERY=target/case-bakery
