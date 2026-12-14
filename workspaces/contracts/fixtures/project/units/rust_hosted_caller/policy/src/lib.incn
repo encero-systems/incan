@@ -1,3 +1,16 @@
 pub def evaluate(requested: int) -> int:
     """Return the permitted quantity."""
     return requested + 1
+
+
+@derive(Eq, Hash)
+pub model Grant:
+    """Use the declared comparison and hashing traits as a Rust key."""
+
+    pub score: int
+
+
+@derive(Hash)
+pub enum Status:
+    Accepted
+    Refused
