@@ -35,6 +35,15 @@ pub fn frame_type(
     if range_value_local(&local.ty, &local.origin) {
         return Ok(PlanType::RangeValue);
     }
+    if let Some(mutable) = receiver_mode(&local.origin)
+        && let Some((_, carrier)) = &constructors.open_primitive_receiver
+    {
+        return if mutable {
+            crate::layout_types::mutable_receiver_type(carrier.clone())
+        } else {
+            crate::layout_types::shared_receiver_type(carrier.clone())
+        };
+    }
     let ty = native_source_type(constructors, nominals, enums, &[], &local.ty, intrinsics, source_file)?;
     match receiver_mode(&local.origin) {
         Some(mutable) => {
@@ -50,6 +59,12 @@ pub fn frame_type(
                         return Ok(PlanType::EnumMutRef(*index, name.clone()));
                     }
                     return Ok(PlanType::EnumRef(*index, name.clone()));
+                }
+                PlanType::Applied(..) | PlanType::Parameter(..) => {
+                    if mutable {
+                        return Ok(PlanType::ScalarMutRef(vec![ty]));
+                    }
+                    return Ok(PlanType::ScalarRef(vec![ty]));
                 }
                 _ => {}
             }
