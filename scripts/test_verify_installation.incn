@@ -169,13 +169,14 @@ def test_installed_release_tests_reuse_the_bakery_the_builder_compiled_into() ->
     return Ok(None)
 
 
-def test_every_installed_gate_starts_at_once_and_bounds_its_own_children() -> Result[None, str]:
+def test_installed_gates_share_the_home_until_memory_measurement() -> Result[None, str]:
     """
-    The gates are independent, so memory reservations bound their admission and each phase gets the release's jobs.
+    The build gates share the home. Memory runs alone so retiring workers cannot interrupt another gate's build.
     A failed Census runner reports its original cause beside the complete failed-phase list.
     """
     for jobs in [1, 2, 6]:
-        assert verification_gate_width(jobs) == len(verification_phase_names(jobs))
+        names = verification_phase_names(jobs)
+        assert names[verification_gate_width(jobs):] == ["memory"]
     assert verification_phase_arguments("census", Path("/run"), 2, 900)[3] == "2"
     temporary = io_result(TemporaryDirectory.try_new())?
     run = temporary.path()
