@@ -1,6 +1,8 @@
 //! Declare checked source traits in their defining native Loaf, using Rust for conformance and dispatch.
 
-use incan_mir_plan_native::{GenericLayoutType, OpenBound, OpenTrait, OpenTraitImplementation, OpenTraitMethod, Plan};
+use incan_mir_plan_native::{
+    GenericLayoutType, OpenBound, OpenTrait, OpenTraitField, OpenTraitImplementation, OpenTraitMethod, Plan,
+};
 use rustc_ast as ast;
 use rustc_span::{Span, kw};
 use thin_vec::ThinVec;
@@ -41,7 +43,7 @@ fn declaration(definition: &OpenTrait, span: Span) -> Box<ast::Item> {
         span,
     )];
     bounds.extend(definition.supertraits.iter().map(|bound| bound_ast(bound, span)));
-    let items = definition
+    let mut items: ThinVec<_> = definition
         .methods
         .iter()
         .map(|method| {
@@ -53,6 +55,11 @@ fn declaration(definition: &OpenTrait, span: Span) -> Box<ast::Item> {
             member(method, body, |ty| layout_type(ty, span), span)
         })
         .collect();
+    for field in &definition.fields {
+        for mutable in [false, true] {
+            items.push(field_member(field, mutable, None, &[], &[], span));
+        }
+    }
     crate::declarations::item(
         ast::ItemKind::Trait(Box::new(ast::Trait {
             ident: ident(&definition.name, span),
@@ -103,6 +110,24 @@ fn adoption(
         span,
     );
     let mut items = ThinVec::new();
+    if definition.fields.len() != implementation.fields.len() {
+        return Err(PlanError::Invalid {
+            function: definition.name.clone(),
+            reason: "trait implementation has incomplete checked field bindings".into(),
+        });
+    }
+    for (field, stored) in definition.fields.iter().zip(&implementation.fields) {
+        for mutable in [false, true] {
+            items.push(field_member(
+                field,
+                mutable,
+                Some(stored.as_str()),
+                &definition.parameters,
+                &implementation.arguments,
+                span,
+            ));
+        }
+    }
     for (name, body) in &implementation.methods {
         let checked = definition
             .methods
@@ -139,6 +164,56 @@ fn adoption(
     );
     item.vis = inherited(span);
     Ok(item)
+}
+
+/// Lend the adopted field directly. The checked default's native MIR calls this same trait slot.
+fn field_member(
+    field: &OpenTraitField,
+    mutable: bool,
+    stored: Option<&str>,
+    parameters: &[String],
+    arguments: &[GenericLayoutType],
+    span: Span,
+) -> Box<ast::AssocItem> {
+    let mode = if mutable {
+        ast::Mutability::Mut
+    } else {
+        ast::Mutability::Not
+    };
+    let body = stored.map(|name| {
+        let read = expression(ast::ExprKind::Field(self_value(span), ident(name, span)), span);
+        let borrow = expression(ast::ExprKind::AddrOf(ast::BorrowKind::Ref, mode, read), span);
+        crate::ast_build::block(
+            thin_vec::thin_vec![crate::ast_build::expression_statement(borrow, span)],
+            span,
+        )
+    });
+    let method = OpenTraitMethod {
+        name: OpenTraitField::accessor(&field.name, mutable),
+        receiver: Some(mutable),
+        inputs: Vec::new(),
+        output: field.ty.clone(),
+        default_body: None,
+    };
+    member(
+        &method,
+        body,
+        |ty| {
+            Box::new(ast::Ty {
+                id: ast::DUMMY_NODE_ID,
+                kind: ast::TyKind::Ref(
+                    None,
+                    ast::MutTy {
+                        ty: layout_type(&substitute(ty, parameters, arguments), span),
+                        mutbl: mode,
+                    },
+                ),
+                span,
+                tokens: None,
+            })
+        },
+        span,
+    )
 }
 
 /// Materialize the declaration's signature with Rust's receiver syntax and no source-body translation.

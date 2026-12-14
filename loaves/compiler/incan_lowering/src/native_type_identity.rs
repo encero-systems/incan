@@ -36,6 +36,8 @@ pub struct ConstructorIndex {
     pub(crate) open_method_headers: Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_method_calls::Header>>>,
     /// Source-trait dispatch authorized by the checked slot identities in the defining library.
     pub(crate) open_trait_slots: Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_source_traits::NativeSourceSlot>>>,
+    /// Checked field requirements admitted in the current source default with its own Self binder.
+    pub(crate) open_trait_fields: Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_source_traits::NativeSourceField>>>,
     /// Exact checked primitive adapter payload and the borrow its implementation can use in place.
     pub(crate) open_primitive_receiver: Option<(CanonicalSymbolId, incan_mir_plan_native::PlanType)>,
     /// Original nominal field declarations shared by all applied layouts in the open unit.

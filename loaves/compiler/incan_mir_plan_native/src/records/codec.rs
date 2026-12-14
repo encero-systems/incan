@@ -73,7 +73,7 @@ native_interface!(
     field(
         b"optrai",
         "open_traits",
-        "list<tuple<string,list<string>,list<tuple<string,list<enum@67656e747970>>>,list<tuple<string,option<boolean>,list<enum@67656e747970>,enum@67656e747970,option<string>>>,list<tuple<enum@67656e747970,list<enum@67656e747970>,list<tuple<string,string>>>>>>"
+        "list<tuple<string,list<string>,list<tuple<string,list<enum@67656e747970>>>,list<tuple<string,option<boolean>,list<enum@67656e747970>,enum@67656e747970,option<string>>>,list<tuple<string,enum@67656e747970>>,list<tuple<enum@67656e747970,list<enum@67656e747970>,list<tuple<string,string>>,list<string>>>>>"
     )
 );
 

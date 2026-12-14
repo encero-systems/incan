@@ -1,6 +1,6 @@
 //! The checked source-trait declarations required by an open native interface.
 
-use crate::plan::{OpenTrait, OpenTraitImplementation, OpenTraitMethod};
+use crate::plan::{OpenTrait, OpenTraitField, OpenTraitImplementation, OpenTraitMethod};
 use crate::wire::{Wire, boolean_value, list, optional, read_list, read_optional, text, tuple_items};
 
 use super::interface_tables::{read_generic_type, wire_generic_type};
@@ -13,13 +13,19 @@ pub(super) fn wire_open_trait(value: &OpenTrait) -> Result<Wire, String> {
         list(&value.parameters, |name| Ok(Wire::Text(name.clone())))?,
         list(&value.supertraits, wire_bound)?,
         list(&value.methods, wire_slot)?,
+        list(&value.fields, |field| {
+            Ok(Wire::Tuple(vec![
+                Wire::Text(field.name.clone()),
+                wire_generic_type(&field.ty)?,
+            ]))
+        })?,
         list(&value.implementations, wire_adoption)?,
     ]))
 }
 
 /// Restore the same checked trait declaration without re-resolving its TypeRefs.
 pub(super) fn read_open_trait(value: &Wire) -> Result<OpenTrait, String> {
-    let [name, parameters, supertraits, methods, implementations] = tuple_items(value, 5)? else {
+    let [name, parameters, supertraits, methods, fields, implementations] = tuple_items(value, 6)? else {
         return Err("invalid open trait".into());
     };
     Ok(OpenTrait {
@@ -27,6 +33,15 @@ pub(super) fn read_open_trait(value: &Wire) -> Result<OpenTrait, String> {
         parameters: read_list(parameters, text)?,
         supertraits: read_list(supertraits, read_bound)?,
         methods: read_list(methods, read_slot)?,
+        fields: read_list(fields, |field| {
+            let [name, ty] = tuple_items(field, 2)? else {
+                return Err("invalid open trait field".into());
+            };
+            Ok(OpenTraitField {
+                name: text(name)?,
+                ty: read_generic_type(ty)?,
+            })
+        })?,
         implementations: read_list(implementations, read_adoption)?,
     })
 }
@@ -67,12 +82,13 @@ fn wire_adoption(value: &OpenTraitImplementation) -> Result<Wire, String> {
                 Wire::Text(implementation.clone()),
             ]))
         })?,
+        list(&value.fields, |field| Ok(Wire::Text(field.clone())))?,
     ]))
 }
 
 /// Restore the checked method dispatch table without specializing the adopter or its bodies.
 fn read_adoption(value: &Wire) -> Result<OpenTraitImplementation, String> {
-    let [owner, arguments, methods] = tuple_items(value, 3)? else {
+    let [owner, arguments, methods, fields] = tuple_items(value, 4)? else {
         return Err("invalid open trait implementation".into());
     };
     Ok(OpenTraitImplementation {
@@ -84,5 +100,6 @@ fn read_adoption(value: &Wire) -> Result<OpenTraitImplementation, String> {
             };
             Ok((text(member)?, text(body)?))
         })?,
+        fields: read_list(fields, text)?,
     })
 }

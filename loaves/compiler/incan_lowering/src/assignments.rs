@@ -131,6 +131,9 @@ fn concatenation_helper(ty: &PlanType) -> Option<HelperOp> {
 
 /// Replace a checked reference value's own slot; source receiver and projected writes still address their referents.
 pub fn assignment_place(builder: &mut Builder, destination: &SourcePlace, span: &SourceSpan) -> Result<Place, String> {
+    if let Some(field) = crate::open_trait_fields::project(builder, destination, true, span)? {
+        return Ok(field);
+    }
     if destination.projection.is_empty()
         && let Some(local) = destination.local_id()
     {

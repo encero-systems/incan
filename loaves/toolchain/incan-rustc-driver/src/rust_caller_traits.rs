@@ -9,7 +9,7 @@ use incan_frontend::library_manifest::{
 };
 use incan_frontend::typechecker::semantic_type_from_resolved;
 use incan_lang::lang::stdlib;
-use incan_lowering::{OpenSourceSlot, OpenSourceTrait};
+use incan_lowering::{OpenSourceField, OpenSourceSlot, OpenSourceTrait};
 use incan_semantics_core::{
     CanonicalSymbolId, IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanType,
     SemanticSourceTargetKind, SymbolOrigin,
@@ -66,9 +66,7 @@ impl SourceTraits {
                 let Some(Some(identity)) = traits.names.get(&key) else {
                     continue;
                 };
-                if !declaration.requires.is_empty()
-                    || declaration.type_params.iter().any(|binder| !binder.bounds.is_empty())
-                {
+                if declaration.type_params.iter().any(|binder| !binder.bounds.is_empty()) {
                     continue;
                 }
                 let slots = declaration
@@ -109,6 +107,14 @@ impl SourceTraits {
                                 .collect(),
                             supertraits,
                             slots,
+                            fields: declaration
+                                .requires
+                                .iter()
+                                .map(|field| OpenSourceField {
+                                    canonical: identity.generated_member(&field.name, SemanticSourceTargetKind::Field),
+                                    ty: semantic_type(&field.ty),
+                                })
+                                .collect(),
                         },
                     );
                 }

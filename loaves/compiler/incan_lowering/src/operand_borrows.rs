@@ -517,6 +517,15 @@ fn scalar_borrow_owner(
     mutable: bool,
     span: &SourceSpan,
 ) -> Result<Place, String> {
+    if mutable && let Some(place) = crate::open_trait_fields::project(builder, &read.place, true, span)? {
+        return Ok(place);
+    }
+    if !mutable
+        && matches!(referent, PlanType::Parameter(..))
+        && let Some(place) = shared_element_place(builder, &read.place, span)?
+    {
+        return Ok(place);
+    }
     if !mutable && let Some(value) = reference_value_read(builder, &read.place, read.fact, span)? {
         match value.kind {
             OperandKind::Copy(place) | OperandKind::Move(place) => {

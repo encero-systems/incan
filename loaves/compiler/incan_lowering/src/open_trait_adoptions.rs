@@ -37,9 +37,12 @@ pub(crate) fn retain(
             let Some(&trait_position) = positions.get(&open_trait_name(&adoption.trait_identity)) else {
                 continue;
             };
-            if !adoption.fields.is_empty() || adoption.methods.is_none() {
+            if adoption.methods.is_none() {
                 continue;
             }
+            let Some(fields) = checked_fields(source, declaration, adoption) else {
+                continue;
+            };
             let records = implementations
                 .get(&declaration.canonical)
                 .map(Vec::as_slice)
@@ -79,10 +82,35 @@ pub(crate) fn retain(
                     owner,
                     arguments,
                     methods: selected,
+                    fields,
                 });
         }
     }
     Ok(())
+}
+
+/// Bind each required accessor to the adopter field whose identity the checker proved.
+fn checked_fields(
+    source: &OpenSourceTrait,
+    owner: &NominalDeclaration,
+    adoption: &TraitAdoption,
+) -> Option<Vec<String>> {
+    source
+        .fields
+        .iter()
+        .map(|field| {
+            let mut selected = adoption
+                .fields
+                .iter()
+                .filter(|binding| binding.requirement == field.canonical);
+            let binding = selected.next().filter(|_| selected.next().is_none())?;
+            let position = owner
+                .field_identities
+                .iter()
+                .position(|stored| *stored == binding.implementation)?;
+            Some(owner.fields.get(position)?.clone())
+        })
+        .collect()
 }
 
 /// Index the checker's conformance records without duplicating executable bodies.
