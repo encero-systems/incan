@@ -7,6 +7,6 @@
 # expect-stdout-contains:
 #   {
 #       "unused": {
-#       "hidden_function_type": "parameter `callback`: Incan callable values have no public Rust boundary representation"
+#       "hidden_function_type": "parameter `callback`: Incan callable values have no public Rust boundary representation",
 #       "read_hostless": "bound `Hostless` has no Rust trait the host can name"
 # expect-stderr:
