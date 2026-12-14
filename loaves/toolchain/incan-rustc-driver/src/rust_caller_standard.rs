@@ -11,6 +11,7 @@ use incan_lang::lang::stdlib;
 use incan_semantics_core::authority::CapabilityGrantDeclaration;
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin, body_ir::loaf_item_path};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::rust_caller::{
     NativeInputs, ProviderAuthority, SUPPORT_CRATE, boundary_call, caller_site, primitive, scalar_scope,
@@ -83,6 +84,7 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
     let mut anchors = BTreeMap::new();
     let mut modes = BTreeMap::new();
     let mut requirements = BTreeMap::new();
+    let mut abi = Sha256::new();
     for (spelling, mut export) in candidates {
         let Some(item) = native.items.get(&export.native) else {
             continue;
@@ -124,6 +126,9 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
             }
             _ => continue,
         };
+        let declaration = serde_json::to_vec(&(&public_path, mode, &item.kind))?;
+        abi.update(u64::try_from(declaration.len())?.to_le_bytes());
+        abi.update(declaration);
         tree.add(&spelling, source)?;
         if let Some(authority) = authority {
             requirements.insert(public_path.clone(), authority.capability);
@@ -136,11 +141,12 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
     }
     let mut source = String::new();
     tree.render(&mut source);
+    let abi_shape = format!("{:x}", abi.finalize());
     println!(
         "{}",
         json!({
             "source": source, "source_map": anchors, "modes": modes, "compiler": compiler,
-            "host_capabilities": requirements,
+            "host_capabilities": requirements, "abi_shape": abi_shape,
         })
     );
     Ok(())
