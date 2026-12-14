@@ -77,6 +77,7 @@ mod plan;
 mod program_entries;
 mod retained_result_loans;
 mod rust_caller;
+mod rust_caller_standard;
 mod rust_codegraph;
 mod rust_facts;
 mod rust_graph_bodies;
@@ -219,6 +220,8 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--rust-codegraph") => rust_codegraph::export(&args[1..]),
         Some("--rust-caller-references") => rust_caller::references(&args[1..]),
         Some("--rust-caller-exports") => rust_caller::exports(&args[1..]),
+        Some("--rust-caller-eligibility") => rust_caller::eligibility(&args[1..]),
+        Some("--rust-caller-standard") => rust_caller_standard::projection(&args[1..]),
         Some("--rust-compile-codegraph") => rust_codegraph::compile(&args[1..]),
         Some("--rust-scoped") => rust_codegraph::compile_scoped(&args[1..]),
         Some("--rust-abi") => rust_facts_output(&args[1..], RustFactsOutput::Cache),
