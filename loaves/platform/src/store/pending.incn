@@ -3,17 +3,33 @@
 from rust::std::rc import Rc
 from loaf.store import Lookup, Snapshot, lookup, read_frame
 from loaf.store.codec import (
-    EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR, KIND_REMOVE, KIND_VALUE, Write, matches_value_frame,
+    EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR, KIND_REMOVE, KIND_VALUE, Write,
+    binding_revision, matches_value_frame,
 )
 from std.primitives.views import MappedView
 from loaf.store.files import StoreError, failure
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.index import Location
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
-from loaf.store.view_layers import visible_entries_for_keys
+from loaf.store.view_layers import visible_entries_for_keys, visible_location
 
 
-pub def pending_writes(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list[Rc[Write]], StoreError]:
+pub model PendingWrites:
+    """Changed writes and the previous live frame revision of each observed key."""
+
+    pub writes: list[Rc[Write]] = []
+    pub before: Dict[str, str] = {}
+
+    pub def remember(mut self, key: str, previous: Option[Location]) -> None:
+        """Reuse the lookup's authenticated location for the journal's preceding revision."""
+        if let Some(location) = previous:
+            if not location.tombstone:
+                self.before[key] = binding_revision(key, location)
+
+
+pub def pending_writes(
+    latest: Snapshot, writes: list[Rc[Write]], observed: Borrowed[set[str]],
+) -> Result[PendingWrites, StoreError]:
     """
     The writes not already committed in `latest`, after checking each one's precondition.
 
@@ -21,44 +37,52 @@ pub def pending_writes(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list
     meets its own key's damage as its precondition says.
     """
     begin_segment_reads()
-    result = select_writes(latest, writes)
+    result = select_writes(latest, writes, observed)
     end_segment_reads()
     return result
 
 
-def select_writes(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list[Rc[Write]], StoreError]:
+def select_writes(
+    latest: Snapshot, writes: list[Rc[Write]], observed: Borrowed[set[str]],
+) -> Result[PendingWrites, StoreError]:
     """Compare every staged write while the batch shares the segment mappings it opens."""
     mut located: Dict[str, Location] = {}
     match visible_entries_for_keys(latest, [write.as_ref().key for write in writes]):
-        Err(_) => return pending_each(latest, writes)
+        Err(_) => return pending_each(latest, writes, observed)
         Ok(found) =>
             for entry in found:
                 match entry.location:
                     Some(location) => located[entry.key] = location
                     None => pass
-    mut remaining: list[Rc[Write]] = []
+    mut remaining = PendingWrites()
     for staged in writes:
         let write: Borrowed[Write] = staged.as_ref()
         mut found: Result[Lookup, StoreError] = Ok(Lookup.Absent)
-        if write.key in located:
-            location = located[write.key]
+        previous = located.get(write.key)
+        if let Some(location) = previous:
             # An unconditional identical put leaves the authenticated index untouched. Repair expectations still
             # inspect the actual frame so a write of the same value can replace damaged storage.
             if write.expect == EXPECT_ANY and matches_value_frame(write, location)?:
                 continue
             found = read_frame(latest.root, write.key, location)
         if kept(write, found)?:
-            remaining.append(staged.clone())
+            if write.key in observed:
+                remaining.remember(write.key, previous)
+            remaining.writes.append(staged.clone())
     return Ok(remaining)
 
 
-def pending_each(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list[Rc[Write]], StoreError]:
+def pending_each(
+    latest: Snapshot, writes: list[Rc[Write]], observed: Borrowed[set[str]],
+) -> Result[PendingWrites, StoreError]:
     """The writes not already committed in `latest`, each key looked up on its own."""
-    mut remaining: list[Rc[Write]] = []
+    mut remaining = PendingWrites()
     for staged in writes:
         let write: Borrowed[Write] = staged.as_ref()
         if kept(write, lookup(latest, write.key))?:
-            remaining.append(staged.clone())
+            if write.key in observed:
+                remaining.remember(write.key, visible_location(latest, write.key)?)
+            remaining.writes.append(staged.clone())
     return Ok(remaining)
 
 
