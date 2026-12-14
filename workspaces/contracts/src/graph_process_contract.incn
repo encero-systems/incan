@@ -1,7 +1,6 @@
 """Optional Git and coverage evidence and expiring MCP memory extend the existing graph relationship cases."""
 
 from rust::std::fs import rename
-from rust::std::process import Command
 from rust::std::thread import sleep
 from rust::std::time import Duration
 from std.encoding.hex import hexlify
@@ -21,7 +20,8 @@ from files import (
     string_of,
     write,
 )
-from protocol_peer import Peer, decode, start
+from protocol_peer import Peer, start
+from run import invoke
 
 
 pub model CoverageFixture:
@@ -377,7 +377,6 @@ def risks(records: list[JsonValue]) -> list[JsonValue]:
 
 def git(project: Path, arguments: list[str]) -> Result[None, str]:
     """Write only synthetic fixture history, with a local identity and external hooks disabled for the invocation."""
-    mut command = Command.new("git")
     configuration = [
         "-c",
         "core.hooksPath=/dev/null",
@@ -388,12 +387,9 @@ def git(project: Path, arguments: list[str]) -> Result[None, str]:
         "-c",
         "commit.gpgSign=false",
     ]
-    for argument in configuration + arguments:
-        command.arg(argument)
-    command.current_dir(project.0)
-    output = command.output().map_err((error) => str(error))?
-    if not output.status.success():
-        return Err(f"fixture git operation failed: {decode(output.stderr)?}")
+    output = invoke("git", configuration + arguments, project)?
+    if output.code != Some(0):
+        return Err("fixture git operation failed")
     return Ok(None)
 
 

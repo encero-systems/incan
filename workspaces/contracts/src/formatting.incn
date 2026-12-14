@@ -25,14 +25,14 @@ pub def compare_format(incan: str, project: Path, header: Header, source: str) -
     check_code = initial_check_code(header, original, expected)
     before = invoke(incan, ["fmt", "--check", "src/main.incn"], project)?
     if before.code != Some(check_code):
-        failures.append(f"initial --check: expected {check_code}, got {before.exit_text()}: {before.stderr}")
+        failures.append(f"initial --check: expected {check_code}, got {before.exit_text()}")
     if read(path)? != original:
         failures.append("--check changed the input")
 
     # 2. Formatting writes exactly the expected text.
     formatted = invoke(incan, ["fmt", "src/main.incn"], project)?
     if formatted.code != Some(0):
-        failures.append(f"fmt failed: {formatted.exit_text()}: {formatted.stderr}")
+        failures.append(f"fmt failed: {formatted.exit_text()}")
     actual = read(path)?
     if actual != expected:
         failures.append(f"formatted text differs\nexpected:\n{expected}\nactual:\n{actual}")
@@ -40,7 +40,7 @@ pub def compare_format(incan: str, project: Path, header: Header, source: str) -
     # 3. The formatted text passes check mode.
     after = invoke(incan, ["fmt", "--check", "src/main.incn"], project)?
     if after.code != Some(0):
-        failures.append(f"formatted --check failed: {after.exit_text()}: {after.stderr}")
+        failures.append(f"formatted --check failed: {after.exit_text()}")
 
     # 4. Formatting is stable: a second run succeeds and leaves the text as it was.
     repeated = invoke(incan, ["fmt", "src/main.incn"], project)?

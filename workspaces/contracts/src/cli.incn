@@ -133,9 +133,9 @@ def trace_invariance(traced: Outcome, plain: Outcome, channel: Path) -> Result[l
     """
     mut failures: list[str] = []
     if traced.stdout != plain.stdout:
-        failures.append(f"tracing changed stdout: traced `{traced.stdout}`, untraced `{plain.stdout}`")
+        failures.append("tracing changed stdout")
     if traced.stderr != plain.stderr:
-        failures.append(f"tracing changed stderr: traced `{traced.stderr}`, untraced `{plain.stderr}`")
+        failures.append("tracing changed stderr")
     if traced.code != plain.code:
         failures.append(f"tracing changed the exit status: traced {traced.exit_text()}, untraced {plain.exit_text()}")
     mut reasoned = false

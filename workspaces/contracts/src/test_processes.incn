@@ -1,8 +1,13 @@
-"""A case command traces only when its case reads the trace, so tracing costs no other case its time."""
+"""Contract command tracing, capture, deadlines and failure reporting."""
 
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from run import invoke, trace_file, traced_setting
+from command_report import begin_commands, end_commands
+from files import io_result
+from protocol_peer import finish_open_peers, start
+from std.json import JsonValue
+from run import invoke, invoke_to_file, trace_file, traced_setting
+from workers import Invocation, invoke_many
 
 
 def environment_of(project: Path, environment: list[str]) -> str:
@@ -12,21 +17,116 @@ def environment_of(project: Path, environment: list[str]) -> str:
         Err(reason) => return f"cannot start env: {reason}"
 
 
-def test_a_case_command_runs_untraced_unless_its_case_reads_the_trace() -> None:
+def test_a_case_command_runs_untraced_unless_its_case_reads_the_trace() -> Result[None, str]:
     """An ordinary case command has the channel off and gets no channel directory, whatever the runner inherited."""
-    scratch = TemporaryDirectory.try_new().unwrap()
+    scratch = io_result(TemporaryDirectory.try_new())?
     project = scratch.path().joinpath("case")
-    project.mkdir(true, true).unwrap()
+    io_result(project.mkdir(true, true))?
     seen = environment_of(project, [])
     assert "\nINCAN_ENGINE_TRACE=\n" in f"\n{seen}"
     assert not trace_file(project).is_dir()
+    return Ok(None)
 
 
-def test_a_case_that_reads_the_trace_traces_into_its_channel() -> None:
+def test_a_case_that_reads_the_trace_traces_into_its_channel() -> Result[None, str]:
     """A command of a case that reads the trace traces into the case's channel, which exists before it starts."""
-    scratch = TemporaryDirectory.try_new().unwrap()
+    scratch = io_result(TemporaryDirectory.try_new())?
     project = scratch.path().joinpath("case")
-    project.mkdir(true, true).unwrap()
-    seen = environment_of(project, traced_setting(project).unwrap())
+    io_result(project.mkdir(true, true))?
+    seen = environment_of(project, traced_setting(project)?)
     assert f"\nINCAN_ENGINE_TRACE={trace_file(project).0}\n" in f"\n{seen}"
     assert trace_file(project).is_dir()
+    return Ok(None)
+
+
+def test_a_failed_case_reports_the_command_that_wrote_only_stderr() -> Result[None, str]:
+    """Include the empty stdout and real stderr for a nonzero command alongside its successful sibling."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    begin_commands()
+    first = invoke("/bin/sh", ["-c", "printf 'ready\\n'"], scratch.path())
+    second = invoke("/bin/sh", ["-c", "printf 'missing input\\n' >&2; exit 7"], scratch.path())
+    lines = end_commands(true)
+    assert first?.code == Some(0)
+    assert second?.code == Some(7)
+    assert lines == [
+        "/bin/sh -c \"printf 'ready\\\\n'\": exit 0",
+        "stdout (last 40 lines at most, 0 omitted):\n  ready",
+        "stderr (last 40 lines at most, 0 omitted): (empty)",
+        "/bin/sh -c \"printf 'missing input\\\\n' >&2; exit 7\": exit 7",
+        "stdout (last 40 lines at most, 0 omitted): (empty)",
+        "stderr (last 40 lines at most, 0 omitted):\n  missing input",
+    ]
+    return Ok(None)
+
+
+def test_a_stopped_command_reports_the_limit_and_its_partial_streams() -> Result[None, str]:
+    """A deadline is a reason for termination with the child's actual output on both streams."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    request = Invocation(
+        program="/bin/sh",
+        arguments=["-c", "printf started; printf waiting >&2; exec /bin/sleep 60"],
+        project=scratch.path(),
+        selector=None,
+        deadline_seconds=1,
+    )
+    begin_commands()
+    results = invoke_many([request], 1)
+    lines = end_commands(true)
+    outcome = results[0]?
+    assert outcome.timeout == Some(1)
+    assert lines[0].endswith(": stopped at the 1-second limit")
+    assert lines[1] == "stdout (last 40 lines at most, 0 omitted):\n  started"
+    assert lines[2] == "stderr (last 40 lines at most, 0 omitted):\n  waiting"
+    return Ok(None)
+
+
+def test_a_case_report_cuts_each_stream_and_discards_passing_evidence() -> Result[None, str]:
+    """Cut stdout and stderr independently, without counting their final newline as another line."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    begin_commands()
+    passed = invoke("/bin/sh", ["-c", "printf passed"], scratch.path())
+    assert end_commands(false) == []
+    assert passed?.code == Some(0)
+
+    begin_commands()
+    printed = invoke(
+        "/bin/sh",
+        ["-c", "echo omitted; yes out | head -40; yes err | head -42 >&2; exit 3"],
+        scratch.path(),
+    )
+    lines = end_commands(true)
+    assert printed?.code == Some(3)
+    assert len(lines) == 3
+    assert lines[1] == "stdout (last 40 lines at most, 1 omitted):\n" + "\n".join(["  out" for _ in range(40)])
+    assert lines[2] == "stderr (last 40 lines at most, 2 omitted):\n" + "\n".join(["  err" for _ in range(40)])
+
+    capture = scratch.path().joinpath("capture")
+    begin_commands()
+    exported = invoke_to_file("/bin/sh", ["-c", "yes record | head -43"], scratch.path(), capture)
+    assert capture.is_file()
+    report = end_commands(true)
+    assert exported?.stdout == ""
+    assert report[1] == "stdout (last 40 lines at most, 3 omitted):\n" + "\n".join(["  record" for _ in range(40)])
+    assert not capture.is_file()
+    return Ok(None)
+
+
+def test_a_failed_live_protocol_reports_the_childs_exit_and_streams() -> Result[None, str]:
+    """Include the response and unread final line, plus stderr when the protocol process exits nonzero."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    project = scratch.path()
+    io_result(project.joinpath("target").mkdir(true, true))?
+    reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+    script = f"read request; printf '%s\\n' '{reply}' goodbye; printf 'server refused\\n' >&2; exit 9"
+    begin_commands()
+    mut peer = start("/bin/sh", project, ["-c", script], "jsonl")?
+    response = peer.request(1, "probe", JsonValue.object({}))
+    finished = peer.finish()
+    finish_open_peers()
+    lines = end_commands(true)
+    assert response.is_ok()
+    assert finished.is_err()
+    assert lines[0].endswith(": exit 9")
+    assert lines[1] == f"stdout (last 40 lines at most, 0 omitted):\n  {reply}\n  goodbye"
+    assert lines[2] == "stderr (last 40 lines at most, 0 omitted):\n  server refused"
+    return Ok(None)
