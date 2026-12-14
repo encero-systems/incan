@@ -17,6 +17,9 @@ use crate::lowering::Inventories;
 use crate::open_source_traits::{NominalScope, OpenSourceBound};
 use crate::program_context::ProgramContext;
 
+/// Native Clone identity selected by the language's trait registry.
+const CLONE_BOUND: &str = incan_lang::lang::traits::rust_paths(incan_lang::lang::traits::TraitId::Clone)[0];
+
 /// One checked source binder with its declaration's predicates, before selecting their native argument types.
 #[derive(Clone)]
 pub struct OpenBinder {
@@ -109,7 +112,7 @@ pub(crate) fn publish(
         .clone()
         .map(|identity| (item_name(identity), identity))
         .collect::<BTreeMap<_, _>>();
-    let layouts = OpenLayouts::checked(templates);
+    let layouts = OpenLayouts::checked(template_constructors, templates);
     let method_headers = Arc::new(
         declarations
             .iter()
@@ -138,6 +141,7 @@ pub(crate) fn publish(
         .chain(required.keys())
         .collect::<VecDeque<_>>();
     let native_slots = Arc::new(std::mem::take(&mut traits.slots));
+    let native_fields = Arc::new(std::mem::take(&mut traits.fields));
     let mut reached = BTreeSet::new();
     let mut refused = BTreeMap::new();
     while let Some(identity) = pending.pop_front() {
@@ -169,6 +173,7 @@ pub(crate) fn publish(
                 &callees,
                 &method_headers,
                 &native_slots,
+                &native_fields,
                 templates,
                 intrinsics,
             )
@@ -200,7 +205,14 @@ pub(crate) fn publish(
         inventories.functions.push(frame.into());
         inventories.externals.extend(externals);
     }
-    settle_forwarding(identities, inventories, first_frame, first_external, &mut refused)?;
+    settle_forwarding(
+        identities,
+        inventories,
+        first_frame,
+        first_external,
+        &layouts,
+        &mut refused,
+    )?;
     let rejected = refused.keys().map(item_name).collect::<BTreeSet<_>>();
     for definition in &mut traits.traits {
         definition
@@ -331,13 +343,15 @@ fn private_helpers(
 struct OpenLayouts {
     paths: Arc<BTreeMap<String, String>>,
     positions: Arc<BTreeMap<String, Option<usize>>>,
+    clone_binders: BTreeMap<String, Vec<usize>>,
 }
 
 impl OpenLayouts {
     /// Index the checked native path and source carrier aliases in one pass for all open frames.
-    fn checked(templates: &BodyIrModule) -> Self {
+    fn checked(constructors: &crate::native_type_identity::ConstructorIndex, templates: &BodyIrModule) -> Self {
         let mut paths = BTreeMap::new();
         let mut positions = BTreeMap::<_, Option<_>>::new();
+        let mut clone_binders = BTreeMap::new();
         for (position, nominal) in templates.nominal_declarations.iter().enumerate() {
             if nominal.type_parameters.is_empty() {
                 continue;
@@ -350,6 +364,32 @@ impl OpenLayouts {
             };
             paths.insert(nominal.name.clone(), path.clone());
             paths.insert(nominal.template_carrier_name(), path.clone());
+            if item.is_empty() && crate::decls::has_derive(&nominal.derives, incan_lang::lang::derives::DeriveId::Clone)
+            {
+                let fields = nominal
+                    .field_types
+                    .iter()
+                    .map(|field| {
+                        crate::generic_layouts::generic_field_type(
+                            constructors,
+                            templates,
+                            field,
+                            &nominal.type_parameters,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>();
+                if let Ok(fields) = fields {
+                    let slots = nominal
+                        .type_parameters
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, name)| {
+                            fields.iter().any(|field| field.stores_parameter(name)).then_some(slot)
+                        })
+                        .collect();
+                    clone_binders.insert(path.clone(), slots);
+                }
+            }
             positions
                 .entry(path)
                 .and_modify(|previous| *previous = None)
@@ -358,6 +398,7 @@ impl OpenLayouts {
         Self {
             paths: Arc::new(paths),
             positions: Arc::new(positions),
+            clone_binders,
         }
     }
 }
@@ -401,6 +442,7 @@ fn settle_forwarding(
     inventories: &mut Inventories,
     first_frame: usize,
     first_external: usize,
+    layouts: &OpenLayouts,
     refused: &mut BTreeMap<CanonicalSymbolId, String>,
 ) -> Result<(), String> {
     let frames = &mut inventories.functions[first_frame..];
@@ -420,7 +462,14 @@ fn settle_forwarding(
                     arguments: arguments.to_vec(),
                 });
             } else {
-                failures.insert(caller, format!("open call requires unavailable declaration `{path}`"));
+                let reason = symbols
+                    .get(path)
+                    .and_then(|identity| refused.get(*identity).map(|reason| (identity, reason)))
+                    .map_or_else(
+                        || format!("open call requires unavailable declaration `{path}`"),
+                        |(identity, reason)| format!("open call to `{}`: {reason}", identity.declaration_name),
+                    );
+                failures.insert(caller, reason);
             }
         }
     }
@@ -445,7 +494,7 @@ fn settle_forwarding(
             for (argument, parameter) in reader.arguments.iter().zip(&parameters) {
                 for bound in &parameter.bounds {
                     let bound = substitute_bound(bound, &parameters, &reader.arguments);
-                    retain_bound(&mut function.open_parameters, argument, &bound);
+                    retain_bound(&mut function.open_parameters, layouts, argument, &bound);
                 }
             }
             if predicate_count(function) != before {
@@ -516,6 +565,7 @@ fn lower(
     callees: &Arc<BTreeMap<CanonicalSymbolId, String>>,
     method_headers: &Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_method_calls::Header>>>,
     native_slots: &Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_source_traits::NativeSourceSlot>>>,
+    native_fields: &Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_source_traits::NativeSourceField>>>,
     templates: &Arc<BodyIrModule>,
     intrinsics: &mut Vec<EnumDeclaration>,
 ) -> Result<LoweredFrame, String> {
@@ -537,6 +587,7 @@ fn lower(
     constructors.open_templates = Some(Arc::clone(templates));
     if matches!(declaration.source_self, OpenSelf::TraitDefault) {
         constructors.open_self = Some(PlanType::Parameter(0, declaration.parameters[0].name.clone()));
+        constructors.open_trait_fields = Arc::clone(native_fields);
     } else if let OpenSelf::Adopter { owner, primitive } = &declaration.source_self {
         let carrier = crate::layout_types::native_source_type(
             constructors,
@@ -595,7 +646,7 @@ fn lower(
     let (mut frame, externals, instances, lifted) = lowered.map_err(|reason| reason.to_string())?;
     frame.open_parameters = parameters;
     frame.open_owner = owner;
-    infer_predicates(&mut frame, &externals, native_slots);
+    infer_predicates(&mut frame, layouts, &externals, native_slots);
     Ok((frame, externals, instances, lifted))
 }
 
@@ -637,10 +688,10 @@ fn native_binders(
 /// Retain requirements of the exact native operations selected by lowering.
 fn infer_predicates(
     frame: &mut Function,
+    layouts: &OpenLayouts,
     externals: &[ExternalFunction],
     source_slots: &BTreeMap<CanonicalSymbolId, Arc<crate::open_source_traits::NativeSourceSlot>>,
 ) {
-    let clone_trait = incan_lang::lang::traits::rust_paths(incan_lang::lang::traits::TraitId::Clone)[0];
     let equality = crate::operators::comparison_trait_path(incan_semantics_core::body_ir::BinOp::Eq);
     let ordering = crate::operators::comparison_trait_path(incan_semantics_core::body_ir::BinOp::Lt);
     let eq_trait = equality.rsplit_once("::").map(|(owner, _)| owner);
@@ -649,10 +700,15 @@ fn infer_predicates(
         let Some((owner, _)) = external.path.rsplit_once("::") else {
             continue;
         };
-        if owner == clone_trait || Some(owner) == eq_trait || Some(owner) == ord_trait {
+        if owner == CLONE_BOUND || Some(owner) == eq_trait || Some(owner) == ord_trait {
             for argument in &external.type_arguments {
-                retain_predicate(&mut frame.open_parameters, argument, owner);
+                retain_predicate(&mut frame.open_parameters, layouts, argument, owner);
             }
+        }
+        if external.path == crate::slice_inputs::COPY_SLICE_PATH
+            && let [element] = external.type_arguments.as_slice()
+        {
+            retain_predicate(&mut frame.open_parameters, layouts, element, CLONE_BOUND);
         }
         if let Some((argument, arguments)) = external.type_arguments.split_first()
             && source_slots.values().any(|slot| slot.path == external.path)
@@ -661,9 +717,9 @@ fn infer_predicates(
                 path: owner.into(),
                 arguments: arguments.iter().map(bound_argument).collect(),
             };
-            retain_bound(&mut frame.open_parameters, argument, &bound);
+            retain_bound(&mut frame.open_parameters, layouts, argument, &bound);
         }
-        retain_runtime_predicates(&mut frame.open_parameters, external);
+        retain_runtime_predicates(&mut frame.open_parameters, layouts, external);
     }
     for block in &frame.blocks {
         if let TerminatorKind::Call(callee, ..) = &block.terminator.kind
@@ -674,7 +730,7 @@ fn infer_predicates(
             } else {
                 "core::fmt::Display"
             };
-            retain_predicate(&mut frame.open_parameters, ty, bound);
+            retain_predicate(&mut frame.open_parameters, layouts, ty, bound);
         }
     }
 }
@@ -740,14 +796,15 @@ fn substitute_bound_type(
 }
 
 /// Project the predicates of the collection operation selected by ordinary lowering.
-fn retain_runtime_predicates(parameters: &mut [OpenParameter], function: &ExternalFunction) {
+fn retain_runtime_predicates(parameters: &mut [OpenParameter], layouts: &OpenLayouts, function: &ExternalFunction) {
     let Some(operation) = function.path.strip_prefix("incan_native_runtime::") else {
         return;
     };
     let Some((key, rest)) = function.type_arguments.split_first() else {
         return;
     };
-    let clone_bound = "core::clone::Clone";
+    let mut retain = |ty, bound| retain_predicate(parameters, layouts, ty, bound);
+    let clone_bound = CLONE_BOUND;
     let equality = "core::cmp::PartialEq";
     let predicates = match operation {
         "get_list" | "slice_list" | "slice_list_view" | "clone_list" | "extend_list" | "concat_list"
@@ -760,10 +817,10 @@ fn retain_runtime_predicates(parameters: &mut [OpenParameter], function: &Extern
         _ => (false, &[][..]),
     };
     for bound in predicates.1 {
-        retain_predicate(parameters, key, bound);
+        retain(key, bound);
         if predicates.0 {
             for value in rest {
-                retain_predicate(parameters, value, bound);
+                retain(value, bound);
             }
         }
     }
@@ -773,7 +830,7 @@ fn retain_runtime_predicates(parameters: &mut [OpenParameter], function: &Extern
         | "empty_dict" | "insert_dict" | "contains_dict" | "get_dict" | "borrow_mut_dict" | "optional_dict"
         | "values_dict" | "default_dict" | "extend_list_set" | "extend_set" | "extend_dict" => {
             for bound in HASH {
-                retain_predicate(parameters, key, bound);
+                retain(key, bound);
             }
         }
         _ => {}
@@ -782,32 +839,32 @@ fn retain_runtime_predicates(parameters: &mut [OpenParameter], function: &Extern
         operation,
         "get_dict" | "optional_dict" | "default_dict" | "borrow_mut_dict" | "values_dict" | "extend_dict"
     ) {
-        retain_predicate(parameters, key, "core::fmt::Display");
+        retain(key, "core::fmt::Display");
     }
     if matches!(
         operation,
         "values_dict" | "extend_dict" | "extend_list_set" | "extend_set"
     ) {
-        retain_predicate(parameters, key, clone_bound);
+        retain(key, clone_bound);
     }
     if let Some(value) = rest.first() {
         match operation {
             "get_dict" | "optional_dict" | "default_dict" | "values_dict" | "extend_dict" => {
-                retain_predicate(parameters, value, clone_bound);
+                retain(value, clone_bound);
             }
-            "equal_dict" | "unequal_dict" => retain_predicate(parameters, value, equality),
+            "equal_dict" | "unequal_dict" => retain(value, equality),
             _ => {}
         }
     }
 }
 
 /// Type arguments of the admitted Rust aggregates carry the same ownership and formatting requirements.
-fn retain_predicate(parameters: &mut [OpenParameter], ty: &PlanType, bound: &str) {
-    retain_bound(parameters, ty, &OpenBound::plain(bound));
+fn retain_predicate(parameters: &mut [OpenParameter], layouts: &OpenLayouts, ty: &PlanType, bound: &str) {
+    retain_bound(parameters, layouts, ty, &OpenBound::plain(bound));
 }
 
 /// Apply a checked predicate to its native binder. Only known bare aggregate predicates reach stored elements.
-fn retain_bound(parameters: &mut [OpenParameter], ty: &PlanType, bound: &OpenBound) {
+fn retain_bound(parameters: &mut [OpenParameter], layouts: &OpenLayouts, ty: &PlanType, bound: &OpenBound) {
     match ty {
         PlanType::Parameter(slot, _) => {
             if let Some(parameter) = parameters.get_mut(*slot as usize)
@@ -817,20 +874,29 @@ fn retain_bound(parameters: &mut [OpenParameter], ty: &PlanType, bound: &OpenBou
             }
         }
         _ if !bound.arguments.is_empty() => {}
+        PlanType::Applied(path, arguments) if bound.path == CLONE_BOUND => {
+            if layouts.positions.get(path).is_some_and(Option::is_some)
+                && let Some(slots) = layouts.clone_binders.get(path)
+            {
+                for argument in slots.iter().filter_map(|slot| arguments.get(*slot)) {
+                    retain_bound(parameters, layouts, argument, bound);
+                }
+            }
+        }
         PlanType::List(leaf, _) | PlanType::ListRef(leaf, _) | PlanType::ListMutRef(leaf, _) => {
-            retain_bound(parameters, &list_leaf_type(leaf), bound)
+            retain_bound(parameters, layouts, &list_leaf_type(leaf), bound)
         }
         PlanType::Tuple(elements) | PlanType::TupleRef(elements) | PlanType::TupleMutRef(elements) => {
             for element in elements {
-                retain_bound(parameters, &tuple_element_type(element), bound);
+                retain_bound(parameters, layouts, &tuple_element_type(element), bound);
             }
         }
         PlanType::Set(leaf) | PlanType::SetRef(leaf) | PlanType::SetMutRef(leaf) => {
-            retain_bound(parameters, &list_leaf_type(leaf), bound)
+            retain_bound(parameters, layouts, &list_leaf_type(leaf), bound)
         }
         PlanType::Dict(key, value) | PlanType::DictRef(key, value) | PlanType::DictMutRef(key, value) => {
-            retain_bound(parameters, &list_leaf_type(key), bound);
-            retain_bound(parameters, &list_leaf_type(value), bound);
+            retain_bound(parameters, layouts, &list_leaf_type(key), bound);
+            retain_bound(parameters, layouts, &list_leaf_type(value), bound);
         }
         PlanType::ScalarRef(types)
         | PlanType::ScalarMutRef(types)
@@ -838,7 +904,7 @@ fn retain_bound(parameters: &mut [OpenParameter], ty: &PlanType, bound: &OpenBou
         | PlanType::SliceRef(types)
         | PlanType::SliceMutRef(types) => {
             for ty in types {
-                retain_bound(parameters, ty, bound);
+                retain_bound(parameters, layouts, ty, bound);
             }
         }
         _ => {}
