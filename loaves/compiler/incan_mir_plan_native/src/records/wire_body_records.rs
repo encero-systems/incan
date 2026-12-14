@@ -320,6 +320,7 @@ pub(crate) enum StoredRvalue {
     ClosureObject(StoredPlace),
     PlannedFunctionItem(String, StoredSpan),
     FrozenCollection(StoredType, Vec<StoredFrozenValue>),
+    OpenModel(String, Vec<StoredOperand>),
 }
 
 /// Project one `StoredRvalue` alternative onto its identity and positional payload.
@@ -397,6 +398,10 @@ pub(crate) fn wire_stored_rvalue(value: &StoredRvalue) -> Result<Wire, String> {
         StoredRvalue::FrozenCollection(field0, field1) => alternative(
             b"`ar\x85\xa4\xcb",
             vec![wire_stored_type(field0)?, list(field1, wire_stored_frozen_value)?],
+        ),
+        StoredRvalue::OpenModel(path, operands) => alternative(
+            b"j\xb5\xcb\xd4O)",
+            vec![Wire::Text(path.clone()), list(operands, wire_stored_operand)?],
         ),
     })
 }
@@ -501,6 +506,10 @@ fn read_stored_rvalue_alternative(
         b"`ar\x85\xa4\xcb" if fields.len() == 2 => StoredRvalue::FrozenCollection(
             read_stored_type(&fields[0].value, positions)?,
             read_list(&fields[1].value, |item0| read_stored_frozen_value(item0, positions))?,
+        ),
+        b"j\xb5\xcb\xd4O)" if fields.len() == 2 => StoredRvalue::OpenModel(
+            text(&fields[0].value)?,
+            read_list(&fields[1].value, |value| read_stored_operand(value, positions))?,
         ),
         _ => return Err("unknown or incomplete StoredRvalue alternative".to_owned()),
     })

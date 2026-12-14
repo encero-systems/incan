@@ -1,6 +1,6 @@
 //! One compilation's record-backed native definitions and stable rustc definition index.
 
-use super::native_frames::{MirFrames, MirRead};
+use super::native_frames::{MirFrames, MirOwners, MirRead};
 use super::query_inputs::{ExternalSite, QueryInputs};
 use super::{DriverError, LocalDefId, Path, Plan, TyCtxt};
 use incan_mir_plan_native::AdmittedDefinition;
@@ -48,6 +48,7 @@ pub(crate) struct PlanReader {
     mir: Option<MirFrames>,
     original_externals: Option<Vec<crate::plan::ExternalFunction>>,
     by_name: HashMap<String, usize>,
+    open_methods: HashMap<String, HashMap<String, usize>>,
     function_inputs: HashMap<String, DefinitionInput>,
     alias_inputs: HashMap<String, DefinitionInput>,
     named_items: OnceLock<HashMap<String, DefId>>,
@@ -119,14 +120,22 @@ impl PlanReader {
         alias_inputs: HashMap<String, DefinitionInput>,
     ) -> Self {
         let mut by_name = HashMap::new();
+        let mut open_methods = HashMap::<_, HashMap<_, _>>::new();
         for (position, function) in plan.functions.iter().enumerate() {
             by_name.entry(function.name.to_string()).or_insert(position);
+            if let Some(owner) = &function.open_owner {
+                open_methods
+                    .entry(owner.item.clone())
+                    .or_default()
+                    .insert(owner.method.clone(), position);
+            }
         }
         Self {
             plan,
             mir: None,
             original_externals: None,
             by_name,
+            open_methods,
             function_inputs,
             alias_inputs,
             named_items: OnceLock::new(),
@@ -382,16 +391,19 @@ impl PlanReader {
         self.plan
     }
 
-    /// Move executable frames to their selected body owners after native verification reads the complete Plan.
-    pub(super) fn prepare_mir(&mut self, tcx: TyCtxt<'_>, owners: impl Iterator<Item = LocalDefId>) {
-        let functions = std::mem::take(&mut self.plan.functions);
-        self.mir = Some(MirFrames::new(
+    /// Resolve each body owner before taking away the Plan used by rustc's declaration queries.
+    pub(super) fn mir_owners(&self, tcx: TyCtxt<'_>) -> MirOwners {
+        MirFrames::owners(
             tcx,
-            owners,
-            functions,
+            &self.plan.functions,
             |owner| self.function_index_at(tcx, owner),
             |name| self.by_name.get(name).copied(),
-        ));
+        )
+    }
+
+    /// Move executable frames to the resolved body owners after native verification reads the complete Plan.
+    pub(super) fn prepare_mir(&mut self, owners: MirOwners) {
+        self.mir = Some(MirFrames::new(std::mem::take(&mut self.plan.functions), owners));
     }
 
     /// Borrow the active signature while keeping executable lifetime independent of its metadata.
@@ -473,6 +485,9 @@ impl PlanReader {
                 .get(super::native_frames::mixed_function_name(tcx, def)?.as_str())
                 .copied();
         }
+        if tcx.def_kind(def) == DefKind::AssocFn && !self.open_methods.is_empty() {
+            return self.open_method_index_at(tcx, def);
+        }
         if tcx.def_kind(def) != DefKind::Fn {
             return None;
         }
@@ -498,6 +513,23 @@ impl PlanReader {
         self.by_name.get(name.as_str()).copied()
     }
 
+    /// Resolve a driver-injected inherent item's checked body by its exact local nominal and method.
+    fn open_method_index_at(&self, tcx: TyCtxt<'_>, def: LocalDefId) -> Option<usize> {
+        let implementation = tcx.impl_of_assoc(def.to_def_id())?;
+        if !matches!(tcx.def_kind(implementation), DefKind::Impl { of_trait: false }) {
+            return None;
+        }
+        let owner = tcx.type_of(implementation).instantiate_identity().skip_normalization();
+        let rustc_middle::ty::Adt(owner, _) = owner.kind() else {
+            return None;
+        };
+        if !owner.did().is_local() {
+            return None;
+        }
+        let methods = self.open_methods.get(tcx.item_name(owner.did()).as_str())?;
+        methods.get(tcx.item_name(def.to_def_id()).as_str()).copied()
+    }
+
     /// The authenticated record input of the active function `name`, when the report supplied one.
     pub(super) fn function_input(&self, name: &str) -> Option<&DefinitionInput> {
         self.function_inputs.get(name)
@@ -521,6 +553,25 @@ impl PlanReader {
     pub(crate) fn item(&self, tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
         if super::late_hir::active() {
             return super::late_hir::item(name);
+        }
+        if !self.open_methods.is_empty()
+            && let Some(&position) = self.by_name.get(name)
+        {
+            let function = match self.function_at_position(position) {
+                Ok(function) => function,
+                Err(error) => tcx.dcx().fatal(error.to_string()),
+            };
+            if let Some(owner) = &function.open_owner {
+                let native = crate::callees::native_type_item(tcx, &format!("crate::{}", owner.item)).ok()?;
+                return tcx
+                    .inherent_impls(native)
+                    .iter()
+                    .flat_map(|implementation| tcx.associated_item_def_ids(*implementation))
+                    .copied()
+                    .filter_map(DefId::as_local)
+                    .find(|method| self.open_method_index_at(tcx, *method) == Some(position))
+                    .map(LocalDefId::to_def_id);
+            }
         }
         self.named_items
             .get_or_init(|| {

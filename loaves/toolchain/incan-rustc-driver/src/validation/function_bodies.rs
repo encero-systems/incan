@@ -261,6 +261,9 @@ pub(super) fn projected_field(
                 .ok_or_else(|| invalid(function, "unknown model field"))?;
             scalar(&field.ty)
         }
+        Scalar::Applied(path, arguments) => {
+            return super::open_layouts::projected_field(plan, function, &path, &arguments, slot, field_type);
+        }
         Scalar::RangeValue => usize::try_from(slot)
             .ok()
             .and_then(|slot| range_field_types().get(slot).map(scalar))

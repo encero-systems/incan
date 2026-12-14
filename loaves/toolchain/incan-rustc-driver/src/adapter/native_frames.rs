@@ -32,51 +32,72 @@ pub(super) struct MirFrames {
     queries: HashMap<LocalDefId, (usize, Option<MirKind>)>,
 }
 
+/// Resolved body owners and the exact executable readers of each checked function.
+pub(super) struct MirOwners {
+    remaining: Vec<usize>,
+    queries: HashMap<LocalDefId, (usize, Option<MirKind>)>,
+}
+
+impl MirOwners {
+    /// Record one exact reader. A closure visible in mixed declarations and HIR consumes the frame once.
+    fn admit(&mut self, def: LocalDefId, index: usize, kind: Option<MirKind>) {
+        if let Entry::Vacant(slot) = self.queries.entry(def) {
+            slot.insert((index, kind));
+            self.remaining[index] += usize::from(kind.is_some());
+        }
+    }
+}
+
 impl MirFrames {
-    /// Select precisely the injected callable or closure bodies that read each frame, preserving stock MIR owners.
-    pub(super) fn new(
+    /// Resolve owners while rustc's metadata queries can still read the active definition plan.
+    pub(super) fn owners(
         tcx: TyCtxt<'_>,
-        owners: impl Iterator<Item = LocalDefId>,
-        functions: Vec<FunctionSlot>,
+        functions: &[FunctionSlot],
         function_index: impl Fn(LocalDefId) -> Option<usize>,
         mixed_index: impl Fn(&str) -> Option<usize>,
-    ) -> Self {
+    ) -> MirOwners {
         let readers = functions
             .iter()
             .map(|function| Readers::of(function))
             .collect::<Vec<_>>();
-        let mut remaining = vec![0; readers.len()];
-        let mut queries = HashMap::new();
-        let mut admit = |def, index, kind: Option<MirKind>| {
-            if let Entry::Vacant(slot) = queries.entry(def) {
-                remaining[index] += usize::from(kind.is_some());
-                slot.insert((index, kind));
-            }
+        let mut owners = MirOwners {
+            remaining: vec![0; readers.len()],
+            queries: HashMap::new(),
         };
         let mixed = super::late_hir::active();
         if mixed {
             super::late_hir::visit_mir_owners(|name, def, callback| {
                 let Some(index) = mixed_index(name) else { return };
-                admit(def, index, readers[index].root);
+                owners.admit(def, index, readers[index].root);
                 if let Some(callback) = callback {
-                    admit(callback, index, readers[index].child);
+                    owners.admit(callback, index, readers[index].child);
                 }
             });
         }
         // Rustc still enumerates primary closures nested in early declarations.
-        for def in owners {
+        for def in tcx.hir_body_owners() {
             let Some((owner, closure)) = callable_owner(tcx, def) else {
                 continue;
             };
+            if mixed && !closure {
+                continue;
+            }
             let Some(index) = function_index(owner) else {
                 continue;
             };
-            if closure {
-                admit(def, index, readers[index].child);
-            } else if !mixed {
-                admit(def, index, readers[index].root);
-            }
+            let query = if closure {
+                readers[index].child
+            } else {
+                readers[index].root
+            };
+            owners.admit(def, index, query);
         }
+        owners
+    }
+
+    /// Take executable storage only after the owner table is complete.
+    pub(super) fn new(functions: Vec<FunctionSlot>, owners: MirOwners) -> Self {
+        let MirOwners { remaining, queries } = owners;
         let frames = functions
             .into_iter()
             .zip(remaining)
