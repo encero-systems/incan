@@ -236,7 +236,10 @@ pub fn encode_plan_module(value: &PlanModuleValue) -> Result<Vec<u8>, String> {
     encode_plan_module_with_reuse(value, &[])
 }
 
-/// Embed the compiler's complete reuse evidence only when its ordinary membership exactly matches the folded page.
+/// Publish the folded page with complete reuse evidence when it covers the same native functions.
+///
+/// The fold owns membership because it can publish only functions with current scalar read witnesses. A well-formed
+/// summary for another roster cannot describe the folded page's effects. Malformed summaries still refuse publication.
 pub fn encode_plan_module_with_reuse(value: &PlanModuleValue, reuse: &[u8]) -> Result<Vec<u8>, String> {
     if value.module.is_empty() || value.functions.is_empty() || value.functions.len() > MAX_PLAN_MODULE_FUNCTIONS {
         return Err("malformed plan-module record".into());
@@ -259,27 +262,25 @@ pub fn encode_plan_module_with_reuse(value: &PlanModuleValue, reuse: &[u8]) -> R
         required(b"funcs_", Wire::List(flattened)),
         required(b"module", Wire::Text(value.module.clone())),
     ];
+    let mut format = (PLAN_MODULE_SELECTOR, &PLAN_MODULE_SCHEMA);
     if !reuse.is_empty() {
         let summary = crate::PlanModuleReuse::decode(reuse)?;
-        let members: HashSet<_> = summary.members.iter().map(|member| member.function.as_str()).collect();
-        if members.len() != value.functions.len()
-            || value
+        let mut members: HashSet<_> = summary.members.iter().map(|member| member.function.as_str()).collect();
+        if members.len() == value.functions.len()
+            && value
                 .functions
                 .iter()
-                .any(|member| !members.contains(member.function.as_str()))
+                .all(|member| members.remove(member.function.as_str()))
         {
-            return Err("Plan module reuse differs from the module's folded membership".into());
+            fields.push(required(b"reuse_", Wire::Binary(reuse.to_vec())));
+            format = if summary.carriers.is_empty() {
+                (SEALED_MODULE_SELECTOR, &SEALED_MODULE_SCHEMA)
+            } else {
+                (CARRIER_MODULE_SELECTOR, &CARRIER_MODULE_SCHEMA)
+            };
         }
-        fields.push(required(b"reuse_", Wire::Binary(reuse.to_vec())));
-        let (selector, schema) = if summary.carriers.is_empty() {
-            (SEALED_MODULE_SELECTOR, &SEALED_MODULE_SCHEMA)
-        } else {
-            (CARRIER_MODULE_SELECTOR, &CARRIER_MODULE_SCHEMA)
-        };
-        encode_graph_row(selector, schema, fields)
-    } else {
-        encode_graph_row(PLAN_MODULE_SELECTOR, &PLAN_MODULE_SCHEMA, fields)
     }
+    encode_graph_row(format.0, format.1, fields)
 }
 
 /// Decode one complete module row and refuse unordered, empty or trailing function fields.
@@ -716,19 +717,18 @@ mod tests {
         let restored = read_plan_module_reuse(&backing)?.ok_or("sealed module lost reuse")?;
         assert_eq!(restored.context, sealed.context);
         assert_eq!(restored.carriers, sealed.carriers);
-        assert!(
-            encode_plan_module_with_reuse(
-                &PlanModuleValue {
-                    module: "probe".into(),
-                    functions: vec![PlanModuleFunction {
-                        function: "another".into(),
-                        ..value.functions[0].clone()
-                    }],
-                },
-                &sealed.encode()?
-            )
-            .is_err()
-        );
+        let edited = PlanModuleValue {
+            module: "probe".into(),
+            functions: vec![PlanModuleFunction {
+                function: "another".into(),
+                ..value.functions[0].clone()
+            }],
+        };
+        // An edited fold can publish its valid members without carrying an earlier roster's effects.
+        let replaced = encode_plan_module_with_reuse(&edited, &sealed.encode()?)?;
+        assert_eq!(replaced, encode_plan_module(&edited)?);
+        assert_eq!(decode_plan_module(&replaced)?, edited);
+        assert!(encode_plan_module_with_reuse(&edited, b"invalid").is_err());
         let encoded = encode_plan_module(&value)?;
         let _ = take_materialized_binary_bytes();
         let decoded = decode_plan_module(&encoded)?;
