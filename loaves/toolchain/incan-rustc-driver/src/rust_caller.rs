@@ -1,16 +1,69 @@
 //! Project authored Rust caller references and their checked Incan declaration identities for Oven.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use incan_frontend::library_manifest::LibraryManifest;
+use incan_frontend::library_manifest::{
+    CanonicalIdentityExport, CanonicalIdentityOriginExport, FunctionExport, LibraryManifest, MemberVisibilityExport,
+    NominalTypeOriginExport, OwnershipExport, ProviderOperationMetadata, TypeRef,
+};
+use incan_frontend::loaf_index::LoafIndex;
+use incan_frontend::ownership_metadata::SourceSlot;
+use incan_frontend::rust_abi_cache::NativeFacts;
+use incan_lang::interop::{RustFunctionSig, RustItemKind};
+use incan_lang::lang::stdlib::STDLIB_ROOT;
+use incan_lang::lang::types::{BuiltinTypeName, CollectionTypeId, StringLikeId, builtin_type_name, numerics};
+use incan_semantics_core::authority::{AuthorityRequest, CapabilityGrantDeclaration, capability_policy_path};
+use incan_semantics_core::body_ir::loaf_item_path;
+use incan_semantics_core::{BORROWING_CALLABLE_STORAGE, MUTABLE_CALLABLE_STORAGE, OWNED_CALLABLE_STORAGE};
 use rustc_lexer::{FrontmatterAllowed, TokenKind};
+use serde::Deserialize;
 use serde_json::json;
 
 const CALLER_MODULE: &str = "caller";
 const INCAN_MODULE: &str = "incan";
 const CALLEE_CRATE: &str = "__incan_callee";
+pub(crate) const SUPPORT_CRATE: &str = incan_lang::lang::stdlib::facets::PRIMITIVES;
+
+/// One verified native closure that the carrier and Rust ABI probe both use.
+#[derive(Deserialize)]
+pub(crate) struct NativeInputs {
+    pub(crate) sysroot: PathBuf,
+    pub(crate) target: String,
+    pub(crate) externs: Vec<(String, PathBuf)>,
+    pub(crate) search: Vec<PathBuf>,
+    #[serde(default)]
+    pub(crate) manifests: Vec<PathBuf>,
+}
+
+impl NativeInputs {
+    /// Ask pinned rustc for the abbreviated headers of the emitted native items under their exact selected bindings.
+    pub(crate) fn describe(&self, paths: BTreeSet<String>) -> Result<NativeFacts, Box<dyn std::error::Error>> {
+        use crate::rust_facts::{RustFactsRequest, RustFactsScope, TypeRouteDemand};
+        let roots = paths
+            .iter()
+            .filter_map(|path| path.split_once("::").map(|(root, _)| root.to_owned()))
+            .collect::<BTreeSet<_>>();
+        let index = LoafIndex::new([])?;
+        Ok(crate::rust_facts::extract(RustFactsRequest {
+            sysroot: &self.sysroot,
+            target: Some(&self.target),
+            externs: &self.externs,
+            search: &self.search,
+            scope: RustFactsScope::Paths {
+                paths,
+                naming_roots: roots,
+                depth: 0,
+                routes: TypeRouteDemand {
+                    index: &index,
+                    types: BTreeSet::new(),
+                    missing: BTreeSet::new(),
+                },
+            },
+        })?)
+    }
+}
 
 /// Read only the Rust files Oven selected for the request. The compiler's lexer owns identifier, literal and comment
 /// boundaries so references in documentation and string data cannot reserve a caller export.
@@ -27,29 +80,22 @@ pub(crate) fn references(arguments: &[String]) -> Result<(), Box<dyn std::error:
 /// Validate the requested exports against the ordinary checked native facade, and select their canonical source map.
 /// The generated projection uses these names through Rust's native types and carries no frontend or HIR state.
 pub(crate) fn exports(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let [path, names @ ..] = arguments else {
-        return Err("caller projection needs a compiled Incan library".into());
+    let [path, receipt, selection, crate_name, names @ ..] = arguments else {
+        return Err("caller projection needs one checked library and its exact native selection and receipt".into());
     };
     let manifest = LibraryManifest::read_from_path(Path::new(path))?;
-    let public = crate::library_exports::public_names(&manifest);
-    let graph = &manifest.contract_metadata.identity_graph;
+    let surface = CallerSurface::new(&manifest);
     let mut source_map = BTreeMap::new();
     for name in names {
-        if !public.contains(name.as_str()) {
-            return Err(format!(
-                "Loaf `{}` has no representable public caller item `{name}`",
-                manifest.name
-            )
-            .into());
-        }
-        let canonical = graph
-            .entry_for_public_name(name)
-            .and_then(|entry| entry.canonical.as_ref())
-            .filter(|_| graph.canonical_for_public_name(name).is_some())
-            .ok_or_else(|| format!("Loaf `{}` has no unique checked caller item `{name}`", manifest.name))?;
+        let canonical = surface
+            .select(name)
+            .map_err(|reason| format!("Loaf `{}` cannot project `{name}`: {reason}", manifest.name))?;
         source_map.insert(name, canonical);
     }
-    let source = carrier_source(names);
+    let native: NativeInputs = serde_json::from_slice(&fs::read(selection)?)?;
+    let signatures = carrier_signatures(&surface, names, crate_name, &native)?;
+    let authorities = provider_authorities(&surface, &source_map, &native)?;
+    let source = carrier_source(&surface, &source_map, &signatures, &authorities, receipt)?;
     println!(
         "{}",
         json!({
@@ -58,6 +104,8 @@ pub(crate) fn exports(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
             "compiler": manifest.incan_version,
             "manifest_format": manifest.manifest_format,
             "source_map": source_map,
+            "exports": export_metadata(&surface, names, &authorities)?,
+            "types": nominal_metadata(&surface, names)?,
             "source": source,
             "callee_extern": CALLEE_CRATE,
         })
@@ -65,16 +113,743 @@ pub(crate) fn exports(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-/// Generate the Rust carrier for the selected checked names. Legacy native references keep the original exports
-/// under their root spelling when one Rust unit uses the ordinary and caller projections together.
-fn carrier_source(names: &[String]) -> String {
-    let mut source =
-        format!("pub use {CALLEE_CRATE}::*;\npub mod {CALLER_MODULE} {{\n    pub mod {INCAN_MODULE} {{\n",);
-    for name in names {
-        source.push_str(&format!("        pub use {CALLEE_CRATE}::r#{name};\n"));
+/// Inspect only the selected functions. Nominal reexports need no probe, since the carrier preserves their identity.
+fn carrier_signatures(
+    surface: &CallerSurface<'_>,
+    names: &[String],
+    crate_name: &str,
+    inputs: &NativeInputs,
+) -> Result<BTreeMap<String, RustFunctionSig>, Box<dyn std::error::Error>> {
+    let functions = names.iter().filter(|name| surface.function(name).is_some());
+    let paths = functions
+        .clone()
+        .map(|name| format!("{crate_name}::{name}"))
+        .collect::<BTreeSet<_>>();
+    if paths.is_empty() {
+        return Ok(BTreeMap::new());
     }
-    source.push_str("    }\n}\n");
-    source
+    let mut native = inputs.describe(paths)?;
+    let mut selected = BTreeMap::new();
+    for name in functions {
+        let path = format!("{crate_name}::{name}");
+        let Some(item) = native.items.remove(&path) else {
+            return Err(format!("the pinned compiler found no native implementation of caller export `{name}`").into());
+        };
+        let RustItemKind::Function(function) = item.kind else {
+            return Err(format!("caller export `{name}` does not select a native free function").into());
+        };
+        if function.is_unsafe || !function.type_params.is_empty() {
+            return Err(format!("caller export `{name}` must select a safe, concrete native function").into());
+        }
+        selected.insert(name.clone(), function);
+    }
+    Ok(selected)
+}
+
+/// Read the eligible boundary directly from checked declarations, before a Rust unit has selected any of them.
+pub(crate) fn eligibility(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [path] = arguments else {
+        return Err("caller eligibility needs one checked Incan library interface".into());
+    };
+    let manifest = LibraryManifest::read_from_path(Path::new(path))?;
+    let surface = CallerSurface::new(&manifest);
+    let names = manifest
+        .contract_metadata
+        .identity_graph
+        .exports
+        .iter()
+        .filter(|entry| entry.public_path.len() == 2)
+        .map(|entry| entry.public_name.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut eligible = BTreeMap::new();
+    let mut refused = BTreeMap::new();
+    for name in names {
+        match surface.select(name) {
+            Ok(anchor) => eligible.insert(name, json!(anchor)),
+            Err(reason) => refused.insert(name, json!(reason)),
+        };
+    }
+    println!(
+        "{}",
+        json!({"package": manifest.name, "version": manifest.version, "eligible": eligible, "ineligible": refused})
+    );
+    Ok(())
+}
+
+/// One checked public API with its ordinary Rust facade. Selection and discovery use the same eligibility rules.
+struct CallerSurface<'a> {
+    manifest: &'a LibraryManifest,
+    native_names: BTreeSet<&'a str>,
+}
+
+impl<'a> CallerSurface<'a> {
+    /// Index the names made available by native publication without inferring Rust identity from authored aliases.
+    fn new(manifest: &'a LibraryManifest) -> Self {
+        Self {
+            manifest,
+            native_names: crate::library_exports::public_names(manifest),
+        }
+    }
+
+    /// Check the signature before asking rustc to materialize the projection and return its public source anchor.
+    fn select(&self, name: &str) -> Result<&'a CanonicalIdentityExport, String> {
+        let graph = &self.manifest.contract_metadata.identity_graph;
+        let canonical = graph
+            .entry_for_public_name(name)
+            .and_then(|entry| entry.canonical.as_ref())
+            .filter(|_| graph.canonical_for_public_name(name).is_some())
+            .ok_or_else(|| "no unique checked public Incan export has that name".to_owned())?;
+        if let Some(function) = self.function(name) {
+            if !function.type_params.is_empty() {
+                return Err("generic Incan functions require a concrete Rust-representable export".into());
+            }
+            for parameter in &function.params {
+                self.rust_type(&parameter.ty)
+                    .map_err(|reason| format!("parameter `{}`: {reason}", parameter.name))?;
+            }
+            self.rust_type(&function.return_type)
+                .map_err(|reason| format!("return type: {reason}"))?;
+        } else {
+            self.nominal_type(name)?;
+        }
+        if !self.native_names.contains(name) {
+            return Err("the checked Incan export has no native Rust item".into());
+        }
+        Ok(canonical)
+    }
+
+    /// Give aliases the signature selected by Incan checking, never a signature reconstructed from Rust source.
+    fn function(&self, name: &str) -> Option<&'a FunctionExport> {
+        let exports = &self.manifest.exports;
+        exports.functions.iter().find(|item| item.name == name).or_else(|| {
+            exports
+                .aliases
+                .iter()
+                .find(|item| item.name == name)
+                .and_then(|item| item.projected_function.as_ref())
+        })
+    }
+
+    /// Match a checked provider policy by its declaration identity, which remains the same through a public alias.
+    fn operation(&self, anchor: &CanonicalIdentityExport) -> Option<&'a ProviderOperationMetadata> {
+        let identity = anchor.hydrate()?;
+        self.manifest
+            .contract_metadata
+            .provider
+            .operation_descriptors
+            .iter()
+            .find(|operation| operation.operation == identity)
+    }
+
+    /// Keep a nominal type's native identity. A native alias is admitted only through its checked backing type.
+    fn nominal_type(&self, name: &str) -> Result<String, String> {
+        let exports = &self.manifest.exports;
+        if let Some(item) = exports
+            .newtypes
+            .iter()
+            .find(|item| item.name == name && item.is_rusttype)
+        {
+            return self.rust_type(&item.underlying);
+        }
+        let known = exports.models.iter().any(|item| item.name == name)
+            || exports.classes.iter().any(|item| item.name == name)
+            || exports.enums.iter().any(|item| item.name == name)
+            || exports.newtypes.iter().any(|item| item.name == name)
+            || exports
+                .aliases
+                .iter()
+                .any(|item| item.name == name && matches!(item.projected_type, Some(TypeRef::Named { .. })));
+        if !known || !self.native_names.contains(name) {
+            return Err(format!("`{name}` has no checked public native type in this Loaf"));
+        }
+        Ok(format!("::{CALLEE_CRATE}::r#{name}"))
+    }
+
+    /// Spell only native-identical checked types. Unknown, captured, or unsupported forms fail during facet selection.
+    fn rust_type(&self, ty: &TypeRef) -> Result<String, String> {
+        match ty {
+            TypeRef::Named { name, origin: None } => {
+                if let Some(primitive) = primitive(name) {
+                    return Ok(primitive.into());
+                }
+                self.nominal_type(name)
+            }
+            TypeRef::Applied {
+                name,
+                args,
+                origin: None,
+            } => self.collection(name, args),
+            TypeRef::Tuple { elements } => self.tuple(elements),
+            TypeRef::Ref { inner } => self.borrowed(inner, false),
+            TypeRef::Ownership { mode, inner } => {
+                use incan_lang::lang::types::ownership::OwnershipMode;
+                match mode {
+                    OwnershipMode::Owned => self.rust_type(inner),
+                    OwnershipMode::Borrowed => self.borrowed(inner, false),
+                    OwnershipMode::BorrowedMut | OwnershipMode::Reference => self.borrowed(inner, true),
+                }
+            }
+            TypeRef::RustPath { path } => host_rust_type(path),
+            TypeRef::Function { .. } => Err("Incan callable values have no public Rust boundary representation".into()),
+            TypeRef::TypeParam { name } => Err(format!("type parameter `{name}` needs a concrete specialization")),
+            TypeRef::Named {
+                origin: Some(origin), ..
+            } => foreign_nominal(origin),
+            TypeRef::Applied {
+                origin: Some(origin),
+                args,
+                ..
+            } => Ok(format!("{}<{}>", foreign_nominal(origin)?, self.types(args)?)),
+            _ => Err("this checked type has no public Rust boundary representation".into()),
+        }
+    }
+
+    /// Keep Rust's native containers and validate every nested argument with the same boundary rules.
+    fn collection(&self, name: &str, arguments: &[TypeRef]) -> Result<String, String> {
+        let head = match builtin_type_name(name) {
+            Some(BuiltinTypeName::Collection(CollectionTypeId::List)) => "::std::vec::Vec",
+            Some(BuiltinTypeName::Collection(CollectionTypeId::Dict)) => "::std::collections::HashMap",
+            Some(BuiltinTypeName::Collection(CollectionTypeId::Set)) => "::std::collections::HashSet",
+            Some(BuiltinTypeName::Collection(CollectionTypeId::Option)) => "::core::option::Option",
+            Some(BuiltinTypeName::Collection(CollectionTypeId::Result)) => "::core::result::Result",
+            Some(BuiltinTypeName::Collection(CollectionTypeId::Tuple)) => return self.tuple(arguments),
+            _ if matches!(
+                name,
+                OWNED_CALLABLE_STORAGE | BORROWING_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE
+            ) =>
+            {
+                return Err("Incan callable values have no public Rust boundary representation".into());
+            }
+            _ => {
+                return Err(format!(
+                    "applied type `{name}` has no public Rust boundary representation"
+                ));
+            }
+        };
+        let arguments = self.types(arguments)?;
+        Ok(format!("{head}<{arguments}>"))
+    }
+
+    /// Use a comma even for single-element tuples to retain the native tuple identity.
+    fn tuple(&self, elements: &[TypeRef]) -> Result<String, String> {
+        if elements.is_empty() {
+            return Ok("()".into());
+        }
+        Ok(format!("({},)", self.types(elements)?))
+    }
+
+    /// Borrow the native carrier that checked Incan accepts without allocating a temporary owner.
+    fn borrowed(&self, inner: &TypeRef, mutable: bool) -> Result<String, String> {
+        if let TypeRef::MutParam { inner } = inner {
+            return self.borrowed(inner, true);
+        }
+        let referent = self.rust_type(inner)?;
+        let reference = if mutable { "&mut " } else { "&" };
+        Ok(format!("{reference}{referent}"))
+    }
+
+    /// Render each element through the same refusal boundary as a top-level parameter.
+    fn types(&self, elements: &[TypeRef]) -> Result<String, String> {
+        Ok(elements
+            .iter()
+            .map(|item| self.rust_type(item))
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", "))
+    }
+}
+
+/// Spell the origin-selected native item, with Rust's exact identity checked again when it loads the caller closure.
+fn foreign_nominal(origin: &NominalTypeOriginExport) -> Result<String, String> {
+    let canonical = origin
+        .canonical
+        .hydrate()
+        .ok_or("foreign type has no checked native identity")?;
+    if let incan_semantics_core::SymbolOrigin::RustCrate(path) = &canonical.origin {
+        return host_rust_type(&path.join("::"));
+    }
+    loaf_item_path(&canonical)
+        .map(|path| format!("::{path}"))
+        .ok_or_else(|| {
+            format!(
+                "foreign type `{}` has no proven Rust-visible identity",
+                canonical.declaration_name
+            )
+        })
+}
+
+/// One exported provider operation's ambient authority check and the parameters that supply its checked scope.
+pub(crate) struct ProviderAuthority {
+    pub(crate) capability: String,
+    request: String,
+    scope: Vec<(String, usize, bool)>,
+}
+
+impl ProviderAuthority {
+    /// Encode the checked operation and its scope through the ordinary compiler authority request format.
+    pub(crate) fn new(
+        operation: &ProviderOperationMetadata,
+        scope: Vec<(String, usize, bool)>,
+    ) -> Result<Self, serde_json::Error> {
+        let capability = capability_policy_path(&operation.required_capability);
+        let request = serde_json::to_string(&AuthorityRequest {
+            capability: operation.required_capability.clone(),
+            operation: operation.operation.clone(),
+            request_span: operation.operation.declaration_span,
+            requested_scope: Vec::new(),
+            suggested_grant: capability.clone(),
+        })?;
+        Ok(Self {
+            capability,
+            request,
+            scope,
+        })
+    }
+
+    /// Check the admitted capability before running the native provider, using the evaluated Rust parameters.
+    pub(crate) fn guard(&self, site: &str) -> String {
+        let scope = self
+            .scope
+            .iter()
+            .map(|(name, index, scalar)| {
+                let value = if *scalar {
+                    format!("&arg{index}.to_string()")
+                } else {
+                    format!("&arg{index}")
+                };
+                format!("{name:?}, {value}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "::{SUPPORT_CRATE}::errors::caller::require_capability({site}, {:?}, &[{scope}])?; ",
+            self.request,
+        )
+    }
+}
+
+/// Read capability declarations only for a bake whose selected exports require them.
+fn provider_authorities(
+    surface: &CallerSurface<'_>,
+    sources: &BTreeMap<&String, &CanonicalIdentityExport>,
+    inputs: &NativeInputs,
+) -> Result<BTreeMap<String, ProviderAuthority>, Box<dyn std::error::Error>> {
+    let selected = sources
+        .iter()
+        .filter_map(|(name, anchor)| surface.operation(anchor).map(|operation| (*name, operation)))
+        .collect::<Vec<_>>();
+    if selected.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut authorities = BTreeMap::new();
+    let mut definitions = surface
+        .manifest
+        .contract_metadata
+        .provider
+        .capability_declarations
+        .clone();
+    for path in &inputs.manifests {
+        let manifest = LibraryManifest::read_from_path(path)?;
+        definitions.extend(manifest.contract_metadata.provider.capability_declarations);
+    }
+    for (name, operation) in selected {
+        let definition = definitions
+            .iter()
+            .find(|definition| definition.identity == operation.required_capability)
+            .ok_or_else(|| format!("caller export `{name}` has no admitted declaration of its host capability"))?;
+        let function = surface
+            .function(name)
+            .ok_or("checked provider export has no callable signature")?;
+        let scope = provider_scope(surface, function, definition)?;
+        authorities.insert(name.clone(), ProviderAuthority::new(operation, scope)?);
+    }
+    Ok(authorities)
+}
+
+/// Use the checked scope's parameter names and the same text and scalar carriers as native provider lowering.
+fn provider_scope(
+    surface: &CallerSurface<'_>,
+    function: &FunctionExport,
+    definition: &CapabilityGrantDeclaration,
+) -> Result<Vec<(String, usize, bool)>, String> {
+    let mut scope = Vec::new();
+    for (index, parameter) in function.params.iter().enumerate() {
+        if !definition.scope.contains_key(&parameter.name) {
+            continue;
+        }
+        let ty = surface.rust_type(&parameter.ty)?;
+        let scalar = scalar_scope(&ty)
+            .ok_or_else(|| format!("parameter `{}` cannot supply a host scope value", parameter.name))?;
+        scope.push((parameter.name.clone(), index, scalar));
+    }
+    Ok(scope)
+}
+
+/// Distinguish borrowed text from the scalar carriers that must be formatted for an authority scope.
+pub(crate) fn scalar_scope(ty: &str) -> Option<bool> {
+    match ty.trim_start_matches('&').trim_start_matches("::") {
+        "std::string::String" | "alloc::string::String" | "String" | "str" => Some(false),
+        "bool" | "i64" => Some(true),
+        _ => None,
+    }
+}
+
+/// Reuse checked builtin spellings while keeping the exact native widths and allocation carriers.
+pub(crate) fn primitive(name: &str) -> Option<&'static str> {
+    match builtin_type_name(name) {
+        Some(BuiltinTypeName::Numeric(id)) => Some(numerics::as_str(id)),
+        Some(BuiltinTypeName::StringLike(StringLikeId::Str)) => Some("::std::string::String"),
+        Some(BuiltinTypeName::StringLike(StringLikeId::Bytes)) => Some("::std::vec::Vec<u8>"),
+        _ if name == incan_lang::lang::conventions::UNIT_TYPE_NAME => Some("()"),
+        _ => None,
+    }
+}
+
+/// Sysroot types have one identity in the pinned host compiler. External Rust crates require an admitted adapter.
+fn host_rust_type(path: &str) -> Result<String, String> {
+    let path = path.trim_start_matches("::");
+    let mut parts = path.split("::");
+    let root = parts.next();
+    if matches!(root, Some("std" | "core" | "alloc")) && parts.clone().next().is_some() && parts.all(is_name) {
+        Ok(format!("::{path}"))
+    } else {
+        Err(format!(
+            "Rust type `{path}` requires an explicit adapter with a proven host crate identity"
+        ))
+    }
+}
+
+/// Generate one carrier for the checked callee. A nominal export remains the callee's original Rust type.
+fn carrier_source(
+    surface: &CallerSurface<'_>,
+    names: &BTreeMap<&String, &CanonicalIdentityExport>,
+    signatures: &BTreeMap<String, RustFunctionSig>,
+    authorities: &BTreeMap<String, ProviderAuthority>,
+    receipt: &str,
+) -> Result<String, String> {
+    let mut source = format!(
+        "extern crate alloc;\npub use {CALLEE_CRATE}::*;\npub mod {CALLER_MODULE} {{\n    pub mod {INCAN_MODULE} {{\n",
+    );
+    for (name, anchor) in names {
+        if let Some(function) = surface.function(name) {
+            let native = signatures
+                .get(name.as_str())
+                .ok_or_else(|| format!("no admitted native signature for caller export `{name}`"))?;
+            source.push_str(&function_source(
+                surface,
+                name,
+                anchor,
+                function,
+                native,
+                authorities.get(name.as_str()),
+                receipt,
+            )?);
+        } else {
+            source.push_str(&format!("        pub use {CALLEE_CRATE}::r#{name};\n"));
+        }
+    }
+    source.push_str(&format!(
+        "    }}\n    pub use ::{SUPPORT_CRATE}::errors::caller::{{CallerError, CallerErrorKind, CallerSite, VERSION as SUPPORT_VERSION}};\n\
+        const _: () = assert!(SUPPORT_VERSION.as_bytes().len() == 1 && SUPPORT_VERSION.as_bytes()[0] == b'1');\n\
+        pub const RECEIPT_ID: &str = {receipt:?};\n\
+        pub const METADATA: &str = include_str!(\"caller.json\");\n}}\n"
+    ));
+    Ok(source)
+}
+
+/// Compose native parameters and the declared domain result with the shared boundary result.
+fn function_source(
+    surface: &CallerSurface<'_>,
+    name: &str,
+    anchor: &CanonicalIdentityExport,
+    function: &FunctionExport,
+    native: &RustFunctionSig,
+    authority: Option<&ProviderAuthority>,
+    receipt: &str,
+) -> Result<String, String> {
+    let mut parameters = Vec::new();
+    let mut arguments = Vec::new();
+    if function.params.len() != native.params.len() {
+        return Err(format!("caller export `{name}` has a different native parameter count"));
+    }
+    let mut result = surface.rust_type(&function.return_type)?;
+    let owner = if result.contains('&') {
+        retained_result_owner(function)
+    } else {
+        None
+    };
+    for (index, (parameter, actual)) in function.params.iter().zip(&native.params).enumerate() {
+        let binding = format!("arg{index}");
+        let mut ty = surface.rust_type(&parameter.ty)?;
+        let borrow = if parameter.is_mut && !ty.starts_with('&') {
+            "&mut "
+        } else {
+            ""
+        };
+        let (call_access, binding_access) = match native_reference(&actual.type_display) {
+            Some(true) if borrow.is_empty() && !ty.starts_with('&') => ("&mut ", "mut "),
+            Some(false) if borrow.is_empty() && !ty.starts_with('&') => ("&", ""),
+            _ => ("", ""),
+        };
+        if owner == Some(index) && ty.starts_with('&') {
+            ty = ty.replace('&', "&'caller ");
+        }
+        parameters.push(format!("{binding_access}{binding}: {borrow}{ty}"));
+        arguments.push(format!("{call_access}{binding}"));
+    }
+    let lifetime = if owner.is_some() {
+        result = result.replace('&', "&'caller ");
+        "<'caller>"
+    } else {
+        ""
+    };
+    let package = &surface.manifest.name;
+    let public_path = format!("{package}::{CALLER_MODULE}::{INCAN_MODULE}::{name}");
+    let site = caller_site(package, name, &public_path, anchor, receipt);
+    let call = format!("::{CALLEE_CRATE}::r#{name}({})", arguments.join(", "));
+    let check = authority.map_or_else(String::new, |authority| authority.guard(&site));
+    let (mode, body) = boundary_call(&site, &call, function.is_async);
+    Ok(format!(
+        "pub {mode}fn r#{name}{lifetime}({}) -> ::core::result::Result<{result}, super::CallerError> {{ {check}{body} }}\n",
+        parameters.join(", "),
+    ))
+}
+
+/// Render the public export's provenance using the caller support's own diagnostic type.
+pub(crate) fn caller_site(
+    package: &str,
+    name: &str,
+    path: &str,
+    anchor: &CanonicalIdentityExport,
+    receipt: &str,
+) -> String {
+    let function = &anchor.declaration_name;
+    let module = match &anchor.origin {
+        CanonicalIdentityOriginExport::Package { module_path, .. } => module_path.join("."),
+        CanonicalIdentityOriginExport::RustCrate { path } => path.join("::"),
+        _ => String::new(),
+    };
+    let span = format!(
+        "{module}:{}..{}",
+        anchor.declaration_span.start, anchor.declaration_span.end
+    );
+    format!(
+        "::{SUPPORT_CRATE}::errors::caller::CallerSite {{ package: {package:?}, export: {name:?}, path: {path:?}, function: {function:?}, source: {span:?}, receipt: {receipt:?} }}"
+    )
+}
+
+/// Route the authored call through the same shared error policy at local and installed boundaries.
+pub(crate) fn boundary_call(site: &str, call: &str, asynchronous: bool) -> (&'static str, String) {
+    if asynchronous {
+        (
+            "async ",
+            format!("::{SUPPORT_CRATE}::errors::caller::call_async({site}, async move {{ {call}.await }}).await"),
+        )
+    } else {
+        (
+            "",
+            format!("::{SUPPORT_CRATE}::errors::caller::call({site}, || {call})"),
+        )
+    }
+}
+
+/// Tie a borrowed Rust result to the exact source parameter checked by Incan under its explicit ownership contract.
+fn retained_result_owner(function: &FunctionExport) -> Option<usize> {
+    let Some(OwnershipExport::Checked(contract)) = &function.ownership else {
+        return None;
+    };
+    match contract.result_source.as_ref()?.slot {
+        SourceSlot::Parameter(slot) => Some(slot),
+        SourceSlot::Receiver => None,
+    }
+}
+
+/// Distinguish shared and exclusive native header loans without using rendered names to recover type identity.
+fn native_reference(display: &str) -> Option<bool> {
+    let referent = display.strip_prefix('&')?.trim_start();
+    let referent = if referent.starts_with('\'') {
+        referent.split_once(' ')?.1.trim_start()
+    } else {
+        referent
+    };
+    Some(referent.starts_with("mut "))
+}
+
+/// Describe call shape and exact native slot types alongside the checked source-map entries.
+fn export_metadata(
+    surface: &CallerSurface<'_>,
+    names: &[String],
+    authorities: &BTreeMap<String, ProviderAuthority>,
+) -> Result<serde_json::Value, String> {
+    let mut exports = BTreeMap::new();
+    for name in names {
+        let Some(function) = surface.function(name) else {
+            exports.insert(name, json!({"kind": "type"}));
+            continue;
+        };
+        let mut parameters = Vec::new();
+        let mut borrowed = false;
+        for parameter in &function.params {
+            let ty = surface.rust_type(&parameter.ty)?;
+            borrowed |= ty.starts_with('&') || parameter.is_mut;
+            parameters.push(json!({"name": parameter.name, "type": public_type(&ty, &parameter.ty)?}));
+        }
+        let result = surface.rust_type(&function.return_type)?;
+        borrowed |= result.starts_with('&');
+        exports.insert(
+            name,
+            json!({
+                "kind": "function",
+                "mode": if function.is_async { "async" } else { "synchronous" },
+                "runtime": if function.is_async { "host" } else { "none" },
+                "ownership": if borrowed { "borrowed" } else { "owned" },
+                "host_capability": authorities.get(name).map(|authority| &authority.capability),
+                "parameters": parameters,
+                "return": public_type(&result, &function.return_type)?,
+            }),
+        );
+    }
+    Ok(json!(exports))
+}
+
+/// Record the public shape of the types named in selected signatures without hashing source positions or bodies.
+fn nominal_metadata(surface: &CallerSurface<'_>, names: &[String]) -> Result<serde_json::Value, String> {
+    let mut shapes = BTreeMap::new();
+    for name in names {
+        if let Some(function) = surface.function(name) {
+            for parameter in &function.params {
+                collect_nominals(surface, &parameter.ty, &mut shapes)?;
+            }
+            collect_nominals(surface, &function.return_type, &mut shapes)?;
+        } else {
+            collect_nominal(surface, name, &mut shapes)?;
+        }
+    }
+    Ok(json!(shapes))
+}
+
+/// Visit local named types in a compound signature. Foreign types retain their own published ABI identity.
+fn collect_nominals(
+    surface: &CallerSurface<'_>,
+    ty: &TypeRef,
+    shapes: &mut BTreeMap<String, serde_json::Value>,
+) -> Result<(), String> {
+    match ty {
+        TypeRef::Named { name, origin: None } => collect_nominal(surface, name, shapes)?,
+        TypeRef::Applied { args, .. } | TypeRef::Tuple { elements: args } => {
+            for argument in args {
+                collect_nominals(surface, argument, shapes)?;
+            }
+        }
+        TypeRef::Ref { inner } | TypeRef::MutParam { inner } | TypeRef::Ownership { inner, .. } => {
+            collect_nominals(surface, inner, shapes)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Project the Rust-visible layout of one local type, including field and variant names that callers can use.
+fn collect_nominal(
+    surface: &CallerSurface<'_>,
+    name: &str,
+    shapes: &mut BTreeMap<String, serde_json::Value>,
+) -> Result<(), String> {
+    if shapes.contains_key(name) {
+        return Ok(());
+    }
+    let exports = &surface.manifest.exports;
+    let model = exports.models.iter().find(|item| item.name == name);
+    let class = exports.classes.iter().find(|item| item.name == name);
+    let record = model
+        .map(|item| (&item.fields, &item.derives))
+        .or_else(|| class.map(|item| (&item.fields, &item.derives)));
+    if let Some((fields, derives)) = record {
+        let public = fields
+            .iter()
+            .filter(|field| field.visibility == MemberVisibilityExport::Public);
+        let slots = public
+            .clone()
+            .map(|field| {
+                Ok(json!({"name": field.name, "type": public_type(&surface.rust_type(&field.ty)?, &field.ty)?}))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        shapes.insert(
+            name.to_owned(),
+            json!({"fields": slots, "derives": derives, "constructible": slots.len() == fields.len()}),
+        );
+        for field in public {
+            collect_nominals(surface, &field.ty, shapes)?;
+        }
+    } else if let Some(item) = exports.enums.iter().find(|item| item.name == name) {
+        let variants = item
+            .variants
+            .iter()
+            .map(|variant| {
+                let slots = variant
+                    .fields
+                    .iter()
+                    .map(|ty| public_type(&surface.rust_type(ty)?, ty))
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(json!({"name": variant.name, "value": variant.value, "fields": slots}))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        shapes.insert(
+            name.to_owned(),
+            json!({"variants": variants, "derives": item.derives, "carrier": item.value_type}),
+        );
+        for variant in &item.variants {
+            for ty in &variant.fields {
+                collect_nominals(surface, ty, shapes)?;
+            }
+        }
+    } else if let Some(item) = exports.newtypes.iter().find(|item| item.name == name) {
+        let carrier = public_type(&surface.rust_type(&item.underlying)?, &item.underlying)?;
+        let validated = !item.constraints.is_empty() || item.checked_constructor.is_some();
+        shapes.insert(
+            name.to_owned(),
+            json!({"carrier": carrier, "derives": item.derives, "validated": validated}),
+        );
+        collect_nominals(surface, &item.underlying, shapes)?;
+    }
+    Ok(())
+}
+
+/// Name foreign types by their checked public declarations. Native linkage and generated symbols are private.
+fn public_type(native: &str, ty: &TypeRef) -> Result<String, String> {
+    let mut display = native.replace(&format!("::{CALLEE_CRATE}::r#"), "caller::incan::");
+    public_type_origins(ty, &mut display)?;
+    Ok(display)
+}
+
+/// Keep every nested foreign argument under its declaring package and public name, including native aliases.
+fn public_type_origins(ty: &TypeRef, display: &mut String) -> Result<(), String> {
+    if let TypeRef::Named {
+        origin: Some(origin), ..
+    }
+    | TypeRef::Applied {
+        origin: Some(origin), ..
+    } = ty
+        && let CanonicalIdentityOriginExport::Package { library, module_path } = &origin.canonical.origin
+    {
+        let name = std::iter::once(library.as_str())
+            .chain(module_path.iter().map(String::as_str))
+            .chain(std::iter::once(origin.canonical.declaration_name.as_str()))
+            .collect::<Vec<_>>()
+            .join("::");
+        *display = display.replace(&foreign_nominal(origin)?, &name);
+    }
+    match ty {
+        TypeRef::Applied { args, .. } | TypeRef::Tuple { elements: args } => {
+            for argument in args {
+                public_type_origins(argument, display)?;
+            }
+        }
+        TypeRef::Ref { inner } | TypeRef::MutParam { inner } | TypeRef::Ownership { inner, .. } => {
+            public_type_origins(inner, display)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Select direct paths and nested use trees under the reserved caller module.
@@ -87,6 +862,7 @@ fn collect_references(source: &str, file: &str, references: &mut BTreeMap<String
             match token.kind {
                 TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => None,
                 TokenKind::Literal { .. } => Some(""),
+                TokenKind::RawIdent => Some(text.trim_start_matches("r#")),
                 _ => Some(text),
             }
         })
@@ -94,6 +870,9 @@ fn collect_references(source: &str, file: &str, references: &mut BTreeMap<String
     for (index, token) in tokens.iter().copied().enumerate() {
         if token == "use" {
             visit_use_tree(&mut &tokens[index + 1..], &mut Vec::new(), file, references);
+        }
+        if let Some([INCAN_MODULE, ":", ":", STDLIB_ROOT, ..]) = tokens.get(index..) {
+            remember(&[INCAN_MODULE, STDLIB_ROOT], file, references);
         }
         let Some(
             [
@@ -125,6 +904,11 @@ fn visit_use_tree<'a>(
     references: &mut BTreeMap<String, BTreeMap<String, String>>,
 ) {
     let prefix = path.len();
+    if prefix == 0
+        && let [":", ":", remaining @ ..] = *tokens
+    {
+        *tokens = remaining;
+    }
     while let [name, ":", ":", remaining @ ..] = *tokens {
         if !is_name(name) {
             break;
@@ -162,6 +946,14 @@ fn visit_use_tree<'a>(
 
 /// Admit the Rust library spelling and one caller item. A glob is recorded so Oven can diagnose the missing item names.
 fn remember(path: &[&str], file: &str, references: &mut BTreeMap<String, BTreeMap<String, String>>) {
+    if let [INCAN_MODULE, STDLIB_ROOT, ..] = path {
+        references
+            .entry(INCAN_MODULE.into())
+            .or_default()
+            .entry(STDLIB_ROOT.into())
+            .or_insert_with(|| file.to_owned());
+        return;
+    }
     let [library, CALLER_MODULE, INCAN_MODULE, item, ..] = path else {
         return;
     };
