@@ -556,10 +556,10 @@ pub fn decode_callable_inventory(encoded: &[u8]) -> Result<NamespaceAtom, String
 #[cfg(test)]
 mod executable_depth_tests {
     use super::{
-        EXECUTABLE_DEPTH, NamespaceAtom, NamespaceField, PreparedWireReader, checked_projection_fields,
-        codec_allowance, crumb_message, decode_admitted, decode_admitted_executable, decode_checked_projection,
-        decode_checked_projection_view, encode_checked_projection, encode_prepared_checked_projection,
-        graph_read_budget_at_depth, logical, selector_number, write_wire,
+        EXECUTABLE_DEPTH, NAMESPACE_WIRE, NamespaceAtom, NamespaceField, PreparedNamespaceReader, PreparedWireReader,
+        checked_projection_fields, codec_allowance, crumb_message, decode_admitted, decode_admitted_executable,
+        decode_checked_projection, decode_checked_projection_view, encode_checked_projection,
+        encode_prepared_checked_projection, graph_read_budget_at_depth, logical, selector_number, write_wire,
     };
     use crate::crumb_rows::{ModelField, model_description};
     use internal_models_bindings::{complete_view, create_budget, mapped_bytes};
@@ -567,6 +567,17 @@ mod executable_depth_tests {
     const ROOT: &[u8] = b"nestd_\0";
     const CHILDREN: &[u8] = b"child_";
     const LABEL: &[u8] = b"label_";
+
+    /// Independent namespace readers reuse the writer's encoded dictionary allocation.
+    #[test]
+    fn checked_namespace_readers_share_the_writers_dictionary() -> Result<(), String> {
+        let first = PreparedNamespaceReader::create()?;
+        let second = PreparedNamespaceReader::create()?;
+        let writer = NAMESPACE_WIRE.as_ref().map_err(Clone::clone)?;
+        assert!(first.reader.shares_dictionary_with(writer));
+        assert!(second.reader.shares_dictionary_with(writer));
+        Ok(())
+    }
 
     /// Build a finite chain in a recursive model, mirroring the named scopes in deeply nested Body IR.
     fn nested_value(depth: usize) -> Result<NamespaceAtom, String> {

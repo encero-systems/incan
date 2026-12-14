@@ -178,6 +178,14 @@ impl PreparedWireReader {
     }
 }
 
+#[cfg(test)]
+impl PreparedWireReader {
+    /// Compare the backing dictionary of two readers, independently of their encoded equality.
+    pub(crate) fn shares_dictionary_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.dictionary, &other.dictionary)
+    }
+}
+
 /// Read and build one admitted field of the root row under the caller's remaining allowance.
 pub fn wire_field(row: &RowAdmission, selector: &[u8], budget: &mut Budget) -> Result<Value, String> {
     let (remaining_bytes, remaining_elements) = codec_allowance(budget);
