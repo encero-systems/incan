@@ -17,6 +17,7 @@ thread_local! {
 pub(crate) fn recover() {
     COMPILATION.clear_poison();
     FAILURE.clear_poison();
+    crate::native_macro_reach::recover();
     if let Ok(mut failure) = FAILURE.lock() {
         *failure = None;
     }

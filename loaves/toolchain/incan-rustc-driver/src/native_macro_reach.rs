@@ -1,6 +1,7 @@
 //! Read the pinned compiler's crate metadata without registering a crate or loading a macro library.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +39,12 @@ const MAX_SUMMARIES: usize = 1024;
 type Summaries = BTreeMap<(PathBuf, String), Arc<Metadata>>;
 static SUMMARIES: Mutex<Summaries> = Mutex::new(BTreeMap::new());
 
+/// Make the summaries usable again after a request failed. The map only ever holds complete entries, and no metadata
+/// read runs while it is locked.
+pub(crate) fn recover() {
+    SUMMARIES.clear_poison();
+}
+
 /// Decoder and candidate index for a pinned, host-native rustc session.
 struct MetadataReader {
     target: Target,
@@ -45,6 +52,8 @@ struct MetadataReader {
     version: &'static str,
     search: Vec<SearchPath>,
     sysroot: PathBuf,
+    /// The sysroot's physical directory: an installation names it through a link, its search paths may not.
+    physical_sysroot: PathBuf,
 }
 
 impl NativeMacroReach {
@@ -83,6 +92,7 @@ impl NativeMacroReach {
             version,
             search: crate::native_search::dependencies(externs, search),
             sysroot: sysroot.to_owned(),
+            physical_sysroot: sysroot.canonicalize().unwrap_or_else(|_| sysroot.to_owned()),
         };
         rustc_span::create_session_if_not_set_then(rustc_span::edition::Edition::Edition2024, |_| reader.walk(roots))
     }
@@ -98,7 +108,7 @@ impl MetadataReader {
         let mut pending = roots.into_iter().collect::<VecDeque<_>>();
         let mut resolved = BTreeSet::new();
         while let Some(artifact) = pending.pop_front() {
-            if artifact.starts_with(&self.sysroot) || !reach.artifacts.insert(artifact.clone()) {
+            if self.in_sysroot(&artifact) || !reach.artifacts.insert(artifact.clone()) {
                 continue;
             }
             let metadata = self.metadata(&artifact)?;
@@ -149,24 +159,36 @@ impl MetadataReader {
         Ok(selected)
     }
 
+    /// Whether an artifact is a pinned toolchain library, whichever spelling names it.
+    fn in_sysroot(&self, artifact: &Path) -> bool {
+        artifact.starts_with(&self.sysroot)
+            || artifact.starts_with(&self.physical_sysroot)
+            || artifact
+                .canonicalize()
+                .is_ok_and(|physical| physical.starts_with(&self.physical_sysroot))
+    }
+
     /// Validate a metadata summary against its file observation before returning or retaining it.
     fn metadata(&self, path: &Path) -> Result<Arc<Metadata>, String> {
         let identity = crate::native_search::file_identity(path)
             .ok_or_else(|| format!("cannot observe selected native input {}", path.display()))?;
         let key = (path.to_path_buf(), identity);
-        let mut summaries = SUMMARIES.lock().map_err(|error| error.to_string())?;
-        if let Some(summary) = summaries.get(&key) {
+        if let Some(summary) = SUMMARIES.lock().map_err(|error| error.to_string())?.get(&key) {
             return Ok(Arc::clone(summary));
         }
         let mut bytes = Vec::new();
-        rustc_metadata::locator::list_file_metadata(
-            &self.target,
-            path,
-            &*self.loader,
-            &mut bytes,
-            &["root".into()],
-            self.version,
-        )
+        // rustc's decoder panics on metadata it cannot read; that refuses this artifact, not the resident process.
+        catch_unwind(AssertUnwindSafe(|| {
+            rustc_metadata::locator::list_file_metadata(
+                &self.target,
+                path,
+                &*self.loader,
+                &mut bytes,
+                &["root".into()],
+                self.version,
+            )
+        }))
+        .map_err(|_| format!("rustc cannot read the crate metadata of {}", path.display()))?
         .map_err(|error| error.to_string())?;
         let body = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
         let summary = Arc::new(parse_metadata(body).map_err(|error| format!("{}: {error}", path.display()))?);
@@ -176,6 +198,7 @@ impl MetadataReader {
                 path.display()
             ));
         }
+        let mut summaries = SUMMARIES.lock().map_err(|error| error.to_string())?;
         if summaries.len() == MAX_SUMMARIES {
             summaries.clear();
         }
@@ -225,4 +248,41 @@ fn parse_dependency(line: &str) -> Result<Dependency, String> {
         hash: hash.to_owned(),
         macro_only: kind == "MacrosOnly",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Metadata, SUMMARIES};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    /// A request that panicked while holding the summaries leaves them usable for the next request once the resident
+    /// driver recovers from the failure, as it does after every failed request.
+    #[test]
+    fn a_failed_request_leaves_the_metadata_summaries_usable() {
+        let failed = std::thread::spawn(|| {
+            let _held = SUMMARIES.lock();
+            panic!("a request failed while reading crate metadata");
+        })
+        .join();
+        assert!(failed.is_err());
+        assert!(SUMMARIES.lock().is_err());
+        crate::adapter::recover();
+        let key = (PathBuf::from("libserved.rlib"), "identity".to_owned());
+        let summary = Arc::new(Metadata {
+            hash: "served".into(),
+            is_macro: false,
+            dependencies: Vec::new(),
+        });
+        SUMMARIES
+            .lock()
+            .expect("recovered summaries")
+            .insert(key.clone(), summary);
+        let served = SUMMARIES
+            .lock()
+            .expect("recovered summaries")
+            .get(&key)
+            .map(|value| value.hash.clone());
+        assert_eq!(served, Some("served".into()));
+    }
 }
