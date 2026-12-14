@@ -6,7 +6,7 @@ use crate::{
     CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, CompilerContributors, CompilerExportMember,
     GraphBodyFields, GraphBodyValue, GraphNamespaceValue, ManifestCacheValue, ManifestInventory, NamespaceAtom,
     NamespaceEntry, NamespaceField, NamespaceIdentity, NamespaceOrder, NamespacePublication, NamespaceReference,
-    PayloadAdmission, RecordKey, SettledCallContract, SettledCallRead,
+    RecordKey, SettledCallContract, SettledCallRead,
 };
 
 /// A complete key whose context keeps its reference default.
@@ -172,17 +172,9 @@ fn lookup_and_namespace_records_carry_every_reference_field() {
     assert!(matches!(atom, NamespaceAtom::Fields(_)) && reference.offset == 0);
 }
 
-/// Unit, manifest and contributor records carry every reference field.
+/// Manifest and contributor records carry every reference field.
 #[test]
-fn unit_manifest_and_contributor_records_carry_every_reference_field() {
-    let admission = PayloadAdmission {
-        identity: "i".into(),
-        payload: "p".into(),
-        observation: "o".into(),
-        provenance: vec![],
-        facts: String::new(),
-        refusal: String::new(),
-    };
+fn manifest_and_contributor_records_carry_every_reference_field() {
     let cache = ManifestCacheValue {
         digest: vec![],
         payload: vec![],
@@ -210,7 +202,7 @@ fn unit_manifest_and_contributor_records_carry_every_reference_field() {
         key: "k".into(),
         revision: "r".into(),
     };
-    assert!(admission.facts.is_empty() && cache.digest.is_empty() && inventory.abi_digest.is_none());
+    assert!(cache.digest.is_empty() && inventory.abi_digest.is_none());
     assert!(contributors.vocabulary.is_empty() && member.key == "k");
 }
 
@@ -260,12 +252,7 @@ fn every_reference_field_default_is_published() {
     assert!(CompilerContributors::__incan_default_operations().is_empty());
     assert_eq!(HirSourceSpan::__incan_default_expansion(), None);
     assert!(ModelField::__incan_default_canonical());
-    let texts = [
-        RecordKey::__incan_default_context(),
-        PayloadAdmission::__incan_default_facts(),
-        PayloadAdmission::__incan_default_refusal(),
-    ];
-    assert!(texts.iter().all(String::is_empty));
+    assert!(RecordKey::__incan_default_context().is_empty());
     assert_eq!(NamespaceOrder::__incan_default_evidence(), "compiled-check");
     assert!(NamespaceOrder::__incan_default_members().is_empty());
     assert!(NamespaceOrder::__incan_default_certificate().is_empty());
