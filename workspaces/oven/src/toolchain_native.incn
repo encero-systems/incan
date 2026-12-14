@@ -6,9 +6,7 @@ from std.fs import Path
 from std.json import JsonValue
 from std.environ import get_or
 from features import FeatureRequest
-from files import json_text, read_json, read
-from graph_bindings import read_graph_bindings
-from graph_incan import inspect_prepared, publish_prepared_graph
+from files import json_text, read_json
 from home import home, standard_artifact_dir, standard_packages
 from home_paths import native_support_directory
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, local_facet_session, unique
@@ -29,16 +27,11 @@ from toolchain import (
     rust_compiler,
     toolchain_file,
 )
-from unit import UnitDescription, dependency_source_roots, describe
+from unit import UnitDescription, describe
 from unit_rust import add_extern, add_rust_root, prepare_linked
 from compiler_rust_records import bind_request_rust_records
-from vocabulary import published_workers, stage_vocabulary
-from unit_reading import read_unit
-from unit_transport import read_unit_document
-from unit_freshness import published_artifact_files, record, record_standard_graph, unit_key
-from codegen import compiled_arguments
-from compiler_worker import macro_handoff_status
-from native_macro_handoff import retire_native_macro_worker
+from vocabulary import stage_vocabulary
+from standard_native_publication import publish_prepared
 from native_driver_facts import retain_release_driver_facts
 from error_text import json_result
 from toolchain_support_plan import support_facets, support_runtime
@@ -52,8 +45,6 @@ const PACKAGE_ARGUMENT: int = 2
 const PROFILE_ARGUMENT: int = 3
 # Where each operand sits on the command line `toolchain_native REPOSITORY MODE UNIT [DIRECTORY]`.
 const MODE_ARGUMENT: int = 2
-const UNIT_ARGUMENT: int = 3
-const DIRECTORY_ARGUMENT: int = 4
 # Where each operand sits on the command line
 # `toolchain_native --readmit --retain-driver-facts COMPILER_HOME DRIVER LINKER DESTINATION`.
 const RETAIN_OPTION_ARGUMENT: int = 2
@@ -87,7 +78,7 @@ def main() -> Result[None, str]:
             )
         return Ok(None)
     if len(arguments) >= 4 and arguments[MODE_ARGUMENT] in ["identify", "publish", "codegraph"]:
-        return publish_prepared(arguments)
+        return publish_prepared(arguments[MODE_ARGUMENT:])
     if len(arguments) != 2 and len(arguments) != 4:
         return Err("usage: toolchain_native REPOSITORY [PACKAGE PROFILE]")
     # 2. Both modes use the same selected source tree and native generation.
@@ -97,69 +88,6 @@ def main() -> Result[None, str]:
         package, profile = arguments[PACKAGE_ARGUMENT], arguments[PROFILE_ARGUMENT]
         return describe_standard(repository, package, profile, load_toolchain()?)
     return publish_support(repository)
-
-
-def publish_prepared(arguments: list[str]) -> Result[None, str]:
-    """
-    Identify a prepared native build before compilation, then publish its native or requested graph outputs under
-    that same identity.
-
-    1. Read the exact compiler unit and select its metadata-only emission mode when requested.
-    2. Retain its identity before compilation or refuse input changes after compilation.
-    3. Complete any native handoff and record its products, or publish a graph from the checked export.
-    """
-    # 1. The script supplies the same prepared inputs the compiler consumes, including checked source interfaces.
-    if (
-        (arguments[MODE_ARGUMENT] == "identify" and len(arguments) != 4)
-        or (arguments[MODE_ARGUMENT] in ["publish", "codegraph"] and len(arguments) != 5)
-    ):
-        return Err(
-            "usage: toolchain_native REPOSITORY identify UNIT | publish UNIT DIRECTORY | codegraph UNIT DIRECTORY",
-        )
-    path = Path(arguments[UNIT_ARGUMENT])
-    mut unit = read_unit(read_unit_document(path)?)?
-    if get_or("SELFBUILD_METADATA_ONLY", "") == "1":
-        unit.kind = "metadata-only"
-    unit.open_native_callables = get_or("SELFBUILD_OPEN_CALLABLES", "") == "1"
-    # 2. An input edit during compilation cannot be certified as the completed producer's identity.
-    toolchain = load_toolchain()?
-    key = unit_key(unit, toolchain)?
-    identity = Path(f"{path.0}.identity")
-    if arguments[MODE_ARGUMENT] == "identify":
-        publish(identity, key.digest)?
-        mut native = compiled_arguments(
-            unit.profile, key.codegen, unit.project_root, unit.kind in ["program", "test"],
-            dependency_source_roots(unit), toolchain.sysroot,
-        )?
-        if unit.open_native_callables:
-            native.append("--open-native-callables")
-        return publish(Path(f"{path.0}.arguments"), "\n".join(native))
-    if read(identity)? != key.digest:
-        return Err("prepared unit inputs changed while compiling")
-    # 3. Graph publication reuses the checked export producer and binds its independent proof to this native view.
-    directory = Path(arguments[DIRECTORY_ARGUMENT])
-    if arguments[MODE_ARGUMENT] == "codegraph":
-        graph_reads = read_graph_bindings()?
-        graph = inspect_prepared(unit, toolchain)?
-        if publish_prepared_graph(unit, toolchain, directory, graph)? is None:
-            return Err("native publication changed while exporting its graph")
-        return Ok(None)
-    packet = directory.joinpath(f"lib{native_crate_name(unit.package)}.rustc-handoff")
-    if packet.is_file():
-        compiled = macro_handoff_status(toolchain, packet)
-        retire_native_macro_worker()
-        match compiled?:
-            Some(0) => pass
-            Some(code) => return Err(f"prepared native compiler exited {code}")
-            None => return Err("a prepared native macro handoff has no selected reach")
-        if unit_key(unit, toolchain)?.digest != key.digest:
-            return Err("prepared unit inputs changed while compiling")
-    # Checking-only interfaces have no native library; their emission mode already distinguishes their identity.
-    outputs = [artifact for artifact in published_artifact_files(directory, unit.package)? if artifact.is_file()]
-    if len(outputs) == 0:
-        return Err("native compilation published no unit payloads")
-    record_standard_graph(directory, unit.package, key)?
-    return record(directory.joinpath(".oven-inputs.sha256"), key, outputs, published_workers(unit, directory)?)
 
 
 def publish_support(repository: Path) -> Result[None, str]:
