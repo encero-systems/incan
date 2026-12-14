@@ -98,6 +98,7 @@ from release_run import (
 )
 from build_toolchain_pin import PIN_FILE, read_pin
 from release_fixed_point import record_fixed_point_candidate, retained_fixed_point_candidate
+from bundle_sizes import RECORDS, report_bundle_sizes
 from release_pin import adopt_pinned_bundle, pinned_seed_source, require_pinned_source
 from release_receipts import (
     FIXED_POINT_PHASE,
@@ -181,6 +182,10 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
 
     # 1-5. A seed census overlaps the source tool builds; the last seed-home client retires before production continues.
     candidate, reference_log = prepare_and_build(run)?
+    # The bundle's size per component against the previous line: a component that grew is named, never refused.
+    _ = report_bundle_sizes(
+        run.paths.bundle.joinpath("toolchain.tar.zst"), run.target, run.root.joinpath(RECORDS), run.paths.output,
+    )?
 
     # 6. The installed verifier prepares and runs its tests with the selected Bakery. A packing invocation leaves it out.
     mut installation: Option[PreparedInstallation] = None
