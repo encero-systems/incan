@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use incan_frontend::library_manifest::{
     CanonicalIdentityExport, CanonicalIdentityOriginExport, FunctionExport, LibraryManifest, MemberVisibilityExport,
-    ModelExport, NominalTypeOriginExport, OwnershipExport, ProviderOperationMetadata, TypeRef,
+    NominalTypeOriginExport, OwnershipExport, ProviderOperationMetadata, TypeRef,
 };
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::ownership_metadata::SourceSlot;
@@ -21,6 +21,7 @@ use rustc_lexer::{FrontmatterAllowed, TokenKind};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::rust_caller_callback::Callback;
 use crate::rust_caller_result::CallResult;
 
 const CALLER_MODULE: &str = "caller";
@@ -106,7 +107,7 @@ pub(crate) fn exports(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
             "compiler": manifest.incan_version,
             "manifest_format": manifest.manifest_format,
             "source_map": source_map,
-            "exports": export_metadata(&surface, names, &authorities)?,
+            "exports": export_metadata(&surface, names, &authorities, &signatures)?,
             "types": nominal_metadata(&surface, names)?,
             "source": source,
             "callee_extern": CALLEE_CRATE,
@@ -140,8 +141,8 @@ fn carrier_signatures(
         let RustItemKind::Function(function) = item.kind else {
             return Err(format!("caller export `{name}` does not select a native free function").into());
         };
-        if function.is_unsafe || !function.type_params.is_empty() {
-            return Err(format!("caller export `{name}` must select a safe, concrete native function").into());
+        if function.is_unsafe {
+            return Err(format!("caller export `{name}` must select a safe native function").into());
         }
         selected.insert(name.clone(), function);
     }
@@ -203,9 +204,21 @@ impl<'a> CallerSurface<'a> {
             .ok_or_else(|| "no unique checked public Incan export has that name".to_owned())?;
         if let Some(function) = self.function(name) {
             if !function.type_params.is_empty() {
-                return Err(self.generic_function_refusal(function));
+                match crate::library_exports::native_open(self.manifest, name) {
+                    Some("") => {}
+                    Some(reason) => return Err(reason.to_owned()),
+                    None => return Err(self.generic_function_refusal(function)),
+                }
             }
             for parameter in &function.params {
+                if !function.type_params.is_empty()
+                    && let Some(callback) = Callback::checked(&parameter.ty)
+                {
+                    callback
+                        .signature(|ty| self.rust_type(ty))
+                        .map_err(|reason| format!("parameter `{}`: {reason}", parameter.name))?;
+                    continue;
+                }
                 self.rust_type(&parameter.ty)
                     .map_err(|reason| format!("parameter `{}`: {reason}", parameter.name))?;
             }
@@ -214,7 +227,7 @@ impl<'a> CallerSurface<'a> {
         } else {
             self.nominal_type(name)?;
         }
-        if !self.native_names.contains(name) && self.generic_model(name).is_none() {
+        if !self.native_names.contains(name) && self.generic_nominal_arity(name).is_none() {
             return Err("the checked Incan export has no native Rust item".into());
         }
         Ok(canonical)
@@ -232,13 +245,21 @@ impl<'a> CallerSurface<'a> {
         })
     }
 
-    /// Identify an open model layout already emitted by the declaring Loaf under its canonical native name.
-    fn generic_model(&self, name: &str) -> Option<&'a ModelExport> {
-        self.manifest
-            .exports
+    /// Identify an open nominal layout already emitted by the declaring Loaf under its canonical native name.
+    fn generic_nominal_arity(&self, name: &str) -> Option<usize> {
+        let exports = &self.manifest.exports;
+        exports
             .models
             .iter()
-            .find(|model| model.name == name && !model.type_params.is_empty())
+            .map(|value| (&value.name, value.type_params.len()))
+            .chain(
+                exports
+                    .classes
+                    .iter()
+                    .map(|value| (&value.name, value.type_params.len())),
+            )
+            .chain(exports.enums.iter().map(|value| (&value.name, value.type_params.len())))
+            .find_map(|(public, arity)| (public == name && arity != 0).then_some(arity))
     }
 
     /// Diagnose a source-only trait bound before reporting the missing open executable body.
@@ -253,22 +274,17 @@ impl<'a> CallerSurface<'a> {
                 return format!("bound `{name}` has no Rust trait the host can name");
             }
         }
-        "the checked generic function has no open native executable body; the compiler emits only closed instances"
-            .into()
+        "the selected provider has no open native executable body for this generic function".into()
     }
 
     /// Name the producer's one public generic layout without adding a facade to Incan-only builds.
-    fn generic_model_path(&self, model: &ModelExport) -> Result<String, String> {
-        if let Some(bound) = model.type_params.iter().flat_map(|parameter| &parameter.bounds).next() {
-            let name = bound.source_name.as_deref().unwrap_or(&bound.name);
-            return Err(format!("bound `{name}` is not enforced by the native generic layout"));
-        }
+    fn generic_nominal_path(&self, name: &str) -> Result<String, String> {
         let canonical = self
             .manifest
             .contract_metadata
             .identity_graph
-            .canonical_for_public_name(&model.name)
-            .ok_or("generic model has no canonical native declaration")?;
+            .canonical_for_public_name(name)
+            .ok_or("generic type has no canonical native declaration")?;
         let native = incan_semantics_core::encode_incan_symbol_identity(&canonical);
         Ok(format!("::{CALLEE_CRATE}::{native}"))
     }
@@ -287,8 +303,8 @@ impl<'a> CallerSurface<'a> {
     /// Keep a nominal type's native identity. A native alias is admitted only through its checked backing type.
     fn nominal_type(&self, name: &str) -> Result<String, String> {
         let exports = &self.manifest.exports;
-        if let Some(model) = self.generic_model(name) {
-            return self.generic_model_path(model);
+        if self.generic_nominal_arity(name).is_some() {
+            return self.generic_nominal_path(name);
         }
         if let Some(item) = exports
             .newtypes
@@ -298,6 +314,7 @@ impl<'a> CallerSurface<'a> {
             return self.rust_type(&item.underlying);
         }
         let known = exports.models.iter().any(|item| item.name == name)
+            || exports.traits.iter().any(|item| item.name == name)
             || exports.classes.iter().any(|item| item.name == name)
             || exports.enums.iter().any(|item| item.name == name)
             || exports.newtypes.iter().any(|item| item.name == name)
@@ -336,7 +353,9 @@ impl<'a> CallerSurface<'a> {
                 }
             }
             TypeRef::RustPath { path } => host_rust_type(path),
-            TypeRef::Function { .. } => Err("Incan callable values have no public Rust boundary representation".into()),
+            TypeRef::Function { .. } => {
+                Err("callable invocation requires a declared Rust Fn, FnMut, or FnOnce boundary matching the checked callable".into())
+            }
             TypeRef::TypeParam { name } => Ok(name.clone()),
             TypeRef::Named {
                 origin: Some(origin), ..
@@ -366,12 +385,10 @@ impl<'a> CallerSurface<'a> {
             {
                 return Err("Incan callable values have no public Rust boundary representation".into());
             }
-            _ if let Some(model) = self.generic_model(name)
-                && model.type_params.len() == arguments.len() =>
-            {
+            _ if self.generic_nominal_arity(name) == Some(arguments.len()) => {
                 return Ok(format!(
                     "{}<{}>",
-                    self.generic_model_path(model)?,
+                    self.generic_nominal_path(name)?,
                     self.types(arguments)?
                 ));
             }
@@ -603,8 +620,8 @@ fn carrier_source(
             if let Some(error) = error {
                 errors.push_str(&format!("pub mod r#{name} {{ {error} }}\n"));
             }
-        } else if let Some(model) = surface.generic_model(name) {
-            let path = surface.generic_model_path(model)?;
+        } else if surface.generic_nominal_arity(name).is_some() {
+            let path = surface.generic_nominal_path(name)?;
             source.push_str(&format!("        pub use {path} as r#{name};\n"));
         } else {
             source.push_str(&format!("        pub use {CALLEE_CRATE}::r#{name};\n"));
@@ -643,6 +660,14 @@ fn function_source(
     };
     for (index, (parameter, actual)) in function.params.iter().zip(&native.params).enumerate() {
         let binding = format!("arg{index}");
+        if !function.type_params.is_empty()
+            && let Some(callback) = Callback::checked(&parameter.ty)
+        {
+            let ty = callback.argument_type(&actual.type_display, |ty| surface.rust_type(ty))?;
+            parameters.push(format!("{binding}: {ty}"));
+            arguments.push(crate::rust_caller_callback::argument(&binding));
+            continue;
+        }
         let mut ty = surface.rust_type(&parameter.ty)?;
         let borrow = if parameter.is_mut && !ty.starts_with('&') {
             "&mut "
@@ -660,23 +685,33 @@ fn function_source(
         parameters.push(format!("{binding_access}{binding}: {borrow}{ty}"));
         arguments.push(format!("{call_access}{binding}"));
     }
-    let lifetime = if owner.is_some() {
+    let mut generics = native.type_params.clone();
+    if owner.is_some() {
         result = result.replace('&', "&'caller ");
-        "<'caller>"
+        generics.insert(0, "'caller".into());
+    }
+    let generics = if generics.is_empty() {
+        String::new()
     } else {
-        ""
+        format!("<{}>", generics.join(", "))
     };
+    let predicates = crate::rust_caller_open::predicates(native, Some(CALLEE_CRATE))?;
     let package = &surface.manifest.name;
     let public_path = format!("{package}::{CALLER_MODULE}::{INCAN_MODULE}::{name}");
     let site = caller_site(package, name, &public_path, anchor, receipt);
-    let call = format!("::{CALLEE_CRATE}::r#{name}({})", arguments.join(", "));
+    let application = if native.type_params.is_empty() {
+        String::new()
+    } else {
+        format!("::<{}>", native.type_params.join(", "))
+    };
+    let call = format!("::{CALLEE_CRATE}::r#{name}{application}({})", arguments.join(", "));
     let check = authority.map_or_else(String::new, |authority| authority.guard(&site));
     let (mode, body) = boundary_call(&site, &call, function.is_async);
     let result = CallResult::new(&result);
     let error_module = format!("super::errors::r#{name}");
     Ok((
         format!(
-            "pub {mode}fn r#{name}{lifetime}({}) -> {} {{ {check}{} }}\n",
+            "pub {mode}fn r#{name}{generics}({}) -> {}{predicates} {{ {check}{} }}\n",
             parameters.join(", "),
             result.signature(&error_module),
             result.body(&body, &error_module),
@@ -750,6 +785,7 @@ fn export_metadata(
     surface: &CallerSurface<'_>,
     names: &[String],
     authorities: &BTreeMap<String, ProviderAuthority>,
+    signatures: &BTreeMap<String, RustFunctionSig>,
 ) -> Result<serde_json::Value, String> {
     let mut exports = BTreeMap::new();
     for name in names {
@@ -759,8 +795,14 @@ fn export_metadata(
         };
         let mut parameters = Vec::new();
         let mut borrowed = false;
-        for parameter in &function.params {
-            let ty = surface.rust_type(&parameter.ty)?;
+        let native = signatures
+            .get(name)
+            .ok_or("caller metadata has no selected native function")?;
+        for (parameter, actual) in function.params.iter().zip(&native.params) {
+            let ty = match Callback::checked(&parameter.ty).filter(|_| !function.type_params.is_empty()) {
+                Some(callback) => callback.argument_type(&actual.type_display, |ty| surface.rust_type(ty))?,
+                None => surface.rust_type(&parameter.ty)?,
+            };
             borrowed |= ty.starts_with('&') || parameter.is_mut;
             parameters.push(json!({"name": parameter.name, "type": surface.public_type(&ty, &parameter.ty)?}));
         }
@@ -818,7 +860,7 @@ fn collect_nominals(
             name,
             args,
             origin: None,
-        } if surface.generic_model(name).is_some() => {
+        } if surface.generic_nominal_arity(name).is_some() => {
             collect_nominal(surface, name, shapes)?;
             for argument in args {
                 collect_nominals(surface, argument, shapes)?;
@@ -922,9 +964,9 @@ impl CallerSurface<'_> {
     /// Recover authored names throughout the signature, including owner-defined generic layouts and foreign aliases.
     fn public_type_origins(&self, ty: &TypeRef, display: &mut String) -> Result<(), String> {
         if let TypeRef::Applied { name, origin: None, .. } = ty
-            && let Some(model) = self.generic_model(name)
+            && self.generic_nominal_arity(name).is_some()
         {
-            *display = display.replace(&self.generic_model_path(model)?, &format!("caller::incan::{name}"));
+            *display = display.replace(&self.generic_nominal_path(name)?, &format!("caller::incan::{name}"));
         }
         if let TypeRef::Named {
             origin: Some(origin), ..

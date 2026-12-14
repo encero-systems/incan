@@ -103,7 +103,9 @@ fn matches_type(plan: &Plan, layout: &GenericLayoutType, ty: &Scalar, names: &[S
             }
         }
         (GenericLayoutType::Tuple(types), Scalar::Tuple(elements))
-        | (GenericLayoutType::FunctionPointer(types), Scalar::FunctionPointer(elements)) => {
+        | (GenericLayoutType::FunctionPointer(types), Scalar::FunctionPointer(elements))
+        | (GenericLayoutType::CallableView(types, false), Scalar::Closure(elements))
+        | (GenericLayoutType::CallableView(types, true), Scalar::ExclusiveClosure(elements)) => {
             matches_types(plan, types, elements, names, arguments)
         }
         (GenericLayoutType::SharedReference(referent), Scalar::ScalarRef(elements)) => {

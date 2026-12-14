@@ -200,7 +200,7 @@ impl Export {
     }
 }
 
-/// Wrap concrete Incan-authored standard functions using their existing Rust signature and the common caller policy.
+/// Wrap Incan-authored standard functions using their native signature and the common caller policy.
 fn standard_boundary(
     export: &Export,
     spelling: &[String],
@@ -211,9 +211,8 @@ fn standard_boundary(
     let CanonicalIdentityOriginExport::Package { library, .. } = &export.anchor.origin else {
         return None;
     };
-    if !function.type_params.is_empty() || !function.bounds.is_empty() {
-        return None;
-    }
+    let binders = crate::rust_caller_open::generic_arguments(function);
+    let predicates = crate::rust_caller_open::predicates(function, None).ok()?;
     let result = export.async_output.unwrap_or(&function.return_type);
     if result.contains("impl ") || result.contains("'") || result.contains('&') {
         return None;
@@ -233,7 +232,12 @@ fn standard_boundary(
     let path = format!("incan::{}", spelling.join("::"));
     let site = caller_site(library, name, &path, &export.anchor, receipt);
     let guard = authority.map_or_else(String::new, |authority| authority.guard(&site));
-    let expression = format!("::{}({})", export.native, arguments.join(", "));
+    let application = if binders.is_empty() {
+        String::new()
+    } else {
+        format!("::{binders}")
+    };
+    let expression = format!("::{}{application}({})", export.native, arguments.join(", "));
     let (mode, body) = boundary_call(&site, &expression, export.is_async(function));
     let result = CallResult::new(result);
     let module = spelling
@@ -244,7 +248,7 @@ fn standard_boundary(
     let error_module = format!("crate::__incan_caller_errors::{module}");
     Some((
         format!(
-            "pub {mode}fn r#{name}({}) -> {} {{ {guard}{} }}\n",
+            "pub {mode}fn r#{name}{binders}({}) -> {}{predicates} {{ {guard}{} }}\n",
             parameters.join(", "),
             result.signature(&error_module),
             result.body(&body, &error_module),

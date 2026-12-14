@@ -64,6 +64,15 @@ pub fn element_prefix_type(builder: &Builder, source: &SourcePlace, count: usize
     let Some(local) = source.local_id() else {
         return Err("unsupported Body IR global element place".into());
     };
+    if count > 0
+        && let Some(primitive) = crate::models::primitive_receiver_payload(builder.constructors(), source)
+    {
+        return source.projection[1..count]
+            .iter()
+            .try_fold(primitive.clone(), |ty, projection| {
+                projected_type(builder, ty, projection)
+            });
+    }
     // A receiver reference projects its model's fields.
     let mut ty = match &builder.locals[table_position(builder.plan_local(local))].ty {
         PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => PlanType::Model(*owner, name.clone()),

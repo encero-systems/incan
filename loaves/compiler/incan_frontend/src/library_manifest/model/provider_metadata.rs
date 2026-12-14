@@ -137,6 +137,10 @@ pub struct CompiledProviderMetadata {
     /// Checked capability declarations available to selections of this artifact's provider operations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capability_declarations: Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>,
+    /// Open native callables from this artifact, indexed by encoded checked declaration identity.
+    /// A successful entry has an empty value. A refusal retains the open lowering diagnostic.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub open_native_callables: BTreeMap<String, String>,
 }
 
 impl Default for CompiledProviderMetadata {
@@ -152,6 +156,7 @@ impl Default for CompiledProviderMetadata {
             required_sdk_components: BTreeSet::new(),
             operation_descriptors: Vec::new(),
             capability_declarations: Vec::new(),
+            open_native_callables: BTreeMap::new(),
         }
     }
 }
@@ -168,6 +173,7 @@ impl CompiledProviderMetadata {
             && self.required_sdk_components.is_empty()
             && self.operation_descriptors.is_empty()
             && self.capability_declarations.is_empty()
+            && self.open_native_callables.is_empty()
     }
 }
 
