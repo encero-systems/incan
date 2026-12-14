@@ -4,7 +4,7 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from crate.store.failure_kind import StoreFailure
 from crate.store.files import StoreError, ensure_directory, failure, io_failure, natural, place_synced, read_text
-from crate.store.files import sync_directory
+from crate.store.files import place_barriered, sync_directory
 from crate.store.path import StorePath as Path
 from crate.store.relocated_frames import fragment_path, valid_extent
 
@@ -87,7 +87,7 @@ pub class ReleaseState:
         for key in self.files:
             lines.append(f"unlink {key}")
         journal = self.directory.joinpath("pending")
-        write_checked(journal, "\n".join(lines))?
+        place_barriered(journal, checked_bytes("\n".join(lines)))?
         sync_directory(self.directory)?
         return sync_directory(self.directory.parent())
 
@@ -237,8 +237,13 @@ def queue_path(directory: Path, position: int) -> Path:
 
 def write_checked(path: Path, text: str) -> Result[None, StoreError]:
     """Store checked metadata by atomic replacement."""
+    return place_synced(path, checked_bytes(text))
+
+
+def checked_bytes(text: str) -> bytes:
+    """Encode the checksum and payload shared by the mutable journal and its reference rows."""
     digest = hexlify(sha256.digest(text.encode("utf-8")))
-    return place_synced(path, (digest + "\n" + text).encode("utf-8"))
+    return (digest + "\n" + text).encode("utf-8")
 
 
 def checked_text(path: Path) -> Result[str, StoreError]:

@@ -1127,13 +1127,10 @@ def publish_switch(
         histories=histories,
     )
     prepare_publication(latest, selected)?
-    # Order every referenced object and name ahead of CURRENT on stable storage before CURRENT can name the graph.
-    # CURRENT's own flush below is the request's one drive flush: it makes the graph and the selection durable
-    # together, and a crash before it leaves the previous selection, whose graph was flushed with it.
+    # Submit the graph's directory entries before staging CURRENT. The selection stages its own bytes before the
+    # graph barrier, so even an early-persisted rename can name only a complete pointer and graph.
     sync_directory(root)?
     sync_directory(root.parent())?
-    sync_graph(manifest)?
-    publication_boundary("objects-ordered")
     # The manifest is the pin's durable descriptor; its live OS lock precedes visibility.
     pinned = pinned_publication(selected, execution_view, publishing=true)?
     # FORMAT names packs before CURRENT names a graph holding one; a first commit places both under the readers' gate.
