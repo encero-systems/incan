@@ -9,6 +9,9 @@
 | `open(path: Path) -> Database` | Describe a disk database at a `std.fs.Path`. |
 | `memory(max_write_bytes: Option[int] = None) -> Database` | Describe an isolated memory placement. An optional nonnegative bound applies to the sum of the latest encoded payloads staged in a transaction. Acquisition refuses a negative bound. Copies of the descriptor identify the same placement. |
 | `spooled(memory_bytes: int) -> Result[Database, DbError]` | Describe an isolated temporary placement with a nonnegative owned-byte allowance. Once an encoded backing would exceed the allowance, subsequent nonempty backings use host temporary files. |
+| `Database.at_path(path: Path) -> Database` | Equivalent to `open(path)`. |
+| `Database.in_memory(max_write_bytes: Option[int] = None) -> Database` | Equivalent to `memory(max_write_bytes)`. |
+| `Database.with_spool(memory_bytes: int) -> Result[Database, DbError]` | Equivalent to `spooled(memory_bytes)`. |
 | `Database.acquire(self) -> Result[Store, DbError]` | Open the store. Relative paths start at the current directory when acquired. A missing disk directory is provisioned. An existing directory must identify a supported database format. |
 | `Database.read(self, view: str = "home") -> ReadScope` | Describe an immutable snapshot acquisition for the named view. |
 | `Database.write(self, view: str = "home") -> WriteScope` | Describe a writer acquisition for the named view. |
@@ -17,14 +20,14 @@
 | `WriteScope.acquire(self) -> Result[Writer, DbError]` | Acquire the store and select a view for independent writes. |
 | `TransactionScope.acquire(self) -> Result[Transaction, DbError]` | Acquire the store and begin a transaction against its selected view. |
 
-`Placement` has `Disk = "disk"`, `Memory = "memory"`, and `Spooled = "spooled"`. Disk retains committed data across process restarts. Both ephemeral placements retain data for the lifetime of their resource owners in the invoking process. Spilling preserves the transaction's publication boundary and the selections and byte ranges of existing readers. Spilled backings lose their temporary names after they are mapped and remain allocated until their last mapping or view is released.
+`Placement` has `Disk = "disk"`, `Memory = "memory"`, and `Spooled = "spooled"`. Reacquiring a disk database by its path opens the same committed data, including after process restart. The path must name the same database directory. Reacquiring memory or spooled storage uses the same `Database` descriptor or a copy of it within the process. Each call to `memory` or `spooled` creates an independent store. Both ephemeral placements preserve atomic publication and retained readers for the lifetime of their resource owners. Spooling uses temporary storage and has the same lifetime as memory storage.
 
 | Signature | Contract |
 | --- | --- |
 | `Store.format(self) -> str` | Return `"incan.std.db/1"`. |
 | `Store.storage(self) -> Placement` | Return the selected placement. |
 | `Store.spool_usage(self) -> Result[Option[SpoolUsage], DbError]` | Return spool backing admissions for an open spooled store, or `None` for another placement. |
-| `Store.close(mut self) -> None` | Release this handle. Existing snapshots retain their selections. |
+| `Store.close(mut self) -> None` | Release this handle. Methods that need its open root return `db.closed`. Independent views, writers and snapshots retain their resources. |
 | `Store.family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]` | Bind `T` to a nonempty family name in this store. Family publication is explicit. |
 | `Store.view(self, name: str) -> Result[View, DbError]` | Open a named view, registering an empty view if the name is absent. |
 | `Store.snapshot(self, name: str = "home") -> Result[Snapshot, DbError]` | Read a named view without registering an absent view. |
@@ -34,6 +37,8 @@
 
 `SpoolUsage` has `memory_bytes: int`, `temporary_bytes: int`, and `spilled: bool`. The counters include encoded staged payloads and physical store objects admitted over the spool's lifetime. They include released backings and exclude caller-held values, metadata objects, and allocator and operating-system caches. A failed staging operation leaves prior staged writes available. A memory write over its encoded payload bound returns `db.resource` and uses no temporary files.
 
+A scope acquires its resource when called. Reacquiring a read scope selects the view's head again. An acquired snapshot keeps its selected revision until closed or dropped. A writer uses the latest view head for each independent publication. A transaction acquires one base selection and closes on commit or abort.
+
 View names are nonempty. ASCII whitespace and controls and leading or trailing Unicode whitespace are refused.
 
 ## Families and point reads
@@ -42,7 +47,7 @@ View names are nonempty. ASCII whitespace and controls and leading or trailing U
 
 The typed family contract excludes the standard secret types `SecretStr` and `SecretBytes`, including nested or optional fields. Checking identifies the field path before a record can reach storage or indexing.
 
-A family with composed nominal types records a closed Crumb description dictionary using `incan.std.db.schema/2`. A single-description family continues to use its original descriptor. Row encoding uses the unsealed Crumb row profile in each case.
+A change in a stored field's type requires explicit migration. The old and new models have distinct stored descriptors. A migration can stage a fully decoded and validated successor family and publish it in one transaction. A leased snapshot continues to select the old descriptor and rows. An incompatible descriptor returns `db.schema`.
 
 `@derive(db)` adopts the `Record` trait through the public module derive. `describe_record[T with (Record, Walk)](mut budget: Budget) -> Result[Description, CrumbError]` returns the checked Crumb descriptor, including the model selector and declared stored fields. Database family names are assigned when a family handle is created.
 
@@ -59,10 +64,10 @@ A family with composed nominal types records a closed Crumb description dictiona
 | `Snapshot.index_bytes[T with (Reconstruct, Walk)](self, family: Family[T], field: str, limits: BatchLimits) -> Result[BinaryIndex, DbError]` | Build an equality index over one required binary field in this snapshot. Incomplete coverage within the supplied row and encoded-byte bounds returns `db.resource`. |
 | `Snapshot.project_bytes[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T], field: str) -> Result[Option[ProjectedBytes], DbError]` | Retain a selected binary payload. An absent or deleted record returns `None`. |
 | `Snapshot.scan_bytes[T with (Reconstruct, Walk)](self, family: Family[T], field: str) -> Result[RecordSet[ProjectedBytes, BinaryScan], DbError]` | Retain a replayable scan of one binary field on this selection in record identity order. |
-| `Snapshot.close(mut self) -> None` | Release this reader's selection. |
+| `Snapshot.close(mut self) -> None` | Release this reader's selection. Subsequent reads on this handle return `db.closed`. Independently retained scans, projections and grants retain their selections. |
 | `Snapshot.fork_into(self, store_identity: str, name: str) -> Result[None, DbError]` | Register a new view of this selection under its originating store. |
 
-`RecordState[T]` is `Present(RecordVersion[T])`, `Deleted(Tombstone)`, or `Absent`. `RecordVersion[T]` has `record: RecordId[T]`, `revision: str`, and `value: T`. `Tombstone` has `revision: str`. Revisions in staged read results use the empty string.
+`RecordState[T]` is `Present(RecordVersion[T])`, `Deleted(Tombstone)`, or `Absent`. `RecordVersion[T]` has `record: RecordId[T]`, `revision: str`, and `value: T`. `Tombstone` has `revision: str` and `expired: bool = false`. Revisions in staged read results use the empty string.
 
 `ReadTrace` is `Present(revision: str, value_digest: str, path_digest: str)`, `Deleted(revision: str)`, or `Absent(exclusion_digest: str)`. A trace records the observed binding and holds no retention lease.
 
@@ -124,11 +129,11 @@ New record values use full encoded-content sharing. Equal bytes can have one phy
 | `View.snapshot_at(self, revision: int) -> Result[Snapshot, DbError]` | Lease a readable revision of this view. A released revision returns `db.unavailable`. |
 | `View.set_history(self, policy: HistoryPolicy) -> Result[None, DbError]` | Atomically apply the policy to existing and future history. Live handles retain their selections. Released revisions stay unavailable to new readers. |
 | `View.history(self) -> Result[HistoryReport, DbError]` | Report the view's policy, availability and leases on released revisions. |
-| `Store.compact(self, working_bytes: int = 67108864) -> Result[CompactionReport, DbError]` | Rewrite current selections, preserve values and tombstones, and reclaim layouts outside available history and live leases. A frame exceeding the working budget returns `db.busy`. |
+| `Store.compact(self, working_bytes: int = 67108864) -> Result[CompactionReport, DbError]` | Rewrite current selections, preserve values and tombstones, and reclaim layouts outside available history and live leases. A frame exceeding the working budget returns `db.busy`. Live leases can hold released revisions without preventing compaction. |
 
-`HistoryPolicy` has `expire_after: Option[std.datetime.runtime.Duration] = Some(Duration.days(1))` and `keep_last: int = 0`. A superseded revision is readable while its age since replacement is below `expire_after` or it is among the `keep_last` most recently superseded revisions. Age uses monotonic elapsed time. A disk store carries its checkpoint across process restarts and resumes from the saved age after a host reboot. `expire_after=None` keeps revisions regardless of age. The current revision is always readable. Disk views default to `HistoryPolicy()`. Memory views default to `HistoryPolicy(expire_after=Some(Duration.seconds(0)))`. A fork uses the store's default.
+`HistoryPolicy` has `expire_after: Option[std.datetime.runtime.Duration] = Some(Duration.days(1))` and `keep_last: int = 0`. A superseded revision is readable while its age since replacement is below `expire_after` or it is among the `keep_last` most recently superseded revisions. Age uses monotonic elapsed time. A disk store carries its checkpoint across process restarts and resumes from the saved age after a host reboot. `expire_after=None` keeps revisions regardless of age. The current revision is always readable. Disk views default to `HistoryPolicy()`. Memory and spooled views default to `HistoryPolicy(expire_after=Some(Duration.seconds(0)))`. A fork uses the store's default.
 
-An ordinary write processes up to 128 release-queue entries. An entry can advance release of an immutable selection, page, or extent, or examine one entry in a partly live segment and evacuate one live frame. A reader keeps access to its original authenticated coordinates after evacuation. The release queue survives a process exit.
+Writes perform up to 128 steps of incremental collection. `Store.compact` also collects released layouts and reports retained holders and reclaimed space. A revision released by history policy is unavailable to new readers even before collection. Existing leases, grants and projections keep their selected data readable. Collection preserves data reachable through other views, readable history and live leases.
 
 `HistoryReport` has `policy: HistoryPolicy`, `oldest_revision: int`, `oldest_expires_in: Option[Duration]`, `readable_revisions: int`, `bytes: int`, and `holders: list[HistoryHolder]`. The expiry is the remaining age allowance of the oldest readable revision if that revision can expire by age. Each holder has `view: str`, `revision: int`, and `lease: str`. `bytes` counts layout bytes held exclusively by this view's historical selections relative to the store's current roots.
 
@@ -147,7 +152,7 @@ The sequence types belong to `std.data`. Their second type argument identifies t
 
 ## Publication
 
-A successful modifying operation on `Writer` publishes independently. `Transaction` groups operations against one base selection, including reads of its own staged values and tombstones. A changed base view returns `db.conflict` at commit. A commit attempt ends the transaction. An unfinished transaction releases its unpublished changes on abort or scope exit.
+A successful modifying operation on `Writer` publishes independently. `Transaction` groups operations against one base selection, including reads of its own staged values and tombstones. A changed base view returns `db.conflict` at commit. Publication attempts that reach the commit boundary close the transaction, including conflicts. Operations requiring an active transaction return `db.closed` after commit or abort. An unfinished transaction releases its unpublished changes on abort or scope exit.
 
 The methods below use `T with (Reconstruct, Walk)`.
 
@@ -161,7 +166,7 @@ The methods below use `T with (Reconstruct, Walk)`.
 
 | Signature | Contract |
 | --- | --- |
-| `Writer.close(mut self) -> None` | Release the independent writer's view handle. |
+| `Writer.close(mut self) -> None` | Release the independent writer's view handle. Further writes return `db.closed`. |
 | `Transaction.family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]` | Construct a handle for the named family in the transaction's store. |
 | `Transaction.get[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]` | Read the latest staged state, then the base selection. |
 | `Transaction.ticket(self) -> Result[CommitTicket, DbError]` | Return the transaction's stable identity before committing. |
@@ -193,7 +198,16 @@ Each commit examines up to 32 of the earliest scheduled deadlines and publishes 
 | `Snapshot.observe_revision[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[Option[ObservedRevision], DbError]` | Save the exact snapshot and binding revision of a present record. |
 | `View.follow_observation[T with (Reconstruct, Walk)](self, family: Family[T], observation: ObservedRevision) -> Result[RecordVersion[T], DbError]` | Acquire the exact revision in its original view while its history is available. Released history or a changed revision identity returns `db.unavailable`. |
 
-Both coordinate types expose `to_frame(self, mut budget: Budget) -> Result[bytes, CrumbError]` and static `from_frame(data: bytes, mut budget: Budget) -> Result[Self, CrumbError]`. Store the encoded coordinates in a `bytes` field. The reader needs a matching typed family to resolve the target. A saved observation owns no retention lease.
+`LogicalRef` has `store: str`, `family: str`, `record: str`, and `selector: bytes`. `ObservedRevision` has `target: LogicalRef`, `view: str`, `snapshot: int`, and `revision: str`. Both models can be stored in typed fields, including as list elements. Reconstructing either model produces a claim with no store access or retention lease. Resolving a claim still requires its matching store, family and model. An observation also requires its exact view and readable revision.
+
+| Signature | Contract |
+| --- | --- |
+| `LogicalRef.to_frame(self, mut budget: Budget) -> Result[bytes, CrumbError]` | Encode the coordinate in the `DBLR/1` frame profile. |
+| `LogicalRef.from_frame(data: bytes, mut budget: Budget) -> Result[LogicalRef, CrumbError]` | Decode a complete `DBLR/1` coordinate. A wrong profile, empty scope or selector, malformed frame or exhausted budget returns a `CrumbError`. |
+| `ObservedRevision.to_frame(self, mut budget: Budget) -> Result[bytes, CrumbError]` | Encode the observation in the `DBOR/1` frame profile. |
+| `ObservedRevision.from_frame(data: bytes, mut budget: Budget) -> Result[ObservedRevision, CrumbError]` | Decode a complete `DBOR/1` observation. The target must be valid, the view and revision nonempty, and the snapshot positive. A malformed frame or exhausted budget returns a `CrumbError`. |
+
+A family declared with byte-framed references retains its byte fields. Publishing equivalent values in typed fields requires migrating to the typed descriptor.
 
 ## Typed reference claims
 
