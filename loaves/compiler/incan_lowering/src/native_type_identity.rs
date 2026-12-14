@@ -30,6 +30,12 @@ pub struct ConstructorIndex {
     /// Positions in the source-owned layout table, ambiguous names carry no position.
     pub(crate) open_layout_positions: Arc<BTreeMap<String, Option<usize>>>,
     pub(crate) open_self: Option<incan_mir_plan_native::PlanType>,
+    /// Exact declaration paths an open frame can call without requesting a closed instance.
+    pub(crate) open_callees: Arc<BTreeMap<CanonicalSymbolId, String>>,
+    /// Checked declaration headers for inherent calls, independent of closed-specialization pruning.
+    pub(crate) open_method_headers: Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_method_calls::Header>>>,
+    /// Source-trait dispatch authorized by the checked slot identities in the defining library.
+    pub(crate) open_trait_slots: Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_source_traits::NativeSourceSlot>>>,
     /// Exact checked primitive adapter payload and the borrow its implementation can use in place.
     pub(crate) open_primitive_receiver: Option<(CanonicalSymbolId, incan_mir_plan_native::PlanType)>,
     /// Original nominal field declarations shared by all applied layouts in the open unit.
