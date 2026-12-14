@@ -34,12 +34,13 @@ from bakery_views import VIEW_RECORD, layout_identity, read_view
 from view_lock import read_view_lock, write_view_lock
 from view_directory import view_rust_test_dependencies
 from store_selection_records import read_binding
-from bakery_roots import collect, collection_preview, lease_unit, leased_units, project_roots, register_root
+from bakery_roots import collect, collection_preview, lease_unit, leased_units, project_roots, register_root, unit_facts
 from bakery_registration import Registration
 from pub::incan_platform.process_lease import ProcessLease
 from pub::incan_platform.store import Snapshot, begin, commit, delete, fork, get, keys, put, segments
 from store_path_conversion import payload_path, put_payload, readmit_payload, snapshot
 from files import json_text, make_directory, read, read_bytes, write as write_file
+from graph_export_views import graph_export_directory
 from incan_units import compile_executable, obtain_executable
 from home import dependency_artifact_dir
 from lowering_record_fixtures import stop_example_engine
@@ -640,7 +641,7 @@ pub def test_the_name_record_answers_the_latest_identity_of_a_name() -> Result[N
 
 
 pub def test_a_graph_query_uses_source_when_its_bakery_has_no_view_unit() -> Result[None, str]:
-    """A foreign project view grants no compiled interface and remains reusable in its original Bakery."""
+    """Source inspection works with a foreign project view and after collection retires its own export."""
     scratch = scratch_directory()?
     root = scratch.path()
     project = root.joinpath("app")
@@ -660,6 +661,21 @@ pub def test_a_graph_query_uses_source_when_its_bakery_has_no_view_unit() -> Res
         assert graph_project_command(binary, project, second, arguments)? == expected
         assert read_bytes(marker)? == selected
         assert graph_project_command(binary, project, first, arguments)? == expected
+
+    # The second Bakery has a source graph and its checked dependency interface, but no build registration.
+    facts = unit_facts(second)?
+    graphs = [identity for identity in facts if facts[identity][0].kind == "graph"]
+    assert len(graphs) >= 2, "inspection did not publish the source and dependency exports"
+    oven = Path(binary).parent().joinpath("oven")
+    for _pass in range(2):
+        _ = graph_project_command(oven.0, project, second, ["bakery", "gc", "--keep-days", "0"])?
+    retired = [identity for identity in graphs if not graph_export_directory(second, identity).exists()]
+    for identity in graphs:
+        assert not found(find(second, identity)?), "an unregistered graph was retained"
+    export = ["inspect", "codegraph", "src/main.incn", "--format", "jsonl"]
+    assert "view_helper" in graph_project_command(binary, project, second, export)?
+    assert len(retired) == len(graphs), "an expired graph's derived view survived collection"
+    assert read_bytes(marker)? == selected
     return Ok(None)
 
 

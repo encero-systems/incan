@@ -18,6 +18,7 @@ from json_fields import required_text
 from scratch import scratch_directory
 from cli_help import render
 from graph_dependencies import prepare_metadata_unit
+from graph_exports import hold_exports
 from intake import ManifestReader, entry_source
 from registry_inspection import inspect_registry
 from rust_metadata_admission import write_metadata_unit
@@ -120,6 +121,8 @@ pub def checked_metadata(request: MetadataRequest) -> Result[i32, str]:
     """Print the requested view; a model or registry the package does not hold is refused with the ones it does."""
     if request.view == MetadataView.Model:
         return print_model(request)
+    # Registry rendering still reads the dependency interfaces selected during source checking.
+    held = hold_exports()?
     vocabulary = request.view == MetadataView.Api and request.format == "markdown"
     checked = checked_source(Path(request.path), vocabulary)?
     metadata = checked.metadata

@@ -2,14 +2,16 @@
 Checked graph exports are claimed and published once through the home bakery, and read where the bakery binds them:
 `graphs/<identity>/` in the bakery, immutable links to the export's payloads, shared by every project and checkout
 that reads the export. A binding is complete once its marker exists, so a reader of a bound export makes one status
-query.
+query. The request holds the views while it uses them, and collection withdraws a view before expiring its unit.
 """
 
 from std.fs import Path
+from std.fs.locking import FileLock
 from std.primitives.locking import LockGuard
 from bakery import bakery, claim, find, payload_current, seal, staging
 from bakery_records import Fact
 from files import make_directory
+from graph_export_views import discard_incomplete_graph_export, graph_export_directory, hold_graph_exports
 from observation import observe
 from publication import publish
 from unit_publication import record_verified_payload
@@ -18,13 +20,19 @@ from unit_freshness import fingerprint
 
 # The name of a unit's graph inside its export, and of the marker that completes a binding.
 const ENTRY: str = "unit.incngraph"
-const BOUND: str = ".bound-with-interface-producer"
+# Old completion markers could survive expiry of the backing unit. Rebind those views from the unit record.
+const BOUND: str = ".bound-with-collection"
+
+
+pub def hold_exports() -> Result[FileLock, str]:
+    """Keep the request's graph exports and checked interfaces available through their last read."""
+    return hold_graph_exports(bakery()?)
 
 
 pub def exported(identity: str) -> Result[Option[Path], str]:
-    """The bound graph of a published export; `None` when it was never published."""
+    """The bound graph of a live export, or `None` when the request needs to produce it."""
     store = bakery()?
-    directory = store.joinpath("graphs").joinpath(identity)
+    directory = graph_export_directory(store, identity)
     if directory.joinpath(BOUND).is_file():
         return Ok(Some(directory.joinpath(ENTRY)))
     match find(store, identity)?:
@@ -67,20 +75,19 @@ def bound(store: Path, fact: Fact) -> Result[Path, str]:
     Bind an export's files to its payloads under one claim, then mark the binding complete; a binder that died first is
     completed by the next one.
     """
-    directory = store.joinpath("graphs").joinpath(fact.identity)
+    directory = graph_export_directory(store, fact.identity)
     marker = directory.joinpath(BOUND)
     if marker.is_file():
         return Ok(directory)
     held = claim(store, f"graph-binding/{fact.identity}")?
     if marker.is_file():
         return Ok(directory)
+    discard_incomplete_graph_export(directory)?
     for file in fact.files:
         if file.path == "" or file.path.startswith("/") or ".." in file.path.split("/"):
             return Err("graph export member is not a relative filename")
         target = directory.joinpath(file.path)
         make_directory(target.parent())?
-        if target.is_symlink():
-            target.unlink().map_err((error) => f"cannot {error.message()}")?
         source = payload_path(store, file.digest)
         target.symlink_to(source).map_err((error) => f"cannot {error.message()}")?
         if target.name().endswith(".incnlib"):

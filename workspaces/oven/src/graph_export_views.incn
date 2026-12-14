@@ -1,0 +1,49 @@
+"""Order reads of Bakery graph export views against the collection of their backing units."""
+
+from std.fs import Path
+from std.fs.locking import FileLock
+from files import make_directory
+from pub::incan_platform.error_text import io_result
+
+const DIRECTORY: str = "graphs"
+
+
+pub def graph_export_directory(store: Path, identity: str) -> Path:
+    """The derived bindings for one checked export, including all of its companion files."""
+    return store.joinpath(DIRECTORY).joinpath(identity)
+
+
+pub def hold_graph_exports(store: Path) -> Result[FileLock, str]:
+    """Hold the bindings from the first graph or interface selection through its last read."""
+    return io_result(graph_export_gate(store)?.lock_shared())
+
+
+pub def lock_graph_collection(store: Path) -> Result[FileLock, str]:
+    """Leave no reader or binder using the views while their unit records expire."""
+    return io_result(graph_export_gate(store)?.lock_exclusive())
+
+
+pub def retire_expired_graph_exports(store: Path, expired: dict[str, bool]) -> Result[None, str]:
+    """Reclaim the derived views of expired units under the exclusive collection hold."""
+    directory = store.joinpath(DIRECTORY)
+    if len(expired) > 0 and io_result(directory.try_exists())?:
+        for view in io_result(directory.iterdir())?:
+            if view.name() in expired:
+                io_result(view.remove_tree())?
+    return Ok(None)
+
+
+pub def discard_incomplete_graph_export(directory: Path) -> Result[None, str]:
+    """
+    Remove every old member before binding a complete view. The binder holds the claim and has checked that its
+    completion marker is absent.
+    """
+    if io_result(directory.try_exists())?:
+        io_result(directory.remove_tree())?
+    return Ok(None)
+
+
+def graph_export_gate(store: Path) -> Result[Path, str]:
+    """Use a stable sibling lock that outlives all of the derived graph directories."""
+    make_directory(store)?
+    return Ok(store.joinpath(DIRECTORY))
