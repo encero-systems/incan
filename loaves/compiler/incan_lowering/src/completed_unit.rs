@@ -93,6 +93,33 @@ fn close_unit_frames(finishing: Finishing, kind: &str, trace: bool) -> Result<Un
 }
 
 impl ReadyUnit {
+    /// Append the defining Loaf's checked open frames before folding its native layout tables.
+    pub fn publish_open_callables(
+        &mut self,
+        declarations: &BTreeMap<CanonicalSymbolId, crate::OpenDeclaration>,
+        source_traits: &BTreeMap<CanonicalSymbolId, crate::OpenSourceTrait>,
+        modules: &[BodyIrModule],
+        sources: &[String],
+        files: &[String],
+    ) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
+        let Some(publication) = &self.publication else {
+            return Ok(BTreeMap::new());
+        };
+        crate::open_callables::publish(
+            declarations,
+            source_traits,
+            &publication.template_constructors,
+            modules,
+            &publication.source_context,
+            &self.context,
+            &publication.retained_program,
+            sources,
+            files,
+            &mut self.intrinsics,
+            &mut self.inventories,
+        )
+    }
+
     /// Complete layouts and publish native exports from the owned frame results and layout facts.
     pub fn finish(
         self,
@@ -306,6 +333,7 @@ impl LibraryPublication<'_> {
             &templates,
             &enum_templates,
         );
+        exports.append(&mut inventories.open_exports);
         drop((self.body_positions, self.source_context));
         publish_static_accessors(
             &self.retained_program,

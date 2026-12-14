@@ -13,6 +13,8 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 use std::borrow::Cow;
 
+use crate::open_method_calls::lower_open_method_call;
+
 use crate::assignments::assignment_place;
 use crate::async_::construct_future;
 use crate::builtin_methods::lower_builtin_method;
@@ -28,7 +30,7 @@ use crate::derived_methods::is_derived_display;
 use crate::element_borrows::{element_method_owner, element_method_receiver};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::explicit_arguments::parameter_accesses;
-use crate::frame::{Builder, dereferenced_place, drop_owned, place_type, read_place, temporary, terminate_call};
+use crate::frame::{Builder, dereferenced_place, drop_owned, place_type, read_place, temporary};
 use crate::generic_callables::owned_callable_slots;
 use crate::iterator_methods::{
     is_iterator_adapter, retain_adapter_result, standard_protocol as standard_iterator_protocol,
@@ -101,6 +103,12 @@ fn lower_checked_method_call(
     }
     if arguments.is_empty() {
         return Err("invalid Body IR Method missing receiver".into());
+    }
+    if crate::open_trait_calls::method(builder, target, arguments, destination, span)? {
+        return Ok(());
+    }
+    if let Some(path) = builder.constructors().open_callees.get(identity).cloned() {
+        return lower_open_method_call(builder, target, identity, path, arguments, destination, span);
     }
     if crate::stored_walking::lower_stored_walk(module, builder, target, arguments, destination, span)? {
         return Ok(());
