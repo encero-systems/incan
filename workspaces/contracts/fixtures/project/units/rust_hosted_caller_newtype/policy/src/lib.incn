@@ -1,0 +1,6 @@
+pub type Positive = newtype int[gt=0]
+
+
+pub def start() -> Positive:
+    """Supply a checked value to the Rust host."""
+    return Positive(1)

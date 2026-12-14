@@ -4,25 +4,42 @@ from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from rust::incan_loaf_names import artifact_stem
+from rust::incan_lang::lang::stdlib::facets import PRIMITIVES
 from codegen import remap_arguments, rust_arguments, unit_metadata
 from error_text import json_result
 from files import json_text, parse_json, write
+from home import standard_packages
+from home_paths import release_directory, toolchain_directory
 from json_fields import field, required_text
 from loaf_local_graph import LocalFacet
-from native_references import native_anchors, rust_native_document
+from native_closure_input import native_bindings
+from native_references import closure_reference, native_anchors, rust_native_document
 from publication import publish
 from pub::incan_platform.error_text import io_result
-from rust_activation import DependencyDomain
+from rust_activation import DependencyDomain, TargetConfiguration
 from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal_rust
-from rust_build import BuiltUnit, RustBuild, invoke_rustc, native_compiler_fingerprint, selected_toolchain
-from rust_caller_plan import CallerPlan, caller_driver
+from rust_build import (
+    BuiltUnit, RustBuild, extern_arguments, invoke_rustc, native_compiler_fingerprint, selected_toolchain,
+)
+from rust_caller_graph import caller_driver
+from rust_caller_plan import CallerPlan
 from rust_caller_receipt import CALLER_ABI, CALLER_RECEIPT, CALLER_RECEIPT_SCHEMA, CallerArtifact, caller_artifact
 from rust_target import target_configuration
 from target_selection import rustc_target_arguments
 from toolchain import NativeCrate, Toolchain
 from unit_freshness import fingerprint
 from unit_publication import publication
-from view_directory import view_directory
+
+
+pub model CallerNativeSelection:
+    """The native compiler inputs shared by a local caller carrier and the installed standard facade."""
+
+    pub crate_name: str
+    pub key: str
+    pub profile: str
+    pub host: bool = false
+    pub bindings: list[NativeCrate]
+    pub search: list[str]
 
 
 model CallerBake:
@@ -36,6 +53,10 @@ model CallerBake:
     pub items: list[str]
     pub callee_identity: str
     pub callee_payload: str
+    pub support: NativeCrate
+    pub support_unit: str
+    pub features: list[str]
+    pub panic_policy: str
     pub host: bool
 
 
@@ -55,7 +76,7 @@ pub def project_callers(
     # 1. The callee unit and its specific payload are already known.
     toolchain = selected_toolchain(request)?
     bake = caller_bake(facet, sorted(selected.keys()), request, unit, toolchain)?
-    directory = output.joinpath("callers").joinpath(bake.key)
+    directory = output.joinpath("callers").joinpath(f"{bake.key}.loaf")
     artifact = directory.joinpath(artifact_name(bake))
     store = rust_store()?
     # 2. The ordinary Bakery makes the carrier visible only after a complete bake.
@@ -81,17 +102,25 @@ def caller_bake(
     if callee.loaf == "":
         return Err(f"Loaf {facet.package} has no checked Incan library for its caller facet")
     callee_identity, callee_payload = publication(Path(callee.artifact))?
-    target = target_configuration(request.rustc)?.domain_triple(facet.domain)
+    configuration = target_configuration(request.rustc)?
+    target = configuration.domain_triple(facet.domain)
     driver = fingerprint(toolchain.compiler_facts + [toolchain.driver_observation])?
     compiler = native_compiler_fingerprint(request.rustc)?
-    caller_facet = fingerprint([CALLER_ABI, facet.package] + items)?
+    support = caller_support(toolchain)?
+    support_unit, support_payload = publication(Path(support.path))?
+    features = sorted(facet.features)
+    caller_facet = fingerprint([CALLER_ABI, facet.package, str(features)] + items)?
     key = fingerprint(
-        [CALLER_RECEIPT_SCHEMA, caller_facet, compiler, driver, target, facet.domain.value(), request.profile,
-         callee_identity, callee_payload] + rust_arguments(request.profile),
+        [
+            CALLER_RECEIPT_SCHEMA, caller_facet, compiler, driver, target, facet.domain.value(), request.profile,
+            facet.version, callee_identity, callee_payload, support_unit, support_payload,
+        ] + rust_arguments(request.profile),
     )?
     return Ok(CallerBake(
         key=key, facet=caller_facet, name=rust_unit_name("caller", callee.crate_name, caller_facet),
         target=target, profile=request.profile, items=items, callee_identity=callee_identity, callee_payload=callee_payload,
+        support=support, support_unit=support_unit, features=features,
+        panic_policy=panic_policy(configuration, facet.domain),
         host=facet.domain == DependencyDomain.Host,
     ))
 
@@ -105,55 +134,132 @@ def prepare_projection(
     2. Compile the projection against the exact admitted callee with the pinned Rust compiler.
     3. Seal the native output, closure, and caller receipt under a single unit identity.
     """
-    # 1. The checked Loaf publication owns export eligibility and source mapping.
-    manifest = Path(callee.directory).joinpath(f"{artifact_stem(callee.loaf)}.incnlib")
-    surface = parse_json(caller_driver(toolchain, ["--rust-caller-exports", manifest.0] + bake.items).map_err(
+    # 1. Read the checked interface and native headers from the same callee publication.
+    generated = io_result(TemporaryDirectory.try_new_with(".caller-", "", Some(store.parent())))?
+    stage = generated.path()
+    base = Path(callee.directory)
+    stem = artifact_stem(callee.loaf)
+    manifest = base.joinpath(f"{stem}.incnlib")
+    bindings = caller_bindings(base.joinpath(f"{stem}.native.json"), bake.support, toolchain)?
+    search = sorted(list(set(request.registry.search + request.toolchain_search + [callee.directory] + callee.search)))
+    mut native = CallerNativeSelection(
+        crate_name="incan_caller", key=bake.key, profile=bake.profile, host=bake.host,
+        bindings=bindings, search=search,
+    )
+    native.bindings.append(NativeCrate(name=callee.crate_name, path=callee.artifact))
+    selection = stage.joinpath("selection.json")
+    write(selection, json_text(caller_native_document(
+        native, standard_interfaces(bake, request)?, bake.target, toolchain,
+    ))?)?
+    arguments = ["--rust-caller-exports", manifest.0, bake.key, selection.0, callee.crate_name] + bake.items
+    surface = parse_json(caller_driver(toolchain, arguments).map_err(
         (reason) => projection_refusal(facet, sites, bake.items, reason),
     )?)?
     if required_text(surface, "package")? != facet.package or required_text(surface, "version")? != facet.version:
         return Err(projection_refusal(facet, sites, bake.items, "the checked callee publication names a different Loaf"))
-    # 2. The generated source is private scratch and its bindings are admitted before it compiles.
-    generated = io_result(TemporaryDirectory.try_new_with(".caller-", "", Some(store.parent())))?
-    stage = generated.path()
+    # 2. The carrier imports its callee under the private implementation alias.
     source = stage.joinpath("caller.rs")
     artifact = stage.joinpath(artifact_name(bake))
     write(source, required_text(surface, "source")?)?
-    callee_binding = NativeCrate(name=required_text(surface, "callee_extern")?, path=callee.artifact)
-    search = sorted(list(set(request.registry.search + request.toolchain_search + [callee.directory] + callee.search)))
-    compile_projection(
-        bake, source, artifact, callee_binding, search, request, toolchain,
-    ).map_err((reason) => projection_refusal(facet, sites, bake.items, reason))?
+    callee_alias = required_text(surface, "callee_extern")?
+    native.bindings[len(native.bindings) - 1] = NativeCrate(name=callee_alias, path=callee.artifact)
+    receipt = stage.joinpath(CALLER_RECEIPT)
+    publish(receipt, json_text(projection_receipt(bake, surface)?)?)?
+    compile_caller(native, source, artifact, request.rustc, toolchain).map_err(
+        (reason) => projection_refusal(facet, sites, bake.items, reason),
+    )?
     if publication(Path(callee.artifact))? != (bake.callee_identity, bake.callee_payload):
         return Err(projection_refusal(facet, sites, bake.items, "the callee unit changed during the bake"))
     # 3. Retain the checked source map with the artifact and the native edge.
     closure = stage.joinpath("native.json")
-    publish(closure, json_text(rust_native_document([callee_binding], search, native_anchors()?))?)?
-    receipt = stage.joinpath(CALLER_RECEIPT)
-    publish(receipt, json_text(projection_receipt(bake, surface)?)?)?
-    fact = seal_rust(
-        store, bake.key, bake.name, bake.key, [], stage, [artifact, receipt], [closure], facet.project, [callee.artifact],
+    publish(closure, json_text(rust_native_document(native.bindings, native.search, native_anchors()?))?)?
+    _ = seal_rust(
+        store, bake.key, bake.name, bake.key, [], directory, [artifact, receipt], [closure], facet.project,
+        [binding.path for binding in native.bindings],
     )?
-    _ = view_directory(store, fact, directory)?
     return Ok(None)
 
 
-def compile_projection(
-    bake: CallerBake, source: Path, artifact: Path, callee: NativeCrate, search: list[str], request: RustBuild,
-    toolchain: Toolchain,
+def caller_bindings(path: Path, support: NativeCrate, toolchain: Toolchain) -> Result[list[NativeCrate], str]:
+    """Keep the exact native types already available through the selected callee and its runtime."""
+    anchors = native_anchors()?
+    mut bindings = [support]
+    for alias, reference in native_bindings(path, toolchain.native_closures)?:
+        artifact = closure_reference(path.parent(), reference, anchors)?
+        if alias == support.name:
+            if artifact != support.path and publication(Path(artifact))? != publication(Path(support.path))?:
+                return Err("caller support differs from the runtime selected by the callee")
+        else:
+            bindings.append(NativeCrate(name=alias, path=artifact))
+    return Ok(bindings)
+
+
+def standard_interfaces(bake: CallerBake, request: RustBuild) -> Result[list[str], str]:
+    """Name installed checked contracts from which a selected provider export may take its capability."""
+    root = match bake.host:
+        true => release_directory()?
+        false => toolchain_directory()?
+    mut interfaces: list[str] = []
+    for package in standard_packages(request.manifests)?:
+        stem = artifact_stem(package.name)
+        path = root.joinpath("loaves").joinpath(stem).joinpath(bake.profile).joinpath(f"{stem}.incnlib")
+        interfaces.append(path.0)
+    return Ok(interfaces)
+
+
+pub def caller_native_document(
+    selected: CallerNativeSelection, manifests: list[str], target: str, toolchain: Toolchain,
+) -> JsonValue:
+    """Pass the same admitted native closure to the compiler's header reader and to the caller linker."""
+    return JsonValue.object({
+        "sysroot": JsonValue.string(toolchain.sysroot),
+        "target": JsonValue.string(target),
+        "manifests": JsonValue.array([JsonValue.string(path) for path in manifests]),
+        "externs": JsonValue.array([
+            JsonValue.array([JsonValue.string(binding.name), JsonValue.string(binding.path)])
+            for binding in selected.bindings
+        ]),
+        "search": JsonValue.array([JsonValue.string(path) for path in selected.search]),
+    })
+
+
+pub def compile_caller(
+    selected: CallerNativeSelection, source: Path, artifact: Path, rustc: str, toolchain: Toolchain,
 ) -> Result[None, str]:
-    """Use the ordinary native Rust invocation and keep the generated crate's name distinct from its callee."""
+    """Materialize one Rust caller artifact against the admitted native closure with the pinned compiler."""
     mut arguments = [
-        source.0, "--crate-name", "incan_caller", "--crate-type", "rlib", "--edition", "2024",
-        "--extern", f"{callee.name}={callee.path}", "--sysroot", toolchain.sysroot,
-        "-C", unit_metadata(bake.key), "-o", artifact.0,
+        source.0, "--crate-name", selected.crate_name, "--crate-type", "rlib", "--edition", "2024",
+        "--sysroot", toolchain.sysroot, "-C", unit_metadata(selected.key), "-o", artifact.0,
     ]
-    for path in search:
+    arguments.extend(extern_arguments(selected.bindings))
+    for path in selected.search:
         arguments.extend(["-L", f"dependency={path}"])
-    arguments.extend(rust_arguments(bake.profile))
-    arguments.extend(rustc_target_arguments(bake.host))
-    arguments.extend(remap_arguments(source.parent().0, [], Path(request.rustc).parent().parent().0)?)
+    arguments.extend(rust_arguments(selected.profile))
+    arguments.extend(rustc_target_arguments(selected.host))
+    arguments.extend(remap_arguments(source.parent().0, [], Path(rustc).parent().parent().0)?)
     environment = {"CARGO_MANIFEST_DIR": source.parent().0}
-    return invoke_rustc(request.rustc, arguments, environment, false, bake.name)
+    return invoke_rustc(rustc, arguments, environment, false, selected.crate_name)
+
+
+def caller_support(toolchain: Toolchain) -> Result[NativeCrate, str]:
+    """Link the same installed runtime boundary that the exact Incan provider reaches."""
+    selected = [native for native in toolchain.externs if native.name == str(PRIMITIVES)]
+    if len(selected) != 1:
+        return Err("the selected toolchain has no unique Rust caller support crate")
+    return Ok(selected[0])
+
+
+def panic_policy(configuration: TargetConfiguration, domain: DependencyDomain) -> str:
+    """Record the pinned native target's panic behavior without changing the host's runtime."""
+    selected = match domain:
+        DependencyDomain.Host => configuration.host_configuration()
+        _ => configuration
+    if let Some(cfg) = selected.cfg:
+        if "unwind" in cfg.values.get("panic", []):
+            return "unwind"
+        if "abort" in cfg.values.get("panic", []):
+            return "abort"
+    return "unknown"
 
 
 def artifact_name(bake: CallerBake) -> str:
@@ -163,19 +269,37 @@ def artifact_name(bake: CallerBake) -> str:
 
 def projection_receipt(bake: CallerBake, surface: JsonValue) -> Result[JsonValue, str]:
     """Name the carrier, its exact producer input, the checked source map, and compiler and target compatibility."""
+    compiler = required_text(surface, "compiler")?
+    exports = json_result(surface.require("exports"))?
+    types = json_result(surface.require("types"))?
+    shape = fingerprint([CALLER_ABI, json_text(exports)?, json_text(types)?])?
     return Ok(JsonValue.object({
         "schema": JsonValue.string(CALLER_RECEIPT_SCHEMA),
         "abi": JsonValue.string(CALLER_ABI),
-        "package": json_result(surface.require("package"))?,
-        "version": json_result(surface.require("version"))?,
-        "compiler": json_result(surface.require("compiler"))?,
+        "package_name": json_result(surface.require("package"))?,
+        "package_version": json_result(surface.require("version"))?,
+        "compiler_version_range": JsonValue.string(f"={compiler}"),
+        "manifest_schema_version": JsonValue.string(CALLER_RECEIPT_SCHEMA),
+        "caller_abi_version": JsonValue.string(f"{CALLER_ABI}:{shape}"),
         "manifest_format": json_result(surface.require("manifest_format"))?,
+        "support_unit": JsonValue.string(bake.support_unit),
+        "support_version": JsonValue.string("1"),
         "target": JsonValue.string(bake.target),
         "profile": JsonValue.string(bake.profile),
-        "caller_facet": JsonValue.string(bake.facet),
+        "caller_facet_id": JsonValue.string(bake.facet),
         "caller_unit": JsonValue.string(bake.key),
+        "oven_receipt": JsonValue.string(bake.key),
+        "asset": JsonValue.string(f"{bake.key}.loaf"),
         "callee_unit": JsonValue.string(bake.callee_identity),
         "callee_payload": JsonValue.string(bake.callee_payload),
+        "features": JsonValue.array([JsonValue.string(feature) for feature in bake.features]),
+        "exports": exports,
+        "types": types,
+        "panic_policy": JsonValue.string(bake.panic_policy),
+        "no_std": JsonValue.string("unsupported"),
+        "c_abi": JsonValue.string("unsupported"),
+        "dynamic_plugins": JsonValue.string("unsupported"),
+        "allocator": JsonValue.string("host"),
         "items": JsonValue.array([JsonValue.string(item) for item in bake.items]),
         "source_map": json_result(surface.require("source_map"))?,
     }))
