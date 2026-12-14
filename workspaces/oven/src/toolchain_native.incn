@@ -120,25 +120,20 @@ def publish_prepared(arguments: list[str]) -> Result[None, str]:
     mut unit = read_unit(read_unit_document(path)?)?
     if get_or("SELFBUILD_METADATA_ONLY", "") == "1":
         unit.kind = "metadata-only"
+    unit.open_native_callables = get_or("SELFBUILD_OPEN_CALLABLES", "") == "1"
     # 2. An input edit during compilation cannot be certified as the completed producer's identity.
     toolchain = load_toolchain()?
     key = unit_key(unit, toolchain)?
     identity = Path(f"{path.0}.identity")
     if arguments[MODE_ARGUMENT] == "identify":
         publish(identity, key.digest)?
-        return publish(
-            Path(f"{path.0}.arguments"),
-            "\n".join(
-                compiled_arguments(
-                    unit.profile,
-                    key.codegen,
-                    unit.project_root,
-                    unit.kind in ["program", "test"],
-                    dependency_source_roots(unit),
-                    toolchain.sysroot,
-                )?,
-            ),
-        )
+        mut native = compiled_arguments(
+            unit.profile, key.codegen, unit.project_root, unit.kind in ["program", "test"],
+            dependency_source_roots(unit), toolchain.sysroot,
+        )?
+        if unit.open_native_callables:
+            native.append("--open-native-callables")
+        return publish(Path(f"{path.0}.arguments"), "\n".join(native))
     if read(identity)? != key.digest:
         return Err("prepared unit inputs changed while compiling")
     # 3. Graph publication reuses the checked export producer and binds its independent proof to this native view.

@@ -142,6 +142,8 @@ pub model UnitDescription:
     pub kind: str = "program"
     # The selected ordinary library's Oven-owned output contract; it does not change the compiler's descriptor wire.
     pub library_publication: str = ""
+    # One native library identity per Loaf selects whether its generic source declarations have native bodies.
+    pub open_native_callables: bool = false
     pub program_entries: list[str] = []
     # Further test modules a test unit compiles beside its entry, in run order: the modules that share a plain
     # session-scoped conftest fixture with it, whose tests run in one process.
