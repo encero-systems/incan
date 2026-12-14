@@ -95,6 +95,9 @@ pub fn builder_location(builder: &Builder, span: &HirSourceSpan) -> SourceSpan {
 /// Map a local or proven model field into the native frame, which reserves local zero for return.
 pub fn scalar_place(builder: &mut Builder, value: &SourcePlace, span: &SourceSpan) -> Result<Place, String> {
     validate_callback_place(builder, value)?;
+    if let Some(field) = crate::open_trait_fields::project(builder, value, false, span)? {
+        return Ok(field);
+    }
     if let Some(projected) = union_projection(builder, value, span)? {
         return Ok(projected);
     }

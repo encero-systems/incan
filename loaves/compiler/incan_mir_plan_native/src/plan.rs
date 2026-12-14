@@ -327,6 +327,20 @@ pub enum GenericLayoutType {
     CallableView(Vec<GenericLayoutType>, bool),
 }
 
+impl GenericLayoutType {
+    /// Detect when stored payloads impose a derive predicate. References and callable signatures lend or describe
+    /// the named type without requiring its implementation of the storage derive.
+    pub fn stores_parameter(&self, parameter: &str) -> bool {
+        match self {
+            Self::Parameter(name) => name == parameter,
+            Self::Applied(_, arguments) | Self::Tuple(arguments) => {
+                arguments.iter().any(|argument| argument.stores_parameter(parameter))
+            }
+            Self::Concrete(_) | Self::FunctionPointer(_) | Self::CallableView(..) | Self::SharedReference(_) => false,
+        }
+    }
+}
+
 /// One checked source trait in the Loaf that declares it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OpenTrait {
@@ -338,8 +352,27 @@ pub struct OpenTrait {
     pub supertraits: Vec<OpenBound>,
     /// Checked associated functions and methods in declaration order.
     pub methods: Vec<OpenTraitMethod>,
+    /// Checked storage requirements represented as Rust reference accessors.
+    pub fields: Vec<OpenTraitField>,
     /// Concrete implementations authorized by the checker's adoption or primitive adapter.
     pub implementations: Vec<OpenTraitImplementation>,
+}
+
+/// One checked field requirement of a source trait.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenTraitField {
+    /// The authored name of the required field.
+    pub name: String,
+    /// The checked stored type after binding the declaring trait's parameters.
+    pub ty: GenericLayoutType,
+}
+
+impl OpenTraitField {
+    /// Name the trait slot that lends the authenticated adopter storage with the requested access.
+    pub fn accessor(name: &str, mutable: bool) -> String {
+        let mode = if mutable { "write" } else { "read" };
+        format!("__incan_field_{mode}_{name}")
+    }
 }
 
 /// A checked associated callable. A default invokes the same native body as an open Incan frame.
@@ -366,6 +399,8 @@ pub struct OpenTraitImplementation {
     pub arguments: Vec<GenericLayoutType>,
     /// Slot spelling and checked defining executable body, in trait declaration order.
     pub methods: Vec<(String, String)>,
+    /// Native stored field names selected by conformance, in requirement declaration order.
+    pub fields: Vec<String>,
 }
 
 /// One source field in a generic ADT, in declaration order and with its checked visibility.

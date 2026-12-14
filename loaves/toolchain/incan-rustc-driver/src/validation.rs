@@ -478,7 +478,13 @@ fn validate_declarations(
         let open_local = external.path.strip_prefix("crate::").is_some_and(|name| {
             if let Some((owner, slot)) = name.split_once("::") {
                 return plan.open_traits.iter().any(|definition| {
-                    definition.name == owner && definition.methods.iter().any(|method| method.name == slot)
+                    definition.name == owner
+                        && (definition.methods.iter().any(|method| method.name == slot)
+                            || definition.fields.iter().any(|field| {
+                                [false, true].into_iter().any(|mutable| {
+                                    incan_mir_plan_native::OpenTraitField::accessor(&field.name, mutable) == slot
+                                })
+                            }))
                 });
             }
             plan.functions.iter().any(|frame| {
