@@ -1,0 +1,729 @@
+//! Lower generic native items from the defining library's checked bodies.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+
+use incan_mir_plan_native::{
+    CalleeKind, EnumDeclaration, ExternalFunction, Function, OpenOwner, OpenParameter, PlanExport, PlanType,
+    TerminatorKind, list_leaf_type, tuple_element_type,
+};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, PrimitiveTraitAdapter};
+use incan_semantics_core::{CanonicalSymbolId, IncanType, encode_incan_symbol_identity};
+
+use crate::decorator_caches::DecoratorFrame;
+use crate::frame_instances::{external_index, merge_indexed};
+use crate::function_frames::{LoweredFrame, lower_function};
+use crate::lowering::Inventories;
+use crate::program_context::ProgramContext;
+
+/// One checked callable to publish in its declaring native library.
+pub struct OpenDeclaration {
+    /// Ordered owner binders followed by callable binders.
+    pub parameters: Vec<OpenParameter>,
+    /// The checked owner of an inherent method or associated function.
+    pub method: Option<OpenMethod>,
+    /// Self scope of a checked source trait body or implementation.
+    pub source_self: OpenSelf,
+}
+
+/// Bind Self to its checked declaration, independently of the authored binder name.
+pub enum OpenSelf {
+    /// A free function or a method whose generic owner supplies Self.
+    Inherent,
+    /// The first native binder is Self of a source trait's checked default.
+    TraitDefault,
+    /// The exact concrete adopter and, where selected, its authenticated primitive receiver.
+    Adopter {
+        /// Checked concrete type that owns the implementing body.
+        owner: IncanType,
+        /// Registered primitive payload field and receiver contract.
+        primitive: Option<PrimitiveTraitAdapter>,
+    },
+}
+
+/// The selected checked nominal and receiver contract for an inherent callable.
+pub struct OpenMethod {
+    /// The source type that owns the inherent item.
+    pub nominal: CanonicalSymbolId,
+    /// Rust-visible method spelling.
+    pub name: String,
+    /// Leading binder slots owned by the enclosing impl.
+    pub binders: usize,
+    /// Whether the first parameter is the method receiver.
+    pub receiver: bool,
+    /// Whether this method is available to Rust callers of the type.
+    pub public: bool,
+}
+
+/// Rust symbol of a free open item, derived from the checked callable's full identity.
+pub(crate) fn item_name(identity: &CanonicalSymbolId) -> String {
+    format!("__incan_open_{}", encode_incan_symbol_identity(identity))
+}
+
+/// Read each selected declaration once. Missing or unsupported native shapes stay available as checked bodies
+/// to Incan consumers and carry a separate refusal for the Rust projection.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish(
+    declarations: &BTreeMap<CanonicalSymbolId, OpenDeclaration>,
+    source_traits: &BTreeMap<CanonicalSymbolId, crate::OpenSourceTrait>,
+    template_constructors: &crate::native_type_identity::ConstructorIndex,
+    modules: &[BodyIrModule],
+    templates: &Arc<BodyIrModule>,
+    context: &BodyIrModule,
+    program: &ProgramContext,
+    sources: &[String],
+    files: &[String],
+    intrinsics: &mut Vec<EnumDeclaration>,
+    inventories: &mut Inventories,
+) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
+    let source_bodies = checked_open_bodies(modules, sources, files);
+    let mut traits = crate::open_source_traits::SourceTraitItems::checked(
+        source_traits,
+        template_constructors,
+        templates,
+        &source_bodies,
+    )?;
+    crate::open_trait_adoptions::retain(&mut traits, source_traits, template_constructors, templates, modules)?;
+    let private = private_helpers(declarations, &source_bodies, templates);
+    let required = &traits.required;
+    let requested = declarations.keys().chain(private.keys()).chain(required.keys());
+    let callees = Arc::new(
+        declarations
+            .iter()
+            .chain(&private)
+            .chain(required)
+            .map(|(identity, _)| (identity.clone(), format!("crate::{}", item_name(identity))))
+            .collect(),
+    );
+    let identities = requested
+        .clone()
+        .map(|identity| (item_name(identity), identity))
+        .collect::<BTreeMap<_, _>>();
+    let layouts = OpenLayouts::checked(templates);
+    let method_headers = Arc::new(
+        declarations
+            .iter()
+            .chain(&private)
+            .filter_map(|(identity, declaration)| {
+                let method = declaration.method.as_ref().filter(|method| method.receiver)?;
+                let (body, ..) = source_bodies.get(identity).copied().flatten()?;
+                Some((
+                    identity.clone(),
+                    Arc::new(crate::open_method_calls::Header::checked(body, declaration, method)),
+                ))
+            })
+            .collect(),
+    );
+    let first_frame = inventories.functions.len();
+    let first_external = inventories.externals.len();
+    let mut pending = declarations
+        .iter()
+        .filter_map(|(identity, declaration)| {
+            declaration
+                .method
+                .as_ref()
+                .is_none_or(|method| method.public)
+                .then_some(identity)
+        })
+        .chain(required.keys())
+        .collect::<VecDeque<_>>();
+    let native_slots = Arc::new(std::mem::take(&mut traits.slots));
+    let mut reached = BTreeSet::new();
+    let mut refused = BTreeMap::new();
+    while let Some(identity) = pending.pop_front() {
+        if !reached.insert(identity) {
+            continue;
+        }
+        let Some(Some((body, source, file))) = source_bodies.get(identity) else {
+            refused.insert(
+                identity.clone(),
+                "no unique checked body of the open declaration is available".into(),
+            );
+            continue;
+        };
+        let declaration = declarations
+            .get(identity)
+            .or_else(|| private.get(identity))
+            .or_else(|| required.get(identity))
+            .ok_or("open call reach contains an unknown checked declaration")?;
+        let result = method_owner(identity, declaration, templates).and_then(|owner| {
+            lower(
+                body,
+                declaration,
+                owner,
+                context,
+                program,
+                source,
+                file,
+                &layouts,
+                &callees,
+                &method_headers,
+                &native_slots,
+                templates,
+                intrinsics,
+            )
+        });
+        let (mut frame, externals) = match result {
+            Ok((frame, externals, instances, lifted)) if instances.is_empty() && lifted.is_empty() => {
+                (frame, externals)
+            }
+            Ok(_) => {
+                refused.insert(
+                    identity.clone(),
+                    "forwarding requires an open native callee or callable bound".into(),
+                );
+                continue;
+            }
+            Err(reason) => {
+                refused.insert(identity.clone(), reason);
+                continue;
+            }
+        };
+        frame.name = item_name(identity);
+        pending.extend(open_calls(&frame).filter_map(|(path, _)| identities.get(path).copied()));
+        if frame.open_owner.is_none() && declarations.contains_key(identity) {
+            inventories.open_exports.push(PlanExport {
+                name: encode_incan_symbol_identity(identity),
+                path: format!("crate::{}", frame.name),
+            });
+        }
+        inventories.functions.push(frame.into());
+        inventories.externals.extend(externals);
+    }
+    settle_forwarding(identities, inventories, first_frame, first_external, &mut refused)?;
+    let rejected = refused.keys().map(item_name).collect::<BTreeSet<_>>();
+    for definition in &mut traits.traits {
+        definition
+            .implementations
+            .retain(|implementation| implementation.methods.iter().all(|(_, body)| !rejected.contains(body)));
+    }
+    inventories.open_exports.extend(traits.exports());
+    inventories.open_traits.extend(traits.traits);
+    Ok(refused)
+}
+
+/// The source-owned checked body and its own diagnostics, borrowed until its native frame is complete.
+pub(crate) type SourceBody<'a> = (&'a Body, &'a str, &'a str);
+
+/// Retain canonical body identities from the defining Loaf; an ambiguous definition grants no executable body.
+fn checked_open_bodies<'a>(
+    modules: &'a [BodyIrModule],
+    sources: &'a [String],
+    files: &'a [String],
+) -> BTreeMap<&'a CanonicalSymbolId, Option<SourceBody<'a>>> {
+    let mut bodies = BTreeMap::new();
+    for (module, (source, file)) in modules.iter().zip(sources.iter().zip(files)) {
+        for body in &module.bodies {
+            if let Some(identity) = &body.canonical {
+                bodies
+                    .entry(identity)
+                    .and_modify(|previous| *previous = None)
+                    .or_insert(Some((body, source.as_str(), file.as_str())));
+            }
+        }
+    }
+    bodies
+}
+
+/// Index the exact checked private functions and inherent methods reachable from public open declarations.
+fn private_helpers(
+    public: &BTreeMap<CanonicalSymbolId, OpenDeclaration>,
+    bodies: &BTreeMap<&CanonicalSymbolId, Option<SourceBody<'_>>>,
+    templates: &BodyIrModule,
+) -> BTreeMap<CanonicalSymbolId, OpenDeclaration> {
+    use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace};
+    let mut owners = BTreeMap::<_, Vec<_>>::new();
+    for template in &templates.nominal_declarations {
+        if !template.type_parameters.is_empty() && crate::decls::library_item(template).is_empty() {
+            owners.entry(&template.canonical.origin).or_default().push(template);
+        }
+    }
+    let owner_headers = public
+        .values()
+        .filter_map(|declaration| {
+            declaration
+                .method
+                .as_ref()
+                .map(|method| (&method.nominal, &declaration.parameters[..method.binders]))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut private = BTreeMap::new();
+    for (&identity, body) in bodies {
+        let Some((body, _, _)) = body else { continue };
+        if public.contains_key(identity) {
+            continue;
+        }
+        let owner = match identity.kind {
+            SemanticSourceTargetKind::Function if !body.type_parameters.is_empty() => None,
+            SemanticSourceTargetKind::Method if identity.namespace == SymbolNamespace::Member => {
+                let Some(owners) = owners.get(&identity.origin) else {
+                    continue;
+                };
+                let mut matching = owners.iter().copied().filter(|owner| {
+                    owner.canonical.declaration_span.start <= identity.declaration_span.start
+                        && identity.declaration_span.end <= owner.canonical.declaration_span.end
+                });
+                let Some(owner) = matching.next().filter(|_| matching.next().is_none()) else {
+                    continue;
+                };
+                Some(owner)
+            }
+            _ => continue,
+        };
+        let mut parameters = owner.map_or_else(Vec::new, |owner| {
+            if let Some(header) = owner_headers.get(&owner.canonical) {
+                return header.to_vec();
+            }
+            owner
+                .type_parameters
+                .iter()
+                .cloned()
+                .map(|name| OpenParameter {
+                    name,
+                    bounds: Vec::new(),
+                })
+                .collect()
+        });
+        let own = body
+            .type_parameters
+            .iter()
+            .filter(|name| !parameters.iter().any(|binder| &binder.name == *name))
+            .cloned()
+            .map(|name| OpenParameter {
+                name,
+                bounds: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        parameters.extend(own);
+        let method = owner.map(|owner| OpenMethod {
+            nominal: owner.canonical.clone(),
+            name: identity.declaration_name.clone(),
+            binders: owner.type_parameters.len(),
+            receiver: body
+                .locals
+                .first()
+                .is_some_and(|local| crate::classes::receiver_mode(&local.origin).is_some()),
+            public: false,
+        });
+        private.insert(
+            identity.clone(),
+            OpenDeclaration {
+                parameters,
+                method,
+                source_self: OpenSelf::Inherent,
+            },
+        );
+    }
+    private
+}
+
+/// Borrow the original checked generic layout carriers before specialization rewrites their field tables.
+struct OpenLayouts {
+    paths: Arc<BTreeMap<String, String>>,
+    positions: Arc<BTreeMap<String, Option<usize>>>,
+}
+
+impl OpenLayouts {
+    /// Index the checked native path and source carrier aliases in one pass for all open frames.
+    fn checked(templates: &BodyIrModule) -> Self {
+        let mut paths = BTreeMap::new();
+        let mut positions = BTreeMap::<_, Option<_>>::new();
+        for (position, nominal) in templates.nominal_declarations.iter().enumerate() {
+            if nominal.type_parameters.is_empty() {
+                continue;
+            }
+            let item = crate::decls::library_item(nominal);
+            let path = if item.is_empty() {
+                format!("crate::{}", nominal.name)
+            } else {
+                item.to_owned()
+            };
+            paths.insert(nominal.name.clone(), path.clone());
+            paths.insert(nominal.template_carrier_name(), path.clone());
+            positions
+                .entry(path)
+                .and_modify(|previous| *previous = None)
+                .or_insert(Some(position));
+        }
+        Self {
+            paths: Arc::new(paths),
+            positions: Arc::new(positions),
+        }
+    }
+}
+
+/// Find the exact native layout from the canonical declaration selected by checking.
+fn method_owner(
+    identity: &CanonicalSymbolId,
+    declaration: &OpenDeclaration,
+    templates: &BodyIrModule,
+) -> Result<Option<OpenOwner>, String> {
+    let Some(method) = &declaration.method else {
+        return Ok(None);
+    };
+    let nominal = templates
+        .nominal_declarations
+        .iter()
+        .find(|nominal| nominal.canonical == method.nominal)
+        .ok_or("open method has no checked native nominal")?;
+    Ok(Some(OpenOwner {
+        item: nominal.name.clone(),
+        method: if method.public {
+            method.name.clone()
+        } else {
+            item_name(identity)
+        },
+        binders: method.binders,
+        receiver: method.receiver,
+        public: method.public,
+    }))
+}
+
+/// One checked substitution from a defining item's binders to a native reader's type arguments.
+struct Reader {
+    caller: usize,
+    arguments: Vec<PlanType>,
+}
+
+/// Propagate scoped requirements through the checked call graph and omit readers of refused declarations.
+fn settle_forwarding(
+    symbols: BTreeMap<String, &CanonicalSymbolId>,
+    inventories: &mut Inventories,
+    first_frame: usize,
+    first_external: usize,
+    refused: &mut BTreeMap<CanonicalSymbolId, String>,
+) -> Result<(), String> {
+    let frames = &mut inventories.functions[first_frame..];
+    let positions = frames
+        .iter()
+        .enumerate()
+        .map(|(index, frame)| (frame.name.clone(), index))
+        .collect::<BTreeMap<_, _>>();
+    let mut readers = Vec::new();
+    readers.resize_with(frames.len(), Vec::<Reader>::new);
+    let mut failures = BTreeMap::new();
+    for (caller, frame) in frames.iter().enumerate() {
+        for (path, arguments) in open_calls(frame) {
+            if let Some(&callee) = positions.get(path) {
+                readers[callee].push(Reader {
+                    caller,
+                    arguments: arguments.to_vec(),
+                });
+            } else {
+                failures.insert(caller, format!("open call requires unavailable declaration `{path}`"));
+            }
+        }
+    }
+    let mut changes = (0..frames.len()).collect::<VecDeque<_>>();
+    while let Some(callee) = changes.pop_front() {
+        if let Some(reason) = failures.get(&callee).cloned() {
+            for reader in &readers[callee] {
+                if let std::collections::btree_map::Entry::Vacant(slot) = failures.entry(reader.caller) {
+                    slot.insert(reason.clone());
+                    changes.push_back(reader.caller);
+                }
+            }
+            continue;
+        }
+        let parameters = frames[callee].open_parameters.clone();
+        for reader in &readers[callee] {
+            if failures.contains_key(&reader.caller) {
+                continue;
+            }
+            let function = frames[reader.caller].make_mut();
+            let before = predicate_count(function);
+            for (argument, parameter) in reader.arguments.iter().zip(&parameters) {
+                for bound in &parameter.bounds {
+                    retain_predicate(&mut function.open_parameters, argument, bound);
+                }
+            }
+            if predicate_count(function) != before {
+                changes.push_back(reader.caller);
+            }
+        }
+    }
+    for (slot, reason) in failures {
+        if let Some(&identity) = symbols.get(&frames[slot].name) {
+            refused.insert(identity.clone(), reason);
+        }
+    }
+    let rejected = refused.keys().map(item_name).collect::<BTreeSet<_>>();
+    inventories.functions.retain(|frame| !rejected.contains(&frame.name));
+    inventories.open_exports.retain(|export| {
+        export
+            .path
+            .strip_prefix("crate::")
+            .is_none_or(|name| !rejected.contains(name))
+    });
+    let unsettled = inventories.externals.split_off(first_external);
+    let additions = unsettled
+        .into_iter()
+        .filter(|external| {
+            external
+                .path
+                .strip_prefix("crate::")
+                .is_none_or(|name| !rejected.contains(name))
+        })
+        .collect();
+    merge_indexed(&mut inventories.externals, &mut external_index(), additions)
+}
+
+/// Read only selected open call edges, leaving closed callee resolution independent.
+fn open_calls(frame: &Function) -> impl Iterator<Item = (&str, &[PlanType])> {
+    frame.blocks.iter().filter_map(|block| {
+        let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
+            return None;
+        };
+        let CalleeKind::Instantiated(path, types) = &callee.kind else {
+            return None;
+        };
+        let name = path.strip_prefix("crate::")?;
+        name.starts_with("__incan_open_").then_some((name, types.as_slice()))
+    })
+}
+
+/// The requirements only grow during propagation, so their count detects whether a reader changed.
+fn predicate_count(frame: &Function) -> usize {
+    frame
+        .open_parameters
+        .iter()
+        .map(|parameter| parameter.bounds.len())
+        .sum()
+}
+
+/// Scope the same layout tables to one frame's checked binders and use ordinary checked MIR lowering.
+#[allow(clippy::too_many_arguments)]
+fn lower(
+    body: &Body,
+    declaration: &OpenDeclaration,
+    owner: Option<OpenOwner>,
+    context: &BodyIrModule,
+    program: &ProgramContext,
+    source: &str,
+    file: &str,
+    layouts: &OpenLayouts,
+    callees: &Arc<BTreeMap<CanonicalSymbolId, String>>,
+    method_headers: &Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_method_calls::Header>>>,
+    native_slots: &Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_source_traits::NativeSourceSlot>>>,
+    templates: &Arc<BodyIrModule>,
+    intrinsics: &mut Vec<EnumDeclaration>,
+) -> Result<LoweredFrame, String> {
+    if let Some(reason) = body.first_representation_gap() {
+        return Err(reason.to_owned());
+    }
+    let mut open = program.clone();
+    let constructors = Arc::make_mut(&mut open.constructors);
+    constructors.binders = declaration
+        .parameters
+        .iter()
+        .map(|binder| binder.name.clone())
+        .collect();
+    constructors.open_layouts = Arc::clone(&layouts.paths);
+    constructors.open_layout_positions = Arc::clone(&layouts.positions);
+    constructors.open_callees = Arc::clone(callees);
+    constructors.open_method_headers = Arc::clone(method_headers);
+    constructors.open_trait_slots = Arc::clone(native_slots);
+    constructors.open_templates = Some(Arc::clone(templates));
+    if matches!(declaration.source_self, OpenSelf::TraitDefault) {
+        constructors.open_self = Some(PlanType::Parameter(0, declaration.parameters[0].name.clone()));
+    } else if let OpenSelf::Adopter { owner, primitive } = &declaration.source_self {
+        let carrier = crate::layout_types::native_source_type(
+            constructors,
+            &context.nominal_declarations,
+            &context.enum_declarations,
+            &[],
+            owner,
+            intrinsics,
+            file,
+        )?;
+        constructors.open_self = Some(carrier);
+        if let Some(adapter) = primitive {
+            let carrier = crate::layout_types::context_free_type(&adapter.receiver_type)?;
+            constructors.open_primitive_receiver = Some((adapter.payload_field.clone(), carrier));
+        }
+    } else if let Some(method) = &owner {
+        let arguments = declaration.parameters[..method.binders]
+            .iter()
+            .enumerate()
+            .map(|(slot, binder)| {
+                Ok(PlanType::Parameter(
+                    u32::try_from(slot).map_err(|error| error.to_string())?,
+                    binder.name.clone(),
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        constructors.open_self = Some(PlanType::Applied(format!("crate::{}", method.item), arguments));
+    }
+    let previous = intrinsics.len();
+    if let Err(reason) = crate::options::retain_open_frame_carriers(constructors, context, intrinsics, body, file) {
+        intrinsics.truncate(previous);
+        return Err(reason);
+    }
+    let arguments = body
+        .type_parameters
+        .iter()
+        .cloned()
+        .map(incan_semantics_core::IncanType::TypeVar)
+        .collect::<Vec<_>>();
+    let lowered = lower_function(
+        context,
+        &open,
+        body,
+        &[],
+        source,
+        file,
+        intrinsics,
+        &arguments,
+        DecoratorFrame::Normal,
+        &[],
+    );
+    if !matches!(&lowered, Ok((_, _, instances, lifted)) if instances.is_empty() && lifted.is_empty()) {
+        intrinsics.truncate(previous);
+    }
+    let (mut frame, externals, instances, lifted) = lowered.map_err(|reason| reason.to_string())?;
+    frame.open_parameters.clone_from(&declaration.parameters);
+    frame.open_owner = owner;
+    infer_predicates(&mut frame, &externals, native_slots);
+    Ok((frame, externals, instances, lifted))
+}
+
+/// Retain requirements of the exact native operations selected by lowering.
+fn infer_predicates(
+    frame: &mut Function,
+    externals: &[ExternalFunction],
+    source_slots: &BTreeMap<CanonicalSymbolId, Arc<crate::open_source_traits::NativeSourceSlot>>,
+) {
+    let clone_trait = incan_lang::lang::traits::rust_paths(incan_lang::lang::traits::TraitId::Clone)[0];
+    let equality = crate::operators::comparison_trait_path(incan_semantics_core::body_ir::BinOp::Eq);
+    let ordering = crate::operators::comparison_trait_path(incan_semantics_core::body_ir::BinOp::Lt);
+    let eq_trait = equality.rsplit_once("::").map(|(owner, _)| owner);
+    let ord_trait = ordering.rsplit_once("::").map(|(owner, _)| owner);
+    for external in externals {
+        let Some((owner, _)) = external.path.rsplit_once("::") else {
+            continue;
+        };
+        if owner == clone_trait || Some(owner) == eq_trait || Some(owner) == ord_trait {
+            for argument in &external.type_arguments {
+                retain_predicate(&mut frame.open_parameters, argument, owner);
+            }
+        }
+        if let [argument] = external.type_arguments.as_slice()
+            && source_slots.values().any(|slot| slot.path == external.path)
+        {
+            retain_predicate(&mut frame.open_parameters, argument, owner);
+        }
+        retain_runtime_predicates(&mut frame.open_parameters, external);
+    }
+    for block in &frame.blocks {
+        if let TerminatorKind::Call(callee, ..) = &block.terminator.kind
+            && let CalleeKind::FormatValue(ty, debug) = &callee.kind
+        {
+            let bound = if *debug {
+                "core::fmt::Debug"
+            } else {
+                "core::fmt::Display"
+            };
+            retain_predicate(&mut frame.open_parameters, ty, bound);
+        }
+    }
+}
+
+/// Project the predicates of the collection operation selected by ordinary lowering.
+fn retain_runtime_predicates(parameters: &mut [OpenParameter], function: &ExternalFunction) {
+    let Some(operation) = function.path.strip_prefix("incan_native_runtime::") else {
+        return;
+    };
+    let Some((key, rest)) = function.type_arguments.split_first() else {
+        return;
+    };
+    let clone_bound = "core::clone::Clone";
+    let equality = "core::cmp::PartialEq";
+    let predicates = match operation {
+        "get_list" | "slice_list" | "slice_list_view" | "clone_list" | "extend_list" | "concat_list"
+        | "repeat_list" | "enumerate_list" | "zip_lists" | "clone_zip" | "poll_zip" | "clone_dict" => {
+            (true, &[clone_bound][..])
+        }
+        "clone_set" | "keys_dict" | "nth_dict" | "nth_set" => (false, &[clone_bound][..]),
+        "equal_list" | "unequal_list" | "contains_list" | "count_list" | "index_list" => (false, &[equality][..]),
+        "sorted_list" => (false, &[clone_bound, "core::cmp::Ord"][..]),
+        _ => (false, &[][..]),
+    };
+    for bound in predicates.1 {
+        retain_predicate(parameters, key, bound);
+        if predicates.0 {
+            for value in rest {
+                retain_predicate(parameters, value, bound);
+            }
+        }
+    }
+    const HASH: &[&str] = &["core::cmp::Eq", "core::hash::Hash"];
+    match operation {
+        "equal_set" | "unequal_set" | "empty_set" | "insert_set" | "contains_set" | "equal_dict" | "unequal_dict"
+        | "empty_dict" | "insert_dict" | "contains_dict" | "get_dict" | "borrow_mut_dict" | "optional_dict"
+        | "values_dict" | "default_dict" | "extend_list_set" | "extend_set" | "extend_dict" => {
+            for bound in HASH {
+                retain_predicate(parameters, key, bound);
+            }
+        }
+        _ => {}
+    }
+    if matches!(
+        operation,
+        "get_dict" | "optional_dict" | "default_dict" | "borrow_mut_dict" | "values_dict" | "extend_dict"
+    ) {
+        retain_predicate(parameters, key, "core::fmt::Display");
+    }
+    if matches!(
+        operation,
+        "values_dict" | "extend_dict" | "extend_list_set" | "extend_set"
+    ) {
+        retain_predicate(parameters, key, clone_bound);
+    }
+    if let Some(value) = rest.first() {
+        match operation {
+            "get_dict" | "optional_dict" | "default_dict" | "values_dict" | "extend_dict" => {
+                retain_predicate(parameters, value, clone_bound);
+            }
+            "equal_dict" | "unequal_dict" => retain_predicate(parameters, value, equality),
+            _ => {}
+        }
+    }
+}
+
+/// Type arguments of the admitted Rust aggregates carry the same ownership and formatting requirements.
+fn retain_predicate(parameters: &mut [OpenParameter], ty: &PlanType, bound: &str) {
+    match ty {
+        PlanType::Parameter(slot, _) => {
+            if let Some(parameter) = parameters.get_mut(*slot as usize)
+                && !parameter.bounds.iter().any(|existing| existing == bound)
+            {
+                parameter.bounds.push(bound.to_owned());
+            }
+        }
+        PlanType::List(leaf, _) | PlanType::ListRef(leaf, _) | PlanType::ListMutRef(leaf, _) => {
+            retain_predicate(parameters, &list_leaf_type(leaf), bound)
+        }
+        PlanType::Tuple(elements) | PlanType::TupleRef(elements) | PlanType::TupleMutRef(elements) => {
+            for element in elements {
+                retain_predicate(parameters, &tuple_element_type(element), bound);
+            }
+        }
+        PlanType::Set(leaf) | PlanType::SetRef(leaf) | PlanType::SetMutRef(leaf) => {
+            retain_predicate(parameters, &list_leaf_type(leaf), bound)
+        }
+        PlanType::Dict(key, value) | PlanType::DictRef(key, value) | PlanType::DictMutRef(key, value) => {
+            retain_predicate(parameters, &list_leaf_type(key), bound);
+            retain_predicate(parameters, &list_leaf_type(value), bound);
+        }
+        PlanType::ScalarRef(types)
+        | PlanType::ScalarMutRef(types)
+        | PlanType::NativeSlice(types)
+        | PlanType::SliceRef(types)
+        | PlanType::SliceMutRef(types) => {
+            for ty in types {
+                retain_predicate(parameters, ty, bound);
+            }
+        }
+        _ => {}
+    }
+}

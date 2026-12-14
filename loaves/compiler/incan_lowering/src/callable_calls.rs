@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 
 use incan_mir_plan_native::{
-    CalleeKind, Carrier, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign, carrier_position,
+    CalleeKind, Carrier, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+    carrier_position,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, Body, BodyIrModule, NamedCallableTarget, Place as SourcePlace, TraitTypeArgument,
@@ -164,6 +165,9 @@ pub fn lower_named_target(
     if let Some(owner) = value_enum_from_value_owner(module, target)? {
         return lower_value_enum_from_value(builder, owner, arguments, destination, span);
     }
+    if crate::open_trait_calls::associated(builder, target, arguments, destination, span)? {
+        return Ok(());
+    }
     let (selected, associated_body) = static_receiver_target(module, builder, target)?;
     let target = selected.as_ref();
     let Some(identity) = &target.canonical else {
@@ -176,6 +180,25 @@ pub fn lower_named_target(
     let body = &module.bodies[index];
     if !body.type_parameters.is_empty() {
         return lower_type_parameter_call(module, builder, target, body, arguments, destination, span);
+    }
+    if let Some(path) = builder.constructors().open_callees.get(identity).cloned() {
+        let indexed = indexed_associated_type_arguments(
+            builder.constructors(),
+            target.receiver_type.as_ref(),
+            &target.type_args,
+        )?;
+        let types = checked_type_arguments(builder, &indexed)?;
+        return lower_open_call(
+            module,
+            builder,
+            target,
+            body,
+            path,
+            &types,
+            arguments,
+            destination,
+            span,
+        );
     }
     if !target.type_args.is_empty() {
         return Err("unsupported Body IR type arguments on a function without type parameters".into());
@@ -209,8 +232,118 @@ fn lower_type_parameter_call(
     };
     let callable_defaults = named_default_suppliers(module, builder, body, arguments, &target.binding)?;
     name_default_instance(&mut concrete_body, &callable_defaults)?;
+    if let Some(path) = body
+        .canonical
+        .as_ref()
+        .and_then(|identity| builder.constructors().open_callees.get(identity))
+        .cloned()
+    {
+        if !owned.is_empty() || !callable_defaults.is_empty() || concrete_body.is_async {
+            return Err("open forwarding requires the callee's declared callable storage and defaults".into());
+        }
+        return lower_open_call(
+            module,
+            builder,
+            target,
+            &concrete_body,
+            path,
+            &closed,
+            arguments,
+            destination,
+            span,
+        );
+    }
     request_instance_with_defaults(&mut builder.instances, body, closed, owned, false, callable_defaults);
     lower_local_call(module, builder, target, &concrete_body, arguments, destination, span)
+}
+
+/// Call the shared defining item with the checker's substitution and the same slots as any direct call.
+#[allow(clippy::too_many_arguments)]
+fn lower_open_call(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    target: &NamedCallableTarget,
+    body: &Body,
+    path: String,
+    types: &[IncanType],
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let operands = ordered_arguments(module, builder, &target.binding, arguments, body, span)?;
+    let native = |ty| {
+        native_source_type(
+            builder.constructors(),
+            builder.nominals(),
+            builder.enums(),
+            &builder.unions,
+            ty,
+            &builder.intrinsics,
+            &builder.file,
+        )
+    };
+    let type_arguments = types.iter().map(native).collect::<Result<Vec<_>, _>>()?;
+    emit_open_body_call(module, builder, body, path, type_arguments, operands, destination, span)
+}
+
+/// Issue a checked local generic call with the selected native signature and the ordinary unwind/ownership path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_open_body_call(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    body: &Body,
+    path: String,
+    type_arguments: Vec<PlanType>,
+    operands: Vec<Operand>,
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let declared = native_source_type(
+        builder.constructors(),
+        builder.nominals(),
+        builder.enums(),
+        &builder.unions,
+        &body.return_type,
+        &builder.intrinsics,
+        &builder.file,
+    )?;
+    let result = return_representation(body, declared)?;
+    validate_source_input_call(module, builder, body)?;
+    emit_open_checked_call(
+        builder,
+        CalleeKind::Instantiated(path, type_arguments),
+        operands,
+        destination,
+        result,
+        span,
+    )
+}
+
+/// Hand the checked open signature to rustc for normal trait or generic callable resolution.
+pub(crate) fn emit_open_checked_call(
+    builder: &mut Builder,
+    callee: CalleeKind,
+    operands: Vec<Operand>,
+    destination: &Option<SourcePlace>,
+    result: PlanType,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let CalleeKind::Instantiated(path, type_arguments) = &callee else {
+        return Err("open native call did not retain its checked type arguments".into());
+    };
+    let parameters = operands
+        .iter()
+        .map(|operand| value_type(builder, operand))
+        .collect::<Result<_, _>>()?;
+    builder.externals.push(ExternalFunction {
+        path: path.clone(),
+        type_arguments: type_arguments.clone(),
+        parameters,
+        return_type: result.clone(),
+        span: span.clone(),
+    });
+    let output = call_destination(builder, destination, result.clone(), span)?;
+    lower_callable_result(builder, callee, operands, output, result, span)
 }
 
 /// Authenticate an exact retained adapter slot before inspecting an unrelated call's operands.
@@ -245,6 +378,20 @@ fn static_receiver_owner(
     };
     if let Some(owner) = enum_type(&module.enum_declarations, receiver) {
         return Ok(Some(owner));
+    }
+    if !builder.constructors().binders.is_empty() {
+        let ty = native_source_type(
+            builder.constructors(),
+            builder.nominals(),
+            builder.enums(),
+            &builder.unions,
+            receiver,
+            &builder.intrinsics,
+            &builder.file,
+        )?;
+        if matches!(ty, PlanType::Applied(..)) {
+            return Ok(Some(ty));
+        }
     }
     match model_type(builder.constructors(), &module.nominal_declarations, receiver, "")? {
         PlanType::Model(owner, name) => Ok(Some(PlanType::Model(owner, name))),
@@ -348,8 +495,10 @@ pub fn lower_callable_result(
         // The selected body returns the same checked adopter on every path. Keep that carrier in the call temporary.
         builder.locals[table_position(output.local)].ty = result_type.clone();
     }
-    if result_type == PlanType::String
-        || is_nominal_type(&result_type)
+    if matches!(
+        result_type,
+        PlanType::String | PlanType::Parameter(..) | PlanType::Applied(..)
+    ) || is_nominal_type(&result_type)
         || is_owned_collection(&result_type)
         || owned_closure
         || is_future(&result_type)
