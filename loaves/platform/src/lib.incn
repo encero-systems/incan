@@ -20,6 +20,7 @@ import store.payloads
 import store.public_views
 import store.record_index
 import store.record_journal
+import store.record_state
 import store.repair
 import store.releases
 import store.retention_roots
