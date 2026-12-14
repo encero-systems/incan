@@ -2,13 +2,61 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use super::compile_unit;
 use crate::identity::loaded_test_sysroot;
 
-/// Exercise the actual provider compile, including an activation with no concrete callable.
+const CHILD_TRACE: &str = "INCAN_TEST_PROVIDER_BOUNDARY_TRACE";
+
+/// Exercise the actual provider compilation with and without a concrete callable, proving both the count
+/// companion and the boundary between Plan assembly and releasing the runtime resolver.
 #[test]
 fn ordinary_provider_writes_actual_body_counts() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var_os(CHILD_TRACE).is_some() {
+        return compile_providers();
+    }
+
+    let scratch = tempfile::tempdir()?;
+    let trace = scratch.path().join("provider-boundaries");
+    let result = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "frontend::provider_count_tests::ordinary_provider_writes_actual_body_counts",
+        ])
+        .env(CHILD_TRACE, "1")
+        .env_remove("INCAN_ENGINE_TRACE")
+        .env("INCAN_NATIVE_TIMING", "1")
+        .env("INCAN_NATIVE_TIMING_FILE", &trace)
+        .output()?;
+    assert!(
+        result.status.success(),
+        "provider compile failed: {}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr),
+    );
+
+    let mut boundaries = Vec::new();
+    for line in fs::read_to_string(trace)?.lines() {
+        if let Some(record) = line.strip_prefix("native-time: ") {
+            let record: serde_json::Value = serde_json::from_str(record)?;
+            match record["boundary"].as_str() {
+                Some("plan_attempt_finished") => boundaries.push("plan_attempt_finished"),
+                Some("runtime_resolution_heap_released") => boundaries.push("runtime_resolution_heap_released"),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        boundaries,
+        ["plan_attempt_finished", "runtime_resolution_heap_released"].repeat(2),
+        "each provider must mark Plan assembly before releasing the runtime resolver"
+    );
+    Ok(())
+}
+
+/// Compile the two provider inputs in isolation so their diagnostic settings are local to the child process.
+fn compile_providers() -> Result<(), Box<dyn std::error::Error>> {
     // The pinned compiler that built this test, never the `rustc` the environment happens to select.
     let sysroot = loaded_test_sysroot()
         .map_err(|error| format!("{error:?}"))?
