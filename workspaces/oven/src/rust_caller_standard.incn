@@ -44,7 +44,7 @@ pub def install_standard_caller(arguments: list[str]) -> Result[i32, str]:
     compiler = native_compiler_fingerprint(rustc)?
     key = fingerprint(
         [
-            CALLER_RECEIPT_SCHEMA, STANDARD_CALLER_LOAF, STANDARD_NATIVE_BINDING_FORMAT,
+            CALLER_RECEIPT_SCHEMA, CALLER_ABI, STANDARD_CALLER_LOAF, STANDARD_NATIVE_BINDING_FORMAT,
             compiler, toolchain.driver_observation, target, profile,
         ] + toolchain.compiler_facts + inputs.identities + rust_arguments(profile),
     )?
@@ -165,6 +165,7 @@ def materialize_standard(
     metadata = (
         "pub mod caller {\n"
         + f"    pub use ::{PRIMITIVES}::errors::caller::{{CallerError, CallerErrorKind, CallerSite}};\n"
+        + "    pub mod errors { pub use crate::__incan_caller_errors::*; }\n"
         + f'    pub const RECEIPT_ID: &str = "{selected.key}";\n'
         + '    pub const METADATA: &str = include_str!("caller.json");\n'
         + "}\n"
