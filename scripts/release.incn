@@ -96,8 +96,19 @@ from release_run import (
     timed_release_step_at,
 )
 from build_toolchain_pin import PIN_FILE, read_pin
+from release_fixed_point import record_fixed_point_candidate, retained_fixed_point_candidate
 from release_pin import adopt_pinned_bundle, pinned_seed_source, require_pinned_source
-from release_receipts import REFERENCE_ORIGIN, phase, refused, write_receipt
+from release_receipts import (
+    FIXED_POINT_PHASE,
+    FIXED_POINT_RESUME,
+    INSTALLED_VERIFICATION_PHASE,
+    REFERENCE_ORIGIN,
+    RELEASE_RECEIPT,
+    phase,
+    refused,
+    write_fixed_point_receipt,
+    write_receipt,
+)
 from release_signer import adopt_signed_bundle, stamp_release_signer
 from release_verification import packed_build_scratch, remove_passing_work_trees, verified_installation
 from release_verifier_teardown import finish_installed_verifier
@@ -147,8 +158,14 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
     phase 1 has found no toolchain source changed since the commit it was built from. A local qualification runs all
     seven, unstamped.
 
+    `--fixed-point-only` runs phase 7 on existing OUT at SHA after a `--prove-fixed-point` release packed its bundle
+    and refused before the proof. Pass `--jobs` and `--timeout` to set the proof's process budgets. The proof writes
+    `fixed-point-resume/receipt.json` beside the original release receipt.
+
     While a phase runs, the receipt says so; a refusal makes it that phase's refusal.
     """
+    if options.fixed_point_only:
+        return resume_fixed_point(options)
     run = prepare_release(options)?
     match qualify(run):
         Ok(receipt) => return Ok(receipt)
@@ -202,19 +219,47 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
     if adopted:
         reclaim(run, "verified-source", [run.paths.source])?
     elif run.options.prove_fixed_point:
-        phase(run, "fixed-point")?
-        match candidate.driver:
-            Some(driver) => prove_fixed_point(candidate.context, driver)?
-            None => return Err("fixed point requires the selected candidate driver")
-        reclaim(
-            run,
-            "fixed-point-work",
-            [run.paths.lane, run.paths.home, run.paths.source],
-        )?
+        fixed_point_phase(run, candidate.context, fixed_point_driver(candidate)?)?
     else:
         reclaim(run, "qualified-build-inputs", [run.paths.home, run.paths.source])?
     complete_receipt(run, counts, verification_receipt, evidence)?
-    return Ok(run.paths.output.joinpath("receipt.json"))
+    return Ok(run.paths.output.joinpath(RELEASE_RECEIPT))
+
+
+def fixed_point_driver(candidate: Candidate) -> Result[Path, str]:
+    """Select the local producer driver that the first generation snapshots."""
+    match candidate.driver:
+        Some(driver) => return Ok(driver)
+        None => return Err("fixed point requires the selected candidate driver")
+
+
+def fixed_point_phase(
+    run: ReleaseRun, context: NativeContext, driver: Path, build_invocation: Option[str] = None,
+) -> Result[None, str]:
+    """Open the fixed-point gate, prove it with the selected generation, and reclaim its inputs on success."""
+    phase(run, FIXED_POINT_PHASE, build_invocation)?
+    prove_fixed_point(context, driver)?
+    return reclaim(run, "fixed-point-work", [run.paths.lane, run.paths.home, run.paths.source])
+
+
+def resume_fixed_point(options: ReleaseOptions) -> Result[Path, str]:
+    """Run only the proof against a packed, refused release and publish this invocation's verdict."""
+    selected = retained_fixed_point_candidate(release_paths(options.output), options.source_sha)?
+    output = io_result(options.output.resolve())?
+    raise_open_file_limit().map_err((error) => f"cannot raise the release open-file limit: {error}")?
+    run = prepare_release(options, Some(release_paths(output)))?
+    context = native_context(run, run.paths.bundle.joinpath("incan"), run.paths.home)
+    outcome = fixed_point_phase(run, context, selected.driver, Some(selected.build_invocation))
+    closed = run.trace.complete()
+    result: Result[None, str] = match outcome:
+        Ok(_) => closed
+        Err(message) => Err(message)
+    if let Err(message) = result:
+        match write_fixed_point_receipt(run, selected.build_invocation, "refused"):
+            Ok(_) => return Err(message)
+            Err(reason) => return Err(f"{message}\nthe fixed-point refusal receipt was not written: {reason}")
+    write_fixed_point_receipt(run, selected.build_invocation, "passed")?
+    return Ok(output.joinpath(FIXED_POINT_RESUME).joinpath(RELEASE_RECEIPT))
 
 
 def prepare_and_build(run: ReleaseRun) -> Result[tuple[Candidate, Path], str]:
@@ -357,10 +402,10 @@ def positive_worker_value(text: str, name: str) -> Result[int, str]:
     return Ok(value)
 
 
-def prepare_release(options: ReleaseOptions) -> Result[ReleaseRun, str]:
-    """Validate host and seed inputs, create the output layout, and publish the initializing receipt."""
+def prepare_release(options: ReleaseOptions, retained: Option[ReleasePaths] = None) -> Result[ReleaseRun, str]:
+    """Open a release invocation, creating fresh output only for a full run."""
     root = repository_root()?
-    if options.output.exists():
+    if retained is None and options.output.exists():
         return Err(f"output already exists: {options.output.0}")
     seed_text = get_or("INCAN_HOME", "")
     if seed_text == "":
@@ -368,21 +413,17 @@ def prepare_release(options: ReleaseOptions) -> Result[ReleaseRun, str]:
     seed_home = io_result(Path(seed_text).resolve())?
     seed_oven = seed_home.joinpath("bin/incan")
     seed_lsp = Path(get_or("INCAN_LSP", seed_home.joinpath("bin/incan-lsp").0))
-    if not seed_oven.is_file():
-        return Err(f"missing seed Oven: {seed_oven.0}")
-    if not seed_lsp.is_file():
-        return Err(f"missing seed language server: {seed_lsp.0}")
+    if retained is None:
+        if not seed_oven.is_file():
+            return Err(f"missing seed Oven: {seed_oven.0}")
+        if not seed_lsp.is_file():
+            return Err(f"missing seed language server: {seed_lsp.0}")
     target = host_target()?
     mut seed_source = ""
-    if options.verified_bundle == "":
+    if retained is None and options.verified_bundle == "":
         pin = command_text("git", ["-C", root.0, "show", f"{options.source_sha}:{PIN_FILE}"])?
         seed_source = pinned_seed_source(read_pin(pin)?, target, options.seed_source)?
-    io_result(options.output.mkdir(true, false))?
-    output = io_result(options.output.resolve())?
-    paths = release_paths(output)
-    make_directory(paths.bundle)?
-    make_directory(paths.lane.joinpath("out"))?
-    write(paths.output.joinpath("timings.tsv"), "")?
+    paths = prepare_release_paths(options.output, retained)?
     trace = ReleaseTrace.open(paths.output.joinpath("trace"))?
     mut run = ReleaseRun(
         root=root,
@@ -397,8 +438,23 @@ def prepare_release(options: ReleaseOptions) -> Result[ReleaseRun, str]:
     )
     if seed_source != "":
         run.options.seed_source = seed_source
-    phase(run, "initializing")?
+    if retained is None:
+        phase(run, "initializing")?
     return Ok(run)
+
+
+def prepare_release_paths(output: Path, retained: Option[ReleasePaths]) -> Result[ReleasePaths, str]:
+    """Create the fresh layout or claim the existing output for one proof invocation."""
+    if let Some(kept) = retained:
+        # A proof can change the retained generation even if it later refuses. Give it a single claimant.
+        io_result(kept.output.joinpath(FIXED_POINT_RESUME).mkdir(false, false))?
+        return Ok(kept)
+    io_result(output.mkdir(true, false))?
+    fresh = release_paths(io_result(output.resolve())?)
+    make_directory(fresh.bundle)?
+    make_directory(fresh.lane.joinpath("out"))?
+    write(fresh.output.joinpath("timings.tsv"), "")?
+    return Ok(fresh)
 
 
 def materialize_source(run: ReleaseRun) -> Result[None, str]:
@@ -538,6 +594,8 @@ def build_bundle(
     context = native_context(run, tools.oven, run.paths.home)
     complete_registry_supply(context, helper, run.target, supply, index)?
     bundle_oven, bundle_lsp = pack_bundle(run, tools.oven, tools.lsp)?
+    if run.options.prove_fixed_point:
+        record_fixed_point_candidate(run, fixed_point_driver(candidate)?)?
     return Ok(Candidate(
         context=native_context(run, bundle_oven, run.paths.home),
         oven=bundle_oven, lsp=bundle_lsp, driver=candidate.driver,
@@ -674,7 +732,7 @@ def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[Prepar
     Install the packed candidate into a second home beside a fresh checkout, and read the inputs that decide its
     census before verification reclaims the installation.
     """
-    phase(run, "installed-verification")?
+    phase(run, INSTALLED_VERIFICATION_PHASE)?
     verification = run.paths.output.joinpath("verification-source")
     require_release_step(
         run,
