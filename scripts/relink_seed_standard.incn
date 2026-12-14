@@ -1,14 +1,31 @@
 """Pair seed-compiled standard sources with the package names the installed compiler selects."""
 
 from std.fs import Path
-from native_build import NativeContext, build_support_tool, project_name
-from check_support import make_directory, read, write
+from native_build import BOOTSTRAP_OMITTED_STANDARD, NativeContext, build_support_tool, project_name
+from check_support import io_result, make_directory, read, write
+from release_helpers import command_text
 
 
 pub def has_unscoped_standard_names(installed: Path) -> Result[bool, str]:
     """Recognize the installation generation that still compiled standard Loaves under their bare names."""
     # Remove this migration once the seed bundle ships the scoped standard names.
     return Ok("/" not in project_name(installed.joinpath("primitives/loaf.toml"))?)
+
+
+pub def matches_seed_standard_sources(context: NativeContext, seed: str, installed: Path) -> Result[bool, str]:
+    """Keep the live workspace's standard paths when every source the seed needs already matches."""
+    if has_unscoped_standard_names(installed)?:
+        return Ok(false)
+    workspace = io_result(context.repo.joinpath("loaves/stdlib").resolve())?
+    selected = io_result(Path(context.stdlib).resolve())?
+    if workspace.0 != selected.0:
+        return Ok(false)
+    paths = ["loaves/stdlib"] + [f":(exclude)loaves/stdlib/{package}" for package in BOOTSTRAP_OMITTED_STANDARD]
+    changed = command_text("git", ["-C", context.repo.0, "diff", "--name-only", seed, "--"] + paths)?
+    untracked = command_text(
+        "git", ["-C", context.repo.0, "ls-files", "--others", "--exclude-standard", "--"] + paths,
+    )?
+    return Ok(changed.strip() == "" and untracked.strip() == "")
 
 
 pub def build_scoped_standard_helper(context: NativeContext) -> Result[Path, str]:
