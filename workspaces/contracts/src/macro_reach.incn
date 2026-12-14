@@ -75,7 +75,7 @@ def refuse_shared_stores(
         stderr = result.stderr.lower()
         denied = "denied" in stderr or "not permitted" in stderr
         if result.code != Some(1) or store.0 not in result.stderr or not denied:
-            return Err(f"the macro did not identify the denied read of {store.0}: {result.stderr}")
+            return Err(f"the macro did not identify the denied read of {store.0}")
     return Ok(None)
 
 
@@ -135,7 +135,7 @@ def check_policy(incan: str, project: Path, command: list[str], input: Path, mac
     write(config, prefix + f"artifacts=['{macros[0]}']\n")?
     incomplete = invoke(incan, command, project, settings)?
     if incomplete.code != Some(1) or "uncovered" not in incomplete.stderr or macros[1] not in incomplete.stderr:
-        return Err(f"an incomplete mode selection did not identify the uncovered macro: {incomplete.stderr}")
+        return Err("an incomplete mode selection did not identify the uncovered macro")
     authorized = observe_native_reach(incan, project, command, settings, config, macros)?
     observed = receipt(project)?
     selected = [string_of(value)? for value in items(required(observed, "macros")?)?]
@@ -146,7 +146,7 @@ def check_policy(incan: str, project: Path, command: list[str], input: Path, mac
     write(config, authority_config("governed", authorized))?
     again = invoke(incan, command, project, settings)?
     if again.code != Some(1) or "outside the reach" not in again.stderr or "consumer/value.txt" not in again.stderr:
-        return Err(f"the governed request after observe did not refuse the undeclared read: {again.stderr}")
+        return Err("the governed request after observe did not refuse the undeclared read")
     return Ok(None)
 
 
@@ -163,7 +163,7 @@ def observe_native_reach(
     uncovered = observed.stderr.split(marker)[1].split("\n")[0]
     extra = ["sha256:" + value[:64] for value in uncovered.split("sha256:")[1:] if len(value) >= 64]
     if len(extra) == 0:
-        return Err(f"the native compiler did not name the remaining artifacts: {observed.stderr}")
+        return Err("the native compiler did not name the remaining artifacts")
     complete = sorted(list(set(rust_macros + extra)))
     write(config, authority_config("observe", complete))?
     require_value(invoke(incan, command, project, settings)?, "43", "observe mode for the complete native reach")?
@@ -179,7 +179,7 @@ def authority_config(mode: str, artifacts: list[str]) -> str:
 def require_value(outcome: Outcome, expected: str, phase: str) -> Result[None, str]:
     """Keep the failure's compiler output and label the invocation that produced it."""
     if outcome.code != Some(0) or outcome.stdout.strip() != expected:
-        return Err(f"{phase}: expected {expected}, got {outcome.exit_text()} and {outcome.stdout}\n{outcome.stderr}")
+        return Err(f"{phase}: expected {expected}, got {outcome.exit_text()}")
     return Ok(None)
 
 

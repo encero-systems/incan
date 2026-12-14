@@ -18,6 +18,7 @@ from files import (
     io_result,
 )
 from run import invoke_to_file
+from command_report import collecting_commands
 
 static sequence: int = 0
 
@@ -59,12 +60,14 @@ pub def document(
         arguments.extend(["--coverage-report", report])
     outcome = invoke_to_file(incan, arguments, project, path)?
     if outcome.code != Some(0):
-        remove(path)?
-        return Err(f"{format} export failed: {outcome.stderr}")
+        if not collecting_commands():
+            remove(path)?
+        return Err(f"{format} export failed")
     # 2. A buffer holds at most one record and one fixed-size input chunk.
     result = read_document(path, format)
-    # 3. No successful or malformed capture remains after its assertions have been selected.
-    remove(path)?
+    # 3. Case reporting owns the capture until it has a verdict. Standalone readers release it here.
+    if not collecting_commands():
+        remove(path)?
     mut selected = result?
     selected.stderr = outcome.stderr
     return Ok(selected)
