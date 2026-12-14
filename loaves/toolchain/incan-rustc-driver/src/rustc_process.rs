@@ -323,6 +323,7 @@ impl RustcHandoff {
             "carrier_store": self.installed.store,
             "link_tools": self.installed.tools,
             "rustc_args": self.rustc_args,
+            "linked_archives": crate::foreign::linked_archives(&self.plan, &self.rustc_args),
             "library": self.kind == UnitKind::Library,
         });
         let path = packet.with_extension("rustc-macro-reach");

@@ -57,6 +57,8 @@ model Handoff:
     artifacts: MacroArtifacts
     reads: list[str]
     args: list[str]
+    # The static archives the native link line names, as the driver resolved them in its native search directories.
+    linked_archives: list[str]
     tools: list[str]
     library: bool
     diagnostics: NativeDiagnostics
@@ -295,7 +297,8 @@ def read_handoff(receipt: Path, packet: Path) -> Result[Handoff, str]:
         carrier_selection=data.get("carrier_selection").unwrap_or(JsonValue.null()),
         carrier_request=data.get("carrier_request").unwrap_or(JsonValue.null()),
         artifacts=MacroArtifacts(paths=macros, native_reads=artifacts, digests=digests, authority=mode),
-        reads=text_items(data, "source_paths")?, args=text_items(data, "rustc_args")?, tools=text_items(data, "link_tools")?,
+        reads=text_items(data, "source_paths")?, args=text_items(data, "rustc_args")?,
+        linked_archives=text_items(data, "linked_archives")?, tools=text_items(data, "link_tools")?,
         library=required_flag(data, "library")?, diagnostics=native_diagnostics()?,
     ))
 
@@ -362,8 +365,11 @@ def worker_grant(handoff: Handoff, toolchain: Toolchain) -> Result[WorkerGrant, 
         carriers = chosen.bindings
         reads.extend(chosen.reads)
         carrier_directories = [Path(path).parent().0 for path in chosen.reads]
+    archives, searched = linked_archive_reach(handoff.linked_archives)
+    reads.extend(archives)
     directories = (
         [handoff.project.0] + [Path(path).parent().0 for path in handoff.artifacts.native_reads] + carrier_directories
+        + searched
     )
     programs = sorted(list(set(executable)))
     selected_programs = match handoff.artifacts.authority.mode == MacroMode.Governed:
@@ -373,6 +379,14 @@ def worker_grant(handoff: Handoff, toolchain: Toolchain) -> Result[WorkerGrant, 
         read=sorted(list(set(reads))), directories=sorted(list(set(directories))), execute=selected_programs,
         linker_options=options, sdk=sdk, carriers=carriers,
     ))
+
+
+pub def linked_archive_reach(archives: list[str]) -> tuple[list[str], list[str]]:
+    """
+    Grant the archives a link line names, and a listing of the directories the linker searches for them. Another
+    archive in the same directory stays unreadable.
+    """
+    return (archives, sorted(list(set([Path(path).parent().0 for path in archives]))))
 
 
 def worker_key(handoff: Handoff, toolchain: Toolchain, root: Path, plan: WorkerGrant) -> Result[str, str]:
