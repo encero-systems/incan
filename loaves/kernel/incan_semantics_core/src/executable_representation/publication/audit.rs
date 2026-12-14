@@ -146,6 +146,7 @@ impl<'a> PublicationAudit<'a> {
             checked_nominal_types,
             value_enum_declarations: &module.value_enum_declarations,
             nominal_declarations: &module.nominal_declarations,
+            trait_declarations: &module.trait_declarations,
             native_types: crate::body_ir::held_rust_items(std::slice::from_ref(module))
                 .into_iter()
                 .map(|declaration| (declaration.name, declaration.canonical))
@@ -181,6 +182,8 @@ impl<'a> PublicationAudit<'a> {
                         generated_value_enum_member_owner(identity, self.value_enum_declarations, self.library)
                     {
                         self.identity(&mut owner, true)?;
+                    } else if let Some(mut owner) = self.required_field_owner(identity) {
+                        return self.identity(&mut owner, true);
                     } else {
                         return Err(CoverageReason::PrivateDependency);
                     }
@@ -196,6 +199,22 @@ impl<'a> PublicationAudit<'a> {
             SymbolOrigin::RustCrate(_) => Ok(()),
             SymbolOrigin::Module(_) => Err(CoverageReason::UnsupportedConstruct),
         }
+    }
+
+    /// A checked required field uses its trait's canonical context and has no separate portable declaration.
+    fn required_field_owner(&self, field: &CanonicalSymbolId) -> Option<CanonicalSymbolId> {
+        if field.kind != SemanticSourceTargetKind::Field || field.namespace != SymbolNamespace::Member {
+            return None;
+        }
+        self.trait_declarations
+            .iter()
+            .filter(|owner| owner.declaration_span == field.declaration_span)
+            .find_map(|owner| {
+                let mut owner = owner.clone();
+                self.rebase(&mut owner);
+                (owner.generated_member(&field.declaration_name, SemanticSourceTargetKind::Field) == *field)
+                    .then_some(owner)
+            })
     }
 
     /// Admit concrete types and declared binders, retaining the canonical declaration behind each named type.
