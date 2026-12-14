@@ -68,12 +68,12 @@ native_interface!(
     field(
         b"opcall",
         "open_callables",
-        "list<tuple<i64,list<tuple<string,list<string>>>,option<tuple<string,string,i64,boolean,boolean>>>>"
+        "list<tuple<i64,list<tuple<string,list<tuple<string,list<enum@67656e747970>>>>>,option<tuple<string,string,i64,boolean,boolean>>>>"
     ),
     field(
         b"optrai",
         "open_traits",
-        "list<tuple<string,list<string>,list<string>,list<tuple<string,option<boolean>,list<enum@67656e747970>,enum@67656e747970,option<string>>>,list<tuple<enum@67656e747970,list<enum@67656e747970>,list<tuple<string,string>>>>>>"
+        "list<tuple<string,list<string>,list<tuple<string,list<enum@67656e747970>>>,list<tuple<string,option<boolean>,list<enum@67656e747970>,enum@67656e747970,option<string>>>,list<tuple<enum@67656e747970,list<enum@67656e747970>,list<tuple<string,string>>>>>>"
     )
 );
 

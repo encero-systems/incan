@@ -1,6 +1,6 @@
 //! Declare checked source traits in their defining native Loaf, using Rust for conformance and dispatch.
 
-use incan_mir_plan_native::{GenericLayoutType, OpenTrait, OpenTraitImplementation, OpenTraitMethod, Plan};
+use incan_mir_plan_native::{GenericLayoutType, OpenBound, OpenTrait, OpenTraitImplementation, OpenTraitMethod, Plan};
 use rustc_ast as ast;
 use rustc_span::{Span, kw};
 use thin_vec::ThinVec;
@@ -40,12 +40,7 @@ fn declaration(definition: &OpenTrait, span: Span) -> Box<ast::Item> {
         applied_path("core::marker::Sized", std::iter::empty(), span),
         span,
     )];
-    bounds.extend(
-        definition
-            .supertraits
-            .iter()
-            .map(|path| trait_bound(applied_path(path, std::iter::empty(), span), span)),
-    );
+    bounds.extend(definition.supertraits.iter().map(|bound| bound_ast(bound, span)));
     let items = definition
         .methods
         .iter()
@@ -79,6 +74,21 @@ fn declaration(definition: &OpenTrait, span: Span) -> Box<ast::Item> {
         })),
         span,
     )
+}
+
+/// Render a checked predicate from its exact trait and typed arguments.
+pub(crate) fn bound_ast(bound: &OpenBound, span: Span) -> ast::GenericBound {
+    let types = bound.arguments.iter().map(|ty| layout_type(ty, span));
+    let path = if bound.path.starts_with("crate::") {
+        applied_path(&bound.path, types, span)
+    } else {
+        let mut path = crate::ast_build::global_path(&bound.path.split("::").collect::<Vec<_>>(), span);
+        if !bound.arguments.is_empty() {
+            crate::shared_callables::type_arguments(&mut path, types.collect(), span);
+        }
+        path
+    };
+    trait_bound(path, span)
 }
 
 /// Let rustc verify that the checked implementation matches its trait's receiver and complete signature.

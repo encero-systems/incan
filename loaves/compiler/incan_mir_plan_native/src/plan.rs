@@ -49,7 +49,26 @@ pub struct OpenParameter {
     /// Name used in the Rust declaration and its diagnostics.
     pub name: String,
     /// Trait paths from the checked bound's native identity.
-    pub bounds: Vec<String>,
+    pub bounds: Vec<OpenBound>,
+}
+
+/// One checked native trait predicate on a type binder or a source trait's Self.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenBound {
+    /// The actual native trait destination, independent of the source name used in the bound.
+    pub path: String,
+    /// The trait's checked type arguments in declaration order.
+    pub arguments: Vec<GenericLayoutType>,
+}
+
+impl OpenBound {
+    /// Name a trait without explicit type arguments.
+    pub fn plain(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            arguments: Vec::new(),
+        }
+    }
 }
 
 /// One inherent method on a producer-owned generic layout.
@@ -316,7 +335,7 @@ pub struct OpenTrait {
     /// Ordered trait binders after Rust's implicit Self.
     pub parameters: Vec<String>,
     /// Native identities of the checked direct supertraits.
-    pub supertraits: Vec<String>,
+    pub supertraits: Vec<OpenBound>,
     /// Checked associated functions and methods in declaration order.
     pub methods: Vec<OpenTraitMethod>,
     /// Concrete implementations authorized by the checker's adoption or primitive adapter.
