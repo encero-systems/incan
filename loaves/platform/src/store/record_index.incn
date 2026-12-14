@@ -1,0 +1,119 @@
+"""Map exact identities to records in one committed view."""
+
+from std.primitives.hex import hexlify
+from loaf.store import (
+    BindingLookup, PresentBinding, Snapshot, Transaction, get, keys_with_prefix, lookup_binding,
+    stage_delete, stage_put,
+)
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, decode_text, failure
+from loaf.store.view_layers import layer_name
+
+const INDEX_PREFIX: str = "incan.store.record-index/1\t"
+
+
+pub model IndexedRecord:
+    """The selected record's stable key and authenticated binding."""
+
+    pub key: str
+    pub binding: PresentBinding
+
+
+model IndexEdit:
+    """The selected predecessor and final assignment for one mapping frame."""
+
+    before: Option[str]
+    after: Option[str]
+
+
+pub class RecordIndex:
+    """An exact identity index in one pinned view of a named record collection."""
+
+    selected: Snapshot
+    prefix: str
+    targets: Dict[str, IndexEdit] = {}
+
+    @staticmethod
+    pub def open(selected: Snapshot, collection: str) -> RecordIndex:
+        """Select one collection without loading its entries."""
+        return RecordIndex(selected=selected, prefix=INDEX_PREFIX + hexlify(collection.encode("utf-8")) + "\t")
+
+    pub def lookup(self, identity: str) -> Result[Option[IndexedRecord], StoreError]:
+        """Resolve an exact identity with one index frame and one authenticated record frame."""
+        return self.resolve(self.entry(identity))
+
+    pub def matching(self, prefix: str) -> Result[list[IndexedRecord], StoreError]:
+        """Select just the records in one encoded identity prefix, in identity order."""
+        mut records: list[IndexedRecord] = []
+        for entry in keys_with_prefix(self.selected, self.entry(prefix))?:
+            match self.resolve(entry)?:
+                Some(record) => records.append(record)
+                None => return Err(failure(StoreFailure.Integrity, entry, "identity index lost a listed mapping"))
+        return Ok(records)
+
+    pub def replace(mut self, identity: str, previous: Option[str], next: Option[str]) -> Result[None, StoreError]:
+        """Prepare an exact insertion, reassignment, or retirement with an expected predecessor."""
+        if identity == "":
+            return Err(failure(StoreFailure.Format, identity, "empty record identity"))
+        if let Some(key) = next:
+            if key == "" or key.startswith(INDEX_PREFIX):
+                return Err(failure(StoreFailure.Format, key, "invalid identity index target"))
+        entry = self.entry(identity)
+        if entry not in self.targets:
+            found = self.target(entry)?
+            self.targets[entry] = IndexEdit(before=found, after=found)
+        mut change = self.targets[entry]
+        if change.after != previous:
+            return Err(failure(StoreFailure.Conflict, identity, "identity is bound to another record"))
+        change.after = next
+        self.targets[entry] = change
+        return Ok(None)
+
+    pub def stage(self, mut transaction: Transaction) -> Result[None, StoreError]:
+        """Stage only net index changes in the compared transaction that also writes the records."""
+        require_record_base(self.selected, transaction)?
+        for entry in self.targets.keys():
+            change = self.targets[entry]
+            if change.before != change.after:
+                match change.after:
+                    None => stage_delete(transaction, entry)
+                    Some(key) => stage_put(transaction, entry, key.encode("utf-8"))
+        return Ok(None)
+
+    def resolve(self, entry: str) -> Result[Option[IndexedRecord], StoreError]:
+        """Authenticate the mapping and its target in the same pinned snapshot."""
+        key = match self.target(entry)?:
+            Some(found) => found
+            None => return Ok(None)
+        match lookup_binding(self.selected, key)?:
+            BindingLookup.Present(binding) => return Ok(Some(IndexedRecord(key=key, binding=binding)))
+            _ => return Err(failure(StoreFailure.Integrity, key, "identity index references a missing record"))
+
+    def target(self, entry: str) -> Result[Option[str], StoreError]:
+        """Read only the mapping frame, preserving absence separately from invalid data."""
+        match get(self.selected, entry)?:
+            None => return Ok(None)
+            Some(raw) =>
+                match decode_text(raw):
+                    Some(record) =>
+                        if record != "" and not record.startswith(INDEX_PREFIX):
+                            return Ok(Some(record))
+                    None => pass
+        return Err(failure(StoreFailure.Integrity, entry, "invalid identity index target"))
+
+    def entry(self, identity: str) -> str:
+        """Preserve the complete identity without delimiter ambiguity or hash collisions."""
+        return self.prefix + hexlify(identity.encode("utf-8"))
+
+
+pub def require_record_base(selected: Snapshot, transaction: Borrowed[Transaction]) -> Result[None, StoreError]:
+    """Require the same physical store and compared non-layered view for rows staged with related evidence."""
+    root = selected.root
+    if (
+        transaction.root.value != root.value or transaction.root.placement != root.placement
+        or transaction.view != selected.view or transaction.base != selected.generation
+        or transaction.compared != Some(selected.index) or transaction.fork != ""
+        or layer_name(selected.view) != selected.view
+    ):
+        return Err(failure(StoreFailure.Conflict, selected.view, "record writes require their compared base view"))
+    return Ok(None)

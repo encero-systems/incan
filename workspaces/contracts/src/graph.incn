@@ -542,7 +542,15 @@ def check_identity_queries(incan: str, project: Path, document: GraphDocument) -
     records = document.records
     declarations = [record for record in records if string_field(record, "record") == "declaration"]
     if len(declarations) > 0:
-        check_definition_selection(incan, project, string_field(declarations[0], "id"))?
+        identifier = string_field(declarations[0], "id")
+        check_definition_selection(incan, project, identifier, identifier)?
+    for declaration in declarations:
+        canonical = required(declaration, "canonical_identity")?
+        if canonical.as_object().is_some():
+            identifier = string_field(declaration, "id")
+            term = json_text(canonical)?
+            check_definition_selection(incan, project, term, identifier)?
+            break
     # Each unique project declaration is asked for by its short name and by its full ID; the queries only read the
     # built graph, so they run side by side.
     mut names: list[str] = []
@@ -575,9 +583,9 @@ def check_identity_queries(incan: str, project: Path, document: GraphDocument) -
     return Ok(None)
 
 
-def check_definition_selection(incan: str, project: Path, identifier: str) -> Result[None, str]:
+def check_definition_selection(incan: str, project: Path, term: str, identifier: str) -> Result[None, str]:
     """An exact structured definition request bounds both its records and its digest metadata by the hit limit."""
-    arguments = ["inspect", "codegraph", ".", "--query", "defs", identifier, "--format", "json", "--limit"]
+    arguments = ["inspect", "codegraph", ".", "--query", "defs", term, "--format", "json", "--limit"]
     for limit in [0, 1]:
         result = invoke(incan, arguments + [str(limit)], project)?
         if result.code != Some(0):
@@ -586,6 +594,8 @@ def check_definition_selection(incan: str, project: Path, identifier: str) -> Re
         digests = json_result(required(records[0], "declaration_digests")?.expect_object())?
         if len(records) != limit + 1 or len(digests) > limit:
             return Err("a structured definition answer contains unselected records or digest metadata")
+        if limit == 1 and string_field(records[1], "id") != identifier:
+            return Err("a structured definition returned a different declaration")
         remaining = json_result(required(records[0], "remaining_hits")?.expect_int())?
         if remaining != 1 - limit:
             return Err("a structured definition answer lost its exact truncation count")
