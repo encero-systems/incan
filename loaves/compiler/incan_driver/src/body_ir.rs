@@ -697,6 +697,7 @@ pub fn required_loaf_identities(
 
 /// Project the checked roots before a namespace discards its transient type information. Publication
 /// and ordinary dependency resolution use the same semantic facts and compiler-specific requirements.
+/// The dependency graph takes one module's store at a time and retains only its checked edges.
 pub fn checked_package_roots(
     checked: &[(&[String], &TypeCheckInfo)],
     package_identity: &str,
@@ -704,8 +705,7 @@ pub fn checked_package_roots(
     let infos = checked.iter().map(|(_, info)| *info).collect::<Vec<_>>();
     let facts = checked
         .iter()
-        .map(|(path, info)| info.semantic_fact_store(path))
-        .collect::<Vec<_>>();
+        .map(|(path, info)| info.semantic_dependency_fact_store(path));
     let roots = infos.iter().copied().flat_map(|info| {
         info.declarations
             .declaration_identities
@@ -713,8 +713,9 @@ pub fn checked_package_roots(
             .chain(info.declarations.member_declaration_identities.values())
             .cloned()
     });
-    incan_semantics_core::dependencies::CheckedDependencyGraph::from_fact_stores(&facts)
-        .reachable_from(roots)
+    let reachable =
+        incan_semantics_core::dependencies::CheckedDependencyGraph::from_fact_stores(facts).reachable_from(roots);
+    reachable
         .into_iter()
         .chain(
             infos
