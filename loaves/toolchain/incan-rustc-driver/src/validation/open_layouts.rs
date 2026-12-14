@@ -1,0 +1,196 @@
+//! Validate generic field paths against the defining native layout and its checked substitution.
+
+use crate::plan::{Function, GenericLayoutType, Operand, Plan, PlanType};
+
+use super::{Leaf, PlanError, Scalar, enum_declaration, invalid, model, operand, scalar};
+
+/// Authenticate an open constructor against the same defining struct and field substitutions used for projections.
+pub(super) fn constructed(
+    plan: &Plan,
+    function: &Function,
+    path: &str,
+    elements: &[Operand],
+    destination: Scalar,
+) -> Result<Scalar, PlanError> {
+    let Scalar::Applied(item, arguments) = &destination else {
+        return Err(invalid(function, "open construction requires an applied destination"));
+    };
+    let name = path
+        .strip_prefix("crate::")
+        .filter(|_| path == item)
+        .ok_or_else(|| invalid(function, "open construction requires its defining native layout"))?;
+    let layout = plan
+        .generic_models
+        .iter()
+        .find(|layout| layout.name == name)
+        .ok_or_else(|| invalid(function, "unknown constructed open model"))?;
+    if layout.fields.len() != elements.len() || layout.parameters.len() != arguments.len() {
+        return Err(invalid(
+            function,
+            "open constructor differs from its defining layout's arity",
+        ));
+    }
+    for (field, element) in layout.fields.iter().zip(elements) {
+        let ty = operand(plan, function, element)?;
+        if !matches_type(plan, &field.ty, &ty, &layout.parameters, arguments) {
+            return Err(invalid(
+                function,
+                &format!(
+                    "open constructor field `{path}::{}` expects {:?} at {arguments:?}, received {ty:?}",
+                    field.name, field.ty,
+                ),
+            ));
+        }
+    }
+    Ok(destination)
+}
+
+/// Validate a field's physical position and exact substituted native type before constructing MIR.
+pub(super) fn projected_field(
+    plan: &Plan,
+    function: &Function,
+    path: &str,
+    arguments: &[Scalar],
+    slot: i64,
+    field_type: &PlanType,
+) -> Result<Scalar, PlanError> {
+    let name = path
+        .strip_prefix("crate::")
+        .ok_or_else(|| invalid(function, "an open field requires a defining native layout"))?;
+    let layout = plan
+        .generic_models
+        .iter()
+        .find(|layout| layout.name == name)
+        .ok_or_else(|| invalid(function, "unknown open model layout"))?;
+    let field = usize::try_from(slot)
+        .ok()
+        .and_then(|slot| layout.fields.get(slot))
+        .ok_or_else(|| invalid(function, "unknown open model field"))?;
+    let ty = scalar(field_type);
+    if arguments.len() != layout.parameters.len() || !matches_type(plan, &field.ty, &ty, &layout.parameters, arguments)
+    {
+        return Err(invalid(
+            function,
+            "open field differs from its substituted defining layout",
+        ));
+    }
+    Ok(ty)
+}
+
+/// Compare an applied field through the same collection and tuple carriers as the source signature.
+fn matches_type(plan: &Plan, layout: &GenericLayoutType, ty: &Scalar, names: &[String], arguments: &[Scalar]) -> bool {
+    match (layout, ty) {
+        (GenericLayoutType::Parameter(name), _) => {
+            names
+                .iter()
+                .position(|binder| binder == name)
+                .and_then(|slot| arguments.get(slot))
+                == Some(ty)
+        }
+        (GenericLayoutType::Concrete(concrete), _) => concrete_type(plan, concrete, ty),
+        (GenericLayoutType::Applied(path, types), Scalar::Applied(actual, bound)) => {
+            path == actual && matches_types(plan, types, bound, names, arguments)
+        }
+        (GenericLayoutType::Applied(path, types), Scalar::Enum(slot)) => {
+            matching_enum(plan, path, types, *slot, names, arguments)
+        }
+        (GenericLayoutType::Applied(path, types), Scalar::List(leaf, depth)) if path == "std::vec::Vec" => {
+            let [element] = types.as_slice() else { return false };
+            if *depth == 1 {
+                leaf_type(leaf).is_some_and(|ty| matches_type(plan, element, &ty, names, arguments))
+            } else {
+                matches_type(plan, element, &Scalar::List(leaf.clone(), depth - 1), names, arguments)
+            }
+        }
+        (GenericLayoutType::Tuple(types), Scalar::Tuple(elements))
+        | (GenericLayoutType::FunctionPointer(types), Scalar::FunctionPointer(elements)) => {
+            matches_types(plan, types, elements, names, arguments)
+        }
+        (GenericLayoutType::SharedReference(referent), Scalar::ScalarRef(elements)) => {
+            matches!(elements.as_slice(), [ty] if matches_type(plan, referent, ty, names, arguments))
+        }
+        _ => false,
+    }
+}
+
+/// A checked Option or Result stores the payload types in its carrier table, in Rust argument order.
+fn matching_enum(
+    plan: &Plan,
+    path: &str,
+    types: &[GenericLayoutType],
+    slot: i64,
+    names: &[String],
+    arguments: &[Scalar],
+) -> bool {
+    let Some(value) = enum_declaration(plan, slot) else {
+        return false;
+    };
+    if value.carrier == crate::plan::Carrier::Declared {
+        return value.library_item == path
+            && value.library_type_arguments.len() == types.len()
+            && types
+                .iter()
+                .zip(&value.library_type_arguments)
+                .all(|(layout, ty)| matches_type(plan, layout, &scalar(ty), names, arguments));
+    }
+    let (segments, payloads) = crate::declarations::standard_carrier(value);
+    path == format!("std::{}", segments.join("::"))
+        && payloads.len() == types.len()
+        && types
+            .iter()
+            .zip(&payloads)
+            .all(|(layout, ty)| matches_type(plan, layout, &scalar(ty), names, arguments))
+}
+
+/// Authenticate nominal fields by their emitted item. The template's slot belonged to its source inventory.
+fn concrete_type(plan: &Plan, expected: &PlanType, actual: &Scalar) -> bool {
+    match (expected, actual) {
+        (PlanType::Model(_, name), Scalar::Model(slot))
+        | (PlanType::ModelRef(_, name), Scalar::ModelRef(slot))
+        | (PlanType::ModelMutRef(_, name), Scalar::ModelMutRef(slot)) => {
+            model(plan, *slot).is_some_and(|item| item.name == *name)
+        }
+        (PlanType::Enum(_, name), Scalar::Enum(slot))
+        | (PlanType::EnumRef(_, name), Scalar::EnumRef(slot))
+        | (PlanType::EnumMutRef(_, name), Scalar::EnumMutRef(slot)) => {
+            enum_declaration(plan, *slot).is_some_and(|item| item.name == *name)
+        }
+        _ => scalar(expected) == *actual,
+    }
+}
+
+/// Check every argument of the physical layout in declaration order.
+fn matches_types(
+    plan: &Plan,
+    types: &[GenericLayoutType],
+    values: &[Scalar],
+    names: &[String],
+    arguments: &[Scalar],
+) -> bool {
+    types.len() == values.len()
+        && types
+            .iter()
+            .zip(values)
+            .all(|(layout, ty)| matches_type(plan, layout, ty, names, arguments))
+}
+
+/// Recover a scalar for list terms that the generic type expression can select directly.
+fn leaf_type(leaf: &Leaf) -> Option<Scalar> {
+    Some(match leaf {
+        Leaf::Parameter(slot, name) => Scalar::Parameter(*slot, name.clone()),
+        Leaf::Applied(path, args) => Scalar::Applied(path.clone(), args.clone()),
+        Leaf::Int => Scalar::Int,
+        Leaf::Float => Scalar::Float,
+        Leaf::Bool => Scalar::Bool,
+        Leaf::Str => Scalar::String,
+        Leaf::U8 => Scalar::U8,
+        Leaf::USize => Scalar::USize,
+        Leaf::Unit => Scalar::Unit,
+        Leaf::Never => Scalar::Never,
+        Leaf::Decimal => Scalar::Decimal,
+        Leaf::Model(owner) => Scalar::Model(*owner),
+        Leaf::Enum(owner) => Scalar::Enum(*owner),
+        Leaf::Tuple(elements) => Scalar::Tuple(elements.clone()),
+        _ => return None,
+    })
+}

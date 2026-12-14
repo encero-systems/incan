@@ -17,7 +17,7 @@ mod tests;
 const NATIVE_MODULE: &str = "callable";
 
 /// Name one definition in the native facet of the standard callable Loaf.
-fn sdk_name(name: &str) -> String {
+pub(crate) fn sdk_name(name: &str) -> String {
     format!("{PRIMITIVES}::{NATIVE_MODULE}::{name}")
 }
 
@@ -79,7 +79,7 @@ pub(crate) fn signatures(plan: &Plan) -> Vec<Vec<PlanType>> {
 fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
     match ty {
         PlanType::Closure(signature) | PlanType::ClosureRef(signature) => {
-            if !signatures.contains(signature) {
+            if !signature.iter().any(PlanType::uses_open_parameter) && !signatures.contains(signature) {
                 signatures.push(signature.clone());
             }
             for ty in signature {
@@ -171,7 +171,9 @@ pub fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> 
         items.push(object_alias(&alias, object_ty(&signature, false, span), span));
     }
     for declaration in &plan.enums {
-        if !declaration.library_item.is_empty() {
+        if !declaration.library_item.is_empty()
+            || declaration.name.starts_with(incan_mir_plan_native::OPEN_CARRIER_PREFIX)
+        {
             continue;
         }
         let mut aliases = declaration.closure_items.iter();

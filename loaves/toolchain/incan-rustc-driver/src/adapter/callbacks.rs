@@ -57,6 +57,21 @@ impl Callbacks {
                 Ok(item) => item,
                 Err(error) => compiler.sess.dcx().fatal(error.to_string()),
             };
+            if function.open_owner.is_some() {
+                match crate::open_methods::declaration(item, function, span) {
+                    Ok(implementation) => krate.items.push(implementation),
+                    Err(error) => compiler.sess.dcx().fatal(error.to_string()),
+                }
+                continue;
+            }
+            if !function.open_parameters.is_empty()
+                && !plan
+                    .exports
+                    .iter()
+                    .any(|export| export.path.strip_prefix("crate::") == Some(&function.name))
+            {
+                item.vis = crate::ast_build::inherited(span);
+            }
             if !function.attributes.is_empty() {
                 item.attrs.extend(crate::native_attributes::attributes(
                     &compiler.sess.psess.attr_id_generator,
@@ -440,13 +455,13 @@ impl Callbacks {
         drop(externals);
         self.timing.mark("incan_native_verification");
         self.plan_census = crate::native_plan_report::capture(&plan);
-        let owners = tcx.hir_body_owners();
+        let owners = plan.mir_owners(tcx);
         drop(plan);
         let mut reader = match take_active_plan() {
             Ok(reader) => reader,
             Err(error) => tcx.dcx().fatal(error.to_string()),
         };
-        reader.prepare_mir(tcx, owners);
+        reader.prepare_mir(owners);
         if let Err(error) = install_active_plan(Arc::new(reader)) {
             tcx.dcx().fatal(error.to_string());
         }

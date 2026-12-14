@@ -172,7 +172,7 @@ pub(super) fn read_generic_enum(value: &Wire) -> Result<GenericEnumDeclaration, 
 }
 
 /// Retain the checked type tree using the existing plan type for closed leaves.
-fn wire_generic_type(value: &GenericLayoutType) -> Result<Wire, String> {
+pub(super) fn wire_generic_type(value: &GenericLayoutType) -> Result<Wire, String> {
     Ok(match value {
         GenericLayoutType::Parameter(name) => alternative(PARAMETER, vec![Wire::Text(name.clone())]),
         GenericLayoutType::Concrete(ty) => alternative(CONCRETE, vec![wire_plan_type(ty)?]),
@@ -190,7 +190,7 @@ fn wire_generic_type(value: &GenericLayoutType) -> Result<Wire, String> {
 }
 
 /// Read a generic layout type against its declared alternative and positional payload.
-fn read_generic_type(value: &Wire) -> Result<GenericLayoutType, String> {
+pub(super) fn read_generic_type(value: &Wire) -> Result<GenericLayoutType, String> {
     let (identity, fields) = wire_variant(value)?;
     Ok(match (identity, fields) {
         (PARAMETER, [name]) => GenericLayoutType::Parameter(text(&name.value)?),

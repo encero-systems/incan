@@ -8,6 +8,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::record_types::CanonicalSymbolId;
 use crate::span_file::SpanFile;
 
+/// Namespace reserved for checked Option and Result layouts scoped to one open callable.
+pub const OPEN_CARRIER_PREFIX: &str = "__IncanCarrierOpen_";
+
 /// One tuple element's layout: a scalar, owned or frozen text, an owned collection, or a model or enum carrier.
 /// A Copy function pointer, exact scalar, nominal or slice reference, or nested tuple retains its full layout.
 ///
@@ -47,6 +50,10 @@ pub enum TupleElement {
     Closure(Vec<PlanType>),
     /// An owned callable view invoked through exclusive access to its tuple field.
     ExclusiveClosure(Vec<PlanType>),
+    /// An element whose type is bound by the open callable's native signature.
+    Parameter(u32, String),
+    /// A native nominal applied to the open callable's arguments.
+    Applied(String, Vec<PlanType>),
 }
 
 /// One rare native type payload that would reserve space in every Plan type if held inline.
@@ -161,6 +168,10 @@ pub enum ListLeaf {
     Closure(Vec<PlanType>),
     /// An owned callable view invoked through exclusive access to its collection element.
     ExclusiveClosure(Vec<PlanType>),
+    /// An element whose type is bound by the open callable's native signature.
+    Parameter(u32, String),
+    /// A native nominal applied to the open callable's arguments.
+    Applied(String, Vec<PlanType>),
 }
 
 /// Exact sized carrier retained by an overflow pair.
@@ -331,6 +342,118 @@ pub enum PlanType {
     LendingClosure(Vec<PlanType>),
     /// One invocation loans the call-only parameter's callable receiver.
     LendingClosureRef(Vec<PlanType>),
+    /// A native type binder, indexed in declaration order, with its source name for the Rust signature.
+    Parameter(u32, String),
+    /// Application of the defining Loaf's native generic nominal declaration.
+    Applied(String, Vec<PlanType>),
+}
+
+impl PlanType {
+    /// Determine whether this value must be named inside a Rust generic binder's scope.
+    pub fn uses_open_parameter(&self) -> bool {
+        match self {
+            Self::Parameter(..) => true,
+            Self::Enum(_, name) | Self::EnumRef(_, name) | Self::EnumMutRef(_, name) => {
+                name.starts_with(OPEN_CARRIER_PREFIX)
+            }
+            Self::Applied(_, types)
+            | Self::ScalarRef(types)
+            | Self::ScalarMutRef(types)
+            | Self::FrozenCollection(_, types)
+            | Self::FrozenCollectionRef(_, types)
+            | Self::TypeToken(types)
+            | Self::FunctionPointer(types)
+            | Self::FunctionItem(_, types)
+            | Self::Closure(types)
+            | Self::ClosureRef(types)
+            | Self::ClosureOnce(types)
+            | Self::NativeClosure(types, _, _)
+            | Self::SharedCallable(types)
+            | Self::BorrowingClosure(types)
+            | Self::BorrowingClosureRef(types)
+            | Self::ExclusiveClosure(types)
+            | Self::ExclusiveClosureRef(types)
+            | Self::LendingClosure(types)
+            | Self::LendingClosureRef(types)
+            | Self::CallableArguments(types)
+            | Self::Future(types)
+            | Self::NativeSlice(types)
+            | Self::SliceRef(types)
+            | Self::SliceMutRef(types)
+            | Self::NativeArray(types, _)
+            | Self::NativeArrayRef(types, _)
+            | Self::NativeArrayMutRef(types, _)
+            | Self::RawPointer(_, types)
+            | Self::Boxed(types)
+            | Self::HashedIterator(types) => types.iter().any(Self::uses_open_parameter),
+            Self::List(element, _)
+            | Self::ListRef(element, _)
+            | Self::ListMutRef(element, _)
+            | Self::ListIntoIter(element, _)
+            | Self::ListIntoIterMutRef(element, _)
+            | Self::Set(element)
+            | Self::SetRef(element)
+            | Self::SetMutRef(element)
+            | Self::Generator(element, _)
+            | Self::GeneratorMutRef(element, _)
+            | Self::GeneratorYield(element, _)
+            | Self::GeneratorYieldRef(element, _) => element.uses_open_parameter(),
+            Self::Dict(key, value) | Self::DictRef(key, value) | Self::DictMutRef(key, value) => {
+                key.uses_open_parameter() || value.uses_open_parameter()
+            }
+            Self::Tuple(elements) | Self::TupleRef(elements) | Self::TupleMutRef(elements) => {
+                elements.iter().any(TupleElement::uses_open_parameter)
+            }
+            Self::ZipIterator(left, right)
+            | Self::ZipIteratorRef(left, right)
+            | Self::ZipIteratorMutRef(left, right) => left.uses_open_parameter() || right.uses_open_parameter(),
+            _ => false,
+        }
+    }
+}
+
+impl ListLeaf {
+    /// Follow open binders through an element without copying its stored nested layout.
+    fn uses_open_parameter(&self) -> bool {
+        match self {
+            Self::Parameter(..) => true,
+            Self::Enum(_, name) => name.starts_with(OPEN_CARRIER_PREFIX),
+            Self::Applied(_, types)
+            | Self::FrozenCollection(_, types)
+            | Self::FunctionPointer(types)
+            | Self::TypeToken(types)
+            | Self::Reference(types)
+            | Self::Closure(types)
+            | Self::ExclusiveClosure(types) => types.iter().any(PlanType::uses_open_parameter),
+            Self::List(elements, _) | Self::Dict(elements) | Self::Set(elements) => {
+                elements.iter().any(Self::uses_open_parameter)
+            }
+            Self::Tuple(elements) => elements.iter().any(TupleElement::uses_open_parameter),
+            _ => false,
+        }
+    }
+}
+
+impl TupleElement {
+    /// Follow open binders through a tuple's checked component storage.
+    fn uses_open_parameter(&self) -> bool {
+        match self {
+            Self::Parameter(..) => true,
+            Self::Enum(_, name) => name.starts_with(OPEN_CARRIER_PREFIX),
+            Self::Applied(_, types)
+            | Self::FunctionPointer(types)
+            | Self::Reference(_, types)
+            | Self::SliceRef(types)
+            | Self::SliceMutRef(types)
+            | Self::FrozenCollection(_, types)
+            | Self::Closure(types)
+            | Self::ExclusiveClosure(types) => types.iter().any(PlanType::uses_open_parameter),
+            Self::Tuple(elements) => elements.iter().any(Self::uses_open_parameter),
+            Self::List(element, _) | Self::Set(element) => element.uses_open_parameter(),
+            Self::Dict(key, value) => key.uses_open_parameter() || value.uses_open_parameter(),
+            _ => false,
+        }
+    }
 }
 
 /// Recover one admitted leaf's exact representation for lowering and adapter consumers.
@@ -340,6 +463,8 @@ pub enum PlanType {
 pub fn list_leaf_type(leaf: &ListLeaf) -> PlanType {
     match leaf {
         ListLeaf::Int => PlanType::Int,
+        ListLeaf::Parameter(index, name) => PlanType::Parameter(*index, name.clone()),
+        ListLeaf::Applied(path, args) => PlanType::Applied(path.clone(), args.clone()),
         ListLeaf::Float => PlanType::Float,
         ListLeaf::Bool => PlanType::Bool,
         ListLeaf::Str => PlanType::String,
@@ -405,6 +530,8 @@ pub fn range_field_types() -> Vec<PlanType> {
 /// Recover a tuple field's exact local type from the admitted layout.
 pub fn tuple_element_type(element: &TupleElement) -> PlanType {
     match element {
+        TupleElement::Parameter(index, name) => PlanType::Parameter(*index, name.clone()),
+        TupleElement::Applied(path, args) => PlanType::Applied(path.clone(), args.clone()),
         TupleElement::Int => PlanType::Int,
         TupleElement::Float => PlanType::Float,
         TupleElement::Numeric(kind) => sized_plan_type(kind),
