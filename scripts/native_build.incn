@@ -543,7 +543,8 @@ def prepare_standard_package(
     )?
     write_json(unit, prepared)?
     selected_open = open_callables and package != "incan_platform"
-    identify(context, helper, unit, false, f"{phase}-identify", selected_open)?
+    identification = prepared_standard_step(context, helper, ["identify", unit.0], f"{phase}-identify", selected_open)
+    require_native_step(context, identification)?
     return Ok(
         PreparedStandardPackage(
             package=package,
@@ -681,43 +682,24 @@ def compile_library(
     return require_native_step(context, compile_library_step(context, driver, sysroot, unit, name, output, phase)?)
 
 
-def identify(
-    context: NativeContext, helper: Path, unit: Path, metadata_only: bool, phase: str, open_callables: bool = false,
-) -> Result[None, str]:
-    """Retain one prepared unit identity and its native compiler arguments before compilation."""
-    mut environment = common_environment(context)
-    if metadata_only:
-        environment["SELFBUILD_METADATA_ONLY"] = "1"
-    if open_callables:
-        environment["SELFBUILD_OPEN_CALLABLES"] = "1"
-    return require_native_step(
-        context,
-        step(
-            context,
-            phase,
-            helper.0,
-            [context.repo.0, "identify", unit.0],
-            environment,
-            context.repo,
-            context.evidence.joinpath(f"{phase}.log"),
-        ),
+def prepared_standard_step(
+    context: NativeContext, helper: Path, arguments: list[str], phase: str, open_callables: bool,
+) -> Step:
+    """Use the candidate Oven for open identity and publication because the seed helper predates open callables."""
+    executable, prefix = match open_callables:
+        true => (context.builder.clone(), ["--internal-standard-native"])
+        false => (helper.0.clone(), [context.repo.0])
+    return step(
+        context, phase, executable, prefix + arguments,
+        common_environment(context), context.repo, context.evidence.joinpath(f"{phase}.log"),
     )
 
 
 def standard_publication(context: NativeContext, helper: Path, package: PreparedStandardPackage) -> Step:
     """Settle a pending native handoff and publish the private unit under its pre-compilation identity."""
     phase = f"{package.child.name}-publish"
-    mut environment = common_environment(context)
-    if package.open_callables:
-        environment["SELFBUILD_OPEN_CALLABLES"] = "1"
-    return step(
-        context,
-        phase,
-        helper.0,
-        [context.repo.0, "publish", package.unit.0, package.staged.0],
-        environment,
-        context.repo,
-        context.evidence.joinpath(f"{phase}.log"),
+    return prepared_standard_step(
+        context, helper, ["publish", package.unit.0, package.staged.0], phase, package.open_callables,
     )
 
 
