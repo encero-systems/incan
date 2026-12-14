@@ -315,8 +315,7 @@ impl CheckedUnit<'_> {
                 .manifest
                 .as_ref()
                 .ok_or("caller activation requires checked declarations")?;
-            self.dependencies.open_native_callables =
-                activation.select(manifest, &mut self.dependencies.rustc_args, self.mixed_name.is_some())?;
+            self.dependencies.open_native_callables = activation.select(manifest, self.mixed_name.is_some())?;
         }
         let program = &mut self.program;
         let mut recorded_layouts = match (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output) {

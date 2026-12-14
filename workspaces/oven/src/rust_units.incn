@@ -94,6 +94,7 @@ from rust_build import (
     selected_producer_profile,
     selected_toolchain,
     source_scope_arguments,
+    with_own_native,
 )
 from rust_binaries import compile_binary
 from rust_scheduler import RustUnitSchedule, unit_reservation
@@ -484,18 +485,6 @@ def require_coherent_installed_generation(facets: list[LocalFacet], request: Rus
     return Ok(None)
 
 
-def with_own_native(facade: Option[BuiltUnit], native: Option[BuiltUnit]) -> Option[BuiltUnit]:
-    """A hybrid provider's facade, carrying the provider's own Rust facet for the edges that name that crate."""
-    match facade:
-        None => return None
-        Some(unit) =>
-            mut carried = unit.clone()
-            if let Some(own) = native:
-                carried.native_crate = own.crate_name
-                carried.native_artifact = own.artifact
-            return Some(carried)
-
-
 def installed_incan_provider(declared: RustFacet, request: RustBuild) -> Result[Option[BuiltUnit], str]:
     """The installed standard facade an activated source provider will select, if it is complete."""
     directory = standard_artifact_dir(declared.package, request.profile)?
@@ -632,7 +621,9 @@ def prepare_unit_library(
     if declared.kind == "":
         return Err(f"{facet.project} declares no Rust library")
     mut library = covered_unit(
-        compile_library(facet, declared, output, request, built, search, force_dependency)?, facet, request,
+        compile_library(
+            facet, declared, output, request, built, search, force_dependency, callers.provider_items(facet),
+        )?, facet, request,
     )
     carrier = project_callers(facet, callers, output, request, library)?
     library.caller = carrier
@@ -672,6 +663,7 @@ pub def compile_library(
     built: Dict[str, BuiltUnit],
     search: list[str],
     dependency: bool = false,
+    caller_names: list[str] = [],
 ) -> Result[BuiltUnit, str]:
     """Prepare an Incan provider's complete facade, or the Rust facet of the root or a Rust-only dependency."""
     if request.rust_facet_dependencies and declared.library.endswith(".rs") and not declared.mixed:
@@ -680,7 +672,7 @@ pub def compile_library(
     if source.is_file():
         root = Path(request.project).resolve().map_err((error) => f"cannot {error.message()}")?
         if declared.mixed or dependency or facet.project != root.0:
-            return compile_incan_library(facet, declared, output, request, built, search)
+            return compile_incan_library(facet, declared, output, request, built, search, caller_names)
     return compile_rust_library(facet, declared, output, request, built, search)
 
 
@@ -1181,6 +1173,7 @@ def compile_incan_library(
     request: RustBuild,
     built: Dict[str, BuiltUnit],
     search: list[str],
+    caller_names: list[str],
 ) -> Result[BuiltUnit, str]:
     """
     Compile an Incan provider with the installed compiler, preserving the activated facet's features and profile.
@@ -1233,6 +1226,7 @@ def compile_incan_library(
                 request.unattended,
                 provider_counts,
                 request.preparation,
+                caller_names,
             )?
         None => return Err(f"no Incan unit compiler was supplied for {declared.package}")
     if completed.code != 0:
