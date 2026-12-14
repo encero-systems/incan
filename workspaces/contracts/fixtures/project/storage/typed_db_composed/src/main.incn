@@ -43,8 +43,8 @@ pub model Function:
 
 
 pub model FunctionLinks:
-    pub current: list[bytes]
-    pub historical: bytes
+    pub current: list[db.LogicalRef]
+    pub historical: db.ObservedRevision
 
 
 @derive(db)
@@ -234,11 +234,11 @@ def write_rows(database: db.Database) -> Result[None, str]:
     observation = match selected.observe_revision(family, first).map_err(db_error)?:
         Some(value) => value
         None => return Err("the written record could not be observed")
-    links = store.family[FunctionLinks]("links").map_err(db_error)?
+    links = store.family[FunctionLinks]("links-v2").map_err(db_error)?
     _ = writer_handle.declare(links).map_err(db_error)?
-    logical = coordinate.to_frame(budget).map_err((error) => error.message())?
-    historical = observation.to_frame(budget).map_err((error) => error.message())?
-    link = writer_handle.insert(links, FunctionLinks(current=[logical], historical=historical)).map_err(db_error)?
+    link = writer_handle.insert(
+        links, FunctionLinks(current=[coordinate], historical=observation),
+    ).map_err(db_error)?
     ids = "\n".join([first.identity(), equal.identity(), collision.identity(), link.identity()])
     return Path("identities").write_text(ids, "utf-8", "strict", None).map_err((error) => error.message())
 
@@ -383,18 +383,15 @@ def verify_reopened_links(store: db.Store, family: db.Family[Function], identity
     """Resolve both retained historical evidence and a logical link written by the previous process."""
     view = store.view("home").map_err(db_error)?
     selected = view.snapshot().map_err(db_error)?
-    links = selected.family[FunctionLinks]("links").map_err(db_error)?
+    links = selected.family[FunctionLinks]("links-v2").map_err(db_error)?
     record = selected.record_id(links, identity).map_err(db_error)?
     value = match selected.get(links, record).map_err(db_error)?:
         db.RecordState.Present(row) => row.value
         _ => return Err("the stored links disappeared after reopening")
-    mut budget = operation_budget().map_err((error) => error.message())?
-    logical = db.LogicalRef.from_frame(value.current[0], budget).map_err((error) => error.message())?
-    observed = db.ObservedRevision.from_frame(value.historical, budget).map_err((error) => error.message())?
-    match selected.follow(family, logical).map_err(db_error)?:
+    match selected.follow(family, value.current[0]).map_err(db_error)?:
         db.RecordState.Present(row) => assert row.value.key == b"attachment-121495"
         _ => return Err("the reopened link did not resolve in the successor snapshot")
-    old = view.follow_observation(family, observed).map_err(db_error)?
+    old = view.follow_observation(family, value.historical).map_err(db_error)?
     assert old.value.key == b"attachment-115976"
     return Ok(None)
 
