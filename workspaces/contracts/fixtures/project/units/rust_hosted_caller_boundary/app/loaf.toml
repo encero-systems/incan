@@ -1,0 +1,7 @@
+[project]
+name = "caller_boundary"
+version = "1.0.0"
+
+[[rust.bin]]
+name = "caller_boundary"
+path = "src/main.rs"

@@ -1,0 +1,34 @@
+# behavior: A Rust host receives native domain values, typed runtime and capability errors, and a host-polled async result (RFC 097)
+# fresh-project:
+# environment:
+#   INCAN_BAKERY=target/case-bakery
+# cli-commands:
+#   run src/main.incn
+# expect-stdout-contains:
+#   domain, runtime, provenance, async, capability
+# expect-stderr:
+
+
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.environ import get_or
+
+
+def main() -> Result[None, str]:
+    """Build the Rust workspace member and run the executable Oven selected."""
+    oven = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/oven")
+    baked = Command.new(oven).args(["build", "app", "--profile", "release"])
+        .output().map_err((error) => str(error))?
+    if not baked.status.success():
+        return Err(str(RustString.from_utf8_lossy(baked.stderr).into_owned()))
+    output = str(RustString.from_utf8_lossy(baked.stdout).into_owned())
+    for line in output.split("\n"):
+        if line.startswith("binary: "):
+            policy = '{"executable_digest":"fixture","mode":"governed","grants":[],"ceiling":null}'
+            executed = Command.new(line[len("binary: "):]).env("INCAN_PROGRAM_AUTHORITY", policy)
+                .output().map_err((error) => str(error))?
+            if not executed.status.success():
+                return Err(str(RustString.from_utf8_lossy(executed.stderr).into_owned()))
+            println(str(RustString.from_utf8_lossy(executed.stdout).into_owned()).strip())
+            return Ok(None)
+    return Err("Oven selected no executable")

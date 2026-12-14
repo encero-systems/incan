@@ -33,7 +33,7 @@ from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
 from observation import trace
 from publication import publish
 from request_environment import rust_environment
-from rust_activation import DependencyDomain
+from rust_activation import DependencyDomain, TargetConfiguration
 from rust_target import target_configuration
 from toml_fields import read_manifest, required_string
 from toolchain import NativeCrate, Toolchain
@@ -56,6 +56,7 @@ from rust_bakery import (
 )
 from rust_producer import compile_rust_producer
 from rust_caller import project_callers
+from rust_caller_graph import CallerIntake
 from rust_caller_plan import CallerPlan, plan_callers, read_caller_plan
 pub from rust_producer import library_artifact
 from compiler_observations import select_compiler_observations
@@ -94,7 +95,7 @@ from rust_build import (
 )
 from rust_binaries import compile_binary
 from rust_scheduler import RustUnitSchedule, unit_reservation
-from rust_unit_receipts import receipt_document, receipt_units
+from rust_unit_receipts import baked_caller_plan, receipt_document, receipt_units
 from rust_worker_reply import RustWorkerReply, completed_scheduled_unit
 from pub::incan_platform.error_text import io_result
 
@@ -143,7 +144,7 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
         defaults=graph_request.default_features,
         all_features=graph_request.all_features,
     )
-    facets = ordered(local_facets(demand, configuration, graph_request.substitutes, graph_request.manifests)?)?
+    facets = caller_graph(demand, configuration, graph_request)?
     validate_native_sources(facets)?
     mut build_request = graph_request
     build_request.registry = selected_registry(build_request.registry, facets, build_request.profile)?
@@ -157,7 +158,7 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
     if len(trust.missing) > 0:
         return Err(trust.stop())
     output = rust_output(root, build_request.profile)
-    callers = plan_callers(facets, root, build_request.manifests, selected_toolchain(build_request)?)?
+    callers = plan_callers(facets)?
     # 2. The outer Rust-project route prepares ready dependencies concurrently. The final pass verifies the exact
     #    producer identities it will link and reports the work done on behalf of this command.
     mut scheduled: Dict[str, bool] = {}
@@ -197,8 +198,21 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
     # 4. The libraries that were built are recorded, so a later code graph finds them without scanning directories. A
     #    graph whose every unit was installed compiled nothing here, so nothing has created the directory yet.
     io_result(output.mkdir(true, true))?
-    publish(output.joinpath("units.json"), json_text(receipt_document(built, false))?)?
+    plan = baked_caller_plan(facets, built, callers)
+    publish(output.joinpath("units.json"), json_text(receipt_document(built, false, plan))?)?
     return Ok(binaries)
+
+
+pub def caller_graph(
+    demand: LocalDemand, configuration: TargetConfiguration, request: RustBuild,
+) -> Result[list[LocalFacet], str]:
+    """Activate authored and source-selected local edges in the same graph and compilation order."""
+    intake = CallerIntake(
+        root=Path(demand.project), toolchain=Some(selected_toolchain(request)?), profile=request.profile,
+    )
+    return ordered(local_facets(
+        demand, configuration, request.substitutes, request.manifests, caller_intake=Some(intake),
+    )?)
 
 
 def blocking_unit(facet: LocalFacet, failed: Dict[str, str]) -> str:
@@ -356,12 +370,7 @@ pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, reply: 
         defaults=worker_request.default_features,
         all_features=worker_request.all_features,
     )
-    facets = ordered(local_facets(
-        demand,
-        target_configuration(worker_request.rustc)?,
-        worker_request.substitutes,
-        worker_request.manifests,
-    )?)?
+    facets = caller_graph(demand, target_configuration(worker_request.rustc)?, worker_request)?
     worker_request.registry = selected_registry(worker_request.registry, facets, worker_request.profile)?
     mut selected: Option[LocalFacet] = None
     for facet in facets:
@@ -543,7 +552,9 @@ def build_prepared_dependencies(
     # The libraries built for the graph; `linking` adds the registry's and the toolchain's directories.
     mut search: list[str] = []
     purpose = root_purpose(facets, dependency_request.project)
-    for facet in ordered(facets)?:
+    callers = plan_callers(facets)?
+    for selected in ordered(facets)?:
+        facet = callers.select(selected)
         own = facet.is_root(dependency_request.project, purpose)
         if own and not include_root:
             continue
@@ -552,11 +563,7 @@ def build_prepared_dependencies(
             if own:
                 continue
             return Err(f"{facet.project} declares no Rust library")
-        unit = covered_unit(
-            compile_library(facet, declared, output, dependency_request, built, search, not own)?,
-            facet,
-            dependency_request,
-        )
+        unit = prepare_unit_library(facet, declared, output, dependency_request, built, search, callers, not own)?
         built[facet.key()] = unit
         search = search + [unit.directory] + unit.search
     return Ok(built)
@@ -617,11 +624,14 @@ def prepare_unit_library(
     built: Dict[str, BuiltUnit],
     search: list[str],
     callers: CallerPlan,
+    force_dependency: bool = false,
 ) -> Result[BuiltUnit, str]:
     """Prepare one library and its compiler-reported inputs for either process route."""
     if declared.kind == "":
         return Err(f"{facet.project} declares no Rust library")
-    mut library = covered_unit(compile_library(facet, declared, output, request, built, search)?, facet, request)
+    mut library = covered_unit(
+        compile_library(facet, declared, output, request, built, search, force_dependency)?, facet, request,
+    )
     carrier = project_callers(facet, callers, output, request, library)?
     library.caller = carrier
     return Ok(library)

@@ -1,0 +1,7 @@
+[project]
+name = "caller_standard"
+version = "1.0.0"
+
+[[rust.bin]]
+name = "caller_standard"
+path = "src/host.rs"

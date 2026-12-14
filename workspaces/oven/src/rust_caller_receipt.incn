@@ -5,22 +5,64 @@ from std.json import JsonValue
 from error_text import json_result
 from files import json_text, read_json
 from json_fields import required_text, required_items, string_value
+from native_references import native_search
+from home_paths import release_directory, toolchain_directory
 from unit_publication import publication
 
 pub const CALLER_RECEIPT: str = "caller.json"
-pub const CALLER_RECEIPT_SCHEMA: str = "incan.oven.rust-caller/1"
-pub const CALLER_ABI: str = "incan.rust-caller/1"
+pub const CALLER_RECEIPT_SCHEMA: str = "incan.oven.rust-caller/2"
+pub const CALLER_ABI: str = "incan.rust-caller/2"
+pub const STANDARD_CALLER_LOAF: str = "incan_caller_std"
+pub const STANDARD_CALLER_CRATE: str = "incan"
+
+
+pub model StandardCaller:
+    """The eager installed facade and exact transitive native search paths for this Rust facet."""
+
+    pub artifact: CallerArtifact
+    pub search: list[str]
+
+
+pub def standard_caller(host: bool, target: str, profile: str) -> Result[StandardCaller, str]:
+    """Verify the installed standard artifact and receipt for the selected Rust domain and profile."""
+    root = match host:
+        true => release_directory()?
+        false => toolchain_directory()?
+    base = root.joinpath("loaves").joinpath(STANDARD_CALLER_LOAF).joinpath(profile)
+    artifact = base.joinpath(f"lib{STANDARD_CALLER_CRATE}.rlib")
+    receipt = base.joinpath(CALLER_RECEIPT)
+    if not artifact.is_file() or not receipt.is_file():
+        return Err(f"incan::std needs the installed standard caller facade for {target} ({profile})")
+    selected = read_json(receipt)?
+    key, artifact_payload = publication(artifact)?
+    receipt_key, _receipt_payload = publication(receipt)?
+    if (
+        required_text(selected, "schema")? != CALLER_RECEIPT_SCHEMA or
+        required_text(selected, "target")? != target or required_text(selected, "profile")? != profile or
+        required_text(selected, "caller_unit")? != key or receipt_key != key
+    ):
+        return Err(f"the installed standard caller facade does not match {target} ({profile}); reinstall the toolchain")
+    closure = base.joinpath(f"{STANDARD_CALLER_CRATE}.native.json")
+    return Ok(StandardCaller(
+        artifact=CallerArtifact(artifact=artifact.0, payload=artifact_payload, receipt=selected),
+        search=native_search(closure)?,
+    ))
 
 
 pub model CallerArtifact:
     """The selected Rust carrier, with its location-independent unit and source-map receipt."""
 
     pub artifact: str
+    pub payload: str
     pub receipt: JsonValue
 
     pub def document(self) -> JsonValue:
         """Transport this projection in the existing Rust unit receipt."""
-        return JsonValue.object({"artifact": JsonValue.string(self.artifact), "receipt": self.receipt})
+        return JsonValue.object({
+            "artifact": JsonValue.string(self.artifact),
+            "payload": JsonValue.string(self.payload),
+            "receipt": self.receipt,
+        })
 
     pub def require_callee(self, caller: str, callee: str, selected: Path) -> Result[None, str]:
         """Refuse an invalid artifact pair before lending either native path to rustc."""
@@ -45,7 +87,7 @@ pub def read_caller_artifact(document: JsonValue) -> Result[CallerArtifact, str]
     path = required_text(document, "artifact")?
     selected = json_result(document.require("receipt"))?
     carrier = caller_artifact(Path(path))?
-    if json_text(carrier.receipt)? != json_text(selected)?:
+    if carrier.payload != required_text(document, "payload")? or json_text(carrier.receipt)? != json_text(selected)?:
         return Err(f"{path}: caller receipt differs from the selected Rust unit receipt; bake the Loaves together")
     return Ok(carrier)
 
@@ -59,4 +101,7 @@ pub def caller_artifact(path: Path) -> Result[CallerArtifact, str]:
     receipt_identity, _ = publication(record)?
     if receipt_identity != required_text(receipt, "caller_unit")?:
         return Err(f"{path.0}: caller receipt names a different producer; bake the Loaves together")
-    return Ok(CallerArtifact(artifact=path.0, receipt=receipt))
+    identity, payload = publication(path)?
+    if identity != receipt_identity:
+        return Err(f"{path.0}: caller artifact and receipt name different producers; bake the Loaves together")
+    return Ok(CallerArtifact(artifact=path.0, payload=payload, receipt=receipt))

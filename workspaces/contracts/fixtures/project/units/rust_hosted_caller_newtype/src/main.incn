@@ -1,0 +1,11 @@
+# behavior: A Rust caller cannot replace a validated Incan newtype's stored value with an invalid carrier (RFC 097)
+# fresh-project:
+# environment:
+#   INCAN_BAKERY=target/case-bakery
+# cli-commands:
+#   oven build app --profile release
+# expect-exit: 1
+# expect-stderr-contains:
+#   error[E0616]
+#   is private
+
