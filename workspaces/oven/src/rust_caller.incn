@@ -12,7 +12,7 @@ from home import standard_packages
 from home_paths import release_directory, toolchain_directory
 from json_fields import field, required_text
 from loaf_local_graph import LocalFacet
-from native_closure_input import native_bindings
+from native_closure_input import native_binding_pairs, native_bindings
 from native_references import closure_reference, native_anchors, rust_native_document
 from publication import publish
 from pub::incan_platform.error_text import io_result
@@ -164,6 +164,7 @@ def prepare_projection(
     write(source, required_text(surface, "source")?)?
     callee_alias = required_text(surface, "callee_extern")?
     native.bindings[len(native.bindings) - 1] = NativeCrate(name=callee_alias, path=callee.artifact)
+    native.bindings.extend(projection_bindings(surface)?)
     receipt = stage.joinpath(CALLER_RECEIPT)
     publish(receipt, json_text(projection_receipt(bake, surface)?)?)?
     compile_caller(native, source, artifact, request.rustc, toolchain).map_err(
@@ -179,6 +180,14 @@ def prepare_projection(
         [binding.path for binding in native.bindings],
     )?
     return Ok(None)
+
+
+pub def projection_bindings(surface: JsonValue) -> Result[list[NativeCrate], str]:
+    """Link the exact transitive crates that the pinned signature reader made directly nameable."""
+    return Ok([
+        NativeCrate(name=name, path=path)
+        for name, path in native_binding_pairs(surface, "native_externs", "Rust caller projection")?
+    ])
 
 
 def caller_bindings(path: Path, support: NativeCrate, toolchain: Toolchain) -> Result[list[NativeCrate], str]:
