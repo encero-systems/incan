@@ -1,8 +1,8 @@
 use caller_boundary_policy::caller::errors::{admit_process, evaluate, later};
 use caller_boundary_policy::caller::{CallerErrorKind, METADATA, RECEIPT_ID};
 use caller_boundary_policy::caller::incan::{
-    Mode, Request, Status, accept, admit_process, byte_count, carriers, evaluate, keep_delay, later,
-    ratio, score, status, view,
+    Mode, Packet, Request, Status, accept, admit_process, byte_count, carriers, evaluate, keep_delay,
+    later, number_packet, ratio, score, status, text_packet, view,
 };
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -13,6 +13,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(evaluate(absent), Err(evaluate::CallError::Domain(reason)) if reason == "message required"));
     let accepted = Request { value: 7, messages: vec!["hello".to_owned()] };
     assert_eq!(evaluate(accepted)?, Some(7));
+    let number: Packet<i64> = number_packet(11)?;
+    let text: Packet<String> = text_packet("both instantiations".to_owned())?;
+    assert_eq!(number.value, 11);
+    assert_eq!(text.value, "both instantiations");
     let (): () = accept(true)?;
     assert_eq!(std::mem::size_of_val(&score()?), std::mem::size_of::<i64>());
     let delay = std::time::Duration::from_secs(2);
