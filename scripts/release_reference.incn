@@ -88,6 +88,7 @@ pub def start_reference_census(run: ReleaseRun, environment: Dict[str, str]) -> 
             run.options.jobs,
             run.options.timeout_seconds,
             reference_cache(run),
+            run.options.verified_bundle == "",
         ),
         run.paths.source,
         environment,

@@ -107,6 +107,8 @@ jobs:
       # the seed step pulled: the release refuses it when a toolchain source path differs from the commit the pinned
       # manifest names, then installs it into a fresh home and verifies it against the seed census.
       - name: Verify the pinned release, or build and reproduce a tag's release
+        # Below the hosted 6-hour job limit, so the steps that name the running gate and keep the evidence still run.
+        timeout-minutes: 330
         env:
           FROM_SOURCE: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
           STAMP: ${{ startsWith(github.ref, 'refs/tags/v') && '--stamp-signer' || '' }}
@@ -115,10 +117,10 @@ jobs:
           # The line is qualified under 65536 open files; `incan toolchain pack` holds about 18,000 at its peak until
           # #3759 bounds it. The macOS runner starts a job at 10240, and its kernel ceilings keep the soft limit below
           # 65536, so the step raises the ceilings first and fails at once when the soft limit stays under 32768.
-          # Linux runs one job per processor: 6 can starve a 4-processor, 16 GB runner. macOS keeps 6, which its
-          # 3-processor runner carried through the builds.
-          jobs=6
+          # One job per processor on both hosts: more jobs than processors only time-slice the same work, and the
+          # macOS runner has 3 processors and 7 GiB.
           if [ "$RUNNER_OS" = "macOS" ]; then
+            jobs="$(sysctl -n hw.ncpu)"
             sudo sysctl -w kern.maxfiles=524288 kern.maxfilesperproc=262144
             ulimit -n 65536 || true
             limit="$(ulimit -Sn)"
@@ -150,6 +152,36 @@ jobs:
           fi
           incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" "${mode[@]}" \
             --jobs "$jobs" --timeout 3600
+      - name: Name the release phase and gates that were running
+        if: always()
+        run: |
+          # A step stopped at its limit leaves its evidence as it was: say which phase and gate held the time.
+          out="$RUNNER_TEMP/release"
+          [ -d "$out" ] || exit 0
+          {
+            if [ -f "$out/receipt.json" ]; then echo "receipt: $(tr -d '\n' < "$out/receipt.json" | cut -c1-400)"; fi
+            for run in "$out"/ci/run.*; do
+              [ -d "$run" ] || continue
+              for log in "$run"/phase-*.log; do
+                [ -f "$log" ] || continue
+                gate="${log##*/phase-}"
+                gate="${gate%.log}"
+                if [ -f "$run/phase-timing-$gate.txt" ]; then state=finished; else state="running or stopped"; fi
+                echo "gate $gate: $state"
+              done
+              if [ -d "$run/oven-tests" ]; then
+                echo "oven tests: $(ls "$run/oven-tests" | grep -c '\.log$') invocation logs started"
+              fi
+              if [ -d "$run/rust-tests" ]; then
+                echo "rust facets: $(ls "$run/rust-tests" | grep -c '\.log$') suite logs started"
+              fi
+              if [ -f "$run/contracts.log" ]; then
+                passed="$(grep -c '^PASS' "$run/contracts.log" || true)"
+                failed="$(grep -c '^FAIL' "$run/contracts.log" || true)"
+                echo "census: $passed PASS and $failed FAIL so far"
+              fi
+            done
+          } | tee "$out/release-progress.txt"
       - name: Retain the bundle a tag signs
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
@@ -308,14 +340,15 @@ jobs:
           name: signed-bundle-${{ matrix.target }}
           path: ${{ runner.temp }}/signed
       - name: Install the signed bundle with its stamped incan and verify the installation
+        timeout-minutes: 330
         run: |
           # The line is qualified under 65536 open files (#3759). The macOS runner starts a job at 10240, and its
           # kernel ceilings keep the soft limit below 65536, so the step raises the ceilings first and fails at once
           # when the soft limit stays under 32768.
-          # Linux runs one job per processor: 6 can starve a 4-processor, 16 GB runner. macOS keeps 6, which its
-          # 3-processor runner carried through the builds.
-          jobs=6
+          # One job per processor on both hosts: more jobs than processors only time-slice the same work, and the
+          # macOS runner has 3 processors and 7 GiB.
           if [ "$RUNNER_OS" = "macOS" ]; then
+            jobs="$(sysctl -n hw.ncpu)"
             sudo sysctl -w kern.maxfiles=524288 kern.maxfilesperproc=262144
             ulimit -n 65536 || true
             limit="$(ulimit -Sn)"
@@ -342,6 +375,36 @@ jobs:
           fi
           incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" \
             --verify-installed "$RUNNER_TEMP/signed" --jobs "$jobs" --timeout 3600
+      - name: Name the release phase and gates that were running
+        if: always()
+        run: |
+          # A step stopped at its limit leaves its evidence as it was: say which phase and gate held the time.
+          out="$RUNNER_TEMP/release"
+          [ -d "$out" ] || exit 0
+          {
+            if [ -f "$out/receipt.json" ]; then echo "receipt: $(tr -d '\n' < "$out/receipt.json" | cut -c1-400)"; fi
+            for run in "$out"/ci/run.*; do
+              [ -d "$run" ] || continue
+              for log in "$run"/phase-*.log; do
+                [ -f "$log" ] || continue
+                gate="${log##*/phase-}"
+                gate="${gate%.log}"
+                if [ -f "$run/phase-timing-$gate.txt" ]; then state=finished; else state="running or stopped"; fi
+                echo "gate $gate: $state"
+              done
+              if [ -d "$run/oven-tests" ]; then
+                echo "oven tests: $(ls "$run/oven-tests" | grep -c '\.log$') invocation logs started"
+              fi
+              if [ -d "$run/rust-tests" ]; then
+                echo "rust facets: $(ls "$run/rust-tests" | grep -c '\.log$') suite logs started"
+              fi
+              if [ -f "$run/contracts.log" ]; then
+                passed="$(grep -c '^PASS' "$run/contracts.log" || true)"
+                failed="$(grep -c '^FAIL' "$run/contracts.log" || true)"
+                echo "census: $passed PASS and $failed FAIL so far"
+              fi
+            done
+          } | tee "$out/release-progress.txt"
       - name: Retain verification evidence
         if: always()
         uses: actions/upload-artifact@v4

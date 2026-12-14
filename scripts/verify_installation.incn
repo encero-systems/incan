@@ -30,6 +30,7 @@ from oven_tests import (
     shared_memory,
 )
 from release_memory import guarded_release_memory
+from release_residents import ReleaseResidents
 from release_support import (
     FAMILIES,
     BaselineReport,
@@ -204,12 +205,19 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
     # A small Linux runner gives each gate the machine and waits for headroom before starting the next one.
     # A failing gate stops none of the others, so one run reports every failing gate.
     memory_position = len(invocations) - 1
+    # When no gate is running, the home's compiler workers mostly serve nobody: they belong to one Oven test's or
+    # contract case's own settings, which no later gate shares. They go back through the home's owner before the next
+    # gate, except after a gate whose workers the next one uses.
+    between = ReleaseResidents(
+        oven=installation.oven, home=installation.home, bakery=get_or("INCAN_BAKERY", ""), compilers_only=true,
+    )
     mut failed = run_all_failures(
         verifier.0,
         invocations[:memory_position],
         width,
         memory,
         memory_position,
+        Some(between),
     )?
     if len(run_all_failures(verifier.0, invocations[memory_position:], 1, memory, 1)?) != 0:
         failed.append(memory_position)
@@ -260,6 +268,9 @@ pub def verification_invocations(
                 environment=trace_environment,
                 timeout_seconds=installation.timeout_seconds * 20,
                 shared=residents,
+                # The census compiled again in a worker the driver integration started, where no other gate's
+                # worker was used by a later gate.
+                serves_next=plan.phase == VerificationPhase.DriverIntegration,
             ),
         )
     return Ok(invocations)
