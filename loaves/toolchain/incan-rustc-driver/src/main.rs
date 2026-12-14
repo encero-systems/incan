@@ -77,6 +77,7 @@ mod plan;
 mod program_entries;
 mod retained_result_loans;
 mod rust_caller;
+mod rust_caller_result;
 mod rust_caller_standard;
 mod rust_codegraph;
 mod rust_facts;
