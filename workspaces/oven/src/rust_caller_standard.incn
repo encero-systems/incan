@@ -10,9 +10,11 @@ from error_text import json_result
 from files import json_text, parse_json, write
 from home import standard_packages
 from json_fields import required_text
-from native_references import native_anchors, native_search, rust_native_document
+from native_closure_input import native_bindings
+from native_references import closure_reference, native_anchors, native_search, rust_native_document
 from pub::incan_platform.error_text import io_result
 from publication import publish
+from registry_units import is_dynamic_library
 from rust_bakery import baked_rust, claim_rust, rust_store, seal_rust
 from rust_build import native_compiler_fingerprint
 from rust_caller import CallerNativeSelection, caller_native_document, compile_caller
@@ -24,6 +26,9 @@ from rust_target import target_configuration
 from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler, toolchain_directory
 from unit_freshness import fingerprint
 from unit_publication import publication
+
+
+const STANDARD_NATIVE_BINDING_FORMAT: str = "incan.std-caller.native/2"
 
 
 pub def install_standard_caller(arguments: list[str]) -> Result[i32, str]:
@@ -38,8 +43,10 @@ pub def install_standard_caller(arguments: list[str]) -> Result[i32, str]:
     inputs = standard_inputs(directory, profile, toolchain)?
     compiler = native_compiler_fingerprint(rustc)?
     key = fingerprint(
-        [CALLER_RECEIPT_SCHEMA, STANDARD_CALLER_LOAF, compiler, toolchain.driver_observation, target, profile] +
-        toolchain.compiler_facts + inputs.identities + rust_arguments(profile),
+        [
+            CALLER_RECEIPT_SCHEMA, STANDARD_CALLER_LOAF, STANDARD_NATIVE_BINDING_FORMAT,
+            compiler, toolchain.driver_observation, target, profile,
+        ] + toolchain.compiler_facts + inputs.identities + rust_arguments(profile),
     )?
     destination = directory.joinpath("loaves").joinpath(STANDARD_CALLER_LOAF).joinpath(profile)
     store = rust_store()?
@@ -61,6 +68,7 @@ model StandardInputs:
 
     pub manifests: list[str]
     pub bindings: list[NativeCrate]
+    pub link_inputs: list[NativeCrate]
     pub search: list[str]
     pub identities: list[str]
     pub units: JsonValue
@@ -70,10 +78,12 @@ def standard_inputs(directory: Path, profile: str, toolchain: Toolchain) -> Resu
     """Read each already-built standard package and its transitive native search paths in package order."""
     packages = sorted([package.name for package in standard_packages()?])
     mut manifests: list[str] = []
-    mut bindings = toolchain.externs.clone()
+    mut bindings = [native for native in toolchain.externs if not is_dynamic_library(native.path)]
     mut search = set(toolchain.search)
     mut identities: list[str] = []
     mut units: Dict[str, JsonValue] = {}
+    anchors = native_anchors()?
+    mut link_inputs: Dict[str, NativeCrate] = {}
     for package in packages:
         stem = artifact_stem(package)
         base = directory.joinpath("loaves").joinpath(stem).joinpath(profile)
@@ -89,10 +99,21 @@ def standard_inputs(directory: Path, profile: str, toolchain: Toolchain) -> Resu
         bindings.append(NativeCrate(name=native_crate_name(package), path=artifact.0))
         manifests.append(manifest.0)
         search.add(base.0)
-        for path in native_search(base.joinpath(f"{stem}.native.json"), toolchain.native_closures)?:
+        closure = base.joinpath(f"{stem}.native.json")
+        for path in native_search(closure, toolchain.native_closures)?:
             search.add(path)
+        # A packed profile loses the producer closure beside its snapshot. Retain the checked native inputs,
+        # including procedural macro libraries that rustc still loads when decoding the callee metadata.
+        for alias, reference in native_bindings(closure, toolchain.native_closures)?:
+            path = closure_reference(base, reference, anchors)?
+            if path not in link_inputs:
+                link_inputs[path] = NativeCrate(name=alias, path=path)
+    for binding in bindings:
+        link_inputs[binding.path] = binding
     return Ok(StandardInputs(
-        manifests=manifests, bindings=bindings, search=sorted([path for path in search]),
+        manifests=manifests, bindings=bindings,
+        link_inputs=[link_inputs[path] for path in sorted(link_inputs.keys())],
+        search=sorted([path for path in search]),
         identities=identities, units=JsonValue.object(units),
     ))
 
@@ -117,7 +138,8 @@ def materialize_standard(
     source_map = json_result(surface.require("source_map"))?
     modes = json_result(surface.require("modes"))?
     capabilities = json_result(surface.require("host_capabilities"))?
-    shape = fingerprint([CALLER_ABI, STANDARD_CALLER_LOAF, json_text(modes)?, json_text(capabilities)?])?
+    native_shape = required_text(surface, "abi_shape")?
+    shape = fingerprint([CALLER_ABI, native_shape, json_text(capabilities)?])?
     facet = fingerprint([CALLER_ABI, STANDARD_CALLER_LOAF])?
     compiler = required_text(surface, "compiler")?
     publish(receipt, json_text(JsonValue.object({
@@ -151,9 +173,9 @@ def materialize_standard(
     compile_caller(selected, source, artifact, rustc, toolchain)?
     # 3. The packer restates this native closure relative to the installed standard Loaves.
     closure = stage.joinpath(f"{STANDARD_CALLER_CRATE}.native.json")
-    publish(closure, json_text(rust_native_document(selected.bindings, selected.search, native_anchors()?))?)?
+    publish(closure, json_text(rust_native_document(inputs.link_inputs, selected.search, native_anchors()?))?)?
     _ = seal_rust(
         store, selected.key, name, selected.key, [], destination, [artifact, receipt, closure], [], directory.0,
-        [binding.path for binding in selected.bindings],
+        [binding.path for binding in inputs.link_inputs],
     )?
     return Ok(None)
