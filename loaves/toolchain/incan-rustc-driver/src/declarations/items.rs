@@ -71,14 +71,7 @@ pub fn function(
             bounds: parameter
                 .bounds
                 .iter()
-                .map(|path| {
-                    let path = if path.starts_with("crate::") {
-                        crate::generic_layouts::applied_path(path, std::iter::empty(), span)
-                    } else {
-                        crate::ast_build::global_path(&path.split("::").collect::<Vec<_>>(), span)
-                    };
-                    crate::ast_build::trait_bound(path, span)
-                })
+                .map(|bound| crate::open_traits::bound_ast(bound, span))
                 .collect(),
             is_placeholder: false,
             kind: ast::GenericParamKind::Type { default: None },
