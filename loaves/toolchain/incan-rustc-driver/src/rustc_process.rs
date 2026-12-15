@@ -196,7 +196,7 @@ impl RustcHandoff {
     /// Write the authored records after native compilation or selection authenticated the archive.
     pub(crate) fn publish_library(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(receipt) = self.native_library.take() {
-            receipt.write()?;
+            receipt.write(&self.output)?;
         }
         if let Some(publication) = self.publication.take() {
             let directory = self.output.parent().ok_or("library output has no directory")?;
