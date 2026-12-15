@@ -6,6 +6,7 @@ impl<'a> Parser<'a> {
     ///
     /// - `type X[T] = newtype Y[T]` → newtype (struct wrapper)
     /// - `newtype X = Y`            → newtype (alternate form)
+    /// - `type X = int[gt=0]`       → constrained scalar (validated newtype)
     /// - `type X[T] = Y[T]`         → type alias (`pub type X<T> = Y<T>`)
     pub(super) fn type_or_newtype_decl(
         &mut self,
@@ -41,8 +42,26 @@ impl<'a> Parser<'a> {
                 true,
             )?)))
         } else {
-            // Type alias: `type X[T] = Y[T]`  — no body block allowed.
             let target = self.type_expr()?;
+            if matches!(target.node, Type::ConstrainedPrimitive(..)) {
+                return Ok(TypeOrNewtype::Newtype(Box::new(NewtypeDecl {
+                    visibility,
+                    decorators,
+                    name,
+                    type_params,
+                    is_rusttype: false,
+                    is_constrained_scalar: true,
+                    underlying: target,
+                    traits: Vec::new(),
+                    docstring: None,
+                    rebindings: Vec::new(),
+                    method_aliases: Vec::new(),
+                    method_partials: Vec::new(),
+                    associated_types: Vec::new(),
+                    interop_edges: Vec::new(),
+                    methods: Vec::new(),
+                })));
+            }
             Ok(TypeOrNewtype::Alias(TypeAliasDecl {
                 visibility,
                 name,
@@ -156,6 +175,7 @@ impl<'a> Parser<'a> {
             name,
             type_params,
             is_rusttype,
+            is_constrained_scalar: false,
             underlying,
             traits,
             docstring,
