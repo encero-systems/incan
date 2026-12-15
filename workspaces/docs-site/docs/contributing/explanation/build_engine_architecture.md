@@ -584,7 +584,7 @@ Every logical operation emits structured spans and counters from the start: capt
 
 ## Source positions, comments and docs
 
-Comments, docstrings and source positions are separate records beside each declaration. They never enter its signature, layout or body identity, so editing them never re-checks a declaration or anything that reads it.
+Comments, docstrings and source positions are separate records beside each declaration. A docstring edit preserves the signature, layout and body identities of the documented declaration. A consumer that reads the docstring through `__signature__().doc` depends on the checked documentation sections it sees. When those sections change, the consumer rebuilds the code that embeds the prose. A consumer that only calls the documented callable keeps its compiled code.
 
 | Record | Holds | Read by | Identity effect |
 | --- | --- | --- | --- |

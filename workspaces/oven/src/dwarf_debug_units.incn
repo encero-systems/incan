@@ -1,0 +1,172 @@
+"""Find the compilation-unit references to ELF line programs."""
+
+from std.io import BytesIO, Endian
+from pub::incan_platform.error_text import io_result
+from loaf.dwarf_line_program import Reader, skip_attribute
+
+const DWARF64: int = 4294967295
+const COMPILE_UNIT: int = 17
+const PARTIAL_UNIT: int = 60
+const STMT_LIST: int = 16
+const COMP_DIR: int = 27
+
+
+pub model LineReference:
+    """The root DIE's line-program offset field and source directory."""
+
+    pub field: int
+    pub program: int
+    pub directory: str
+
+
+pub def line_references(
+    info: bytes, abbreviations: bytes, strings: bytes, line_strings: bytes,
+) -> Result[list[LineReference], str]:
+    """
+    Return each supported root DIE's line-program reference in physical order.
+
+    1. Walk compilation units by their declared extents.
+    2. Read each unit's root attributes using its own abbreviation table.
+    """
+    mut references: list[LineReference] = []
+    mut reader = Reader(data=info)
+    while reader.offset < len(info):
+        # 1. The children stay untouched. All references keep their original field width.
+        start = reader.offset.clone()
+        size = reader.word(4)?
+        end = start + 4 + size
+        if size == DWARF64 or size < 7 or end > len(info):
+            return Err("ELF debug info requires bounded DWARF32 compilation units")
+        version = reader.word(2)?
+        if version < 2 or version > 5:
+            return Err("ELF debug info has an unsupported compilation unit version")
+        offset, address_size = unit_layout(reader, version)?
+        # 2. Only CU roots can bind the line sections that this writer moves.
+        if let Some(reference) = read_root(reader, end, abbreviations, offset, address_size, strings, line_strings)?:
+            references.append(reference)
+        reader.offset = end
+    return Ok(references)
+
+
+def unit_layout(mut reader: Reader, version: int) -> Result[tuple[int, int], str]:
+    """Read the abbreviation offset and address width at the version's declared locations."""
+    if version == 5:
+        kind = reader.byte()?
+        if kind not in [1, 3]:
+            return Err("ELF debug info has an unsupported DWARF 5 unit type")
+        address_size = reader.byte()?
+        return Ok((reader.word(4)?, address_size))
+    offset = reader.word(4)?
+    return Ok((offset, reader.byte()?))
+
+
+def read_root(
+    mut reader: Reader, end: int, abbreviations: bytes, offset: int, address_size: int,
+    strings: bytes, line_strings: bytes,
+) -> Result[Option[LineReference], str]:
+    """Select the root's declared attributes without decoding the rest of the CU."""
+    code = reader.leb()?
+    if code == 0:
+        return Ok(None)
+    mut table = Reader(data=abbreviations, offset=offset)
+    while true:
+        candidate = table.leb()?
+        if candidate == 0:
+            return Err("ELF debug info root has no matching abbreviation")
+        tag = table.leb()?
+        _ = table.byte()?
+        if candidate == code:
+            if tag != COMPILE_UNIT and tag != PARTIAL_UNIT:
+                return Err("ELF debug info root is not a compilation unit")
+            return read_reference(reader, end, table, address_size, strings, line_strings)
+        while true:
+            attribute = table.leb()?
+            form = table.leb()?
+            if attribute == 0 and form == 0:
+                break
+            if form == 33:
+                _ = table.leb(true)?
+
+
+def read_reference(
+    mut reader: Reader, end: int, mut table: Reader, address_size: int, strings: bytes, line_strings: bytes,
+) -> Result[Option[LineReference], str]:
+    """Read the fixed-width statement-list reference and the directory that qualifies its paths."""
+    mut field = -1
+    mut program = 0
+    mut directory = ""
+    while true:
+        attribute = table.leb()?
+        mut form = table.leb()?
+        if attribute == 0 and form == 0:
+            break
+        while form == 22:
+            form = reader.leb()?
+        if attribute == STMT_LIST:
+            if form not in [6, 23] or field >= 0:
+                return Err("ELF debug info has an invalid line-program reference")
+            field = reader.offset
+            program = reader.word(4)?
+        elif attribute == COMP_DIR and form in [8, 14, 31]:
+            directory = read_directory(reader, form, strings, line_strings)?
+        elif form == 33:
+            _ = table.leb(true)?
+        else:
+            skip_root_attribute(reader, form, address_size)?
+        if reader.offset > end:
+            return Err("ELF debug info root extends beyond its compilation unit")
+    if field < 0:
+        return Ok(None)
+    return Ok(Some(LineReference(field=field, program=program, directory=directory)))
+
+
+def read_directory(mut reader: Reader, form: int, strings: bytes, line_strings: bytes) -> Result[str, str]:
+    """Resolve the inline or section-relative source directory."""
+    if form == 8:
+        return reader.cstring()
+    offset = reader.word(4)?
+    if form == 31:
+        mut directory = Reader(data=line_strings, offset=offset)
+        return directory.cstring()
+    mut directory = Reader(data=strings, offset=offset)
+    return directory.cstring()
+
+
+def skip_root_attribute(mut reader: Reader, form: int, address_size: int) -> Result[None, str]:
+    """Skip root fields outside the directory and line-program binding."""
+    if form in [26, 27, 34, 35, 7937, 7938]:
+        _ = reader.leb()?
+    elif form in [28, 29, 31, 7936, 7968]:
+        _ = reader.take(4)?
+    elif form in [30]:
+        _ = reader.take(16)?
+    elif form in [37, 41]:
+        _ = reader.take(1)?
+    elif form in [38, 42]:
+        _ = reader.take(2)?
+    elif form in [39, 43]:
+        _ = reader.take(3)?
+    elif form in [40, 44]:
+        _ = reader.take(4)?
+    else:
+        return skip_attribute(reader, form, address_size)
+    return Ok(None)
+
+
+pub def updated_line_references(
+    info: bytes, references: list[LineReference], offsets: Dict[int, int],
+) -> Result[bytes, str]:
+    """Rebase root DIEs whose statement lists move, leaving every DIE offset and code address intact."""
+    output = BytesIO(info)
+    for reference in references:
+        if reference.program not in offsets:
+            return Err("ELF compilation unit points outside the line-program inventory")
+        new_offset = offsets[reference.program]
+        if new_offset != reference.program:
+            size: Option[u32] = new_offset.try_resize()
+            match size:
+                None => return Err("ELF line program offsets exceed DWARF32")
+                Some(encoded) =>
+                    _ = io_result(output.seek(reference.field, 0))?
+                    _ = io_result(output.write(encoded, Endian.Little))?
+    return Ok(output.getvalue())

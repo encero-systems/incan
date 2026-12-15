@@ -42,7 +42,29 @@ pub model LineTable:
     pub addresses: Dict[int, int]
 
 
-class Reader:
+pub def line_positions(rows: str) -> Result[Dict[str, list[LineAnchor]], str]:
+    """Index the same authenticated file anchors that the executable carries."""
+    mut result: Dict[str, list[LineAnchor]] = {}
+    for row in rows.split("\n"):
+        if row == "":
+            continue
+        fields = row.split("\t")
+        if len(fields) != 9:
+            return Err("malformed source-position row for debug data")
+        anchor = LineAnchor(
+            authored_start=LineCoordinate(line=int(fields[1]), column=int(fields[2])),
+            authored_end=LineCoordinate(line=int(fields[3]), column=int(fields[4])),
+            native_start=LineCoordinate(line=int(fields[5]), column=int(fields[6])),
+            native_end=LineCoordinate(line=int(fields[7]), column=int(fields[8])),
+        )
+        file = fields[0]
+        if file not in result:
+            result[file] = []
+        result[file].append(anchor)
+    return Ok(result)
+
+
+pub class Reader:
     """A bounded cursor over the original line table."""
 
     pub data: bytes
@@ -303,7 +325,7 @@ def compilation_directory(
         skip_attribute(entry, form, address_size)?
 
 
-def skip_attribute(mut entry: Reader, form: int, address_size: int) -> Result[None, str]:
+pub def skip_attribute(mut entry: Reader, form: int, address_size: int) -> Result[None, str]:
     """Advance across the other fields of a DWARF32 version 4 compilation-unit header."""
     if form == 8:
         _ = entry.cstring()?

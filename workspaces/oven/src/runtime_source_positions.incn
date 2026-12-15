@@ -12,9 +12,11 @@ from loaf.bakery_records import FactFile
 from loaf.store_path_conversion import payload_path
 from loaf.darwin_executable import append_image_positions
 from loaf.darwin_debug_positions import write_authored_debug_bundle
+from loaf.dwarf_line_program import line_positions
+from loaf.elf_debug_positions import write_authored_elf_positions
 from loaf.files import make_directory
 from loaf.publication import place
-from loaf.target_selection import targets_apple
+from loaf.target_selection import targets_apple, targets_linux
 from loaf.unit_freshness import fingerprint
 from loaf.view_directory import clone, replace_view_directory
 from loaf.view_lock import read_view_lock
@@ -50,10 +52,12 @@ pub def runtime_positions(sources: list[str]) -> Result[str, str]:
     return Ok("".join(maps))
 
 
-pub def positioned_image_key(code: str, rows: str) -> Result[str, str]:
+pub def positioned_image_key(code: str, rows: str, elf_debug: bool) -> Result[str, str]:
     """Identify the executable and the exact positions it carries, independently of native selection."""
     if rows == "":
         return Ok(code)
+    if elf_debug:
+        return fingerprint(["incan.positioned-executable.elf-debug/1", code, rows])
     return fingerprint(["incan.positioned-executable/1", code, rows])
 
 
@@ -67,7 +71,8 @@ pub def view_positioned_image(
     2. Embed the new position data in a private executable, then publish its own byte receipt.
     """
     # 1. The view and the baked code have separate receipts.
-    key = positioned_image_key(code.digest, rows)?
+    elf_debug = debug and targets_linux()
+    key = positioned_image_key(code.digest, rows, elf_debug)?
     if let Some(debug_ready) = current_positioned_view(destination, key)?:
         return Ok(debug_ready)
     if not payload_current(store, code):
@@ -81,6 +86,8 @@ pub def view_positioned_image(
     if targets_apple():
         append_image_positions(staged, footer)?
     else:
+        if elf_debug:
+            _ = write_authored_elf_positions(staged, line_positions(rows)?)?
         file = io_result(staged.open("ab"))?
         _ = io_result(file.write_bytes(footer))?
     staged_debug = bundle_path(staged)
