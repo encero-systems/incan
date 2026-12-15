@@ -1,6 +1,7 @@
 """Normalize and sign release Mach-O executables after the Darwin linker writes their load commands."""
 
 from rust::std::env::consts import OS
+from rust::std::mem import drop
 from target_selection import targets_apple
 from loaf.mach64_layout import little_u32
 from rust::std::process import Command
