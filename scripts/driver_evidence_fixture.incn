@@ -9,7 +9,7 @@ from driver_evidence import DriverEvidence, driver_qualification, retain_driver_
 from portable_driver_pair import PortableBinaryFact, bind_driver_pair, read_driver_pair
 from release_helpers import manifest_string
 from release_support import digest, write_json
-from relink_driver import paired_driver_suffix
+from relink import paired_driver_suffix
 from check_support import io_result, json_result, make_directory, read, write
 
 

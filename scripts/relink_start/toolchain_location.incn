@@ -1,0 +1,89 @@
+"""The installed generation selected by an Incan home's executable entry point."""
+
+from rust::std::fs import read_link
+from rust::std::io import ErrorKind
+from std.primitives.fs import Path
+
+pub const TOOLCHAINS: str = "toolchains"
+pub const OVEN_MEMBER: str = "bin/incan"
+pub const GENERATION_PREFIX: str = ".generation-"
+const MANIFEST: str = "toolchain.json"
+const SLOT_CHARACTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+
+pub def selector_target(generation: str) -> str:
+    """The relative link from the home's bin directory to the Oven the generation contains."""
+    return f"../{generation}/{OVEN_MEMBER}"
+
+
+pub def executable_generation(home: str, executable: str) -> Option[str]:
+    """Recognize an Oven executed at its generation's physical path, including during staged qualification."""
+    if not executable.startswith(home + "/"):
+        return None
+    return generation_member(executable[len(home) + 1:])
+
+
+pub def active_generation(home: str) -> Result[Option[str], str]:
+    """Read the exact managed link, with a missing, regular or externally linked entry identifying an earlier home."""
+    selector = Path(value=home).join(OVEN_MEMBER).value
+    match read_link(selector):
+        Err(error) =>
+            if error.kind() == ErrorKind.NotFound or error.kind() == ErrorKind.InvalidInput:
+                return Ok(None)
+            return Err(f"cannot read toolchain selector {selector}: {error}")
+        Ok(link) =>
+            target = str(link.to_string_lossy())
+            if not target.startswith(f"../{TOOLCHAINS}/{GENERATION_PREFIX}"):
+                return Ok(None)
+            if let Some(generation) = generation_member(target[3:]):
+                return Ok(Some(generation))
+            return Err(f"{selector}: unknown toolchain generation link {target}")
+
+
+def generation_member(relative: str) -> Option[str]:
+    """Recognize exactly one local generated directory and its Oven member, without resolving other paths."""
+    parts = relative.split("/")
+    if len(parts) != 4 or parts[0] != TOOLCHAINS or f"{parts[2]}/{parts[3]}" != OVEN_MEMBER:
+        return None
+    if not generation_name(parts[1]):
+        return None
+    return Some(f"{TOOLCHAINS}/{parts[1]}")
+
+
+pub def generation_name(name: str) -> bool:
+    """Whether a directory name is reserved for a private or selected installation generation."""
+    if not name.startswith(GENERATION_PREFIX) or len(name) == len(GENERATION_PREFIX):
+        return false
+    for character in name[len(GENERATION_PREFIX):]:
+        if character not in SLOT_CHARACTERS:
+            return false
+    return true
+
+
+pub def selected_generation(home: str, version: str) -> Result[str, str]:
+    """
+    Locate the selected installation relative to its home. In the earlier layout the version names the directory.
+    A release reading an earlier seed can ask for its sole installed version by passing an empty version.
+    """
+    if let Some(active) = active_generation(home)?:
+        return Ok(active)
+    if version != "":
+        return Ok(f"{TOOLCHAINS}/{version}")
+    earlier = legacy_generations(home)?
+    if len(earlier) == 1:
+        return Ok(earlier[0])
+    if len(earlier) == 0:
+        return Err(f"no installed toolchain in the seed home {home}")
+    versions = [Path(value=entry).name() for entry in earlier]
+    return Err(f"the seed home {home} installs more than one toolchain: {", ".join(versions)}")
+
+
+pub def legacy_generations(home: str) -> Result[list[str], str]:
+    """List earlier installations by manifest, excluding private staging and managed generations."""
+    toolchains = Path(value=home).join(TOOLCHAINS)
+    if not toolchains.is_directory():
+        return Ok([])
+    return Ok(sorted([
+        f"{TOOLCHAINS}/{entry.name()}" for entry in toolchains.children()?
+        if not entry.name().startswith(".") and entry.join(MANIFEST).is_file()
+    ]))

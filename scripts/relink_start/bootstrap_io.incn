@@ -1,0 +1,56 @@
+"""Read and write the release launcher's small filesystem and JSON inputs."""
+
+from rust::std::io import Write, stderr
+from rust::std::string import String as RustString
+from std.fs import IoError, Path
+from std.json import JsonError, JsonValue
+
+
+pub def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """`result` with a filesystem failure as its own message, which names the operation and the path."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """`result` with a JSON failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def read(path: Path) -> Result[str, str]:
+    """Read a repository file as strict UTF-8."""
+    return path.read_text("utf-8", "strict").map_err(filesystem_error)
+
+
+pub def write(path: Path, text: str) -> Result[None, str]:
+    """Create or replace a file as strict UTF-8; a failure names the operation and the path."""
+    return io_result(path.write_text(text, "utf-8", "strict", None))
+
+
+pub def make_directory(path: Path) -> Result[None, str]:
+    """Create a directory and its missing parents, keeping one that exists; a failure names the path."""
+    return io_result(path.mkdir(true, true))
+
+
+pub def filesystem_error(error: IoError) -> str:
+    """Keep the operation, path, and detail when reporting a filesystem failure."""
+    return error.message()
+
+
+pub def required_items(value: JsonValue, key: str) -> Result[list[JsonValue], str]:
+    """The array at `key` of a JSON object; a missing member or another kind is the JSON library's message."""
+    return json_result(value.require(key).and_then((item) => item.expect_array()))
+
+
+pub def required_text(value: JsonValue, key: str) -> Result[str, str]:
+    """The string at `key` of a JSON object; a missing member or another kind is the JSON library's message."""
+    return json_result(value.require(key).and_then((item) => item.expect_str()))
+
+
+pub def write_stderr(message: str) -> None:
+    """Write a complete diagnostic, ignoring a closed diagnostic stream."""
+    mut err = stderr()
+    _ = err.write_all(RustString.from(message).into_bytes())

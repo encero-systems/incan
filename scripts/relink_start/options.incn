@@ -1,0 +1,39 @@
+"""Read the stock relink's options before selecting its bootstrap sources."""
+
+from std.environ import get_or
+from std.fs import Path
+from bootstrap_io import io_result
+
+
+pub model RelinkLocation:
+    """The selected checkout, installation, and persistent relink scratch directory."""
+
+    pub repo: Path
+    pub home: Path
+    pub lane: Path
+    pub builder: Path
+    pub helper_home: Path
+
+
+pub def relink_location() -> Result[RelinkLocation, str]:
+    """Use the calling checkout and selected home by default, retaining explicit lane settings."""
+    default_home = Path(get_or("HOME", get_or("USERPROFILE", ""))).joinpath(".incan")
+    selected = Path(get_or("INCAN_HOME", default_home.0))
+    legacy_lane = get_or("DEV8_LANE", "")
+    if legacy_lane != "":
+        lane = io_result(Path(legacy_lane).resolve())?
+        home = io_result(Path(get_or("SELFBUILD_HOME", lane.joinpath("dev8-home").0)).resolve())?
+        builder = Path(get_or("SELFBUILD_OVEN", lane.joinpath("oven-bin/incan").0))
+        helper = io_result(Path(get_or("SELFBUILD_HELPER_HOME", home.0)).resolve())?
+        return Ok(
+            RelinkLocation(repo=lane.joinpath("incan"), home=home, lane=lane, builder=builder, helper_home=helper),
+        )
+    repo = io_result(Path(".").resolve())?
+    if not repo.joinpath("scripts/relink_driver.incn").is_file():
+        return Err("start the stock relink from the root of the Incan checkout")
+    home = io_result(Path(get_or("SELFBUILD_HOME", selected.0)).resolve())?
+    builder = Path(get_or("SELFBUILD_OVEN", home.joinpath("bin/incan").0))
+    helper = io_result(Path(get_or("SELFBUILD_HELPER_HOME", home.0)).resolve())?
+    return Ok(
+        RelinkLocation(repo=repo, home=home, lane=home.joinpath("relink-work"), builder=builder, helper_home=helper),
+    )

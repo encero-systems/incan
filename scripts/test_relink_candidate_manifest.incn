@@ -3,7 +3,7 @@
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from relink_driver import seed_candidate_toolchain
+from relink import seed_candidate_toolchain
 from release_support import TOOLCHAIN_DIRECTORY
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 

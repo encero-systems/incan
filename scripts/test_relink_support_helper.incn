@@ -1,10 +1,13 @@
 """Check the source and build home of the reader a relink hands to its candidate."""
 
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from check_support import io_result, make_directory, read, write
+from check_support import io_result, make_directory, read, repository_from_working_directory, write
 from native_build import NativeContext, PROJECT_RESERVATION_BYTES
-from relink_driver import prepare_candidate_support
+from relink import prepare_candidate_support
 from release_helpers import command_text
 
 const SUPPORT_OBSERVER: str = """#!/usr/bin/ruby
@@ -40,4 +43,57 @@ def test_candidate_support_reads_candidate_sources_and_native_home() -> Result[N
     helper = prepare_candidate_support(context)?
     assert helper == lane.joinpath("candidate-tools/out/native-builds/toolchain-native")
     assert read(helper)? == source + home.0
+    return Ok(None)
+
+
+
+def test_stock_relink_starts_with_an_edited_platform_provider() -> Result[None, str]:
+    """
+    1. Edit the platform source in a projection of the checkout, keeping the installed provider unchanged.
+    2. Run the stock entry through the installed compiler.
+    3. Require the running implementation to reach its evidence directory, where a file stops provider work.
+    """
+    # 1. The source projection has the checkout's history without a second Git worktree.
+    scratch = io_result(TemporaryDirectory.try_new())?
+    lane = scratch.path()
+    repository = repository_from_working_directory()?
+    for protocol in ["native_source_evidence", "toolchain_location"]:
+        module = f"{protocol}.incn"
+        launcher = repository.joinpath("scripts/relink_start").joinpath(module)
+        platform = repository.joinpath("loaves/platform/src").joinpath(module)
+        assert read(launcher)? == read(platform)?, f"the dependency-free bootstrap must mirror {module} exactly"
+    selection = read(repository.joinpath("scripts/relink_seed_selection.incn"))?
+    mirrored = read(repository.joinpath("scripts/relink_start/relink_seed_selection.incn"))?
+    expected = selection.replace("from pub::incan_platform.", "from ").replace(
+        "from check_support import", "from bootstrap_io import",
+    ).replace("from release_helpers import", "from release_git import")
+    assert mirrored == expected, "the bootstrap and embedded release must select the same seed sources"
+    source = lane.joinpath("incan")
+    make_directory(source)?
+    archive = lane.joinpath("source.tar")
+    _ = command_text("git", ["-C", repository.0, "archive", "--format=tar", "-o", archive.0, "HEAD"])?
+    _ = command_text("tar", ["-xf", archive.0, "-C", source.0])?
+    provider = source.joinpath("loaves/platform/rust/src/lib.rs")
+    write(provider, read(provider)? + "\n// This checkout's platform is newer than the running installation.\n")?
+    blocker = lane.joinpath("block-before-provider-work")
+    write(blocker, "Stop when the relink creates its evidence directory.\n")?
+
+    # 2. Use the same command line used for a home relink.
+    oven = Path(get_or("INCAN", "incan"))
+    home = Path(get_or("INCAN_HOME", Path(get_or("HOME", "")).joinpath(".incan").0))
+    git_dir = command_text("git", ["-C", repository.0, "rev-parse", "--absolute-git-dir"])?.strip()
+    mut command = Command.new(oven.0)
+    command.current_dir(source.0)
+    command.env("GIT_DIR", git_dir).env("GIT_WORK_TREE", source.0)
+    command.env("DEV8_LANE", lane.0).env("SELFBUILD_HOME", home.0).env("SELFBUILD_HELPER_HOME", home.0)
+    command.env("SELFBUILD_OVEN", oven.0).env("INCAN_RELINK_LOG", blocker.joinpath("driver.log").0)
+    command.env_remove("SELFBUILD_SEED_SOURCE").env_remove("INCAN_DRIVER_INSTALL")
+    command.args(["run", "scripts/relink_driver.incn", "--profile", "release", "--", "--release", "--standard"])
+    output = command.output().map_err((error) => f"cannot start the stock relink: {error}")?
+
+    # 3. The script's native provider selection and its compilation both succeeded before this deliberate refusal.
+    diagnostic = RustString.from_utf8_lossy(output.stderr).into_owned()
+    code = output.status.code().map((status) => int(status))
+    assert code == Some(1), diagnostic
+    assert blocker.joinpath("relink-standard").0 in diagnostic and "not a directory" in diagnostic.lower(), diagnostic
     return Ok(None)
