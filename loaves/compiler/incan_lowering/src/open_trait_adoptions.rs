@@ -1,5 +1,6 @@
 //! Select Rust implementations from checked source trait adoptions.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use incan_mir_plan_native::{GenericLayoutType, OpenTraitImplementation};
@@ -8,7 +9,7 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
 use crate::generic_layouts::generic_field_type;
 use crate::native_type_identity::ConstructorIndex;
-use crate::open_callables::{OpenDeclaration, OpenSelf, item_name};
+use crate::open_callables::{OpenDeclaration, OpenSelf, OpenTraitBody, SourceBody, item_names};
 use crate::open_source_traits::{OpenSourceTrait, SourceTraitItems, open_trait_name};
 
 /// Extend the same trait certificate with exact implementation bodies and primitive adapter grants.
@@ -18,6 +19,7 @@ pub(crate) fn retain(
     constructors: &ConstructorIndex,
     templates: &BodyIrModule,
     modules: &[BodyIrModule],
+    bodies: &BTreeMap<&CanonicalSymbolId, Option<SourceBody<'_>>>,
 ) -> Result<(), String> {
     let implementations = implementations(modules);
     let positions = items
@@ -63,18 +65,29 @@ pub(crate) fn retain(
                 .collect::<Result<Vec<_>, _>>()?;
             let mut selected = Vec::new();
             for (name, identity, receiver) in methods {
-                items
-                    .required
-                    .entry(identity.clone())
-                    .or_insert_with(|| OpenDeclaration {
-                        parameters: Vec::new(),
-                        method: None,
-                        source_self: OpenSelf::Adopter {
-                            owner: IncanType::Named(declaration.carrier_name()),
-                            primitive: adoption.primitive_adapter.as_ref().filter(|_| receiver).cloned(),
-                        },
-                    });
-                selected.push((name, item_name(&identity)));
+                let body = match items.required.entry(identity) {
+                    Entry::Occupied(found) => found.into_mut(),
+                    Entry::Vacant(slot) => {
+                        let names = bodies
+                            .get(slot.key())
+                            .copied()
+                            .flatten()
+                            .and_then(|(body, _, _)| item_names(body, Some(&declaration.canonical)))
+                            .ok_or("open trait implementation has no stable checked body")?;
+                        slot.insert(OpenTraitBody {
+                            declaration: OpenDeclaration {
+                                parameters: Vec::new(),
+                                method: None,
+                                source_self: OpenSelf::Adopter {
+                                    owner: IncanType::Named(declaration.carrier_name()),
+                                    primitive: adoption.primitive_adapter.as_ref().filter(|_| receiver).cloned(),
+                                },
+                            },
+                            names,
+                        })
+                    }
+                };
+                selected.push((name, body.names.1.clone()));
             }
             items.traits[trait_position]
                 .implementations

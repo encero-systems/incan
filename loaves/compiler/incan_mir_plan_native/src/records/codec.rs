@@ -334,6 +334,7 @@ pub(super) fn wire_export(export: &PlanExport) -> Result<Wire, String> {
 pub(super) fn read_export(value: &Wire) -> Result<PlanExport, String> {
     let fields = tuple_items(value, 2)?;
     Ok(PlanExport {
+        declaration: None,
         name: text(&fields[0])?,
         path: text(&fields[1])?,
     })

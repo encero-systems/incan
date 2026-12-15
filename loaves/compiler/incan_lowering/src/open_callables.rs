@@ -8,7 +8,7 @@ use incan_mir_plan_native::{
     PlanExport, PlanType, TerminatorKind, list_leaf_type, tuple_element_type,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule, PrimitiveTraitAdapter};
-use incan_semantics_core::{CanonicalSymbolId, IncanType, encode_incan_symbol_identity};
+use incan_semantics_core::{CanonicalSymbolId, IncanType, encode_emitted_symbol};
 
 use crate::decorator_caches::DecoratorFrame;
 use crate::frame_instances::{external_index, merge_indexed};
@@ -68,9 +68,19 @@ pub struct OpenMethod {
     pub public: bool,
 }
 
-/// Rust symbol of a free open item, derived from the checked callable's full identity.
-pub(crate) fn item_name(identity: &CanonicalSymbolId) -> String {
-    format!("__incan_open_{}", encode_incan_symbol_identity(identity))
+/// Return the checked export and helper names of a callable with an emitted native identity.
+pub(crate) fn item_names(body: &Body, owner: Option<&CanonicalSymbolId>) -> Option<(String, String)> {
+    let exported = encode_emitted_symbol(&body.stable_callable_identity(owner)?);
+    let helper = format!("__incan_open_{exported}");
+    Some((exported, helper))
+}
+
+/// A checked trait body and the names already selected by its native trait layout.
+pub(crate) struct OpenTraitBody {
+    /// The retained checked binders and receiver contract for lowering this body.
+    pub(crate) declaration: OpenDeclaration,
+    /// The native names shared by the trait layout and the lowered body.
+    pub(crate) names: (String, String),
 }
 
 /// Read each selected declaration once. Missing or unsupported native shapes stay available as checked bodies
@@ -90,23 +100,43 @@ pub(crate) fn publish(
     inventories: &mut Inventories,
 ) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
     let source_bodies = checked_open_bodies(modules, sources, files);
-    let mut traits =
-        crate::open_source_traits::SourceTraitItems::checked(source_traits, template_constructors, templates)?;
-    crate::open_trait_adoptions::retain(&mut traits, source_traits, template_constructors, templates, modules)?;
+    let mut traits = crate::open_source_traits::SourceTraitItems::checked(
+        source_traits,
+        template_constructors,
+        templates,
+        &source_bodies,
+    )?;
+    crate::open_trait_adoptions::retain(
+        &mut traits,
+        source_traits,
+        template_constructors,
+        templates,
+        modules,
+        &source_bodies,
+    )?;
     let private = private_helpers(declarations, &source_bodies, templates);
     let required = &traits.required;
-    let requested = declarations.keys().chain(private.keys()).chain(required.keys());
+    let names = declarations
+        .keys()
+        .chain(private.keys())
+        .filter(|identity| !required.contains_key(*identity))
+        .filter_map(|identity| {
+            let (body, _, _) = source_bodies.get(identity).copied().flatten()?;
+            Some((identity, item_names(body, None)?))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let bindings = names
+        .iter()
+        .map(|(identity, names)| (*identity, names))
+        .chain(required.iter().map(|(identity, body)| (identity, &body.names)));
     let callees = Arc::new(
-        declarations
-            .iter()
-            .chain(&private)
-            .chain(required)
-            .map(|(identity, _)| (identity.clone(), format!("crate::{}", item_name(identity))))
+        bindings
+            .clone()
+            .map(|(identity, (_, helper))| (identity.clone(), format!("crate::{helper}")))
             .collect(),
     );
-    let identities = requested
-        .clone()
-        .map(|identity| (item_name(identity), identity))
+    let identities = bindings
+        .map(|(identity, (_, helper))| (helper.clone(), identity))
         .collect::<BTreeMap<_, _>>();
     let layouts = OpenLayouts::checked(template_constructors, templates);
     let method_headers = Arc::new(
@@ -154,9 +184,16 @@ pub(crate) fn publish(
         let declaration = declarations
             .get(identity)
             .or_else(|| private.get(identity))
-            .or_else(|| required.get(identity))
+            .or_else(|| required.get(identity).map(|body| &body.declaration))
             .ok_or("open call reach contains an unknown checked declaration")?;
-        let result = method_owner(identity, declaration, templates).and_then(|owner| {
+        let Some((exported, helper)) = names
+            .get(identity)
+            .or_else(|| required.get(identity).map(|body| &body.names))
+        else {
+            refused.insert(identity.clone(), "open callable has no stable checked signature".into());
+            continue;
+        };
+        let result = method_owner(helper, declaration, templates).and_then(|owner| {
             lower(
                 body,
                 declaration,
@@ -190,32 +227,40 @@ pub(crate) fn publish(
                 continue;
             }
         };
-        frame.name = item_name(identity);
+        frame.name.clone_from(helper);
         pending.extend(open_calls(&frame).filter_map(|(path, _)| identities.get(path).copied()));
         if frame.open_owner.is_none() && declarations.contains_key(identity) {
             inventories.open_exports.push(PlanExport {
-                name: encode_incan_symbol_identity(identity),
+                name: exported.clone(),
                 path: format!("crate::{}", frame.name),
+                declaration: Some(identity.clone()),
             });
         }
         inventories.functions.push(frame.into());
         inventories.externals.extend(externals);
     }
     settle_forwarding(
-        identities,
+        &identities,
         inventories,
         first_frame,
         first_external,
         &layouts,
         &mut refused,
     )?;
-    let rejected = refused.keys().map(item_name).collect::<BTreeSet<_>>();
+    let rejected = identities
+        .iter()
+        .filter_map(|(name, identity)| refused.contains_key(*identity).then_some(name.as_str()))
+        .collect::<BTreeSet<_>>();
     for definition in &mut traits.traits {
         let missing_defaults = definition
             .methods
             .iter_mut()
             .filter_map(|method| {
-                if method.default_body.as_ref().is_some_and(|body| rejected.contains(body)) {
+                if method
+                    .default_body
+                    .as_ref()
+                    .is_some_and(|body| rejected.contains(body.as_str()))
+                {
                     method.default_body = None;
                     return Some(method.name.as_str());
                 }
@@ -223,13 +268,16 @@ pub(crate) fn publish(
             })
             .collect::<Vec<_>>();
         definition.implementations.retain(|implementation| {
-            implementation.methods.iter().all(|(_, body)| !rejected.contains(body))
+            implementation
+                .methods
+                .iter()
+                .all(|(_, body)| !rejected.contains(body.as_str()))
                 && missing_defaults
                     .iter()
                     .all(|slot| implementation.methods.iter().any(|(name, _)| name.as_str() == *slot))
         });
     }
-    inventories.open_exports.extend(traits.exports());
+    inventories.open_exports.extend(traits.exports);
     inventories.open_traits.extend(traits.traits);
     Ok(refused)
 }
@@ -415,7 +463,7 @@ impl OpenLayouts {
 
 /// Find the exact native layout from the canonical declaration selected by checking.
 fn method_owner(
-    identity: &CanonicalSymbolId,
+    helper: &str,
     declaration: &OpenDeclaration,
     templates: &BodyIrModule,
 ) -> Result<Option<OpenOwner>, String> {
@@ -432,7 +480,7 @@ fn method_owner(
         method: if method.public {
             method.name.clone()
         } else {
-            item_name(identity)
+            helper.to_owned()
         },
         binders: method.binders,
         receiver: method.receiver,
@@ -449,7 +497,7 @@ struct Reader {
 
 /// Propagate scoped requirements through the checked call graph and omit readers of refused declarations.
 fn settle_forwarding(
-    symbols: BTreeMap<String, &CanonicalSymbolId>,
+    symbols: &BTreeMap<String, &CanonicalSymbolId>,
     inventories: &mut Inventories,
     first_frame: usize,
     first_external: usize,
@@ -518,8 +566,13 @@ fn settle_forwarding(
             refused.insert(identity.clone(), reason);
         }
     }
-    let rejected = refused.keys().map(item_name).collect::<BTreeSet<_>>();
-    inventories.functions.retain(|frame| !rejected.contains(&frame.name));
+    let rejected = symbols
+        .iter()
+        .filter_map(|(name, identity)| refused.contains_key(*identity).then_some(name.as_str()))
+        .collect::<BTreeSet<_>>();
+    inventories
+        .functions
+        .retain(|frame| !rejected.contains(frame.name.as_str()));
     inventories.open_exports.retain(|export| {
         export
             .path

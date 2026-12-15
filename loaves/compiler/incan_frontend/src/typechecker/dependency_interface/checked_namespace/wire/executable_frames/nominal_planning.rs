@@ -1,7 +1,9 @@
 //! Project authored nominal-frame inputs through the same typed dictionary as checked Body IR.
 
 use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, TypeMetadataTarget};
-use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
+use incan_semantics_core::{
+    CanonicalSymbolId, IncanType, decode_checked_declaration_identity, encode_checked_declaration_identity,
+};
 use internal_models_native::namespace_nominal_records::{
     CallableArgumentSource, CheckedSequenceRead, CheckedTextInput, CloneCallFacts, CloneReceiverStep,
     ClosureFrameFacts, CollectionCallKind, FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver,
@@ -392,7 +394,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
     let rows = frames.iter().map(|frame| {
         Ok::<_, String>(Cell::Tuple(vec![
             frame.owner.project(),
-            Cell::Text(encode_incan_symbol_identity(&frame.canonical)),
+            Cell::Text(encode_checked_declaration_identity(&frame.canonical)),
             frame.local_count.project(),
             Cell::List(frame.generic_calls.iter().map(project_generic_call).collect()),
             project_demands(&frame.demands, version)?,
@@ -410,7 +412,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
 /// Project the checked target locator and open type arguments needed by the generic layout worklist.
 fn project_generic_call(call: &GenericCallFacts) -> Cell {
     Cell::Tuple(vec![
-        call.target.as_ref().map(encode_incan_symbol_identity).project(),
+        call.target.as_ref().map(encode_checked_declaration_identity).project(),
         call.receiver.project(),
         IncanType::project_list(&call.arguments),
         call.rebindable.project(),
@@ -817,8 +819,8 @@ fn project_field_table((target, start): &(TypeMetadataTarget, usize)) -> Result<
         return Err("namespace field-table declaration requires the checked fields operation".into());
     }
     Ok(Cell::Tuple(vec![
-        encode_incan_symbol_identity(&target.member).project(),
-        encode_incan_symbol_identity(&target.owner).project(),
+        encode_checked_declaration_identity(&target.member).project(),
+        encode_checked_declaration_identity(&target.owner).project(),
         target.receiver_type.project(),
         start.project(),
     ]))
@@ -846,7 +848,7 @@ fn restore_field_table(cell: Cell) -> Result<(TypeMetadataTarget, usize), String
 /// Store the exact foreign target and source position without materializing any of its arguments.
 fn project_foreign_call((call, start): &(CheckedForeignCall, usize)) -> Cell {
     Cell::Tuple(vec![
-        encode_incan_symbol_identity(&call.binding).project(),
+        encode_checked_declaration_identity(&call.binding).project(),
         call.member.project(),
         call.symbol.project(),
         call.library.project(),
@@ -906,7 +908,7 @@ fn project_carrier_read(read: &FrameCarrierRead) -> Cell {
             rebindable,
         } => (
             0i64,
-            Some(encode_incan_symbol_identity(target)),
+            Some(encode_checked_declaration_identity(target)),
             arguments.as_slice(),
             None,
             *rebindable,
@@ -1155,11 +1157,11 @@ fn project_member_read(read: &FrameMemberRead) -> Cell {
         FrameMemberReceiver::Token(ty) => (None, &[][..], Cell::Some(Box::new(ty.project()))),
     };
     Cell::Tuple(vec![
-        encode_incan_symbol_identity(&read.target).project(),
+        encode_checked_declaration_identity(&read.target).project(),
         local.project(),
         Cell::List(
             path.iter()
-                .map(|field| encode_incan_symbol_identity(field).project())
+                .map(|field| encode_checked_declaration_identity(field).project())
                 .collect(),
         ),
         token,
@@ -1247,7 +1249,7 @@ fn restore_generic_call(value: Cell) -> Result<GenericCallFacts, String> {
 
 /// Validate the canonical symbol spelling used by this producer's positioned facts.
 fn restore_identity(token: &str) -> Result<CanonicalSymbolId, String> {
-    decode_incan_symbol_identity(token)
+    decode_checked_declaration_identity(token)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "namespace nominal selection has no canonical identity".to_owned())
 }

@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use incan_semantics_core::body_ir::loaf_item_path;
-use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, decode_incan_symbol_identity};
+use incan_semantics_core::body_ir::loaf_symbol_path;
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, decode_emitted_symbol};
 use internal_models_bindings::MappedView;
 use internal_models_native::record_lengths::record_length;
 
@@ -893,17 +893,17 @@ fn linked_crate(identity: &str) -> Option<&str> {
     (path != JSON_HOST_FUNCTION && !own).then_some(name)
 }
 
-/// Recover the package's native item from the compiler's complete canonical symbol projection.
+/// Recover the package's native item from the compiler's stable symbol projection.
 fn package_item(symbol: &str) -> Result<String, String> {
-    let canonical = decode_incan_symbol_identity(symbol)
+    let identity = decode_emitted_symbol(symbol)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "package binding has no emitted Incan symbol".to_owned())?;
-    match (&canonical.namespace, &canonical.kind) {
+    match (&identity.namespace, &identity.kind) {
         (SymbolNamespace::OrdinaryLexical, SemanticSourceTargetKind::Function)
         | (SymbolNamespace::Member, SemanticSourceTargetKind::Method) => {}
         _ => return Err("emitted Incan binding is not a supported callable".to_owned()),
     }
-    let path = loaf_item_path(&canonical).ok_or_else(|| "emitted Incan binding has no package provider".to_owned())?;
+    let path = loaf_symbol_path(&identity).ok_or_else(|| "emitted Incan binding has no package provider".to_owned())?;
     if !path.ends_with(&format!("::{symbol}")) {
         return Err("noncanonical emitted Incan package binding".to_owned());
     }

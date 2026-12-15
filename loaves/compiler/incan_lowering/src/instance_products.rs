@@ -18,7 +18,7 @@ use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::stable_identity::StableDeclarationId;
 use incan_semantics_core::{
     CanonicalSymbolId, CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
-    decode_incan_symbol_identity, encode_incan_symbol_identity,
+    decode_checked_declaration_identity, encode_checked_declaration_identity,
 };
 use internal_models_native::compiler_records::RUNTIME_INSTANCE_IDENTITY;
 use sha2::{Digest, Sha256};
@@ -167,7 +167,7 @@ fn encode_selected_request(
             request,
             &format!(
                 "{DEPENDENCY_MEMBER_REQUEST}{}|{frame}",
-                encode_incan_symbol_identity(id)
+                encode_checked_declaration_identity(id)
             ),
         );
     }
@@ -309,7 +309,7 @@ pub fn restore_requests(
         };
         let position = if let Some(member) = declaration.strip_prefix(DEPENDENCY_MEMBER_REQUEST) {
             let (identity, frame) = member.rsplit_once('|')?;
-            let identity = decode_incan_symbol_identity(identity).ok()??;
+            let identity = decode_checked_declaration_identity(identity).ok()??;
             dependency_member_position(context, program?, &identity, frame)?
         } else if let Some(member) = declaration.strip_prefix(MEMBER_REQUEST) {
             let (owner, frame) = member.rsplit_once('|')?;
@@ -458,7 +458,7 @@ pub fn instance_key<'a>(
         return Ok(Err("generic instance template has no checked identity".into()));
     };
     let witness = dependency_witness(&request.body, program)?;
-    let symbol = encode_incan_symbol_identity(canonical);
+    let symbol = encode_checked_declaration_identity(canonical);
     let identity = if witness.is_some() {
         format!("{RUNTIME_INSTANCE_IDENTITY}{symbol}")
     } else {
