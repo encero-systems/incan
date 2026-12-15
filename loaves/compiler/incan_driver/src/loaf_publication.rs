@@ -709,6 +709,7 @@ pub fn prepare_loaf_publication(
     anchors: &NativeAnchors,
     graph: Option<&[u8]>,
     install: Option<&LoafInstallRecord>,
+    mut position_records: Vec<incan_frontend::library_manifest::compiler_records::CompilerRecord>,
 ) -> CliResult<PreparedLoafPublication> {
     let name = manifest.name.clone();
     let PreparedSurface {
@@ -743,6 +744,7 @@ pub fn prepare_loaf_publication(
         .prepare_native_records()
         .map_err(|error| CliError::failure(error.to_string()))?;
     let has_rust = !rust_records.is_empty();
+    position_records.extend(rust_records);
 
     // ---- Native closure and manifest ----
     let published = closure
@@ -763,7 +765,7 @@ pub fn prepare_loaf_publication(
             install,
             Some(&surface),
             Some(&declaration_facts),
-            rust_records,
+            position_records,
         )
         .map_err(|error| CliError::failure(format!("cannot encode the facts of {name}: {error}")))?;
     let host_catalog = (manifest.name == incan_lang::lang::stdlib::HOST_AUTHORITY_PACKAGE)
@@ -793,7 +795,7 @@ pub fn write_loaf(
     graph: Option<&[u8]>,
 ) -> CliResult<()> {
     let surface = prepare_executable_surface(&manifest, bodies, false)?;
-    prepare_loaf_publication(dir, manifest, surface, closure, anchors, graph, None)?.write(dir)
+    prepare_loaf_publication(dir, manifest, surface, closure, anchors, graph, None, Vec::new())?.write(dir)
 }
 
 /// Mark the native paths that enter a consumer's public name resolution before its own Rust scope.

@@ -988,6 +988,7 @@ mod tests {
             &NativeAnchors::default(),
             None,
             None,
+            Vec::new(),
         )
         .map_err(|error| error.message)
     }

@@ -895,6 +895,26 @@ pub(crate) fn documentation_record(
     })
 }
 
+/// Encode one file's position record, keyed by its path relative to the owning Loaf.
+pub fn source_position_record(
+    file: &str,
+    positions: &incan_semantics_core::native_positions::NativePositionMap,
+) -> Result<CompilerRecord, LibraryManifestError> {
+    record(
+        RecordFamily::SourcePosition,
+        0,
+        file,
+        &SourcePositionRecord { file, positions },
+    )
+}
+
+/// The schema retains the logical file binding along with both directions of the position map.
+#[derive(Serialize)]
+struct SourcePositionRecord<'a> {
+    file: &'a str,
+    positions: &'a incan_semantics_core::native_positions::NativePositionMap,
+}
+
 /// Build one entry from its logical model and full value, retaining byte hashes for predecessor record models.
 fn content_member(key: String, family: RecordFamily, value: &[u8]) -> Result<[String; 3], LibraryManifestError> {
     if let Some(kind) = LibraryDeclarationKind::from_name(family.as_str()) {
@@ -920,7 +940,10 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
         content.push(content_member(record.key(), record.family, &record.value)?);
         if matches!(
             record.family,
-            RecordFamily::Documentation | RecordFamily::ExecutableRangeSet | RecordFamily::ExecutableRange
+            RecordFamily::Documentation
+                | RecordFamily::SourcePosition
+                | RecordFamily::ExecutableRangeSet
+                | RecordFamily::ExecutableRange
         ) {
             continue;
         }
