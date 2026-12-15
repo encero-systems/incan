@@ -7,6 +7,7 @@ A local Loaf is one admission however an edge spells or reaches it: nested in an
 shared by projects on one Bakery. Its diagnostics name the files in its directory, not its copy.
 """
 
+from rust::std::env::consts import OS
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
@@ -253,7 +254,9 @@ def check_documentation_native_reuse() -> Result[None, str]:
     """Prove the installed driver reuses native code for both source placements and profiles."""
     scratch = scratch_directory()?
     for joined in [false, true]:
-        name = "joined" if joined else "standalone"
+        name = match joined:
+            true => "joined"
+            false => "standalone"
         root = scratch.path().joinpath(name)
         store = root.joinpath("bakery")
         app, library = prepare_position_fixture(root, joined)?
@@ -317,6 +320,8 @@ def check_position_edits(app: Path, library: Path, store: Path, profile: str, jo
         _ = run(binary(), build, app, store, Some(trace))?
         expected = len(edited.split("panic_any(\"docstring position probe\")")[0].split("\n"))
         check_docstring_failure(app, store, profile, trace, expected)?
+        if OS == "macos" and profile == "debug":
+            check_debug_line(app, expected)?
         operations = native_library_work(trace)?
         assert len(operations) == 0, f"{profile} {label}: {operations}"
     write(library, native_documentation_provider(multiline, 4, joined))?
@@ -331,8 +336,9 @@ def check_position_edits(app: Path, library: Path, store: Path, profile: str, jo
 
 def native_documentation_provider(documentation: str, default_value: int, joined: bool) -> str:
     """Retain a generic callable and two closures on opposite sides of the edited source geometry."""
-    rust_import = "from rust::doc_provider_native import native_value\n" if joined else ""
-    rust_call = " + native_value()" if joined else ""
+    rust_import, rust_call = match joined:
+        true => ("from rust::doc_provider_native import native_value\n", " + native_value()")
+        false => ("", "")
     return (
         "from rust::std::panic import panic_any\n" + rust_import + "\n"
         + f"pub def first(value: int = {default_value}) -> int:\n"
@@ -360,6 +366,24 @@ def check_docstring_failure(app: Path, store: Path, profile: str, trace: Path, l
         assert not outcome.status.success(), "the authored-location probe must fail"
         assert "docstring position probe" in errors and f"src/lib.incn:{line}:9" in errors, errors
     return Ok(None)
+
+
+def check_debug_line(app: Path, expected: int) -> Result[None, str]:
+    """Check the platform debugger's own line rows for the selected provider statement."""
+    bundle = app.joinpath("target/incan/debug/bin/ordinary.dSYM")
+    tool = Command.new("/usr/bin/xcrun").args(["dwarfdump", "--debug-line", bundle.0])
+    outcome = tool.output().map_err((error) => str(error))?
+    errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+    assert outcome.status.success(), errors
+    text = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    for unit in text.split("debug_line["):
+        if "source/loaves/doc_provider/src" not in unit or "lib.incn" not in unit:
+            continue
+        for line in unit.split("\n"):
+            fields = [field for field in line.strip().split(" ") if field != ""]
+            if len(fields) >= 3 and fields[0].startswith("0x") and fields[1] == str(expected) and fields[2] == "9":
+                return Ok(None)
+    return Err(f"debug rows did not include authored src/lib.incn:{expected}:9")
 
 
 def native_library_work(trace: Path) -> Result[list[str], str]:
