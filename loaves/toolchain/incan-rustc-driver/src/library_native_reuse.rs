@@ -1,7 +1,7 @@
 //! Reuse a Bakery-admitted library archive when its normalized native inputs match the checked publication.
 
 use std::collections::BTreeMap;
-use std::fs::{File, hard_link};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::library_exports::LibraryFacade;
+use crate::native_plan_report::PlanDigest;
 use crate::spans::NativeDocumentation;
 
 /// The optional text companion of a sealed native library.
@@ -92,13 +93,17 @@ impl Candidate {
         if stored != key.as_bytes() {
             return Ok(false);
         }
+        // Linking the original inode changes its observed generation. Verify one private archive as it is written
+        // and preserve the retained payload's generation for readers that still select its earlier publication.
+        let parent = output.parent().ok_or("native library archive has no parent")?;
+        let mut selected = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
         let mut archive = File::open(&self.archive).map_err(|error| error.to_string())?;
-        let mut digest = Sha256::new();
-        io::copy(&mut archive, &mut digest).map_err(|error| error.to_string())?;
-        if hex::encode(digest.finalize()) != self.archive_digest {
+        let mut bytes = PlanDigest::new(selected.as_file_mut());
+        io::copy(&mut archive, &mut bytes).map_err(|error| error.to_string())?;
+        if hex::encode(bytes.finish().1) != self.archive_digest {
             return Err("retained native library bytes differ from the Bakery fact".into());
         }
-        hard_link(&self.archive, output).map_err(|error| error.to_string())?;
+        selected.persist_noclobber(output).map_err(|error| error.to_string())?;
         tracing::debug!(target: "incan::invocation", path = %output.display(), "reused native library archive");
         Ok(true)
     }
