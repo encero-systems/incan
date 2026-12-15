@@ -35,7 +35,7 @@ from native_build import (
     standard_profiles,
 )
 from oven_tests import default_jobs, host_memory, shared_memory
-from registry_checksums import prepare_seed_registry, read_registry_supply
+from registry_checksums import link_seed_entries, prepare_seed_registry, read_registry_supply
 from release_helpers import SEED_GENERATION_SOURCES, command_text, host_target
 from release_registry_supply import clear_relink_registry_scratch, complete_registry_supply
 from release_residents import ReleaseResidents
@@ -517,13 +517,17 @@ pub def seed_candidate_toolchain(seed: Path, candidate: Path) -> Result[None, st
     """
     Start a candidate toolchain directory from a seed toolchain, as a release's candidate home and a home relink's
     candidate both start: its manifest selects the seed's artifacts by absolute identity, without the seed's compiler
-    records, which describe the seed's Loaves; its standard Loaves and native generations are the seed's, linked. The
-    candidate builds its own beside them, and nothing it writes reaches the seed.
+    records, which describe the seed's Loaves. It links the seed's standard Loaves, native generations, and compiled
+    registry entries. The candidate builds its own beside them, and nothing it writes reaches the seed.
     """
     make_directory(candidate)?
     mut manifest = read_manifest(seed)?
     _ = json_result(manifest.remove("compiler_records"))?
     replace_text(candidate.joinpath("toolchain.json"), release_seed_manifest(manifest, seed, candidate)?)?
+    closure = registry_text(manifest, "registry_units")
+    if closure != "":
+        named = absolute(closure, seed.0)
+        link_seed_entries(Path(named), candidate.joinpath("registry"))?
     share_seed_tree(seed, candidate, "loaves")?
     return share_seed_generations(seed, candidate, "native")
 

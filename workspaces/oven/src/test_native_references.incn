@@ -1,8 +1,13 @@
 """Anchored native-closure references resolve in every home that shares a bakery."""
 
-from files import json_text, make_directory
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from files import json_text, make_directory, read
+from freshness_fixtures import write
 from json_fields import required_text
+from native_closure_input import NativeClosureInput, native_bindings
 from native_references import (
+    NATIVE_CLOSURE_SCHEMA,
     RUST_NATIVE_SCHEMA,
     NativeAnchors,
     anchor_arguments,
@@ -11,10 +16,75 @@ from native_references import (
     linked_trees,
     rust_native_document,
 )
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from toolchain_types import NativeCrate
+from std.environ import get_or
 from std.fs import Path
+from std.testing import fixture
 from pub::incan_platform.error_text import io_result
+
+
+@fixture(autouse=true)
+def resident_scratch() -> None:
+    """Keep the build's Bakery until every resident process can be stopped."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()
+
+
+pub def test_a_native_closure_whose_registry_store_is_gone_is_rebuilt() -> Result[None, str]:
+    """
+    A source dependency's native closure keeps a valid producer entry from a removed registry generation.
+    The build sets the closure aside once and publishes the dependency with the selected registry.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    library = root.joinpath("library")
+    app = root.joinpath("app")
+    dependency = "serde = { loaf = \"crates-io/serde\", version = \"1\", features = [\"derive\"] }\n"
+    write(library.joinpath("loaf.toml"), """[project]
+name = "rebuild_dep"
+version = "0.1.0"
+[dependencies]
+""" + dependency)?
+    write(library.joinpath("src/lib.incn"), "pub def answer() -> int:\n    return 17\n")?
+    write(app.joinpath("loaf.toml"), """[project]
+name = "rebuild_app"
+version = "0.1.0"
+[project.scripts]
+main = "src/main.incn"
+[dependencies]
+rebuild_dep = { path = "../library" }
+""" + dependency)?
+    source = app.joinpath("src/main.incn")
+    write(source, "from pub::rebuild_dep import answer\n\ndef main() -> None:\n    println(answer())\n")?
+    closure = app.joinpath("target/incan/loaves/rebuild_dep/release/rebuild_dep.native.json")
+    removed = root.joinpath("toolchains/.generation-removed/registry")
+    entry = "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    artifact = removed.joinpath(f"entries/{entry}/artifacts/libserde.rlib")
+    write(
+        closure,
+        f"{{\"schema\":\"{NATIVE_CLOSURE_SCHEMA}\",\"externs\":[[\"serde\",\"absolute:{artifact.0}\"]],\"search\":[]}}",
+    )?
+
+    home = Path(get_or("INCAN_HOME", ""))
+    oven = get_or("OVEN_ENGINE_BINARY", home.joinpath("bin/incan").0)
+    result = Command
+        .new(oven)
+        .args(["run", source.0, "--profile", "release"])
+        .env("INCAN_BAKERY", root.joinpath("bakery").0)
+        .output()
+        .map_err((error) => str(error))?
+    diagnostics = str(from_utf8(result.stderr).map_err((error) => str(error))?)
+    assert result.status.success(), diagnostics
+    notices = [line for line in diagnostics.split("\n") if "Setting aside stale native closure" in line]
+    assert len(notices) == 1, diagnostics
+    assert closure.0 in notices[0] and removed.joinpath("closure.json").0 in notices[0], notices[0]
+    assert str(from_utf8(result.stdout).map_err((error) => str(error))?) == "17\n"
+    rebuilt = native_bindings(closure, NativeClosureInput())?
+    serde = [path for name, path in rebuilt if name == "serde"]
+    assert len(serde) == 1 and serde[0].startswith("toolchain:registry/entries/"), read(closure)?
+    return Ok(None)
 
 
 pub def test_reference_published_in_one_home_resolves_in_another() -> Result[None, str]:
