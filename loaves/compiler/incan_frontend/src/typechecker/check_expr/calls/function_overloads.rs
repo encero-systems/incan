@@ -47,6 +47,7 @@ impl TypeChecker {
         let baseline_consumed_iterator_bindings = self.consumed_iterator_bindings.clone();
 
         let mut matches = Vec::new();
+        let mut best_needs_scalar_conversion = true;
         let mut rejections: Vec<(String, String)> = Vec::new();
         for overload in overloads {
             self.errors = baseline_errors.clone();
@@ -71,6 +72,22 @@ impl TypeChecker {
                 ));
             }
             if self.errors.len() == baseline_errors.len() {
+                let needs_scalar_conversion = self.type_info.expressions.validated_newtype_coercions.len()
+                    > baseline_type_info.expressions.validated_newtype_coercions.len()
+                    && args.iter().any(|arg| {
+                        self.type_info
+                            .validated_newtype_coercion(Self::call_arg_expr(arg).span)
+                            .and_then(|coercion| coercion.steps.first())
+                            .and_then(|step| step.constraints.first())
+                            .is_some_and(|constraint| constraint.check_known_values)
+                    });
+                if !needs_scalar_conversion && best_needs_scalar_conversion {
+                    matches.clear();
+                    best_needs_scalar_conversion = false;
+                }
+                if needs_scalar_conversion && !best_needs_scalar_conversion {
+                    continue;
+                }
                 matches.push((
                     selected_identity,
                     result,
