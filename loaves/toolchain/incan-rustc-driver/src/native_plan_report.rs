@@ -108,7 +108,9 @@ pub(crate) fn library_metadata(
     args: &mut [String],
     compiled_inputs: impl FnOnce() -> Result<[u8; 32], String>,
 ) -> Result<Option<usize>, String> {
-    let Some(metadata) = args.iter().position(|arg| arg.starts_with("-Cmetadata=incan-unit-")) else {
+    let Some(metadata) = args.iter().position(|arg| {
+        arg.starts_with("-Cmetadata=incan-unit-") || arg.starts_with("-Cmetadata=incan-mixed-library-")
+    }) else {
         return Ok(None);
     };
     let compiled_inputs = compiled_inputs()?;
