@@ -3,7 +3,7 @@
 
 use super::{
     Body, CallableParamDefault, CanonicalSymbolId, Constant, Deserialize, HirSourceSpan, IncanType, LocalOrigin,
-    Serialize, SharedIdentities, shared_identities,
+    Serialize, SharedIdentities, shared_value,
 };
 
 /// One authenticated public runtime facade and the declaration selected by its Loaf identity graph. A Loaf's installed
@@ -66,7 +66,7 @@ pub struct TypeAliasDeclaration {
     /// Alias-expanded semantic type, without a consumer-side name lookup.
     pub ty: IncanType,
     /// Checker-retained named type identities; publication removes unused entries and audits the required closure.
-    #[serde(with = "shared_identities")]
+    #[serde(with = "shared_value")]
     pub named_type_identities: SharedIdentities,
 }
 
@@ -375,7 +375,7 @@ impl LoafCallable {
     pub fn from_owned_frame(mut frame: Box<Body>) -> Option<Self> {
         let canonical = Self::compiled_identity(&frame)?.clone();
         let item = loaf_item_path(&canonical)?;
-        frame.block.stmts = Vec::new();
+        drop(frame.take_statement_block());
         Some(Self {
             item,
             parameters: frame

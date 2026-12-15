@@ -1,5 +1,7 @@
 //! Match-specific provenance checks for the whole-body shared-read proof, and payload bindings lent to their arm.
 
+use std::sync::Arc;
+
 use super::{
     Candidate, CollectionTypeId, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, bir,
     borrowed, readonly, retain_shared_temporaries, scalar_projection, uses, walk, walk_mut,
@@ -141,7 +143,7 @@ pub(super) fn retain_borrowed_payload_bindings(
     }
     lend_locals(body, &lent, signatures, field_types, candidates);
     let lent_set = lent.into_iter().collect();
-    walk_mut(&mut body.block.stmts, &mut |statement| {
+    walk_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
         if let bir::StatementKind::Assign {
             rvalue: bir::Rvalue::Match { scrutinee, arms },
             ..

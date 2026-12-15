@@ -2,6 +2,7 @@
 //! callable values and public signatures keep their original storage contracts.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use super::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, ast, bir};
 use incan_semantics_core::SymbolOrigin;
@@ -77,7 +78,7 @@ pub(super) fn retain(module: &mut bir::BodyIrModule, program: &ast::Program) {
     }
     // A callee's signature is module-level, so a call inside a closure or generator body takes the same loans.
     for body in &mut module.bodies {
-        walk_calls_mut(&mut body.block.stmts, &mut |statement| {
+        walk_calls_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
             retain_call_loans(statement, &signatures)
         });
     }
@@ -181,7 +182,7 @@ fn retain_cursors(body: &mut bir::Body, signatures: &[Signature]) {
             continue;
         }
         body.locals[index].ty = reference;
-        walk_mut(&mut body.block.stmts, &mut |statement| {
+        walk_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
             if let bir::StatementKind::Assign {
                 place,
                 rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),

@@ -16,18 +16,30 @@ struct MonoRecord {
     codegen_units: Vec<String>,
 }
 
-/// Write the requested plan census after rustc analysis, forcing the same cached monomorphization query codegen uses.
-/// `INCAN_NATIVE_PLAN_REPORT` names the output; ordinary compilations do not run the query early or write a report.
-pub(crate) fn write(plan: &Plan, tcx: TyCtxt<'_>) -> Result<(), String> {
+/// The report's Plan rows, ready before executable frames are consumed by MIR.
+pub(crate) struct PlanCensus {
+    path: std::ffi::OsString,
+    report: String,
+}
+
+impl PlanCensus {
+    /// Append the cached monomorphization query codegen uses and write the complete report after analysis succeeds.
+    pub(crate) fn write(mut self, tcx: TyCtxt<'_>) -> Result<(), String> {
+        write_monomorphization(tcx, &mut self.report)?;
+        std::fs::write(self.path, self.report).map_err(|error| format!("cannot write native plan report: {error}"))
+    }
+}
+
+/// Observe the complete Plan only when requested, before executable frames give their bodies to rustc.
+pub(crate) fn capture(plan: &Plan) -> Result<Option<PlanCensus>, String> {
     let Some(path) = incan_driver::invocation_inputs::setting("INCAN_NATIVE_PLAN_REPORT") else {
-        return Ok(());
+        return Ok(None);
     };
     let mut report = String::from("incan-native-plan-report\t2\n");
     let (bytes, sha256) = whole_plan_digest(plan)?;
     writeln!(report, "plan-postcard\tbytes\t{bytes}\tsha256\t{}", hex::encode(sha256)).map_err(format_error)?;
     write_plan(plan, &mut report)?;
-    write_monomorphization(tcx, &mut report)?;
-    std::fs::write(&path, report).map_err(|error| format!("cannot write native plan report: {error}"))
+    Ok(Some(PlanCensus { path, report }))
 }
 
 /// The refusal for a report row that cannot be formatted, naming the report it belonged to.

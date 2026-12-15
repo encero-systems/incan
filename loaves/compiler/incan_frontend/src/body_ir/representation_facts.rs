@@ -8,6 +8,7 @@ use incan_lang::lang::types::UNION_TYPE_NAME;
 use incan_semantics_core::body_ir as bir;
 use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolOrigin};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Retain checked callable parameter storage and residual type-test facts on one direct-route body.
 pub(super) fn retain(body: &mut bir::Body) {
@@ -20,12 +21,12 @@ pub(super) fn retain(body: &mut bir::Body) {
             }
         }
         retain_union_callable_values(
-            &mut body.block.stmts,
+            &mut Arc::make_mut(&mut body.block).stmts,
             facts,
             matches!(body.return_type, IncanType::Function { .. }),
         );
     }
-    retain_residual_types(&mut body.block.stmts);
+    retain_residual_types(&mut Arc::make_mut(&mut body.block).stmts);
 }
 
 /// Preserve an extracted callable's environment in its destination frame without partially moving its union owner.

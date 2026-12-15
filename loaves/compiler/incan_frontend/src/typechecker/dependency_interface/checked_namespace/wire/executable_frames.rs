@@ -437,15 +437,15 @@ pub fn encode_graph_namespace_declarations(
         .iter_mut()
         .map(|body| {
             (
-                std::mem::take(&mut body.block.stmts),
+                body.take_statement_block(),
                 std::mem::take(&mut body.panic_facts),
                 std::mem::take(&mut body.scopes),
             )
         })
         .collect::<Vec<_>>();
     let encoded = encode_graph_executable_namespace(source, module, scopes, slots);
-    for (body, (statements, panics, lexical_scopes)) in module.bodies.iter_mut().zip(executables) {
-        body.block.stmts = statements;
+    for (body, (block, panics, lexical_scopes)) in module.bodies.iter_mut().zip(executables) {
+        body.block = block;
         body.panic_facts = panics;
         body.scopes = lexical_scopes;
     }

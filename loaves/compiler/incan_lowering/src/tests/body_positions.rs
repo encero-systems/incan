@@ -45,7 +45,7 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
         scope: ScopeId(0),
         stmts: vec![child],
     };
-    body.block.stmts = vec![Statement {
+    Arc::make_mut(&mut body.block).stmts = vec![Statement {
         kind: StatementKind::Loop { body: block },
         span: HirSourceSpan::new(3, 9),
     }];
@@ -92,7 +92,7 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
     let produced = RecordedLayouts::default();
     let direct = required(&body, &produced)?;
     let mut declaration = body.clone();
-    declaration.block.stmts.clear();
+    Arc::make_mut(&mut declaration.block).stmts.clear();
     let restored = required(&declaration, &recorded)?;
     assert!(matches!(restored.positions, std::borrow::Cow::Borrowed(_)));
     assert_eq!(direct.key, restored.key);

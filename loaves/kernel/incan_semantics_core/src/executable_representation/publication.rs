@@ -1,6 +1,7 @@
 //! Producer-side execution-closure audit over checked Body IR. No source is checked or resolved here.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::body_ir::{
     AggregateKind, ArgumentElement, AssertionKind, Body, BodyIrModule, CallableParam, CallableParamDefault,
@@ -234,7 +235,8 @@ pub(super) fn project_compiled_frame(
         block: crate::body_ir::Block {
             scope: source.block.scope,
             stmts: Vec::new(),
-        },
+        }
+        .into(),
         runtime_requirements: Vec::new(),
         panic_facts: Vec::new(),
         is_async: source.is_async,
@@ -392,7 +394,7 @@ fn project_body_at(
     }
     audit
         .parameters(&mut body.params)
-        .and_then(|()| audit.statements(&mut body.block.stmts))
+        .and_then(|()| audit.statements(&mut Arc::make_mut(&mut body.block).stmts))
         .inspect_err(|_| *refusal_site = audit.refusal_site)?;
     body.named_type_identities = std::sync::Arc::new(audit.used_nominal_types);
     require_module_initialization(module, &mut audit.requirements);

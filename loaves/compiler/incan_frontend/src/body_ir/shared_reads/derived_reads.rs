@@ -1,5 +1,7 @@
 //! Provenance checks for values projected into compiler temporaries and for iterator items derived from them.
 
+use std::sync::Arc;
+
 use super::{
     Candidate, CollectionTypeId, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures,
     argument_uses, bir, borrowed_temporary, operand_type, place_type, place_uses, projection_uses, read_only_callee,
@@ -100,7 +102,7 @@ pub(super) fn retain_shared_temporaries(
             declaration.ty = IncanType::Ref(Box::new(owner.clone()));
         }
     }
-    walk_mut(&mut body.block.stmts, &mut |statement| {
+    walk_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
         let bir::StatementKind::Assign {
             place,
             rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),

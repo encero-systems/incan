@@ -11,6 +11,7 @@
 //! payload, a loop item, a cursor, a view) that a later statement reads keeps the local to its scope.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::{Candidate, IncanType, Signatures, bir, call_parameter};
 use crate::body_ir::liveness::own_operands;
@@ -82,7 +83,7 @@ pub(super) fn drop_after_last_loans(
         destinations: HashMap::new(),
         visited: 0,
     };
-    flow.block(&mut body.block.stmts, false);
+    flow.block(&mut Arc::make_mut(&mut body.block).stmts, false);
     let slots = flow.slots();
     let mut accepted: HashMap<usize, Vec<bir::LocalId>> = HashMap::new();
     for &(statement, local) in ended {
@@ -94,7 +95,7 @@ pub(super) fn drop_after_last_loans(
         }
     }
     if !accepted.is_empty() {
-        insert_drops(&mut body.block.stmts, &accepted, &mut 0);
+        insert_drops(&mut Arc::make_mut(&mut body.block).stmts, &accepted, &mut 0);
     }
 }
 

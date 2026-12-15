@@ -1,5 +1,7 @@
 //! Body snapshot rendering of locals, rvalues, aggregates, iteration, closures and generators.
 
+use std::sync::Arc;
+
 use super::{
     AbiV0RuntimeRequirement, AggregateKind, ArgumentBinding, ArgumentElement, Block, Body, BodyIrModule, CallableParam,
     CallableParamDefault, CallableTarget, Callee, ClosureBody, CompilerNodeId, CompilerNodeKind, Constant,
@@ -50,7 +52,7 @@ fn generator_rvalue_keeps_construction_inputs_separate_from_its_deferred_body() 
     );
 
     let mut body = sample_body();
-    body.block.stmts.insert(
+    Arc::make_mut(&mut body.block).stmts.insert(
         0,
         Statement {
             kind: StatementKind::Assign {
@@ -249,7 +251,7 @@ const RENDERING_BODY_CASES: &[MutRow<Body, String>] = &[
     MutRow {
         name: "helper_call_and_runtime_requirements_render",
         check: |mut body| {
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::Call {
@@ -283,7 +285,7 @@ const RENDERING_BODY_CASES: &[MutRow<Body, String>] = &[
     MutRow {
         name: "local_callable_target_and_tagged_default_parameter_render",
         check: |mut body| {
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::Call {
@@ -333,7 +335,7 @@ const RENDERING_BODY_CASES: &[MutRow<Body, String>] = &[
     MutRow {
         name: "dict_aggregate_renders_as_key_value_pairs",
         check: |mut body| {
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::Assign {
@@ -357,7 +359,7 @@ const RENDERING_BODY_CASES: &[MutRow<Body, String>] = &[
     MutRow {
         name: "set_aggregate_renders_as_a_flat_element_list",
         check: |mut body| {
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::Assign {
@@ -378,7 +380,7 @@ const RENDERING_BODY_CASES: &[MutRow<Body, String>] = &[
     MutRow {
         name: "try_propagate_statement_renders_destination_and_operand",
         check: |mut body| {
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::TryPropagate {
@@ -399,7 +401,7 @@ const RENDERING_BODY_CASES: &[MutRow<Body, String>] = &[
     MutRow {
         name: "iter_next_renders_builtin_protocol",
         check: |mut body| {
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::IterNext {
@@ -418,7 +420,7 @@ const RENDERING_BODY_CASES: &[MutRow<Body, String>] = &[
     MutRow {
         name: "iter_next_renders_user_defined_protocol_and_fallible_flag",
         check: |mut body| {
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::IterNext {
@@ -436,7 +438,7 @@ const RENDERING_BODY_CASES: &[MutRow<Body, String>] = &[
             assert!(snapshot.contains("_2 = iter_next(mut_borrow(_0), user_defined(__next__))"));
 
             let mut fallible_body = sample_body();
-            fallible_body.block.stmts.insert(
+            Arc::make_mut(&mut fallible_body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::IterNext {
@@ -458,7 +460,7 @@ const RENDERING_BODY_CASES: &[MutRow<Body, String>] = &[
     MutRow {
         name: "format_rvalue_renders_literal_and_expr_parts_in_order",
         check: |mut body| {
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::Assign {
@@ -520,7 +522,7 @@ const RENDERING_BODY_CASES: &[MutRow<Body, String>] = &[
                 scope: ScopeId(0),
                 span: HirSourceSpan::new(0, 1),
             });
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::Assign {
@@ -576,7 +578,7 @@ const RENDERING_BODY_CASES: &[MutRow<Body, String>] = &[
     MutRow {
         name: "yield_statement_renders_and_marks_the_body_as_a_generator",
         check: |mut body| {
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::Yield {
@@ -607,7 +609,7 @@ const RENDERING_BODY_CASES: &[MutRow<Body, String>] = &[
                 span: HirSourceSpan::new(0, 1),
             };
             // Nested under a `Loop` inside an `If`'s `then_block`, mirroring `yield` inside `if cond: while ...`.
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::If {

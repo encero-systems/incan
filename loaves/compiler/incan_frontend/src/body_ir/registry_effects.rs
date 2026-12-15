@@ -1,5 +1,7 @@
 //! Checked registration effects and explicit subject materialization for the direct route.
 
+use std::sync::Arc;
+
 use super::{
     BodyBuilder, BodyIrLoweringFacts, CanonicalSymbolId, IncanPrimitiveType, IncanType, ResolvedType,
     SemanticSourceTargetKind, TypeCheckInfo, args, ast, bir, bodies, hir_span, parameter_types, registry_descriptions,
@@ -106,7 +108,7 @@ pub(super) fn refuse_unretained_functions(program: &ast::Program, info: &TypeChe
             continue;
         }
         for body in bodies {
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 bir::Statement {
                     kind: bir::StatementKind::Unsupported {
