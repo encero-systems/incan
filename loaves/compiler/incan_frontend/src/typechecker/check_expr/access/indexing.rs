@@ -294,7 +294,7 @@ impl TypeChecker {
     }
 
     /// Report an index whose checked type is not an integer where the receiver is indexed by position.
-    fn require_int_index(&mut self, index_ty: &ResolvedType, index: &Spanned<Expr>) {
+    pub(super) fn require_int_index(&mut self, index_ty: &ResolvedType, index: &Spanned<Expr>) {
         if !is_intlike_for_index(index_ty) {
             self.errors.push(errors::index_type_mismatch(
                 "int",
