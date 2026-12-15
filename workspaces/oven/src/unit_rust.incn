@@ -61,7 +61,7 @@ from observation import trace
 from intake import ManifestReader
 from native_closure_input import NativeClosureInput
 from native_references import closure_reference, native_anchors
-from unit_compiler import PreparedUnitCompletion, compile_prepared_unit_completion
+from unit_compiler import NativeLibraryReuse, PreparedUnitCompletion, compile_prepared_unit_completion
 from provider_body_work import ProviderBodyWork
 from callable_products import retain_callable_products
 from compiler_rust_records import bind_provider_rust_records, bind_request_rust_records, supports_rust_records
@@ -480,7 +480,7 @@ def previous_native_library(
 
 def native_library_request(
     store: Path, library: UnitDescription, toolchain: Toolchain, key: Key, archive: str, previous: Option[Fact],
-) -> Result[Option[str], str]:
+) -> Result[Option[NativeLibraryReuse], str]:
     """Bind the normalized compiler request to the same admitted native inputs and profile as the raw unit."""
     if not toolchain.supports_native_library_reuse:
         return Ok(None)
@@ -488,16 +488,20 @@ def native_library_request(
         part for part in key.parts if not part.startswith("sources ") and not part.startswith("symbols ")
     ])?
     mut fields = {"scope": JsonValue.string(scope)}
+    mut files: list[str] = []
     if let Some(prior) = previous:
         if let Some(receipt) = fact_member(prior, ".native-library-inputs"):
             if let Some(native) = fact_member(prior, archive):
+                key_path = payload_path(store, receipt.digest).0
+                archive_path = payload_path(store, native.digest).0
+                files = [key_path, archive_path]
                 fields["receipt"] = JsonValue.object({
-                    "key": JsonValue.string(payload_path(store, receipt.digest).0),
+                    "key": JsonValue.string(key_path),
                     "key_digest": JsonValue.string(receipt.digest),
-                    "archive": JsonValue.string(payload_path(store, native.digest).0),
+                    "archive": JsonValue.string(archive_path),
                     "archive_digest": JsonValue.string(native.digest),
                 })
-    return Ok(Some(json_text(JsonValue.object(fields))?))
+    return Ok(Some(NativeLibraryReuse(argument=json_text(JsonValue.object(fields))?, files=files)))
 
 
 def retained_library(

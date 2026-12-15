@@ -71,6 +71,7 @@ pub def compile_or_replay(
     checked_warnings: Option[Path] = None,
     selected_rust: str = "",
     caller_activation: Option[CallerActivation] = None,
+    previous_native_inputs: list[str] = [],
 ) -> Result[i32, str]:
     """
     Preserve compiler outcomes and retain only certified, normally exited refusals of unchanged inputs.
@@ -102,7 +103,9 @@ pub def compile_or_replay(
     withdraw(companion)
     arguments = invocation + ["--certify", certificate.0] + options
     compiled = match scoped:
-        true => mixed_completion(unit, toolchain, arguments, Path(invocation[1]), output)
+        true => mixed_completion(
+            unit, toolchain, arguments, Path(invocation[1]), output, previous_native_inputs=previous_native_inputs,
+        )
         false => completed(toolchain, arguments)
     if unit.kind in ["program", "test"]:
         show_compiler_warnings(take_sdk_link_diagnostic().encode(), toolchain.console)?
@@ -399,12 +402,15 @@ def joined_streams(first: bytes, second: bytes) -> Result[bytes, str]:
 
 def mixed_completion(
     unit: UnitDescription, toolchain: Toolchain, arguments: list[str], descriptor: Path, output: Path,
-    analysis_only: bool = false,
+    analysis_only: bool = false, previous_native_inputs: list[str] = [],
 ) -> Result[Completion, str]:
     """Run the mixed driver once under the selected macro authority."""
     mut command = driver_command(toolchain)?
     command.args(arguments)
-    captured = capture_mixed_compiler(command, unit, toolchain, descriptor, output, analysis_only=analysis_only)?
+    captured = capture_mixed_compiler(
+        command, unit, toolchain, descriptor, output, analysis_only=analysis_only,
+        previous_native_inputs=previous_native_inputs,
+    )?
     return Ok(completion(captured))
 
 

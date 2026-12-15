@@ -24,7 +24,7 @@ pub def mixed_macro_process(unit: UnitDescription, toolchain: Toolchain) -> Resu
 
 pub def capture_mixed_compiler(
     mut command: BorrowedMut[Command], unit: UnitDescription, toolchain: Toolchain, descriptor: Path, output: Path,
-    analysis_only: bool = false,
+    analysis_only: bool = false, previous_native_inputs: list[str] = [],
 ) -> Result[CompilerOutput, str]:
     """Start an integrated Rust and Incan compilation under the same macro grant as its dependency discovery."""
     if let Some(selected) = unit.mixed_rust:
@@ -36,7 +36,7 @@ pub def capture_mixed_compiler(
             settings = package_environment(unit.project_root, selected, selected.crate_name)
             return capture_rust_compiler(
                 command, toolchain.driver, flags, settings, unit.package, Some(toolchain),
-                extra_reads=reads.files + [native.path for native in toolchain.externs],
+                extra_reads=reads.files + previous_native_inputs + [native.path for native in toolchain.externs],
                 receipt_path=Some(output.parent().joinpath(macro_receipt_name())),
                 unit_driver=true, extra_directories=reads.directories,
             )
