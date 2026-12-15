@@ -2,6 +2,7 @@
 
 use super::{CanonicalSymbolId, IncanType, ResolvedType, SemanticSourceTargetKind, TypeCheckInfo, bir};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// One source function whose checked trait contract has a single proven nominal carrier.
 pub(super) struct Carrier {
@@ -66,7 +67,7 @@ pub(super) fn retain_body(body: &mut bir::Body, carriers: &[Carrier]) {
     {
         body.return_type = selected.concrete.clone();
     }
-    retain_call_results(&mut body.block, &mut body.locals, carriers);
+    retain_call_results(Arc::make_mut(&mut body.block), &mut body.locals, carriers);
 }
 
 /// Prove one local trait-returning function's carrier from its checked return places, not from its interface name.

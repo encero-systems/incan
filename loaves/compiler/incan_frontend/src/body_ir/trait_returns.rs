@@ -6,6 +6,7 @@
 use super::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir};
 use crate::body_ir::ContextModules;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// A retained callable's original source result and its current concrete representation witness.
 #[derive(Clone)]
@@ -114,7 +115,7 @@ pub(super) fn retain_returns(
 /// visit point. This operation does not update the signature inventory or run another body's transfer.
 pub(super) fn refine_body(body: &mut bir::Body, context: &ReturnContext<'_>) -> Option<IncanType> {
     refine_block(
-        &mut body.block.stmts,
+        &mut Arc::make_mut(&mut body.block).stmts,
         &mut body.locals,
         &mut body.named_type_identities,
         context,

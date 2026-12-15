@@ -5,6 +5,7 @@
 
 use super::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 #[path = "trait_values/inference.rs"]
 mod inference;
@@ -71,7 +72,7 @@ pub(super) fn retain_inputs(
     }
     for body in &mut module.bodies {
         retain_block_inputs(
-            &mut body.block,
+            Arc::make_mut(&mut body.block),
             &mut body.locals,
             &signatures,
             &module.nominal_declarations,

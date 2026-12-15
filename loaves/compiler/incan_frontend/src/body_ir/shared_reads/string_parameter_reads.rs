@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::{
     Candidate, FieldTypes, HashMap, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, argument_uses,
     bir, call_argument_slot, call_parameter, temporary_is_read_only, walk, walk_mut,
@@ -52,7 +54,7 @@ pub(super) fn retain_shared_call_temporaries(
             declaration.ty = IncanType::Ref(Box::new(declaration.ty.clone()));
         }
     }
-    walk_mut(&mut body.block.stmts, &mut |statement| {
+    walk_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
         let bir::StatementKind::Assign {
             place,
             rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),

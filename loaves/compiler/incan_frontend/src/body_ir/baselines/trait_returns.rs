@@ -5,6 +5,7 @@
 
 use super::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 /// A retained callable's original source result and its current concrete representation witness.
 #[derive(Clone)]
@@ -72,7 +73,7 @@ pub(super) fn retain_returns(
         let mut changed = false;
         for (body, original) in module.bodies.iter_mut().zip(&original_locals) {
             refine_block(
-                &mut body.block.stmts,
+                &mut Arc::make_mut(&mut body.block).stmts,
                 &mut body.locals,
                 std::sync::Arc::make_mut(&mut body.named_type_identities),
                 &ReturnContext {

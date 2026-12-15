@@ -2,7 +2,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::bir;
 use incan_semantics_core::CanonicalSymbolId;
@@ -100,7 +100,7 @@ pub fn apply_body_call_rebindings(body: &mut bir::Body, changed: &CallRebindings
         }
     };
     if executable {
-        refresh_statements(&mut body.block.stmts, &mut replace);
+        refresh_statements(&mut Arc::make_mut(&mut body.block).stmts, &mut replace);
     }
     visit_parameter_defaults(body, &mut replace);
 }
@@ -131,7 +131,7 @@ pub fn retained_dependency_call_targets(module: &mut bir::BodyIrModule) -> BTree
 /// Visit exact imported call slots, including source parameter defaults of each published body.
 fn visit_dependency_targets(module: &mut bir::BodyIrModule, visit: &mut impl FnMut(&mut CanonicalSymbolId)) {
     for body in &mut module.bodies {
-        refresh_statements(&mut body.block.stmts, visit);
+        refresh_statements(&mut Arc::make_mut(&mut body.block).stmts, visit);
         visit_parameter_defaults(body, visit);
     }
 }
@@ -352,7 +352,8 @@ mod tests {
             block: bir::Block {
                 scope: bir::ScopeId(0),
                 stmts: statements,
-            },
+            }
+            .into(),
             runtime_requirements: Vec::new(),
             panic_facts: Vec::new(),
             is_async: false,

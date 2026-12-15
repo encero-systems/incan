@@ -105,7 +105,7 @@ pub(super) fn lower_getter_body(
         param_locals: vec![receiver],
         locals: builder.locals,
         scopes: builder.scopes,
-        block: bir::Block { scope, stmts },
+        block: bir::Block { scope, stmts }.into(),
         runtime_requirements: builder.runtime_requirements,
         panic_facts: builder.panic_facts,
         is_async: false,
