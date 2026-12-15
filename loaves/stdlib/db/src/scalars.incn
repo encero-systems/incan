@@ -1,0 +1,176 @@
+"""Restore typed scalar and optional projections without reconstructing the surrounding record."""
+
+from pub::incan_platform.store import Lookup, Snapshot as StoreSnapshot, read_frame
+from pub::incan_platform.store.codec import binding_revision
+from pub::incan_platform.store.index import Entry, IndexCursor
+from std.data import DataError, RecordSet, RecordSource, SourceCapabilities, SourceStatus, SourceStep
+from std.primitives.crumb import Budget, CrumbError, operation_budget
+from std.primitives.crumb.spelling import selector_spelling
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.typed_rows import TypedRowReader
+from std.primitives.crumb.typed_schema import RowCompatibility, describe_field
+from std.primitives.crumb.types import ContainerKind, ScalarKind, TypeNode
+from std.primitives.reflection import FieldInfo, Reconstruct, ShapeInfo
+from std.primitives.views import MappedView
+from loaf.retention import ExpiryHorizon
+from loaf.sequences import (
+    live, next_visible, operation_failure, payload_bytes, record_error, record_identity, store_error,
+)
+
+
+pub model ProjectedScalar[P]:
+    """One owned typed field with its exact logical record and revision coordinates."""
+
+    pub value: P
+    pub record: str
+    pub revision: str
+    pub field: str
+
+
+model ScalarTypeState:
+    """The library-owned constructor input for a typed scalar descriptor."""
+
+    pub node: TypeNode
+
+
+pub model ScalarType[P]:
+    """The declared scalar or optional representation paired with its Incan result type."""
+
+    node: TypeNode
+
+    @staticmethod
+    pub def capture(state: ScalarTypeState) -> Self:
+        """Bind the codec selector supplied by the module's typed constructors."""
+        return ScalarType(node=state.node)
+
+    pub def optional(self) -> ScalarType[Option[P]]:
+        """Preserve another explicit optional layer around this descriptor."""
+        state = ScalarTypeState(node=TypeNode.Container(ContainerKind.Option, [self.node]))
+        return ScalarType.capture(state)
+
+    pub def canonical(self, mut budget: Budget) -> Result[str, CrumbError]:
+        """Resolve the same canonical selector used for stored field types."""
+        return selector_spelling(self.node, budget)
+
+
+pub def scalar_int() -> ScalarType[int]:
+    """Select the stored signed 64-bit Incan integer."""
+    return ScalarType.capture(ScalarTypeState(node=TypeNode.Scalar(ScalarKind.I64)))
+
+
+pub def scalar_bool() -> ScalarType[bool]:
+    """Select the stored Boolean value."""
+    return ScalarType.capture(ScalarTypeState(node=TypeNode.Scalar(ScalarKind.Boolean)))
+
+
+pub def scalar_str() -> ScalarType[str]:
+    """Select the exact stored text value."""
+    return ScalarType.capture(ScalarTypeState(node=TypeNode.Scalar(ScalarKind.String)))
+
+
+pub def scalar_bytes() -> ScalarType[bytes]:
+    """Select an independently owned binary value."""
+    return ScalarType.capture(ScalarTypeState(node=TypeNode.Scalar(ScalarKind.Binary)))
+
+
+pub def scalar_float() -> ScalarType[float]:
+    """Select the stored 64-bit Incan floating-point value."""
+    return ScalarType.capture(ScalarTypeState(node=TypeNode.Scalar(ScalarKind.Fp64)))
+
+
+pub model ScalarSelector:
+    """The checked family and field contract used by point and batch projection."""
+
+    pub shape: ShapeInfo
+    pub field: FieldInfo
+    pub compatibility: RowCompatibility
+
+    @staticmethod
+    pub def resolve[P](
+        shape: ShapeInfo, name: str, selected: ScalarType[P], compatibility: RowCompatibility, mut budget: Budget,
+    ) -> Result[ScalarSelector, CrumbError]:
+        """Match the typed projection to the field's exact stored selector before reading any value."""
+        key = selected.canonical(budget)?
+        for info in shape.fields:
+            if str(info.name) == name:
+                declared = describe_field(info, budget)?
+                if selector_spelling(declared.storage_type, budget)? != key:
+                    return Err(CrumbError.invalid_input("requested type differs from the declared field type"))
+                return Ok(ScalarSelector(shape=shape, field=info, compatibility=compatibility))
+        return Err(CrumbError.invalid_input("projection field is absent from the model"))
+
+    pub def read[P with Reconstruct](
+        self, backing: MappedView, record: str, revision: str, mut budget: Budget,
+    ) -> Result[ProjectedScalar[P], CrumbError]:
+        """Decode only this field through the row's checked type and compatibility mapping."""
+        registry = KindRegistry.create([], budget)?
+        reader = TypedRowReader.create(backing, [], registry, false, budget, self.compatibility)?
+        if reader.len() != 1:
+            return Err(CrumbError.invalid_input("single typed row required"))
+        mut source = reader.source(0, self.shape)?
+        value = source.project_field[P](self.shape, self.field)?
+        return Ok(ProjectedScalar[P](value=value, record=record, revision=revision, field=str(self.field.name)))
+
+
+pub def scan_scalar[P with Reconstruct](
+    selection: StoreSnapshot, prefix: str, selector: ScalarSelector, horizon: ExpiryHorizon,
+) -> RecordSet[ProjectedScalar[P], ScalarScan[P]]:
+    """Acquire an independently retained traversal whose projected values own their field data."""
+    scan: ScalarScan[P] = ScalarScan.open(selection, prefix, selector, horizon)
+    return RecordSet.from_source(scan, SourceCapabilities(replayable=true, order="record-id"))
+
+
+pub class ScalarScan[P with Reconstruct] with RecordSource[ProjectedScalar[P]]:
+    """Walk one immutable family and decode only the admitted field within each record allowance."""
+
+    selection: StoreSnapshot
+    prefix: str
+    selector: ScalarSelector
+    horizon: ExpiryHorizon
+    cursor: IndexCursor
+    pending: Option[Entry] = None
+    ordinal: int = 0
+    examined: int = 0
+
+    @staticmethod
+    pub def open(selection: StoreSnapshot, prefix: str, selector: ScalarSelector, horizon: ExpiryHorizon) -> Self:
+        """Retain the selected layout and position the first demand without reading rows."""
+        return ScalarScan(
+            selection=selection, prefix=prefix, selector=selector, horizon=horizon,
+            cursor=IndexCursor.open(selection.root, selection.index, prefix),
+        )
+
+    def replay(self) -> Result[Self, DataError]:
+        """Restart traversal at the same immutable selection."""
+        return Ok(ScalarScan.open(self.selection, self.prefix, self.selector, self.horizon))
+
+    def pull(mut self, remaining: int) -> Result[SourceStep[ProjectedScalar[P]], DataError]:
+        """Check the encoded row's cost before restoring its selected field."""
+        if self.pending is None:
+            found, examined = next_visible(self.cursor, self.selection, self.horizon)?
+            self.pending = found
+            self.examined = examined
+        match self.pending:
+            None => return Ok(SourceStep(status=SourceStatus.End))
+            Some(entry) =>
+                size = payload_bytes(entry)
+                if size > remaining:
+                    return Ok(SourceStep(status=SourceStatus.NeedsBytes))
+                self.ordinal += 1
+                projected = self.project(entry)?
+                self.pending = None
+                return Ok(SourceStep(status=SourceStatus.Item, value=Some(projected), bytes=size, examined=self.examined))
+
+    def project(self, entry: Entry) -> Result[ProjectedScalar[P], DataError]:
+        """Read one authenticated frame without constructing the model that holds the selected field."""
+        location = match live(entry):
+            Some(found) => found
+            None => return Err(operation_failure("db.corruption", "project", entry.key, "live frame unavailable"))
+        row = match read_frame(self.selection.root, entry.key, location).map_err(store_error)?:
+            Lookup.Found(found) => found
+            _ => return Err(operation_failure("db.corruption", "project", entry.key, "live frame unavailable"))
+        record = record_identity(entry.key, self.prefix)?
+        mut budget = operation_budget().map_err((error) => record_error(self.ordinal, entry.key, error))?
+        return self.selector.read[P](row.view, record, binding_revision(entry.key, location), budget).map_err(
+            (error) => record_error(self.ordinal, entry.key, error),
+        )

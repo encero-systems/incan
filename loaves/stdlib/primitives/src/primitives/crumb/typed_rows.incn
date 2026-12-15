@@ -1,5 +1,6 @@
 """Direct RFC 173 row encoding and reconstruction under caller-supplied Crumb descriptions."""
 
+from rust::std::rc import Rc
 from std.derives.copying import Clone
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.description_dictionary import Dictionary, admit_dictionary, slot
@@ -11,6 +12,7 @@ from loaf.primitives.crumb.encoding_errors import BinaryError
 from loaf.primitives.crumb.typed_cells import as_crumb
 from loaf.primitives.crumb.errors import CrumbError
 from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.reference_fields import ReferenceInventory
 from loaf.primitives.crumb.typed_cells import TypedCellSource, TypedCellWriter, match_model_key, model_key
 from loaf.primitives.crumb.typed_schema import RowCompatibility
 from loaf.primitives.reflection import ShapeInfo
@@ -35,7 +37,7 @@ model TypedStoredRow:
 pub class TypedRowWriter:
     """Collect completed root walkers and emit the ordinary unsealed row envelope."""
 
-    dictionary: Dictionary
+    dictionary: Rc[Dictionary]
     rows: list[TypedRowCell]
     budget: Budget
 
@@ -52,20 +54,21 @@ pub class TypedRowWriter:
         mut owned_budget = budget.clone()
         dictionary = admit_dictionary(descriptions, registry, owned_budget)?
         return Ok(
-            TypedRowWriter(dictionary=dictionary, rows=[], budget=owned_budget),
+            TypedRowWriter(dictionary=Rc.new(dictionary), rows=[], budget=owned_budget),
         )
 
-    pub def root(self, shape: ShapeInfo) -> Result[TypedCellWriter, CrumbError]:
+    pub def root(self, shape: ShapeInfo, references: Option[ReferenceInventory] = None) -> Result[TypedCellWriter, CrumbError]:
         """Return a Walker bound to one exact caller-supplied root description."""
         mut budget = self.budget.clone()
         key = model_key(shape, budget)?
-        description = slot(self.dictionary, key, budget)?
-        return Ok(TypedCellWriter.create_root(self.dictionary.entries[description], budget))
+        description = slot(self.dictionary.as_ref(), key, budget)?
+        selected = self.dictionary.as_ref().entries[description]
+        return Ok(TypedCellWriter.create_root(selected, budget, self.dictionary.clone(), references))
 
     pub def append(mut self, writer: TypedCellWriter) -> Result[None, CrumbError]:
         """Retain one completed root walker after rechecking its key against this dictionary."""
         key, data = writer.finish_root()?
-        description = slot(self.dictionary, key, self.budget)?
+        description = slot(self.dictionary.as_ref(), key, self.budget)?
         self.rows.append(TypedRowCell(description=description, data=data))
         return Ok(None)
 
@@ -73,8 +76,8 @@ pub class TypedRowWriter:
         """Emit descriptions and completed rows with the Value writer's exact physical framing."""
         mut budget = self.budget.clone()
         mut body = EncodingBuffer.create()
-        body.count(len(self.dictionary.entries), budget)?
-        for admitted in self.dictionary.entries:
+        body.count(len(self.dictionary.as_ref().entries), budget)?
+        for admitted in self.dictionary.as_ref().entries:
             body.append(encode_entry(admitted, budget)?, budget)?
         body.count(len(self.rows), budget)?
         for row in self.rows:

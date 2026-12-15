@@ -61,6 +61,12 @@ pub class RowSet:
         settle(read, budget)?
         return Ok(RowRecord(key=self.native.key(index), value=build_value(read)?))
 
+    pub def selector(self, index: int) -> Result[bytes, BinaryError]:
+        """Return the closed type of an admitted row without materializing its fields."""
+        if index < 0 or index >= self.len():
+            return Err(failure(BinaryFailure.InvalidSelector, 0))
+        return Ok(self.native.key(index))
+
     pub def field_view(
         self,
         index: int,

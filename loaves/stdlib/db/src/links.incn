@@ -1,0 +1,108 @@
+"""Encode inert typed coordinates and distinguish current links from exact observations."""
+
+from std.primitives.crumb import Budget, CrumbError
+from std.primitives.crumb.encoding_buffer import EncodingBuffer
+from std.primitives.crumb.encoding_cursor import EncodingCursor, copied
+from std.primitives.crumb.typed_cells import as_crumb
+from std.primitives.text import copy_frozen_bytes
+from std.primitives.views import MappedFile
+
+const LOGICAL_PROFILE: FrozenBytes = b"DBLR\x01"
+const OBSERVED_PROFILE: FrozenBytes = b"DBOR\x01"
+
+
+pub model LogicalRef:
+    """A local record coordinate with the closed selector of its typed referent."""
+
+    pub store: str
+    pub family: str
+    pub record: str
+    pub selector: bytes
+
+    pub def to_frame(self, mut budget: Budget) -> Result[bytes, CrumbError]:
+        """Encode one complete coordinate for use in a stored bytes field."""
+        mut output = EncodingBuffer.create()
+        output.append(copy_frozen_bytes(LOGICAL_PROFILE), budget)?
+        write_target(output, self, budget)?
+        return output.finish(budget)
+
+    @staticmethod
+    pub def from_frame(data: bytes, mut budget: Budget) -> Result[LogicalRef, CrumbError]:
+        """Decode one complete coordinate under the supplied budget."""
+        mut cursor = open_frame(data, LOGICAL_PROFILE, budget)?
+        target = read_target(cursor, budget)?
+        cursor.finished().map_err(as_crumb)?
+        return Ok(target)
+
+
+pub model ObservedRevision:
+    """An exact prior record and snapshot revision observed without acquiring a lease."""
+
+    pub target: LogicalRef
+    pub view: str
+    pub snapshot: int
+    pub revision: str
+
+    pub def to_frame(self, mut budget: Budget) -> Result[bytes, CrumbError]:
+        """Encode the logical target and its exact observed revision."""
+        mut output = EncodingBuffer.create()
+        output.append(copy_frozen_bytes(OBSERVED_PROFILE), budget)?
+        write_target(output, self.target, budget)?
+        write_text(output, self.view, budget)?
+        output.count(self.snapshot, budget)?
+        write_text(output, self.revision, budget)?
+        return output.finish(budget)
+
+    @staticmethod
+    pub def from_frame(data: bytes, mut budget: Budget) -> Result[ObservedRevision, CrumbError]:
+        """Decode one complete observation before a caller requests availability from its store."""
+        mut cursor = open_frame(data, OBSERVED_PROFILE, budget)?
+        target = read_target(cursor, budget)?
+        view = cursor.text(budget).map_err(as_crumb)?
+        snapshot = cursor.length(budget).map_err(as_crumb)?
+        revision = cursor.text(budget).map_err(as_crumb)?
+        cursor.finished().map_err(as_crumb)?
+        if view == "" or revision == "" or snapshot == 0:
+            return Err(CrumbError.invalid_input("empty observed revision coordinate"))
+        return Ok(ObservedRevision(target=target, view=view, snapshot=snapshot, revision=revision))
+
+
+def open_frame(data: bytes, profile: FrozenBytes, mut budget: Budget) -> Result[EncodingCursor, CrumbError]:
+    """Charge the bytes before opening the frame and verify the exact coordinate profile."""
+    budget.charge_bytes(len(data))?
+    backing = MappedFile.owned(data).map_err((error) => CrumbError.invalid_input(error))?
+    view = match backing.view(0, backing.len()):
+        Some(owned) => owned
+        None => return Err(CrumbError.invalid_input("coordinate backing unavailable"))
+    mut cursor = EncodingCursor.create(view).map_err(as_crumb)?
+    header = cursor.take(len(profile), budget).map_err(as_crumb)?
+    if copied(header, 0, budget).map_err(as_crumb)? != copy_frozen_bytes(profile):
+        return Err(CrumbError.invalid_input("record coordinate profile"))
+    return Ok(cursor)
+
+
+def write_target(mut output: EncodingBuffer, target: LogicalRef, mut budget: Budget) -> Result[None, CrumbError]:
+    """Encode the type selector and the three logical scope coordinates."""
+    output.frame(target.selector, budget)?
+    for value in [target.store, target.family, target.record]:
+        write_text(output, value, budget)?
+    return Ok(None)
+
+
+def read_target(mut cursor: EncodingCursor, mut budget: Budget) -> Result[LogicalRef, CrumbError]:
+    """Read inert scope and selector bytes with no access to the named store."""
+    raw = cursor.frame(budget).map_err(as_crumb)?
+    selector = copied(raw, cursor.absolute() - raw.len(), budget).map_err(as_crumb)?
+    store = cursor.text(budget).map_err(as_crumb)?
+    family = cursor.text(budget).map_err(as_crumb)?
+    record = cursor.text(budget).map_err(as_crumb)?
+    if len(selector) == 0 or store == "" or family == "" or record == "":
+        return Err(CrumbError.invalid_input("empty logical coordinate"))
+    return Ok(LogicalRef(store=store, family=family, record=record, selector=selector))
+
+
+def write_text(mut output: EncodingBuffer, value: str, mut budget: Budget) -> Result[None, CrumbError]:
+    """Account for UTF-8 conversion before allocating and framing text."""
+    for _ in range(4):
+        budget.charge_bytes(len(value))?
+    return output.frame(value.encode("utf-8"), budget)

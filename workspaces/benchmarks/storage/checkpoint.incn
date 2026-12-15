@@ -1,0 +1,113 @@
+"""Persist each layout's frames in the same std.db table and read exact binary projections."""
+
+from std import db
+from std.datetime.runtime import Duration
+from std.fs import Path
+from benchmark_support import db_error, io_error
+
+const TABLE_NAME: str = "layout-frames"
+const PAYLOAD_FIELD: str = "payload"
+const VIEW_NAME: str = "home"
+
+
+pub model Frame:
+    """One checkpoint frame whose payload belongs to the measured layout."""
+
+    pub payload: bytes
+
+
+pub model Checkpoint:
+    """An independently acquired disk store and the family shared by every layout."""
+
+    store: db.Store
+    family: db.Family[Frame]
+
+    @staticmethod
+    pub def open(path: Path) -> Result[Checkpoint, str]:
+        """Acquire the disk store without retaining any earlier layout data."""
+        store = db.open(path).acquire().map_err(db_error)?
+        family = store.family[Frame](TABLE_NAME).map_err(db_error)?
+        return Ok(Checkpoint(store=store, family=family))
+
+    pub def initialize(self) -> Result[None, str]:
+        """Declare the family and keep only the current revision for each workload."""
+        view = self.store.view(VIEW_NAME).map_err(db_error)?
+        view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0)))).map_err(db_error)?
+        mut batch = view.begin().map_err(db_error)?
+        batch.declare(self.family).map_err(db_error)?
+        _ = batch.commit().map_err(db_error)?
+        return Ok(None)
+
+    pub def begin(self) -> Result[Batch, str]:
+        """Acquire one staged publication and a selection for binding its logical keys."""
+        view = self.store.view(VIEW_NAME).map_err(db_error)?
+        selected = view.snapshot().map_err(db_error)?
+        pending = view.begin().map_err(db_error)?
+        return Ok(Batch.open(selected, pending, self.family))
+
+    pub def snapshot(self) -> Result[db.Snapshot, str]:
+        """Pin the committed frames for a complete read pass."""
+        return self.store.snapshot().map_err(db_error)
+
+    pub def read(self, selected: db.Snapshot, key: str) -> Result[bytes, str]:
+        """Copy the selected frame out of its read-only binary projection."""
+        record = match selected.record_id(self.family, key):
+            Ok(value) => value
+            Err(error) => return Err(db_error(error))
+        projected = match selected.project_bytes(self.family, record, PAYLOAD_FIELD):
+            Ok(value) => value
+            Err(error) => return Err(db_error(error))
+        match projected:
+            Some(projected) => return Ok(copy_payload(projected))
+            None => return Err(f"checkpoint frame {key} is missing")
+
+    pub def close(mut self) -> None:
+        """Release this disk-store acquisition before reopening."""
+        self.store.close()
+
+
+pub model Batch:
+    """A transaction over the frame family and the scoped key constructor for its store."""
+
+    selected: db.Snapshot
+    pending: db.Transaction
+    family: db.Family[Frame]
+
+    @staticmethod
+    pub def open(selected: db.Snapshot, pending: db.Transaction, family: db.Family[Frame]) -> Batch:
+        """Bind the writer and its record-key selection to one family."""
+        return Batch(selected=selected, pending=pending, family=family)
+
+    pub def put(mut self, key: str, data: bytes) -> Result[None, str]:
+        """Stage a replacement for one deterministic frame key."""
+        record = self.selected.record_id(self.family, key).map_err(db_error)?
+        return self.pending.put(self.family, record, Frame(payload=data)).map_err(db_error)
+
+    pub def delete(mut self, key: str) -> Result[None, str]:
+        """Stage removal of a body no current row selects."""
+        record = self.selected.record_id(self.family, key).map_err(db_error)?
+        return self.pending.delete(self.family, record).map_err(db_error)
+
+    pub def commit(mut self) -> Result[None, str]:
+        """Publish the complete batch and release its earlier selection."""
+        _ = self.pending.commit().map_err(db_error)?
+        self.selected.close()
+        return Ok(None)
+
+
+def copy_payload(projected: db.ProjectedBytes) -> bytes:
+    """Keep the projection alive through the copy of the selected bytes."""
+    buffer = projected.view()
+    return buffer.to_bytes()
+
+
+pub def file_bytes(path: Path) -> Result[int, str]:
+    """Sum regular-file lengths under the checkpoint using public filesystem metadata."""
+    if path.is_symlink():
+        return Ok(0)
+    if path.is_file():
+        return path.stat().map_err(io_error)?.size().map_err(io_error)
+    mut total = 0
+    for child in path.iterdir().map_err(io_error)?:
+        total += file_bytes(child)?
+    return Ok(total)
