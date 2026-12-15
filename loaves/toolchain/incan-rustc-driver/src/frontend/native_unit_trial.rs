@@ -427,6 +427,15 @@ impl CheckedUnit<'_> {
         let records = products.as_ref().map(|records| records.root.as_path());
         let predecessor = records.map(|directory| directory.join(crate::adapter::PREDECESSOR_LOCATOR));
         let library_facades = Arc::new(library_facades);
+        let mut archive_receipt = None;
+        let archive_reuse =
+            self.dependencies
+                .native_library_reuse
+                .take()
+                .map(|request| crate::adapter::NativeArchiveReuse {
+                    request,
+                    prepared: &mut archive_receipt,
+                });
         let deferred = native.compile_at(
             CompilationSession {
                 crate_name: &arguments[1],
@@ -439,6 +448,7 @@ impl CheckedUnit<'_> {
                 shared_store: shared_native.as_deref(),
                 installed: &installed_native,
                 kind: self.kind,
+                archive_reuse,
                 overflow_checks: self.overflow_checks,
                 library_facades: Arc::clone(&library_facades),
                 plan_record_report: report.as_deref(),
@@ -515,6 +525,7 @@ impl CheckedUnit<'_> {
                     tests: tests.as_ref().map(serde_json::to_vec).transpose()?,
                     capabilities: capabilities.as_ref().map(serde_json::to_vec).transpose()?,
                     publication: publication.as_ref(),
+                    archive_receipt: archive_receipt.as_ref(),
                     checked_sources: crate::spans::checked_texts()?,
                     body_count: count_report.clone().map(|report| (report, body_evaluations)),
                 };
@@ -545,6 +556,9 @@ impl CheckedUnit<'_> {
             tests.as_ref().map(serde_json::to_vec).transpose()?,
             capabilities.as_ref().map(serde_json::to_vec).transpose()?,
         )?;
+        if let Some(receipt) = archive_receipt {
+            receipt.write()?;
+        }
         if let Some(publication) = publication {
             publication.publish(self.output.parent().ok_or("native publication has no directory")?)?;
         }

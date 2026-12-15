@@ -24,7 +24,7 @@ pub(crate) const MAGIC: &[u8] = b"incan.positioned-native-handoff/5\n";
 
 /// Selected rustc inputs and publication handles under the preparing process's descriptor pin.
 #[derive(Serialize, Deserialize)]
-pub(super) struct PositionedNativeHandoff<P = StagedLoafPublication> {
+pub(super) struct PositionedNativeHandoff<P = StagedLoafPublication, A = crate::library_native_reuse::Prepared> {
     pub(super) descriptor: [u8; 32],
     pub(super) arguments: Vec<String>,
     pub(super) native: CheckedNativeReceipt,
@@ -48,11 +48,12 @@ pub(super) struct PositionedNativeHandoff<P = StagedLoafPublication> {
     pub(super) tests: Option<Vec<u8>>,
     pub(super) capabilities: Option<Vec<u8>>,
     pub(super) publication: Option<P>,
+    pub(super) archive_receipt: Option<A>,
     pub(super) checked_sources: Vec<(PathBuf, String)>,
     pub(super) body_count: Option<(PathBuf, usize)>,
 }
 
-impl<P: Serialize> PositionedNativeHandoff<P> {
+impl<P: Serialize, A: Serialize> PositionedNativeHandoff<P, A> {
     /// Seal the packet that Oven authenticates against the macro-reach receipt.
     pub(super) fn write(&self, path: &Path) -> Result<[u8; 32], Box<dyn std::error::Error>> {
         let parent = path.parent().ok_or("prepared native packet has no staging directory")?;
@@ -189,6 +190,7 @@ impl PositionedNativeHandoff {
                     shared_store: self.shared_native.as_deref(),
                     installed: &self.installed,
                     kind: self.kind,
+                    archive_reuse: None,
                     overflow_checks: self.overflow_checks,
                     library_facades: Arc::new(self.facades),
                     plan_record_report: self.report.as_deref(),
@@ -208,6 +210,9 @@ impl PositionedNativeHandoff {
             return Err("the governed compiler requested a second native handoff".into());
         }
         publish_companions(&output, self.tests, self.capabilities)?;
+        if let Some(receipt) = self.archive_receipt {
+            receipt.write()?;
+        }
         if let Some(publication) = self.publication {
             publication.publish(publication_directory)?;
         }

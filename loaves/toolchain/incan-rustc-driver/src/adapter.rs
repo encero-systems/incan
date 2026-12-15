@@ -45,7 +45,7 @@ pub(crate) mod stable_link;
 
 pub(crate) use active_plan::PlanReader;
 pub(crate) use active_plan::checked_frames::{CheckedNativeCompilation, CheckedNativeInputs, CheckedNativeReceipt};
-pub(crate) use compilation_session::{CompilationSession, NativePlacement};
+pub(crate) use compilation_session::{CompilationSession, NativeArchiveReuse, NativePlacement};
 pub(crate) use external_verification::{VerifiedExternals, verify_signature};
 pub(crate) use late_hir::active as mixed_active;
 pub(crate) use late_hir::is_incan as mixed_incan_definition;

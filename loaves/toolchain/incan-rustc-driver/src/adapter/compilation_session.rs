@@ -33,12 +33,20 @@ pub(crate) struct CompilationSession<'a> {
     pub(crate) shared_store: Option<&'a Path>,
     pub(crate) installed: &'a InstalledNative,
     pub(crate) kind: UnitKind,
+    /// The authenticated archive choice, transferred with its native publication when it defers.
+    pub(crate) archive_reuse: Option<NativeArchiveReuse<'a>>,
     pub(crate) overflow_checks: bool,
     pub(crate) library_facades: Arc<Vec<LibraryFacade>>,
     pub(crate) plan_record_report: Option<&'a Path>,
     pub(crate) previous_link_locator: Option<&'a Path>,
     pub(crate) captured: crate::spans::CapturedSourceInput,
     pub(crate) project_root: &'a Path,
+}
+
+/// Connect the incoming archive choice to the caller's publication lease.
+pub(crate) struct NativeArchiveReuse<'a> {
+    pub(crate) request: crate::library_native_reuse::Request,
+    pub(crate) prepared: &'a mut Option<crate::library_native_reuse::Prepared>,
 }
 
 /// Placement of a checked native session and the carriers admitted by its process owner.
@@ -155,6 +163,7 @@ impl CompilationSession<'_> {
             shared_store,
             installed,
             kind,
+            archive_reuse,
             overflow_checks,
             library_facades,
             plan_record_report,
@@ -223,9 +232,6 @@ impl CompilationSession<'_> {
         timing.mark("shared_dependencies");
 
         // ---- Fresh rustc session and planned MIR ----
-        let positions = Arc::clone(&captured.documentation);
-        let _capture = crate::spans::captured_source_scope(captured, crate::spans::CapturedSourceNames::Files)
-            .map_err(DriverError::Invocation)?;
         let reader = prepare_reader()?;
         reader.write_fingerprint_report()?;
         *FAILURE.lock().map_err(|_| DriverError::State)? = None;
@@ -235,6 +241,7 @@ impl CompilationSession<'_> {
             output,
             identity,
             kind,
+            archive_reuse,
             overflow_checks,
             &all,
             "2024",
@@ -246,11 +253,36 @@ impl CompilationSession<'_> {
         let additional_options = args.len();
         args.extend_from_slice(rustc_args);
         if kind == UnitKind::Library {
-            crate::native_plan_report::library_metadata(&identity.target, &mut args[additional_options..], || {
-                incan_mir_plan_native::with_native_positions(&positions, || reader.library_digest(project_root))
-            })
-            .map_err(DriverError::Invocation)?;
+            let metadata =
+                crate::native_plan_report::library_metadata(&identity.target, &mut args[additional_options..], || {
+                    incan_mir_plan_native::with_native_positions(&captured.documentation, || {
+                        reader.library_digest(project_root)
+                    })
+                })
+                .map_err(DriverError::Invocation)?;
+            if let Some(reuse) = archive_reuse
+                && let Some(metadata) = metadata
+            {
+                let prepared = reuse
+                    .request
+                    .prepare(
+                        output,
+                        project_root,
+                        &args[additional_options + metadata],
+                        &library_facades,
+                        &captured.texts,
+                        &captured.documentation,
+                    )
+                    .map_err(DriverError::Invocation)?;
+                let reused = prepared.reused;
+                *reuse.prepared = Some(prepared);
+                if reused {
+                    return Ok(None);
+                }
+            }
         }
+        let _capture = crate::spans::captured_source_scope(captured, crate::spans::CapturedSourceNames::Files)
+            .map_err(DriverError::Invocation)?;
         let private = match plan_record_report {
             Some(report)
                 if NATIVE_INCREMENTAL_QUALIFIED
