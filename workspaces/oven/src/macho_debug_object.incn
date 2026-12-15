@@ -1,0 +1,165 @@
+"""Regenerate a private Mach-O object's line section for the platform debug linker."""
+
+from std.io import BytesIO, Endian, _BytesIO
+from pub::incan_platform.error_text import io_result
+from loaf.mach64_layout import little_u32
+from loaf.dwarf_line_program import LineAnchor, LineTable, relocate_line_table
+
+const MACHO_64: int = 4277009103
+const MH_OBJECT: int = 1
+const LC_SEGMENT_64: int = 25
+const HEADER: int = 32
+const SECTION_HEADER: int = 80
+const RELOCATION: int = 8
+
+
+model LineSection:
+    """Locations of the line section and its relocations in a little-endian Mach-O member."""
+
+    segment: int
+    command: int
+    address: int
+    size: int
+    start: int
+    relocations: int
+    count: int
+
+
+pub def authored_debug_object(image: bytes, positions: Dict[str, list[LineAnchor]]) -> Result[Option[bytes], str]:
+    """
+    Return a private copy with authored line data when this object has a selected Incan source.
+
+    1. Find the object's bounded line and relocation ranges.
+    2. Regenerate its rows and append the new section with relocated address operands.
+    3. Redirect the section header that the debug linker will read.
+    """
+    # 1. Other archive members have no Mach-O line section.
+    match line_section(image)?:
+        None => return Ok(None)
+        Some(section) =>
+            # 2. The original object's executable data and general symbols stay byte-for-byte identical.
+            line_data = image[section.start:section.start + section.size]
+            line = relocate_line_table(line_data, positions)?
+            if len(line.addresses) == 0:
+                return Ok(None)
+            changed = append_section(image, section, line)?
+            # 3. dsymutil reads the relocated line program through this private object's section header.
+            return Ok(Some(changed))
+
+
+def line_section(image: bytes) -> Result[Option[LineSection], str]:
+    """Inventory the one native line section without touching other object products."""
+    if len(image) < HEADER or little_u32(image, 0)? != MACHO_64 or little_u32(image, 12)? != MH_OBJECT:
+        return Ok(None)
+    mut start = HEADER
+    stop = start + little_u32(image, 20)?
+    if stop > len(image):
+        return Err("Mach-O object load commands extend beyond the object")
+    for _command in range(little_u32(image, 16)?):
+        kind = little_u32(image, start)?
+        size = little_u32(image, start + 4)?
+        if size < 8 or start + size > stop:
+            return Err("Mach-O object has an invalid load command")
+        if kind == LC_SEGMENT_64 and size >= 72:
+            found = segment_line_section(image, start, size)?
+            if found is not None:
+                return Ok(found)
+        start += size
+    return Ok(None)
+
+
+def segment_line_section(image: bytes, segment: int, size: int) -> Result[Option[LineSection], str]:
+    """Read the line range and its relocation inventory within this segment."""
+    count = little_u32(image, segment + 64)?
+    if 72 + count * SECTION_HEADER > size:
+        return Err("Mach-O segment has an invalid section inventory")
+    for index in range(count):
+        at = segment + 72 + index * SECTION_HEADER
+        if image[at:at + 16] != b"__debug_line\x00\x00\x00\x00":
+            continue
+        if little_u32(image, at + 36)? != 0 or little_u32(image, at + 44)? != 0:
+            return Err("Mach-O line section exceeds the supported object size")
+        section = LineSection(
+            segment=segment, command=at, address=little_u32(image, at + 32)?,
+            size=little_u32(image, at + 40)?, start=little_u32(image, at + 48)?,
+            relocations=little_u32(image, at + 56)?, count=little_u32(image, at + 60)?,
+        )
+        if section.start + section.size > len(image) or section.relocations + section.count * RELOCATION > len(image):
+            return Err("Mach-O line section data extends beyond its object")
+        return Ok(Some(section))
+    return Ok(None)
+
+
+def append_section(image: bytes, section: LineSection, line: LineTable) -> Result[bytes, str]:
+    """Replace the terminal section, preserving alignment and rebasing later file offsets."""
+    stop = section.start + section.size
+    segment_start = little_u32(image, section.segment + 40)?
+    segment_size = little_u32(image, section.segment + 48)?
+    if segment_start + segment_size != stop:
+        return Err("DWARF line data is not the final Mach-O section")
+    growth = 8 * ((max([0, len(line.data) - section.size]) + 7) // 8)
+    data = BytesIO(image[:section.start])
+    _ = io_result(data.seek(0, 2))?
+    _ = io_result(data.write_bytes(line.data))?
+    for _padding in range(section.size + growth - len(line.data)):
+        _ = io_result(data.write_bytes(b"\x00"))?
+    _ = io_result(data.write_bytes(image[stop:]))?
+    for index in range(section.count):
+        at = section.relocations + index * RELOCATION
+        original = little_u32(image, at)?
+        if original not in line.addresses:
+            return Err("Mach-O line relocation does not name a retained address operand")
+        _ = io_result(data.seek(at + growth, 0))?
+        put_word(data, line.addresses[original])?
+    _ = io_result(data.seek(section.command + 40, 0))?
+    length: u64 = len(line.data).wrapping_resize()
+    _ = io_result(data.write(length, Endian.Little))?
+    for field in [32, 48]:
+        _ = io_result(data.seek(section.segment + field, 0))?
+        old_size = little_u32(image, section.segment + field)?
+        new_size: u64 = (old_size + growth).wrapping_resize()
+        _ = io_result(data.write(new_size, Endian.Little))?
+    shift_object_offsets(image, data, stop, growth)?
+    return Ok(data.getvalue())
+
+
+def shift_object_offsets(image: bytes, output: _BytesIO, stop: int, growth: int) -> Result[None, str]:
+    """Adjust the relocation, symbol, and auxiliary table offsets after the affected section."""
+    mut start = HEADER
+    for _command in range(little_u32(image, 16)?):
+        kind = little_u32(image, start)?
+        size = little_u32(image, start + 4)?
+        if kind == LC_SEGMENT_64:
+            count = little_u32(image, start + 64)?
+            for index in range(count):
+                at = start + 72 + index * SECTION_HEADER
+                shift_offset(image, output, at + 56, stop, growth)?
+        elif kind == 2:
+            for field in [8, 16]:
+                shift_offset(image, output, start + field, stop, growth)?
+        elif kind == 11:
+            for field in [32, 40, 48, 56, 64, 72]:
+                shift_offset(image, output, start + field, stop, growth)?
+        elif kind in [38, 41, 46]:
+            shift_offset(image, output, start + 8, stop, growth)?
+        start += size
+    return Ok(None)
+
+
+def shift_offset(image: bytes, output: _BytesIO, at: int, stop: int, growth: int) -> Result[None, str]:
+    """Leave absent and preceding sections alone while extending a physical file offset."""
+    original = little_u32(image, at)?
+    if original >= stop:
+        _ = io_result(output.seek(at, 0))?
+        put_word(output, original + growth)?
+    return Ok(None)
+
+
+def put_word(data: _BytesIO, raw: int) -> Result[None, str]:
+    """Write one bounded Mach-O 32-bit file or relocation offset."""
+    value: Option[u32] = raw.try_resize()
+    match value:
+        None => return Err("Mach-O debug object offset exceeds 32 bits")
+        Some(word) =>
+            _ = io_result(data.write(word, Endian.Little))?
+            return Ok(None)

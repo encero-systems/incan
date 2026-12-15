@@ -23,7 +23,7 @@ from rust::incan_authority::authority import LaunchAuthority
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile, TemporaryDirectory
 from loaf.runtime_source_positions import (
-    library_position_sources, positioned_image_key, runtime_positions, view_positioned_image,
+    bundle_path, library_position_sources, positioned_image_key, runtime_positions, view_positioned_image,
 )
 from std.primitives.locking import LockGuard
 from rust::std::rc import Rc
@@ -731,7 +731,8 @@ pub def place_executable(
     """Place the normal build output or the one payload-specific view this execution can use."""
     rows = runtime_positions(positions)?
     mut destination = output.clone()
-    if execution:
+    selected_view = execution or rows != ""
+    if selected_view:
         member = match fact_member(fact, output.name()):
             Some(file) => file
             None => return Err(f"the selected unit has no executable named {output.name()}")
@@ -739,8 +740,9 @@ pub def place_executable(
             return Err(f"the selected unit member {output.name()} is not executable")
         key = positioned_image_key(member.digest, rows)?
         destination = execution_file(output, fact.identity, key)?
-    view_executable(store, fact, destination, kind, shared, rows)?
-    if execution:
+    debug = output.parent().parent().name() == "debug"
+    view_executable(store, fact, destination, kind, shared, rows, debug)?
+    if selected_view:
         publish_execution_aliases(output, destination, fact, kind, shared)?
     return Ok(destination)
 
@@ -757,8 +759,8 @@ def publish_execution_aliases(output: Path, selected: Path, fact: Fact, kind: st
     authority = catalog_path(output)
     if fact_member(fact, authority.name()) is not None:
         publish_execution_alias(authority, targets.joinpath(authority.name()), false)?
-    bundle = debug_bundle(output)
-    if has_files_under(fact, bundle.name()):
+    bundle = bundle_path(output)
+    if has_files_under(fact, bundle.name()) or bundle_path(selected).is_dir():
         publish_execution_alias(bundle, targets.joinpath(bundle.name()), true)?
     return Ok(None)
 
@@ -777,7 +779,7 @@ def publish_execution_alias(output: Path, target: Path, directory: bool) -> Resu
 
 
 pub def view_executable(
-    store: Path, fact: Fact, output: Path, kind: str, shared: bool = false, positions: str = "",
+    store: Path, fact: Fact, output: Path, kind: str, shared: bool = false, positions: str = "", debug: bool = false,
 ) -> Result[None, str]:
     """
     Make `output`, and the files that belong beside it, clones of the executable fact that the user may run, edit or
@@ -786,10 +788,11 @@ pub def view_executable(
     """
     # Publication may be shared by entry points of one Loaf. The lock protects this view, never its execution.
     placement = write_view_lock(output)?
+    mut authored_debug = false
     for path in executable_outputs(kind, output, shared):
         if path == output and positions != "":
             if let Some(member) = fact_member(fact, output.name()):
-                view_positioned_image(store, member, output, positions)?
+                authored_debug = view_positioned_image(store, member, output, positions, debug)?
             else:
                 return Err(f"the selected unit has no executable named {output.name()}")
         else:
@@ -797,15 +800,11 @@ pub def view_executable(
     authority = catalog_path(output)
     if fact_member(fact, authority.name()) is not None:
         view(store, fact, authority.name(), authority)?
-    bundle = debug_bundle(Path(output.name())).0
-    if has_files_under(fact, bundle):
-        view_directory(store, fact, debug_bundle(output), bundle)?
+    bundle = bundle_path(Path(output.name())).0
+    if not authored_debug and has_files_under(fact, bundle):
+        view_directory(store, fact, bundle_path(output), bundle)?
     return Ok(None)
 
-
-def debug_bundle(binary: Path) -> Path:
-    """The debug information the linker writes beside an executable on macOS."""
-    return Path(f"{binary.0}.dSYM")
 
 
 pub class ProgramLaunch:
