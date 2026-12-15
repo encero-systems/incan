@@ -347,8 +347,8 @@ def native_documentation_provider(documentation: str, default_value: int, joined
         + f"    return local(value){rust_call}\n\n"
         + "pub def identity[T](value: T) -> T:\n    return value\n\n"
         + "pub def second(value: int) -> int:\n"
-        + "    if value < 0:\n        panic_any(\"docstring position probe\")\n"
         + "    local: Callable[(int) -> int] = (amount) => amount + 2\n"
+        + "    if value < 0:\n        panic_any(\"docstring position probe\")\n"
         + "    return local(value)\n"
     )
 
