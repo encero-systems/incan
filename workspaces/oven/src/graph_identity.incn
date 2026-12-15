@@ -58,21 +58,25 @@ class KeyIndex:
 
     pub def add(mut self, record: JsonValue) -> Result[None, str]:
         """Index only signature-bearing declaration keys; repeated logical identities become explicitly ambiguous."""
-        if text(record, "record") != "declaration" or text(record, "stable_key") == "":
+        if text(record, "record") != "declaration":
             return Ok(None)
         key = text(record, "stable_key")
-        self.by_id[text(record, "id")] = key
-        logical = json_text(nested(record, "stable_identity"))?
-        if logical in self.by_identity and self.by_identity[logical] != key:
-            self.by_identity[logical] = ""
-        else:
-            self.by_identity[logical] = key
+        if key != "":
+            self.by_id[text(record, "id")] = key
+            logical = json_text(nested(record, "stable_identity"))?
+            if logical in self.by_identity and self.by_identity[logical] != key:
+                self.by_identity[logical] = ""
+            else:
+                self.by_identity[logical] = key
         if let Some(publication) = record.get("native_publication"):
             path = rust_path(nested(record, "stable_identity"))?
-            if path != "" and text(record, "kind") == "function":
+            if path != "":
                 if path in self.rust_definitions:
                     prior = self.rust_definitions[path]
-                    if prior.stable_key != key or text(prior.publication, "unit") != text(publication, "unit"):
+                    if (
+                        prior.identifier != text(record, "id")
+                        or text(prior.publication, "unit") != text(publication, "unit")
+                    ):
                         self.ambiguous_rust.add(path)
                 else:
                     self.rust_definitions[path] = RustTarget(
@@ -95,12 +99,14 @@ class KeyIndex:
                 key = self.by_identity.get(logical).unwrap_or("")
             if key != "":
                 fields["stable_key"] = JsonValue.string(key)
-            if text(record, "record") == "call" and text(record, "language") == "incan":
+            kind = text(record, "record")
+            if kind in ["call", "reference"] and text(record, "provenance") == "checked":
                 native_path = rust_path(nested(record, "canonical_identity"))?
                 if native_path in self.rust_definitions and native_path not in self.ambiguous_rust:
                     target = self.rust_definitions[native_path]
                     fields["target_id"] = JsonValue.string(target.identifier)
-                    fields["stable_key"] = JsonValue.string(target.stable_key)
+                    if target.stable_key != "":
+                        fields["stable_key"] = JsonValue.string(target.stable_key)
                     fields["native_publication"] = target.publication
         if let Some(bindings) = record.get("bindings"):
             mut items: list[JsonValue] = []
