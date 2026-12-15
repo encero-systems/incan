@@ -91,6 +91,8 @@ pub(crate) struct RustcHandoff {
     /// Ordered documentation spans checked by the frontend and projected in either native worker.
     #[serde(with = "shared_value")]
     pub(crate) native_documentation: Arc<crate::spans::NativeDocumentation>,
+    /// Native archive reuse is selected in the checked process; its receipt publishes with a successful archive.
+    pub(crate) native_library: Option<crate::library_native_reuse::Prepared>,
     /// Fingerprints already settled by lowering. A fresh process authenticates the staged notes instead.
     #[serde(skip)]
     pub(crate) compact_definitions: Option<Vec<incan_mir_plan_native::AdmittedDefinition>>,
@@ -179,19 +181,28 @@ impl RustcHandoff {
             self.macro_reach = Some(reach);
             return Ok(Some(self));
         }
-        if let Some(tests) = self.tests {
+        if let Some(tests) = self.tests.take() {
             std::fs::write(self.output.with_extension("tests.json"), tests)?;
         }
-        if let Some(catalog) = self.capability_catalog {
+        if let Some(catalog) = self.capability_catalog.take() {
             let mut catalog_path = self.output.as_os_str().to_os_string();
             catalog_path.push(incan_semantics_core::authority::AUTHORITY_CATALOG_SUFFIX);
             std::fs::write(PathBuf::from(catalog_path), catalog)?;
         }
-        if let Some(publication) = self.publication {
+        self.publish_library()?;
+        Ok(None)
+    }
+
+    /// Write the authored records after native compilation or selection authenticated the archive.
+    pub(crate) fn publish_library(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(receipt) = self.native_library.take() {
+            receipt.write()?;
+        }
+        if let Some(publication) = self.publication.take() {
             let directory = self.output.parent().ok_or("library output has no directory")?;
             publication.publish(directory).map_err(|error| error.to_string())?;
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Own the transferred publication in this placement's output directory before native compilation begins.
@@ -611,6 +622,7 @@ mod tests {
             captured_sources: None,
             captured_texts: BTreeMap::new(),
             native_documentation: std::sync::Arc::default(),
+            native_library: None,
             compact_definitions: None,
             macro_reach: None,
             admitted_carriers: None,

@@ -527,15 +527,31 @@ impl CheckedUnit<'_> {
 
         // Clove archives a checked binding links are found in the directories Oven compiled them into (RFC 159).
         let mut rustc_args = dependencies.rustc_args;
-        if self.kind == UnitKind::Library && self.mixed_name.is_none() {
-            crate::native_plan_report::library_metadata(
+        let native_library = if self.kind == UnitKind::Library && self.mixed_name.is_none() {
+            let metadata = crate::native_plan_report::library_metadata(
                 &plan,
                 &self.project_root,
                 &self.identity.target,
                 &mut rustc_args,
                 &native_documentation,
             )?;
-        }
+            dependencies
+                .native_library_reuse
+                .zip(metadata)
+                .map(|(reuse, metadata)| {
+                    reuse.prepare(
+                        self.output,
+                        &self.project_root,
+                        &rustc_args[metadata],
+                        &library_facades,
+                        &captured_texts,
+                        &native_documentation,
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
         rustc_args.extend(
             crate::foreign::clove_link_arguments(&plan, &self.cloves).map_err(|error| {
                 self.receipt.deterministic();
@@ -572,6 +588,7 @@ impl CheckedUnit<'_> {
             captured_sources: self.captured_sources,
             captured_texts,
             native_documentation,
+            native_library,
             compact_definitions,
             macro_reach: None,
             admitted_carriers: None,
@@ -626,7 +643,15 @@ impl PreparedUnit {
         hands_off: Option<&dyn Fn() -> bool>,
     ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
         // A worker over its footprint ceiling answers with the handoff and retires; its caller runs rustc fresh.
-        let completed = if hands_off.is_some_and(|hands_off| hands_off()) {
+        let completed = if self
+            .handoff
+            .native_library
+            .as_ref()
+            .is_some_and(|receipt| receipt.reused)
+        {
+            self.handoff.publish_library()?;
+            UnitCompiled::InProcess
+        } else if hands_off.is_some_and(|hands_off| hands_off()) {
             UnitCompiled::HandedOff(self.handoff.hand_off(&self.identity, &mut self.timing)?)
         } else if let Some(deferred) = self.handoff.compile(&self.identity, false)? {
             UnitCompiled::HandedOff(deferred.hand_off(&self.identity, &mut self.timing)?)
