@@ -189,9 +189,13 @@ fn rejected_nominal_name(declarations: &[NominalDeclaration], name: &str) -> Str
 }
 
 /// Admit a model key by its checked carrier and retain the same native slot and symbol as any other model value.
-pub fn hashed_element(declarations: &[NominalDeclaration], ty: &IncanType) -> Result<ListLeaf, String> {
-    if let IncanType::Named(name) = ty
-        && let Ok(PlanType::Model(index, symbol)) = named_model_type(declarations, name)
+pub fn hashed_element(
+    constructors: &ConstructorIndex,
+    declarations: &[NominalDeclaration],
+    ty: &IncanType,
+) -> Result<ListLeaf, String> {
+    if matches!(ty, IncanType::Named(_) | IncanType::Generic { .. })
+        && let Ok(PlanType::Model(index, symbol)) = model_type(constructors, declarations, ty, "")
     {
         let declaration = &declarations[table_position(index)];
         if model_equality(declaration) && has_derive(&declaration.derives, DeriveId::Hash) {
