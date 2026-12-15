@@ -1,0 +1,22 @@
+# behavior: A bounded associated call closes the adopter and method type arguments
+# expect-stdout:
+#   closed static receiver
+
+trait Build:
+    @staticmethod
+    def make[U](value: U) -> Self: ...
+
+model Carrier[T] with Build:
+    pub value: Option[T]
+
+    @staticmethod
+    def make[U](value: U) -> Self:
+        return Carrier(value=None)
+
+def construct[T with Build]() -> T:
+    return T.make[int](42)
+
+def main() -> None:
+    result = construct[Carrier[str]]()
+    assert result.value == None
+    println("closed static receiver")
