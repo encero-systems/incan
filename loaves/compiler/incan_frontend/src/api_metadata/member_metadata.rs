@@ -5,10 +5,9 @@ use super::{
     CheckedMethod, CheckedProperty, CheckedTypeBound, CheckedTypeParam, FieldDecl, FieldExport, HashMap, HashSet,
     ImplementationAssociatedTypeExport, ImplementationTraitBoundExport, ImplementationTraitBoundInfo,
     ImplementationTraitBoundOriginExport, ImplementationTraitBoundOriginInfo, ImplementationTypeParamExport,
-    ImplementationTypeParamInfo, MethodAliasDecl, MethodDecl, ReceiverExport, Span, Spanned, SymbolOrigin,
-    TypeBoundExport, TypeChecker, TypeParamExport, VecDeque, Visibility, anchor, checked_api_ownership,
-    decorators_metadata, function_docstring, param_default_from_checked, params_from_checked, parse_docstring,
-    type_ref_from_resolved,
+    ImplementationTypeParamInfo, MethodAliasDecl, MethodDecl, ParameterDefaults, ReceiverExport, Span, Spanned,
+    SymbolOrigin, TypeBoundExport, TypeChecker, TypeParamExport, VecDeque, Visibility, anchor, checked_api_ownership,
+    decorators_metadata, function_docstring, param_default_from_checked, parse_docstring, type_ref_from_resolved,
 };
 
 /// Project authored, aliased and compiler-generated checked methods into API metadata without losing callable facts.
@@ -19,6 +18,7 @@ pub(super) fn methods(
     checker: &TypeChecker,
     module_path: &[String],
     owner: &str,
+    defaults: ParameterDefaults,
 ) -> Vec<ApiMethod> {
     let mut checked_by_name: HashMap<&str, VecDeque<&CheckedMethod>> = HashMap::new();
     for method in checked_methods {
@@ -45,7 +45,7 @@ pub(super) fn methods(
                 crate::ast::Receiver::Immutable => ReceiverExport::Immutable,
                 crate::ast::Receiver::Mutable => ReceiverExport::Mutable,
             }),
-            params: params_from_checked(&checked.params, &checked.param_defaults),
+            params: defaults.project(&checked.params, &checked.param_defaults),
             return_type: type_ref_from_resolved(&checked.return_type),
             is_async: checked.is_async,
         };
@@ -87,6 +87,7 @@ pub(super) fn methods(
                 module_path,
                 owner,
                 alias.span,
+                defaults,
             ));
         }
     }
@@ -106,6 +107,7 @@ pub(super) fn methods(
             module_path,
             owner,
             identity.declaration_span,
+            defaults,
         ));
     }
     out
@@ -120,9 +122,10 @@ fn method_without_source_body(
     module_path: &[String],
     owner: &str,
     span: Span,
+    defaults: ParameterDefaults,
 ) -> ApiMethod {
     let ownership = checked_api_ownership(checked.ownership.as_ref(), checker);
-    let mut params = params_from_checked(&checked.params, &checked.param_defaults);
+    let mut params = defaults.project(&checked.params, &checked.param_defaults);
     let mut return_type = type_ref_from_resolved(&checked.return_type);
     crate::library_manifest::ownership::mark_types(ownership.as_ref(), &mut params, &mut return_type);
     ApiMethod {
