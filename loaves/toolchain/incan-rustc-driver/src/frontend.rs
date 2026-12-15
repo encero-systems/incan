@@ -217,6 +217,8 @@ pub(crate) struct Dependencies {
     pub(crate) inspection: bool,
     /// Arguments Oven passes to rustc unchanged (`--rustc-arg`): the pinned target's link policy (DD-0008).
     rustc_args: Vec<String>,
+    /// The native reuse candidate and exact input scope Oven authenticated for this library.
+    native_library_reuse: Option<crate::library_native_reuse::Request>,
     /// The authored Rust root resolved with this unit's Incan declarations.
     mixed_rust: Option<crate::adapter::MixedRustSource>,
     /// A development executable may link exact native carriers from this immutable store.
@@ -308,6 +310,7 @@ fn parse_dependencies(
     let mut collect_codegraph = true;
     let mut inspection = false;
     let mut rustc_args = Vec::new();
+    let mut native_library_reuse = None;
     let mut mixed_rust = None;
     let mut shared_native = None;
     let mut installed_native = crate::native_shared::InstalledNative::default();
@@ -335,6 +338,12 @@ fn parse_dependencies(
         let value = remaining.next().ok_or_else(|| format!("missing value for {option}"))?;
         match option.as_str() {
             "--rustc-arg" => rustc_args.push(value.clone()),
+            "--native-library-reuse" if native_library_reuse.is_none() && unit.kind == UnitKind::Library => {
+                native_library_reuse = Some(
+                    serde_json::from_str(value)
+                        .map_err(|error| format!("invalid native library reuse request: {error}"))?,
+                );
+            }
             "--mixed-rust" if mixed_rust.is_none() => {
                 mixed_rust =
                     Some(serde_json::from_str(value).map_err(|error| format!("invalid mixed Rust source: {error}"))?);
@@ -395,6 +404,7 @@ fn parse_dependencies(
         collect_codegraph,
         inspection,
         rustc_args,
+        native_library_reuse,
         mixed_rust,
         shared_native,
         installed_native,

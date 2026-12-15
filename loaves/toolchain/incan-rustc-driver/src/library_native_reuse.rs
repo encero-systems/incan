@@ -1,0 +1,131 @@
+//! Reuse a Bakery-admitted library archive when its normalized native inputs match the checked publication.
+
+use std::collections::BTreeMap;
+use std::fs::{File, hard_link};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::library_exports::LibraryFacade;
+use crate::spans::NativeDocumentation;
+
+/// The optional text companion of a sealed native library.
+pub(crate) const RECEIPT: &str = ".native-library-inputs";
+
+/// Oven's independently authenticated candidate. The selected Fact binds both payload digests.
+#[derive(Deserialize)]
+pub(crate) struct Request {
+    scope: String,
+    receipt: Option<Candidate>,
+}
+
+#[derive(Deserialize)]
+struct Candidate {
+    key: PathBuf,
+    key_digest: String,
+    archive: PathBuf,
+    archive_digest: String,
+}
+
+impl Request {
+    /// Select a compiler-owned native receipt, or materialize the previously authenticated archive in staging.
+    pub(crate) fn prepare(
+        self,
+        output: &Path,
+        root: &Path,
+        compiler_metadata: &str,
+        facades: &[LibraryFacade],
+        sources: &BTreeMap<String, String>,
+        positions: &NativeDocumentation,
+    ) -> Result<Prepared, String> {
+        let directory = output.parent().ok_or("native library archive has no parent")?;
+        let key = self.key(root, compiler_metadata, facades, sources, positions)?;
+        let mut reused = false;
+        if let Some(candidate) = self.receipt {
+            reused = candidate.select(output, &key)?;
+        }
+        Ok(Prepared {
+            path: directory.join(RECEIPT),
+            key,
+            reused,
+        })
+    }
+
+    /// Key normalized source geometry and bytes, the settled native Plan, native facades, and Oven's exact
+    /// compiler/description/artifact selection. The authored documentation and source-record digests stay out.
+    fn key(
+        &self,
+        root: &Path,
+        compiler_metadata: &str,
+        facades: &[LibraryFacade],
+        sources: &BTreeMap<String, String>,
+        positions: &NativeDocumentation,
+    ) -> Result<String, String> {
+        let mut digest = Sha256::new();
+        add(&mut digest, b"incan.native-library-inputs/1");
+        add(&mut digest, self.scope.as_bytes());
+        add(&mut digest, compiler_metadata.as_bytes());
+        add(
+            &mut digest,
+            &postcard::to_stdvec(facades).map_err(|error| error.to_string())?,
+        );
+        for (file, position_map) in positions {
+            let path = Path::new(file)
+                .strip_prefix(root)
+                .map_err(|_| format!("native library source is outside the declaring Loaf: {file}"))?;
+            let text = sources
+                .get(file)
+                .ok_or_else(|| format!("native library source capture is absent: {file}"))?;
+            add(&mut digest, path.as_os_str().as_encoded_bytes());
+            let mut projected = Sha256::new();
+            position_map.write_projected(text, |fragment| projected.update(fragment.as_bytes()))?;
+            add(&mut digest, &projected.finalize());
+        }
+        Ok(hex::encode(digest.finalize()))
+    }
+}
+
+impl Candidate {
+    /// Read the receipt bound by Oven. Authenticate the native bytes before placing a matching archive.
+    fn select(self, output: &Path, key: &str) -> Result<bool, String> {
+        let stored = std::fs::read(&self.key).map_err(|error| error.to_string())?;
+        if hex::encode(Sha256::digest(&stored)) != self.key_digest {
+            return Err("retained native library receipt differs from the Bakery fact".into());
+        }
+        if stored != key.as_bytes() {
+            return Ok(false);
+        }
+        let mut archive = File::open(&self.archive).map_err(|error| error.to_string())?;
+        let mut digest = Sha256::new();
+        io::copy(&mut archive, &mut digest).map_err(|error| error.to_string())?;
+        if hex::encode(digest.finalize()) != self.archive_digest {
+            return Err("retained native library bytes differ from the Bakery fact".into());
+        }
+        hard_link(&self.archive, output).map_err(|error| error.to_string())?;
+        tracing::debug!(target: "incan::invocation", path = %output.display(), "reused native library archive");
+        Ok(true)
+    }
+}
+
+/// A selected native receipt stays private until the archive is available and the Loaf publishes.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Prepared {
+    path: PathBuf,
+    key: String,
+    pub(crate) reused: bool,
+}
+
+impl Prepared {
+    /// Publish the same input receipt for an archive rebuilt or authenticated from a prior unit.
+    pub(crate) fn write(self) -> io::Result<()> {
+        std::fs::write(self.path, self.key)
+    }
+}
+
+/// Bind input boundaries even for fields containing arbitrary byte sequences.
+fn add(digest: &mut Sha256, bytes: &[u8]) {
+    digest.update(bytes.len().to_le_bytes());
+    digest.update(bytes);
+}

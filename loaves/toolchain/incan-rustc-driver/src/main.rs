@@ -60,6 +60,7 @@ mod generic_layouts;
 mod generic_loans;
 mod identity;
 mod library_exports;
+mod library_native_reuse;
 mod model_debug;
 mod model_emit;
 mod native_attributes;
