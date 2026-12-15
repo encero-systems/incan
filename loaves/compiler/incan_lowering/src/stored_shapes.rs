@@ -12,7 +12,7 @@ use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::nominal_symbol;
 use crate::stored_types::{
     StoredDeclaration, StoredNominal, close_stored_slot, collection_spelling, composite_spelling, primitive_selector,
-    result_variants, stored_nominal, stored_type,
+    reference_referent, result_variants, stored_nominal, stored_type,
 };
 
 /// Describe one closed type. The closure is a flat, selector-ordered inventory with no repeated declaration.
@@ -176,7 +176,11 @@ impl Shapes<'_> {
             }
             return Ok(());
         }
-        if let Some(StoredNominal::Fields(newtype, arguments)) = shape_nominal(self.module, self.constructors, ty)
+        let nominal = shape_nominal(self.module, self.constructors, ty);
+        if let Some(referent) = nominal.as_ref().and_then(reference_referent) {
+            return self.reach(referent.as_ref());
+        }
+        if let Some(StoredNominal::Fields(newtype, arguments)) = nominal
             && newtype.canonical.kind == SemanticSourceTargetKind::Newtype
             && let Some(inner) = newtype.field_types.first()
         {
@@ -195,7 +199,11 @@ impl Shapes<'_> {
 
     /// A top-level selector is present only for a model or enum with a persistent closed identity.
     fn nominal_selector(&self, ty: &IncanType) -> Option<String> {
-        match shape_nominal(self.module, self.constructors, ty)? {
+        let nominal = shape_nominal(self.module, self.constructors, ty)?;
+        if reference_referent(&nominal).is_some() {
+            return None;
+        }
+        match nominal {
             StoredNominal::Fields(declaration, _) if declaration.canonical.kind != SemanticSourceTargetKind::Model => {
                 None
             }
@@ -218,6 +226,9 @@ impl Shapes<'_> {
             return Some(composite_spelling(kind, components));
         }
         let nominal = shape_nominal(self.module, self.constructors, ty)?;
+        if reference_referent(&nominal).is_some() {
+            return stored_type(self.module, self.constructors, ty).ok();
+        }
         let (identity, arguments) = match &nominal {
             StoredNominal::Fields(declaration, arguments) => (&declaration.canonical, arguments),
             StoredNominal::Enum(declaration, arguments) => (&declaration.canonical, arguments),
