@@ -373,11 +373,16 @@ def native_documentation_provider(documentation: str, joined: bool, signature_ed
 def check_docstring_failure(app: Path, store: Path, profile: str, trace: Path, line: int) -> Result[None, str]:
     """The executable and Oven's launch both display the current authored line and column."""
     direct = app.joinpath(f"target/incan/{profile}/bin/ordinary")
+    unmanaged: list[str] = []
     managed = ["run", "src/main.incn", "--profile", profile]
-    for program, arguments in [(direct.0, []), (binary(), managed)]:
+    for program, arguments in [(direct.0, unmanaged), (binary(), managed)]:
         mut command = Command.new(program)
         _ = command.args(arguments).current_dir(app.0)
-        _ = command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0).env("DOCSTRING_POSITION_PROBE", "1")
+        if len(arguments) == 0:
+            _ = command.env_clear()
+        else:
+            _ = command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+        _ = command.env("DOCSTRING_POSITION_PROBE", "1")
         outcome = command.output().map_err((error) => str(error))?
         errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
         assert not outcome.status.success(), "the authored-location probe must fail"
