@@ -10,8 +10,8 @@ use incan_lang::interop::{
 
 use super::{
     HEADER_LENGTH, LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts,
-    RUST_ABI_CACHE_VERSION, RustAbiCache, RustAbiCacheError, SHIPPED_INDEX_VERSION, ShippedRustAbiCache,
-    encode_native_facts, encode_rust_abi_cache, pack, section_lengths, unpack,
+    RUST_ABI_CACHE_PRE_DIGEST, RUST_ABI_CACHE_VERSION, RustAbiCache, RustAbiCacheError, SHIPPED_INDEX_VERSION,
+    ShippedRustAbiCache, encode_native_facts, encode_rust_abi_cache, pack, section_lengths, unpack,
 };
 
 /// Alter only the physical dictionary's hash for the selected declaration kind, leaving its cells intact.
@@ -110,6 +110,7 @@ fn a_rust_declaration_names_the_unknown_schema() -> Result<(), String> {
             defining_library: "provider".to_owned(),
             alias: None,
             exporting_library: None,
+            signature_digest: None,
             body_digest: None,
             references: Vec::new(),
             fields: Vec::new(),
@@ -186,6 +187,7 @@ fn a_rust_declaration_names_the_unknown_schema() -> Result<(), String> {
         .get_with_origin(&alias)?
         .ok_or("published Rust alias disappeared")?;
     assert_eq!(lookup.item, exported);
+    declaration.signature_digest = Some(declaration.digest_signature(true, &exported.kind)?);
     assert_eq!(lookup.declaration, Some(declaration));
 
     use crate::library_manifest::{AliasExport, LibraryManifest, LibraryRustAbi, RUST_ABI_SCHEMA_VERSION};
@@ -332,6 +334,7 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
                 defining_library: "demo".into(),
                 exporting_library: None,
                 alias: None,
+                signature_digest: None,
                 body_digest: None,
                 references: Vec::new(),
                 fields: Vec::new(),
@@ -388,6 +391,7 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
         alias: None,
         references: Vec::new(),
         fields: Vec::new(),
+        signature_digest: None,
         body_digest: None,
     };
     let exported = NativeDeclaration {
@@ -411,6 +415,7 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
     signature.path = "std::os::fd::AsFd".into();
     let mut alternate = template.clone();
     alternate.make_mut().path = "rustix::fd::AsFd".into();
+    let signature = definition.digest_signature(true, &shape.kind)?;
     let mut carrier = type_item(carrier_path, None, 0);
     let RustItemKind::Type(info) = &mut carrier.kind else {
         return Err("expected a type fixture".into());
@@ -473,6 +478,13 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
     assert_eq!(library.declaration_identity(path)?, expected_authority);
     assert_eq!(library.declaration_identity(alias)?, expected_authority);
     assert_eq!(library.declaration_identity("demo::Missing")?, None);
+    for spelling in [path, alias] {
+        let declaration = library
+            .get_with_origin(spelling)?
+            .and_then(|lookup| lookup.declaration)
+            .ok_or("missing published Rust declaration")?;
+        assert_eq!(declaration.signature_digest, Some(signature));
+    }
     let spellings = [(path, "std::os::fd::AsFd"), (carrier_path, "rustix::fd::AsFd")];
     for (spelling, expected) in spellings.into_iter().chain(spellings) {
         let item = library.get(spelling)?.ok_or("missing checked type")?;
@@ -539,6 +551,7 @@ fn native_layout_identity_follows_the_definition_row() -> Result<(), RustAbiCach
         alias: None,
         references: Vec::new(),
         fields: Vec::new(),
+        signature_digest: None,
         body_digest: None,
     };
     let exported = NativeDeclaration {
@@ -662,7 +675,7 @@ const ABI_ITEMS_CASES: &[MutRow<BTreeMap<String, RustItemMetadata>, String>] = &
                 RustAbiCache::decode_shipped(legacy),
                 Err(RustAbiCacheError::Unextractable(version)) if version == SHIPPED_INDEX_VERSION - 1
             ));
-            for version in SHIPPED_INDEX_VERSION..RUST_ABI_CACHE_VERSION {
+            for version in SHIPPED_INDEX_VERSION..RUST_ABI_CACHE_PRE_DIGEST {
                 let stale_paths = match RustAbiCache::decode_shipped(predecessor_index(&current, version)?)? {
                     ShippedRustAbiCache::Previous(paths) => paths,
                     ShippedRustAbiCache::Current(_) => {
@@ -671,6 +684,12 @@ const ABI_ITEMS_CASES: &[MutRow<BTreeMap<String, RustItemMetadata>, String>] = &
                 };
                 assert_eq!(stale_paths, items.keys().cloned().collect());
             }
+            let mut compatible = current.clone();
+            compatible[0..4].copy_from_slice(&RUST_ABI_CACHE_PRE_DIGEST.to_le_bytes());
+            assert!(matches!(
+                RustAbiCache::decode_shipped(compatible)?,
+                ShippedRustAbiCache::Current(_)
+            ));
 
             let mut newer = current;
             newer[0..4].copy_from_slice(&(RUST_ABI_CACHE_VERSION + 1).to_le_bytes());
