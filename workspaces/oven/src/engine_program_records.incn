@@ -261,6 +261,7 @@ pub model SealedProgram:
     pub fact: Fact
     pub binary: str
     pub shared: bool
+    pub positions: list[str] = []
 
 
 pub model ProgramOutcome:
