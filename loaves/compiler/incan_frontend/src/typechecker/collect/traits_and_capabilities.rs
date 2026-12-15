@@ -182,7 +182,7 @@ impl TypeChecker {
         }
     }
 
-    /// After all declarations are collected: detect supertrait cycles and fill `supertrait_closure`.
+    /// Detect supertrait cycles and compute closures over the visible declarations and their checked provider edges.
     pub fn finalize_supertrait_graph(&mut self) {
         self.supertrait_closure.clear();
         let edges = self.supertrait_name_adjacency();
@@ -205,7 +205,7 @@ impl TypeChecker {
             return;
         }
         for name in trait_names {
-            let closure = self.expand_supertraits_transitively(&name);
+            let closure = self.expand_semantic_supertraits_transitively(&name);
             self.supertrait_closure.insert(name, closure);
         }
     }
@@ -221,36 +221,6 @@ impl TypeChecker {
             }
         }
         map
-    }
-
-    /// Transitive supertraits of `trait_name`, with type arguments substituted along each edge.
-    pub(super) fn expand_supertraits_transitively(&self, trait_name: &str) -> Vec<(String, Vec<ResolvedType>)> {
-        let mut result: Vec<(String, Vec<ResolvedType>)> = Vec::new();
-        let mut seen = HashSet::new();
-        let mut work: Vec<(String, Vec<ResolvedType>)> = Vec::new();
-        let Some(root) = self.lookup_trait_info(trait_name) else {
-            return result;
-        };
-        work.extend(root.supertraits.clone());
-        while let Some((sup_name, sup_args)) = work.pop() {
-            let key = format!(
-                "{sup_name}<{}>",
-                sup_args.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(",")
-            );
-            if !seen.insert(key) {
-                continue;
-            }
-            result.push((sup_name.clone(), sup_args.clone()));
-            let Some(sup_info) = self.lookup_trait_info(&sup_name) else {
-                continue;
-            };
-            let subst = type_param_subst_map(&sup_info.type_params, &sup_args);
-            for (ss_name, ss_args) in &sup_info.supertraits {
-                let mapped: Vec<ResolvedType> = ss_args.iter().map(|t| substitute_resolved_type(t, &subst)).collect();
-                work.push((ss_name.clone(), mapped));
-            }
-        }
-        result
     }
 
     /// Merge `@requires` fields from transitive supertraits into each trait symbol (RFC 042).

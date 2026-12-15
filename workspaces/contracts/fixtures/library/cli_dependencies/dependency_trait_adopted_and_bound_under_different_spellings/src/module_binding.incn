@@ -11,6 +11,23 @@ def name_of[T with t.Tagging](value: T) -> str:
     return value.tag()
 
 
+def inherited_bound[T with t.Tagging]() -> str:
+    return "inherited"
+
+
+trait LocalTag with t.ItemTag:
+    @staticmethod
+    def label() -> str:
+        return inherited_bound[Self]()
+
+
+model LocalItem with LocalTag:
+    id: int
+
+    def tag(self) -> str:
+        return "local"
+
+
 model Mine with t.Tag:
     id: int
 
@@ -37,3 +54,4 @@ pub def run_module_binding() -> None:
     println(name_of(t.Label(name="dep")))
     println(shout(Mine(id=1)))
     println(name_of(Yours(id=2)))
+    println(LocalItem.label())
