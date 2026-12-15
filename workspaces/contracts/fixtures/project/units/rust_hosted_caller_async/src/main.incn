@@ -1,0 +1,9 @@
+# behavior: A Rust project using only the async caller projection has no blocking item (RFC 097)
+# fresh-project:
+# environment:
+#   INCAN_BAKERY=target/case-bakery
+# cli-commands:
+#   oven test app --profile release -k async_only_caller --fail-on-empty --nocapture
+# expect-stdout-contains:
+#   bin-caller_async-tests::async_only_caller PASSED
+# expect-stderr:

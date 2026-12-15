@@ -1,0 +1,3 @@
+pub async def evaluate(requested: int) -> int:
+    """Return the quantity from the async caller boundary."""
+    return requested + 1
