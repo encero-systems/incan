@@ -1,8 +1,9 @@
 """Verify the caller facet from installed Oven's ordinary Rust build entry point."""
 
-from rust::std::process import Command
+from rust::std::process import Command, Output
 from std.environ import get_or
 from std.fs import Path
+from engine_client_fixtures import traced
 from engine_endpoint import stop_engines
 from files import make_directory, write
 from graph_queries import nested, text
@@ -50,6 +51,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", count()?);
     Ok(())
 }
+"""
+
+const GENERIC_PROVIDER: str = """
+pub def duplicate[T with Clone](value: T) -> T:
+    \"\"\"Clone the caller's value using the checked bound.\"\"\"
+    return value.clone()
+
+
+pub def duplicate_again[T with Clone](value: T) -> T:
+    \"\"\"Supply another naming path to the same defining Loaf.\"\"\"
+    return value.clone()
 """
 
 
@@ -177,6 +189,110 @@ pub def capture(callback: Callable[(int) -> int]) -> int:
     return Ok(None)
 
 
+pub def test_a_rust_caller_reports_the_missing_generic_bound() -> Result[None, str]:
+    """Rust rejects a host type that cannot satisfy the projected Incan Clone bound."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    app, source, store = generic_caller_workspace(root)?
+    write(source, """
+use caller_policy::caller::incan::duplicate;
+
+struct Unclonable;
+
+fn main() {
+    let _ = duplicate(Unclonable);
+}
+""")?
+    refused = bake_result(app, store)?
+    stop_caller_owner(store)?
+    assert not refused.status.success()
+    diagnostic = decoded(refused.stderr)
+    assert "E0277" in diagnostic and "Unclonable: Clone" in diagnostic, diagnostic
+    return Ok(None)
+
+
+pub def test_a_second_generic_caller_item_reuses_the_defining_native_unit() -> Result[None, str]:
+    """
+    1. Compile a native provider once for the Rust host's first generic reference.
+    2. Add a second generic reference and verify the callee unit and archive are reused.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    app, source, store = generic_caller_workspace(root)?
+    outcome = verify_generic_callee_reuse(app, source, store)
+    stop_caller_owner(store)?
+    return outcome
+
+
+def generic_caller_workspace(root: Path) -> Result[tuple[Path, Path, Path], str]:
+    """Create one Rust executable and its one Incan-only provider."""
+    app = root.joinpath("app")
+    policy = root.joinpath("policy")
+    make_directory(app.joinpath("src"))?
+    make_directory(policy.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), '[workspace]\nmembers = ["app", "policy"]\n')?
+    write(app.joinpath("loaf.toml"), """
+[project]
+name = "caller_trial"
+version = "1.0.0"
+
+[[rust.bin]]
+name = "caller_trial"
+path = "src/main.rs"
+""")?
+    write(policy.joinpath("loaf.toml"), POLICY)?
+    write(policy.joinpath("src/lib.incn"), GENERIC_PROVIDER)?
+    return Ok((app, app.joinpath("src/main.rs"), root.joinpath("bakery")))
+
+
+def verify_generic_callee_reuse(app: Path, source: Path, store: Path) -> Result[None, str]:
+    """Compare build counts and exact callee receipts across the host edit."""
+    # 1. Bake and execute the starting host, then record its selected native callee.
+    main = """
+use caller_policy::caller::incan::duplicate;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("{}", duplicate(19_i64)?);
+    Ok(())
+}
+"""
+    write(source, main)?
+    cold_trace = store.parent().joinpath("cold-trace")
+    cold = bake_result(app, store, trace=Some(cold_trace))?
+    before = decoded(cold.stdout)
+    assert cold.status.success(), decoded(cold.stderr)
+    assert len(traced(cold_trace, "unit caller_policy library: compiled (", unique=false)?) == 1
+    run_binary(before, "caller_trial", "19\n")?
+    output = rust_output(app, "release")
+    _loaf, archive, caller = selection(output)?
+
+    # 2. Extend only the Rust source and require the exact same producer.
+    edited = main.replace("incan::duplicate;", "incan::{duplicate, duplicate_again};")
+    write(source, edited.replace("duplicate(19_i64)?", "duplicate_again(duplicate(19_i64)?)?"))?
+    warm_trace = store.parent().joinpath("warm-trace")
+    warm = bake_result(app, store, trace=Some(warm_trace))?
+    after = decoded(warm.stdout)
+    assert warm.status.success(), decoded(warm.stderr)
+    assert len(traced(warm_trace, "unit caller_policy library: reused")?) == 1
+    assert len(traced(warm_trace, "unit caller_policy library: compiled (")?) == 0
+    run_binary(after, "caller_trial", "19\n")?
+    _selected, selected_archive, selected_caller = selection(output)?
+    assert selected_archive == archive
+    assert text(caller.receipt, "callee_unit") == text(selected_caller.receipt, "callee_unit")
+    assert [string_value(item)? for item in required_items(selected_caller.receipt, "items")?] == [
+        "duplicate",
+        "duplicate_again",
+    ]
+    return Ok(None)
+
+
+def stop_caller_owner(store: Path) -> Result[None, str]:
+    """Stop the owner of the temporary Bakery before its workspace is released."""
+    if store.joinpath("CURRENT").is_file():
+        _ = stop_engines(store).map_err((error) => error.detail)?
+    return Ok(None)
+
+
 def provider(signature: str, returned: str) -> str:
     """Write a checked provider with one selected signature and one unchanged public item."""
     declaration = (
@@ -198,16 +314,21 @@ pub def unused() -> int:
 
 def bake(project: Path, store: Path) -> Result[str, str]:
     """Run the actual installed command that admits and builds a Rust-authored project."""
-    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    result = Command.new(binary)
-        .args(["build", ".", "--profile", "release"])
-        .current_dir(project.0)
-        .env("INCAN_BAKERY", store.0)
-        .output()
-        .map_err((error) => str(error))?
+    result = bake_result(project, store)?
     if not result.status.success():
         return Err(decoded(result.stderr))
     return Ok(decoded(result.stdout))
+
+
+def bake_result(project: Path, store: Path, trace: Option[Path] = None) -> Result[Output, str]:
+    """Capture a successful bake or its refusal, with Oven reason output when requested."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut command = Command.new(binary)
+    _ = command.args(["build", ".", "--profile", "release"]).current_dir(project.0).env("INCAN_BAKERY", store.0)
+    if let Some(directory) = trace:
+        make_directory(directory)?
+        _ = command.env("INCAN_ENGINE_TRACE", directory.0)
+    return command.output().map_err((error) => str(error))
 
 
 def caller_plan(project: Path) -> Result[str, str]:
