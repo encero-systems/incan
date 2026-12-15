@@ -349,7 +349,7 @@ impl TypeChecker {
                 is_rusttype: nt.is_rusttype,
                 has_interop: !nt.interop_edges.is_empty(),
                 underlying: underlying.clone(),
-                constraints: newtype_constraints(&nt.underlying.node),
+                constraints: newtype_constraints(&nt.underlying.node, nt.is_constrained_scalar),
                 implicit_coercion_enabled: newtype_allows_implicit_coercion(&nt.decorators),
                 method_rebindings,
                 traits: nt.traits.iter().map(|trait_ref| trait_ref.node.name.clone()).collect(),

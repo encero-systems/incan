@@ -302,7 +302,7 @@ impl TypeChecker {
                     self.check_stored_callable_field(default, &default_ty, &field_ty, &identity, &model.name);
                 if !accepted_callable
                     && !self.types_compatible(&default_ty, &field_ty)
-                    && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default.span)
+                    && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default)
                 {
                     self.errors.push(errors::type_mismatch(
                         &self.diagnostic_type(&field_ty),

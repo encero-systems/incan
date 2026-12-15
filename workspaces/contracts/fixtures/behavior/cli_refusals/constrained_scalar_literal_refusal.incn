@@ -1,0 +1,12 @@
+# behavior: a literal that fails a constrained scalar's bound is refused at the conversion site (#1033)
+# expect-diagnostic: INCAN-T0149
+
+type Positive = int[gt=0]
+
+
+def charge(value: Positive) -> None:
+    println(value.0)
+
+
+def main() -> None:
+    charge(-10)

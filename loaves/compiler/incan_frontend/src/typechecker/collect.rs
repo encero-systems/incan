@@ -102,7 +102,7 @@ pub(in crate::typechecker) type PartialCallableSignature = (
 );
 
 /// Extract constrained-primitive predicates from a newtype underlying annotation.
-fn newtype_constraints(ty: &Type) -> Vec<NewtypePrimitiveConstraint> {
+fn newtype_constraints(ty: &Type, check_known_values: bool) -> Vec<NewtypePrimitiveConstraint> {
     let Type::ConstrainedPrimitive(_, constraints) = ty else {
         return Vec::new();
     };
@@ -112,6 +112,7 @@ fn newtype_constraints(ty: &Type) -> Vec<NewtypePrimitiveConstraint> {
             key: constraint.node.key,
             value: constraint.node.value.value,
             repr: constraint.node.value.repr.clone(),
+            check_known_values,
         })
         .collect()
 }

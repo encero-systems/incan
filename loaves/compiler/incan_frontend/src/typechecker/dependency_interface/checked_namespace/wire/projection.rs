@@ -529,6 +529,10 @@ sum! { NewtypeConstraintKeyExport {
     Gt = 0x12b5d558bcfd,
     Le = 0xa2fbc754b9ee,
     Lt = 0xc28e01d09adf,
+    CheckGe = 0xf3e666378dbc,
+    CheckGt = 0xb6ab66b3bfdc,
+    CheckLe = 0x37f04a14ff77,
+    CheckLt = 0xcd6c30306837,
 } }
 
 model! { NominalTypeOriginExport {
