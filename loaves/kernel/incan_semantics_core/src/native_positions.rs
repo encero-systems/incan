@@ -68,7 +68,7 @@ impl NativePositionMap {
         documentation: impl IntoIterator<Item = Range<usize>>,
         trivia: impl IntoIterator<Item = Range<usize>>,
     ) -> Result<Self, String> {
-        let ranges = projection_ranges(documentation, trivia);
+        let ranges = projection_ranges(source, documentation, trivia);
         let mut elisions = Vec::with_capacity(ranges.len());
         let mut previous = 0;
         let mut authored = SourceCoordinate::START;
@@ -181,15 +181,22 @@ impl NativePositionMap {
     }
 }
 
-/// Merge overlapping lexer and parser ranges. A checked docstring gets a single space to preserve its token
-/// boundary. Lexer trivia needs no replacement, so a comment-only or blank line consumes no native line.
+/// Merge overlapping lexer and parser ranges. Complete documentation and trivia lines disappear altogether.
+/// A documentation range sharing its line with code keeps a space to preserve its token boundary.
 fn projection_ranges(
+    source: &str,
     documentation: impl IntoIterator<Item = Range<usize>>,
     trivia: impl IntoIterator<Item = Range<usize>>,
 ) -> Vec<(Range<usize>, bool)> {
     let mut ranges: Vec<_> = documentation
         .into_iter()
-        .map(|range| (range, true))
+        .map(|range| {
+            let line = complete_documentation_line(source, &range);
+            match line {
+                Some(line) => (line, false),
+                None => (range, true),
+            }
+        })
         .chain(trivia.into_iter().map(|range| (range, false)))
         .filter(|(range, _)| !range.is_empty())
         .collect();
@@ -206,6 +213,27 @@ fn projection_ranges(
         }
     }
     merged
+}
+
+/// Cover the full authored line when the checked string occupies it by itself. A prose edit that changes only the
+/// string's width then leaves the emitted coordinate anchors equal as well as the native bytes.
+fn complete_documentation_line(source: &str, documentation: &Range<usize>) -> Option<Range<usize>> {
+    let before = source.get(..documentation.start)?;
+    let start = before.rfind('\n').map_or(0, |offset| offset + 1);
+    if !before[start..].trim_matches([' ', '\t', '\r']).is_empty() {
+        return None;
+    }
+    let literal = source.get(documentation.clone())?;
+    if literal.ends_with('\n') {
+        return Some(start..documentation.end);
+    }
+    let tail = source.get(documentation.end..)?;
+    let (remainder, has_newline) = tail.split_once('\n').map_or((tail, false), |(line, _)| (line, true));
+    let trailing = remainder.trim_matches([' ', '\t', '\r']);
+    if trailing.is_empty() || trailing.starts_with('#') {
+        return Some(start..documentation.end + remainder.len() + usize::from(has_newline));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -244,15 +272,17 @@ mod tests {
             Ok::<_, String>((NativePositionMap::from_checked_source(&code, [range], [])?, code))
         };
         let (original, one_line) = map("\"\"\"Résumé\"\"\"")?;
+        let (longer, _) = map("\"\"\"Much longer text\"\"\"")?;
+        assert!(original.anchors().eq(longer.anchors()));
         let (edited, three_lines) = map("\"\"\"Résumé\n\n    文𐀀\"\"\"")?;
         assert_eq!(original.project_text(one_line)?, edited.project_text(three_lines)?);
         let point = |line, column| SourceCoordinate { line, column };
-        assert_eq!(original.native(point(5, 5)), point(5, 5));
-        assert_eq!(edited.native(point(7, 5)), point(5, 5));
-        assert_eq!(edited.authored(point(5, 5)), point(7, 5));
+        assert_eq!(original.native(point(5, 5)), point(4, 5));
+        assert_eq!(edited.native(point(7, 5)), point(4, 5));
+        assert_eq!(edited.authored(point(4, 5)), point(7, 5));
         assert_eq!(edited.authored(edited.native(point(4, 10))), point(4, 10));
-        assert_eq!(edited.native(point(3, 1)), point(2, 5));
-        assert_eq!(edited.authored(point(2, 5)), point(2, 5));
+        assert_eq!(edited.native(point(3, 1)), point(2, 1));
+        assert_eq!(edited.authored(point(2, 5)), point(5, 5));
         Ok(())
     }
 }
