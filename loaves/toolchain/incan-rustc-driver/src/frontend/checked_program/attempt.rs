@@ -160,11 +160,10 @@ pub(super) fn checked_attempt(
             .iter()
             .map(|module| {
                 let docs = incan_frontend::api_metadata::native_documentation_spans(&module.ast);
-                let mut ranges: Vec<_> = docs.into_iter().map(|span| span.start..span.end).collect();
-                ranges.sort_unstable_by_key(|range| (range.start, range.end));
-                let positions = incan_semantics_core::native_positions::NativePositionMap::from_documentation(
+                let positions = incan_semantics_core::native_positions::NativePositionMap::from_checked_source(
                     &module.source,
-                    ranges,
+                    docs.into_iter().map(|span| span.start..span.end),
+                    module.native_trivia.iter().map(|span| span.start..span.end),
                 )
                 .map_err(|error| format!("{}: {error}", module.file_path.display()))?;
                 Ok::<_, String>((module.file_path.to_string_lossy().into_owned(), positions))

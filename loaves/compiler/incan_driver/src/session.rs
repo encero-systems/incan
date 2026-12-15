@@ -817,8 +817,32 @@ impl CompilationSession {
         source: &str,
         materialize_models: bool,
     ) -> Result<Program, Vec<diagnostics::CompileError>> {
+        self.parse_source_with_trivia(file_path, source, materialize_models, None)
+    }
+
+    /// Parse and desugar the authored source, optionally retaining lexer trivia for native source projection.
+    pub(crate) fn parse_source_with_trivia(
+        &self,
+        file_path: &Path,
+        source: &str,
+        materialize_models: bool,
+        trivia: Option<&mut Vec<Span>>,
+    ) -> Result<Program, Vec<diagnostics::CompileError>> {
         let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::parse_desugar_source", input = %file_path.display()).entered();
-        let mut ast = self.parse_source_for_collection(file_path, source)?;
+        let mut ast = if let Some(trivia) = trivia {
+            let (tokens, lex_errors) = lexer::lex_with_trivia(source, trivia);
+            parser::parse_with_source_and_trivia(
+                &tokens,
+                Some(file_path.to_string_lossy().as_ref()),
+                Some(&self.library_imported_vocab),
+                Some(&self.library_imported_dsl_surfaces),
+                source,
+                lex_errors,
+                trivia,
+            )?
+        } else {
+            self.parse_source_for_collection(file_path, source)?
+        };
         if self.unit.vocabulary {
             crate::vocabulary::validate_source(&ast, &self.unit, file_path)?;
         }

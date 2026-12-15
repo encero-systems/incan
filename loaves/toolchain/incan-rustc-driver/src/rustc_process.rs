@@ -653,9 +653,10 @@ mod tests {
         let packet = root.path().join("request.rustc-handoff");
 
         let mut scalar = handoff(root.path(), None);
-        let positions = incan_semantics_core::native_positions::NativePositionMap::from_documentation(
+        let positions = incan_semantics_core::native_positions::NativePositionMap::from_checked_source(
             "\"file docs\"\ndef main() -> None:\n    pass\n",
-            vec![0..11],
+            [0..11],
+            [],
         )?;
         scalar.native_documentation = std::sync::Arc::new(BTreeMap::from([("handoff.incn".into(), positions)]));
         write(&scalar, &packet)?;
