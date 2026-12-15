@@ -1,0 +1,49 @@
+"""Prepare the current Loaf position maps for a native program launch."""
+
+from rust::incan_loaf_names import artifact_stem, native_crate_name
+from std.fs import Path
+from std.tempfile import NamedTemporaryFile
+from pub::internal_models.library_fact_archive import published_runtime_positions
+from pub::incan_platform.error_text import io_result
+from codegen import SOURCE_PREFIX
+from files import write
+from toolchain import Toolchain
+from unit import UnitDescription
+from unit_publication import verified_payload
+
+
+pub def library_position_sources(unit: Borrowed[UnitDescription], toolchain: Borrowed[Toolchain]) -> list[str]:
+    """Carry the selected manifest paths with the launch descriptor without reading any position records."""
+    if not toolchain.supports_native_library_reuse:
+        return []
+    mut entries: set[str] = set()
+    for loaf in unit.loaves:
+        manifest = Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.incnlib")
+        entries.add(f"{native_crate_name(loaf.name)}\t{manifest.0}")
+    return sorted([entry for entry in entries])
+
+
+pub def runtime_position_file(sources: list[str]) -> Result[Option[NamedTemporaryFile], str]:
+    """
+    Prepare positions only for a launch, using the exact publications its native selection recorded.
+
+    1. Authenticate each selected manifest and load only its position rows.
+    2. Keep the rendered rows alive through execution for the panic hook to open on demand.
+    """
+    # 1. Select the current source geometry independently of the executable bytes.
+    mut maps: list[str] = []
+    for source in sources:
+        binding = source.split("\t")
+        if len(binding) != 2:
+            return Err("malformed runtime position source binding")
+        manifest = Path(binding[1])
+        admitted = verified_payload(manifest)?
+        rows = published_runtime_positions(manifest.0, admitted.payload, f"{SOURCE_PREFIX}/loaves/{binding[0]}")?
+        if rows != "":
+            maps.append(rows)
+    # 2. A launch without elided source needs no transport.
+    if len(maps) == 0:
+        return Ok(None)
+    file = io_result(NamedTemporaryFile.try_new_with(".incan-positions-", "", None))?
+    write(file.path(), "".join(maps))?
+    return Ok(Some(file))

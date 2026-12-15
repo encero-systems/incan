@@ -34,7 +34,7 @@ from pub::internal_models.records import encode_record_key
 from std.json import JsonValue, parse
 from std.primitives.text import copy_frozen_bytes
 from driver_command import driver_command
-from codegen import compiled_arguments
+from codegen import SOURCE_PREFIX, compiled_arguments
 from rust_caller_demand import CallerActivation
 from c_interop import archive_arguments
 from mixed_rust_inputs import mixed_rust_arguments, verify_mixed_rust
@@ -179,6 +179,9 @@ pub def compile_prepared_unit_completion(
     output.parent().mkdir(true, true).map_err((error) => f"{output.parent().0}: {error.message()}")?
     # 2. Native flags match the profile and the caller's explicit linkage request; published closures are anchored.
     executable = unit.kind in ["program", "test"]
+    source_prefix = match toolchain.supports_native_library_reuse and unit.kind == "library":
+        true => f"{SOURCE_PREFIX}/loaves/{compiled}"
+        false => SOURCE_PREFIX
     mut native = captured_source_arguments(toolchain) + compiled_arguments(
         unit.profile,
         key.codegen,
@@ -186,6 +189,7 @@ pub def compile_prepared_unit_completion(
         executable,
         dependency_source_roots(unit),
         toolchain.sysroot,
+        source_prefix,
     )? + anchor_arguments(toolchain.closure_anchors)? + shared_arguments(
         unit,
         toolchain,
