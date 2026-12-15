@@ -204,7 +204,7 @@ def add_codegen_option(mut command: BorrowedMut[Command], option: str, unit_driv
         command.args(["-C", option])
 
 
-def links_executable(arguments: list[str]) -> bool:
+pub def links_executable(arguments: list[str]) -> bool:
     """Whether rustc links a binary or shared library rather than discovering or analyzing its inputs."""
     if "--rust-codegraph" in arguments:
         return false
