@@ -419,6 +419,7 @@ mod tests {
         Ok(())
     }
 
+    /// Index each row independently and give repeated rows of one kind the same external model.
     #[test]
     fn every_indexed_graph_record_is_an_independent_crumb_row() -> Result<(), Box<dyn std::error::Error>> {
         let records = vec![
@@ -440,14 +441,33 @@ mod tests {
                 provenance: CodegraphProvenance::Source,
                 degraded: false,
             }),
+            CodegraphRecord::File(CodegraphFileRecord {
+                id: "file:src/helper.incn".into(),
+                language: CodegraphLanguage::Incan,
+                path: "src/helper.incn".into(),
+                size_bytes: 24,
+                provenance: CodegraphProvenance::Source,
+                degraded: false,
+            }),
         ];
         let encoded = encode_graph(&records, Path::new("."))?;
         let graph = GraphArtifact::decode(&encoded)?;
+        let mut file_models = Vec::new();
         for entry in &graph.index.entries {
             let offset = usize::try_from(entry.offset)?;
             let length = usize::try_from(entry.length)?;
-            assert_eq!(&graph.payload[offset..offset + length][..4], b"CRMB");
+            let row = &graph.payload[offset..offset + length];
+            assert_eq!(&row[..4], b"CRMB");
+            let codec = graph.codecs.get(&entry.kind).ok_or("missing graph row model")?;
+            let model = codec.model_reference(row)?;
+            if entry.kind == "file" {
+                file_models.push(model);
+            }
         }
+        let [first, second] = file_models.as_slice() else {
+            return Err("expected two indexed file rows".into());
+        };
+        assert_eq!(first, second, "both file rows must reference the same model");
         let mut expected = records
             .iter()
             .map(serde_json::to_value)
