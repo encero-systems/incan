@@ -880,7 +880,9 @@ project/units/bakery_shared_dependency_compiles_once
 project/units/minimal_program
 project/units/programs_share_one_compiled_project_library
 project/units/rust_hosted_caller
+project/units/rust_hosted_caller_async
 project/units/rust_hosted_caller_boundary
+project/units/rust_hosted_caller_default_arity
 project/units/rust_hosted_caller_discovery
 project/units/rust_hosted_caller_harness
 project/units/rust_hosted_caller_ineligible
