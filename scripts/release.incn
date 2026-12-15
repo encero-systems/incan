@@ -28,7 +28,6 @@ from release_source import (
     build_environment,
     exact_seed_bridge_source,
     finish_source_closure,
-    generated_source_targets,
     native_context,
     prepare_candidate_home,
     prepare_source_closure,
@@ -49,13 +48,11 @@ from release_support import (
     ReleaseOptions,
     ReleaseTrace,
     Step,
-    append_bytes,
     append_timing,
     installed_builder_bakery,
     check_baseline,
     counts_json,
     parse_release_options,
-    reclaim_paths,
     record_tree_sample,
     seed_toolchain_directory,
     require_candidate_census,
@@ -80,6 +77,7 @@ from release_helpers import (
     host_target,
     install_program,
     read_json,
+    reclaim_release_scratch,
     record_release_tree_bytes,
     release_tree_bytes_json,
     write_difference,
@@ -100,10 +98,11 @@ from build_toolchain_pin import PIN_FILE, read_pin
 from release_pin import adopt_pinned_bundle, pinned_seed_source, require_pinned_source
 from release_receipts import REFERENCE_ORIGIN, phase, refused, write_receipt
 from release_signer import adopt_signed_bundle, stamp_release_signer
-from release_verification import remove_passing_work_trees, verified_installation
+from release_verification import packed_build_scratch, remove_passing_work_trees, verified_installation
 from release_verifier_teardown import finish_installed_verifier
 from relink_driver import DriverBuild, Relink, release_relink
 from verify_fixed_point import prove_fixed_point
+from verification_options import RECLAIM_VERIFICATION_WORK
 
 
 def main() -> None:
@@ -167,6 +166,7 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
     # 6. The installed verifier prepares and runs its tests with the selected Bakery. A packing invocation leaves it out.
     mut installation: Option[PreparedInstallation] = None
     mut installed_directory: Option[Path] = None
+    mut verifier_bakery: Option[str] = None
     if not run.options.stamp_signer:
         prepared = match prepare_installation(run, candidate):
             Ok(installation) => installation
@@ -176,15 +176,12 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
                     return finish_installed_verifier[Path](oven.0, Err(message))
                 return Err(message)
         installed_directory = Some(verification_toolchain(prepared.home)?)
+        verifier_bakery = Some(prepared.environment["INCAN_BUILDER_BAKERY"])
         installation = Some(prepared)
     evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, installed_directory)?
-    if not run.options.prove_fixed_point and not adopted:
-        reclaim(run, "build-lane", [run.paths.lane])?
-    reclaim(run, "reference-scratch", [
-        run.paths.output.joinpath("reference-contracts-scratch"), seed_conductor_bakery(run),
-    ])?
-    if not run.options.prove_fixed_point and not adopted:
-        reclaim(run, "source-targets", generated_source_targets(run))?
+    disposable = packed_build_scratch(run.paths, run.options, verifier_bakery)
+    if len(disposable) > 0:
+        reclaim(run, "packed-build-scratch", disposable)?
     mut counts: Option[Counts] = None
     mut verification_receipt = JsonValue.null()
     if let Some(prepared) = installation:
@@ -211,13 +208,7 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
         reclaim(
             run,
             "fixed-point-work",
-            [
-                run.paths.lane,
-                run.paths.home,
-                run.paths.source,
-                run.paths.output.joinpath(SEED_BRIDGE_SOURCE),
-                run.paths.output.joinpath(SEED_TOOL_SOURCE),
-            ],
+            [run.paths.lane, run.paths.home, run.paths.source],
         )?
     else:
         reclaim(run, "qualified-build-inputs", [run.paths.home, run.paths.source])?
@@ -269,6 +260,12 @@ def produce_candidate(
                 Ok(ready) => ready
                 Err(message) => return finish_build_home[tuple[Candidate, Path]](run, launcher, Err(message))
             built = finish_build_home(run, launcher, build_candidate(run, tools, supply, transition))?
+            reclaim(run, "seed-conductor-bakery", [seed_conductor_bakery(run)])?
+            if not run.options.keep_trees:
+                # The bundle and fixed-point context use the qualified tree and the tools published to the lane.
+                reclaim(run, "seed-source-projections", [
+                    run.paths.output.joinpath(SEED_TOOL_SOURCE), run.paths.output.joinpath(SEED_BRIDGE_SOURCE),
+                ])?
             return Ok((built, reference_log))
 
 
@@ -746,6 +743,9 @@ def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[Prepar
         run.options.timeout_seconds,
     )?
     environment["INCAN_RELEASE_ARCHIVE"] = run.paths.bundle.joinpath("toolchain.tar.zst").0
+    environment[str(RECLAIM_VERIFICATION_WORK)] = match run.options.keep_trees:
+        true => "0"
+        false => "1"
     environment["INCAN_BUILDER_HOME"] = run.paths.home.0
     # The installed tests reuse the release units from the bakery the builds above compiled into, while the
     # installation carries the native generations those units link.
@@ -868,10 +868,7 @@ def relocate_rust(run: ReleaseRun) -> Result[RelocatedRust, str]:
 
 def reclaim(run: ReleaseRun, label: str, paths: list[Path]) -> Result[None, str]:
     """Reclaim one completed phase's exact scratch roots and retain the measured byte reduction."""
-    reclaimed = reclaim_paths(paths)?
-    append_bytes(run.paths.output.joinpath("timings.tsv"), f"reclaimed/{label}", reclaimed)?
-    _ = record_tree_sample(run.paths.output, run.paths.output.joinpath("tree-samples.tsv"), f"after-{label}")?
-    return Ok(None)
+    return reclaim_release_scratch(run.paths.output, label, paths)
 
 
 def complete_receipt(
