@@ -5,6 +5,8 @@ from std.json import JsonValue
 from rust::std::io import Write, stderr, stdout
 from rust::std::process import ExitStatus
 from rust::std::string import String as RustString
+from apple_sdk import accept_sdk_link_diagnostic, worker_sdk_link_diagnostic
+from compiler_worker import show_compiler_warnings
 from files import json_text, read_json
 from json_fields import field, required_flag, required_text
 from publication import publish
@@ -13,6 +15,7 @@ from rust_unit_receipts import receipt_document, receipt_units
 
 
 const REPLY_SCHEMA: str = "incan.rust-unit-reply/1"
+const SDK_LINK_DIAGNOSTIC: str = "sdk_link_diagnostic"
 
 
 pub model RustWorkerReply:
@@ -34,6 +37,9 @@ pub def publish_worker_reply(path: Path, key: str, completion: Result[RustWorker
         "output": JsonValue.string(reply.output),
         "errors": JsonValue.string(reply.errors),
     }
+    sdk_diagnostic = worker_sdk_link_diagnostic()
+    if sdk_diagnostic != "":
+        fields[SDK_LINK_DIAGNOSTIC] = JsonValue.string(sdk_diagnostic)
     match reply.outcome:
         Ok(unit) =>
             fields["receipt"] = receipt_document({key: unit}, true)
@@ -67,6 +73,9 @@ def read_worker_reply(path: Path, key: str) -> Result[RustWorkerReply, str]:
     output = required_text(reply, "output")?
     errors = required_text(reply, "errors")?
     outcome = worker_outcome(reply, path, key)?
+    if reply.contains_key(SDK_LINK_DIAGNOSTIC):
+        diagnostic = accept_sdk_link_diagnostic(required_text(reply, SDK_LINK_DIAGNOSTIC)?)
+        show_compiler_warnings(diagnostic.encode(), "")?
     return Ok(RustWorkerReply(outcome=outcome, output=output, errors=errors))
 
 

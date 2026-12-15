@@ -1,0 +1,87 @@
+"""The Apple SDK discovery diagnostic belongs to the build that needs to link."""
+
+from rust::std::env::consts import OS
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.testing import fixture
+from files import make_directory, write
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+
+
+pub def test_a_failed_apple_sdk_probe_is_reported_once_for_a_link() -> Result[None, str]:
+    """
+    1. Check an Incan program with an unavailable developer directory.
+    2. Require the exact discovery command, terminal and stderr once when building the program and a Rust binary.
+    3. Require the same diagnostic once when two scheduled Rust units need that SDK.
+    """
+    if OS != "macos":
+        return Ok(None)
+    scratch = scratch_directory()?
+    root = scratch.path()
+    program = root.joinpath("hello.incn")
+    write(program, "def main() -> None:\n    println(\"hello\")\n")?
+    # 1. Source checking never reports a failed SDK probe.
+    checked, check_errors = without_developer_directory(root, ["check", program.0])?
+    assert checked, check_errors
+    assert "could not select the macOS SDK" not in check_errors, check_errors
+    # 2. Both executable build routes show the probe that failed before the linker ran.
+    project = root.joinpath("rust")
+    make_directory(project.joinpath("src"))?
+    write(project.joinpath("src/main.rs"), "fn main() {}\n")?
+    mut manifest = "[project]\nname = 'sdk_probe'\nversion = '0.1.0'\n[rust]\n"
+    manifest += "[[rust.bin]]\nname = 'sdk_probe'\npath = 'src/main.rs'\n"
+    write(project.joinpath("loaf.toml"), manifest)?
+    for path in [program.0, project.0]:
+        _built, errors = without_developer_directory(root, ["build", path, "--profile", "release"])?
+        assert_sdk_diagnostic(errors)
+    # 3. Independent macro libraries reach their links in separate workers.
+    add_macro_dependencies(project, manifest)?
+    _worker_built, worker_errors = without_developer_directory(root, ["build", project.0, "--profile", "release"])?
+    assert "sdk_macro_first@0.1.0" in worker_errors and "sdk_macro_second@0.1.0" in worker_errors, worker_errors
+    assert_sdk_diagnostic(worker_errors)
+    return Ok(None)
+
+
+def assert_sdk_diagnostic(errors: str) -> None:
+    """Find one probe heading followed by the child's exit and original diagnostic."""
+    heading = "could not select the macOS SDK: /usr/bin/xcrun --sdk macosx --show-sdk-path exited "
+    parts = errors.split(heading)
+    assert len(parts) == 2, errors
+    assert parts[1].startswith("1\nxcrun: error: missing DEVELOPER_DIR path:"), parts[1]
+
+
+def add_macro_dependencies(project: Path, manifest: str) -> Result[None, str]:
+    """Give the Rust binary two independent Rust macro libraries to link in dependency workers."""
+    mut dependencies = "\n[dependencies]\n"
+    for name in ["sdk_macro_first", "sdk_macro_second"]:
+        provider = project.joinpath(name)
+        make_directory(provider.joinpath("src"))?
+        provider_manifest = f"[project]\nname = '{name}'\nversion = '0.1.0'\n[rust]\ntype = 'proc-macro'\n"
+        write(provider.joinpath("loaf.toml"), provider_manifest)?
+        write(
+            provider.joinpath("src/lib.rs"),
+            "extern crate proc_macro;\nuse proc_macro::TokenStream;\n"
+            + "#[proc_macro]\npub fn echo(input: TokenStream) -> TokenStream { input }\n",
+        )?
+        dependencies += f"{name} = {{ path = '{name}' }}\n"
+    return write(project.joinpath("loaf.toml"), manifest + dependencies)
+
+
+def without_developer_directory(root: Path, arguments: list[str]) -> Result[tuple[bool, str], str]:
+    """Set an absent developer directory only in the public command's environment."""
+    oven = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = Command.new(oven).args(arguments).current_dir(root.0)
+        .env("TMPDIR", root.0).env("DEVELOPER_DIR", root.joinpath("missing-developer").0)
+        .env_remove("INCAN_RUST_SCHEDULER")
+        .env_remove("SDKROOT").output().map_err((error) => str(error))?
+    return Ok((result.status.success(), from_utf8(result.stderr).map_err((error) => str(error))?))
+
+
+@fixture(autouse=true)
+def retire_build_residents() -> None:
+    """Retire the test's build residents before removing their scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()
