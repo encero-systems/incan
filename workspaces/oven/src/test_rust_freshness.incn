@@ -114,6 +114,43 @@ def portable_rust_outputs(root: Path, sample: int, toolchain: Toolchain) -> Resu
     return Ok((directory, Key(digest=fingerprint([source.0])?, parts=[]), [archive, graph, dependencies]))
 
 
+pub def test_native_rust_compilation_preserves_graph_and_abi_bytes() -> Result[None, str]:
+    """
+    1. Observe the same checked Rust library through inspection and native compilation in each profile.
+    2. Compare the published graph and ABI bytes from both routes.
+    """
+    scratch = scratch_directory()?
+    directory = scratch.path()
+    source = directory.joinpath("lib.rs")
+    write(source, "pub fn doubled(value: usize) -> usize { value * 2 }\n")?
+    toolchain = load_toolchain()?
+
+    # 1. Only the continuation after analysis differs between the two invocations.
+    for profile in ["debug", "release"]:
+        inspected = directory.joinpath(f"inspected-{profile}.incngraph")
+        compiled = directory.joinpath(f"compiled-{profile}.incngraph")
+        arguments = [
+            directory.0, "--sysroot", toolchain.sysroot, "--crate-name", "observer_identity",
+            "--crate-type=rlib", "--edition=2024", "--out-dir", directory.0,
+            "--emit=link", source.0,
+        ] + rust_arguments(profile)
+        invoke_rustc(
+            toolchain.driver, ["--rust-codegraph", inspected.0] + arguments, {}, false,
+            "observer_identity", Some(toolchain),
+        )?
+        invoke_rustc(
+            toolchain.driver, ["--rust-compile-codegraph", compiled.0] + arguments, {}, false,
+            "observer_identity", Some(toolchain),
+        )?
+
+        # 2. The release of observer memory must preserve both public artifacts.
+        for suffix in ["", ".rustabi"]:
+            expected = read_bytes(Path(inspected.0 + suffix))?
+            actual = read_bytes(Path(compiled.0 + suffix))?
+            assert len(expected) > 0 and expected == actual, f"observer bytes differ in {profile}: {suffix}"
+    return Ok(None)
+
+
 pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_it_links() -> Result[None, str]:
     """
     A Rust unit is keyed by the sources it reads, effective invocation facts, compiler and linked producer identities.

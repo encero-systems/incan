@@ -518,13 +518,15 @@ impl rustc_driver::Callbacks for Observer {
         rustc_driver::Compilation::Continue
     }
 
-    /// Extract only after name resolution and type checking succeeded; method targets come from typeck results.
+    /// Stage the checked facts, then release the observer's freed heap before native code generation reuses rustc's
+    /// analysis.
     fn after_analysis(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
         let Some(output) = self.output.as_deref() else {
             return rustc_driver::Compilation::Continue;
         };
         self.observation = Some(self.observe(tcx, output));
         if self.codegen && self.observation.as_ref().is_some_and(Result::is_ok) {
+            incan_platform_clock::release_free_heap();
             rustc_driver::Compilation::Continue
         } else {
             rustc_driver::Compilation::Stop

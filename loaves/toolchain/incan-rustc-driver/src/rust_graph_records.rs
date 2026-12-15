@@ -113,12 +113,13 @@ fn declaration(tcx: TyCtxt<'_>, def: DefId) -> DefId {
 /// Export-local linkage derived from the durable identity, never from rustc's local definition index.
 pub fn id(tcx: TyCtxt<'_>, def: DefId) -> String {
     let stable = identity(tcx, def);
-    let text = format!("{:?}", stable);
-    format!(
-        "rust:{}:{}",
-        path(tcx, def),
-        hex::encode(Sha256::digest(text.as_bytes()))
-    )
+    id_with_identity(&path(tcx, def), &stable)
+}
+
+/// Hash the same stable identity already owned by a row, together with the target's logical path.
+pub(crate) fn id_with_identity(path: &str, stable: &CodegraphStableDeclarationId) -> String {
+    let text = format!("{stable:?}");
+    format!("rust:{path}:{}", hex::encode(Sha256::digest(text.as_bytes())))
 }
 
 /// Map rustc categories into language-independent declaration kinds.

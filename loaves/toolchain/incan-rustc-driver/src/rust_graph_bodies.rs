@@ -2,6 +2,7 @@
 
 use incan_codegraph::{
     CodegraphCallRecord, CodegraphLanguage, CodegraphProvenance, CodegraphRecord, CodegraphReferenceRecord,
+    CodegraphStableDeclarationId,
 };
 use rustc_hir::{
     self as hir,
@@ -10,7 +11,7 @@ use rustc_hir::{
 };
 use rustc_middle::ty::{self, TyCtxt, TypeckResults};
 
-use crate::rust_graph_records::{id, identity, module_id, owner_id, path, span};
+use crate::rust_graph_records::{id, id_with_identity, identity, module_id, owner_id, path, span};
 
 /// Visit HIR item owners and each checked body once. Synthetic opaque lifetimes are definitions but have no HIR
 /// node, so only `definitions()` from the crate's HIR items may enter the signature visitor.
@@ -19,7 +20,11 @@ pub fn references(tcx: TyCtxt<'_>, records: &mut Vec<CodegraphRecord>) {
         if crate::adapter::mixed_incan_definition(tcx, owner) {
             continue;
         }
-        let mut visitor = Signature { tcx, owner, records };
+        let mut visitor = Signature {
+            tcx,
+            site: Site::new(owner),
+            records,
+        };
         match tcx.hir_node_by_def_id(owner) {
             hir::Node::Item(item) => visitor.visit_item(item),
             hir::Node::TraitItem(item) => visitor.visit_trait_item(item),
@@ -34,7 +39,7 @@ pub fn references(tcx: TyCtxt<'_>, records: &mut Vec<CodegraphRecord>) {
         let body = tcx.hir_body_owned_by(owner);
         let mut visitor = Body {
             tcx,
-            owner,
+            site: Site::new(owner),
             typeck: tcx.typeck(owner),
             records,
         };
@@ -42,10 +47,62 @@ pub fn references(tcx: TyCtxt<'_>, records: &mut Vec<CodegraphRecord>) {
     }
 }
 
+/// Reuse one owner's graph identities for its emitted rows, giving each serialized row its own fields.
+struct Site {
+    owner: LocalDefId,
+    identities: Option<SiteIdentities>,
+}
+
+/// Owner identities are local to the visitor and disappear when its HIR owner has been visited.
+struct SiteIdentities {
+    node: String,
+    module: String,
+    declaration: String,
+}
+
+impl Site {
+    /// Delay projection until this owner contributes its first graph row.
+    fn new(owner: LocalDefId) -> Self {
+        Self {
+            owner,
+            identities: None,
+        }
+    }
+
+    /// Borrow the already resolved source-site identities from subsequent rows in this owner.
+    fn identities(&mut self, tcx: TyCtxt<'_>) -> &SiteIdentities {
+        self.identities.get_or_insert_with(|| {
+            let def = self.owner.to_def_id();
+            SiteIdentities {
+                node: id(tcx, def),
+                module: module_id(tcx, def),
+                declaration: owner_id(tcx, def),
+            }
+        })
+    }
+}
+
+/// A target's path and stable identity serve both the row's payload and its export-local link.
+struct Target {
+    path: String,
+    id: String,
+    stable: CodegraphStableDeclarationId,
+}
+
+impl Target {
+    /// Compute the target projection once before transferring its owned strings into the record.
+    fn new(tcx: TyCtxt<'_>, def: DefId) -> Self {
+        let path = path(tcx, def);
+        let stable = identity(tcx, def);
+        let id = id_with_identity(&path, &stable);
+        Self { path, id, stable }
+    }
+}
+
 /// Item signatures and type declarations carry HIR resolution without body-local type tables.
 struct Signature<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
-    owner: LocalDefId,
+    site: Site,
     records: &'a mut Vec<CodegraphRecord>,
 }
 
@@ -53,21 +110,19 @@ impl<'tcx> Visitor<'tcx> for Signature<'_, 'tcx> {
     /// Record type and trait paths in signatures; nested bodies are visited separately with their type tables.
     fn visit_path(&mut self, node: &hir::Path<'tcx>, hir_id: hir::HirId) {
         if let Some(target) = node.res.opt_def_id() {
+            let target = Target::new(self.tcx, target);
+            let site = self.site.identities(self.tcx);
             self.records.push(CodegraphRecord::Reference(CodegraphReferenceRecord {
-                id: format!(
-                    "signature-reference:{}:{}",
-                    id(self.tcx, self.owner.to_def_id()),
-                    hir_id.local_id.as_u32()
-                ),
+                id: format!("signature-reference:{}:{}", site.node, hir_id.local_id.as_u32()),
                 language: CodegraphLanguage::Rust,
-                module_id: module_id(self.tcx, self.owner.to_def_id()),
-                owner_id: Some(owner_id(self.tcx, self.owner.to_def_id())),
-                name: path(self.tcx, target),
+                module_id: site.module.clone(),
+                owner_id: Some(site.declaration.clone()),
+                name: target.path,
                 kind: "type".to_owned(),
-                target_id: Some(id(self.tcx, target)),
+                target_id: Some(target.id),
                 canonical_identity: None,
                 canonical_owner: None,
-                stable_identity: Some(identity(self.tcx, target)),
+                stable_identity: Some(target.stable),
                 span: span(self.tcx, node.span),
                 provenance: CodegraphProvenance::RustInspection,
                 degraded: false,
@@ -80,7 +135,7 @@ impl<'tcx> Visitor<'tcx> for Signature<'_, 'tcx> {
 /// One body shares its owner's type tables; no spelling-based resolution or candidate search is performed.
 struct Body<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
-    owner: LocalDefId,
+    site: Site,
     typeck: &'tcx TypeckResults<'tcx>,
     records: &'a mut Vec<CodegraphRecord>,
 }
@@ -138,21 +193,19 @@ impl<'tcx> Visitor<'tcx> for Body<'_, 'tcx> {
     fn visit_ty(&mut self, node: &'tcx hir::Ty<'tcx, hir::AmbigArg>) {
         if let hir::TyKind::Path(qpath) = &node.kind {
             if let Some(target) = self.typeck.qpath_res(qpath, node.hir_id).opt_def_id() {
+                let target = Target::new(self.tcx, target);
+                let site = self.site.identities(self.tcx);
                 self.records.push(CodegraphRecord::Reference(CodegraphReferenceRecord {
-                    id: format!(
-                        "reference:{}:{}",
-                        id(self.tcx, self.owner.to_def_id()),
-                        node.hir_id.local_id.as_u32()
-                    ),
+                    id: format!("reference:{}:{}", site.node, node.hir_id.local_id.as_u32()),
                     language: CodegraphLanguage::Rust,
-                    module_id: module_id(self.tcx, self.owner.to_def_id()),
-                    owner_id: Some(owner_id(self.tcx, self.owner.to_def_id())),
-                    name: path(self.tcx, target),
+                    module_id: site.module.clone(),
+                    owner_id: Some(site.declaration.clone()),
+                    name: target.path,
                     kind: "type".to_owned(),
-                    target_id: Some(id(self.tcx, target)),
+                    target_id: Some(target.id),
                     canonical_identity: None,
                     canonical_owner: None,
-                    stable_identity: Some(identity(self.tcx, target)),
+                    stable_identity: Some(target.stable),
                     span: span(self.tcx, node.span),
                     provenance: CodegraphProvenance::RustInspection,
                     degraded: false,
@@ -166,21 +219,19 @@ impl<'tcx> Visitor<'tcx> for Body<'_, 'tcx> {
 impl Body<'_, '_> {
     /// Preserve a resolved reference even if its definition is external to this unit's graph.
     fn reference(&mut self, expression: &hir::Expr<'_>, target: DefId, kind: &str) {
+        let target = Target::new(self.tcx, target);
+        let site = self.site.identities(self.tcx);
         self.records.push(CodegraphRecord::Reference(CodegraphReferenceRecord {
-            id: format!(
-                "reference:{}:{}",
-                id(self.tcx, self.owner.to_def_id()),
-                expression.hir_id.local_id.as_u32()
-            ),
+            id: format!("reference:{}:{}", site.node, expression.hir_id.local_id.as_u32()),
             language: CodegraphLanguage::Rust,
-            module_id: module_id(self.tcx, self.owner.to_def_id()),
-            owner_id: Some(owner_id(self.tcx, self.owner.to_def_id())),
-            name: path(self.tcx, target),
+            module_id: site.module.clone(),
+            owner_id: Some(site.declaration.clone()),
+            name: target.path,
             kind: kind.to_owned(),
-            target_id: Some(id(self.tcx, target)),
+            target_id: Some(target.id),
             canonical_identity: None,
             canonical_owner: None,
-            stable_identity: Some(identity(self.tcx, target)),
+            stable_identity: Some(target.stable),
             span: span(self.tcx, expression.span),
             provenance: CodegraphProvenance::RustInspection,
             degraded: false,
@@ -189,25 +240,27 @@ impl Body<'_, '_> {
 
     /// Retain unknown function-pointer targets as `indirect`; a trait target names the requirement, not implementors.
     fn call(&mut self, expression: &hir::Expr<'_>, target: Option<DefId>, kind: &str, argument_count: usize) {
+        let (callee, target_id, stable_identity) = match target {
+            Some(target) => {
+                let target = Target::new(self.tcx, target);
+                (target.path, Some(target.id), Some(target.stable))
+            }
+            None => ("<indirect>".to_owned(), None, None),
+        };
+        let site = self.site.identities(self.tcx);
         self.records.push(CodegraphRecord::Call(CodegraphCallRecord {
-            id: format!(
-                "call:{}:{}",
-                id(self.tcx, self.owner.to_def_id()),
-                expression.hir_id.local_id.as_u32()
-            ),
+            id: format!("call:{}:{}", site.node, expression.hir_id.local_id.as_u32()),
             language: CodegraphLanguage::Rust,
-            module_id: module_id(self.tcx, self.owner.to_def_id()),
-            owner_id: Some(owner_id(self.tcx, self.owner.to_def_id())),
-            callee: target
-                .map(|def| path(self.tcx, def))
-                .unwrap_or_else(|| "<indirect>".to_owned()),
+            module_id: site.module.clone(),
+            owner_id: Some(site.declaration.clone()),
+            callee,
             kind: kind.to_owned(),
             argument_count,
             type_argument_count: 0,
-            target_id: target.map(|def| id(self.tcx, def)),
+            target_id,
             canonical_identity: None,
             canonical_owner: None,
-            stable_identity: target.map(|def| identity(self.tcx, def)),
+            stable_identity,
             span: span(self.tcx, expression.span),
             provenance: CodegraphProvenance::RustInspection,
             degraded: false,
