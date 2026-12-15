@@ -26,6 +26,9 @@ pub def check_mixed_receipt(incan: str, project: Path) -> Result[None, str]:
         return Err("the Incan call did not resolve to the checked Rust declaration")
     if required_text(call, "stable_key")? != required_text(declaration, "stable_key")?:
         return Err("the Incan call names another Rust declaration identity")
+    canonical = required(declaration, "canonical_identity")?
+    if canonical.is_null() or json_text(canonical)? != json_text(required(call, "canonical_identity")?)?:
+        return Err("the Incan call and Rust declaration have different checked identities")
     _ = required_text(declaration, "semantic_digest")?
     publication = required(declaration, "native_publication")?
     if json_text(publication)? != json_text(required(call, "native_publication")?)?:
