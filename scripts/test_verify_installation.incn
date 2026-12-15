@@ -8,7 +8,7 @@ from rust::std::string import String as RustString
 from std.environ import get_or
 from std.tempfile import TemporaryDirectory
 from oven_tests import PROJECT_RESERVATION_BYTES, selected_builder_bakery
-from release_memory import release_launch_reserve, small_release_host
+from release_memory import guarded_release_memory, release_launch_reserve, small_release_host
 from release_support import TOOLCHAIN_DIRECTORY, builder_bakery, check_baseline, installed_builder_bakery, native_generations
 from std.fs import Path
 from verify_installation import (
@@ -247,6 +247,8 @@ def test_the_oven_step_runs_twice_the_release_jobs_and_reserves_a_project_share_
     assert not small_release_host(0)
     assert release_launch_reserve(15 * GIB) == 10 * GIB
     assert release_launch_reserve(9 * GIB) == 6 * GIB
+    if OS == "macos":
+        assert guarded_release_memory(15 * GIB) == 0
     return Ok(None)
 
 
