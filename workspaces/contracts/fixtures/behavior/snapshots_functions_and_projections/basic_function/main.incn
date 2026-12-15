@@ -1,4 +1,4 @@
-# behavior: 13 former function and projection snapshots run in order. Unused generic type arguments need no value layout (#4441).
+# behavior: 13 function and projection programs run in order, including unused type arguments (#4441) and repeated list unpacking (#4303).
 # expect-stdout:
 #  3
 #  London

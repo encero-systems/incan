@@ -33,6 +33,7 @@ pub def main() -> None:
     xs_method = [6, 7]
     kw_method = {"name": "method"}
     direct = collect("x", 1, *xs_direct, name="inline", **kw_direct)
+    assert collect("x", 1, *xs_direct) == direct
     via_callable = collect_via_callable(xs_callable, kw_callable)
     via_method = collect_via_method(xs_method, kw_method)
     println(direct)
