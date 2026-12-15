@@ -1,6 +1,7 @@
 """Resolve, compare and atomically publish the one oven.lock owned by a root project."""
 
 from std.fs import Path
+from project_files import MANIFEST_NAME, project_file, refuse_misnamed_files
 from std.json import JsonValue
 from c_interop import parse_c_targets
 from cli_help import refused_option
@@ -201,7 +202,7 @@ pub def ensure_project_lock_with_admission(
             # 1. An edit to a source changes nothing a lock is resolved from.
             mut question = settled_question(profile, request, substitutes, locked)?
             mut lock = ""
-            if lock_path(root).is_file():
+            if project_file(lock_path(root))?:
                 lock = content_identity(lock_path(root))?
                 if standard_source_root(root)?:
                     question += "\ninstalled-standard-registry"
@@ -310,7 +311,7 @@ def remember_settled(root: Path, question: str, reader: ManifestReader, lock: st
 
 pub def root_project(path: Path) -> Result[Option[Path], str]:
     """Resolve only the command's root project; dependency roots are never consulted for their own locks."""
-    if path.is_dir() and path.joinpath("loaf.toml").is_file():
+    if path.is_dir() and project_file(path.joinpath(MANIFEST_NAME))?:
         return Ok(Some(path.resolve().map_err((error) => f"cannot {error.message()}")?))
     match discovered_project(path)?:
         None => return Ok(None)
@@ -339,9 +340,10 @@ def reconcile(
     """
     path = lock_path(root)
     mut existing: Option[OvenLock] = None
-    if path.is_file():
+    if project_file(path)?:
         existing = Some(read_lock(path)?)
     if locked and existing is None:
+        refuse_misnamed_files([path])?
         return Err(f"{path.0} is missing; run `oven lock`")
     toolchain = load_toolchain()?
     identity = compiler_fingerprint(toolchain)?

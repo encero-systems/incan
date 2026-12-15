@@ -16,6 +16,7 @@ from rust::std::os::unix::process import CommandExt
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
+from project_files import MANIFEST_NAME, project_file, refuse_misnamed_entries
 from std.json import JsonValue
 from files import parse_json, read, read_bytes
 from bakery import bakery, fact_file
@@ -63,12 +64,14 @@ pub def directory_test_sources(directory: Path) -> Result[list[Path], str]:
     if not directory.is_dir():
         return Ok([])
     mut found: list[str] = []
-    for entry in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
+    entries = directory.iterdir().map_err((error) => f"cannot {error.message()}")?
+    refuse_misnamed_entries(entries, MANIFEST_NAME)?
+    for entry in entries:
         name = entry.name()
         if name.startswith(".") or name == "target":
             continue
         if entry.is_dir():
-            if not entry.joinpath("loaf.toml").is_file():
+            if not project_file(entry.joinpath(MANIFEST_NAME))?:
                 for nested in directory_test_sources(entry)?:
                     found.append(nested.0)
         elif is_test_source(entry):

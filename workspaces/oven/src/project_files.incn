@@ -1,0 +1,50 @@
+"""Exact filename admission at an authored project's command boundary."""
+
+from rust::std::env::consts import OS
+from std.fs import Path
+from pub::incan_platform.named_entries import named_entry
+
+pub const MANIFEST_NAME: str = "loaf.toml"
+pub const LOCK_NAME: str = "oven.lock"
+
+
+pub def project_file(file: Path) -> Result[bool, str]:
+    """
+    Probe a project file at its canonical name. Darwin's name-and-type lookup replaces the ordinary status call and
+    also sees an alternate spelling on an insensitive volume. Only an exactly named link needs its target checked.
+    """
+    if OS != "macos":
+        return Ok(file.is_file())
+    match named_entry(file.0):
+        Ok(Some(entry)) =>
+            name, regular, link = entry
+            require_spelling(file.parent().joinpath(str(name)), file.name())?
+            return Ok(regular or (link and file.is_file()))
+        Ok(None) => return Ok(false)
+        Err(_) => return Ok(file.is_file())
+
+
+pub def refuse_misnamed_files(candidates: list[Path]) -> Result[None, str]:
+    """
+    Before a missing-file failure or standalone fallback, inspect only the directories whose exact lookup missed.
+    An unreadable directory keeps the original lookup's outcome.
+    """
+    for file in candidates:
+        if let Ok(entries) = file.parent().iterdir():
+            refuse_misnamed_entries(entries, file.name())?
+    return Ok(None)
+
+
+pub def refuse_misnamed_entries(entries: list[Path], expected: str) -> Result[None, str]:
+    """Reuse an existing directory inventory to check the selected filename."""
+    for entry in entries:
+        require_spelling(entry, expected)?
+    return Ok(None)
+
+
+def require_spelling(entry: Path, expected: str) -> Result[None, str]:
+    """When an entry is a case variant, name its exact spelling and the required rename."""
+    name = entry.name()
+    if name != expected and name.lower() == expected:
+        return Err(f"{entry.0}: found `{name}`; expected `{expected}`. Rename the file to `{expected}`.")
+    return Ok(None)

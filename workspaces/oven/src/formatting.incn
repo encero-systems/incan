@@ -13,7 +13,8 @@ from features import FeatureRequest
 from unit_compiler import crate_name, write_unit
 from intake import intake
 from toolchain import Toolchain, load_toolchain
-from unit import UnitDescription, describe
+from unit import UnitDescription, describe, manifest_candidates
+from project_files import MANIFEST_NAME, project_file, refuse_misnamed_files
 from unit_rust import prepare_native
 from cli_help import render
 from error_text import intake_result
@@ -168,7 +169,9 @@ def describe_formatting(file: str, toolchain: Toolchain) -> Result[UnitDescripti
 
 def needs_vocabulary(unit: UnitDescription) -> Result[bool, str]:
     """Whether an active local dependency declares an entry whose registration supplies parser syntax."""
-    if not Path(unit.project_root).joinpath("loaf.toml").is_file():
+    manifest = Path(unit.project_root).joinpath(MANIFEST_NAME)
+    if not project_file(manifest)?:
+        refuse_misnamed_files(manifest_candidates(Path(unit.source)))?
         return Ok(false)
     graph = intake_result(intake(Path(unit.project_root)))?
     reached = [loaf.name for loaf in unit.loaves if not loaf.standard]

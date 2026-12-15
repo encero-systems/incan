@@ -6,6 +6,7 @@ The compiler reads no manifest; it reads this. Its fields are the compiler's `in
 from request_environment import get_or
 from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
+from project_files import MANIFEST_NAME, project_file, refuse_misnamed_files
 from std.fs.locking import FileLock
 from std.json import JsonValue
 from bakery_records import FactFile
@@ -301,19 +302,38 @@ pub def project_root_of(source: Path) -> Option[Path]:
     return None
 
 
+pub def command_project(operand: Path) -> Result[Option[Path], str]:
+    """Select the project for a file or directory operand, leaving retired-manifest reporting to the command."""
+    if operand.is_dir():
+        return owning_project(operand.joinpath(MANIFEST_NAME), report_retired=false, list_misses=true)
+    return owning_project(operand, report_retired=false, list_misses=true)
+
+
 pub def discovered_project(source: Path) -> Result[Option[Path], str]:
+    """Select a source's project with exact spelling, refusing a retired manifest at its point of discovery."""
+    return owning_project(source, report_retired=true, list_misses=false)
+
+
+def owning_project(
+    source: Path, report_retired: bool, list_misses: bool,
+) -> Result[Option[Path], str]:
     """
-    The project `source` belongs to, refusing a directory on the way that holds `incan.toml` and no `loaf.toml`. A file
-    in a virtual workspace's tree that lies in none of its members belongs to none (`stands_alone`).
+    Resolve the nearest project before looking at directory entries. A project may place a file outside all its
+    workspace members. Only after exhaustion may a manifest-free request proceed on its own.
     """
-    for manifest in manifest_candidates(source):
-        if manifest.is_file():
-            if stands_alone(source, manifest.parent()):
+    candidates = manifest_candidates(source)
+    for manifest in candidates:
+        directory = manifest.parent()
+        if project_file(manifest)?:
+            if stands_alone(source, directory):
                 return Ok(None)
-            return Ok(Some(manifest.parent()))
-        match retired_refusal(manifest.parent()):
-            Some(reason) => return Err(reason)
-            None => pass
+            return Ok(Some(directory))
+        if let Some(reason) = retired_refusal(directory):
+            if report_retired:
+                return Err(reason)
+            return Ok(None)
+    if list_misses:
+        refuse_misnamed_files(candidates)?
     return Ok(None)
 
 
@@ -347,13 +367,13 @@ pub def manifest_candidates(source: Path) -> list[Path]:
         Ok(absolute) => directory = absolute.parent()
         Err(_) => pass
     while true:
-        candidates.append(directory.joinpath("loaf.toml"))
+        candidates.append(directory.joinpath(MANIFEST_NAME))
         parent = directory.parent()
         if parent.0 == directory.0:
             return candidates
         if names_current_directory(parent.0):
             if not names_current_directory(directory.0) and not directory.0.startswith("/"):
-                candidates.append(Path("./loaf.toml"))
+                candidates.append(Path(".").joinpath(MANIFEST_NAME))
             return candidates
         directory = parent
     return candidates

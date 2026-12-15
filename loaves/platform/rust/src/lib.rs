@@ -6,7 +6,7 @@
 //! graph with, the call that returns freed heap pages to the system and the signal that ends a started child's process
 //! group, beside the threads that reap the children a long-lived process starts and does not wait on, as they exit,
 //! the wait for one of a set of sockets to become readable, the read and raise of the process's open-file limit, and
-//! the filesystem status and scratch calls that supply a physical volume identity to Oven;
+//! the filesystem attribute and scratch calls that supply volume identity and stored entry names to Oven;
 //! observation, process-tree policy, grant enforcement, publication, release policy and encoding stay in Incan. Neither
 //! supported clock advances during suspend or follows wall-clock adjustments. Values compare across processes on the
 //! same host boot.
@@ -19,7 +19,9 @@ use std::io;
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 
-pub use filesystem_status::{anonymous_input_clock, read_followed_status, read_opened_status, volume_scratch};
+pub use filesystem_status::{
+    anonymous_input_clock, named_entry, read_followed_status, read_opened_status, volume_scratch,
+};
 pub use process_boundary::{
     ProcessProbe, dial_nonblocking, peer_pid, read_socket, spawn_unmasked, wait_socket, write_socket,
 };
@@ -856,6 +858,23 @@ mod filesystem_status {
         Ok(metadata_status(fs::metadata(path)?))
     }
 
+    /// Read a Darwin entry's stored name and type without following a final symlink. The raw attribute buffer
+    /// stays inside the host adapter until Incan can express the unsafe boundary tracked in #687.
+    pub fn named_entry(path: &str) -> io::Result<Option<(String, bool, bool)>> {
+        #[cfg(target_os = "macos")]
+        {
+            match darwin::named_entry(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                result => result,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = path;
+            Ok(None)
+        }
+    }
+
     /// Read the stamp and physical volume of the open handle whose bytes a caller will read.
     pub fn read_opened_status(file: &fs::File) -> io::Result<Status> {
         #[cfg(target_os = "macos")]
@@ -971,6 +990,28 @@ mod filesystem_status {
         /// Query the opened object's stamp and real FSID together, without looking up its name again.
         pub(super) fn opened_status(file: &File) -> io::Result<Option<Status>> {
             object_status(AttributeSource::File(file))
+        }
+
+        /// Return the leaf's spelling and whether it is a regular file or symlink, including for a wrong-case lookup.
+        pub(super) fn named_entry(path: &str) -> io::Result<Option<(String, bool, bool)>> {
+            // ATTR_CMN_NAME and ATTR_CMN_OBJTYPE are returned in that order. FSOPT_NOFOLLOW preserves the leaf.
+            let path = CString::new(path)?;
+            let data = attributes::<1040>(AttributeSource::Path(&path), [9, 0, 0, 0, 0], 1)?;
+            let length = usize::try_from(u32_at::<0>(&data)).map_err(io::Error::other)?;
+            let offset = usize::try_from(u32_at::<4>(&data)).map_err(io::Error::other)?;
+            let name_length = usize::try_from(u32_at::<8>(&data)).map_err(io::Error::other)?;
+            let kind = u32_at::<12>(&data);
+            let name = 4usize
+                .checked_add(offset)
+                .and_then(|start| {
+                    start
+                        .checked_add(name_length)
+                        .and_then(|end| data.get(..length)?.get(start..end))
+                })
+                .and_then(|bytes| CStr::from_bytes_with_nul(bytes).ok())
+                .and_then(|name| name.to_str().ok())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid named-entry attributes"))?;
+            Ok(Some((name.to_owned(), kind == 1, kind == 5)))
         }
 
         /// Decode the same complete status for path and handle observations.

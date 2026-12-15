@@ -11,6 +11,7 @@ removes members from that set.
 
 from std import toml
 from std.fs import Path
+from project_files import MANIFEST_NAME, project_file, refuse_misnamed_files
 from std.fs.glob import matches
 from std.json import JsonValue
 from std.toml import TomlValue
@@ -248,17 +249,21 @@ pub def find_workspace(start: Path) -> Result[Workspace, str]:
     mut directory = start.absolute().map_err((error) => f"cannot {error.message()}")?
     if start.0 == ".":
         directory = Path.cwd().map_err((error) => f"cannot read the working directory: {error.message()}")?
+    mut missed: list[Path] = []
     while true:
-        manifest = directory.joinpath("loaf.toml")
-        if manifest.is_file():
+        manifest = directory.joinpath(MANIFEST_NAME)
+        if project_file(manifest)?:
             document = toml.parse(read(manifest)?).map_err((error) => f"{manifest.0}: {error.message()}")?
             declares = "workspace" in document.as_table().map_err((error) => f"{manifest.0}: {error.message()}")?
             if declares:
                 return read_workspace(directory, manifest, document)
+        else:
+            missed.append(manifest)
         parent = directory.parent()
         if parent.0 == directory.0 or parent.0 == "":
             break
         directory = parent
+    refuse_misnamed_files(missed)?
     return Err(f"no loaf.toml with a [workspace] table at or above {start.0}")
 
 
@@ -289,8 +294,9 @@ def read_workspace(root: Path, manifest: Path, document: TomlValue) -> Result[Wo
     for relative in directories:
         if is_excluded(relative, excluded):
             continue
-        member_manifest = root.joinpath(relative).joinpath("loaf.toml")
-        if not member_manifest.is_file():
+        member_manifest = root.joinpath(relative).joinpath(MANIFEST_NAME)
+        if not project_file(member_manifest)?:
+            refuse_misnamed_files([member_manifest])?
             return Err(f"{manifest.0}: workspace member `{relative}` has no loaf.toml")
         member_document = toml
             .parse(read(member_manifest)?)
@@ -349,7 +355,11 @@ def matched_members(root: Path, pattern: str) -> Result[list[str], str]:
                 if not child.startswith("."):
                     next.append(joined(prefix, child))
         found = next
-    return Ok([relative for relative in found if root.joinpath(relative).joinpath("loaf.toml").is_file()])
+    mut members: list[str] = []
+    for relative in found:
+        if project_file(root.joinpath(relative).joinpath(MANIFEST_NAME))?:
+            members.append(relative)
+    return Ok(members)
 
 
 def joined(prefix: str, name: str) -> str:
@@ -412,8 +422,8 @@ def root_origin() -> Result[Option[ScopeOrigin], str]:
     manifest does not parse, which the command itself then reports.
     """
     working = Path.cwd().map_err((error) => f"cannot read the working directory: {error.message()}")?
-    manifest = working.joinpath("loaf.toml")
-    if not manifest.is_file():
+    manifest = working.joinpath(MANIFEST_NAME)
+    if not project_file(manifest)?:
         return Ok(None)
     match toml.parse(read(manifest)?):
         Err(_) => return Ok(None)

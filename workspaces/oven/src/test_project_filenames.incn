@@ -1,0 +1,95 @@
+"""Authored manifest and lock spelling through the installed entry points and editor discovery."""
+
+from rust::std::process import Command
+from std.fs import Path
+from engine_overlay import overlay_entry
+from files import write
+from home_paths import home
+from rust_target import decoded
+from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
+
+const MANIFEST: str = """[project]
+name = "project_filenames"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+"""
+const PROGRAM: str = "def main() -> None:\n    println(\"manifest accepted\")\n"
+const TEST: str = "def test_project() -> None:\n    assert 2 + 2 == 4\n"
+
+
+pub def test_project_commands_require_the_manifest_spelling() -> Result[None, str]:
+    """
+    1. Create a temporary project with only Loaf.toml and require the rename from each project command.
+    2. Run the same commands from a separate project whose manifest is already correctly named.
+    """
+    scratch = scratch_directory()?
+    wrong = scratch.path().joinpath("wrong")
+    right = scratch.path().joinpath("right")
+    write_project(wrong, "Loaf.toml")?
+    write_project(right, "loaf.toml")?
+    commands = [
+        ("incan", ["build"]),
+        ("incan", ["run"]),
+        ("incan", ["test"]),
+        ("incan", ["check"]),
+        ("incan", ["fmt", "--check"]),
+        ("oven", ["lock"]),
+        ("oven", ["add", "crates-io/toml", "--version", "0.9"]),
+        ("oven", ["update"]),
+    ]
+    for surface, arguments in commands:
+        code, error = invoke(wrong, surface, arguments)?
+        assert code == 1, f"{surface} {arguments}: got exit {code}, {error}"
+        assert "found `Loaf.toml`; expected `loaf.toml`. Rename the file to `loaf.toml`." in error, error
+    for surface, arguments in commands:
+        code, error = invoke(right, surface, arguments)?
+        assert code == 0, f"{surface} {arguments}: got exit {code}, {error}"
+    return Ok(None)
+
+
+pub def test_editor_discovery_requires_the_manifest_spelling() -> Result[None, str]:
+    """The editor rejects a wrong-case manifest before choosing an entry for its document."""
+    scratch = scratch_directory()?
+    wrong = scratch.path().joinpath("wrong")
+    right = scratch.path().joinpath("right")
+    write_project(wrong, "Loaf.toml")?
+    write_project(right, "loaf.toml")?
+    match overlay_entry(wrong.joinpath("src/main.incn")):
+        Err(error) =>
+            assert "found `Loaf.toml`; expected `loaf.toml`. Rename the file to `loaf.toml`." in error, error
+        Ok(path) => assert false, f"editor selected {path.0} under a wrongly named manifest"
+    assert overlay_entry(right.joinpath("src/main.incn"))? == right.joinpath("src/main.incn")
+    return Ok(None)
+
+
+pub def test_locked_build_requires_the_lock_spelling() -> Result[None, str]:
+    """A differently spelled lock gets a rename diagnostic before a locked build uses it or says it is missing."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    write_project(root, "loaf.toml")?
+    write(root.joinpath("Oven.lock"), "")?
+    code, error = invoke(root, "incan", ["build", "--locked"])?
+    assert code == 1, f"locked build exited {code}"
+    assert "found `Oven.lock`; expected `oven.lock`. Rename the file to `oven.lock`." in error, error
+    return Ok(None)
+
+
+def write_project(root: Path, manifest: str) -> Result[None, str]:
+    """Materialize one independent CLI probe without adding a case-only fixture to Git."""
+    io_result(root.joinpath("src").mkdir(true, true))?
+    io_result(root.joinpath("tests").mkdir(true, true))?
+    write(root.joinpath(manifest), MANIFEST)?
+    write(root.joinpath("src/main.incn"), PROGRAM)?
+    return write(root.joinpath("tests/test_probe.incn"), TEST)
+
+
+def invoke(root: Path, surface: str, arguments: list[str]) -> Result[tuple[i32, str], str]:
+    """Capture a command from the installation selected for the running test."""
+    binary = home()?.joinpath("bin").joinpath(surface)
+    mut command = Command.new(binary.0)
+    command.current_dir(root.0).args(arguments)
+    output = command.output().map_err((error) => f"{binary.0}: {error}")?
+    return Ok((output.status.code().unwrap_or(-1), decoded(output.stderr)))

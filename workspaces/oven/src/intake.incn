@@ -6,6 +6,7 @@ authorizing compilation.
 from std.toml import TomlValue
 from std.encoding.hex import hexlify
 from std.fs import Path
+from project_files import project_file
 from std.hash import sha256
 from std.graph import Dag, NodeId
 from manifest_errors import IntakeError, IntakeErrorKind
@@ -137,7 +138,7 @@ model ManifestStore:
         if self.git.adopts():
             self.root = root.0
             self.git.select_workspace(root)?
-            self.adopt_root_lock(root)
+            self.adopt_root_lock(root)?
         mut intent = intent_from_snapshot(snapshot, issued, standard)?
         require_disjoint_sources(root, snapshot)?
         intent = self.locate_edges(root, intent, snapshot.evidence)?
@@ -155,14 +156,17 @@ model ManifestStore:
         self.projects[root.0] = project
         return Ok(project)
 
-    def adopt_root_lock(mut self, root: Path) -> None:
+    def adopt_root_lock(mut self, root: Path) -> Result[None, IntakeError]:
         """
         Pin the Git revisions the root's lock records: the lock this preparation resolved in memory, else the file. The
         first project a preparation reads is its root; a dependency's own lock is never consulted.
         """
         path = lock_path(root)
         mut text = self.resolved(path.0)
-        if text is None and path.is_file():
+        if text is None:
+            present = project_file(path).map_err((error) => refusal(path.0, [], IntakeErrorKind.Invalid, error))?
+            if not present:
+                return Ok(None)
             match read(path):
                 Ok(found) => text = Some(found)
                 # A lock that cannot be read pins nothing here; the root's lock reconciliation reads it and says why.
@@ -172,6 +176,7 @@ model ManifestStore:
                 Ok(lock) => self.git.adopt(lock, root)
                 # The same holds for a lock that does not decode.
                 Err(_) => pass
+        return Ok(None)
 
     def locate_edges(
         mut self, root: Path, intent: ProjectIntent, evidence: ManifestEvidence,

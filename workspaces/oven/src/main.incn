@@ -23,7 +23,8 @@ from home import dependency_artifact_dir
 from intake import admission_lines, read_project, source_root_of, entry_selection, entry_source
 from files import json_text, read
 from manifest_tolerance import tolerated_warnings
-from unit import describe, project_root_of, retired_refusal, with_c_abi_target
+from unit import command_project, describe, project_root_of, retired_refusal, with_c_abi_target
+from project_files import LOCK_NAME, MANIFEST_NAME, project_file, refuse_misnamed_files
 from unit_rust import compile_incan_library, describe_native, prepare_native, toolchain_for
 from incan_units import Made, ProgramLaunch, make_unit, program_binary, report_dependencies
 from unit_compiler import crate_name, run_compiler
@@ -638,7 +639,7 @@ def records_command(command: str, arguments: list[str]) -> None:
             if command != "check":
                 prepared_lock_with_admission(command, options, admission)
             else:
-                warn_tolerated_entries(command, Path(options.path))
+                checked_project_lock(Path(options.path))
             mut authority = ProgramPolicy()
             if command == "run":
                 match program_policy(options, source, command):
@@ -765,9 +766,12 @@ def located(command: str, options: Options) -> Options:
 def enclosing_loaf(directory: Path) -> Result[Path, str]:
     """The nearest directory at or above `directory` that holds a `loaf.toml`."""
     mut current = directory.absolute().map_err((error) => f"cannot {error.message()}")?
+    mut missed: list[Path] = []
     while true:
-        if current.joinpath("loaf.toml").is_file():
+        manifest = current.joinpath(MANIFEST_NAME)
+        if project_file(manifest)?:
             return Ok(current)
+        missed.append(manifest)
         match retired_refusal(current):
             Some(reason) => return Err(reason)
             None => pass
@@ -775,6 +779,7 @@ def enclosing_loaf(directory: Path) -> Result[Path, str]:
         if parent.0 == current.0 or parent.0 == "":
             break
         current = parent
+    refuse_misnamed_files(missed)?
     return Err(f"{directory.0}: no loaf.toml in this directory or above it; name a source file")
 
 
@@ -812,31 +817,47 @@ def prepared_lock_with_admission(command: str, options: Options, mut admission: 
             warn_tolerated_entries(command, Path(options.path))
 
 
+def checked_project_lock(path: Path) -> None:
+    """Check lock spelling before the engine captures a checked project's inputs."""
+    match command_project(path):
+        Err(reason) => fail(f"{invoked()} check: {reason}", 1)
+        Ok(Some(root)) =>
+            match project_file(root.joinpath(LOCK_NAME)):
+                Err(reason) => fail(f"{invoked()} check: {reason}", 1)
+                Ok(_) => warn_project_tolerance("check", root)
+        Ok(None) => pass
+
+
 def warn_tolerated_entries(command: str, path: Path) -> None:
     """
     Warn once for each entry of the selected project's manifest that 0.5.1 accepted and this toolchain tolerates
     without reading (`manifest_tolerance`): so does 0.6, but never silently. A manifest that cannot be read or that
     intake refuses gets no warnings here: the command itself reads it next and reports why.
     """
-    mut root = project_root_of(path)
-    if path.is_dir() and path.joinpath("loaf.toml").is_file():
+    mut root: Option[Path] = None
+    if path.is_dir() and path.joinpath(MANIFEST_NAME).is_file():
         root = Some(path)
-    match root:
-        None => return
-        Some(directory) =>
-            manifest = directory.joinpath("loaf.toml")
-            match read(manifest):
-                Err(_) => return
-                Ok(source) =>
-                    mut ignored: Dict[str, str] = {}
-                    match read_project(directory):
-                        Ok(project) => ignored = project.library_scripts
-                        Err(_) => pass
-                    mut err = stderr()
-                    for warning in tolerated_warnings(manifest.0, source, ignored):
-                        text = f"{invoked()} {command}: warning: {warning}\n"
-                        # A closed standard error cannot be told about, so a failed write is ignored.
-                        _ = err.write_all(RustString.from(text).into_bytes())
+    else:
+        root = project_root_of(path)
+    if let Some(directory) = root:
+        warn_project_tolerance(command, directory)
+
+
+def warn_project_tolerance(command: str, directory: Path) -> None:
+    """Report the tolerance notices from the manifest of a selected project."""
+    manifest = directory.joinpath(MANIFEST_NAME)
+    match read(manifest):
+        Err(_) => return
+        Ok(source) =>
+            mut ignored: Dict[str, str] = {}
+            match read_project(directory):
+                Ok(project) => ignored = project.library_scripts
+                Err(_) => pass
+            mut err = stderr()
+            for warning in tolerated_warnings(manifest.0, source, ignored):
+                text = f"{invoked()} {command}: warning: {warning}\n"
+                # A closed standard error cannot be told about, so a failed write is ignored.
+                _ = err.write_all(RustString.from(text).into_bytes())
 
 
 def ran(options: Options, passed: list[str]) -> Result[i32, str]:
@@ -907,9 +928,11 @@ def tested(options: Options, runner: RunnerOptions) -> Result[i32, str]:
     """Collect a Loaf's, a directory's or one module's tests, then run them as one session."""
     path = Path(options.path)
     mut collected = Collected()
-    if path.joinpath("loaf.toml").is_file():
+    manifest = path.joinpath(MANIFEST_NAME)
+    if project_file(manifest)?:
         collected = project_cases(options, runner)?
     elif path.is_dir():
+        refuse_misnamed_files([manifest])?
         collected = module_cases(options, runner, directory_test_sources(path)?, path)?
     else:
         collected = module_cases(options, runner, [path], path.parent())?

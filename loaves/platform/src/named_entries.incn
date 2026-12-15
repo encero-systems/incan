@@ -1,0 +1,3 @@
+"""A Darwin name lookup that preserves the spelling of a final symbolic link."""
+
+pub from rust::incan_platform_clock import named_entry
