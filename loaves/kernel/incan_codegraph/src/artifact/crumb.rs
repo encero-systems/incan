@@ -26,7 +26,7 @@ use incan_crumb_codec::crumb::{
 };
 
 pub(super) use directory::{decode_origins, encode_origins, read_first_row};
-pub(super) use legacy::{LEGACY_GRAPH_VERSION, LegacyGraph};
+pub(super) use legacy::{LEGACY_GRAPH_VERSION, LegacyGraph, RowModel};
 pub(super) use reader::GraphColumns;
 pub(super) use writer::GraphWriter;
 #[cfg(test)]
