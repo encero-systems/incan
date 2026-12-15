@@ -46,7 +46,7 @@ from release_run import Candidate, ReleaseRun, release_step, require_release_ste
 from release_pin import C_TOOLCHAIN_PINS, RELEASE_TRUST
 from release_programs import bundle_programs
 from release_receipts import phase
-from relink_driver import bind_seed_version, seed_candidate_toolchain, withdraw_seed_providers
+from relink import bind_seed_version, seed_candidate_toolchain, withdraw_seed_providers
 
 const SEED_BRIDGE_SOURCES: FrozenList[str] = [
     "loaves/compiler/internal_models/src/checker_records.incn",
@@ -211,12 +211,12 @@ def seed_tool_context(run: ReleaseRun) -> Result[NativeContext, str]:
 
 def seed_tool_source(run: ReleaseRun) -> Result[Path, str]:
     """
-    Check out the qualified source with the seed generation's own sources for the native crates the seed installs.
+    Check out the qualified source with the native inputs of the installed seed generation.
 
     A seed-built tool links the seed's installed native crates, and the seed refuses a build whose selected sources for
     such a crate differ from those it was built from. The conductor and support helper therefore take exactly those
-    crates' sources from the seed's commit and every other source from the qualified commit. Every later producer,
-    and so every shipped artifact, builds the qualified sources alone.
+    crates' native inputs from the seed's commit. The platform's Incan modules stay with the qualified scripts that
+    call them. Every later producer builds solely from the qualified sources.
     """
     _ = require_commit(run.root, run.options.seed_source, "--seed-source")?
     mut selected_source = run.options.source_sha.clone()

@@ -22,9 +22,12 @@ pub const SEED_GENERATION_SOURCES: FrozenList[str] = [
 
 
 pub def seed_generation_paths(repo: Path, seed: str) -> Result[list[str], str]:
-    """Select only the native source roots actually present in the authenticated seed commit."""
-    listed = command_text("git", ["-C", repo.0, "ls-tree", "--name-only", seed, "--"] + list(SEED_GENERATION_SOURCES))?
-    return Ok([path for path in listed.split("\n") if path in SEED_GENERATION_SOURCES])
+    """Select the seed's native build inputs while keeping the platform's Incan sources from the release checkout."""
+    paths = [path for path in SEED_GENERATION_SOURCES if path != "loaves/platform"] + [
+        "loaves/platform/loaf.toml", "loaves/platform/rust",
+    ]
+    listed = command_text("git", ["-C", repo.0, "ls-tree", "--name-only", seed, "--"] + paths)?
+    return Ok([path for path in listed.split("\n") if path in paths])
 
 
 pub model ReleaseTreeBytes:

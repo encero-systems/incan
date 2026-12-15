@@ -1,0 +1,95 @@
+"""Compose the release scripts and seed-native helper in one Oven workspace."""
+
+from std.fs import Path
+from std.tempfile import NamedTemporaryFile
+from bootstrap_io import io_result, make_directory, read, write
+from options import RelinkLocation
+from release_git import command_text
+
+# The seed tool predates this entry point. Its main is exposed only inside the projected bootstrap program.
+const NATIVE_MAIN: str = "def main() -> Result[None, str]:"
+
+
+pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -> Result[Path, str]:
+    """
+    1. Materialize the native helper's source view without a Git checkout.
+    2. Stage the platform's installed native inputs and the checkout's Incan sources with the checkout's scripts.
+    3. Expose both entry points in a single program under the ordinary native helper workspace manifest.
+    """
+    # 1. Use the same native helper source that the support build would have used.
+    root = location.lane.joinpath("relink-bootstrap")
+    make_directory(root)?
+    project = root.joinpath("workspaces/oven")
+    archive_support(location.repo, root, seed)?
+    # 2. The seed links its installed native facet while checking the platform API used by the current scripts.
+    platform_path = "loaves/platform"
+    stage_platform(platform, location.repo.joinpath(platform_path), root.joinpath(platform_path))?
+    sources = project.joinpath("src")
+    stage_scripts(location.repo.joinpath("scripts"), sources)?
+    # 3. The native helper's argument handling and release build plan stay intact.
+    native = sources.joinpath("toolchain_native.incn")
+    original = read(native)?
+    if len(original.split(NATIVE_MAIN)) != 2:
+        return Err(f"{native.0}: expected one native support entry")
+    write(native, original.replace(NATIVE_MAIN, "pub def run_native_support() -> Result[None, str]:"))?
+    entry = location.repo.joinpath("scripts/relink_bootstrap/main.incn.in")
+    write(sources.joinpath("main.incn"), read(entry)?)?
+    return Ok(project)
+
+
+def archive_support(repo: Path, root: Path, seed: str) -> Result[None, str]:
+    """Export only the native helper's authored source tree, with live edits when using the checkout's helper."""
+    children = ["loaves", "workspaces/oven/src"]
+    for child in children:
+        projected = root.joinpath(child)
+        if projected.is_dir():
+            io_result(projected.remove_tree())?
+    mut revision = seed.clone()
+    if revision == "":
+        revision = "HEAD"
+    paths = ["loaf.toml", "loaves", "workspaces/oven/src", "workspaces/oven/loaf.toml", ":(exclude)loaves/platform"]
+    archive = io_result(NamedTemporaryFile.try_new_with("relink-sources-", ".tar", Some(root)))?
+    _ = command_text("git", ["-C", repo.0, "archive", "--format=tar", "-o", archive.path().0, revision, "--"] + paths)?
+    _ = command_text("tar", ["-xf", archive.path().0, "-C", root.0])?
+    if seed == "":
+        apply_working_sources(repo, root, paths)?
+    return Ok(None)
+
+
+def stage_platform(installed: Path, checkout: Path, destination: Path) -> Result[None, str]:
+    """Keep the seed's admitted native manifest and Rust sources with the current platform's Incan modules."""
+    make_directory(destination)?
+    for path in ["loaf.toml", "rust"]:
+        _ = io_result(installed.joinpath(path).copy(destination.joinpath(path), false, false))?
+    _ = io_result(checkout.joinpath("src").copy(destination.joinpath("src"), false, false))?
+    return Ok(None)
+
+
+def apply_working_sources(repo: Path, root: Path, paths: list[str]) -> Result[None, str]:
+    """Replace committed helper files with the checkout's modified and untracked source inputs."""
+    scope = ["--"] + paths
+    edited = command_text("git", ["-C", repo.0, "diff", "--name-only", "--no-renames", "-z", "HEAD"] + scope)?
+    added = command_text("git", ["-C", repo.0, "ls-files", "--others", "--exclude-standard", "-z"] + scope)?
+    for relative in (edited + added).split("\u{0}"):
+        if relative == "":
+            continue
+        source = repo.joinpath(relative)
+        destination = root.joinpath(relative)
+        if destination.is_file() or destination.is_symlink():
+            io_result(destination.unlink())?
+        if source.is_file() or source.is_symlink():
+            make_directory(destination.parent())?
+            _ = io_result(source.copy(destination, false, false))?
+    return Ok(None)
+
+
+def stage_scripts(scripts: Path, sources: Path) -> Result[None, str]:
+    """Add current script modules beside the seed modules, refusing a name collision."""
+    for script in io_result(scripts.iterdir())?:
+        name = script.name()
+        if name.endswith(".incn") and not name.startswith("test_") and name != "relink_driver.incn":
+            destination = sources.joinpath(name)
+            if destination.exists():
+                return Err(f"{name} names both a relink script and a native support module")
+            _ = io_result(script.copy(destination, true, false))?
+    return Ok(None)
