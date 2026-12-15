@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 mod active_plan;
+mod authored_diagnostics;
 mod callbacks;
 mod completed_codegen;
 mod development_allocator;

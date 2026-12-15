@@ -102,6 +102,11 @@ impl NativePositionMap {
         Ok(Self { elisions })
     }
 
+    /// Whether the authored and native files have identical text and coordinates.
+    pub fn is_identity(&self) -> bool {
+        self.elisions.is_empty()
+    }
+
     /// Project the captured source, allocating only the retained bytes and documentation placeholders.
     pub fn project_text(&self, source: String) -> Result<String, String> {
         if self.elisions.is_empty() {

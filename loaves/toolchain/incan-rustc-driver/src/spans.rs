@@ -8,7 +8,7 @@ use rustc_span::source_map::SourceMap;
 use rustc_span::{BytePos, DUMMY_SP, FileName, Pos, SourceFile, Span, StableSourceFileId, SyntaxContext};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -45,6 +45,7 @@ pub(crate) struct CapturedSourceInput {
 struct CapturedSources {
     input: CapturedSourceInput,
     registered: BTreeMap<String, StableSourceFileId>,
+    authored: HashMap<StableSourceFileId, AuthoredCapture>,
     names: CapturedSourceNames,
 }
 
@@ -58,20 +59,34 @@ impl CapturedSources {
                 .map(Some)
                 .ok_or_else(|| format!("captured source {logical} is missing from this rustc source map"));
         }
-        let Some(mut text) = self.read_text(logical, path)? else {
+        let Some(text) = self.read_text(logical, path)? else {
             return Ok(None);
         };
-        if let Some(spans) = self.input.documentation.get(logical) {
-            text = spans.project_text(text)?;
-        }
-        let name = FileName::Real(map.path_mapping().to_real_filename(map.working_dir(), path));
-        let name = match self.names {
-            CapturedSourceNames::Files => name,
-            CapturedSourceNames::Diagnostics => FileName::Custom(name.prefer_remapped_unconditionally().to_string()),
+        let real_name = FileName::Real(map.path_mapping().to_real_filename(map.working_dir(), path));
+        let display_name = FileName::Custom(real_name.prefer_remapped_unconditionally().to_string());
+        let (name, authored_name) = match self.names {
+            CapturedSourceNames::Files => (real_name, display_name),
+            CapturedSourceNames::Diagnostics => (display_name, real_name),
+        };
+        let (text, authored) = match self.input.documentation.get(logical) {
+            Some(positions) if !positions.is_identity() => {
+                let mut projected = String::new();
+                positions.write_projected(&text, |fragment| projected.push_str(fragment))?;
+                let authored = AuthoredCapture {
+                    logical: logical.to_owned(),
+                    source: Some((authored_name, text)),
+                    registered: None,
+                };
+                (projected, Some(authored))
+            }
+            _ => (text, None),
         };
         let _registration = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::register_captured_source", input = logical, bytes = text.len()).entered();
         let source = map.new_source_file(name, text);
         self.registered.insert(logical.to_owned(), source.stable_id);
+        if let Some(authored) = authored {
+            self.authored.insert(source.stable_id, authored);
+        }
         Ok(Some(source))
     }
 
@@ -94,6 +109,69 @@ impl CapturedSources {
         }
         Ok(None)
     }
+}
+
+/// Authored bytes move into rustc only if an outward diagnostic needs their text.
+struct AuthoredCapture {
+    logical: String,
+    source: Option<(FileName, String)>,
+    registered: Option<Arc<SourceFile>>,
+}
+
+/// Translate a rustc span at the diagnostic boundary without changing the span in the compiled unit.
+pub(crate) fn authored_span(map: &SourceMap, span: Span) -> Span {
+    let project = || {
+        if span.is_dummy() {
+            return None;
+        }
+        let mut current = CAPTURED_SOURCES.lock().ok()?;
+        let capture = current.as_mut()?;
+        if capture.authored.is_empty() {
+            return None;
+        }
+        let lo = map.lookup_char_pos(span.lo());
+        let source = capture.authored.get_mut(&lo.file.stable_id)?;
+        let hi = map.lookup_char_pos(span.hi());
+        if lo.file.stable_id != hi.file.stable_id {
+            return None;
+        }
+        let positions = capture.input.documentation.get(&source.logical)?;
+        if let Some((name, text)) = source.source.take() {
+            source.registered = Some(map.new_source_file(name, text));
+        }
+        let file = source.registered.as_deref()?;
+        let authored_pos = |location: rustc_span::Loc| {
+            let at = positions.authored(SourceCoordinate {
+                line: i64::try_from(location.line).ok()?,
+                column: i64::try_from(location.col.to_usize()).ok()? + 1,
+            });
+            char_pos(file, at)
+        };
+        Some(Span::new(
+            authored_pos(lo)?,
+            authored_pos(hi)?,
+            SyntaxContext::root(),
+            None,
+        ))
+    };
+    project().unwrap_or(span)
+}
+
+/// Resolve a mapped scalar coordinate through rustc's authored line-start index.
+fn char_pos(file: &SourceFile, at: SourceCoordinate) -> Option<BytePos> {
+    let line = usize::try_from(at.line - 1).ok()?;
+    let column = usize::try_from(at.column - 1).ok()?;
+    let text = file.src.as_ref()?;
+    let lines = file.lines();
+    let start = lines.get(line)?.to_usize();
+    let end = lines.get(line + 1).map_or(text.len(), Pos::to_usize);
+    let slice = text.get(start..end)?;
+    let relative = slice
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(slice.len()))
+        .nth(column)?;
+    Some(file.start_pos + BytePos(u32::try_from(start + relative).ok()?))
 }
 
 /// Keep the invocation's capture available to rustc query threads only while its source map is active.
@@ -120,19 +198,27 @@ pub(crate) fn captured_source_scope(
         CapturedSources {
             input,
             registered: BTreeMap::new(),
+            authored: HashMap::new(),
             names,
         },
     );
     Ok(CapturedSourceScope(std::mem::replace(&mut *active, capture)))
 }
 
-/// Release unused texts and source-map registrations after the final native query, under the compilation lease.
+/// Release unused texts after the final native query. Pending native diagnostics keep their authored spans
+/// available through the end of the invocation.
 pub(crate) fn release_captured_sources() -> Result<(), String> {
-    let capture = CAPTURED_SOURCES
+    let mut active = CAPTURED_SOURCES
         .lock()
-        .map_err(|_| "captured source registry is poisoned")?
-        .take();
-    drop(capture);
+        .map_err(|_| "captured source registry is poisoned")?;
+    if let Some(capture) = active.as_mut()
+        && !capture.authored.is_empty()
+    {
+        capture.input.texts.clear();
+        capture.registered.clear();
+    } else {
+        *active = None;
+    }
     Ok(())
 }
 
