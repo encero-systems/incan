@@ -1,0 +1,10 @@
+[project]
+name = "caller_async"
+version = "1.0.0"
+
+[[rust.bin]]
+name = "caller_async"
+path = "src/main.rs"
+
+[dependencies]
+caller_case_policy = { path = "../policy" }

@@ -1,0 +1,10 @@
+[project]
+name = "caller_default_arity"
+version = "1.0.0"
+
+[[rust.bin]]
+name = "caller_default_arity"
+path = "src/main.rs"
+
+[dependencies]
+caller_case_policy = { path = "../policy" }

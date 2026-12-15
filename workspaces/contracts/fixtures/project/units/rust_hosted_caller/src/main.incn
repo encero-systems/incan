@@ -1,11 +1,9 @@
-# behavior: A Rust workspace binary can use both functions and the declared derives of its sibling Incan library (RFC 097)
+# behavior: Rust executes blocking Incan calls, passes full argument lists, and uses Incan derives (RFC 097)
 # fresh-project:
 # environment:
 #   INCAN_BAKERY=target/case-bakery
 # cli-commands:
-#   oven build app --profile release
+#   oven test app --profile release -k synchronous_binary_calls_incan --fail-on-empty --nocapture
 # expect-stdout-contains:
-#   compiled caller facet caller_case_policy (target)
-#   compiled caller_case
+#   bin-caller_case-tests::synchronous_binary_calls_incan PASSED
 # expect-stderr:
-

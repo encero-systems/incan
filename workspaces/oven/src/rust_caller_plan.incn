@@ -15,7 +15,7 @@ pub model CallerPlan:
     pub def provider_items(self, facet: LocalFacet) -> list[str]:
         """Return the checked names this provider must classify before its native identity is selected."""
         match self.providers.get(facet.key()):
-            Some(items) => return sorted(items.keys())
+            Some(items) => return sorted(list(set([caller_item(name) for name in items.keys()])))
             None => return []
 
     pub def select(self, facet: LocalFacet) -> LocalFacet:
@@ -63,7 +63,7 @@ pub def plan_callers(facets: list[LocalFacet]) -> Result[CallerPlan, str]:
             mut union = providers.get(edge.key(), {})
             for name in sorted(items.keys()):
                 path = required_text(items, name)?
-                if name == "*":
+                if caller_item(name) == "*":
                     return Err(f"Loaf {facet.package}, Rust facet at {path}: name the public caller items of {alias} explicitly")
                 if name not in union:
                     union[name] = JsonValue.string(f"Loaf {facet.package}, Rust facet at {path}")
@@ -75,3 +75,9 @@ pub def plan_callers(facets: list[LocalFacet]) -> Result[CallerPlan, str]:
         users=JsonValue.object(users),
         providers=JsonValue.object({key: JsonValue.object(providers[key]) for key in providers.keys()}),
     ))
+
+
+def caller_item(selection: str) -> str:
+    """Use the declaration name for native demand, retaining the selected namespace in the carrier plan."""
+    parts = selection.split("::")
+    return parts[len(parts) - 1]
