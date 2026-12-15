@@ -52,7 +52,7 @@ pub(super) fn checked_attempt(
     let collects_codegraph = request.collect_codegraph && (library || request.rust.local_headers.is_some());
     let mut analyzed = analyzed_attempt(request, graph_body_records, collects_codegraph, collected)?;
     let CheckedBodyInputs {
-        manifest,
+        mut manifest,
         mut requested,
         checked_local,
         runtime_callable_bindings,
@@ -170,6 +170,9 @@ pub(super) fn checked_attempt(
     } else {
         BTreeMap::new()
     };
+    if let Some(manifest) = &mut manifest {
+        crate::rust_caller_defaults::publish(manifest, &modules, &program.bodies[own..]);
+    }
     program.sources.extend(modules.into_iter().map(|module| module.source));
     program.complete_entry(
         unit,

@@ -84,6 +84,9 @@ pub struct OpenOwner {
     pub receiver: bool,
     /// Checked public visibility. Private methods are emitted only when another open item reaches them.
     pub public: bool,
+    /// Authored defaults shown on the projected native method, empty when all slots are required.
+    #[serde(default)]
+    pub default_docs: Vec<String>,
 }
 
 /// A declaration and its body, with locals zero through parameter count reserved.

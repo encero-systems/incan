@@ -16,6 +16,8 @@ pub mod corpus_recording;
 pub mod file_access;
 pub mod reuse_proof;
 
+pub use defaults::default_parameter_docs;
+
 mod array_views;
 mod assertions;
 mod assignments;
