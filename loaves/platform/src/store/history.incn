@@ -41,7 +41,7 @@ pub def set_history(root: Path, name: str, policy: HistoryPolicy) -> Result[None
     ensure_directory(locks)?
     held = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
     latest = snapshot(root, name)?
-    now = history_clock()?
+    now = history_clock(root, checkpoint=true)?
     mut histories = latest.histories.as_ref().clone()
     mut state = match histories.get(name):
         Some(existing) => existing
@@ -67,7 +67,7 @@ pub def settle_all(latest: Snapshot) -> Result[Snapshot, StoreError]:
     """Publish elapsed releases before collection traverses the available roots. The writer lock must be held."""
     if len(latest.histories.as_ref()) == 0:
         return Ok(latest)
-    now = history_clock()?
+    now = history_clock(latest.root)?
     mut histories = latest.histories.as_ref().clone()
     mut changed = false
     for name in latest.histories.as_ref().keys():
@@ -95,17 +95,28 @@ pub def selected_history(
 
 pub def acquire_revision(root: Path, name: str, revision: int, default: HistoryPolicy) -> Result[Snapshot, StoreError]:
     """Register a new lease only while the requested logical revision is still available."""
+    selected, _ = acquire_revision_with_age(root, name, revision, default)?
+    return Ok(selected)
+
+
+pub def acquire_revision_with_age(
+    root: Path, name: str, revision: int, default: HistoryPolicy,
+) -> Result[tuple[Snapshot, Option[int]], StoreError]:
+    """Lease the requested revision and supply the publication age when it is historical."""
     locks = root.joinpath("locks")
     ensure_directory(locks)?
     held = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
     latest, history = settle_history(snapshot(root, name)?, default)?
     if revision == history.current:
-        return Ok(latest)
+        return Ok((latest, None))
     for item in history.previous:
         if item.revision == revision:
             mut selected = read_manifest(root, item.generation, item.digest, name)?
             selected.pin = Some(Rc.new(lease(selected)?))
-            return Ok(selected)
+            published = match selected.histories.as_ref().get(name):
+                Some(state) => state.published_at
+                None => 0
+            return Ok((selected, Some(published)))
     return Err(failure(StoreFailure.Expired, name, f"revision {revision} is unavailable"))
 
 
@@ -117,7 +128,7 @@ pub def settle_history(
     mut state = match histories.get(latest.view):
         Some(existing) => existing
         None => ViewHistory(head=latest.generation, policy=default)
-    now = history_clock()?
+    now = history_clock(latest.root)?
     retained = available(state, now)
     mut expires: Option[Duration] = None
     if len(retained) > state.policy.keep_last:
