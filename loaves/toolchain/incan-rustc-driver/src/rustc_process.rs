@@ -1019,6 +1019,7 @@ mod tests {
             &NativeAnchors::default(),
             None,
             None,
+            Vec::new(),
         )
         .and_then(|publication| publication.stage(directory))
         .map_err(|error| error.message)

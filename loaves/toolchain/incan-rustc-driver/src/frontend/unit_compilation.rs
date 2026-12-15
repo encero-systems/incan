@@ -490,6 +490,8 @@ impl CheckedUnit<'_> {
             self.output,
             surface,
             &dependencies.anchors,
+            &self.project_root,
+            &native_documentation,
             closure,
         )?;
         self.timing.mark("native_inputs_prepared");
@@ -680,6 +682,8 @@ fn library_publication(
     output: &Path,
     surface: Option<StagedLibrarySurface>,
     anchors: &NativeAnchors,
+    root: &Path,
+    native_documentation: &crate::spans::NativeDocumentation,
     closure: impl FnOnce(&LibraryManifest) -> LoafNativeClosure,
 ) -> Result<Option<(LoafPublicationStage, PreparedLoafPublication)>, String> {
     let Some(mut manifest) = program.manifest.take() else {
@@ -697,8 +701,28 @@ fn library_publication(
     drop(checker);
     loaves.validate_demands().map_err(|error| error.to_string())?;
     drop(loaves);
+    let position_records = native_documentation
+        .iter()
+        .map(|(path, positions)| {
+            let file = Path::new(path)
+                .strip_prefix(root)
+                .map_err(|_| format!("source position record is outside the declaring Loaf: {path}"))?;
+            let file = file.to_str().ok_or("source position record file is not UTF-8")?;
+            incan_frontend::library_manifest::compiler_records::source_position_record(file, positions)
+                .map_err(|error| error.to_string())
+        })
+        .collect::<Result<_, String>>()?;
     let StagedLibrarySurface { surface, stage } = surface.ok_or("library plan has no prepared executable surface")?;
-    let prepared = prepare_loaf_publication(directory, manifest, surface, &closure, anchors, graph, Some(&install))
-        .map_err(|error| error.to_string())?;
+    let prepared = prepare_loaf_publication(
+        directory,
+        manifest,
+        surface,
+        &closure,
+        anchors,
+        graph,
+        Some(&install),
+        position_records,
+    )
+    .map_err(|error| error.to_string())?;
     Ok(Some((stage, prepared)))
 }
