@@ -1,0 +1,278 @@
+"""Publish an owner's checked Crumb rows and select them through an immutable Bakery generation."""
+
+from std.encoding.hex import hexlify, unhexlify
+from std.fs import Path
+from std.json import JsonValue
+from std.primitives.crumb.values import Value
+from std.primitives.locking import LockGuard
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import (
+    Snapshot, Transaction, begin_compared, check_retained, commit_pinned, get, read_manifest, stage_delete,
+    stage_put, view_snapshot,
+)
+from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store.record_index import RecordIndex
+from pub::incan_platform.store.record_journal import RecordJournal
+from pub::incan_platform.store.record_rows import StoreRow
+from bakery import bakery, claim
+from error_text import json_result
+from files import json_text, parse_json, read, write
+from json_fields import array_value, required_items, required_text, string_value
+from store_path_conversion import store_path, snapshot
+from driver_command import driver_command
+from toolchain import Toolchain
+from unit_freshness import fingerprint
+
+pub const ROWS_ENTRY: str = "unit.incnrows"
+const COLLECTION: str = "incan.codegraph/1"
+const DIRECTORY: str = "incan.codegraph/1\tdirectory"
+const ORIGINS: str = "incan.codegraph/1\torigins"
+const ARTIFACT: str = "incan.codegraph/1\tartifact"
+const HEADER_ROW: str = "row/header/"
+
+
+def owner_view(owner: str) -> Result[str, str]:
+    """Select the same journal and row inventory across an owner's builds and edits."""
+    return Ok("codegraph-" + fingerprint([COLLECTION, owner])?)
+
+
+pub def claim_owner(owner: str) -> Result[LockGuard, str]:
+    """Hold an owner from its final input validation until its checked publication is visible."""
+    return claim(bakery()?, owner_view(owner)?)
+
+
+model RowAddress:
+    """The stable row key and its exact canonical selector, if it is a checked declaration."""
+
+    kind: str
+    key: str
+    identity: str = ""
+
+    def directory_entry(self) -> str:
+        """Keep projection order and the index assignment in the same commit as the rows."""
+        return f"{self.kind}\t{self.key}\t{self.identity}"
+
+
+def addresses(selected: Snapshot) -> Result[list[RowAddress], str]:
+    """Read the selected owner's row directory without opening its data rows."""
+    match store_result(get(selected, DIRECTORY))?:
+        None => return Ok([])
+        Some(raw) =>
+            document = raw.decode("utf-8", "strict").map_err((error) => str(error))?
+            mut result: list[RowAddress] = []
+            for line in document.split("\n"):
+                fields = line.split("\t")
+                if len(fields) != 3 or fields[0] == "" or not fields[1].startswith("row/"):
+                    return Err("invalid committed codegraph row directory")
+                result.append(RowAddress(kind=fields[0], key=fields[1], identity=fields[2]))
+            return Ok(result)
+
+
+def row_shape() -> StoreRow:
+    """Hold the producer's typed Crumb payload together with its independent field table and selection keys."""
+    return StoreRow.define(b"cgstor\x00", "incan.codegraph.stored-row/1", [
+        ("kind", "string"), ("id", "string"), ("fields", "list<string>"), ("data", "binary"),
+    ])
+
+
+def native_answer(toolchain: Toolchain, arguments: list[str]) -> Result[str, str]:
+    """Run only the graph codec, forwarding a refusal before any result is published."""
+    mut command = driver_command(toolchain)?
+    command.args(arguments)
+    result = command.output().map_err((error) => str(error))?
+    if not result.status.success():
+        return Err(result.stderr.decode("utf-8", "strict").map_err((error) => str(error))?)
+    return result.stdout.decode("utf-8", "strict").map_err((error) => str(error))
+
+
+pub def publish_rows(graph: Path, owner: str, original: str, toolchain: Toolchain) -> Result[str, str]:
+    """
+    Transfer one successful checked export into the same Bakery as the build's records.
+    1. Stage the changed rows and change log against the owner's current view.
+    2. Bind the graph handle to that exact committed generation.
+    """
+    store = bakery()?
+    view = owner_view(owner)?
+    selected = store_result(snapshot(store, view))?
+    transport = native_answer(toolchain, ["--codegraph-store-rows", graph.0])?
+    lines = transport.split("\n")
+    if len(lines) < 3:
+        return Err("the checked graph publisher produced no rows")
+    # 1. One compared commit advances the rows, mappings, and stable-key journal together.
+    mut transaction = begin_compared(selected)
+    stage_graph(selected, transaction, lines)?
+    stage_put(transaction, ARTIFACT, original.encode("utf-8"))
+    publication = store_result(commit_pinned([transaction], view))?
+    published = publication.snapshot
+    # 2. A later owner edit can advance the view while this request keeps reading its own generation.
+    return Ok(f"{view}\t{published.generation}\t{published.digest}\t{published.index}\t{original}\n")
+
+
+def stage_graph(selected: Snapshot, mut transaction: Transaction, lines: list[str]) -> Result[None, str]:
+    """Replace the exact owner inventory, reusing equal rows and logging only its changed keys."""
+    prior = addresses(selected)?
+    shape = row_shape()
+    mut index = RecordIndex.open(selected, COLLECTION)
+    for row in prior:
+        if row.identity != "":
+            store_result(index.replace(row.identity, Some(row.key), None))?
+    mut directory: list[str] = []
+    mut observed: set[str] = set()
+    for line in lines[1:]:
+        if line == "":
+            continue
+        row = parse_json(line)?
+        address, encoded = encode_row(row, shape)?
+        if address.key in observed:
+            return Err(f"duplicate checked graph key {address.key}")
+        observed.add(address.key)
+        directory.append(address.directory_entry())
+        stage_put(transaction, address.key, encoded)
+        if address.identity != "":
+            store_result(index.replace(address.identity, None, Some(address.key)))?
+    for row in prior:
+        if row.key not in observed:
+            stage_delete(transaction, row.key)
+            observed.add(row.key)
+    store_result(index.stage(transaction))?
+    store_result(RecordJournal.open(selected, COLLECTION).observe(transaction, observed))?
+    stage_put(transaction, DIRECTORY, "\n".join(directory).encode("utf-8"))
+    stage_put(transaction, ORIGINS, lines[0].encode("utf-8"))
+    return Ok(None)
+
+
+def encode_row(row: JsonValue, shape: StoreRow) -> Result[tuple[RowAddress, bytes], str]:
+    """Admit the producer's metadata without reinterpreting a row's semantic fields."""
+    kind = required_text(row, "kind")?
+    id = required_text(row, "id")?
+    key = f"row/{kind}/" + hexlify(id.encode("utf-8"))
+    mut address = RowAddress(kind=kind, key=key)
+    identity = json_result(row.require("identity"))?
+    if not identity.is_null():
+        address.identity = json_text(identity)?
+    mut names: list[Value] = []
+    for field in required_items(row, "fields")?:
+        names.append(Value.Text(string_value(field)?))
+    data = unhexlify(required_text(row, "encoded")?).map_err((error) => f"invalid Crumb bytes in {key}: {error}")?
+    encoded = store_result(shape.encode(key, [Value.Text(kind), Value.Text(id), Value.List(names), Value.Binary(data)]))?
+    return Ok((address, encoded))
+
+
+pub def open_rows(entry: Path) -> Result[Snapshot, str]:
+    """Read and retain the exact committed view named by a published graph handle."""
+    match retained_rows(entry)?:
+        Some(selected) => return Ok(selected)
+        None => return Err(f"codegraph publication expired: {entry.0}")
+
+
+pub def retained_rows(entry: Path) -> Result[Option[Snapshot], str]:
+    """Reopen the publication through its retained root, or classify a collected root as a cache miss."""
+    fields = location(entry)?
+    store = bakery()?
+    current = store_result(snapshot(store, fields[0]))?
+    digest = fields[4].encode("utf-8")
+    if store_result(get(current, ARTIFACT))? == Some(digest):
+        return Ok(Some(current))
+    if current.index == fields[3]:
+        return Err(f"codegraph publication selects a different artifact: {entry.0}")
+    generation = json_result(parse_json(fields[1])?.expect_int())?
+    mut requested = current.clone()
+    requested.generation = generation
+    requested.digest = fields[2]
+    match check_retained(requested):
+        Err(error) =>
+            if error.kind == StoreFailure.Expired:
+                return Ok(None)
+            return Err(error.message())
+        Ok(_) => pass
+    selected = store_result(read_manifest(store_path(store), generation, fields[2], fields[0]))?
+    held = store_result(view_snapshot(selected, fields[0]))?
+    if held.index != fields[3] or store_result(get(held, ARTIFACT))? != Some(digest):
+        return Err(f"codegraph publication selects a different artifact: {entry.0}")
+    return Ok(Some(held))
+
+
+def location(entry: Path) -> Result[list[str], str]:
+    """Admit the location and artifact content identity captured when rows were published."""
+    fields = read(entry)?.strip().split("\t")
+    if len(fields) != 5 or not fields[0].startswith("codegraph-") or fields[3] == "" or len(fields[4]) != 64:
+        return Err(f"invalid codegraph publication {entry.0}")
+    return Ok(fields)
+
+
+pub def artifact_digest(entry: Path) -> Result[str, str]:
+    """Preserve the public snapshot identity of the compiler's exact export."""
+    data = required_data(open_rows(entry)?, ARTIFACT)?
+    return data.decode("utf-8", "strict").map_err((error) => str(error))
+
+
+pub def project_rows(
+    entry: Path, root: Path, group: str, fields: str, toolchain: Toolchain, identity: str = "",
+) -> Result[str, str]:
+    """Project only the requested kinds from the admitted owner snapshot, preserving producer order."""
+    selected = open_rows(entry)?
+    if group == "origins":
+        origins = parse_json(required_data(selected, ORIGINS)?.decode("utf-8", "strict").map_err((error) => str(error))?)?
+        mut lines: list[str] = []
+        for origin in array_value(origins)?:
+            lines.append(json_text(origin)?)
+        return Ok("\n".join(lines))
+    shape = row_shape()
+    if identity != "":
+        return render_rows(root, fields, toolchain, indexed_rows(selected, identity, shape)?)
+    wanted = group.split(",")
+    mut lines: list[str] = []
+    for row in addresses(selected)?:
+        if group == "" or row.kind == "header" or row.kind in wanted or (
+            "nodes" in wanted and row.kind in ["module", "declaration"]
+        ):
+            lines.append(project_row(shape, row.key, required_data(selected, row.key)?)?)
+    return render_rows(root, fields, toolchain, lines)
+
+
+def indexed_rows(selected: Snapshot, identity: str, shape: StoreRow) -> Result[list[str], str]:
+    """Look up one canonical definition and its header without reading the owner's row directory."""
+    mut lines = [project_row(shape, HEADER_ROW, required_data(selected, HEADER_ROW)?)?]
+    if let Some(record) = store_result(RecordIndex.open(selected, COLLECTION).lookup(identity))?:
+        lines.append(project_row(shape, record.key, record.binding.value)?)
+    return Ok(lines)
+
+
+def render_rows(root: Path, fields: str, toolchain: Toolchain, lines: list[str]) -> Result[str, str]:
+    """Pass only selected authenticated rows to the common checked graph projection."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    input = temporary.path().joinpath("rows.jsonl")
+    write(input, "\n".join(lines))?
+    projection = match fields == "":
+        true => "{}"
+        false => fields
+    return native_answer(toolchain, ["--read-codegraph-store-rows", input.0, root.0, projection])
+
+
+def required_data(selected: Snapshot, key: str) -> Result[bytes, str]:
+    """A listed row must be present in the same committed view as its directory."""
+    match store_result(get(selected, key))?:
+        Some(data) => return Ok(data)
+        None => return Err(f"committed codegraph row is missing: {key}")
+
+
+def project_row(shape: StoreRow, key: str, data: bytes) -> Result[str, str]:
+    """Return the authenticated Crumb row and its field table for the existing native graph decoder."""
+    cells = store_result(shape.decode(key, data))?
+    if let Value.Text(kind) = cells[0]:
+        if let Value.Text(id) = cells[1]:
+            if let Value.List(names) = cells[2]:
+                if let Value.Binary(raw) = cells[3]:
+                    mut fields: list[JsonValue] = []
+                    for field in names:
+                        if let Value.Text(name) = field:
+                            fields.append(JsonValue.string(name))
+                        else:
+                            return Err(f"invalid codegraph field name in {key}")
+                    return json_text(JsonValue.object({
+                        "kind": JsonValue.string(kind), "id": JsonValue.string(id), "identity": JsonValue.null(),
+                        "fields": JsonValue.array(fields),
+                        "encoded": JsonValue.string(hexlify(raw)),
+                    }))
+    return Err(f"invalid stored codegraph model in {key}")
