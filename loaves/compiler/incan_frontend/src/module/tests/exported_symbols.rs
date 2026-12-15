@@ -77,6 +77,7 @@ fn test_exported_symbols_empty_program() {
     let program = Program {
         declarations: vec![],
         source_path: None,
+        declaration_documentation: Vec::new(),
         warnings: vec![],
     };
     let exports = exported_symbols(&program);
@@ -102,6 +103,7 @@ fn test_exported_symbols_model() -> Result<(), Box<dyn std::error::Error>> {
     let program = Program {
         declarations: vec![make_spanned(Declaration::Model(model))],
         source_path: None,
+        declaration_documentation: Vec::new(),
         warnings: vec![],
     };
     let exports = exported_symbols(&program);
@@ -134,6 +136,7 @@ fn test_exported_symbols_class() -> Result<(), Box<dyn std::error::Error>> {
     let program = Program {
         declarations: vec![make_spanned(Declaration::Class(class))],
         source_path: None,
+        declaration_documentation: Vec::new(),
         warnings: vec![],
     };
     let exports = exported_symbols(&program);
@@ -182,6 +185,7 @@ fn test_exported_symbols_enum_with_variants() -> Result<(), Box<dyn std::error::
     let program = Program {
         declarations: vec![make_spanned(Declaration::Enum(enum_decl))],
         source_path: None,
+        declaration_documentation: Vec::new(),
         warnings: vec![],
     };
     let exports = exported_symbols(&program);
@@ -230,6 +234,7 @@ fn test_exported_symbols_newtype() -> Result<(), Box<dyn std::error::Error>> {
     let program = Program {
         declarations: vec![make_spanned(Declaration::Newtype(newtype))],
         source_path: None,
+        declaration_documentation: Vec::new(),
         warnings: vec![],
     };
     let exports = exported_symbols(&program);
@@ -258,6 +263,7 @@ fn test_exported_symbols_trait() -> Result<(), Box<dyn std::error::Error>> {
     let program = Program {
         declarations: vec![make_spanned(Declaration::Trait(trait_decl))],
         source_path: None,
+        declaration_documentation: Vec::new(),
         warnings: vec![],
     };
     let exports = exported_symbols(&program);
@@ -285,6 +291,7 @@ fn test_exported_symbols_function() -> Result<(), Box<dyn std::error::Error>> {
     let program = Program {
         declarations: vec![make_spanned(Declaration::Function(func))],
         source_path: None,
+        declaration_documentation: Vec::new(),
         warnings: vec![],
     };
     let exports = exported_symbols(&program);
@@ -369,6 +376,7 @@ fn test_exported_symbols_ignores_module_imports() {
     let program = Program {
         declarations: vec![make_spanned(Declaration::Import(import))],
         source_path: None,
+        declaration_documentation: Vec::new(),
         warnings: vec![],
     };
     let exports = exported_symbols(&program);
@@ -402,6 +410,7 @@ fn test_exported_symbols_reexports_from_import_items() -> Result<(), Box<dyn std
             alias: None,
         }))],
         source_path: None,
+        declaration_documentation: Vec::new(),
         warnings: vec![],
     };
     let exports = exported_symbols(&program(Visibility::Public));
@@ -423,6 +432,7 @@ fn test_exported_symbols_ignores_docstrings() {
     let program = Program {
         declarations: vec![make_spanned(Declaration::Docstring("Module documentation".to_string()))],
         source_path: None,
+        declaration_documentation: Vec::new(),
         warnings: vec![],
     };
     let exports = exported_symbols(&program);
@@ -440,6 +450,7 @@ fn test_exported_symbols_const() -> Result<(), Box<dyn std::error::Error>> {
     let program = Program {
         declarations: vec![make_spanned(Declaration::Const(konst))],
         source_path: None,
+        declaration_documentation: Vec::new(),
         warnings: vec![],
     };
     let exports = exported_symbols(&program);
@@ -462,6 +473,7 @@ fn test_exported_symbols_static() -> Result<(), Box<dyn std::error::Error>> {
     let program = Program {
         declarations: vec![make_spanned(Declaration::Static(static_decl))],
         source_path: None,
+        declaration_documentation: Vec::new(),
         warnings: vec![],
     };
     let exports = exported_symbols(&program);
@@ -519,6 +531,7 @@ fn test_exported_symbols_multiple_declarations() {
             make_spanned(Declaration::Trait(trait_decl)),
         ],
         source_path: None,
+        declaration_documentation: Vec::new(),
         warnings: vec![],
     };
     let exports = exported_symbols(&program);

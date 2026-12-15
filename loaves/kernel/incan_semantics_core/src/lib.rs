@@ -38,6 +38,8 @@ pub mod executable_representation;
 mod facts;
 mod hir;
 pub mod namespace;
+/// Source-file position maps shared by checked publication and native compilation.
+pub mod native_positions;
 pub mod receipts;
 pub mod record_identity;
 pub mod registry_value_types;
