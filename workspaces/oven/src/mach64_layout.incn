@@ -1,0 +1,11 @@
+"""Common little-endian Mach-O readers."""
+
+pub def little_u32(contents: bytes, offset: int) -> Result[int, str]:
+    """Read one bounded little-endian 32-bit Mach-O field."""
+    if offset < 0 or offset + 4 > len(contents):
+        return Err("Mach-O integer extends beyond the executable")
+    return Ok(
+        int(contents[offset]) + int(contents[offset + 1]) * 256 + int(contents[offset + 2]) * 65536 + int(
+            contents[offset + 3],
+        ) * 16777216,
+    )
