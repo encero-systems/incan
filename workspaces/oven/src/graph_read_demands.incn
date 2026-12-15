@@ -34,7 +34,7 @@ class DemandLog:
         self.items = []
         self.enabled = enabled
 
-    pub def select(mut self, role: str, view: Snapshot, key: str) -> None:
+    pub def select(mut self, role: str, view: Borrowed[Snapshot], key: str) -> None:
         """When capture is enabled, pair the graph key and role with the selected snapshot identity."""
         if self.enabled:
             self.items.append(GraphDemand(role=role, store=view.root.value, generation=view.generation,
@@ -61,7 +61,7 @@ pub def begin_graph_demands(enabled: bool) -> None:
     DEMANDS.begin(enabled)
 
 
-pub def note_graph_demand(role: str, view: Snapshot, key: str) -> None:
+pub def note_graph_demand(role: str, view: Borrowed[Snapshot], key: str) -> None:
     """When capture is enabled, record the selected graph role, snapshot, and key."""
     DEMANDS.select(role, view, key)
 

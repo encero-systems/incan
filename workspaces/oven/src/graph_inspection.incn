@@ -21,6 +21,7 @@ from graph_cache import (
     unchecked_warning,
 )
 from graph_dependencies import GraphDependencies, prepare_graph, unit_natives, unit_loaves, unit_rust_root
+from graph_exports import portable_projection
 from observation import Ledger, trace, watch_inputs, watched_inputs
 from graph_pages import GraphPage, publish_page, request_key, warm_page
 from graph_incan import inspect_incan, inspect_incan_with_unit
@@ -999,7 +1000,9 @@ def export_records(
     for unit in dependencies:
         if not unit.path.is_file():
             continue
-        references.append(dependency_reference(unit, ledger)?)
+        mut exported = unit.clone()
+        exported.path = portable_projection(unit.path, toolchain)?
+        references.append(dependency_reference(exported, ledger)?)
     save_observations(ledger)
     header["dependencies"] = JsonValue.array(references)
     return Ok([JsonValue.object(header)] + records[1:])
@@ -1194,10 +1197,11 @@ def read_records(
     mut header: Dict[str, JsonValue] = {}
     mut languages: list[str] = []
     mut contexts: list[JsonValue] = []
+    identity = canonical_definition_term(definition)
     for unit in paths:
         started = Instant.now()
         # 1. Each unit's records are read for the group the query needs, one JSON document to a line.
-        document = unit.read_graph(toolchain, group)?
+        document = unit.read_graph(toolchain, group, identity=identity)?
         mut package_name = unit.package.clone()
         author = selected_author(unit, author_root)
         for line in document.split("\n"):
@@ -1257,6 +1261,16 @@ def definition_candidate(record: JsonValue, term: str) -> bool:
     if text(record, "record") != "declaration":
         return false
     return term.startswith("symbol:") or matches(record, term)
+
+
+def canonical_definition_term(term: Option[str]) -> str:
+    """Use the committed point index when a definition term names a checked canonical identity."""
+    if let Some(value) = term:
+        if value.startswith("{"):
+            if let Ok(identity) = parse(value):
+                if identity.get("declaration_span") is not None:
+                    return value
+    return ""
 
 
 def check_identity(unit: GraphUnit, header: JsonValue) -> Result[None, str]:
