@@ -12,7 +12,6 @@ from codegen import rust_iteration
 from features import FeatureRequest
 from files import json_text, parse_json, read
 from graph_bindings import read_graph_bindings
-from graph_header import check_identity, header_languages
 from graph_cache import (
     VIEW_CHANGED,
     pin_graph_views,
@@ -20,6 +19,7 @@ from graph_cache import (
     cache_file,
     save_observations,
     tree_inputs,
+    is_unchecked,
     unchecked_note,
     unchecked_refusal,
     unchecked_warning,
@@ -42,6 +42,12 @@ from graph_queries import (
     text,
 )
 from graph_identity import keyed, link_keys, declaration_digests
+from graph_interop import program_product
+from graph_interop_rows import interop_rows
+from incan_units import program_binary
+from graph_read_metadata import check_identity, header_languages, provider_keys
+pub from graph_read_metadata import dependency_reference
+from graph_filters import ExportFilter
 from graph_snapshot import (
     artifact_observations,
     current_snapshot_match,
@@ -78,10 +84,12 @@ pub const VALUE_OPTIONS: FrozenList[str] = [
     "--task",
     "--budget",
     "--coverage-report",
+    "--language",
+    "--provenance",
 ]
 # The versions of the cache keys for ordinary answers and raw exports.
 const PRESENTATION_DOMAIN: str = "incan.codegraph.presentation/19"
-const EXPORT_PRESENTATION_DOMAIN: str = "incan.codegraph.export-presentation/1"
+const EXPORT_PRESENTATION_DOMAIN: str = "incan.codegraph.export-presentation/2"
 # Keep the private typed envelope distinct from either CLI definitions format in the existing answer cache.
 const MCP_DEFINITIONS_FORMAT: str = "mcp-definitions/1"
 const MCP_RELATIONSHIPS_FORMAT: str = "mcp-relationships/1"
@@ -93,6 +101,7 @@ pub model GraphOptions:
 
     pub path: str = ""
     pub profile: str = "debug"
+    pub filter: ExportFilter = ExportFilter()
     pub format: str = "jsonl"
     pub query: str = ""
     pub term: str = ""
@@ -166,7 +175,7 @@ pub model GraphOptions:
         parts = parts + [str(self.limit), str(self.strict), str(self.allow_errors), self.stale]
         if self.match_export_modes:
             parts.append("status:export-modes/1")
-        parts = parts + [self.task, str(self.budget), ",".join(self.request.features)]
+        parts = parts + [self.task, str(self.budget), ",".join(self.request.features)] + self.filter.key()
         parts = parts + [str(self.request.default_features), str(self.request.all_features)]
         for name in sorted([name for name in self.substitutes.keys()]):
             parts.append(f"substitute:{name}={self.substitutes[name]}")
@@ -253,6 +262,7 @@ pub def options(arguments: list[str]) -> Result[GraphOptions, str]:
         return Err("--task cannot be combined with --query or --stale")
     if result.query != "" and result.query not in QUERY_KINDS:
         return Err(f"unknown graph query `{result.query}`")
+    result.filter.validate(result.raw_export())?
     return Ok(result)
 
 
@@ -262,6 +272,8 @@ pub def help_text() -> str:
         USAGE,
         [
             "  --format json|jsonl|compact  Output format (default jsonl); compact requires --task.",
+            "  --language LANGUAGE         Export only records of the given language.",
+            "  --provenance PROVENANCE     Export only records with the given provenance.",
             "  --profile NAME              Select the artifact profile (default debug).",
             "  --query KIND TERM           Query defs, refs, callers, callees or imports.",
             "  --limit N                   Maximum query hits (default 20; minimum 0).",
@@ -287,6 +299,10 @@ def apply_flag(mut result: GraphOptions, flag: str, item: str) -> Result[None, s
         result.profile = item
     elif flag == "--format":
         result.format = item
+    elif flag == "--language":
+        result.filter.language = item
+    elif flag == "--provenance":
+        result.filter.provenance = item
     elif flag == "--limit":
         result.limit = limit_of(item)?
     elif flag == "--task":
@@ -504,7 +520,14 @@ def inspection_graphs(path: Path, selected: GraphOptions, toolchain: Toolchain) 
     """Select graphs for an Incan source or for the Rust project owning the given path."""
     source = entry_source(path)
     if source.is_file() and source.name().endswith(".incn"):
-        return inspect_source(source, selected.profile, toolchain, selected.substitutes, selected.request)
+        return inspect_source(
+            source,
+            selected.profile,
+            toolchain,
+            selected.substitutes,
+            selected.request,
+            program_receipts=selected.needs_snapshot(),
+        )
     root = owning_project(path, selected.path)?
     return inspect_rust(
         root,
@@ -689,7 +712,7 @@ def presentation_inputs(
         selected.query,
         selected.term,
     ]
-    inputs = inputs + [str(selected.limit), str(selected.strict)]
+    inputs = inputs + [str(selected.limit), str(selected.strict)] + selected.filter.key()
     inputs = inputs + [selected.task, str(selected.budget)]
     boost_values = JsonValue.object(
         {key: JsonValue.int(preferences[key]) for key in sorted([key for key in preferences.keys()])},
@@ -778,7 +801,7 @@ def render(
             return render_hits(hits, selected.limit, true)
         hits = query(records, selected.query, selected.term, anchor_root(Path(root)).0)
         return render_hits(hits, selected.limit, false)
-    records = export_records(paths, root, selected, toolchain, degraded, snapshot)? + process
+    records = selected.filter.records(export_records(paths, root, selected, toolchain, degraded, snapshot)? + process)
     if selected.format == "json":
         return Ok(RenderedGraph(text=json_text(JsonValue.array(records))?))
     return Ok(RenderedGraph(text="\n".join([json_text(record)? for record in records])))
@@ -1013,44 +1036,7 @@ def export_records(
         references.append(dependency_reference(exported, ledger)?)
     save_observations(ledger)
     header["dependencies"] = JsonValue.array(references)
-    return Ok([JsonValue.object(header)] + records[1:])
-
-
-pub def dependency_reference(unit: GraphUnit, mut ledger: Ledger) -> Result[JsonValue, str]:
-    """
-    Address original immutable graph bytes by digest, retaining their package and source-anchor provenance. The digest
-    comes through the requesting project's artifact observations, so a settled graph is hashed once, not per export.
-    """
-    mut fields: Dict[str, JsonValue] = {}
-    fields["id"] = JsonValue.string(f"graph:sha256:{ledger.digest(unit.path)?}")
-    fields["graph"] = JsonValue.string(unit.path.0)
-    fields["root_path"] = JsonValue.string(unit.root.0)
-    fields["package"] = JsonValue.string(unit.package)
-    fields["version"] = JsonValue.string(unit.version)
-    return Ok(JsonValue.object(fields))
-
-
-def provider_keys(paths: list[GraphUnit], toolchain: Toolchain) -> Result[list[JsonValue], str]:
-    """Read only identity columns from published declarations; dependency payloads never enter an export."""
-    columns = [JsonValue.string(field) for field in ["record", "id", "kind", "stable_identity"]]
-    fields = json_text(JsonValue.object({"declaration": JsonValue.array(columns)}))?
-    mut records: list[JsonValue] = []
-    for unit in paths:
-        mut package = unit.package.clone()
-        for line in unit.read_graph(toolchain, "declaration", fields)?.split("\n"):
-            if line == "":
-                continue
-            mut record = parse_json(line)?
-            if text(record, "record") == "header":
-                check_identity(unit, record)?
-                package = text(record.get("package").unwrap_or(JsonValue.null()), "name")
-            else:
-                if let Some(publication) = unit.native_publication:
-                    mut declared = json_result(record.expect_object())?
-                    declared["native_publication"] = publication
-                    record = JsonValue.object(declared)
-                records.append(keyed(record, package)?)
-    return Ok(records)
+    return Ok([JsonValue.object(header)] + records[1:] + interop_rows(local, records)?)
 
 
 def context_index(
@@ -1107,6 +1093,7 @@ def inspect_source(
     toolchain: Toolchain,
     substitutes: Dict[str, str],
     request: FeatureRequest = FeatureRequest(),
+    program_receipts: bool = false,
 ) -> Result[list[GraphUnit], str]:
     """
     Inspect the source closure through checked interfaces, without building an Incan library.
@@ -1134,7 +1121,7 @@ def inspect_source(
             if declared.mixed:
                 paths.extend(inspect_mixed_source(source, root, prepared, toolchain)?)
             elif source.name() != "lib.incn":
-                paths.append(own_unit_graph(source, root, prepared, toolchain)?)
+                paths.append(own_unit_graph(source, root, prepared, toolchain, program_receipts)?)
             # 4. The standard Loaves the units reach join, except the one the project itself is.
             standard = standard_graphs(
                 root,
@@ -1153,13 +1140,14 @@ def own_unit_graph(
     root: Path,
     prepared: GraphDependencies,
     toolchain: Toolchain,
+    program_receipts: bool,
 ) -> Result[GraphUnit, str]:
     """The graph of a source of the project's own target unit, checked against the interfaces of its dependencies."""
     for facet in prepared.facets:
         if facet.project == root.0 and facet.domain.value() == "target":
             loaves = unit_loaves(facet, prepared.interfaces, prepared.request.manifests)?
             natives = unit_natives(facet, prepared.built, prepared.request, loaves)?
-            graph, _ = inspect_incan_with_unit(
+            graph, ready = inspect_incan_with_unit(
                 source,
                 prepared.request.profile,
                 toolchain,
@@ -1173,7 +1161,10 @@ def own_unit_graph(
                 facets=prepared.facets,
                 own_rust=unit_rust_root(facet, prepared.built, prepared.request)?,
             )?
-            return Ok(GraphUnit(path=graph, root=root, source_root=root.0))
+            mut product: Option[JsonValue] = None
+            if program_receipts and not is_unchecked(graph):
+                product = program_product(ready, toolchain, program_binary(ready))?
+            return Ok(GraphUnit(path=graph, root=root, source_root=root.0, program_product=product))
     return Err("inspection selected no source unit")
 
 

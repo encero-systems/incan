@@ -1,0 +1,10 @@
+[project]
+name = "receipt_consumer"
+version = "0.1.0"
+
+[dependencies]
+receipt_provider = { path = "../provider" }
+
+[rust]
+type = "lib"
+build-script = false

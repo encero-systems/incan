@@ -29,7 +29,8 @@ from fixture import Fixture, begin_fresh_run, discover_family, materialize
 from run import Outcome, clear_trace, invoke, set_case_jobs, set_timeout, trace_file, unit_notes
 from formatting import compare_format
 from graph import compare_graph
-from graph_native_commands import MIXED_RECEIPT_CASE
+from graph_native_commands import INTEROP_RECEIPT_CASE, MIXED_RECEIPT_CASE
+from graph_interop_contract import check_interop_receipts
 from check_edits import compare_check_edits
 from macro_reach import compare_external_macro_reach, compare_macro_reach, compare_native_macro_load
 from cli import compare_cli
@@ -867,6 +868,10 @@ def case_failures(
             Ok(found) => failures = found
     elif fixture.family == "format":
         match compare_format(incan, project, header, program.source):
+            Err(reason) => failures.append(reason)
+            Ok(found) => failures = found
+    elif fixture.case_name() == INTEROP_RECEIPT_CASE:
+        match check_interop_receipts(incan, project, header):
             Err(reason) => failures.append(reason)
             Ok(found) => failures = found
     elif fixture.family == "graph":

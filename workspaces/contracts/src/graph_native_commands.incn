@@ -3,12 +3,15 @@
 from rust::std::env import var
 from std.fs import Path
 
+pub const INTEROP_RECEIPT_CASE: str = "graph/rust/interop_receipt"
 pub const MIXED_RECEIPT_CASE: str = "graph/rust/mixed_receipt"
 pub const CHECKED_PROVIDER: str = "deps/checked"
 
 
 pub def native_graph_commands(selector: str, fixture: Path) -> list[list[str]]:
     """The companion builds a graph protocol runs in addition to its authored inspections."""
+    if selector == INTEROP_RECEIPT_CASE:
+        return [interop_fixture_build()]
     if selector == MIXED_RECEIPT_CASE:
         return [mixed_fixture_run()]
     provider = Path(CHECKED_PROVIDER)
@@ -21,6 +24,11 @@ pub def native_graph_commands(selector: str, fixture: Path) -> list[list[str]]:
             false => "release"
         commands.append(lsp_build_arguments(profile))
     return commands
+
+
+pub def interop_fixture_build() -> list[str]:
+    """The build whose native receipt joins the Incan and Rust declarations."""
+    return ["build", "src/main.incn", "--engine-report"]
 
 
 pub def mixed_fixture_run() -> list[str]:

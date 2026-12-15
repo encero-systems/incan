@@ -265,7 +265,7 @@ pub(crate) fn declarations(
                 internal: false,
                 name: path(tcx, def),
                 span: source.clone(),
-                provenance: CodegraphProvenance::Checked,
+                provenance: CodegraphProvenance::RustInspection,
                 degraded: false,
             }));
         }
@@ -291,7 +291,7 @@ pub(crate) fn declarations(
             semantic_digest: signature.map(|signature| signature.digest),
             doc_digest: None,
             span: source,
-            provenance: CodegraphProvenance::Checked,
+            provenance: CodegraphProvenance::RustInspection,
             degraded: false,
         }));
     }
@@ -373,7 +373,7 @@ fn imports(tcx: TyCtxt<'_>, records: &mut Vec<CodegraphRecord>) {
                 }
                 .to_owned(),
                 span: Some(source),
-                provenance: CodegraphProvenance::Checked,
+                provenance: CodegraphProvenance::RustInspection,
                 degraded: false,
             }));
         }
