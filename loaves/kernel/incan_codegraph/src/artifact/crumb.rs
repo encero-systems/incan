@@ -13,6 +13,8 @@ mod directory;
 mod envelope;
 #[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_hash.rs"]
 mod hash;
+#[path = "legacy.rs"]
+mod legacy;
 #[path = "model.rs"]
 mod model;
 #[path = "reader.rs"]
@@ -37,6 +39,7 @@ use rows::Meta;
 use rows::{ReadInputs, Record, Rows, admit, read_rows};
 
 pub(super) use directory::{decode_origins, encode_origins, read_first_row};
+pub(super) use legacy::{LEGACY_GRAPH_VERSION, LegacyGraph};
 pub(super) use reader::GraphColumns;
 pub(super) use writer::GraphWriter;
 #[cfg(test)]

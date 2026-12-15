@@ -7,13 +7,17 @@ mod crumb;
 mod paths;
 
 use crate::CodegraphRecord;
-use crumb::{GraphColumns, GraphWriter, decode_origins, encode_origins, read_first_row, write_columns};
+use crumb::{
+    GraphColumns, GraphWriter, LEGACY_GRAPH_VERSION, LegacyGraph, decode_origins, encode_origins, read_first_row,
+    write_columns,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-/// Layout version of a graph artifact. Version 9 stores the records as typed Crumb columns after the origins row.
+/// Layout version of a graph artifact. Version 9 stores the records as typed Crumb columns after the origins row; a
+/// reader also reads version 8, one Crumb row per record, which published Loaves may still carry.
 pub const GRAPH_ARTIFACT_VERSION: u32 = 9;
 
 /// A malformed or unsupported graph never supplies partial semantic facts to an inspection consumer.
@@ -30,8 +34,8 @@ pub enum GraphArtifactError {
     Malformed(String),
     /// The installed reader does not implement the artifact's layout version.
     #[error(
-        "graph artifact version {0}; this compiler reads version {GRAPH_ARTIFACT_VERSION}, the layout with typed Crumb \
-         columns; rebuild the graph with this compiler"
+        "graph artifact version {0}; this compiler reads versions 8 and {GRAPH_ARTIFACT_VERSION}, the layout with typed \
+         Crumb columns; rebuild the graph with this compiler"
     )]
     Version(u32),
 }
@@ -190,7 +194,7 @@ fn write_portable_rows(
 pub fn read_origins(path: &Path) -> Result<Vec<Value>, GraphArtifactError> {
     let file = std::fs::File::open(path)
         .map_err(|error| GraphArtifactError::Malformed(format!("cannot read {}: {error}", path.display())))?;
-    let (origins, _) = decode_origins(&read_first_row(file)?)?;
+    let (origins, _, _) = decode_origins(&read_first_row(file)?)?;
     Ok(origin_values(&origins))
 }
 
@@ -231,7 +235,15 @@ pub struct GraphArtifact {
     origins: Vec<PackageOrigin>,
     bytes: Vec<u8>,
     envelope: usize,
-    columns: GraphColumns,
+    body: Body,
+}
+
+/// The records after the origins row, read by the reader of the graph's layout version.
+enum Body {
+    /// Layout 9: typed Crumb columns.
+    Columns(GraphColumns),
+    /// Layout 8: a record directory and one Crumb row per record.
+    Rows(LegacyGraph),
 }
 
 impl GraphArtifact {
@@ -250,13 +262,18 @@ impl GraphArtifact {
 
     /// Check a graph held in an owned buffer, keeping the buffer as the backing of every later read.
     pub fn open(bytes: Vec<u8>) -> Result<Self, GraphArtifactError> {
-        let (origins, envelope) = decode_origins(&bytes)?;
-        let columns = GraphColumns::open(bytes.get(envelope..).unwrap_or_default())?;
+        let (origins, envelope, version) = decode_origins(&bytes)?;
+        let data = bytes.get(envelope..).unwrap_or_default();
+        let body = if version == LEGACY_GRAPH_VERSION {
+            Body::Rows(LegacyGraph::open(data)?)
+        } else {
+            Body::Columns(GraphColumns::open(data)?)
+        };
         Ok(Self {
             origins,
             bytes,
             envelope,
-            columns,
+            body,
         })
     }
 
@@ -286,7 +303,10 @@ impl GraphArtifact {
                     .split(',')
                     .any(|group| kind == group || (group == "nodes" && matches!(kind, "module" | "declaration")))
         };
-        let mut records = self.columns.scan(self.data(), &selected, fields)?;
+        let mut records = match &self.body {
+            Body::Columns(columns) => columns.scan(self.data(), &selected, fields)?,
+            Body::Rows(rows) => rows.scan(self.data(), &selected, fields)?,
+        };
         for record in &mut records {
             if record.get("record").and_then(Value::as_str) != Some("header")
                 && let Some(kept) = record
@@ -305,7 +325,10 @@ impl GraphArtifact {
 
     /// The records whose identity is `id`, read through the identity index without decoding any other record.
     pub fn find(&self, root: &Path, id: &str) -> Result<Vec<Value>, GraphArtifactError> {
-        let mut records = self.columns.find(self.data(), id)?;
+        let mut records = match &self.body {
+            Body::Columns(columns) => columns.find(self.data(), id)?,
+            Body::Rows(rows) => rows.find(self.data(), id)?,
+        };
         for record in &mut records {
             paths::restore(record, root);
         }

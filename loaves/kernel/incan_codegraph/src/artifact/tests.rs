@@ -304,7 +304,10 @@ fn point_reads_and_identity_lookups_agree_with_a_scan_across_blocks() -> Result<
     let expected = expected(&records)?;
     assert_eq!(graph.records(Path::new("."), "")?, expected);
     for (row, record) in expected.iter().skip(1).enumerate() {
-        let mut read = graph.columns.record(graph.data(), 7, row)?;
+        let super::Body::Columns(columns) = &graph.body else {
+            return Err("a new graph must be read as columns".into());
+        };
+        let mut read = columns.record(graph.data(), 7, row)?;
         super::paths::restore(&mut read, Path::new("."));
         assert_eq!(&read, record, "row {row}");
     }
@@ -410,17 +413,54 @@ fn the_origins_row_holds_what_a_full_decode_of_the_records_collects() -> Result<
 }
 
 #[test]
-fn a_graph_of_another_layout_is_refused_with_its_reason() -> Result<(), Box<dyn std::error::Error>> {
+fn a_graph_of_an_unsupported_layout_is_refused_with_its_reason() -> Result<(), Box<dyn std::error::Error>> {
     let mut encoded = encode_graph(&origin_records()?, Path::new("."))?;
-    encoded[..4].copy_from_slice(&8u32.to_le_bytes());
+    encoded[..4].copy_from_slice(&4u32.to_le_bytes());
     let Err(refusal) = GraphArtifact::decode(&encoded) else {
-        return Err("a version 8 graph was read".into());
+        return Err("a version 4 graph was read".into());
     };
-    assert!(matches!(refusal, GraphArtifactError::Version(8)));
+    assert!(matches!(refusal, GraphArtifactError::Version(4)));
     let reason = refusal.to_string();
-    assert!(reason.contains("version 8"), "{reason}");
-    assert!(reason.contains("typed Crumb columns"), "{reason}");
+    assert!(reason.contains("version 4"), "{reason}");
+    assert!(reason.contains("versions 8 and 9"), "{reason}");
     assert!(reason.contains("rebuild"), "{reason}");
+    Ok(())
+}
+
+/// A layout-8 graph a dev.15 toolchain shipped for a registry crate, and its records as that toolchain read them.
+const LAYOUT_8: &[u8] = include_bytes!("fixtures/icu_normalizer_data.layout8.incngraph");
+const LAYOUT_8_RECORDS: &str = include_str!("fixtures/icu_normalizer_data.layout8.jsonl");
+
+/// A published Loaf's layout-8 graph stays readable: every record, a selection, an identity lookup and the origins
+/// row read as the layout-8 reader read them, and re-encoding them writes a layout-9 graph with the same records.
+#[test]
+fn a_layout_8_graph_reads_as_its_own_compiler_read_it() -> Result<(), Box<dyn std::error::Error>> {
+    let graph = GraphArtifact::decode(LAYOUT_8)?;
+    assert!(matches!(graph.body, super::Body::Rows(_)));
+    let records = graph.records(Path::new(""), "")?;
+    let lines: Vec<&str> = LAYOUT_8_RECORDS.lines().collect();
+    assert_eq!(records.len(), lines.len());
+    for (record, line) in records.iter().zip(&lines) {
+        assert_eq!(serde_json::to_string(record)?, *line);
+    }
+    let imports = graph.records(Path::new(""), "import")?;
+    assert_eq!(
+        imports.len(),
+        1 + lines
+            .iter()
+            .filter(|line| line.contains("\"record\":\"import\""))
+            .count()
+    );
+    let id = records[3].get("id").and_then(Value::as_str).ok_or("missing id")?;
+    assert_eq!(graph.find(Path::new(""), id)?, vec![records[3].clone()]);
+
+    let mut migrated = Vec::new();
+    reencode_graph(LAYOUT_8_RECORDS.as_bytes(), &mut migrated)?;
+    let current = GraphArtifact::decode(&migrated)?;
+    assert!(matches!(current.body, super::Body::Columns(_)));
+    assert_eq!(current.records(Path::new(""), "")?, records);
+    assert_eq!(current.origins()?, graph.origins()?);
+    assert!(migrated.len() < LAYOUT_8.len());
     Ok(())
 }
 
@@ -434,7 +474,7 @@ fn a_graph_file_answers_its_origins_from_the_bytes_ahead_of_its_records() -> Res
     std::fs::write(&whole, &encoded)?;
     assert_eq!(super::read_origins(&whole)?, graph.origins()?);
     // Without its column envelope, or with a damaged one, the file still answers its origins, and nothing else.
-    let (_, origins_end) = super::decode_origins(&encoded)?;
+    let (_, origins_end, _) = super::decode_origins(&encoded)?;
     let truncated = directory.join("truncated.incngraph");
     std::fs::write(&truncated, &encoded[..origins_end])?;
     assert_eq!(super::read_origins(&truncated)?, graph.origins()?);

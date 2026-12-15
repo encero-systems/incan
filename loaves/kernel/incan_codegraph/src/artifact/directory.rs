@@ -35,8 +35,11 @@ pub(in crate::artifact) fn encode_origins(
     .ok_or_else(|| invalid("cannot encode package origins"))
 }
 
-/// Read the package origins row without inspecting a range or a declaration record.
-pub(in crate::artifact) fn decode_origins(bytes: &[u8]) -> Result<(Vec<PackageOrigin>, usize), GraphArtifactError> {
+/// Read the package origins row without inspecting a record: the origins, the row's length and the graph's layout
+/// version, the current one or the earlier one a published Loaf may still carry.
+pub(in crate::artifact) fn decode_origins(
+    bytes: &[u8],
+) -> Result<(Vec<PackageOrigin>, usize, u32), GraphArtifactError> {
     if let Some([version, 0, 0, 0]) = bytes.get(..4) {
         return Err(GraphArtifactError::Version(u32::from(*version)));
     }
@@ -46,7 +49,7 @@ pub(in crate::artifact) fn decode_origins(bytes: &[u8]) -> Result<(Vec<PackageOr
         return Err(invalid("invalid package origins"));
     };
     let version = u32::try_from(number(version)?).map_err(|_| invalid("invalid graph version"))?;
-    if version != GRAPH_ARTIFACT_VERSION {
+    if version != GRAPH_ARTIFACT_VERSION && version != super::LEGACY_GRAPH_VERSION {
         return Err(GraphArtifactError::Version(version));
     }
     if number(schema)? != u64::from(crate::CODEGRAPH_SCHEMA_VERSION) {
@@ -67,7 +70,7 @@ pub(in crate::artifact) fn decode_origins(bytes: &[u8]) -> Result<(Vec<PackageOr
     if origins.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(invalid("package origins are duplicated or unordered"));
     }
-    Ok((origins, consumed))
+    Ok((origins, consumed, version))
 }
 
 /// Read exactly one bounded Crumb row envelope from a file, using the Crumb length grammar.
