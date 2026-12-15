@@ -1078,6 +1078,9 @@ const CONSTRAINED_SCALAR_VALUE: DiagnosticCatalogEntry = DiagnosticCatalogEntry 
     docs_url: None,
 };
 
+/// Stable diagnostic identity for a known value that violates a constrained scalar bound.
+pub const CONSTRAINED_SCALAR_VALUE_CODE: &str = CONSTRAINED_SCALAR_VALUE.code;
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     CONSTRAINED_SCALAR_VALUE,
     STORED_CALLABLE_CAPTURE_NOT_THREAD_SAFE,
