@@ -221,6 +221,7 @@ impl<'tcx> DeclarationSet<'tcx> {
             defining_library: self.tcx.crate_name(def.krate).to_string(),
             alias: None,
             exporting_library: None,
+            signature_digest: None,
             body_digest: work.body.digest(),
             references,
             fields: std::mem::take(&mut work.fields),
