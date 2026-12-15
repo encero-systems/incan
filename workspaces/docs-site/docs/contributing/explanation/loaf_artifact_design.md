@@ -17,7 +17,7 @@ This is the artifact/index design supporting the accepted record. [DD-0013](../.
 | `<name>.incnchecked` | the archive of checked callable bodies |
 | `lib<name>.rlib` | the library unit, with compiled implementations and their crate-root exports |
 | `<name>.native.json` | the unit's native closure (`incan.native-closure/2`): the rlibs and search paths it links, each named from the Loaf's directory, the selected toolchain or the bakery, so every home that shares the bakery resolves it |
-| `<name>.incngraph` | the Loaf's checked declarations, references, calls and imports, with span-free identities and Loaf-relative paths in a versioned indexed-postcard artifact |
+| `<name>.incngraph` | the Loaf's checked declarations, references, calls and imports, with span-free identities and Loaf-relative paths, as typed Crumb columns: a leading row of package origins, then one `crumb-columns/1` set with a column group per record kind, dictionary-coded strings and digests, packed numbers and an identity index, so a reader decodes only the columns and blocks it asks for |
 
 ### The index
 

@@ -407,7 +407,7 @@ pub(super) fn offset_width(length: usize) -> usize {
 }
 
 /// Read one key: an absolute restart, a positive numeric difference, or a maximal raw prefix and suffix.
-fn next_key(
+pub(super) fn next_key(
     node: KeyType,
     index: usize,
     previous: Option<&Value>,
@@ -577,10 +577,11 @@ pub(super) fn in_range(signed: bool, width: usize, negative: bool, magnitude: u1
 
 /// Deduplicate keys by their canonical cells and sort them by stored comparison.
 pub(super) fn sorted_keys(node: KeyType, values: Vec<Value>) -> Option<Vec<(Vec<u8>, Value)>> {
+    let mut seen = std::collections::HashSet::with_capacity(values.len());
     let mut distinct: Vec<(Vec<u8>, Value)> = Vec::with_capacity(values.len());
     for value in values {
         let cell = key_cell(node, &value)?;
-        if !distinct.iter().any(|(seen, _)| *seen == cell) {
+        if seen.insert(cell.clone()) {
             distinct.push((cell, value));
         }
     }

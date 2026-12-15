@@ -1,14 +1,17 @@
-//! Adapt the tagged graph projection to Crumb's metadata values, interning field names in the graph directory.
-
-use std::collections::BTreeMap;
+//! Free-form graph values as Crumb metadata: the few record fields whose schema is itself open, such as a registry
+//! key or a C binding's symbol table, keep their structure in Crumb's own metadata value grammar.
+//!
+//! An object becomes a metadata map under its own field names, which Crumb requires to be identifier-shaped; any other
+//! key is refused rather than escaped, since every such object the compiler writes uses fixed field names. A
+//! non-integer number becomes its eight little-endian IEEE octets, the only binary value this projection writes.
 
 use serde_json::Value;
 
 use super::super::GraphArtifactError;
 use super::Meta;
 
-/// Lower a projected graph value into the ordinary Crumb value grammar without preserving a second wire codec.
-pub(super) fn project(value: Value, names: &mut BTreeMap<String, u32>) -> Result<Meta, GraphArtifactError> {
+/// Lower one free-form wire value into Crumb metadata.
+pub(super) fn project(value: Value) -> Result<Meta, GraphArtifactError> {
     Ok(match value {
         Value::Null => Meta::Null,
         Value::Bool(value) => Meta::Boolean(value),
@@ -23,29 +26,18 @@ pub(super) fn project(value: Value, names: &mut BTreeMap<String, u32>) -> Result
             }
         }
         Value::String(value) => Meta::Text(value),
-        Value::Array(values) => Meta::List(
+        Value::Array(values) => Meta::List(values.into_iter().map(project).collect::<Result<_, _>>()?),
+        Value::Object(values) => Meta::Map(
             values
                 .into_iter()
-                .map(|value| project(value, names))
-                .collect::<Result<_, _>>()?,
+                .map(|(name, value)| Ok((name, project(value)?)))
+                .collect::<Result<_, GraphArtifactError>>()?,
         ),
-        Value::Object(values) => {
-            let mut fields = Vec::with_capacity(values.len());
-            for (name, value) in values {
-                let next = u32::try_from(names.len()).map_err(|_| malformed("too many graph field names"))?;
-                let index = *names.entry(name).or_insert(next);
-                fields.push(Meta::List(vec![
-                    Meta::Integer(i128::from(index)),
-                    project(value, names)?,
-                ]));
-            }
-            Meta::Map(vec![("fields".to_owned(), Meta::List(fields))])
-        }
     })
 }
 
-/// Restore the graph's inspection projection from Crumb values with independently verified field names.
-pub(super) fn restore(value: Meta, names: &[String]) -> Result<Value, GraphArtifactError> {
+/// Restore one free-form wire value from Crumb metadata.
+pub(super) fn restore(value: Meta) -> Result<Value, GraphArtifactError> {
     Ok(match value {
         Meta::Null => Value::Null,
         Meta::Boolean(value) => Value::Bool(value),
@@ -65,44 +57,20 @@ pub(super) fn restore(value: Meta, names: &[String]) -> Result<Value, GraphArtif
         }
         Meta::Text(value) => Value::String(value),
         Meta::Symbol(_) => return Err(malformed("unexpected graph symbol")),
-        Meta::List(values) => Value::Array(
-            values
-                .into_iter()
-                .map(|value| restore(value, names))
-                .collect::<Result<_, _>>()?,
-        ),
-        Meta::Map(entries) => restore_object(entries, names)?,
+        Meta::List(values) => Value::Array(values.into_iter().map(restore).collect::<Result<_, _>>()?),
+        Meta::Map(entries) => {
+            let mut object = serde_json::Map::new();
+            for (name, value) in entries {
+                if object.insert(name, restore(value)?).is_some() {
+                    return Err(malformed("duplicate graph field"));
+                }
+            }
+            Value::Object(object)
+        }
     })
 }
 
-/// Resolve each field slot against the directory without letting repeated slots overwrite another value.
-fn restore_object(entries: Vec<(String, Meta)>, names: &[String]) -> Result<Value, GraphArtifactError> {
-    let Ok([(kind, Meta::List(fields))]) = <[_; 1]>::try_from(entries) else {
-        return Err(malformed("invalid graph object"));
-    };
-    if kind != "fields" {
-        return Err(malformed("invalid graph object field list"));
-    }
-    let mut object = serde_json::Map::new();
-    for field in fields {
-        let Meta::List(pair) = field else {
-            return Err(malformed("invalid graph field"));
-        };
-        let Ok([Meta::Integer(index), value]) = <[_; 2]>::try_from(pair) else {
-            return Err(malformed("invalid graph field slot"));
-        };
-        let name = usize::try_from(index)
-            .ok()
-            .and_then(|index| names.get(index))
-            .ok_or_else(|| malformed("unknown graph field slot"))?;
-        if object.insert(name.clone(), restore(value, names)?).is_some() {
-            return Err(malformed("duplicate graph field"));
-        }
-    }
-    Ok(Value::Object(object))
-}
-
-/// Identify an invalid graph value at the persisted artifact boundary.
+/// Identify an invalid free-form value at the persisted artifact boundary.
 fn malformed(reason: &str) -> GraphArtifactError {
     GraphArtifactError::Malformed(reason.into())
 }
