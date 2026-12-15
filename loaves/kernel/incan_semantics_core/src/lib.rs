@@ -53,11 +53,6 @@ pub use emitted_symbol::{
     decode_checked_declaration_identity, decode_emitted_symbol, decode_incan_identity_from_demangled_symbol,
     encode_checked_declaration_identity, encode_checked_declaration_property, encode_emitted_symbol,
 };
-// Seed Oven sources still refer to these Rust names when composed with the changed compiler crates.
-pub use emitted_symbol::{
-    decode_checked_declaration_identity as decode_incan_symbol_identity,
-    encode_checked_declaration_identity as encode_incan_symbol_identity,
-};
 pub use facts::{
     AuthorityDecision, AuthorityDenialReason, AuthorityGrantContext, AuthorityMode, AuthorityOutcome,
     AuthorityProvenance, CanonicalStableDeclarationContext, CanonicalSymbolId, CompilerNodeId, CompilerNodeKind,
