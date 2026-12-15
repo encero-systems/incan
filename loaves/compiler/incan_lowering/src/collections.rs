@@ -9,12 +9,12 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{ArgumentElement, Operand as SourceOperand, OwnershipFact};
 use incan_semantics_core::{IncanPrimitiveType, IncanType, NumericTypeId};
 
+use crate::carrier_operands::element_plan_operand;
 use crate::decls::has_derive;
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call, value_type};
 use crate::lists::list_type_for_leaf;
 use crate::models::runtime_storage_marker;
 use crate::plan_indices::table_position;
-use crate::text_plan::clone_text_reference;
 use crate::tuples::{generic_tuple_type, tuple_type};
 
 /// Admit primitive and uninhabited leaves, owned byte buffers and flat scalar tuple keys.
@@ -211,27 +211,19 @@ pub fn declare_collection_runtime(
     Ok(CalleeKind::Instantiated(path, arguments))
 }
 
-/// Pass one evaluated value at its runtime carrier, or nothing when the carriers differ. Text an inferred-shared
-/// parameter lends reaches an owned runtime slot, such as a dictionary default or a stored entry, as its shared
-/// reference; that runtime call is the owned use, so it receives an independent copy.
+/// Pass an evaluated operand at the runtime parameter's exact carrier. A checked key or value can need the same
+/// conversion as an inserted element: a module text constant carries frozen text until a runtime slot takes ownership.
 pub fn owned_runtime_operand(
     builder: &mut Builder,
     operand: Operand,
     parameter: &PlanType,
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
-    let actual = value_type(builder, &operand)?;
-    if actual == *parameter {
+    if value_type(builder, &operand)? == *parameter {
         return Ok(Some(operand));
     }
-    if actual == PlanType::StringRef && *parameter == PlanType::String {
-        return Ok(Some(read_place(
-            clone_text_reference(builder, operand, span)?,
-            true,
-            span,
-        )));
-    }
-    Ok(None)
+    let operand = element_plan_operand(builder, operand, parameter, span)?;
+    Ok((value_type(builder, &operand)? == *parameter).then_some(operand))
 }
 
 /// Name a nominal key kind that cannot satisfy the dictionary runtime's Display bound.

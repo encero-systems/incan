@@ -2,6 +2,9 @@
 
 """Exercise scalar-key membership without relying on hash-table iteration or value ordering."""
 
+const MANIFEST: str = "Loaf.toml"
+const MISSING: FrozenStr = "missing"
+
 
 def unit() -> None:
     """Supply a concrete unit key rather than an unconstrained optional literal."""
@@ -46,4 +49,21 @@ def membership() -> bool:
 
 pub def main() -> None:
     """Print the fixture values in the expected order."""
+    constant_text_operations()
     println(membership())
+
+
+def constant_text_operations() -> None:
+    """Use module constants in hashed membership, insertion and keyed reads."""
+    mut requested: set[str] = set()
+    assert MANIFEST not in requested
+    requested.add(MANIFEST)
+    assert MANIFEST in requested
+    assert MISSING not in requested
+
+    entries: dict[str, str] = {"Loaf.toml": "present"}
+    assert MANIFEST in entries
+    assert MISSING not in entries
+    assert entries[MANIFEST] == "present"
+    assert entries.get(MANIFEST) == Some("present")
+    assert entries.get(MISSING, MANIFEST) == MANIFEST
