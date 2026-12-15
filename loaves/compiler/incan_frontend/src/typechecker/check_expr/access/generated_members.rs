@@ -208,18 +208,6 @@ impl TypeChecker {
         owner.generated_member(member, kind)
     }
 
-    /// Resolve an owner declaration first, then mint its compiler-synthesized member target.
-    pub(super) fn synthetic_member_identity_for_named_owner(
-        &self,
-        owner_name: &str,
-        member: &str,
-        kind: SemanticSourceTargetKind,
-    ) -> Option<CanonicalSymbolId> {
-        let owner_id = self.symbols.lookup(owner_name)?;
-        let owner = self.symbols.identity_of(owner_id)?;
-        Some(Self::synthetic_member_identity(owner, member, kind))
-    }
-
     /// Record one compiler-generated member under its checked lexical or provider-owned type identity. Returned
     /// submodule types retain their admitted identity even when no lexical binding uses their internal spelling.
     /// A selected field or result uses its declaration's nominal scope before any same-named consumer binding. An
