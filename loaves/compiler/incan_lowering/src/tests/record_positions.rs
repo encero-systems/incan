@@ -7,8 +7,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use incan_mir_plan_native::{
-    Function, Local, PlanType, SourceSpan, TerminatorKind, block, decode_plan_function_record, decode_product_parts,
-    encode_product, product_identities, source_span, unit_nominals,
+    Constant, Function, Local, Operand, OperandKind, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign, block,
+    decode_plan_function_record, decode_product_parts, encode_product, place, product_identities, source_span,
+    unit_nominals,
 };
 
 use crate::file_access;
@@ -218,7 +219,24 @@ fn finalization_matches_every_carried_frame_before_reusing_capture() -> Result<(
     let text = directory.to_string_lossy().into_owned();
     let owner = source_span("positions.incn", 10, 1);
     let function = positioned("work", &owner, 11, 12);
-    let frame = positioned("helper", &owner, 11, 12);
+    let with_float = |value| {
+        let span = source_span("positions.incn", 11, 5);
+        let mut frame = positioned("helper", &owner, 11, 12);
+        frame.locals.push(Local {
+            ty: PlanType::Float,
+            span: span.clone(),
+        });
+        frame.blocks[0].statements.push(assign(
+            place(1, &span),
+            RvalueKind::Use(Operand {
+                kind: OperandKind::Literal(Constant::Float(value)),
+                span: span.clone(),
+            }),
+            &span,
+        ));
+        frame
+    };
+    let frame = with_float(0.0);
     let nodes = [(0, 1), (1, 5), (2, 5)];
     let inputs = record_scalar_inputs("meaning", &function.name, &owner, false, "reads", nodes.len());
     retain_scalar(&text, &inputs, &function, &[], &[], &nodes, &[frame.clone()], &[])?;
@@ -242,14 +260,17 @@ fn finalization_matches_every_carried_frame_before_reusing_capture() -> Result<(
     assert_eq!(names, vec!["helper".to_owned()]);
     assert!(placed == positioned_product(&product, &nodes, "positions.incn", 10, &mut Vec::new())?);
     let finalize = |reused: bool, frames: &[Function]| {
-        finalized_plan_product(&text, &key, &function, reused, Vec::new(), &nodes, frames, &captured)
-            .map(|product| product.encoded)
+        finalized_plan_product(&text, &key, &function, reused, Vec::new(), &nodes, &captured, |names| {
+            assert_eq!(names, ["helper"]);
+            Ok(frames.to_vec())
+        })
+        .map(|product| product.replacement)
     };
-    assert!(finalize(false, &[frame.clone()])? == captured);
-    assert!(finalize(true, &[frame])? == captured);
-    let changed = positioned("helper", &owner, 12, 11);
+    assert!(finalize(false, &[frame.clone()])?.is_none());
+    assert!(finalize(true, &[frame])?.is_none());
+    let changed = with_float(-0.0);
     assert!(finalize(true, &[changed.clone()]).is_err());
-    let replaced = finalize(false, &[changed])?;
+    let replaced = finalize(false, &[changed])?.ok_or("changed helper frame did not replace its capture")?;
     assert!(replaced != captured);
     assert!(file_access::read_file(&path)? == replaced);
     let _ = std::fs::remove_dir_all(&directory);
