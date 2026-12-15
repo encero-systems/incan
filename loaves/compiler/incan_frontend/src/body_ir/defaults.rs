@@ -97,7 +97,8 @@ fn field_default_frame(
         block: bir::Block {
             scope,
             stmts: Vec::new(),
-        },
+        }
+        .into(),
         runtime_requirements: builder.runtime_requirements,
         panic_facts: builder.panic_facts,
         is_async: false,

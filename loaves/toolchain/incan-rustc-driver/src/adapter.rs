@@ -25,6 +25,7 @@ mod completed_codegen;
 mod development_allocator;
 mod external_verification;
 mod library_verification;
+mod native_frames;
 mod native_object_products;
 mod rustc_queries;
 pub(crate) mod stable_link;
@@ -97,6 +98,8 @@ struct Callbacks {
     partition: bool,
     /// Record-backed definitions and tracked inputs transferred to the compiler thread at session creation.
     reader: Option<Arc<PlanReader>>,
+    /// The optional Plan census collected while the executable frames are still available.
+    plan_census: Result<Option<crate::native_plan_report::PlanCensus>, String>,
     external_verification: external_verification::VerifiedExternals,
 }
 
@@ -164,8 +167,7 @@ pub fn compile(
     // ---- Fresh rustc session and planned MIR ----
     let _capture =
         crate::spans::captured_source_scope(captured_sources, captured_texts).map_err(DriverError::Invocation)?;
-    let reader =
-        PlanReader::new(Arc::new(plan), plan_record_report, compact_definitions).map_err(DriverError::Invocation)?;
+    let reader = PlanReader::new(plan, plan_record_report, compact_definitions).map_err(DriverError::Invocation)?;
     reader.write_fingerprint_report()?;
     *FAILURE.lock().map_err(|_| DriverError::State)? = None;
     let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
@@ -212,6 +214,7 @@ pub fn compile(
         completed_objects: completed.as_mut().and_then(|capture| capture.backend_input()),
         partition: kind == UnitKind::Program,
         reader: Some(Arc::new(reader)),
+        plan_census: Ok(None),
         external_verification: std::mem::take(&mut *compilation),
     };
     let compiled = run_plan_compiler(&args, &mut callbacks);

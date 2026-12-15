@@ -1,7 +1,9 @@
 //! One compilation's record-backed native definitions and stable rustc definition index.
 
-use super::{Arc, DriverError, Path, Plan, TyCtxt};
+use super::native_frames::{MirFrames, MirRead};
+use super::{DriverError, LocalDefId, Path, Plan, TyCtxt};
 use incan_mir_plan_native::AdmittedDefinition;
+use incan_mir_plan_native::FunctionSlot;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use std::collections::HashMap;
@@ -41,7 +43,8 @@ impl DefinitionInput {
 /// A record-backed plan reader. Missing record input keeps ordinary compilation available but makes the unit
 /// ineligible for native incremental reuse.
 pub(crate) struct PlanReader {
-    plan: Arc<Plan>,
+    plan: Plan,
+    mir: Option<MirFrames>,
     by_name: HashMap<String, usize>,
     function_inputs: HashMap<String, DefinitionInput>,
     alias_inputs: HashMap<String, DefinitionInput>,
@@ -50,11 +53,7 @@ pub(crate) struct PlanReader {
 
 impl PlanReader {
     /// Authenticate the native-interface and every per-function product before exposing query answers.
-    pub(super) fn new(
-        plan: Arc<Plan>,
-        report: Option<&Path>,
-        compact: Vec<AdmittedDefinition>,
-    ) -> Result<Self, String> {
+    pub(super) fn new(plan: Plan, report: Option<&Path>, compact: Vec<AdmittedDefinition>) -> Result<Self, String> {
         let mut reader = Self::with_inputs(plan, HashMap::new(), HashMap::new());
         let compact = reader.index_compact_definitions(compact)?;
         let strict = !compact.is_empty();
@@ -93,7 +92,7 @@ impl PlanReader {
 
     /// Index the plan's functions by name, the first position winning, beside the given function and layout inputs.
     fn with_inputs(
-        plan: Arc<Plan>,
+        plan: Plan,
         function_inputs: HashMap<String, DefinitionInput>,
         alias_inputs: HashMap<String, DefinitionInput>,
     ) -> Self {
@@ -103,6 +102,7 @@ impl PlanReader {
         }
         Self {
             plan,
+            mir: None,
             by_name,
             function_inputs,
             alias_inputs,
@@ -116,7 +116,7 @@ impl PlanReader {
     }
 
     /// Keep authenticated definition inputs when native metadata refines only invocation-local plan facts.
-    pub(super) fn with_plan(&self, plan: Arc<Plan>) -> Self {
+    pub(super) fn with_plan(&self, plan: Plan) -> Self {
         Self::with_inputs(plan, self.function_inputs.clone(), self.alias_inputs.clone())
     }
 
@@ -326,9 +326,46 @@ impl PlanReader {
         Ok(inputs)
     }
 
-    /// Find one active function by its indexed name and borrow the existing slot's value.
-    pub(super) fn function(&self, name: &str) -> Option<&crate::plan::Function> {
-        self.by_name.get(name).map(|position| &*self.plan.functions[*position])
+    /// Move executable frames to their exact MIR query owners after native verification has read the complete Plan.
+    pub(super) fn prepare_mir(&mut self, tcx: TyCtxt<'_>) {
+        self.mir = Some(MirFrames::new(
+            tcx,
+            std::mem::take(&mut self.plan.functions),
+            &self.by_name,
+        ));
+    }
+
+    /// Borrow the active signature while keeping executable lifetime independent of its metadata.
+    pub(super) fn function(&self, name: &str) -> Result<Option<FunctionSlot>, DriverError> {
+        let Some(&position) = self.by_name.get(name) else {
+            return Ok(None);
+        };
+        match &self.mir {
+            Some(mir) => mir.function(position).map(Some),
+            None => Ok(Some(self.plan.functions[position].clone())),
+        }
+    }
+
+    /// Open the Plan frame selected by one rustc body owner.
+    pub(super) fn mir_function(&self, tcx: TyCtxt<'_>, def: LocalDefId) -> Result<Option<MirRead<'_>>, DriverError> {
+        match &self.mir {
+            Some(mir) => mir.read(def),
+            None => {
+                // Metadata verification can ask for stock constant MIR before opening the native body readers.
+                let Some((name, _)) = super::native_frames::owner(tcx, def) else {
+                    return Ok(None);
+                };
+                if self.by_name.contains_key(name.as_str()) {
+                    return Err(DriverError::State);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Report which frames can still supply an executable to the query session.
+    pub(super) fn remaining_mir(&self) -> Result<(usize, usize, usize), DriverError> {
+        self.mir.as_ref().ok_or(DriverError::State)?.remaining()
     }
 
     /// The authenticated record input of the active function `name`, when the report supplied one.
@@ -422,7 +459,6 @@ mod tests {
         encode_admitted_definitions, encode_native_interface, encode_record_plan, native_interface_filename,
         source_span,
     };
-    use std::sync::Arc;
 
     thread_local! {
         static ACTIVE_FUNCTION_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -474,7 +510,7 @@ mod tests {
         let names = ["main", "__incan_closure_main_0"];
         std::fs::write(report.path().join(NATIVE_DEFINITIONS), definitions(&names)?)?;
         ACTIVE_FUNCTION_PROBES.set(0);
-        let reader = PlanReader::new(Arc::new(plan(&names)), Some(report.path()), Vec::new())?;
+        let reader = PlanReader::new(plan(&names), Some(report.path()), Vec::new())?;
         assert_eq!(
             ACTIVE_FUNCTION_PROBES.replace(0),
             names.len(),
@@ -483,7 +519,7 @@ mod tests {
         assert!(reader.has_record_inputs());
         assert!(names.iter().all(|name| reader.function_input(name).is_some()));
         std::fs::write(report.path().join(NATIVE_DEFINITIONS), definitions(&names[..1])?)?;
-        let partial = PlanReader::new(Arc::new(plan(&names)), Some(report.path()), Vec::new())?;
+        let partial = PlanReader::new(plan(&names), Some(report.path()), Vec::new())?;
         assert!(!partial.has_record_inputs());
         Ok(())
     }
@@ -539,7 +575,7 @@ mod tests {
                 std::fs::write(report.path().join(native_interface_filename()), &interface)?;
             }
             ACTIVE_FUNCTION_PROBES.set(0);
-            let read = |compact| PlanReader::new(Arc::new(plan.clone()), Some(report.path()), compact);
+            let read = |compact| PlanReader::new(plan.clone(), Some(report.path()), compact);
             let reader = read(vec![compact.clone()])?;
             let names = ["__incan_probe_helper", "probe_run"];
             let covered = names

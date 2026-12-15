@@ -2,7 +2,7 @@
 
 use super::{
     Body, CanonicalSymbolId, CompilerNodeId, Constant, Deserialize, HirSourceSpan, IncanType, LocalId, Serialize,
-    SharedIdentities, is_rust_identifier, native_nominal_module, rust_item_identity, shared_identities,
+    SharedIdentities, is_rust_identifier, native_nominal_module, rust_item_identity, shared_value,
 };
 
 /// One inherited source method slot and its nearest checked implementation for the concrete subclass.
@@ -110,7 +110,7 @@ pub struct EnumDeclaration {
     pub derives: Vec<String>,
     /// Checker-retained origins for named payload types; publication keeps only bindings the payloads require.
     #[serde(default)]
-    #[serde(with = "shared_identities")]
+    #[serde(with = "shared_value")]
     pub named_type_identities: SharedIdentities,
 }
 

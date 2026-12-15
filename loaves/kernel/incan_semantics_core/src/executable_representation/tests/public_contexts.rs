@@ -1,5 +1,7 @@
 //! Published alias, constant, trait, enum, nominal and type-context round trips.
 
+use std::sync::Arc;
+
 use super::{
     BTreeMap, BTreeSet, Body, CallableParam, CallableParamDefault, CanonicalSymbolId, CompilerNodeId, CoverageReason,
     DeclarationCoverage, ExecutableDeclaration, HirSourceSpan, IncanPrimitiveType, IncanType, ScopeId,
@@ -18,7 +20,7 @@ fn result_type_identities_are_rebased_and_private_identity_payloads_are_not_publ
     let mut source_type = published_type.clone();
     source_type.origin = SymbolOrigin::Module(vec!["lib".into()]);
     let mut exported = body("exported", 1);
-    exported.block.stmts.push(Statement {
+    Arc::make_mut(&mut exported.block).stmts.push(Statement {
         span: exported.span,
         kind: StatementKind::Assign {
             place: Place::from_local(LocalId(0)),
@@ -84,7 +86,10 @@ fn result_type_identities_are_rebased_and_private_identity_payloads_are_not_publ
             ..
         },
         ..
-    }) = input.bodies.first_mut().and_then(|body| body.block.stmts.first_mut())
+    }) = input
+        .bodies
+        .first_mut()
+        .and_then(|body| Arc::make_mut(&mut body.block).stmts.first_mut())
     else {
         return Err("source Result disappeared".into());
     };
@@ -327,7 +332,7 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
             let mut unavailable = body("unavailable_default", 7);
             unavailable.canonical = Some(slot.clone());
             unavailable.span = slot.declaration_span;
-            unavailable.block.stmts.push(Statement {
+            Arc::make_mut(&mut unavailable.block).stmts.push(Statement {
                 kind: StatementKind::Unsupported {
                     description: "unavailable default".into(),
                 },
@@ -364,7 +369,7 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
                 DeclarationCoverage::Uncovered(CoverageReason::UnsupportedConstruct)
             ));
             let mut caller = body("requests_default", 8);
-            caller.block.stmts.push(call(slot.clone()));
+            Arc::make_mut(&mut caller.block).stmts.push(call(slot.clone()));
             module.bodies.push(caller);
             public.insert(identity("requests_default", 8));
             let bytes = publish(&module, &public)?;

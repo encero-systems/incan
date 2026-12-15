@@ -13,7 +13,7 @@ use incan_frontend::typechecker::TypeCheckInfo;
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
@@ -98,6 +98,22 @@ struct AuthoredComponent<'graph> {
     dependencies: Cow<'graph, [usize]>,
 }
 
+/// Checked module facts for the same lowering path. Compilation can release facts as their last readers finish.
+enum BodyIrAnalysis<'a> {
+    Borrowed(&'a CompilationAnalysis),
+    Retiring(&'a mut CompilationAnalysis),
+}
+
+impl BodyIrAnalysis<'_> {
+    /// Borrow the current checked facts through either ownership boundary.
+    fn get(&self) -> &CompilationAnalysis {
+        match self {
+            Self::Borrowed(analysis) => analysis,
+            Self::Retiring(analysis) => analysis,
+        }
+    }
+}
+
 /// Build authored modules in collection order against one provider catalog and the preceding dependency context.
 /// The unit kind supplies publication identity; no caller may rebuild a module with a different library contract.
 ///
@@ -113,17 +129,18 @@ pub fn lower_authored_modules(
     let namespaces = analysis
         .read_admitted_namespace_bodies(modules)
         .map_err(|failure| BodyIrError::NamespaceBody(Box::new(failure)))?;
-    lower_with_namespaces(modules, analysis, session, bodies, namespaces).map(|_| ())
+    lower_with_namespaces(modules, BodyIrAnalysis::Borrowed(analysis), session, bodies, namespaces).map(|_| ())
 }
 
-/// Assemble the active compilation. The native plan route uses admitted declaration projections and holds the
-/// executable addresses separately. Inspection still receives complete executable modules.
+/// Assemble the active compilation. The native plan route can defer admitted executable addresses and can retire
+/// checked facts after their final Body IR reader. A caller that will publish a codegraph keeps its source facts.
 pub fn lower_compilation_modules(
     modules: &[ParsedModule],
     analysis: &mut CompilationAnalysis,
     session: &CompilationSession,
     bodies: &mut Vec<BodyIrModule>,
     defer_executables: bool,
+    keep_source_facts: bool,
 ) -> Result<CompilationNamespacePlan, BodyIrError> {
     let namespaces = if defer_executables {
         analysis.take_namespace_planning_modules(modules)
@@ -133,6 +150,11 @@ pub fn lower_compilation_modules(
         namespaces
     }
     .map_err(|failure| BodyIrError::NamespaceBody(Box::new(failure)))?;
+    let analysis = if keep_source_facts {
+        BodyIrAnalysis::Borrowed(analysis)
+    } else {
+        BodyIrAnalysis::Retiring(analysis)
+    };
     lower_with_namespaces(modules, analysis, session, bodies, namespaces)
 }
 
@@ -140,7 +162,7 @@ pub fn lower_compilation_modules(
 /// in collected-module order for the downstream planner.
 fn lower_with_namespaces(
     modules: &[ParsedModule],
-    analysis: &CompilationAnalysis,
+    mut analysis: BodyIrAnalysis<'_>,
     session: &CompilationSession,
     bodies: &mut Vec<BodyIrModule>,
     mut namespace_bodies: Vec<Option<RetainedNamespace>>,
@@ -151,18 +173,20 @@ fn lower_with_namespaces(
     let provider_operations = ProviderOperationCatalog::from_loaves(session.loaves())?;
     let unit = session.unit();
     let library_package = (unit.kind == UnitKind::Library).then_some(unit.package.as_str());
-    let imports = &analysis.imports;
+    let imports = Arc::clone(&analysis.get().imports);
     let cycle_peers = imports.cycle_peers();
-    let type_infos = modules
-        .iter()
-        .map(|module| {
-            analysis
-                .type_info_for_path(&module.file_path)
-                .ok_or(BodyIrError::MissingAnalysis)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let components = authored_components(imports, cycle_peers);
+    let components = authored_components(&imports, cycle_peers);
     let waves = component_waves(&components, modules.len())?;
+    let selected = checked_facts(modules, analysis.get())?
+        .into_iter()
+        .flat_map(incan_frontend::body_ir::selected_body_identities)
+        .collect::<HashSet<_>>();
+    let mut remaining_readers = HashMap::new();
+    if matches!(analysis, BodyIrAnalysis::Retiring(_)) {
+        for module in modules {
+            *remaining_readers.entry(module.file_path.as_path()).or_insert(0usize) += 1;
+        }
+    }
     let mut authored = (0..modules.len()).map(|_| None).collect::<Vec<Option<BodyIrModule>>>();
     let mut plan = CompilationNamespacePlan::default();
     for wave in waves {
@@ -170,7 +194,7 @@ fn lower_with_namespaces(
             &wave,
             &components,
             modules,
-            &type_infos,
+            analysis.get(),
             &mut namespace_bodies,
             cycle_peers,
             &dependency_calls,
@@ -206,6 +230,15 @@ fn lower_with_namespaces(
             if authored[index].replace(module).is_some() {
                 return Err(BodyIrError::DuplicateModule);
             }
+            if let BodyIrAnalysis::Retiring(analysis) = &mut analysis {
+                let path = modules[index].file_path.as_path();
+                if let Some(remaining) = remaining_readers.get_mut(path) {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        analysis.release_module_body_facts(path);
+                    }
+                }
+            }
         }
     }
     let lowered = authored
@@ -214,11 +247,8 @@ fn lower_with_namespaces(
         .collect::<Result<Vec<_>, _>>()?;
     drop(dependency_calls);
     bodies.extend(lowered);
-    let selected = modules
-        .iter()
-        .filter_map(|module| analysis.type_info_for_path(&module.file_path))
-        .flat_map(incan_frontend::body_ir::selected_body_identities)
-        .collect::<HashSet<_>>();
+    let analysis = analysis.get();
+    let type_infos = checked_facts(modules, analysis)?;
     let (context, authored_bodies) = bodies.split_at_mut(authored_start);
     incan_frontend::body_ir::settle_shared_reads_with_namespaces(
         authored_bodies,
@@ -232,6 +262,21 @@ fn lower_with_namespaces(
         .validate(modules, bodies)
         .map_err(|failure| BodyIrError::CallableInputs(Box::new(failure)))?;
     Ok(plan)
+}
+
+/// Borrow one selected set of checked facts in collected source order.
+fn checked_facts<'a>(
+    modules: &[ParsedModule],
+    analysis: &'a CompilationAnalysis,
+) -> Result<Vec<&'a TypeCheckInfo>, BodyIrError> {
+    modules
+        .iter()
+        .map(|module| {
+            analysis
+                .type_info_for_path(&module.file_path)
+                .ok_or(BodyIrError::MissingAnalysis)
+        })
+        .collect()
 }
 
 /// Group source modules into import-cycle components and retain their external dependency closures.
@@ -394,7 +439,7 @@ fn lower_component_wave(
     wave: &[usize],
     components: &[AuthoredComponent<'_>],
     modules: &[ParsedModule],
-    type_infos: &[&TypeCheckInfo],
+    analysis: &CompilationAnalysis,
     namespace_bodies: &mut [Option<RetainedNamespace>],
     cycle_peers: &[Vec<usize>],
     dependency_calls: &DependencyCallTargets<'_>,
@@ -433,7 +478,7 @@ fn lower_component_wave(
                         result.extend(lower_component(
                             component,
                             modules,
-                            type_infos,
+                            analysis,
                             retained,
                             cycle_peers,
                             dependency_calls,
@@ -468,7 +513,7 @@ fn lower_component_wave(
 fn lower_component(
     component: &AuthoredComponent<'_>,
     modules: &[ParsedModule],
-    type_infos: &[&TypeCheckInfo],
+    analysis: &CompilationAnalysis,
     retained: Vec<Option<RetainedNamespace>>,
     cycle_peers: &[Vec<usize>],
     dependency_calls: &DependencyCallTargets<'_>,
@@ -495,18 +540,25 @@ fn lower_component(
             executables.push(executable);
             continue;
         }
+        let facts = analysis
+            .type_info_for_path(&module.file_path)
+            .ok_or(BodyIrError::MissingAnalysis)?;
         let peers = cycle_peers[index]
             .iter()
             .filter(|&&peer| peer > index)
             .map(|&peer| {
-                incan_frontend::body_ir::build_cycle_declarations(
-                    &modules[peer].ast,
-                    &modules[peer].path_segments,
-                    type_infos[peer],
+                let module = &modules[peer];
+                let facts = analysis
+                    .type_info_for_path(&module.file_path)
+                    .ok_or(BodyIrError::MissingAnalysis)?;
+                Ok(incan_frontend::body_ir::build_cycle_declarations(
+                    &module.ast,
+                    &module.path_segments,
+                    facts,
                     library_package,
-                )
+                ))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, BodyIrError>>()?;
         let lowered = {
             let borrowed = imported
                 .iter()
@@ -525,7 +577,7 @@ fn lower_component(
                 incan_frontend::body_ir::verify_free_function_inputs(
                     &module.ast,
                     &module.path_segments,
-                    type_infos[index],
+                    facts,
                     &context,
                     std::path::Path::new(&directory),
                 )
@@ -541,7 +593,7 @@ fn lower_component(
             let mut lowered = incan_frontend::body_ir::build_body_ir_module_unsettled(
                 &module.ast,
                 &module.path_segments,
-                type_infos[index],
+                facts,
                 &context,
             );
             // A changed dependency declaration span can invalidate this namespace while leaving an exact scalar body
@@ -660,7 +712,14 @@ fn check_selected_frames(
         &BTreeSet::new(),
     )
     .map_err(BodyIrError::LoafDeclaration)?;
-    lower_with_namespaces(modules, analysis, session, &mut dependencies.modules, namespaces).map(|_| ())
+    lower_with_namespaces(
+        modules,
+        BodyIrAnalysis::Borrowed(analysis),
+        session,
+        &mut dependencies.modules,
+        namespaces,
+    )
+    .map(|_| ())
 }
 
 /// Project exact public package requirements reachable from accepted module facts, including private re-export calls.

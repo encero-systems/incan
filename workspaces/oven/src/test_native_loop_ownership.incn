@@ -31,7 +31,7 @@ def frame(name: str, is_async: bool, identities: Borrowed[Identities]) -> Body:
         params=[],
         param_locals=[],
         scopes=[],
-        block=Block(scope=ScopeId(0u32), stmts=[]),
+        block=Arc.new(Block(scope=ScopeId(0u32), stmts=[])),
         runtime_requirements=[],
         panic_facts=[],
         is_async=is_async,
