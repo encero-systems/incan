@@ -12,20 +12,21 @@ use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::ownership_metadata::SourceSlot;
 use incan_frontend::rust_abi_cache::NativeFacts;
 use incan_lang::interop::{RustFunctionSig, RustItemKind};
-use incan_lang::lang::stdlib::STDLIB_ROOT;
 use incan_lang::lang::types::{BuiltinTypeName, CollectionTypeId, StringLikeId, builtin_type_name, numerics};
 use incan_semantics_core::authority::{AuthorityRequest, CapabilityGrantDeclaration, capability_policy_path};
 use incan_semantics_core::body_ir::loaf_item_path;
 use incan_semantics_core::{BORROWING_CALLABLE_STORAGE, MUTABLE_CALLABLE_STORAGE, OWNED_CALLABLE_STORAGE};
-use rustc_lexer::{FrontmatterAllowed, TokenKind};
+
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::rust_caller_callback::Callback;
+use crate::rust_caller_references::{collect_references, is_name, rust_tokens};
 use crate::rust_caller_result::CallResult;
 
-const CALLER_MODULE: &str = "caller";
-const INCAN_MODULE: &str = "incan";
+pub(super) const CALLER_MODULE: &str = "caller";
+pub(super) const INCAN_MODULE: &str = "incan";
+pub(super) const BLOCKING_MODULE: &str = "blocking";
 const CALLEE_CRATE: &str = "__incan_callee";
 pub(crate) const SUPPORT_CRATE: &str = incan_lang::lang::stdlib::facets::PRIMITIVES;
 
@@ -130,13 +131,31 @@ pub(crate) fn references(arguments: &[String]) -> Result<(), Box<dyn std::error:
 /// Validate the requested exports against the ordinary checked native facade, and select their canonical source map.
 /// The generated projection uses these names through Rust's native types and carries no frontend or HIR state.
 pub(crate) fn exports(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let [path, receipt, selection, crate_name, names @ ..] = arguments else {
+    let [path, receipt, selection, crate_name, requests @ ..] = arguments else {
         return Err("caller projection needs one checked library and its exact native selection and receipt".into());
     };
     let manifest = LibraryManifest::read_from_path(Path::new(path))?;
     let surface = CallerSurface::new(&manifest);
+    let mut names = BTreeSet::new();
+    let mut blocking = BTreeSet::new();
+    for request in requests {
+        if let Some((BLOCKING_MODULE, name)) = request.split_once("::") {
+            if !surface.function(name).is_some_and(|function| function.is_async) {
+                return Err(format!(
+                    "Loaf `{}`: blocking caller export `{name}` must be async",
+                    manifest.name
+                )
+                .into());
+            }
+            blocking.insert(name);
+            names.insert(name.to_owned());
+        } else {
+            names.insert(request.clone());
+        }
+    }
+    let names = names.into_iter().collect::<Vec<_>>();
     let mut source_map = BTreeMap::new();
-    for name in names {
+    for name in &names {
         let canonical = surface
             .select(name)
             .map_err(|reason| format!("Loaf `{}` cannot project `{name}`: {reason}", manifest.name))?;
@@ -144,9 +163,9 @@ pub(crate) fn exports(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
     }
     let native: NativeInputs = serde_json::from_slice(&fs::read(selection)?)?;
     let mut loaded = LoadedCrates::new();
-    let signatures = carrier_signatures(&surface, names, crate_name, &native, &mut loaded)?;
+    let signatures = carrier_signatures(&surface, &names, crate_name, &native, &mut loaded)?;
     let authorities = provider_authorities(&surface, &source_map, &native)?;
-    let source = carrier_source(&surface, &source_map, &signatures, &authorities, receipt)?;
+    let source = carrier_source(&surface, &source_map, &signatures, &authorities, &blocking, receipt)?;
     let native_externs = native
         .named_transitives(&source, &loaded)?
         .into_iter()
@@ -159,8 +178,8 @@ pub(crate) fn exports(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
             "compiler": manifest.incan_version,
             "manifest_format": manifest.manifest_format,
             "source_map": source_map,
-            "exports": export_metadata(&surface, names, &authorities, &signatures)?,
-            "types": nominal_metadata(&surface, names)?,
+            "exports": export_metadata(&surface, &names, &authorities, &signatures, &blocking)?,
+            "types": nominal_metadata(&surface, &names)?,
             "source": source,
             "native_externs": native_externs,
             "callee_extern": CALLEE_CRATE,
@@ -657,12 +676,14 @@ fn carrier_source(
     names: &BTreeMap<&String, &CanonicalIdentityExport>,
     signatures: &BTreeMap<String, RustFunctionSig>,
     authorities: &BTreeMap<String, ProviderAuthority>,
+    blocking: &BTreeSet<&str>,
     receipt: &str,
 ) -> Result<String, String> {
     let mut source = format!(
         "extern crate alloc;\npub use {CALLEE_CRATE}::*;\npub mod {CALLER_MODULE} {{\n    pub mod {INCAN_MODULE} {{\n",
     );
     let mut errors = String::new();
+    let mut blocking_items = String::new();
     for (name, anchor) in names {
         if let Some(function) = surface.function(name) {
             let native = signatures
@@ -676,6 +697,7 @@ fn carrier_source(
                 native,
                 authorities.get(name.as_str()),
                 receipt,
+                blocking.contains(name.as_str()).then_some(&mut blocking_items),
             )?;
             source.push_str(&wrapper);
             if let Some(error) = error {
@@ -688,8 +710,15 @@ fn carrier_source(
             source.push_str(&format!("        pub use {CALLEE_CRATE}::r#{name};\n"));
         }
     }
+    source.push_str("    }\n");
+    if !blocking_items.is_empty() {
+        let executor = crate::rust_caller_blocking::EXECUTOR;
+        source.push_str(&format!(
+            "    {executor}    pub mod {BLOCKING_MODULE} {{\n{blocking_items}    }}\n"
+        ));
+    }
     source.push_str(&format!(
-        "    }}\n    pub mod errors {{ {errors} }}\n\
+        "    pub mod errors {{ {errors} }}\n\
         pub use ::{SUPPORT_CRATE}::errors::caller::{{CallerError, CallerErrorKind, CallerSite, VERSION as SUPPORT_VERSION}};\n\
         const _: () = assert!(SUPPORT_VERSION.as_bytes().len() == 1 && SUPPORT_VERSION.as_bytes()[0] == b'1');\n\
         pub const RECEIPT_ID: &str = {receipt:?};\n\
@@ -698,7 +727,8 @@ fn carrier_source(
     Ok(source)
 }
 
-/// Preserve the checked native slots and generate the wrapper and its optional domain/boundary error enum.
+/// Preserve the checked native slots and generate the selected wrappers and their shared error enum.
+#[allow(clippy::too_many_arguments)]
 fn function_source(
     surface: &CallerSurface<'_>,
     name: &str,
@@ -707,6 +737,7 @@ fn function_source(
     native: &RustFunctionSig,
     authority: Option<&ProviderAuthority>,
     receipt: &str,
+    blocking: Option<&mut String>,
 ) -> Result<(String, Option<String>), String> {
     let mut parameters = Vec::new();
     let mut arguments = Vec::new();
@@ -770,6 +801,17 @@ fn function_source(
     let (mode, body) = boundary_call(&site, &call, function.is_async);
     let result = CallResult::new(&result);
     let error_module = format!("super::errors::r#{name}");
+    if let Some(blocking) = blocking {
+        crate::rust_caller_blocking::write_wrapper(
+            blocking,
+            name,
+            &generics,
+            &parameters,
+            &result.signature(&error_module),
+            &predicates,
+            &application,
+        );
+    }
     let docs = crate::rust_caller_defaults::attributes(crate::rust_caller_defaults::get(
         &surface.manifest.contract_metadata.caller_default_docs,
         anchor,
@@ -851,6 +893,7 @@ fn export_metadata(
     names: &[String],
     authorities: &BTreeMap<String, ProviderAuthority>,
     signatures: &BTreeMap<String, RustFunctionSig>,
+    blocking: &BTreeSet<&str>,
 ) -> Result<serde_json::Value, String> {
     let mut exports = BTreeMap::new();
     for name in names {
@@ -879,7 +922,7 @@ fn export_metadata(
             name,
             json!({
                 "kind": "function",
-                "mode": if function.is_async { "async" } else { "synchronous" },
+                "mode": if blocking.contains(name.as_str()) { "blocking" } else if function.is_async { "async" } else { "synchronous" },
                 "runtime": if function.is_async { "host" } else { "none" },
                 "ownership": if borrowed { "borrowed" } else { "owned" },
                 "host_capability": authorities.get(name).map(|authority| &authority.capability),
@@ -1061,133 +1104,4 @@ impl CallerSurface<'_> {
         }
         Ok(())
     }
-}
-
-/// Read Rust tokens without granting strings or comments the authority to name a native item.
-fn rust_tokens(source: &str) -> Vec<&str> {
-    let mut rest = source;
-    rustc_lexer::tokenize(source, FrontmatterAllowed::No)
-        .filter_map(|token| {
-            let (text, next) = rest.split_at(token.len as usize);
-            rest = next;
-            match token.kind {
-                TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => None,
-                TokenKind::Literal { .. } => Some(""),
-                TokenKind::RawIdent => Some(text.trim_start_matches("r#")),
-                _ => Some(text),
-            }
-        })
-        .collect()
-}
-
-/// Select direct paths and nested use trees under the reserved caller module.
-fn collect_references(source: &str, file: &str, references: &mut BTreeMap<String, BTreeMap<String, String>>) {
-    let tokens = rust_tokens(source);
-    for (index, token) in tokens.iter().copied().enumerate() {
-        if token == "use" {
-            visit_use_tree(&mut &tokens[index + 1..], &mut Vec::new(), file, references);
-        }
-        if let Some([INCAN_MODULE, ":", ":", STDLIB_ROOT, ..]) = tokens.get(index..) {
-            remember(&[INCAN_MODULE, STDLIB_ROOT], file, references);
-        }
-        let Some(
-            [
-                name,
-                ":",
-                ":",
-                CALLER_MODULE,
-                ":",
-                ":",
-                INCAN_MODULE,
-                ":",
-                ":",
-                item,
-                ..,
-            ],
-        ) = tokens.get(index..)
-        else {
-            continue;
-        };
-        remember(&[name, CALLER_MODULE, INCAN_MODULE, item], file, references);
-    }
-}
-
-/// Walk the path prefix shared by branches of a Rust use tree, writing only each fully specified caller item.
-fn visit_use_tree<'a>(
-    tokens: &mut &[&'a str],
-    path: &mut Vec<&'a str>,
-    file: &str,
-    references: &mut BTreeMap<String, BTreeMap<String, String>>,
-) {
-    let prefix = path.len();
-    if prefix == 0
-        && let [":", ":", remaining @ ..] = *tokens
-    {
-        *tokens = remaining;
-    }
-    while let [name, ":", ":", remaining @ ..] = *tokens {
-        if !is_name(name) {
-            break;
-        }
-        path.push(name);
-        *tokens = remaining;
-    }
-    match *tokens {
-        ["{", remaining @ ..] => {
-            *tokens = remaining;
-            loop {
-                visit_use_tree(tokens, path, file, references);
-                match *tokens {
-                    [",", remaining @ ..] => *tokens = remaining,
-                    ["}", remaining @ ..] => {
-                        *tokens = remaining;
-                        break;
-                    }
-                    _ => break,
-                }
-            }
-        }
-        [name, remaining @ ..] if is_name(name) || *name == "*" => {
-            path.push(name);
-            remember(path, file, references);
-            *tokens = match remaining {
-                ["as", _, tail @ ..] => tail,
-                _ => remaining,
-            };
-        }
-        _ => {}
-    }
-    path.truncate(prefix);
-}
-
-/// Admit the Rust library spelling and one caller item. A glob is recorded so Oven can diagnose the missing item names.
-fn remember(path: &[&str], file: &str, references: &mut BTreeMap<String, BTreeMap<String, String>>) {
-    if let [INCAN_MODULE, STDLIB_ROOT, ..] = path {
-        references
-            .entry(INCAN_MODULE.into())
-            .or_default()
-            .entry(STDLIB_ROOT.into())
-            .or_insert_with(|| file.to_owned());
-        return;
-    }
-    let [library, CALLER_MODULE, INCAN_MODULE, item, ..] = path else {
-        return;
-    };
-    if is_name(library) && (is_name(item) || *item == "*") && *item != "self" {
-        references
-            .entry(library.trim_start_matches("r#").to_owned())
-            .or_default()
-            .entry(item.trim_start_matches("r#").to_owned())
-            .or_insert_with(|| file.to_owned());
-    }
-}
-
-/// Accept Rust lexer identifier tokens without accepting punctuation or numbers as names.
-fn is_name(text: &str) -> bool {
-    matches!(
-        rustc_lexer::tokenize(text, FrontmatterAllowed::No)
-            .next()
-            .map(|token| token.kind),
-        Some(TokenKind::Ident | TokenKind::RawIdent)
-    )
 }
