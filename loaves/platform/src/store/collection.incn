@@ -4,7 +4,7 @@ pages of mostly-dead index packs are rewritten in bounded packs.
 """
 
 from rust::std::process import id
-from loaf.store import (
+from ..store import (
     HOME_VIEW,
     Lookup,
     Snapshot,
@@ -20,21 +20,21 @@ from loaf.store import (
     switch,
     sync_durable,
 )
-from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural
-from loaf.store.files import read_text
+from ..store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural
+from ..store.files import read_text
 from std.primitives.hex import hexlify
-from loaf.store.files import place_barriered, publication_boundary, remove_tree, sync_directory, unreadable_failure
-from loaf.store.failure_kind import StoreFailure
-from loaf.store.history import HistorySelection, current_revision, settle_all, settle_history
-from loaf.store.history_state import HistoryPolicy
-from loaf.store.index import IndexCursor, Location, page_directory, page_file, page_working_bytes, read_transient_page
-from loaf.store.repacking import Repacking
-from loaf.store.path import StorePath as Path, directory_entry_bytes
-from loaf.store.releases import recover_releases
-from loaf.store.relocated_frames import fragment_path, frame_key
-from loaf.store.retention_roots import RetainedRoot, selected_root
-from loaf.store.view_layers import layer_parent
-from loaf.store.work_budget import COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes
+from ..store.files import place_barriered, publication_boundary, remove_tree, sync_directory, unreadable_failure
+from ..store.failure_kind import StoreFailure
+from ..store.history import HistorySelection, current_revision, settle_all, settle_history
+from ..store.history_state import HistoryPolicy
+from ..store.index import IndexCursor, Location, page_directory, page_file, page_working_bytes, read_transient_page
+from ..store.repacking import Repacking
+from ..store.path import StorePath as Path, directory_entry_bytes
+from ..store.releases import recover_releases
+from ..store.relocated_frames import fragment_path, frame_key
+from ..store.retention_roots import RetainedRoot, selected_root
+from ..store.view_layers import layer_parent
+from ..store.work_budget import COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes
 
 # Where each part sits in a lease token `GENERATION-MANIFEST-VIEW`, as `lease_token` names a live snapshot.
 const LEASE_GENERATION_PART: int = 0

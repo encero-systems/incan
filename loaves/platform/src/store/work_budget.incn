@@ -2,8 +2,8 @@
 
 from rust::std::cell import RefCell
 from rust::std::rc import Rc
-from loaf.store.failure_kind import StoreFailure
-from loaf.store.files import StoreError, failure
+from ..store.failure_kind import StoreFailure
+from ..store.files import StoreError, failure
 
 pub const COLLECTION_WORK_BYTES: int = 268435456
 

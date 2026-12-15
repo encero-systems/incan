@@ -4,12 +4,12 @@ from rust::std::collections import HashMap
 from std.primitives.hash import sha256
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
-from loaf.store.path import (
+from ..store.path import (
     MemoryFile, SpoolPolicy, StoreContext, StoreContextRef, StorePath, StorePathOps,
     directory_entry_bytes, record_spool_bytes, restore_context as _restore, spill_policy, spool_bytes, store_context,
     take_context as _take,
 )
-from loaf.store.segment_data import SegmentData
+from ..store.segment_data import SegmentData
 
 
 static roots: int = 0

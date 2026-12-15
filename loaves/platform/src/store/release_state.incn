@@ -2,11 +2,11 @@
 
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
-from loaf.store.failure_kind import StoreFailure
-from loaf.store.files import StoreError, ensure_directory, failure, io_failure, natural, place_synced, read_text
-from loaf.store.files import place_barriered, sync_directory
-from loaf.store.path import StorePath as Path
-from loaf.store.relocated_frames import fragment_path, valid_extent
+from ..store.failure_kind import StoreFailure
+from ..store.files import StoreError, ensure_directory, failure, io_failure, natural, place_synced, read_text
+from ..store.files import place_barriered, sync_directory
+from ..store.path import StorePath as Path
+from ..store.relocated_frames import fragment_path, valid_extent
 
 const SCHEMA: str = "incan.store.releases/1"
 

@@ -2,16 +2,16 @@
 
 from rust::std::process import id
 from rust::std::rc import Rc
-from loaf.store import EXPECT_ANY, Lookup, Snapshot, ViewRoot, install_segment, owned, read_frame, snapshot, switch
-from loaf.store import sync_pages
-from loaf.store.index import Entry, IndexCursor, Location, PageWriter, insert, install_pack
-from loaf.store.index import installed_reference, page_directory
-from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, remove_tree
-from loaf.store.failure_kind import StoreFailure
-from loaf.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, frame_identity, leaf_entries
-from loaf.store.path import StorePath as Path
-from loaf.store.releases import recover_releases
-from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
+from ..store import EXPECT_ANY, Lookup, Snapshot, ViewRoot, install_segment, owned, read_frame, snapshot, switch
+from ..store import sync_pages
+from ..store.index import Entry, IndexCursor, Location, PageWriter, insert, install_pack
+from ..store.index import installed_reference, page_directory
+from ..store.files import StoreError, ensure_directory, failure, index_failure, io_failure, remove_tree
+from ..store.failure_kind import StoreFailure
+from ..store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, frame_identity, leaf_entries
+from ..store.path import StorePath as Path
+from ..store.releases import recover_releases
+from ..store.segment_reads import begin_segment_reads, end_segment_reads
 
 
 pub const COMPACTION_BYTES: int = 67108864

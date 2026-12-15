@@ -1,19 +1,19 @@
 """Track exact managed layout reachability and reclaim released objects in bounded increments."""
 
 from rust::std::mem import drop
-from loaf.store import Snapshot, ViewRoot, lease_coordinates, lease_token, read_manifest, snapshot, sync_durable
-from loaf.store import marked_current, store_format
-from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure
-from loaf.store.files import publication_boundary, read_text
-from loaf.store.files import place_synced, sync_directory
-from loaf.store.failure_kind import StoreFailure
-from loaf.store.index import REFERENCE_PACK_PART, read_page
-from loaf.store.path import StorePath as Path
-from loaf.store.release_state import Reference, ReleaseState, load_reference, release_directory, settle, tracked
-from loaf.store.release_state import recover_legacy
-from loaf.store.relocated_frames import EvacuationCursor, frame_key, segment_for_extent, segment_path
-from loaf.store.retention_roots import selected_root
-from loaf.store.view_layers import inherited_index
+from ..store import Snapshot, ViewRoot, lease_coordinates, lease_token, read_manifest, snapshot, sync_durable
+from ..store import marked_current, store_format
+from ..store.files import StoreError, ensure_directory, failure, index_failure, io_failure
+from ..store.files import publication_boundary, read_text
+from ..store.files import place_synced, sync_directory
+from ..store.failure_kind import StoreFailure
+from ..store.index import REFERENCE_PACK_PART, read_page
+from ..store.path import StorePath as Path
+from ..store.release_state import Reference, ReleaseState, load_reference, release_directory, settle, tracked
+from ..store.release_state import recover_legacy
+from ..store.relocated_frames import EvacuationCursor, frame_key, segment_for_extent, segment_path
+from ..store.retention_roots import selected_root
+from ..store.view_layers import inherited_index
 
 # A step handles one view, page, physical file, or evacuation frame.
 pub const RELEASE_STEPS: int = 128

@@ -7,11 +7,11 @@ from rust::std::time import Instant
 from rust::incan_platform_clock import raw_uptime_ns
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
-from loaf.store import sync_durable
-from loaf.store.failure_kind import StoreFailure
-from loaf.store.files import StoreError, decode_text, ensure_directory, failure, io_failure, natural
-from loaf.store.files import place_barriered, read_text, sync_directory
-from loaf.store.path import StorePath as Path
+from ..store import sync_durable
+from ..store.failure_kind import StoreFailure
+from ..store.files import StoreError, decode_text, ensure_directory, failure, io_failure, natural
+from ..store.files import place_barriered, read_text, sync_directory
+from ..store.path import StorePath as Path
 
 const SCHEMA: str = "incan.store.age/1"
 const NANOS: int = 1000000000

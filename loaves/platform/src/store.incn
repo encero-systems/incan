@@ -44,14 +44,14 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile, MappedView
-from loaf.trace.schema import Clock, Operation
-from loaf.ipc import session_id
-from loaf.store.files import file_digest
-from loaf.store.index import Location, entries as index_entries
-from loaf.store.index import read_page as index_page, search as index_search
-from loaf.store.index import copied_index_bytes, page_directory, page_path, page_checked_bytes, page_reads, pages_checked, view_digest
-from loaf.store.index import PageWriter, install_pack, installed_reference
-from loaf.store.files import (
+from trace.schema import Clock, Operation
+from ipc import session_id
+from store.files import file_digest
+from store.index import Location, entries as index_entries
+from store.index import read_page as index_page, search as index_search
+from store.index import copied_index_bytes, page_directory, page_path, page_checked_bytes, page_reads, pages_checked, view_digest
+from store.index import PageWriter, install_pack, installed_reference
+from store.files import (
     StoreError,
     begin_work,
     ensure_directory,
@@ -69,32 +69,32 @@ from loaf.store.files import (
     sync_directory,
     unreadable_failure,
 )
-from loaf.store.failure_kind import StoreFailure
-from loaf.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, binding_revision
-pub from loaf.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
-from loaf.store.history import current_revision
-from loaf.store.history_state import HistoryPolicy, ViewHistory, history_lines, with_commits
-from loaf.store.manifest import MANAGED_MANIFEST_SCHEMA, MANIFEST_SCHEMA, check_view_key, checked_manifest
-pub from loaf.store.manifest import manifest_path
-from loaf.store.path import StorePath as Path
-from loaf.store.payloads import store_ordered_payloads
-from loaf.store.pending import pending_writes
-from loaf.store.repair import readmit_ordered_payload
-from loaf.store.relocated_frames import open_frame
-from loaf.store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
-pub from loaf.store.segment_reads import SegmentValue
-from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
-from loaf.store.view_layers import (
+from store.failure_kind import StoreFailure
+from store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, binding_revision
+pub from store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
+from store.history import current_revision
+from store.history_state import HistoryPolicy, ViewHistory, history_lines, with_commits
+from store.manifest import MANAGED_MANIFEST_SCHEMA, MANIFEST_SCHEMA, check_view_key, checked_manifest
+pub from store.manifest import manifest_path
+from store.path import StorePath as Path
+from store.payloads import store_ordered_payloads
+from store.pending import pending_writes
+from store.repair import readmit_ordered_payload
+from store.relocated_frames import open_frame
+from store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
+pub from store.segment_reads import SegmentValue
+from store.segment_reads import begin_segment_reads, end_segment_reads
+from store.view_layers import (
     first_visible_key, inherited_index, revision, validate_layer_writes, visible_entries, visible_location,
     visible_prefix_entries,
 )
-pub from loaf.store.request_reads import (
+pub from store.request_reads import (
     FrameRead, Lookup, begin_request_reads, end_request_reads, measure_frame_reads, finish_frame_reads,
 )
-from loaf.store.segment_data import SegmentData
-from loaf.store.stage import stage_view
-from loaf.store.releases import advance_releases, check_selection, finish_publication
-from loaf.store.releases import prepare_publication, recover_releases
+from store.segment_data import SegmentData
+from store.stage import stage_view
+from store.releases import advance_releases, check_selection, finish_publication
+from store.releases import prepare_publication, recover_releases
 
 const FORMAT: str = "incan.segment-store/4"
 const MANAGED_FORMAT: str = "incan.segment-store/5"

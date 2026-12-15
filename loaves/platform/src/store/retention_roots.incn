@@ -1,8 +1,8 @@
 """Exact snapshot coordinates carried by authenticated managed retention edges."""
 
-from loaf.store import Snapshot, lease_token
-from loaf.store.failure_kind import StoreFailure
-from loaf.store.files import StoreError, failure, natural
+from ..store import Snapshot, lease_token
+from ..store.failure_kind import StoreFailure
+from ..store.files import StoreError, failure, natural
 
 pub const RETENTION_EDGE_PREFIX: str = "retains:"
 

@@ -8,13 +8,13 @@ from rust::std::path import Path as RustPath
 from std.primitives.fs import Path, open_read, read_chunk
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
-from loaf.durability import sync_ordered
-from loaf.path_components import names_no_entry
-from loaf.store import claim, sync_durable
-from loaf.store.bytes import append_bytes
-from loaf.store.disk import root as disk_root
-from loaf.store.files import decode_text, file_digest, place_synced
-from loaf.error_text import store_io_result, store_result
+from durability import sync_ordered
+from path_components import names_no_entry
+from store import claim, sync_durable
+from store.bytes import append_bytes
+from store.disk import root as disk_root
+from store.files import decode_text, file_digest, place_synced
+from error_text import store_io_result, store_result
 
 const RUNTIME_RECEIPT: str = "retained-runtime.json"
 const RUNTIME_SCHEMA: str = "incan.retained-rust-runtime/1"

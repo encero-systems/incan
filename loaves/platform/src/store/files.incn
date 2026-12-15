@@ -3,12 +3,12 @@
 from rust::std::process import id, exit as process_exit
 from rust::std::string import String as RustString
 from std.primitives.environ import read as read_environment
-from loaf.trace.schema import Clock, Operation, WorkObserver
-from loaf.store import sync_graph
-from loaf.store.failure_kind import StoreFailure
-from loaf.store.index import IndexError, unreadable_kind
-from loaf.store.path import StoreIoError, StorePath as Path
-from loaf.store.segment_data import SegmentData
+from ..trace.schema import Clock, Operation, WorkObserver
+from ..store import sync_graph
+from ..store.failure_kind import StoreFailure
+from ..store.index import IndexError, unreadable_kind
+from ..store.path import StoreIoError, StorePath as Path
+from ..store.segment_data import SegmentData
 
 static WORK: WorkObserver = WorkObserver()
 

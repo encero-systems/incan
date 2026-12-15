@@ -2,14 +2,14 @@
 
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
-from loaf.store.failure_kind import StoreFailure
-from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural, read_text
-from loaf.store.index import (
+from ..store.failure_kind import StoreFailure
+from ..store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural, read_text
+from ..store.index import (
     Entry, Page, PageWriter, encode_page, install_pack, installed_reference, pack_path, packed_page,
     page_working_bytes, read_transient_page,
 )
-from loaf.store.path import StorePath as Path
-from loaf.store.work_budget import WorkBudget
+from ..store.path import StorePath as Path
+from ..store.work_budget import WorkBudget
 
 
 pub class Repacking:

@@ -4,12 +4,12 @@ from rust::std::rc import Rc
 from rust::std::sync import Arc
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedFile, MappedView
-from loaf.store.failure_kind import StoreFailure
-from loaf.store.files import StoreError, failure, natural, place_segment, sync_directory, unreadable_failure
-from loaf.store.index import Location, view_digest
-from loaf.store.path import StorePath as Path
-from loaf.store.segment_data import SegmentData, SegmentFrame, Write
-from loaf.store.segment_reads import open_segment
+from ..store.failure_kind import StoreFailure
+from ..store.files import StoreError, failure, natural, place_segment, sync_directory, unreadable_failure
+from ..store.index import Location, view_digest
+from ..store.path import StorePath as Path
+from ..store.segment_data import SegmentData, SegmentFrame, Write
+from ..store.segment_reads import open_segment
 
 const DIRECTORY_HEADER_BYTES: int = 16
 const DIRECTORY_ROW_BYTES: int = 88
