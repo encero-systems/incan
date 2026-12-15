@@ -1,0 +1,96 @@
+# behavior: an explicitly borrowed list, dictionary, set, text or bytes input compares and answers membership by contents on either side of every comparison operator, as an ordinary read-only input does (#4431)
+# expect-stdout:
+#   list true false
+#   order true true true false false
+#   both true true
+#   keyed true true
+#   text true true true
+#   bytes true true
+#   places true true true
+#   method true false
+#   exclusive true
+
+
+model Box:
+    items: list[int]
+
+    def holds(self, expected: Borrowed[list[int]]) -> bool:
+        return self.items == expected and expected == self.items
+
+
+static ONES: list[int] = []
+
+
+def same(expected: Borrowed[list[int]]) -> bool:
+    values = [1]
+    return values == expected
+
+
+def differ(expected: Borrowed[list[int]]) -> bool:
+    values = [1]
+    return expected != values
+
+
+def order(expected: Borrowed[list[int]]) -> str:
+    values = [1, 3]
+    above = values > expected
+    within = expected <= values
+    below = expected < [2]
+    covers = [1] >= expected
+    under = values < expected
+    return f"{above} {within} {below} {covers} {under}"
+
+
+def both(left: Borrowed[list[int]], right: Borrowed[list[int]]) -> str:
+    equal = left == right
+    ordered = left < right or left >= right
+    return f"{equal} {ordered}"
+
+
+def keyed(counts: Borrowed[dict[str, int]], seen: Borrowed[set[int]]) -> str:
+    entries = counts == {"a": 1} and "a" in counts
+    members = {2, 1} == seen and 3 not in seen
+    return f"{entries} {members}"
+
+
+def text(word: Borrowed[str]) -> str:
+    holds = "a" in word and "z" not in word
+    inside = word in "xabx"
+    ordered = word == "ab" and "b" > word
+    return f"{holds} {inside} {ordered}"
+
+
+def raw(data: Borrowed[bytes]) -> str:
+    equal = data == b"ab"
+    ordered = b"b" > data
+    return f"{equal} {ordered}"
+
+
+def places(box: Borrowed[Box], expected: Borrowed[list[int]]) -> str:
+    ONES.append(1)
+    field = box.items == expected
+    stored = expected == ONES
+    literal = [1] == expected
+    return f"{field} {stored} {literal}"
+
+
+def grow(mut values: BorrowedMut[list[int]]) -> bool:
+    values.append(2)
+    return values == [1, 2] and [1] < values
+
+
+def main() -> None:
+    println(f"list {same([1])} {differ([1])}")
+    println(f"order {order([1, 2])}")
+    println(f"both {both([1], [1])}")
+    counts = {"a": 1}
+    println(f"keyed {keyed(counts, {1, 2})}")
+    word = "ab"
+    println(f"text {text(word)}")
+    data = b"ab"
+    println(f"bytes {raw(data)}")
+    println(f"places {places(Box(items=[1]), [1])}")
+    box = Box(items=[4])
+    println(f"method {box.holds([4])} {box.holds([5])}")
+    mut items = [1]
+    println(f"exclusive {grow(items)}")

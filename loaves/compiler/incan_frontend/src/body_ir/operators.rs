@@ -177,10 +177,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
 
         // RFC 164: an operator reads a borrowed operand through its borrow; the operation is on the borrowed values.
-        let (lhs_ty, rhs_ty) = (
-            borrowed_text_view(op, borrowed_operand_view(&lhs_ty)),
-            borrowed_text_view(op, borrowed_container_view(op, &rhs_ty)),
-        );
+        let (lhs_ty, rhs_ty) = (operator_operand_view(op, &lhs_ty), operator_operand_view(op, &rhs_ty));
         if !Self::binary_op_is_supported(op, &lhs_ty, &rhs_ty) {
             return self.unsupported_operand(format!("binary operator {op:?}"), scope, hir_span_value, out);
         }
@@ -195,8 +192,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let lhs_checked = self.resolve_ty(lhs.span);
         let rhs_checked = self.resolve_ty(rhs.span);
         let (lhs_ty, rhs_ty) = (
-            borrowed_text_view(op, borrowed_operand_view(&lhs_checked)),
-            borrowed_text_view(op, borrowed_container_view(op, &rhs_checked)),
+            operator_operand_view(op, &lhs_checked),
+            operator_operand_view(op, &rhs_checked),
         );
         // RFC 164: a list or set of shared borrows is probed with the shared borrow itself, as the checker compares it.
         let borrow_probe = membership_probes_a_borrow(op, &lhs_checked, &rhs_ty);
@@ -851,17 +848,40 @@ pub(super) fn read_through_scalar_borrow(checked: &IncanType, operand: bir::Oper
     }
 }
 
-/// The type concatenation reads from a borrowed text operand (RFC 164): `+` joins the text a borrow names into owned
-/// text, as the string helper reads any text operand by reference. Other operators keep the operand's type.
-fn borrowed_text_view(op: ast::BinaryOp, ty: IncanType) -> IncanType {
+/// The type an operator reads from one operand (RFC 164). Every operator reads a borrowed Copy scalar through its
+/// borrow. Comparison and membership only observe the value a borrow names, so they read a borrowed collection, text
+/// or byte buffer through its borrow too: an explicit `Borrowed[list[int]]` input compares and probes as an ordinary
+/// read-only input does. Concatenation joins the text a borrow names into owned text. Any other operand keeps its
+/// checked type.
+fn operator_operand_view(op: ast::BinaryOp, ty: &IncanType) -> IncanType {
+    let observes = matches!(
+        op,
+        ast::BinaryOp::Eq
+            | ast::BinaryOp::NotEq
+            | ast::BinaryOp::Lt
+            | ast::BinaryOp::LtEq
+            | ast::BinaryOp::Gt
+            | ast::BinaryOp::GtEq
+            | ast::BinaryOp::In
+            | ast::BinaryOp::NotIn
+    );
     match ty {
         IncanType::Ref(inner) | IncanType::RefMut(inner)
-            if op == ast::BinaryOp::Add && matches!(inner.as_ref(), IncanType::Primitive(IncanPrimitiveType::Str)) =>
+            if observes && observed_through_borrow(inner)
+                || op == ast::BinaryOp::Add
+                    && matches!(inner.as_ref(), IncanType::Primitive(IncanPrimitiveType::Str)) =>
         {
-            *inner
+            inner.as_ref().clone()
         }
-        other => other,
+        _ => borrowed_operand_view(ty),
     }
+}
+
+/// Whether comparison and membership read a borrowed referent in place: a builtin collection, text or bytes.
+fn observed_through_borrow(referent: &IncanType) -> bool {
+    super::primitives::builtin_collection_id(referent).is_some()
+        || is_string_like(referent)
+        || matches!(referent, IncanType::Primitive(IncanPrimitiveType::Bytes))
 }
 
 /// Whether membership probes a list or set of shared borrows with a shared borrow, which it compares as it holds it.
@@ -877,17 +897,4 @@ fn membership_probes_a_borrow(op: ast::BinaryOp, probe: &IncanType, container: &
 /// Whether a borrowed referent is a Copy scalar an operator or an owned use reads through its reference.
 pub(super) fn borrowed_scalar(referent: &IncanType) -> bool {
     numeric_carrier_id(referent).is_some() || matches!(referent, IncanType::Primitive(IncanPrimitiveType::Bool))
-}
-
-/// The type membership probes on its right: a borrowed collection is probed through its borrow (RFC 164), so
-/// `"a" in names` asks the borrowed dictionary. Other operators read the right operand as any operand.
-fn borrowed_container_view(op: ast::BinaryOp, ty: &IncanType) -> IncanType {
-    match (op, ty) {
-        (ast::BinaryOp::In | ast::BinaryOp::NotIn, IncanType::Ref(inner) | IncanType::RefMut(inner))
-            if super::primitives::builtin_collection_id(inner).is_some() =>
-        {
-            inner.as_ref().clone()
-        }
-        _ => borrowed_operand_view(ty),
-    }
 }
