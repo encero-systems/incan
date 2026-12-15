@@ -13,6 +13,7 @@ use super::{
 
 pub(super) enum CheckedAttempt {
     Complete(CheckedProgram),
+    ReopenNamespaces(BTreeSet<String>, usize),
     Reopen(
         BTreeMap<String, BTreeSet<String>>,
         Vec<incan_frontend::checker_records::CompletedGraphBody>,
@@ -53,7 +54,15 @@ pub(super) fn checked_attempt(
         runtime_callable_bindings,
         runtime_binding_scopes,
         resolved,
-    } = analyzed.prepare_body_inputs(request)?;
+    } = match analyzed.prepare_body_inputs(request)? {
+        BodyPreparation::Ready(inputs) => inputs,
+        BodyPreparation::ReopenNamespaces(sources) => {
+            return Ok(CheckedAttempt::ReopenNamespaces(
+                sources,
+                analyzed.observers.body_evaluations,
+            ));
+        }
+    };
     let AnalyzedAttempt {
         session,
         modules,
@@ -153,41 +162,6 @@ pub(super) fn checked_attempt(
     Ok(CheckedAttempt::Complete(program))
 }
 
-/// Resolve checked package roots and validate inherited receiver uses against the same reached declarations.
-fn resolve_attempt_loaves(
-    request: &AttemptRequest<'_>,
-    session: &CompilationSession,
-    analysis: &mut CompilationAnalysis,
-    modules: &[incan_frontend::ParsedModule],
-    entry: usize,
-    requested: &mut BTreeSet<CanonicalSymbolId>,
-    checked_local: &BTreeSet<CanonicalSymbolId>,
-) -> Result<incan_frontend::executable_resolution::ResolvedExecutableModules, String> {
-    let package = request.unit.package.as_str();
-    let inheritance = analysis
-        .receiver_selection(modules, package)
-        .map_err(|failure| request.receipt.diagnostic(failure))?;
-    requested.extend(inheritance.parents().iter().cloned());
-    let resolved = incan_frontend::executable_resolution::resolve_loaf_declarations_for_inheritance(
-        session.loaves(),
-        requested,
-        inheritance.parents(),
-        checked_local,
-        &Default::default(),
-    )
-    .map_err(incan_driver::body_ir::BodyIrError::LoafDeclaration)
-    .map_err(|error| super::executable_diagnostics::checked_requirement(error, modules, analysis, &[], entry))?;
-    analysis
-        .validate_receiver_inheritance(
-            &inheritance,
-            modules,
-            &resolved.modules,
-            (request.unit.kind == UnitKind::Library).then_some(package),
-        )
-        .map_err(|failure| request.receipt.diagnostic(failure))?;
-    Ok(resolved)
-}
-
 /// Check a library once for its checked source metadata: analysis only, with no Body IR and no native products.
 pub(super) fn source_metadata_attempt(request: &AttemptRequest<'_>) -> Result<CheckedSourceMetadata, String> {
     let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::checked_modules", input = %request.unit.source.display()).entered();
@@ -225,9 +199,16 @@ struct CheckedBodyInputs {
     resolved: incan_frontend::executable_resolution::ResolvedExecutableModules,
 }
 
+/// Checked executable inputs, or the retained namespace headers invalidated by a changed dependency binding.
+enum BodyPreparation {
+    Ready(CheckedBodyInputs),
+    ReopenNamespaces(BTreeSet<String>),
+}
+
 impl AnalyzedAttempt {
-    /// Resolve the declarations the authored Body IR can consume after returning freed checker workspace.
-    fn prepare_body_inputs(&mut self, request: &AttemptRequest<'_>) -> Result<CheckedBodyInputs, String> {
+    /// Resolve the declarations the authored Body IR can consume after releasing decoded Rust facts and freed checker
+    /// workspace.
+    fn prepare_body_inputs(&mut self, request: &AttemptRequest<'_>) -> Result<BodyPreparation, String> {
         // The checked facts own the Rust information they use. Dependency discovery reads Loaf declarations.
         self.session.loaves().release_resolved_rust_items();
         if request.graph_body_output.is_some() {
@@ -245,23 +226,59 @@ impl AnalyzedAttempt {
         let checked_local = checked_local_identities(manifest.as_ref());
         let (runtime_callable_bindings, runtime_binding_scopes) =
             runtime_declarations(&self.session, manifest.as_ref())?;
-        let resolved = resolve_attempt_loaves(
-            request,
-            &self.session,
-            &mut self.analysis,
-            &self.modules,
-            self.entry,
-            &mut requested,
+        let package = request.unit.package.as_str();
+        let inheritance = self
+            .analysis
+            .receiver_selection(&self.modules, package)
+            .map_err(|failure| request.receipt.diagnostic(failure))?;
+        requested.extend(inheritance.parents().iter().cloned());
+        let resolved = match incan_frontend::executable_resolution::resolve_loaf_declarations_for_inheritance(
+            self.session.loaves(),
+            &requested,
+            inheritance.parents(),
             &checked_local,
-        )?;
-        Ok(CheckedBodyInputs {
+            &Default::default(),
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                if let Some(root) =
+                    incan_frontend::executable_resolution::stale_namespace_requirement(&error, self.session.loaves())
+                {
+                    let sources = self
+                        .analysis
+                        .namespaces_requiring(root)
+                        .map(str::to_owned)
+                        .collect::<BTreeSet<_>>();
+                    if !sources.is_empty() {
+                        return Ok(BodyPreparation::ReopenNamespaces(sources));
+                    }
+                }
+                let error = incan_driver::body_ir::BodyIrError::LoafDeclaration(error);
+                return Err(super::executable_diagnostics::checked_requirement(
+                    error,
+                    &self.modules,
+                    &self.analysis,
+                    &[],
+                    self.entry,
+                ));
+            }
+        };
+        self.analysis
+            .validate_receiver_inheritance(
+                &inheritance,
+                &self.modules,
+                &resolved.modules,
+                (request.unit.kind == UnitKind::Library).then_some(package),
+            )
+            .map_err(|failure| request.receipt.diagnostic(failure))?;
+        Ok(BodyPreparation::Ready(CheckedBodyInputs {
             manifest,
             requested,
             checked_local,
             runtime_callable_bindings,
             runtime_binding_scopes,
             resolved,
-        })
+        }))
     }
 }
 
