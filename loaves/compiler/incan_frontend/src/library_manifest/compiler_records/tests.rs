@@ -479,8 +479,27 @@ const PRICES_LONGER_DOCUMENTATION: &str = "pub def price() -> int:\n    \"\"\"Th
 
 #[test]
 fn a_longer_docstring_keeps_the_semantic_facts_digest() -> Result<(), String> {
-    let before = digests(PRICES, "0.1.0", FIRST_FILE)?;
-    let after = digests(PRICES_LONGER_DOCUMENTATION, "0.1.0", SECOND_FILE)?;
+    let with_default_docs = |source: &str, digest| {
+        let source = source.replace(
+            "discount() -> int:\n    return 10",
+            "discount(value: int = 10) -> int:\n    return value",
+        );
+        let mut published = manifest(&source, "0.1.0")?;
+        let identity = published
+            .contract_metadata
+            .identity_graph
+            .canonical_for_public_name("discount")
+            .ok_or("missing checked discount declaration")?;
+        let anchor = incan_semantics_core::encode_checked_declaration_property(&identity);
+        published
+            .contract_metadata
+            .caller_default_docs
+            .insert(anchor, vec!["value defaults to 10".into()]);
+        let set = published.compiler_records(digest).map_err(|error| error.to_string())?;
+        Ok::<_, String>(set.digests)
+    };
+    let before = with_default_docs(PRICES, FIRST_FILE)?;
+    let after = with_default_docs(PRICES_LONGER_DOCUMENTATION, SECOND_FILE)?;
     assert_eq!(
         before.semantic_facts, after.semantic_facts,
         "source positions are not compile facts"
