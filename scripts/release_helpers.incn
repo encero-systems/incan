@@ -14,7 +14,11 @@ from check_support import io_result, json_result, write
 
 # Sources of the native crates the seed installs and its built tools reach by path. The seed links an installed crate
 # only into builds of the sources it was built from, so its tools take these from the seed's own commit.
-pub const SEED_GENERATION_SOURCES: FrozenList[str] = ["loaves/kernel/incan_lang", "loaves/kernel/incan_authority"]
+pub const SEED_GENERATION_SOURCES: FrozenList[str] = [
+    "loaves/kernel/incan_lang",
+    "loaves/kernel/incan_authority",
+    "loaves/platform",
+]
 
 
 pub def seed_generation_paths(repo: Path, seed: str) -> Result[list[str], str]:
