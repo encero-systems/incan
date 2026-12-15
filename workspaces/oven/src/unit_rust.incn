@@ -471,7 +471,7 @@ def previous_native_library(
     store: Path, directory: Path, library: UnitDescription, toolchain: Toolchain,
 ) -> Result[tuple[Option[Fact], int], str]:
     """Reuse this project's prior library selection. Another project may have published the same package name."""
-    if toolchain.supports_native_library_reuse and library.mixed_rust_digest == "":
+    if toolchain.supports_native_library_reuse:
         if let Some(selection) = selected_view(directory)?:
             if let Some(previous) = library_fact(store, selection)?:
                 return Ok((Some(previous), fact_bytes(previous)))
@@ -482,7 +482,7 @@ def native_library_request(
     store: Path, library: UnitDescription, toolchain: Toolchain, key: Key, archive: str, previous: Option[Fact],
 ) -> Result[Option[str], str]:
     """Bind the normalized compiler request to the same admitted native inputs and profile as the raw unit."""
-    if not toolchain.supports_native_library_reuse or library.mixed_rust_digest != "":
+    if not toolchain.supports_native_library_reuse:
         return Ok(None)
     scope = fingerprint([
         part for part in key.parts if not part.startswith("sources ") and not part.startswith("symbols ")
