@@ -294,13 +294,7 @@ impl TypeChecker {
                 self.errors.push(errors::unknown_symbol(trait_name, trait_ref.span));
             }
         }
-        let derive_adoption_span = Self::first_derive_span(&class.decorators);
-        for adoption in self.collect_derive_trait_adoption_infos(derives) {
-            let Some(resolved) = self.resolve_collected_trait_adoption(&adoption, derive_adoption_span) else {
-                continue;
-            };
-            resolved_trait_adoptions.push(resolved);
-        }
+        self.append_derived_trait_adoptions(&class.name, &class.decorators, derives, &mut resolved_trait_adoptions);
         let adoption_derives = self.adopted_serde_derives(&class.traits);
         self.record_body_ir_trait_adoptions(&class.name, &resolved_trait_adoptions);
         if !native_adoptions.is_empty() {

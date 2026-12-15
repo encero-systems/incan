@@ -113,13 +113,6 @@ impl TypeChecker {
             .map(|module| module.derivable_traits.clone())
     }
 
-    /// Whether the `@derive(...)` argument `derive` names a Loaf module that lists derivable traits.
-    pub(in crate::typechecker) fn is_loaf_derive_module(&self, derive: &str) -> bool {
-        self.module_path_for_imported_name(derive)
-            .and_then(|module| self.loaf_module_derivable_traits(&module))
-            .is_some_and(|traits| !traits.is_empty())
-    }
-
     /// The module and name, as this program spells them, of the trait one entry of a module's `__derives__` names.
     ///
     /// A Loaf module lists its derivable traits by its own spellings, which resolve in its checked declarations: an

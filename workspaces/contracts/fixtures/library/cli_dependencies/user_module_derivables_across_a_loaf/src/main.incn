@@ -1,4 +1,4 @@
-# behavior: the modules of a path-dependency Loaf supply traits to @derive by the names their __derives__ lists, declared or imported under another spelling, beside the stdlib json derive (RFC 024)
+# behavior: a dependency Loaf supplies whole derive bundles and qualified pure Incan or Rust-backed traits (#4435)
 # expect-stdout:
 #   yaml
 #   {"value":1}
@@ -9,6 +9,7 @@
 #   schema
 #   {"value":11}
 #   12
+#   schema
 
 from std.serde import json
 import pub::caselib.yaml as yaml
@@ -26,6 +27,11 @@ model Payload:
 
 @derive(schema)
 model Schematic:
+    value: int
+
+
+@derive(schema.Named)
+model NamedOnly:
     value: int
 
 
@@ -55,6 +61,7 @@ def main() -> None:
     match relayed_formats.restore[Relayed]('{"value":12}'):
         Ok(value) => println(value.value)
         Err(error) => println(error)
+    println(name(NamedOnly(value=1)))
 
 
 @derive(formats)
