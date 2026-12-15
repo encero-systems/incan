@@ -2,18 +2,34 @@
 
 from std.primitives.crumb import Budget, CrumbError
 from std.primitives.crumb.descriptions import Description, DescriptionMode, admit
+from std.primitives.crumb.description_dictionary import Dictionary, admit_dictionary, slot
 from std.primitives.crumb.metadata_read import read_metadata
 from std.primitives.crumb.metadata_values import encode
 from std.primitives.crumb.registrations import KindRegistry
 from std.primitives.crumb.typed_cells import as_crumb
-from std.primitives.crumb.typed_schema import RowCompatibility
+from std.primitives.crumb.typed_schema import RowCompatibility, model_key
+from std.primitives.crumb.typed_value import descriptions
+from std.primitives.crumb.values import Metadata
 from std.primitives.reflection import ShapeInfo
 from std.primitives.views import MappedView
 
 
-pub def descriptor_bytes(value: Description, mut budget: Budget) -> Result[bytes, CrumbError]:
-    """Encode the descriptor carried by a family declaration."""
-    return encode(value.metadata, budget)
+const COMPOSED_DESCRIPTOR: str = "incan.std.db.schema/2"
+
+
+pub def descriptor_bytes(value: Description, shape: ShapeInfo, mut budget: Budget) -> Result[bytes, CrumbError]:
+    """Encode the root descriptor and, when needed, its closed set of nominal dependencies."""
+    if len(shape.declarations) == 0:
+        return encode(value.metadata, budget)
+    all = descriptions(shape, budget)?
+    if len(all) == 1:
+        return encode(value.metadata, budget)
+    registry = KindRegistry.create([], budget)?
+    _ = admit_dictionary(all, registry, budget)?
+    mut document = [Metadata.Text(COMPOSED_DESCRIPTOR)]
+    for member in all:
+        document.append(member.metadata)
+    return encode(Metadata.List(document), budget)
 
 
 pub def check_descriptor(
@@ -25,6 +41,42 @@ pub def check_descriptor(
     """Check model identity and match the reader's fields to the committed descriptor by field identity."""
     metadata = read_metadata(written, 0, budget).map_err(as_crumb)?
     registry = KindRegistry.create([], budget)?
-    source = admit(Description(metadata=metadata, mode=DescriptionMode.Inline), registry, budget)?
-    _ = compatibility.prepare(source, expected, budget)?
+    match metadata:
+        Metadata.List(members) =>
+            if len(members) < 3 or members[0] != Metadata.Text(COMPOSED_DESCRIPTOR):
+                return Err(CrumbError.invalid_input("composed family descriptor version"))
+            all = [Description(metadata=member, mode=DescriptionMode.Inline) for member in members[1:]]
+            dictionary = admit_dictionary(all, registry, budget)?
+            index = slot(dictionary, model_key(expected, budget)?, budget)?
+            _ = compatibility.prepare(dictionary.entries[index], expected, budget)?
+        _ =>
+            source = admit(Description(metadata=metadata, mode=DescriptionMode.Inline), registry, budget)?
+            _ = compatibility.prepare(source, expected, budget)?
     return Ok(None)
+
+
+def family_descriptions(written: MappedView, mut budget: Budget) -> Result[list[Description], CrumbError]:
+    """Read the root description followed by any nested declarations under the named schema profile."""
+    metadata = read_metadata(written, 0, budget).map_err(as_crumb)?
+    if let Metadata.List(members) = metadata:
+        if len(members) < 3 or members[0] != Metadata.Text(COMPOSED_DESCRIPTOR):
+            return Err(CrumbError.invalid_input("composed family descriptor version"))
+        return Ok([Description(metadata=member, mode=DescriptionMode.Inline) for member in members[1:]])
+    return Ok([Description(metadata=metadata, mode=DescriptionMode.Inline)])
+
+
+pub def check_selector(written: MappedView, expected: bytes, mut budget: Budget) -> Result[None, CrumbError]:
+    """Authenticate a retaining reference's closed target against the committed family root."""
+    definitions = family_descriptions(written, budget)?
+    registry = KindRegistry.create([], budget)?
+    source = admit(definitions[0], registry, budget)?
+    if source.key != expected:
+        return Err(CrumbError.invalid_input("retaining reference target differs from the declared model"))
+    return Ok(None)
+
+
+pub def field_dictionary(written: MappedView, mut budget: Budget) -> Result[Dictionary, CrumbError]:
+    """Admit the selected family's closed descriptions for typed index inputs."""
+    descriptions = family_descriptions(written, budget)?
+    registry = KindRegistry.create([], budget)?
+    return admit_dictionary(descriptions, registry, budget)
