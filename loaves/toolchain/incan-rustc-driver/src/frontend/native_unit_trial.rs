@@ -339,6 +339,7 @@ impl CheckedUnit<'_> {
             self.output,
             surface,
             &dependencies.anchors,
+            &self.project_root,
             closure,
         )?;
         let tests = (self.kind == UnitKind::Test)

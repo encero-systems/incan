@@ -728,6 +728,7 @@ pub fn prepare_loaf_publication(
     anchors: &NativeAnchors,
     graph: Option<Vec<u8>>,
     install: Option<&LoafInstallRecord>,
+    mut position_records: Vec<incan_frontend::library_manifest::compiler_records::CompilerRecord>,
 ) -> CliResult<PreparedLoafPublication> {
     let name = manifest.name.clone();
     let PreparedSurface {
@@ -762,6 +763,7 @@ pub fn prepare_loaf_publication(
         .prepare_native_records()
         .map_err(|error| CliError::failure(error.to_string()))?;
     let has_rust = !rust_records.is_empty();
+    position_records.extend(rust_records);
 
     // ---- Native closure and manifest ----
     let published = closure
@@ -782,7 +784,7 @@ pub fn prepare_loaf_publication(
             install,
             Some(&surface),
             Some(&declaration_facts),
-            rust_records,
+            position_records,
         )
         .map_err(|error| CliError::failure(format!("cannot encode the facts of {name}: {error}")))?;
     let host_catalog = (manifest.name == incan_lang::lang::stdlib::HOST_AUTHORITY_PACKAGE)
@@ -820,6 +822,7 @@ pub fn write_loaf(
         anchors,
         graph.map(<[u8]>::to_vec),
         None,
+        Vec::new(),
     )?
     .write(dir)
 }
