@@ -252,13 +252,22 @@ pub class Connection:
                         return Err(f"cannot write {what}: {error}")
 
     def await_io(self, writing: bool, started: Instant, seconds: u64, what: str) -> Result[None, str]:
-        """Wait outside the mutex on an owned descriptor and check liveness only on a quiet poll."""
+        """
+        Wait outside the mutex on an owned descriptor and check liveness only on a quiet poll.
+
+        A peer can answer and end between the quiet poll and the liveness check. Everything it sent is then already
+        waiting, so a read looks once more without waiting before it reports the peer gone: a waiting byte or end of
+        file lets the read go on, to take the answer or report the hang-up.
+        """
         if self.watched is None and seconds != 0 and started.elapsed().as_secs() >= seconds:
             return Err(self.named(f"cannot {what}: timed out"))
         open = self.duplicate()?
         if wait_socket(open, writing, LIVENESS_MILLIS).map_err((error) => self.named(str(error)))?:
             return Ok(None)
-        return self.check_peer()
+        checked = self.check_peer()
+        if checked.is_err() and not writing and self.readable().map_err((error) => self.named(error))?:
+            return Ok(None)
+        return checked
 
     def duplicate(self) -> Result[UnixStream, str]:
         """Keep the particular socket descriptor valid during poll even if another holder closes the connection."""
