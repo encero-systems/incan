@@ -348,6 +348,8 @@ impl CompilationSession<'_> {
             return Ok(Some(reach));
         }
 
+        super::record_native_codegen(crate_name, kind);
+
         // ---- Completed loader witnesses ----
         if let Some(held) = &private {
             // A development link on Darwin has already stored every unit object by its content.

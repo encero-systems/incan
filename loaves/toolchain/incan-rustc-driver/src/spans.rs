@@ -222,6 +222,21 @@ pub(crate) fn release_captured_sources() -> Result<(), String> {
     Ok(())
 }
 
+/// Match rustc's root debug scope to its definition file. In a joined crate, the HIR declaration is in the Rust
+/// root, so rustc must extend that scope to the Incan file when it sees the MIR statement spans.
+pub(crate) fn debug_root_span(body: Span, definition: Span) -> Span {
+    let joined = CAPTURED_SOURCES.lock().ok().is_some_and(|capture| {
+        capture
+            .as_ref()
+            .is_some_and(|capture| matches!(capture.names, CapturedSourceNames::Diagnostics))
+    });
+    if joined && !definition.is_dummy() {
+        definition
+    } else {
+        body
+    }
+}
+
 /// Record the texts the unit's files were checked as where they differ from the files, replacing the previous unit's
 /// records, so a file checked as itself resolves against itself. Each copy lives in the temporary directory under its
 /// file's stem and a digest of its text, so an unchanged text reuses its copy.

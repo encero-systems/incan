@@ -193,6 +193,14 @@ fn validate_compile_plan(
     validate_crate_name(crate_name)
 }
 
+/// Observe one completed native unit on the request thread that owns the invocation trace.
+fn record_native_codegen(crate_name: &str, kind: UnitKind) {
+    let _completed = tracing::trace_span!(
+        target: "incan::invocation", "incan_rustc_driver::native_codegen_completed", crate_name, ?kind
+    )
+    .entered();
+}
+
 /// Check the crate spelling before it becomes part of rustc arguments or native artifact names.
 fn validate_crate_name(crate_name: &str) -> Result<(), DriverError> {
     if crate_name.is_empty() || !crate_name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
