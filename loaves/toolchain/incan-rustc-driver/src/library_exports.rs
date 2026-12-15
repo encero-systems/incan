@@ -428,7 +428,7 @@ mod tests {
             zip_carriers: &[],
         };
         let declarations = FacadeDeclarations::new(unit(), CallableDeclarations::Headers(&[]), &[]);
-        let facades = resolve_facades(&declarations, Some(&manifest))?;
+        let facades = resolve_facades(&declarations, Some(&manifest), &Default::default())?;
         assert_eq!(
             facades.iter().map(|facade| facade.name.as_str()).collect::<Vec<_>>(),
             ["NativeDebug", "Record"]
@@ -453,7 +453,7 @@ mod tests {
         }];
         let declarations = FacadeDeclarations::new(unit(), CallableDeclarations::Headers(&collision), &[]);
         assert!(matches!(
-            resolve_facades(&declarations, Some(&manifest)),
+            resolve_facades(&declarations, Some(&manifest), &Default::default()),
             Err(crate::error::PlanError::Invalid { function, reason })
                 if function == "NativeDebug"
                     && reason == "checked public facade collides with another native root item"

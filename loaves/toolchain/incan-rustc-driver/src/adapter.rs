@@ -55,7 +55,7 @@ use library_verification::{
     native_static_items, verify_library_argument_profiles, verify_library_enum, verify_library_layouts,
     verify_planned_clone_bounds,
 };
-pub(crate) use mixed::{MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs, MixedRustSource};
+pub(crate) use mixed::{MixedArchive, MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs, MixedRustSource};
 pub(crate) use native_object_products::PREDECESSOR_LOCATOR;
 pub(crate) use query_inputs::ExternalSite;
 pub(crate) use rustc_queries::{active_plan, mixed_layout_type, recover};

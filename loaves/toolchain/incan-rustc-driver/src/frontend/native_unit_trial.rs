@@ -54,7 +54,7 @@ pub(super) struct PreparedCheckedNative {
     pub(super) products: Option<crate::rustc_process::PlanRecordProducts>,
     count_report: Option<PathBuf>,
     directories: Vec<PathBuf>,
-    rustc_args: Vec<String>,
+    pub(super) rustc_args: Vec<String>,
     shared_native: Option<PathBuf>,
     installed_native: crate::native_shared::InstalledNative,
     pub(super) publication: Option<StagedLoafPublication>,
@@ -65,7 +65,7 @@ pub(super) struct PreparedCheckedNative {
     tests: Option<serde_json::Value>,
     capabilities: Option<Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>>,
     externs: Vec<(String, PathBuf)>,
-    library_facades: Vec<crate::library_exports::LibraryFacade>,
+    pub(super) library_facades: Vec<crate::library_exports::LibraryFacade>,
     body_evaluations: usize,
 }
 

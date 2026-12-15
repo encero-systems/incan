@@ -237,7 +237,7 @@ impl<'a> UnitIntake<'a> {
         resident: bool,
         source: crate::adapter::MixedRustSource,
     ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
-        use crate::adapter::{MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs};
+        use crate::adapter::{MixedArchive, MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs};
 
         let native_name = source.name.clone();
         let output = self.output;
@@ -261,6 +261,19 @@ impl<'a> UnitIntake<'a> {
             )?,
             requests: incan_driver::session::imported_rust_paths(sources.modules()),
         };
+        if let Some(reuse) = &mut self.dependencies.native_library_reuse
+            && let Some(metadata) = self
+                .dependencies
+                .rustc_args
+                .iter_mut()
+                .find(|argument| argument.starts_with("-Cmetadata=incan-unit-"))
+        {
+            *metadata = reuse.mixed_disambiguator(
+                &self.unit.project_root,
+                sources.modules(),
+                sources.native_documentation(),
+            )?;
+        }
         let compiler = MixedCompiler::prepare(MixedInputs {
             source,
             project: &self.unit.project_root,
@@ -275,7 +288,7 @@ impl<'a> UnitIntake<'a> {
         })?;
         let mut publication = None;
         let mut incan_graph = None;
-        compiler.compile(declarations, |headers| {
+        let archive_receipt = compiler.compile(declarations, |headers| {
             let mut checked = self
                 .check(resident, Some(sources), Some(headers), Some(native_name))
                 .map_err(|error| error.to_string())?;
@@ -287,6 +300,21 @@ impl<'a> UnitIntake<'a> {
                 .checked_warnings(|| checked.prepare_checked_native(arguments))
                 .map_err(|error| error.to_string())?;
             publication = prepared.publication;
+            let archive = if analysis_only {
+                None
+            } else {
+                checked
+                    .dependencies
+                    .native_library_reuse
+                    .take()
+                    .map(|request| MixedArchive {
+                        request,
+                        arguments: prepared.rustc_args,
+                        target: checked.identity.target,
+                        output: checked.output.to_path_buf(),
+                        facades: prepared.library_facades,
+                    })
+            };
             Ok(MixedBodies {
                 checked: prepared.native,
                 report: prepared.report,
@@ -294,6 +322,7 @@ impl<'a> UnitIntake<'a> {
                 staging: prepared.staging,
                 source_texts: prepared.captured_texts,
                 native_documentation: prepared.native_documentation,
+                archive,
             })
         })?;
         if let Some(path) = incan_graph_path {
@@ -302,6 +331,9 @@ impl<'a> UnitIntake<'a> {
             let mut staged = tempfile::NamedTempFile::new_in(parent)?;
             std::io::Write::write_all(&mut staged, &graph)?;
             staged.persist(path)?;
+        }
+        if let Some(receipt) = archive_receipt {
+            receipt.write(output)?;
         }
         if !analysis_only && let Some(products) = publication {
             let directory = output.parent().ok_or("mixed library output has no directory")?;

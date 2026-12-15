@@ -20,6 +20,8 @@ pub(crate) const RECEIPT: &str = ".native-library-inputs";
 pub(crate) struct Request {
     scope: String,
     receipt: Option<Candidate>,
+    #[serde(skip)]
+    projected_sources: Option<[u8; 32]>,
 }
 
 #[derive(Deserialize)]
@@ -31,6 +33,30 @@ struct Candidate {
 }
 
 impl Request {
+    /// Set the crate metadata before the mixed compiler resolves Rust declarations. Retain the checked source
+    /// digest for the later archive receipt, where the fully resolved Plan also participates.
+    pub(crate) fn mixed_disambiguator(
+        &mut self,
+        root: &Path,
+        modules: &[incan_frontend::ParsedModule],
+        positions: &NativeDocumentation,
+    ) -> Result<String, String> {
+        let sources: BTreeMap<_, _> = modules
+            .iter()
+            .map(|module| (module.file_path.to_string_lossy(), module.source.as_str()))
+            .collect();
+        let geometry = projected_sources(root, positions, |file| sources.get(file).copied())?;
+        let mut digest = Sha256::new();
+        add(&mut digest, b"incan.mixed-library-metadata/1");
+        add(&mut digest, self.scope.as_bytes());
+        add(&mut digest, &geometry);
+        self.projected_sources = Some(geometry);
+        Ok(format!(
+            "-Cmetadata=incan-mixed-library-{}",
+            hex::encode(digest.finalize())
+        ))
+    }
+
     /// Select a compiler-owned native receipt, or materialize the previously authenticated archive in staging.
     pub(crate) fn prepare(
         self,
@@ -60,27 +86,40 @@ impl Request {
         positions: &NativeDocumentation,
     ) -> Result<String, String> {
         let mut digest = Sha256::new();
-        add(&mut digest, b"incan.native-library-inputs/1");
+        add(&mut digest, b"incan.native-library-inputs/2");
         add(&mut digest, self.scope.as_bytes());
         add(&mut digest, compiler_metadata.as_bytes());
         add(
             &mut digest,
             &postcard::to_stdvec(facades).map_err(|error| error.to_string())?,
         );
-        for (file, position_map) in positions {
-            let path = Path::new(file)
-                .strip_prefix(root)
-                .map_err(|_| format!("native library source is outside the declaring Loaf: {file}"))?;
-            let text = sources
-                .get(file)
-                .ok_or_else(|| format!("native library source capture is absent: {file}"))?;
-            add(&mut digest, path.as_os_str().as_encoded_bytes());
-            let mut projected = Sha256::new();
-            position_map.write_projected(text, |fragment| projected.update(fragment.as_bytes()))?;
-            add(&mut digest, &projected.finalize());
-        }
+        let geometry = match self.projected_sources {
+            Some(geometry) => geometry,
+            None => projected_sources(root, positions, |file| sources.get(file).map(String::as_str))?,
+        };
+        add(&mut digest, &geometry);
         Ok(hex::encode(digest.finalize()))
     }
+}
+
+/// Digest exactly the same file bindings and native bytes for each placement of a library.
+fn projected_sources<'a>(
+    root: &Path,
+    positions: &NativeDocumentation,
+    mut text: impl FnMut(&str) -> Option<&'a str>,
+) -> Result<[u8; 32], String> {
+    let mut digest = Sha256::new();
+    for (file, position_map) in positions {
+        let path = Path::new(file)
+            .strip_prefix(root)
+            .map_err(|_| format!("native library source is outside the declaring Loaf: {file}"))?;
+        let source = text(file).ok_or_else(|| format!("native library source capture is absent: {file}"))?;
+        add(&mut digest, path.as_os_str().as_encoded_bytes());
+        let mut projected = Sha256::new();
+        position_map.write_projected(source, |fragment| projected.update(fragment.as_bytes()))?;
+        add(&mut digest, &projected.finalize());
+    }
+    Ok(digest.finalize().into())
 }
 
 impl Candidate {

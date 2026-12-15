@@ -58,6 +58,16 @@ pub(crate) struct MixedBodies {
     pub(crate) staging: Option<tempfile::TempDir>,
     pub(crate) source_texts: std::collections::BTreeMap<String, String>,
     pub(crate) native_documentation: Arc<crate::spans::NativeDocumentation>,
+    pub(crate) archive: Option<MixedArchive>,
+}
+
+/// Archive inputs retained from the checked continuation until its joined declarations settle.
+pub(crate) struct MixedArchive {
+    pub(crate) request: crate::library_native_reuse::Request,
+    pub(crate) arguments: Vec<String>,
+    pub(crate) target: String,
+    pub(crate) output: PathBuf,
+    pub(crate) facades: Vec<crate::library_exports::LibraryFacade>,
 }
 
 /// The immutable rustc invocation surviving the handoff from source intake to the body continuation.
@@ -124,7 +134,7 @@ impl MixedCompiler {
         self,
         declarations: MixedDeclarations,
         finish: impl FnOnce(Arc<RustAbiCache>) -> Result<MixedBodies, String> + Send,
-    ) -> Result<(), DriverError> {
+    ) -> Result<Option<crate::library_native_reuse::Prepared>, DriverError> {
         rustc_queries::ensure_no_active_plan()?;
         let mut lease = super::COMPILATION.lock().map_err(|_| DriverError::State)?;
         let mut callback = Mixed {
@@ -155,6 +165,9 @@ impl MixedCompiler {
             },
             capture: None,
             staging: None,
+            archive_reused: false,
+            native_codegen: None,
+            archive_receipt: None,
             project: self.project,
             graph: self.graph,
             observation: None,
@@ -179,7 +192,7 @@ impl MixedCompiler {
                 .publish()
                 .map_err(|error| DriverError::Invocation(error.to_string()))?;
         }
-        Ok(())
+        Ok(callback.archive_receipt)
     }
 }
 
@@ -192,6 +205,9 @@ struct Mixed<F> {
     native: Callbacks,
     capture: Option<crate::spans::CapturedSourceScope>,
     staging: Option<tempfile::TempDir>,
+    archive_reused: bool,
+    native_codegen: Option<tracing::span::EnteredSpan>,
+    archive_receipt: Option<crate::library_native_reuse::Prepared>,
     project: PathBuf,
     graph: Option<PathBuf>,
     observation: Option<crate::rust_codegraph::StagedObservation>,
@@ -275,9 +291,16 @@ where
                 }
             }
         }
-        if self.analysis_only {
+        if self.analysis_only || self.archive_reused {
             rustc_driver::Compilation::Stop
         } else {
+            self.native_codegen = Some(
+                tracing::trace_span!(
+                    target: "incan::invocation", "incan_rustc_driver::mixed_native_compile",
+                    crate_name = %tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE)
+                )
+                .entered(),
+            );
             self.native.after_analysis(compiler, tcx)
         }
     }
@@ -312,6 +335,26 @@ where
                 .checked
                 .into_mixed_reader(self.kind, bodies.report.as_deref(), bodies.products.as_deref())?;
         compare_declarations(&self.declarations.written.plan, &plan)?;
+        if let Some(mut archive) = bodies.archive {
+            let metadata =
+                crate::native_plan_report::library_metadata(&archive.target, &mut archive.arguments, || {
+                    incan_mir_plan_native::with_native_positions(&bodies.native_documentation, || {
+                        plan.library_digest(&self.project)
+                    })
+                })?;
+            if let Some(metadata) = metadata {
+                let receipt = archive.request.prepare(
+                    &archive.output,
+                    &self.project,
+                    &archive.arguments[metadata],
+                    &archive.facades,
+                    &bodies.source_texts,
+                    &bodies.native_documentation,
+                )?;
+                self.archive_reused = receipt.reused;
+                self.archive_receipt = Some(receipt);
+            }
+        }
         self.native.requirements = requirements;
         self.staging = bodies.staging;
         self.capture = Some(crate::spans::captured_source_scope(
