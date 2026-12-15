@@ -90,6 +90,7 @@ pub model Toolchain:
     pub supports_paged_plan_module_selection: bool = false
     pub supports_library_checked_local: bool = false
     pub supports_provider_body_count: bool = false
+    pub supports_native_library_reuse: bool = false
 
     pub def typed_unit_descriptions(self) -> bool:
         """
@@ -133,6 +134,7 @@ pub model Toolchain:
             compiler_facts=self.compiler_facts,
             driver_observation=self.driver_observation,
             installed_runtime=self.installed_runtime,
+            supports_native_library_reuse=self.supports_native_library_reuse,
         )
 
 
@@ -178,6 +180,7 @@ pub model InstalledCompiler:
     pub supports_paged_plan_module_selection: bool = false
     pub supports_library_checked_local: bool = false
     pub supports_provider_body_count: bool = false
+    pub supports_native_library_reuse: bool = false
 
     pub def select(self) -> Toolchain:
         """Create fresh request-local state around this admitted compiler description."""
@@ -215,6 +218,7 @@ pub model InstalledCompiler:
             compiler_facts=self.compiler_facts,
             driver_observation=self.driver_observation,
             installed_runtime=self.installed_runtime,
+            supports_native_library_reuse=self.supports_native_library_reuse,
             supports_plan_module_selection_digest=self.supports_plan_module_selection_digest,
             supports_paged_plan_module_selection=self.supports_paged_plan_module_selection,
             supports_library_checked_local=self.supports_library_checked_local,

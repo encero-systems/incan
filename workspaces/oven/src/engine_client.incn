@@ -323,6 +323,7 @@ def execute_in(
     # 3. Transfer protection before closing the build channel. The engine has no child to cancel on disconnect.
     if command == "run":
         mut launch = ProgramLaunch.prepare(store, binary, unit.identity, unit.payload)?
+        launch.select_positions(unit.position_sources)?
         _ = channel.transport.close()
         return run_selected(launch, source, arguments, argv0, authority)
     # A build's output copy remains inside the reader scope.
@@ -419,7 +420,8 @@ def prepare_local(
                 f"engine local: encodings={captured.encodings} publications={captured.commits} reads={captured.counters.in_reach.reads} hashes={captured.counters.in_reach.hashes}",
             )
             if command == "run":
-                launch = ProgramLaunch.prepare(store, Path(unit.binary), unit.identity, unit.payload)?
+                mut launch = ProgramLaunch.prepare(store, Path(unit.binary), unit.identity, unit.payload)?
+                launch.select_positions(unit.position_sources)?
                 return Ok(LocalExecution.Run(launch))
             return Ok(LocalExecution.Built)
 
