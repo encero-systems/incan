@@ -706,6 +706,33 @@ impl GraphBodyRecords {
         Ok(())
     }
 
+    /// Reopen a retained namespace whose external declaration positions changed. Its individual owners are
+    /// available for normal checked reuse under the current provider instance.
+    pub fn reopen_namespace_headers(&mut self, sources: BTreeSet<String>) -> Result<(), SettledCallError> {
+        let mut added = false;
+        for source in sources {
+            let std::collections::btree_map::Entry::Vacant(slot) = self.changed_callers.entry(source.clone()) else {
+                continue;
+            };
+            let peers = BTreeSet::new();
+            if let Some(records) = &self.source {
+                records
+                    .reopen_namespace_peers(&source, &peers)
+                    .map_err(SettledCallError::Reopen)?;
+            }
+            slot.insert(peers);
+            added = true;
+        }
+        if !added {
+            return Err(SettledCallError::NoProgress);
+        }
+        self.selected_calls
+            .lock()
+            .map_err(|_| SettledCallError::ReaderLockPoisoned)?
+            .clear();
+        Ok(())
+    }
+
     /// Report whether this transport carries any graph-selected bodies.
     pub fn is_empty(&self) -> bool {
         self.eager.is_empty() && self.source.is_none()
