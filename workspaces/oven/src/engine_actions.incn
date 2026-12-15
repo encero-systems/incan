@@ -4,7 +4,7 @@ from bakery_registration import Registration
 from std.fs import Path
 from request_environment import get_or
 from std.primitives.locking import LockGuard
-from rust::std::rc import Rc
+from pub::incan_platform.store import ReaderLease
 from rust::std::mem import drop, take
 from std.encoding.hex import hexlify
 from engine_channel import Channel
@@ -67,7 +67,7 @@ pub model ExecutionLease:
     pub token: str
     pub snapshot: str
     pub handle: str
-    pub held: Rc[LockGuard]
+    pub held: ReaderLease
 
 
 pub model Ready:
@@ -549,7 +549,7 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
     )
 
 
-def required_pin(pin: Option[Rc[LockGuard]]) -> Result[Rc[LockGuard], str]:
+def required_pin(pin: Option[ReaderLease]) -> Result[ReaderLease, str]:
     """A completed request must already hold its selected generation's execution pin."""
     match pin:
         Some(held) => return Ok(held)

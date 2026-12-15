@@ -1,6 +1,7 @@
 """Segment store contracts: validated transactions, durable publication, damage told apart from absence, compaction."""
 
 from rust::std::env import current_exe
+from rust::std::mem import drop
 from rust::std::process import Command, exit as native_exit
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
@@ -46,6 +47,7 @@ from pub::incan_platform.store import (
     fork,
     read_counts,
     lease,
+    lease_token,
     view_snapshot,
     durable_syncs,
     graph_barriers,
@@ -166,16 +168,20 @@ pub def test_a_snapshot_keeps_its_generation_and_reads_tell_values_tombstones_an
     # Repeated pins of one exact snapshot share one descriptor, without another file publication.
     held = store_result(lease(first))?
     leases = root.joinpath("leases")
+    entry = leases.joinpath(f".{lease_token(first)}.incan.lock")
+    assert entry.is_file(), "the active execution pin has no registration"
     before = len(io_result(leases.iterdir())?)
-    assert before == deleted.generation + 1, "an execution pin published a duplicate durable descriptor"
     another = store_result(lease(first))?
-    assert len(io_result(leases.iterdir())?) == before
+    assert len(io_result(leases.iterdir())?) == before, "a second pin created another descriptor"
+    drop(another)
+    assert entry.is_file(), "ending the second pin retired the first reader's descriptor"
     unbound = store_result(snapshot(root, "unbound"))?
     unbound_lease = store_result(lease(unbound))?
     store_result(collect_layouts(root))?
     assert text(lookup(empty, "a")) == "<absent>"
     assert text(lookup(unbound, "a")) == "<absent>"
     prove_snapshot_collection(scratch.path().joinpath("collection"))?
+    drop(held)
     return Ok(None)
 
 
