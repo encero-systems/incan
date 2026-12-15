@@ -182,7 +182,7 @@ pub(crate) struct RustTypeAlias {
 }
 
 /// Whether one addressed Rust item is a type alias, retaining its small projection only when it is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) enum RustTypeAliasLookup {
     /// The path exists but does not name a type alias.
     NotAlias,
@@ -837,7 +837,7 @@ impl RustAbiCache {
             )
         };
         let defining_kind = if view.keeps_definition() && changed.get() {
-            Some(self.definition_signature(&definition.signature, None, view)?)
+            Some(self.definition_signature(&definition.signature, None, RustSignatureView::Metadata)?)
         } else {
             None
         };
