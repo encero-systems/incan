@@ -250,6 +250,7 @@ pub(super) fn project_compiled_frame(
         ExecutableDeclaration::CompiledCallableFrame {
             frame: Box::new(frame),
             callables,
+            native_symbol: None,
         },
         audit.requirements,
     ))

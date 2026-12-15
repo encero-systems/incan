@@ -281,12 +281,13 @@ impl CheckedUnit<'_> {
                             &program.sources[authored.clone()],
                             &self.project_root,
                         );
-                        let native_export = |identity: &incan_semantics_core::CanonicalSymbolId| {
-                            declarations
-                                .exports
-                                .iter()
-                                .any(|export| export.declaration.as_ref() == Some(identity))
-                        };
+                        let native_exports: std::collections::BTreeMap<_, _> = declarations
+                            .exports
+                            .iter()
+                            .filter_map(|export| Some((export.declaration.as_ref()?, export.name.as_str())))
+                            .collect();
+                        let native_export =
+                            |identity: &incan_semantics_core::CanonicalSymbolId| native_exports.get(identity).copied();
                         let surface = stage
                             .encode_checked_archive(&manifest.name, |archive| {
                                 fragments.encode(
