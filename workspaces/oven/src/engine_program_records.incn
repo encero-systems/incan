@@ -13,7 +13,7 @@ from bakery_records import Fact
 from compiler_graph_records import InputReaders
 from compiler_refusals import PreparedWarnings
 from engine_lowering_evidence import LoweringWork
-from graph_read_demands import GraphDemand
+from graph_read_demands import GraphDemand, note_graph_demand
 from engine_view_names import project_view_source
 from json_fields import required_text
 from stale_retention import StaleRetention
@@ -188,6 +188,7 @@ pub def decode_selection(view: str, data: bytes) -> Result[str, str]:
 
 pub def selected_program_handle(selected: Borrowed[Snapshot]) -> Result[Option[str], str]:
     """Read the current native selection in this view and verify the handle's view binding."""
+    note_graph_demand("native-selection", selected, SELECTION_KEY)
     match store_result(get(selected, SELECTION_KEY))?:
         Some(pointer) => return Ok(Some(decode_selection(selected.view, pointer)?))
         None => return Ok(None)
