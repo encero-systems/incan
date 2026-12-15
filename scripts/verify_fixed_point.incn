@@ -16,7 +16,7 @@ from native_build import (
 )
 from release_support import TOOLCHAIN_DIRECTORY, append_timing, digest
 from release_residents import ReleaseResidents
-from relink_driver import Relink, release_relink
+from relink import Relink, release_relink
 from check_support import io_result, make_directory, write
 
 

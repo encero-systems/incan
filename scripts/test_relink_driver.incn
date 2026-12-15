@@ -14,7 +14,7 @@ from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from native_build import runtime_root, share_seed_generations
 from registry_checksums import REGISTRY_CHECKSUMS
-from relink_driver import (
+from relink import (
     CANDIDATE_HOME,
     Relink,
     bind_seed_version,
