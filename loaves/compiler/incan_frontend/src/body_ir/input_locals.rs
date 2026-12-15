@@ -112,10 +112,13 @@ impl BodyBuilder<'_, '_> {
                 return Err("explicit local alias already has an owner or another source place".into());
             }
             // A declared `Borrowed[T]` or `BorrowedMut[T]` local is the reference itself (RFC 164): it names the
-            // reference slot, read and passed as one, and writes go through it to the checked place.
+            // reference slot, read and passed as one, and writes go through it to the checked place. A local whose
+            // loaned value is already a reference, such as an alias of a `Borrowed[T]` input, binds that value's own
+            // type: it names the reference's place, as the input itself is named, and takes no second reference.
             let declared_reference = matches!(
                 self.type_info.assignment_binding_type(span),
-                Some(crate::symbols::ResolvedType::Ref(_) | crate::symbols::ResolvedType::RefMut(_))
+                Some(crate::symbols::ResolvedType::Ref(referent) | crate::symbols::ResolvedType::RefMut(referent))
+                    if referent.as_ref() == loan.value_type
             );
             let place = if declared_reference {
                 bir::Place::from_local(self.retain_alias_reference(place, ty, access, scope, span, out))
