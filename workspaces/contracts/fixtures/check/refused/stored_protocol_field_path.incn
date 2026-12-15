@@ -2,6 +2,8 @@
 # expect-diagnostic: INCAN-T0001
 
 from std.reflection import Reconstruct as Restore, Walker
+from std import db
+from std.db import Record
 
 class LiveSession:
     pub id: int
@@ -30,3 +32,15 @@ type Shifted = newtype int:
 def attempt_shifted(value: Shifted) -> None:
     """Refuse automatic restoration at the bound because ingress can change the stored value."""
     require_restore(value)
+
+@derive(db)
+model StoredEnvelope:
+    pub entries: list[Envelope]
+
+def require_record[T with Record](value: T) -> None:
+    pass
+
+def attempt_crumb(value: StoredEnvelope) -> None:
+    """Name the live session path at derive, conversion and bounded use."""
+    _ = value.crumble()
+    require_record(value)

@@ -1,0 +1,435 @@
+"""Typed reference identities, local retention edges and lease-backed payload reads."""
+
+from rust::std::rc import Rc
+from pub::incan_platform.store import (
+    EXPECT_ANY, BindingLookup, Lookup, Snapshot as StoreSnapshot, admit_manifest, lease_token, lookup,
+    lookup_binding_metadata,
+)
+from pub::incan_platform.store.codec import KIND_REMOVE, KIND_VALUE, Write
+from pub::incan_platform.store.history import acquire_revision, current_revision
+from pub::incan_platform.store.history_state import default_policy
+from pub::incan_platform.store.index import IndexCursor, view_digest
+from pub::incan_platform.store.retention_roots import RETENTION_EDGE_PREFIX, retention_marker, selected_root
+from std.encoding.hex import unhexlify
+from std.primitives.crumb import Budget, CrumbError, operation_budget
+from std.primitives.crumb.encoding_buffer import EncodingBuffer
+from std.primitives.crumb.encoding_cursor import EncodingCursor, copied
+from std.primitives.crumb.reference_fields import ReferenceKind, StoredReference
+from std.primitives.crumb.typed_cells import as_crumb
+from std.primitives.hex import hexlify
+from std.primitives.reflection import FieldInfo, Reconstruct, ShapeInfo, Source, VariantInfo, Walker, byte_view
+from std.primitives.text import copy_frozen_bytes as copy_profile
+from std.primitives.views import MappedFile, MappedView
+from loaf.errors import DbError, DbFailure, codec_error, failure, store_error
+from loaf.row_keys import binding_key, schema_key
+from loaf.row_reads import view_bytes
+from loaf.schema import check_selector
+
+const REVISION_PROFILE: FrozenBytes = b"DBRR\x01"
+const PAYLOAD_PROFILE: FrozenBytes = b"DBPR\x01"
+const MAX_REFERENCES: int = 1024
+const MAX_IDENTITY_BYTES: int = 4096
+const PAYLOAD_STAGE: str = "prepared-payload:"
+const PAYLOAD_EDGE: str = "retained-payload:"
+const REVISION_EDGE: str = "retained-revision:"
+const EMPTY_NAMES: FrozenList[FrozenStr] = []
+const EMPTY_FIELDS: FrozenList[FieldInfo] = []
+const EMPTY_VARIANTS: FrozenList[VariantInfo] = []
+
+
+pub model RetainingRevision[T] with Reconstruct:
+    """An inert identity whose checked field retains one exact revision when stored in a database."""
+
+    identity: bytes
+
+    def __walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]:
+        """Emit an exact-revision scalar under the enclosing field's checked target type."""
+        view = byte_view(self.identity)
+        return walker.retained_reference("revision", view)
+
+    @staticmethod
+    def __shape__() -> ShapeInfo:
+        """Describe a reference scalar whose closed referent is named by the enclosing checked field."""
+        return reference_shape("RetainingRevision", None)
+
+    @staticmethod
+    def __reconstruct__[E, S with Source[E]](mut source: S) -> Result[Self, E]:
+        """Restore the coordinate without acquiring a lease or granting access."""
+        return Ok(RetainingRevision(identity=source.retained_reference("revision")?))
+
+    @staticmethod
+    pub def capture(coordinate: RevisionCoordinate, mut budget: Budget) -> Result[Self, CrumbError]:
+        """Encode the complete identity of an independently authorized revision."""
+        mut encoded = EncodingBuffer.create()
+        encoded.append(copy_profile(REVISION_PROFILE), budget)?
+        for part in [coordinate.store, coordinate.family, coordinate.record, coordinate.view, coordinate.revision]:
+            encoded.frame(part.encode("utf-8"), budget)?
+        encoded.count(coordinate.snapshot, budget)?
+        return Ok(RetainingRevision(identity=encoded.finish(budget)?))
+
+    pub def coordinate(self, mut budget: Budget) -> Result[RevisionCoordinate, CrumbError]:
+        """Read the exact revision coordinates without following them."""
+        return revision_coordinate(self.identity, budget)
+
+    pub def edge(self, binding: str) -> str:
+        """Locate the authenticated retention edge owned by an exact parent binding."""
+        return edge_key(binding, self.identity)
+
+    pub def selection_key(self) -> str:
+        """Address the exact reference proven by a live grant retained during staging."""
+        return hexlify(self.identity)
+
+
+@derive(Eq, Hash)
+pub model PayloadRef with Reconstruct:
+    """An inert local payload identity retained by a database record's checked reference field."""
+
+    identity: bytes
+
+    def __walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]:
+        """Emit a payload reference without reading the named payload."""
+        view = byte_view(self.identity)
+        return walker.retained_reference("payload", view)
+
+    @staticmethod
+    def __shape__() -> ShapeInfo:
+        """Describe an inert reference to binary payload content."""
+        return reference_shape("PayloadRef", Some("ref<binary>"))
+
+    @staticmethod
+    def __reconstruct__[E, S with Source[E]](mut source: S) -> Result[Self, E]:
+        """Restore an inert identity without granting access to its store."""
+        return Ok(PayloadRef(identity=source.retained_reference("payload")?))
+
+    @staticmethod
+    pub def capture(store: str, digest: str, mut budget: Budget) -> Result[Self, CrumbError]:
+        """Bind the established blob digest to its local store."""
+        mut encoded = EncodingBuffer.create()
+        encoded.append(copy_profile(PAYLOAD_PROFILE), budget)?
+        encoded.frame(store.encode("utf-8"), budget)?
+        encoded.frame(digest.encode("utf-8"), budget)?
+        return Ok(PayloadRef(identity=encoded.finish(budget)?))
+
+    pub def coordinate(self, mut budget: Budget) -> Result[tuple[str, str], CrumbError]:
+        """Return the store and digest without following the reference."""
+        return payload_coordinate(self.identity, budget)
+
+    pub def edge(self, binding: str) -> str:
+        """Locate the edge named by this exact reference under an authenticated parent."""
+        return edge_key(binding, self.identity)
+
+
+def reference_shape(name: FrozenStr, selector: Option[FrozenStr]) -> ShapeInfo:
+    """Describe the stored scalar without exposing its private coordinate bytes as model fields."""
+    return ShapeInfo(
+        name=name, identity=None, renamed_from=EMPTY_NAMES, renamed_from_lifecycle=None, selector=selector,
+        spelling=Some("reference"), fields=EMPTY_FIELDS, variants=EMPTY_VARIANTS,
+        identity_absence=Some("stored references require the exact target selector from their enclosing field"),
+    )
+
+
+pub model RevisionCoordinate:
+    """Identity evidence for one record revision and the logical snapshot that originally selected it."""
+
+    pub store: str
+    pub family: str
+    pub record: str
+    pub view: str
+    pub revision: str
+    pub snapshot: int
+
+
+pub model PayloadView:
+    """One checked immutable payload with an independent copy of the selecting lease."""
+
+    bytes: MappedView
+    selection: StoreSnapshot
+
+    @staticmethod
+    pub def retain(bytes: MappedView, selection: StoreSnapshot) -> Self:
+        """Keep the original immutable backing and its live selection together."""
+        return PayloadView(bytes=bytes, selection=selection)
+
+    pub def len(self) -> int:
+        """Return the length of the retained payload."""
+        return self.bytes.len()
+
+    pub def to_bytes(self) -> bytes:
+        """Copy the selected payload into independent owned storage."""
+        return self.bytes.to_bytes()
+
+
+pub def payload_stage_key(digest: str) -> str:
+    """Address a privately staged payload until the same transaction gives it a retaining record."""
+    return PAYLOAD_STAGE + digest
+
+
+pub def private_payload(key: str) -> bool:
+    """Keep preparation-only bindings out of a published view."""
+    return key.startswith(PAYLOAD_STAGE)
+
+
+pub model EdgePublication:
+    """Atomic index mutations and the target selections that remain pinned until the switch."""
+
+    pub writes: list[Rc[Write]] = []
+    pub pins: dict[str, StoreSnapshot] = {}
+
+
+pub def edge_changes(
+    selected: StoreSnapshot, identity: str, writes: Borrowed[dict[str, Rc[Write]]],
+    occurrences: Borrowed[dict[str, list[StoredReference]]],
+    granted: Borrowed[dict[str, StoreSnapshot]],
+) -> Result[EdgePublication, DbError]:
+    """
+    Prepare the successor's references under the row's own publication.
+
+    1. Release the old row's exact edges in the successor.
+    2. Authenticate and adopt the complete new reference inventory.
+    """
+    mut edges = EdgePublication()
+    for key in writes.keys():
+        if not key.startswith("record:"):
+            continue
+        # 1. Historical snapshots still select and retain their own edges.
+        release_edges(selected, key, edges.writes)?
+        # 2. A tombstone, including an expiry tombstone, publishes no replacement edges.
+        if key in occurrences and writes[key].as_ref().kind == KIND_VALUE:
+            references = occurrences[key]
+            if len(references) > MAX_REFERENCES:
+                return Err(failure(DbFailure.Resource, "record references", key))
+            mut budget = operation_budget().map_err((error) => codec_error("record references", key, error))?
+            for reference in references:
+                attach_reference(selected, identity, key, reference, writes, granted, budget, edges)?
+    return Ok(edges)
+
+
+def attach_reference(
+    selected: StoreSnapshot, identity: str, owner: str, reference: StoredReference,
+    writes: Borrowed[dict[str, Rc[Write]]], granted: Borrowed[dict[str, StoreSnapshot]],
+    mut budget: Budget, mut edges: EdgePublication,
+) -> Result[None, DbError]:
+    """Publish a local, authenticated target extent under the complete owning-row coordinates."""
+    edge = edge_key(owner, reference.identity)
+    match reference.field.kind:
+        ReferenceKind.Revision =>
+            coordinate = revision_coordinate(reference.identity, budget).map_err(
+                (error) => codec_error("revision reference", owner, error),
+            )?
+            if coordinate.store != identity:
+                return Err(failure(DbFailure.Scope, "revision reference", owner))
+            encoded = hexlify(reference.identity)
+            proven = granted.get(encoded)
+            backing, pinned = revision_value(selected, coordinate, reference.field.selector, encoded, proven, budget)?
+            edges.writes.append(edge_write(edge, backing))
+            token = lease_token(pinned)
+            edges.writes.append(mark_edge(retention_marker(owner, encoded, pinned)))
+            edges.writes.append(mark_edge(revision_edges(encoded) + owner + "!" + token))
+            edges.pins[token] = pinned
+        ReferenceKind.Payload =>
+            store, digest = payload_coordinate(reference.identity, budget).map_err(
+                (error) => codec_error("payload reference", owner, error),
+            )?
+            if store != identity:
+                return Err(failure(DbFailure.Scope, "payload reference", owner))
+            backing = payload_value(selected, writes, digest)?
+            edges.writes.append(edge_write(edge, backing.clone()))
+            edges.writes.append(edge_write(payload_edges(digest) + owner, backing))
+    return Ok(None)
+
+
+def revision_value(
+    selected: StoreSnapshot, target: RevisionCoordinate, selector: bytes, reference: str,
+    granted: Option[StoreSnapshot], mut budget: Budget,
+) -> Result[tuple[MappedView, StoreSnapshot], DbError]:
+    """Check store, family selector and exact original revision before adopting its bytes."""
+    kept = match granted:
+        Some(permit) => permit
+        None => revision_snapshot(selected, target, reference)?
+    schema = require_value(kept, schema_key(target.family), "revision reference")?
+    check_selector(schema, selector, budget).map_err(
+        (error) => codec_error("revision reference", target.record, error),
+    )?
+    key = binding_key(target.family, target.record)
+    match lookup_binding_metadata(kept, key).map_err((error) => store_error("revision reference", error))?:
+        BindingLookup.Present(found) =>
+            if found.revision == target.revision:
+                return Ok((require_value(kept, key, "revision reference")?, kept))
+        _ => pass
+    return Err(failure(DbFailure.Unavailable, "revision reference", key))
+
+
+def revision_snapshot(
+    selected: StoreSnapshot, target: RevisionCoordinate, reference: str,
+) -> Result[StoreSnapshot, DbError]:
+    """Reuse a root kept by the base snapshot or acquire history while its policy still allows it."""
+    prefix = revision_edges(reference)
+    mut cursor = IndexCursor.open(selected.root, selected.index, prefix)
+    found = cursor.next().map_err((error) => failure(DbFailure.Corruption, "revision reference", error.object))?
+    if let Some(entry) = found:
+        parts = entry.key[len(prefix):].split("!")
+        if len(parts) != 2:
+            return Err(failure(DbFailure.Corruption, "revision reference", entry.key))
+        marker = owner_edges(parts[0]) + reference + "!" + parts[1]
+        _ = require_value(selected, marker, "revision reference")?
+        retained = match selected_root(marker).map_err((error) => store_error("revision reference", error))?:
+            Some(root) => root
+            None => return Err(failure(DbFailure.Corruption, "revision reference", marker))
+        view = admit_manifest(selected.root, retained.generation, retained.digest, target.view, None).map_err(
+            (error) => store_error("revision reference", error),
+        )?
+        if lease_token(view) != retained.token or current_revision(view) != target.snapshot:
+            return Err(failure(DbFailure.Corruption, "revision reference", marker))
+        return Ok(view)
+    policy = default_policy(selected.root.placement != "disk")
+    return acquire_revision(selected.root, target.view, target.snapshot, policy).map_err(
+        (error) => store_error("revision reference", error),
+    )
+
+
+def payload_value(
+    selected: StoreSnapshot, writes: Borrowed[dict[str, Rc[Write]]], digest: str,
+) -> Result[MappedView, DbError]:
+    """Borrow a pending payload or an existing retained extent after verifying its digest."""
+    key = payload_stage_key(digest)
+    if key in writes:
+        let input: Borrowed[Write] = writes[key].as_ref()
+        backing = match input.mapped:
+            Some(mapped) => mapped
+            None => view_bytes(input.value, "payload reference", key)?
+        return check_payload(backing, digest)
+    mut cursor = IndexCursor.open(selected.root, selected.index, payload_edges(digest))
+    found = cursor.next().map_err((error) => failure(DbFailure.Corruption, "payload reference", error.object))?
+    backing = match found:
+        Some(entry) => require_value(selected, entry.key, "payload reference")?
+        None => return Err(failure(DbFailure.Unavailable, "payload reference", digest))
+    return check_payload(backing, digest)
+
+
+pub def check_payload(backing: MappedView, digest: str) -> Result[MappedView, DbError]:
+    """Require the reference's declared payload digest before exposing or retaining its bytes."""
+    if hexlify(view_digest(backing)) != digest:
+        return Err(failure(DbFailure.Corruption, "payload reference", digest))
+    return Ok(backing)
+
+
+def release_edges(selected: StoreSnapshot, owner: str, mut output: list[Rc[Write]]) -> Result[None, DbError]:
+    """Remove old ownership in the new selection, keeping older leased roots intact."""
+    lead = owner_edges(owner)
+    mut cursor = IndexCursor.open(selected.root, selected.index, lead)
+    for _step in range(MAX_REFERENCES * 2):
+        match cursor.next().map_err((error) => failure(DbFailure.Corruption, "record references", error.object))?:
+            None => return Ok(None)
+            Some(entry) =>
+                output.append(remove_edge(entry.key))
+                release_presence(owner, entry.key[len(lead):], output)?
+    if cursor.next().map_err((error) => failure(DbFailure.Corruption, "record references", error.object))? is not None:
+        return Err(failure(DbFailure.Resource, "record references", owner))
+    return Ok(None)
+
+
+def release_presence(
+    owner: str, encoded: str, mut output: list[Rc[Write]],
+) -> Result[None, DbError]:
+    """Retire the reverse payload lookup using the full independently admitted reference identity."""
+    if "!" in encoded:
+        marker = encoded.split("!")
+        if len(marker) != 2:
+            return Err(failure(DbFailure.Corruption, "record references", owner))
+        output.append(remove_edge(revision_edges(marker[0]) + owner + "!" + marker[1]))
+        return Ok(None)
+    data = unhexlify(encoded).map_err((_) => failure(DbFailure.Corruption, "record references", owner))?
+    if data[:5] == copy_profile(PAYLOAD_PROFILE):
+        mut budget = operation_budget().map_err((error) => codec_error("payload reference", owner, error))?
+        _, digest = payload_coordinate(data, budget).map_err((error) => codec_error("payload reference", owner, error))?
+        output.append(remove_edge(payload_edges(digest) + owner))
+    return Ok(None)
+
+
+pub def require_value(selected: StoreSnapshot, key: str, op: str) -> Result[MappedView, DbError]:
+    """Return one authenticated mapped value while the caller owns the selecting lease."""
+    match lookup(selected, key).map_err((error) => store_error(op, error))?:
+        Lookup.Found(value) => return Ok(value.view)
+        _ => return Err(failure(DbFailure.Unavailable, op, key))
+
+
+def edge_write(key: str, bytes: MappedView) -> Rc[Write]:
+    """Publish an authenticated index binding to an immutable whole-value payload."""
+    return Rc.new(Write(key=key, kind=KIND_VALUE, value=b"", expect=EXPECT_ANY, mapped=Some(bytes), shared=true))
+
+
+def mark_edge(key: str) -> Rc[Write]:
+    """Publish a root coordinate or its reverse lookup without copying the target value."""
+    return Rc.new(Write(key=key, kind=KIND_VALUE, value=b"", expect=EXPECT_ANY, shared=true))
+
+
+def remove_edge(key: str) -> Rc[Write]:
+    """Release the selected binding at publication without creating a retained tombstone."""
+    return Rc.new(Write(key=key, kind=KIND_REMOVE, value=b"", expect=EXPECT_ANY))
+
+
+def owner_edges(binding: str) -> str:
+    """Scope an ordered edge inventory to one complete parent binding."""
+    return RETENTION_EDGE_PREFIX + binding + "!"
+
+
+def edge_key(binding: str, identity: bytes) -> str:
+    """Use the full canonical coordinate so digest-prefix collisions cannot alias edges."""
+    return owner_edges(binding) + hexlify(identity)
+
+
+def payload_edges(digest: str) -> str:
+    """Find a same-store payload through one retained owner's authenticated binding."""
+    return PAYLOAD_EDGE + digest + ":"
+
+
+def revision_edges(reference: str) -> str:
+    """Find a same-store historical target through an authenticated retaining owner."""
+    return REVISION_EDGE + reference + "!"
+
+
+def revision_coordinate(data: bytes, mut budget: Budget) -> Result[RevisionCoordinate, CrumbError]:
+    """Decode bounded exact coordinates under the revision reference profile."""
+    mut cursor = reference_cursor(data, REVISION_PROFILE, budget)?
+    store = cursor.text(budget).map_err(as_crumb)?
+    family = cursor.text(budget).map_err(as_crumb)?
+    record = cursor.text(budget).map_err(as_crumb)?
+    view = cursor.text(budget).map_err(as_crumb)?
+    revision = cursor.text(budget).map_err(as_crumb)?
+    snapshot = cursor.length(budget).map_err(as_crumb)?
+    cursor.finished().map_err(as_crumb)?
+    if store == "" or family == "" or record == "" or view == "" or revision == "" or snapshot == 0:
+        return Err(CrumbError.invalid_input("empty retained revision coordinate"))
+    return Ok(RevisionCoordinate(
+        store=store, family=family, record=record, view=view, revision=revision, snapshot=snapshot,
+    ))
+
+
+def payload_coordinate(data: bytes, mut budget: Budget) -> Result[tuple[str, str], CrumbError]:
+    """Decode a store identity and canonical SHA-256 payload digest."""
+    mut cursor = reference_cursor(data, PAYLOAD_PROFILE, budget)?
+    store = cursor.text(budget).map_err(as_crumb)?
+    digest = cursor.text(budget).map_err(as_crumb)?
+    cursor.finished().map_err(as_crumb)?
+    if store == "" or len(digest) != 64:
+        return Err(CrumbError.invalid_input("empty payload coordinate or malformed digest"))
+    for digit in digest:
+        if digit not in "0123456789abcdef":
+            return Err(CrumbError.invalid_input("malformed payload digest"))
+    return Ok((store, digest))
+
+
+def reference_cursor(data: bytes, profile: FrozenBytes, mut budget: Budget) -> Result[EncodingCursor, CrumbError]:
+    """Admit one bounded reference identity before interpreting its declared variant."""
+    if len(data) > MAX_IDENTITY_BYTES:
+        return Err(CrumbError.limit("stored reference identity"))
+    budget.charge_bytes(len(data))?
+    mapping = MappedFile.owned(data).map_err((error) => CrumbError.invalid_input(error))?
+    view = match mapping.view(0, mapping.len()):
+        Some(owned) => owned
+        None => return Err(CrumbError.invalid_input("reference identity backing"))
+    mut cursor = EncodingCursor.create(view).map_err(as_crumb)?
+    magic = cursor.take(len(profile), budget).map_err(as_crumb)?
+    if copied(magic, 0, budget).map_err(as_crumb)? != copy_profile(profile):
+        return Err(CrumbError.invalid_input("stored reference profile"))
+    return Ok(cursor)

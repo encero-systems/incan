@@ -1,0 +1,79 @@
+"""Typed database refusals and translations from the storage and Crumb boundaries."""
+
+from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store.files import StoreError
+from std.data import DataError
+from std.primitives.crumb import CrumbError
+
+
+pub enum DbFailure(str):
+    """Stable categories of failures returned by database operations."""
+
+    Closed = "db.closed"
+    Scope = "db.scope"
+    Schema = "db.schema"
+    Format = "db.format"
+    Conflict = "db.conflict"
+    Busy = "db.busy"
+    Corruption = "db.corruption"
+    Unavailable = "db.unavailable"
+    Io = "db.io"
+    Indeterminate = "db.indeterminate"
+    Codec = "db.codec"
+    Access = "db.access"
+    Resource = "db.resource"
+
+
+pub model DbError:
+    """A stable category, its operation and the affected logical object."""
+
+    pub kind: DbFailure
+    pub operation: str
+    pub object: str
+    pub cause: Option[CrumbError] = None
+
+
+pub type OperationError = DbError
+
+
+pub def failure(kind: DbFailure, op: str, object: str) -> DbError:
+    """Construct a stable database failure at its operation boundary."""
+    return DbError(kind=kind, operation=op, object=object)
+
+
+pub def codec_error(op: str, object: str, cause: CrumbError) -> DbError:
+    """Retain the original typed Crumb failure."""
+    return DbError(kind=DbFailure.Codec, operation=op, object=object, cause=Some(cause))
+
+
+pub def publication_error(transaction: str, error: StoreError) -> DbError:
+    """Preserve the transaction identity if the publication outcome may be unknown."""
+    if error.kind == StoreFailure.Io:
+        return failure(DbFailure.Indeterminate, "commit", transaction)
+    return store_error("commit", error)
+
+
+pub def store_error(op: str, error: StoreError) -> DbError:
+    """Translate stable substrate failure categories into database failures."""
+    kind = match error.kind:
+        StoreFailure.Integrity => DbFailure.Corruption
+        StoreFailure.Format => DbFailure.Format
+        StoreFailure.Conflict => DbFailure.Conflict
+        StoreFailure.Io => DbFailure.Io
+        StoreFailure.Expired => DbFailure.Unavailable
+        StoreFailure.Busy => DbFailure.Busy
+    return failure(kind, op, error.object)
+
+
+pub def binary_index_error(field: str, error: DataError) -> DbError:
+    """Preserve the index limit, storage or codec refusal at the database boundary."""
+    match error:
+        DataError.Limit(_) => return failure(DbFailure.Resource, "index bytes", field)
+        DataError.Source(cause) =>
+            kind = match cause.code:
+                "io" => DbFailure.Io
+                "expired" => DbFailure.Unavailable
+                "busy" => DbFailure.Busy
+                _ => DbFailure.Corruption
+            return failure(kind, "index bytes", cause.object)
+        _ => return codec_error("index bytes", field, CrumbError.invalid_input(error.message()))
