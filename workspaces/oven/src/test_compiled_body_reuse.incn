@@ -28,7 +28,7 @@ pub def test_derived_and_imported_overloaded_methods_reuse_their_callers() -> Re
 
     1. Keep a derived reader when its entry point changes.
     2. Keep an imported overload reader when its provider moves (#3786).
-    3. Compare edited warm and fresh builds when a retry retains this activation's method reader.
+    3. Compare edited warm and fresh builds when a retry retains this activation's method and Rust field reads.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -73,7 +73,7 @@ pub def test_derived_and_imported_overloaded_methods_reuse_their_callers() -> Re
 
 
 def verify_method_reads_after_retry(binary: str, root: Path) -> Result[None, str]:
-    """Move a free overload and edit an independent method reader, then compare the warm and fresh executables."""
+    """Reopen the overload caller while keeping the edited reader's method and Rust lookup evidence."""
     project = root.joinpath("reopen_independent_reader")
     main = method_lookup_project(project, project.name())?
     provider = main.parent().joinpath("provider.incn")
@@ -83,7 +83,8 @@ def verify_method_reads_after_retry(binary: str, root: Path) -> Result[None, str
         + "pub def convert(value: str) -> str:\n    return value\n"
     )
     method_reader = (
-        "trait Describe[T]:\n    def describe(self, value: T) -> str\n\n"
+        "from rust::incan_std_primitives::crumb import parse_integer\n\n"
+        + "trait Describe[T]:\n    def describe(self, value: T) -> str\n\n"
         + "model Item with Describe[str], Describe[int]:\n"
         + "    def describe(self, value: str) -> str:\n        return value\n"
         + "    def describe(self, value: int) -> str:\n        return str(value)\n\n"
@@ -100,7 +101,8 @@ def verify_method_reads_after_retry(binary: str, root: Path) -> Result[None, str
     warm_store = root.joinpath("warm-store")
     _ = lowering_example_run(binary, main, warm_store, "10\nten\nsample")?
     write(provider, '"""Move the overload provider coordinates."""\n\n' + overloads)?
-    write(reader, method_reader.replace("describe(message)", 'describe(message + "!")'))?
+    edited = 'describe(message + "!" + str(parse_integer("7", true, 64u8).kind))'
+    write(reader, method_reader.replace("describe(message)", edited))?
     return compare_retry_builds(binary, main, warm_store, root.joinpath("fresh-store"))
 
 
@@ -109,7 +111,7 @@ def compare_retry_builds(binary: str, main: Path, warm_store: Path, fresh_store:
     project = main.parent().parent()
     target = project.joinpath("target")
     executable = target.joinpath("incan/release/bin").joinpath(project.name())
-    expected = "10\nten\nsample!"
+    expected = "10\nten\nsample!0"
     warm = lowering_example_run(binary, main, warm_store, expected)
     stop_example_engine(binary, warm_store)?
     _ = warm?

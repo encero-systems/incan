@@ -1,8 +1,10 @@
 //! Rust lookup witnesses owned by a declaration or statement activation.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{TypeChecker, canonical_nodes::NodeBindingError};
+use crate::loaf_index::RustLookupWitness;
 use crate::rust_abi_cache::NativeDeclaration;
 
 /// One selected path. Named declarations retain definition and alias keys, while synthetic and older facts
@@ -71,19 +73,33 @@ impl<T: Clone> RustReadMemo<T> {
 
 impl RustRecordReads {
     /// Retain the winning declaration keys from the same lookup that supplied the checker projection.
-    pub(super) fn observe(&mut self, path: &str, found: bool, declaration: Option<&NativeDeclaration>) {
+    pub(super) fn observe(
+        &mut self,
+        path: &str,
+        found: bool,
+        declaration: Option<&NativeDeclaration>,
+        witness: Option<&RustLookupWitness>,
+    ) {
         if self.0.contains_key(path) {
             return;
         }
+        let declaration =
+            declaration.filter(|_| incan_lang::interop::metadata::rust_thread_safety_owner(path).is_none());
         let selection = match declaration {
-            Some(declaration) => Selection::Declaration {
-                kind: declaration.definition.kind.name().to_owned(),
-                identity: declaration.definition.identity.clone(),
-                alias: declaration
-                    .alias
-                    .as_ref()
-                    .map_or_else(String::new, |key| key.identity.clone()),
-            },
+            Some(declaration) => {
+                let identity = witness
+                    .and_then(|witness| witness.identity.as_ref())
+                    .unwrap_or(&declaration.definition.identity);
+                let alias = match witness {
+                    Some(witness) => witness.alias.as_ref(),
+                    None => declaration.alias.as_ref().map(|alias| &alias.identity),
+                };
+                Selection::Declaration {
+                    kind: declaration.definition.kind.name().to_owned(),
+                    identity: identity.clone(),
+                    alias: alias.cloned().unwrap_or_default(),
+                }
+            }
             None if found => Selection::Projection,
             None => Selection::Absent,
         };
@@ -107,6 +123,9 @@ impl RustRecordReads {
     /// Publish path selection and declaration identities with the owner, separately from its checked call facts.
     pub(super) fn project(&self, fields: &mut Vec<Vec<String>>) {
         for (path, read) in &self.0 {
+            if incan_lang::interop::metadata::rust_lookup_is_frozen(path) {
+                continue;
+            }
             let mut row = vec!["native-read".into(), String::new(), path.clone()];
             match read {
                 Selection::Absent => row.push("absent".into()),
@@ -149,11 +168,36 @@ impl RustRecordReads {
 }
 
 impl TypeChecker {
+    /// Attach the current activation's compact proofs to the owner output that names their selectors.
+    /// A restored observation can name a selector whose witness is already held by the previous graph.
+    pub(crate) fn rust_lookup_witnesses<'a>(
+        &self,
+        fields: impl Iterator<Item = &'a Vec<String>>,
+    ) -> Result<BTreeMap<String, Arc<crate::loaf_index::RustLookupWitness>>, String> {
+        let mut selected = BTreeMap::new();
+        for row in fields {
+            if let [family, _, selector, ..] = row.as_slice()
+                && family == "native-read"
+                && !selected.contains_key(selector)
+                && let Some(witness) = self.loaves.observed_rust_lookup(selector)?
+            {
+                selected.insert(selector.clone(), witness);
+            }
+        }
+        Ok(selected)
+    }
+
     /// Observe the selected Rust slot without affecting the checker-wide publication demand.
-    pub(super) fn observe_rust_record(&self, path: &str, found: bool, declaration: Option<&NativeDeclaration>) {
+    pub(super) fn observe_rust_record(
+        &self,
+        path: &str,
+        found: bool,
+        declaration: Option<&NativeDeclaration>,
+        witness: Option<&RustLookupWitness>,
+    ) {
         self.native_queries
             .rust_record_reads
             .borrow_mut()
-            .observe(path, found, declaration);
+            .observe(path, found, declaration, witness);
     }
 }
