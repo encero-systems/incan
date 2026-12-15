@@ -15,16 +15,17 @@ from pub::internal_models.namespace_order import LIBRARY_OWNER_OUTPUT_SUFFIX
 from pub::internal_models.executable_body_wire import executable_graph_output_marker
 from bakery import (
     bakery,
-    candidate_facts,
     claim,
     fact_bytes,
     fact_member,
     find,
+    library_fact,
     view_directory,
     lookup,
     reached,
     seal,
     prior_size,
+    selected_view,
     staging,
     unit_identity,
     unit_name,
@@ -254,14 +255,14 @@ def select_library(
         if documents.matches_fact(library, store, fact)?:
             trace(f"{label}: reused")
             return retained_library(library, toolchain, store, fact, warnings)
+    directory = output.parent()
+    previous, estimate = previous_native_library(store, directory, library, toolchain)?
     held = claim(store, identity)?
     if let Some(fact) = find(store, identity)?:
         if documents.matches_fact(library, store, fact)?:
             trace(f"{label}: reused (built meanwhile by another command)")
             return retained_library(library, toolchain, store, fact, warnings)
-    directory = output.parent()
     # 3. A failed compilation publishes nothing.
-    previous, estimate = previous_native_library(store, library, toolchain)?
     staged = staging(store, identity, estimate)?
     stage_vocabulary(library, staged)?
     # Graph rows and the checker report are private to this invocation; only the admitted member reaches the Fact.
@@ -325,18 +326,14 @@ def select_library(
 
 
 def previous_native_library(
-    store: Path, library: UnitDescription, toolchain: Toolchain,
+    store: Path, directory: Path, library: UnitDescription, toolchain: Toolchain,
 ) -> Result[tuple[Option[Fact], int], str]:
-    """Use one prior selection for both the staging estimate and the native reuse candidate."""
-    if not toolchain.supports_native_library_reuse or library.mixed_rust_digest != "":
-        return Ok((None, prior_size(store, unit_name(library))))
-    if let Some(identity) = lookup(store, unit_name(library))?:
-        candidates = candidate_facts(store, identity)?
-        if len(candidates) == 1:
-            return Ok((Some(candidates[0]), fact_bytes(candidates[0])))
-        if len(candidates) > 0:
-            return Ok((None, max([fact_bytes(candidate) for candidate in candidates])))
-    return Ok((None, 0))
+    """Reuse this project's prior library selection. Another project may have published the same package name."""
+    if toolchain.supports_native_library_reuse and library.mixed_rust_digest == "":
+        if let Some(selection) = selected_view(directory)?:
+            if let Some(previous) = library_fact(store, selection)?:
+                return Ok((Some(previous), fact_bytes(previous)))
+    return Ok((None, prior_size(store, unit_name(library))))
 
 
 def native_library_request(

@@ -296,15 +296,18 @@ pub def positioned_source(source: str, retain_comments: bool = false) -> tuple[s
 
 
 pub def positioned_documentation_free(source: str) -> str:
-    """Keep code in its original lines and columns while leaving out standalone documentation statements."""
+    """Keep code layout with each standalone documentation statement occupying one empty line."""
     mut scanner = SemanticScanner.for_positioned_documentation()
     scanner.scan(source)
     mut layout = scanner.layout.split("\n")
+    mut elided: set[int] = set()
     for index in range(len(scanner.lines)):
         if scanner.lines[index].only_strings and documents(scanner.lines, index):
             first, last = scanner.statement_positions[index]
-            for line in range(first, last + 1):
-                layout[line] = ""
+            layout[first] = ""
+            for line in range(first + 1, last + 1):
+                elided.add(line)
+    layout = [layout[index] for index in range(len(layout)) if index not in elided]
     while len(layout) > 0 and layout[len(layout) - 1] == "":
         _ = layout.pop()
     return "\n".join(layout)
