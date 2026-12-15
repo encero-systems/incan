@@ -1,0 +1,310 @@
+"""Qualify the shared durable store at every publication operation with process cuts and reconstructed loss images."""
+
+from rust::std::env import current_exe
+from rust::std::env::consts import OS
+from rust::std::process import Command, exit
+from rust::std::string import String as RustString
+from std.environ import get_or
+from std.fs import Path
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import begin, begin_compared, commit, commit_strict, get, put, snapshot, store_identity
+from pub::incan_platform.store.age_clock import AgeCheckpoint, AgeSample
+from pub::incan_platform.store.collection import collect_layouts, registered_readers
+from pub::incan_platform.store.compaction import compact_bounded
+from pub::incan_platform.store.disk import root as disk_root
+from pub::incan_platform.store.files import place_synced
+from pub::incan_platform.store.manifest import publication_link
+from pub::incan_platform.store.path import StorePath
+from pub::incan_platform.store.releases import manage_layouts
+from scratch import scratch_directory
+from storage_fault_placement import DiskAction, DiskStep, finish_trace, traced_root
+from storage_loss_model import LossModel, UncoveredBytes
+
+
+const CHILD_TEST: str = "test_durable_store_process_cuts"
+const WORKING_BYTES: int = 1024 * 1024
+const CHECKPOINT: str = "AGE_CLOCK"
+const WATCHED_NAMES: FrozenList[str] = ["FORMAT", "CURRENT", "AGE_CLOCK", "RETAINED", "releases-v2/pending"]
+const FIXED_SESSION: str = "c460d15d-e9bd-4ed1-970b-038bbc72dbcb"
+const SEQUENCES: FrozenList[str] = ["ordinary-first", "ordinary", "transaction", "checkpoint", "collection"]
+
+
+pub def test_durable_store_process_cuts() -> Result[None, str]:
+    """
+    1. Observe all placement operations in each successful sequence.
+    2. Repeat each sequence in individual processes that stop before acknowledgment.
+    3. Reopen each store, resolve what survived, and write another generation.
+    """
+    selected = get_or("INCAN_DURABILITY_CHILD", "")
+    if selected != "":
+        occurrence = int(get_or("INCAN_DURABILITY_CUT", "-1"))
+        if occurrence == 0:
+            exit(86)
+        operation = get_or("INCAN_DURABILITY_ACTION", "")
+        root = traced_root(
+            get_or("INCAN_DURABILITY_ROOT", ""), operation, occurrence, selection_name(selected),
+        ).managed()
+        return publish(root, selected)
+    scratch = scratch_directory()?
+    for sequence in SEQUENCES:
+        base = scratch.path().joinpath(sequence)
+        # 1. The trace is an inventory of actual operations, including repeated syncs and redo work.
+        initial, generation, steps = prepare(base, sequence).map_err((error) => f"prepare {sequence}: {error}")?
+        println(f"{sequence}: {len(steps)} publication operations")
+        # 2. The same ref entries can be visited in a different order in another process. Cut by operation and occurrence.
+        mut occurrences: dict[str, int] = {}
+        for cut in range(0, len(steps) + 1):
+            root = base.joinpath(f"process-{cut}")
+            initial.process_copy(root)?
+            mut operation = ""
+            mut occurrence = 0
+            if cut > 0:
+                operation = steps[cut - 1].label()
+                occurrence = occurrences.get(operation).unwrap_or(0) + 1
+                occurrences[operation] = occurrence
+                println(f"process\t{sequence}\t{cut}\t{operation}")
+            durable = child_cut(root, sequence, operation, occurrence)?
+            # 3. Use a fresh disk provider to resolve the selection and then verify continued publication.
+            verify(root, sequence, generation, durable)?
+        println(f"{sequence}: {len(steps)} process exits after operations, 1 before publication, 0 failures")
+    return Ok(None)
+
+
+pub def test_durable_store_loss_images() -> Result[None, str]:
+    """
+    1. Replay successful placement operations into separate cached and stable images.
+    2. Build each loss state with absent, complete, or torn uncovered file content.
+    3. Reopen every image and verify the whole selection and subsequent writes.
+    """
+    scratch = scratch_directory()?
+    for sequence in SEQUENCES:
+        base = scratch.path().joinpath(sequence)
+        mut loss, generation, steps = prepare(base, sequence).map_err((error) => f"prepare {sequence}: {error}")?
+        mut states = 0
+        apple = OS == "macos"
+        # 1. Test the initial cut and the state immediately after every recorded action.
+        for cut in range(0, len(steps) + 1):
+            if cut > 0:
+                step = steps[cut - 1].clone()
+                println(f"loss\t{sequence}\t{cut}\t{step.label()}")
+                loss.apply(step, apple)?
+            # 2. Test stable, ordered, and on Apple independently persisted selection names.
+            leaf = base.joinpath(f"loss-{cut}")
+            io_result(leaf.mkdir(false, false))?
+            durable = durable_at(steps[:cut], sequence)
+            # 3. Only a covered acknowledgment requires the new state in every variant.
+            states += verify_loss_cut(loss, leaf, sequence, generation, durable, apple)?
+        println(f"{sequence}: {len(steps)} steps, {states} states built, {states} states reopened, 0 failures")
+    return Ok(None)
+
+
+def verify_loss_cut(
+    loss: Borrowed[LossModel], target: Path, sequence: str, generation: int, durable: bool, apple: bool,
+) -> Result[int, str]:
+    """Reopen the base images and any independently persisted selector that can vary at this cut."""
+    stable = target.joinpath("stable")
+    loss.loss_copy(stable, true, UncoveredBytes.Lost)?
+    verify(stable, sequence, generation, durable)?
+    mut checked = 1
+    for uncovered in [UncoveredBytes.Lost, UncoveredBytes.Complete, UncoveredBytes.Prefix]:
+        directory = target.joinpath(str(checked))
+        loss.loss_copy(directory, false, uncovered)?
+        verify(directory, sequence, generation, durable)?
+        checked += 1
+        if apple:
+            for name in WATCHED_NAMES:
+                if loss.has_inflight_name(name):
+                    reordered = target.joinpath(str(checked))
+                    println(f"reordered-name\t{name}\t{uncovered.value()}")
+                    loss.reordered_copy(reordered, name, uncovered)?
+                    verify(reordered, sequence, generation, durable)?
+                    checked += 1
+    return Ok(checked)
+
+
+pub def test_durable_store_requests_one_graph_barrier_and_selection_flush() -> Result[None, str]:
+    """Count successful host requests for first publication, steady publication, and a no-op."""
+    scratch = scratch_directory()?
+    path = scratch.path().joinpath("store")
+    root = traced_root(path.0)
+    _ = store_result(commit(put(begin(store_result(snapshot(root))?), "row", b"first")))?
+    verify_flushes(finish_trace(), true)?
+    next = traced_root(path.0)
+    _ = store_result(commit(put(begin(store_result(snapshot(next))?), "row", b"second")))?
+    verify_flushes(finish_trace(), false)?
+    unchanged = traced_root(path.0)
+    _ = store_result(commit(put(begin(store_result(snapshot(unchanged))?), "row", b"second")))?
+    requested = [step for step in finish_trace()
+                 if step.action in [DiskAction.Order, DiskAction.Barrier, DiskAction.Flush]]
+    assert len(requested) == 0
+    return Ok(None)
+
+
+def verify_flushes(steps: Borrowed[list[DiskStep]], first: bool) -> Result[None, str]:
+    """Require the graph barrier before selection and the device flush after ordering the directory."""
+    switches = [step.label() for step in steps if step.action == DiskAction.Rename and step.target == "CURRENT"]
+    strong = [step.label() for step in steps
+              if (step.action == DiskAction.Barrier and not step.path.startswith("FORMAT."))
+              or step.action == DiskAction.Flush]
+    format_barriers = [step.label() for step in steps
+                       if step.action == DiskAction.Barrier and step.path.startswith("FORMAT.")]
+    assert len(switches) == 1
+    assert len(strong) == 2, f"strong requests: {strong}"
+    assert (len(format_barriers) == 1) == first
+    mut graph = false
+    mut selected = false
+    mut directory = false
+    for step in steps:
+        if step.action == DiskAction.Barrier and not step.path.startswith("FORMAT."):
+            assert step.path == "PENDING" or step.path.startswith("CURRENT.")
+            assert not selected
+            graph = true
+        if step.action == DiskAction.Rename and step.target == "CURRENT":
+            assert graph
+            selected = true
+        if selected and step.action == DiskAction.Order and step.path == "":
+            directory = true
+        if step.action == DiskAction.Flush:
+            assert graph and selected and directory and step.path == "CURRENT"
+    return Ok(None)
+
+
+def prepare(base: Path, sequence: str) -> Result[tuple[LossModel, int, list[DiskStep]], str]:
+    """Create one closed managed store and trace the successful operation against an independent copy."""
+    seed = disk_root(base.joinpath("seed").0).managed()
+    generation = baseline(seed, sequence)?
+    initial = LossModel.capture(Path(seed.value))?
+    destination = base.joinpath("trace")
+    initial.process_copy(destination)?
+    publish(traced_root(destination.0).managed(), sequence)?
+    steps = finish_trace()
+    assert len(steps) > 0
+    assert durable_at(steps, sequence)
+    verify(destination, sequence, generation, true)?
+    return Ok((initial, generation, steps))
+
+
+def baseline(root: StorePath, sequence: str) -> Result[int, str]:
+    """Set up old whole values, a durable clock checkpoint, and managed layout state."""
+    _ = store_result(store_identity(root))?
+    store_result(place_synced(root.joinpath("DB_FORMAT"), b"incan.std.db/1\n"))?
+    store_result(manage_layouts(root, registered_readers))?
+    store_result(checkpoint(7).save(root.joinpath(CHECKPOINT)))?
+    selected = store_result(snapshot(root))?
+    if sequence == "ordinary-first":
+        return Ok(selected.generation)
+    mut pending = put(begin(selected), "left", b"old")
+    pending.id = "baseline-left"
+    first = store_result(commit(pending))?
+    mut pending_right = put(begin(first), "right", b"old")
+    pending_right.id = "baseline-right"
+    second = store_result(commit(pending_right))?
+    return Ok(second.generation)
+
+
+def checkpoint(age: int) -> AgeCheckpoint:
+    """Supply deterministic elapsed-age input without timing the test."""
+    return AgeCheckpoint(origin=AgeSample(session=FIXED_SESSION, tick=age), elapsed=age)
+
+
+def publish(root: StorePath, sequence: str) -> Result[None, str]:
+    """Run the exact placement-backed write, compared transaction, age checkpoint, or compaction and collection."""
+    if sequence == "checkpoint":
+        return store_result(checkpoint(11).save(root.joinpath(CHECKPOINT)))
+    if sequence == "collection":
+        compacted = store_result(compact_bounded(root, WORKING_BYTES))?
+        assert compacted.frames == 2
+        _ = store_result(collect_layouts(root))?
+        return Ok(None)
+    selected = store_result(snapshot(root))?
+    if sequence in ["ordinary", "ordinary-first"]:
+        mut single = put(begin(selected), "left", b"new")
+        single.id = sequence
+        _ = store_result(commit(single))?
+        return Ok(None)
+    assert sequence == "transaction"
+    assert store_result(get(selected, "left"))? == Some(b"old")
+    mut compared = put(put(begin_compared(selected), "left", b"new"), "right", b"new")
+    compared.id = sequence
+    _ = store_result(commit_strict(compared))?
+    return Ok(None)
+
+
+def child_cut(root: Path, sequence: str, operation: str, occurrence: int) -> Result[bool, str]:
+    """Confirm the requested operation and whether the child flushed its selected publication."""
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    mut command = Command.new(executable)
+    command.args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
+    command.env("INCAN_DURABILITY_CHILD", sequence).env("INCAN_DURABILITY_ROOT", root.0)
+    command.env("INCAN_DURABILITY_CUT", str(occurrence))
+    command.env("INCAN_DURABILITY_ACTION", operation)
+    result = command.output().map_err((error) => str(error))?
+    stopped: i32 = 86
+    stdout = RustString.from_utf8_lossy(result.stdout).into_owned()
+    if result.status.code() != Some(stopped):
+        stderr = RustString.from_utf8_lossy(result.stderr).into_owned()
+        return Err(f"child missed occurrence {occurrence} of {operation}: {stdout} {stderr}")
+    if occurrence == 0 or str(stdout).endswith(f"durability-exit\t{operation}\tpending\n"):
+        return Ok(false)
+    if str(stdout).endswith(f"durability-exit\t{operation}\tdurable\n"):
+        return Ok(true)
+    return Err(f"child stopped on a different operation: expected {operation}; saw {stdout}")
+
+
+def selection_name(sequence: str) -> str:
+    """Identify the mutable disk selection advanced by this sequence."""
+    return match sequence == "checkpoint":
+        true => CHECKPOINT
+        false => "CURRENT"
+
+
+def durable_at(steps: Borrowed[list[DiskStep]], sequence: str) -> bool:
+    """A successful selection sync makes the next whole snapshot obligatory."""
+    selection = selection_name(sequence)
+    return len([step for step in steps if step.action == DiskAction.Flush and step.path == selection]) > 0
+
+
+def verify(path: Path, sequence: str, base: int, durable: bool) -> Result[None, str]:
+    """Read authenticated old or new data, resolve the outcome, then publish and reopen one more write."""
+    root = disk_root(path.0).managed()
+    selected = store_result(snapshot(root))?
+    applied = selected.generation == base + 1
+    assert selected.generation == base or applied
+    assert store_result(get(selected, "left"))? == expected_row(sequence, applied, "left")
+    assert store_result(get(selected, "right"))? == expected_row(sequence, applied, "right")
+    if sequence == "checkpoint":
+        value = store_result(AgeCheckpoint.load(root.joinpath(CHECKPOINT)))?
+        assert value.elapsed == 7 or value.elapsed == 11
+        assert value.origin.tick == value.elapsed and value.origin.session == FIXED_SESSION
+        assert not durable or value.elapsed == 11
+    else:
+        identity = match sequence == "collection":
+            true => "compaction"
+            false => sequence
+        assert not durable or applied, f"{sequence} lost an acknowledged selection"
+        verify_publication_link(root, selected.generation, selected.digest, identity, base, applied)?
+    continued = store_result(commit(put(begin(selected), "after-recovery", b"whole")))?
+    assert continued.generation == selected.generation + 1
+    recovered = store_result(snapshot(disk_root(path.0).managed()))?
+    assert store_result(get(recovered, "after-recovery"))? == Some(b"whole")
+    return Ok(None)
+
+
+def expected_row(sequence: str, applied: bool, row: str) -> Option[bytes]:
+    """Know independently which members each whole commit changes."""
+    if applied and (sequence == "transaction" or (row == "left" and sequence.startswith("ordinary"))):
+        return Some(b"new")
+    if sequence == "ordinary-first":
+        return None
+    return Some(b"old")
+
+
+def verify_publication_link(
+    root: StorePath, generation: int, digest: str, id: str, base: int, applied: bool,
+) -> Result[None, str]:
+    """Check that the current authenticated ancestry contains the publication exactly when its data is visible."""
+    if applied:
+        match store_result(publication_link(root, generation, digest))?:
+            Some(link) => assert link.transaction == id and link.parent_generation == base
+            None => return Err("lost the authenticated commit link")
+    return Ok(None)
