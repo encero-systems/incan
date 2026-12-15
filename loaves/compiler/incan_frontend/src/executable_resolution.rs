@@ -21,8 +21,8 @@ use sha2::{Digest, Sha256};
 use incan_semantics_core::body_ir::{BodyIrModule, LoafCallable, StaticInitializer};
 use incan_semantics_core::executable_representation::{
     AdmittedLayoutFrame, CoverageReason, DeclarationCoverage, ExecutableDeclaration, ExecutableDiagnosticFacts,
-    ExecutableRepresentationError, LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES, PublishedDeclaration,
-    SurfaceIndex, read_surface_index,
+    ExecutableRepresentationError, LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES, PublishedBodyRange,
+    PublishedDeclaration, SurfaceIndex, read_surface_index,
 };
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin, canonical_module_identity};
 
@@ -36,6 +36,9 @@ mod published_callable;
 pub use published_callable::{PublishedCallableFiles, PublishedCallableLease, PublishedCallableRanges};
 
 use incan_semantics_core::executable_representation::PublishedBodyRange;
+
+mod native_symbols;
+pub use native_symbols::resolve_loaf_native_symbols;
 
 /// Bound temporary storage while verifying the selected executable artifact's content digest.
 const CONTENT_DIGEST_BUFFER_BYTES: usize = 64 * 1024;

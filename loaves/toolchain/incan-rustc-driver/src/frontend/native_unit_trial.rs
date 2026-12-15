@@ -318,7 +318,8 @@ impl CheckedUnit<'_> {
             CallableDeclarations::Headers(callables),
             &declarations.exports,
         );
-        let library_facades = resolve_facades(&native_facades, program.manifest.as_ref())?;
+        let library_facades =
+            resolve_facades(&native_facades, program.manifest.as_ref(), &program.dependencies.loaves)?;
         let dependencies = &mut self.dependencies;
         let externs = crate::native_crates::link_externs(
             requirements,
