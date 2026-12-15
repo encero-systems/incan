@@ -1,4 +1,4 @@
-"""Supply checked peers only when a compiler reopens an admitted namespace for a changed call contract."""
+"""Supply checked peers when a compiler reopens an admitted namespace."""
 
 from std.encoding.hex import hexlify
 from std.fs import Path
@@ -32,8 +32,8 @@ pub def selection(snapshot: Snapshot, origin: str) -> Result[SelectedBodyPage, s
 
 pub def supply(arguments: list[str]) -> Result[None, str]:
     """Validate the exact previously selected module and materialize only its unaffected checker-backed owners."""
-    if len(arguments) < 5:
-        return Err("reopened peer selection needs a bakery, a request directory, a private output directory, a module and its changed readers")
+    if len(arguments) < FIRST_READER_ARGUMENT:
+        return Err("reopened peers require a bakery, request directory, output directory and module")
     bakery = Path(arguments[BAKERY_ARGUMENT])
     directory = Path(arguments[DIRECTORY_ARGUMENT])
     destination = Path(arguments[DESTINATION_ARGUMENT])

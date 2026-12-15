@@ -117,6 +117,13 @@ pub mod stored_value {
     pub const WALKER: &str = "Walker";
     pub const SOURCE: &str = "Source";
 
+    /// Module that declares the standard database's inert reference carriers.
+    pub const DB_REFERENCE_MODULE: &[&str] = &["retained_refs"];
+    /// Carrier whose checked type argument names the retained record.
+    pub const RETAINING_REVISION: &str = "RetainingRevision";
+    /// Carrier whose referent is one retained binary payload.
+    pub const PAYLOAD_REF: &str = "PayloadRef";
+
     pub const BEGIN_MODEL: &str = "begin_model";
     pub const END_MODEL: &str = "end_model";
     pub const FIELD: &str = "field";
