@@ -13,12 +13,15 @@ from bakery_views import FILE_VIEW_SUFFIX
 from files import make_directory, read, read_json, write as write_file
 from freshness_fixtures import make_executable, write
 from home_paths import TOOLCHAIN
+from intake import ManifestReader
 from json_fields import array_value, required_items, string_value
 from native_references import NATIVE_CLOSURE_SCHEMA, NativeAnchors, closure_reference
 from observation import file_digest, observe, observed_metadata
 from rust_target import decoded
 from scratch import scratch_directory
-from toolchain_archive import ToolchainStage, archive, install_toolchain, require_readable_packed_graphs, run_command
+from toolchain_archive import (
+    ToolchainStage, archive, install_toolchain, require_readable_packed_graphs, run_command, stage_standard_source_closure,
+)
 from toolchain import load_toolchain, load_toolchain_at, prepare_installation
 from unit_publication import record_path, record_payload
 from pub::incan_platform.error_text import io_result
@@ -26,6 +29,33 @@ from pub::incan_platform.error_text import io_result
 
 
 const PROVIDER: str = "loaves/fixture/debug"
+
+pub def test_a_pack_stages_the_standard_sources_local_dependency_closure() -> Result[None, str]:
+    """
+    1. Give a standard source Loaf a path to a Rust support Loaf, which reaches a second support Loaf.
+    2. Verify that the archive stage preserves both paths and omits unrelated sources.
+    """
+    scratch = scratch_directory()?
+    source = scratch.path().joinpath("loaves")
+    stage = scratch.path().joinpath("stage")
+
+    # 1. The standard manifest and both support manifests are ordinary source Loaves.
+    stdlib = source.joinpath("standard-sources")
+    root = stdlib.joinpath("data")
+    standard = "[project]\nname='std/data'\nversion='1.0.0'\n[dependencies]\n"
+    write(root.joinpath("loaf.toml"), standard + "support={loaf='support',path='../../kernel/support'}\n")?
+    support = "[project]\nname='support'\nversion='1.0.0'\n[dependencies]\n"
+    write(source.joinpath("kernel/support/loaf.toml"), support + "leaf={path='../leaf'}\n")?
+    write(source.joinpath("kernel/leaf/loaf.toml"), "[project]\nname='leaf'\nversion='1.0.0'\n")?
+    write(source.joinpath("kernel/other/loaf.toml"), "[project]\nname='other'\nversion='1.0.0'\n")?
+
+    # 2. Each reachable manifest is available under its original relative path.
+    stage_standard_source_closure(stage, stdlib, [root], ManifestReader())?
+    assert stage.joinpath("stdlib/data/../../kernel/support/loaf.toml").is_file()
+    assert stage.joinpath("kernel/support/../leaf/loaf.toml").is_file()
+    assert not stage.joinpath("kernel/other").exists()
+    return Ok(None)
+
 
 def executable_set() -> list[str]:
     """The members a standard Loaf is admitted with."""
