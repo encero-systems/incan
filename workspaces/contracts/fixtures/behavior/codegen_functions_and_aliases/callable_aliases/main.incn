@@ -35,6 +35,8 @@
 #  count
 #  positive
 #  unconstrained
+#  int charge
+#  positive charge
 #  user id
 #  trait
 #  trait token
