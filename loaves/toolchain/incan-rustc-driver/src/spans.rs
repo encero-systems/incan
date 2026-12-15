@@ -1,5 +1,7 @@
 //! Register Incan source files and map one-based scalar plan locations to rustc spans.
 
+use incan_semantics_core::native_positions::{NativePositionMap, SourceCoordinate};
+
 use crate::error::PlanError;
 use crate::plan::SourceSpan;
 use rustc_span::source_map::SourceMap;
@@ -7,7 +9,6 @@ use rustc_span::{BytePos, DUMMY_SP, FileName, Pos, SourceFile, Span, StableSourc
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -26,8 +27,8 @@ pub(crate) enum CapturedSourceNames {
     Diagnostics,
 }
 
-/// Ordered authored docstring ranges for files whose native source map can omit their contents.
-pub(crate) type NativeDocumentation = BTreeMap<String, Vec<Range<usize>>>;
+/// Checked position maps for each authored source file in a native library.
+pub(crate) type NativeDocumentation = BTreeMap<String, NativePositionMap>;
 
 /// Authored texts and their checked native projection, selected once for each rustc session.
 #[derive(Default)]
@@ -61,7 +62,7 @@ impl CapturedSources {
             return Ok(None);
         };
         if let Some(spans) = self.input.documentation.get(logical) {
-            text = native_source(text, spans);
+            text = spans.project_text(text)?;
         }
         let name = FileName::Real(map.path_mapping().to_real_filename(map.working_dir(), path));
         let name = match self.names {
@@ -93,37 +94,6 @@ impl CapturedSources {
         }
         Ok(None)
     }
-}
-
-/// Mask prose without moving the native plan's source coordinates, including positions inside a docstring.
-/// The lowered plan still carries documentation values that a signature query materialized.
-fn native_source(source: String, documentation: &[Range<usize>]) -> String {
-    let mut previous = 0;
-    let mut positioned = String::with_capacity(source.len());
-    for span in documentation {
-        let Some(text) = source.get(span.clone()) else {
-            continue;
-        };
-        if span.start < previous || !text.starts_with(['"', '\'']) {
-            continue;
-        }
-        positioned.push_str(&source[previous..span.start]);
-        positioned.extend(text.chars().map(|character| match character {
-            '\t' | '\r' | '\n' => character,
-            _ => match character.len_utf8() {
-                1 => ' ',
-                2 => '\u{00a0}',
-                3 => '\u{2000}',
-                _ => '\u{10000}',
-            },
-        }));
-        previous = span.end;
-    }
-    if previous == 0 {
-        return source;
-    }
-    positioned.push_str(&source[previous..]);
-    positioned
 }
 
 /// Keep the invocation's capture available to rustc query threads only while its source map is active.
@@ -216,14 +186,20 @@ fn checked_copy(file: &str) -> Option<PathBuf> {
 /// Source files retained for the invocation; no generated Rust file enters this map.
 pub struct Sources<'a> {
     map: &'a SourceMap,
+    documentation: Option<Arc<NativeDocumentation>>,
     files: RefCell<BTreeMap<String, Arc<SourceFile>>>,
 }
 
 impl<'a> Sources<'a> {
     /// Start a per-invocation source cache; files are loaded only at their first use.
     pub fn new(map: &'a SourceMap) -> Self {
+        let documentation = CAPTURED_SOURCES
+            .lock()
+            .ok()
+            .and_then(|capture| capture.as_ref().map(|capture| Arc::clone(&capture.input.documentation)));
         Self {
             map,
+            documentation,
             files: RefCell::new(BTreeMap::new()),
         }
     }
@@ -271,8 +247,17 @@ impl<'a> Sources<'a> {
         let files = self.files.borrow();
         let source = files.get(file).ok_or_else(invalid)?;
         let text = source.src.as_ref().ok_or_else(invalid)?;
-        let line = usize::try_from(location.line - 1).map_err(|_| invalid())?;
-        let column = usize::try_from(location.column - 1).map_err(|_| invalid())?;
+        let authored = SourceCoordinate {
+            line: location.line,
+            column: location.column,
+        };
+        let point = self
+            .documentation
+            .as_ref()
+            .and_then(|documentation| documentation.get(file))
+            .map_or(authored, |positions| positions.native(authored));
+        let line = usize::try_from(point.line - 1).map_err(|_| invalid())?;
+        let column = usize::try_from(point.column - 1).map_err(|_| invalid())?;
         // rustc's line table, computed once per file, locates the line; rescanning the text before it for every
         // span made span construction quadratic in the file's length.
         let starts = source.lines();
@@ -294,26 +279,7 @@ impl<'a> Sources<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PathBuf, checked_copy, checked_texts, native_source, retain_checked_sources};
-
-    /// Generated metadata can still refer to positions in leading or multiline documentation.
-    #[test]
-    fn native_documentation_mask_keeps_original_source_coordinates() {
-        let document = "\"Résumé\n文𐀀\"";
-        let code = "\nvalue = 1\n";
-        let source = format!("{document}{code}");
-        let length = source.len();
-        let coordinates: Vec<_> = source.char_indices().map(|(index, _)| index).collect();
-        let span = 0..document.len();
-        let positioned = native_source(source, std::slice::from_ref(&span));
-        assert!(positioned.ends_with(code));
-        assert_eq!(positioned.len(), length);
-        assert_eq!(
-            positioned.char_indices().map(|(index, _)| index).collect::<Vec<_>>(),
-            coordinates
-        );
-        assert!(!positioned.contains("Résumé"));
-    }
+    use super::{PathBuf, checked_copy, checked_texts, retain_checked_sources};
 
     /// A plan compiled in another process takes its checked texts along: recording them where nothing is recorded
     /// restores a copy with the generated entries.

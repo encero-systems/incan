@@ -69,6 +69,8 @@ pub enum Visibility {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Program {
     pub declarations: Vec<Spanned<Declaration>>,
+    /// Authored documentation strings consumed by block-declaration parsers outside statement syntax.
+    pub declaration_documentation: Vec<Span>,
     /// Source path supplied by the host parser, when available.
     ///
     /// This is contextual metadata used by later compiler phases for source-aware stdlib behavior. It is not authored

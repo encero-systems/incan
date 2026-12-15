@@ -164,6 +164,7 @@ pub struct Parser<'a> {
     errors: Vec<CompileError>,
     /// Non-fatal warnings accumulated during parsing (e.g. style nudges that don't block compilation).
     warnings: Vec<CompileError>,
+    declaration_documentation: Vec<Span>,
     /// Byte spans of every embedded fragment (RFC 081, `#1023`) successfully claimed during this parse.
     ///
     /// Populated by `Parser::try_embedded_fragment_body` on each successful claim. `parse()` uses this to decide
@@ -247,6 +248,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             errors: Vec::new(),
             warnings: Vec::new(),
+            declaration_documentation: Vec::new(),
             claimed_embedded_fragment_spans: Vec::new(),
             pending_lex_errors: Vec::new(),
             active_soft_keywords: std::collections::HashSet::new(),
@@ -382,6 +384,7 @@ impl<'a> Parser<'a> {
                 declarations,
                 source_path: self.module_path.clone(),
                 warnings: self.warnings,
+                declaration_documentation: self.declaration_documentation,
             })
         } else {
             // Fold non-fatal warnings into the error list so callers don't silently lose them when parsing fails.

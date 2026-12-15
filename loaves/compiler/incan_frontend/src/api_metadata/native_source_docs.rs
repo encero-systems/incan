@@ -8,7 +8,7 @@ use super::decorator_metadata::leading_docstring;
 /// Locate documentation that a native library's source map may omit without losing code positions.
 /// A sole string expression can be the callable's result and remains in its source map.
 pub fn native_documentation_spans(program: &Program) -> Vec<Span> {
-    let mut documentation = Vec::new();
+    let mut documentation = program.declaration_documentation.clone();
     for declaration in &program.declarations {
         match &declaration.node {
             Declaration::Docstring(_) => documentation.push(declaration.span),
