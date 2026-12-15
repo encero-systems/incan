@@ -30,10 +30,7 @@ fn report_panic(info: &PanicHookInfo<'_>) {
 
 /// Open the executable's source map only for a panic that reports an Incan source location.
 fn authored_position(location: &panic::Location<'_>) -> Option<(i64, i64)> {
-    let rows = executable_positions::read().or_else(|| {
-        let path = std::env::var_os("INCAN_NATIVE_POSITION_MAP")?;
-        std::fs::read_to_string(path).ok()
-    })?;
+    let rows = executable_positions::read()?;
     let native = (i64::from(location.line()), i64::from(location.column()));
     let mut nearest = None;
     for row in rows.lines() {
