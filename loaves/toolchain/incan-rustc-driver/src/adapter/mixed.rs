@@ -166,7 +166,6 @@ impl MixedCompiler {
             capture: None,
             staging: None,
             archive_reused: false,
-            native_codegen: None,
             archive_receipt: None,
             project: self.project,
             graph: self.graph,
@@ -206,7 +205,6 @@ struct Mixed<F> {
     capture: Option<crate::spans::CapturedSourceScope>,
     staging: Option<tempfile::TempDir>,
     archive_reused: bool,
-    native_codegen: Option<tracing::span::EnteredSpan>,
     archive_receipt: Option<crate::library_native_reuse::Prepared>,
     project: PathBuf,
     graph: Option<PathBuf>,
@@ -294,13 +292,11 @@ where
         if self.analysis_only || self.archive_reused {
             rustc_driver::Compilation::Stop
         } else {
-            self.native_codegen = Some(
-                tracing::trace_span!(
-                    target: "incan::invocation", "incan_rustc_driver::mixed_native_compile",
-                    crate_name = %tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE)
-                )
-                .entered(),
-            );
+            let _native_codegen = tracing::trace_span!(
+                target: "incan::invocation", "incan_rustc_driver::mixed_native_compile",
+                crate_name = %tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE)
+            )
+            .entered();
             self.native.after_analysis(compiler, tcx)
         }
     }
