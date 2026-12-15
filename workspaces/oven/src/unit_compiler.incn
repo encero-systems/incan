@@ -126,6 +126,13 @@ pub def compile_prepared_unit(
     return Ok(completed.code)
 
 
+pub model NativeLibraryReuse:
+    """The compiler argument and its exact Bakery-selected input files."""
+
+    pub argument: str
+    pub files: list[str] = []
+
+
 pub def compile_prepared_unit_completion(
     unit: UnitDescription,
     toolchain: Toolchain,
@@ -140,7 +147,7 @@ pub def compile_prepared_unit_completion(
     library_checked_output: Option[Path] = None,
     provider_counts: Option[bool] = None,
     caller_activation: Option[CallerActivation] = None,
-    native_library_reuse: Option[str] = None,
+    native_library_reuse: Option[NativeLibraryReuse] = None,
 ) -> Result[PreparedUnitCompletion, str]:
     """
     Compile one prepared unit without dependency selection or recursive preparation.
@@ -232,18 +239,20 @@ pub def compile_prepared_unit_completion(
         native += ["--plan-record-report", report.0]
     if let Some(checked_output) = library_checked_output:
         native += ["--graph-body-output", checked_output.0]
-    capture = provider_count_scratch(provider_counts, unit.kind == "library")
+    capture = provider_count_scratch(provider_counts, unit.kind == "library", output, unit.mixed_rust is not None)
     tally = provider_count_report(capture)
     if let Some(report) = tally:
         native += ["--checked-body-counts", report.0]
+    mut previous_native_inputs: list[str] = []
     if let Some(reuse) = native_library_reuse:
-        native += ["--native-library-reuse", reuse]
+        native += ["--native-library-reuse", reuse.argument]
+        previous_native_inputs = reuse.files
     invocation = ["--unit", path.0, compiled, output.0, toolchain.sysroot]
     # 3. Refusal replay preserves the owner's request-local console routing.
     trace_boundary("compiler_request")
     outcome = compile_or_replay_status(
         unit, toolchain, invocation, native, bakery()?, key, reason, checked_warnings, selected_rust,
-        caller_activation,
+        caller_activation, previous_native_inputs,
     )?
     if outcome.code != 0:
         return Ok(PreparedUnitCompletion(code=outcome.code, rejection=outcome.rejection))
@@ -260,11 +269,15 @@ pub def compile_prepared_unit_completion(
     ))
 
 
-def provider_count_scratch(supported: Option[bool], library: bool) -> Result[Option[TemporaryDirectory], str]:
+def provider_count_scratch(
+    supported: Option[bool], library: bool, output: Path, joined: bool,
+) -> Result[Option[TemporaryDirectory], str]:
     """Allocate a fresh private report path only for a supported, requested provider activation."""
     if let Some(capability) = supported:
         if not capability or not library:
             return Err("the selected compiler does not report this provider's body count")
+        if joined:
+            return Ok(Some(io_result(TemporaryDirectory.try_new_with(".provider-count-", "", Some(output.parent())))?))
         return Ok(Some(scratch_directory()?))
     return Ok(None)
 
