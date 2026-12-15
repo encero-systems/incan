@@ -29,6 +29,7 @@ pub def verify_generic_receiver_dependencies(binary: str, root: Path) -> Result[
     1. Run the original source and require two distinct keyed products.
     2. Edit only the method body and require both products to read the new checked witness.
     3. Edit the caller alone, then verify the replayed products against a fresh build.
+    4. Build identical copies of a project with two specializations of one namespace-backed method.
     """
     io_result(root.mkdir(true, true))?
     main = root.joinpath("main.incn")
@@ -46,7 +47,41 @@ pub def verify_generic_receiver_dependencies(binary: str, root: Path) -> Result[
     assert after_names == names and after_receivers == receivers, "the body edit changed checked closed identity"
     assert before != after and body_before != body_after, "the two instances kept the old checked template-body witness"
     # 3. Retain the provider while the caller changes, then compare both exact supplier chains with a fresh run.
-    return verify_retained_receiver_replay(binary, root, current)
+    verify_retained_receiver_replay(binary, root, current)?
+    # 4. Reopen one project's checked namespace in a different directory.
+    return verify_namespace_receiver_relocation(binary, root.joinpath("relocated"))
+
+
+def verify_namespace_receiver_relocation(binary: str, root: Path) -> Result[None, str]:
+    """Both project copies run in either order with separate native names for one checked method."""
+    manifest = '[project]\nname = "overlap_method"\nversion = "0.1.0"\n[project.scripts]\nmain = "src/main.incn"\n'
+    columns = (
+        "pub model Column[T with Display]:\n"
+        + "    pub sql: str\n\n"
+        + "    pub def render(self, value: T) -> str:\n"
+        + '        return f"{self.sql} {value}"\n'
+    )
+    caller = (
+        "from columns import Column\n\n"
+        + "def main() -> None:\n"
+        + '    println(Column[int](sql="a").render(2))\n'
+        + '    println(Column[str](sql="b").render("c"))\n'
+    )
+    for first, second in [("left", "right"), ("right", "left")]:
+        order = root.joinpath(first)
+        store = order.joinpath("store")
+        for location in [first, second]:
+            project = order.joinpath(location)
+            source = project.joinpath("src")
+            io_result(source.mkdir(true, true))?
+            write(project.joinpath("loaf.toml"), manifest)?
+            write(source.joinpath("columns.incn"), columns)?
+            main = source.joinpath("main.incn")
+            write(main, caller)?
+            run = lowering_example_run(binary, main, store, "a 2\nb c")
+            stop_example_engine(binary, store)?
+            _ = run?
+    return Ok(None)
 
 
 def verify_retained_receiver_replay(
