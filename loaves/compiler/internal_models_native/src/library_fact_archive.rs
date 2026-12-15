@@ -18,6 +18,7 @@ use crate::library_declaration_rows::{
 use crate::library_documentation::{library_documentation_schema_hash, library_documentation_schema_selector};
 use crate::library_fact_values::library_fact_value_schema;
 use crate::library_metadata::{library_metadata_schema_hash, library_metadata_schema_selector};
+use crate::source_position_records::{runtime_anchors, source_position_schema};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -33,7 +34,8 @@ pub const FACT_SET_EXTENSION: &str = "incnrecords";
 
 const INDEX_LENGTH_BYTES: u64 = 8;
 const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
-const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x05";
+const LEGACY_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x05";
+const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x06";
 const NAMED_RECORDS_DOMAIN: &[u8] = b"incan.library.named-records/2\0";
 const CRUMB_REFERENCE_ROW: &[u8] = b"CRMB\x01\x01\x00";
 const MAX_PREFIX: usize = 96;
@@ -108,7 +110,7 @@ pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String>
         let (_, index, name) = split_address(&key)?;
         if kinds.last() != Some(&family) {
             kinds.push(family);
-            schema = shared_schema(family)?;
+            schema = shared_schema(family, true)?;
         }
         let slot = u32::try_from(kinds.len() - 1).map_err(|error| error.to_string())?;
         let payload = schema
@@ -156,7 +158,7 @@ fn encode_directory(
     append_symbols(&mut index, identities)?;
     let mut generic_seen = false;
     for family in kinds {
-        let schema = shared_schema(family)?;
+        let schema = shared_schema(family, true)?;
         if schema.has_directory_hash(&mut generic_seen) {
             index.extend_from_slice(schema.digest);
         }
@@ -175,7 +177,7 @@ fn append_symbols(index: &mut Vec<u8>, symbols: Vec<String>) -> Result<(), Strin
 }
 
 /// Select the registered reference schema of each typed kind or the common model for generic checked values.
-fn shared_schema(family: RecordFamily) -> Result<SharedSchema, String> {
+fn shared_schema(family: RecordFamily, typed_positions: bool) -> Result<SharedSchema, String> {
     let (digest, selector, declaration) = match family {
         RecordFamily::Metadata => (
             library_metadata_schema_hash()?,
@@ -187,6 +189,10 @@ fn shared_schema(family: RecordFamily) -> Result<SharedSchema, String> {
             library_documentation_schema_selector(),
             false,
         ),
+        RecordFamily::SourcePosition if typed_positions => {
+            let (digest, selector) = source_position_schema()?;
+            (digest, selector, false)
+        }
         other => {
             let Some(kind) = LibraryDeclarationKind::from_name(other.as_str()) else {
                 let (digest, selector) = library_fact_value_schema()?;
@@ -508,9 +514,16 @@ impl PublishedEntry {
 
 /// Restore the logical key order and contiguous ranges without touching any record payloads.
 fn decode_directory(bytes: &[u8], end: u64) -> Result<(Vec<PublishedEntry>, Vec<String>), String> {
-    let data = bytes
-        .strip_prefix(DIRECTORY_VERSION)
-        .ok_or("unsupported library fact directory")?;
+    let (typed_positions, data) = if let Some(data) = bytes.strip_prefix(DIRECTORY_VERSION) {
+        (true, data)
+    } else {
+        (
+            false,
+            bytes
+                .strip_prefix(LEGACY_DIRECTORY_VERSION)
+                .ok_or("unsupported library fact directory")?,
+        )
+    };
     let (kinds, data) = read_symbols(data)?;
     let (identities, schemas_and_ranges) = read_symbols(data)?;
     let mut unique = BTreeSet::new();
@@ -523,7 +536,7 @@ fn decode_directory(bytes: &[u8], end: u64) -> Result<(Vec<PublishedEntry>, Vec<
     {
         return Err("invalid library kind table".into());
     }
-    let (schemas, ranges) = read_schemas(&kinds, schemas_and_ranges)?;
+    let (schemas, ranges) = read_schemas(&kinds, schemas_and_ranges, typed_positions)?;
     let ranges = decode_fact_ranges(ranges)?;
     let mut checked: Vec<PublishedEntry> = Vec::with_capacity(ranges.len());
     let mut next = 0_u64;
@@ -568,7 +581,11 @@ fn read_symbols(data: &[u8]) -> Result<(Vec<String>, &[u8]), String> {
 }
 
 /// Authenticate the stored typed and generic schemas against their registered hashes before admitting any ranges.
-fn read_schemas<'a>(kinds: &[String], mut data: &'a [u8]) -> Result<(Vec<SharedSchema>, &'a [u8]), String> {
+fn read_schemas<'a>(
+    kinds: &[String],
+    mut data: &'a [u8],
+    typed_positions: bool,
+) -> Result<(Vec<SharedSchema>, &'a [u8]), String> {
     let mut schemas = Vec::with_capacity(kinds.len());
     let mut generic_seen = false;
     for name in kinds {
@@ -576,7 +593,7 @@ fn read_schemas<'a>(kinds: &[String], mut data: &'a [u8]) -> Result<(Vec<SharedS
             .into_iter()
             .find(|kind| kind.as_str() == name)
             .ok_or_else(|| format!("unknown library fact kind `{name}`"))?;
-        let expected = shared_schema(family)?;
+        let expected = shared_schema(family, typed_positions)?;
         schemas.push(expected);
         if !expected.has_directory_hash(&mut generic_seen) {
             continue;
@@ -676,12 +693,6 @@ pub fn published_documentation_revisions(
 pub fn published_runtime_positions(manifest: &str, digest: &str, prefix: &str) -> Result<String, String> {
     use std::fmt::Write as _;
 
-    #[derive(Deserialize)]
-    struct PositionRecord {
-        file: String,
-        positions: incan_semantics_core::native_positions::NativePositionMap,
-    }
-
     let (mut set, _) =
         PublishedFactSet::open_for_read(Path::new(manifest), digest.strip_prefix("sha256:").unwrap_or(digest))?;
     let family = crate::library_fact_families::RecordFamily::SourcePosition.as_str();
@@ -692,15 +703,14 @@ pub fn published_runtime_positions(manifest: &str, digest: &str, prefix: &str) -
             continue;
         }
         let bytes = set.read_slot(index).map_err(|error| error.to_string())?;
-        let record: PositionRecord = crate::library_fact_values::decode(&bytes)?;
-        if record.file.contains(['\t', '\n', '\r']) || prefix.contains(['\t', '\n', '\r']) {
+        let (file, anchors) = runtime_anchors(&bytes)?;
+        if file.contains(['\t', '\n', '\r']) || prefix.contains(['\t', '\n', '\r']) {
             return Err("runtime position file binding is malformed".into());
         }
-        for [start, end, native_start, native_end] in record.positions.anchors() {
+        for [start, end, native_start, native_end] in anchors {
             writeln!(
                 rows,
-                "{prefix}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                record.file,
+                "{prefix}/{file}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 start.line,
                 start.column,
                 end.line,
