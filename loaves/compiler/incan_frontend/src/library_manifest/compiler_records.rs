@@ -31,6 +31,7 @@ use internal_models_native::library_documentation::{
 };
 use internal_models_native::library_fact_values::{Metadata, encode_value, read_value};
 use internal_models_native::library_metadata::{LibraryMetadata, encode_library_metadata, library_metadata_hash};
+use internal_models_native::source_position_records;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -901,19 +902,12 @@ pub fn source_position_record(
     file: &str,
     positions: &incan_semantics_core::native_positions::NativePositionMap,
 ) -> Result<CompilerRecord, LibraryManifestError> {
-    record(
-        RecordFamily::SourcePosition,
+    Ok(CompilerRecord {
+        family: RecordFamily::SourcePosition,
         index,
-        file,
-        &SourcePositionRecord { file, positions },
-    )
-}
-
-/// The schema retains the logical file binding along with both directions of the position map.
-#[derive(Serialize)]
-struct SourcePositionRecord<'a> {
-    file: &'a str,
-    positions: &'a incan_semantics_core::native_positions::NativePositionMap,
+        name: file.to_owned(),
+        value: source_position_records::encode(file, positions).map_err(LibraryManifestError::Serialize)?,
+    })
 }
 
 /// Build one entry from its logical model and full value, retaining byte hashes for predecessor record models.
@@ -929,6 +923,12 @@ fn content_member(key: String, family: RecordFamily, value: &[u8]) -> Result<[St
     if family == RecordFamily::Documentation {
         let (schema, hash) = library_documentation_hash(value, &key).map_err(LibraryManifestError::Parse)?;
         return Ok([key, hex::encode(schema), hex::encode(hash)]);
+    }
+    if family == RecordFamily::SourcePosition {
+        let (schema, _) = source_position_records::source_position_schema().map_err(LibraryManifestError::Parse)?;
+        if value.starts_with(schema) {
+            return Ok([key, hex::encode(schema), sha256_hex(value)]);
+        }
     }
     Ok([key, family.model_description_hash(), sha256_hex(value)])
 }

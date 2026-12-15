@@ -56,6 +56,7 @@ pub mod record_service;
 pub mod runtime_requirement_rows;
 pub mod selection_bindings;
 pub mod settled_call_reads;
+pub mod source_position_records;
 pub mod source_value_records;
 pub mod store_record_source;
 pub mod toolchain_search;
