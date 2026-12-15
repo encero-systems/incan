@@ -948,7 +948,8 @@ def verify_requested_loaf_roots(scratch: Path) -> Result[None, str]:
     directory = Path(unit.loaves[0].dir)
     closure = directory.joinpath("dep.native.json")
     write(closure, "{\"externs\":[[\"wanted\",\"libwanted.rlib\"],[\"private\",\"libprivate.rlib\"]]}")?
-    assert published_bindings(unit, setup.toolchain, ["wanted"])? == [directory.joinpath("libwanted.rlib").0]
+    offered = published_bindings(unit, setup.toolchain, ["wanted"])?
+    assert offered == [(closure, [directory.joinpath("libwanted.rlib").0])]
     assert published_bindings(unit, setup.toolchain, ["other"])? == []
     return Ok(None)
 

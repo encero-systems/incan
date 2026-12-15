@@ -622,12 +622,14 @@ pub def prepare_program(
         true => Some(ProviderBodyWork(supported=toolchain.supports_provider_body_count))
         false => None
     preparation_console = f"{console}.preparation"
+    toolchain.request_console = Some(console)
     toolchain.console = preparation_console
     preparing_dependencies = begin_work()
     prepared = prepare_program_unit(view, planned, toolchain, work)
     diagnostics = relay_preparation_console(preparation_console, console)?
     record_work(Operation.EngineGraphStaging, "program-native-dependencies", preparing_dependencies)
     toolchain.console = console
+    toolchain.request_console = None
     mut ready = prepared?
     provider_bodies = match work:
         Some(providers) => providers.total()

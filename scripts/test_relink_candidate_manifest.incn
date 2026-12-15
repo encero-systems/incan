@@ -26,6 +26,7 @@ const INSTALLED_FILES: FrozenList[str] = [
     "rust-abi/std/std.incnlib",
     "native/a/libincan_lang-0.rlib",
     "registry/closure.json",
+    "registry/entries/sha256-fixture/artifacts/libfixture.rlib",
     "registry/selected.json",
     "c/clang/bin/clang",
     "c/clang/lib/clang/22/include/stddef.h",
@@ -67,6 +68,10 @@ def test_a_relink_candidate_names_the_c_compiler_its_seed_installed() -> Result[
     assert io_result(compiler.resolve())?.0 == io_result(seed.joinpath("c/clang/bin/clang").resolve())?.0, text
     assert compiler.parent().parent().joinpath("lib/clang").is_dir(), "packing finds no Clang resource headers"
     assert not candidate.joinpath("c").exists(), "the candidate copied its seed's C compiler"
+    entries = candidate.joinpath("registry/entries")
+    expected_entries = io_result(seed.joinpath("registry/entries").resolve())?
+    assert entries.is_symlink() and io_result(entries.resolve())?.0 == expected_entries.0
+    assert not candidate.joinpath("registry/closure.json").exists(), "the candidate will write its own registry receipt"
     return Ok(None)
 
 

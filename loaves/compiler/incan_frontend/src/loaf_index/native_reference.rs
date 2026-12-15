@@ -5,6 +5,7 @@
 //! them is written `absolute`. Homes that share one bakery and install the same toolchain therefore publish the same
 //! closure bytes, and each reader resolves the anchors against its own toolchain and bakery.
 
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -86,8 +87,8 @@ pub struct PublishedNativeClosure {
 
 impl LoafNativeClosure {
     /// The closure as the Loaf in `directory` publishes it. A path under the selected toolchain or the bakery is
-    /// anchored there; a path under the directory's grandparent, the artifact root its sibling Loaves share, is
-    /// anchored at the Loaf; any other absolute path is written as it is.
+    /// anchored there, including physical paths into the toolchain's linked trees. A path under the directory's
+    /// grandparent, the artifact root its sibling Loaves share, is anchored at the Loaf.
     pub fn published(
         &self,
         directory: &Path,
@@ -160,6 +161,7 @@ struct Roots<'a> {
     sibling: Option<&'a Path>,
     toolchain: Option<(&'a Path, Option<PathBuf>)>,
     bakery: Option<(&'a Path, Option<PathBuf>)>,
+    linked: OnceCell<Vec<(PathBuf, PathBuf)>>,
 }
 
 impl<'a> Roots<'a> {
@@ -170,15 +172,17 @@ impl<'a> Roots<'a> {
             sibling: directory.parent().and_then(Path::parent),
             toolchain: both(&anchors.toolchain),
             bakery: both(&anchors.bakery),
+            linked: OnceCell::new(),
         }
     }
 
     /// The reference naming `path` from the most specific anchor it is under.
     fn reference(&self, path: &Path) -> Result<String, NonUtf8NativePath> {
+        let resolved = OnceCell::new();
         for (anchor, root) in [(Anchor::Toolchain, &self.toolchain), (Anchor::Bakery, &self.bakery)] {
             if let Some(relative) = root
                 .as_ref()
-                .and_then(|(root, canonical)| beneath(path, root, canonical))
+                .and_then(|(root, canonical)| beneath(path, root, canonical.as_deref(), &resolved))
             {
                 return spelled(anchor, &relative);
             }
@@ -187,6 +191,18 @@ impl<'a> Roots<'a> {
             return spelled(Anchor::Sibling, &Path::new("../..").join(relative));
         }
         if path.is_absolute() {
+            if let Some((toolchain, _)) = self.toolchain.as_ref() {
+                let linked = self.linked.get_or_init(|| linked_trees(toolchain));
+                for (relative, target) in linked {
+                    if let Some(suffix) = beneath(path, target, Some(target), &resolved) {
+                        return if suffix.as_os_str().is_empty() {
+                            spelled(Anchor::Toolchain, relative)
+                        } else {
+                            spelled(Anchor::Toolchain, &relative.join(suffix))
+                        };
+                    }
+                }
+            }
             return spelled(Anchor::Absolute, path);
         }
         // A relative input already names its target from the Loaf's directory.
@@ -195,13 +211,46 @@ impl<'a> Roots<'a> {
 }
 
 /// `path` relative to `root`, comparing canonical spellings when the given ones differ.
-fn beneath(path: &Path, root: &Path, canonical: &Option<PathBuf>) -> Option<PathBuf> {
+fn beneath(
+    path: &Path,
+    root: &Path,
+    canonical: Option<&Path>,
+    resolved: &OnceCell<Option<PathBuf>>,
+) -> Option<PathBuf> {
     if let Ok(relative) = path.strip_prefix(root) {
         return Some(relative.to_path_buf());
     }
-    let canonical = canonical.as_deref()?;
-    let resolved = std::fs::canonicalize(path).ok()?;
+    let canonical = canonical?;
+    let resolved = resolved.get_or_init(|| std::fs::canonicalize(path).ok()).as_deref()?;
     resolved.strip_prefix(canonical).ok().map(Path::to_path_buf)
+}
+
+/// Find toolchain-owned aliases once per publication, and only for paths outside the ordinary roots.
+/// A candidate owns its registry receipt while borrowing the seed's compiled entries in a nested link.
+fn linked_trees(toolchain: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let registry_entries = PathBuf::from("registry/entries");
+    let mut trees = std::fs::read_dir(toolchain)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+        .map(|entry| PathBuf::from(entry.file_name()))
+        .collect::<Vec<_>>();
+    if std::fs::symlink_metadata(toolchain.join(&registry_entries)).is_ok_and(|info| info.is_symlink()) {
+        trees.push(registry_entries);
+    }
+    trees.sort();
+    trees
+        .into_iter()
+        .filter_map(|tree| {
+            let target = std::fs::canonicalize(toolchain.join(&tree)).ok()?;
+            if !target.is_dir() || !target.ends_with(&tree) {
+                return None;
+            }
+            let owner = tree.components().try_fold(target.as_path(), |path, _| path.parent())?;
+            owner.join("toolchain.json").is_file().then_some((tree, target))
+        })
+        .collect()
 }
 
 /// The text of one anchored reference; a non-UTF-8 path cannot be published.
@@ -254,6 +303,40 @@ fn anchor_root<'a>(root: &'a Option<PathBuf>, anchor: Anchor, reference: &str) -
 #[cfg(test)]
 mod tests {
     use super::{LoafNativeClosure, NATIVE_CLOSURE_SCHEMA, NativeAnchors, Path, PathBuf, PublishedNativeClosure};
+
+    /// Paths reached through the seed's physical registry remain usable through the candidate's registry view.
+    #[test]
+    #[cfg(unix)]
+    fn closure_anchors_physical_paths_through_linked_registry_entries() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let seed = scratch.path().join("seed");
+        let candidate = scratch.path().join("candidate");
+        let physical = seed.join("registry/entries");
+        std::fs::create_dir_all(&physical)?;
+        std::fs::create_dir_all(candidate.join("registry"))?;
+        std::fs::write(seed.join("toolchain.json"), "{}")?;
+        std::os::unix::fs::symlink(&physical, candidate.join("registry/entries"))?;
+        let search = physical.join("entry/artifacts");
+        let artifact = search.join("libserde.rlib");
+        std::fs::create_dir_all(&search)?;
+        std::fs::write(&artifact, b"registry artifact")?;
+        let closure = LoafNativeClosure {
+            externs: vec![("serde".into(), artifact)],
+            search: vec![search],
+            macro_externs: Vec::new(),
+        };
+        let anchors = NativeAnchors {
+            toolchain: Some(candidate),
+            bakery: None,
+        };
+        let published = closure.published(&scratch.path().join("project/target/profile"), &anchors)?;
+        assert_eq!(
+            published.externs[0].1,
+            "toolchain:registry/entries/entry/artifacts/libserde.rlib"
+        );
+        assert_eq!(published.search, ["toolchain:registry/entries/entry/artifacts"]);
+        Ok(())
+    }
 
     /// A closure published in one home resolves into another home that installed the same toolchain and shares the
     /// bakery, and its bytes do not depend on either home.
