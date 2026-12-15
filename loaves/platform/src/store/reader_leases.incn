@@ -1,0 +1,53 @@
+"""Scoped snapshot reader leases share a stable name while registration is serialized by the lifecycle gate."""
+
+from rust::std::fs import OpenOptions
+from rust::std::io import ErrorKind
+from rust::std::os::fd import AsFd
+from rust::rustix::fs import FlockOperation, flock
+from rust::incan_std_primitives::locking import LockGuard as NativeLockGuard
+from std.primitives.locking import LockGuard
+from loaf.store.path import StoreIoError, StorePath as Path
+
+
+pub enum ReaderStatus:
+    """Whether an observed lease disappeared, is held, or is safe to retire under the registration gate."""
+
+    Absent
+    Live
+    Ended(LockGuard)
+
+
+pub def probe_reader(path: Path) -> Result[ReaderStatus, StoreIoError]:
+    """Observe an existing snapshot lease without recreating a name retired by another reader."""
+    entry = lock_entry(path)
+    if path.placement == "disk":
+        name = entry.value
+        return disk_probe(entry).map_err((error) => StoreIoError(path=name, detail=error))
+    if not entry.is_file():
+        return Ok(ReaderStatus.Absent)
+    match path.store_try_lock_exclusive()?:
+        Some(free) => return Ok(ReaderStatus.Ended(free))
+        None => return Ok(ReaderStatus.Live)
+
+
+pub def lock_entry(path: Path) -> Path:
+    """Identify the sibling used for this logical lock by both placements."""
+    return path.parent().joinpath(f".{path.name()}.incan.lock")
+
+
+def disk_probe(entry: Path) -> Result[ReaderStatus, str]:
+    """Try an exclusive lock on the named inode, distinguishing disappearance from contention."""
+    mut options = OpenOptions.new()
+    options.read(true).write(true)
+    match options.open(entry.value):
+        Err(error) =>
+            if error.kind() == ErrorKind.NotFound:
+                return Ok(ReaderStatus.Absent)
+            return Err(str(error))
+        Ok(file) =>
+            match flock(file.as_fd(), FlockOperation.NonBlockingLockExclusive):
+                Ok(_) => return Ok(ReaderStatus.Ended(LockGuard(NativeLockGuard.file(file))))
+                Err(error) =>
+                    if error.kind() == ErrorKind.WouldBlock:
+                        return Ok(ReaderStatus.Live)
+                    return Err(str(error))
