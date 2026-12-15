@@ -70,7 +70,7 @@ from loaf.store.files import (
     unreadable_failure,
 )
 from loaf.store.failure_kind import StoreFailure
-from loaf.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, binding_revision
+from loaf.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, binding_revision, frame_prefix
 pub from loaf.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
 from loaf.store.history import current_revision
 from loaf.store.history_state import HistoryPolicy, ViewHistory, history_lines, with_commits
@@ -95,6 +95,7 @@ pub from loaf.store.request_reads import (
 )
 from loaf.store.segment_data import SegmentData
 from loaf.store.stage import stage_view
+from loaf.store.value_ranges import StagedValueRange
 from loaf.store.releases import advance_releases, check_selection, finish_publication
 from loaf.store.releases import prepare_publication, recover_releases
 
@@ -185,6 +186,7 @@ pub model Transaction:
     pub fork: str
     pub id: str
     pub writes: list[Rc[Write]]
+    pub ranges: Dict[str, StagedValueRange] = {}
     pub payloads: list[PreparedPayload] = []
     pub snapshot_pins: list[Snapshot] = []
     # Requested change feeds derive their before and after revisions from this commit's selected frames.
@@ -609,6 +611,8 @@ def read_placed_frame(
     """Verify an indexed frame from its established immutable backing and retain only the bounded value view."""
     counted["records"] = counted.get("records", 0) + 1
     counted["bytes"] = counted.get("bytes", 0) + location.length
+    if location.is_embedded():
+        return read_value_range(path, frame, key, location, mapped)
     if view_digest(frame) != location.digest:
         return Err(failure(StoreFailure.Integrity, path.value, "frame does not match its digest"))
     if location.is_shared():
@@ -630,6 +634,19 @@ def read_placed_frame(
         observed_frame(key, location, 0)
         return Ok(Lookup.Deleted)
     value = part(path, frame.slice(8 + size, frame.len() - 8 - size), "frame key runs past the frame")?
+    observed_frame(key, location, value.len())
+    return Ok(Lookup.Found(SegmentValue.anchored(value, mapped)))
+
+
+def read_value_range(
+    path: Path, value: MappedView, key: str, location: Location, mapped: Arc[MappedFile],
+) -> Result[Lookup, StoreError]:
+    """Authenticate the index's key and a raw payload range with the ordinary frame digest."""
+    mut hasher = sha256.new()
+    hasher.update(frame_prefix(key.encode("utf-8"))?)
+    hasher.update_view(value)
+    if hasher.finalize_bytes() != location.digest:
+        return Err(failure(StoreFailure.Integrity, path.value, "value range does not match its binding digest"))
     observed_frame(key, location, value.len())
     return Ok(Lookup.Found(SegmentValue.anchored(value, mapped)))
 
@@ -867,6 +884,7 @@ pub class PublicationOrder:
         # 1. Duplicate views are combined before their preconditions are checked.
         mut writes: Dict[str, list[Rc[Write]]] = {}
         mut compared: Dict[str, str] = {}
+        mut ranges: Dict[str, Dict[str, StagedValueRange]] = {}
         mut defaults: dict[str, HistoryPolicy] = {}
         mut logical_bases: dict[str, int] = {}
         mut observations: Dict[str, RecordObservations] = {}
@@ -881,7 +899,10 @@ pub class PublicationOrder:
             if transaction.view not in writes:
                 writes[transaction.view] = []
                 observations[transaction.view] = RecordObservations()
+                ranges[transaction.view] = {}
             writes[transaction.view].extend(transaction.writes)
+            for key in transaction.ranges.keys():
+                ranges[transaction.view][key] = transaction.ranges[key]
             if let Some(revision) = transaction.compared:
                 compared[transaction.view] = revision
             if let Some(logical) = transaction.logical_base:
@@ -921,7 +942,7 @@ pub class PublicationOrder:
             change = changed[name]
             current, remaining = change
             let observed: Borrowed[RecordObservations] = observations[name]
-            staged_roots[name] = stage_view(root, current, remaining, observed, directory, writer)?
+            staged_roots[name] = stage_view(root, current, remaining, observed, directory, writer, ranges[name])?
         installing = begin_work()
         pages = staged.joinpath("pages")
         ensure_directory(page_directory(root))?

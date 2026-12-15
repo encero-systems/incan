@@ -3,10 +3,11 @@
 from compiler_body_keys import body_key
 from compiler_graph_record_fixtures import required
 from compiler_graph_records import (
-    EditCutoff, evaluation_authority, evaluation_record_key, evaluation_revision, publish_evaluation,
+    EditCutoff, evaluation_authority, evaluation_record_key, evaluation_revision, prepare_evaluation, publish_evaluation,
 )
 from compiler_lowering_order import LoweringOrders
 from compiler_plan_modules import plan_module_admissions, plan_module_key, stage_plan_modules
+from loaf.compiler_plan_ranges import stage_plan_ranges
 from compiler_plan_values import (
     LOWERING_PROFILE,
     PlanModuleSelection,
@@ -41,6 +42,29 @@ def fixture_fold_receipt(graph: Snapshot, output: RecordKey, inputs: list[Record
         key = encode_record_key(input)?
         source.add(key, required(graph, key)?)
     return source.receipt(scope, output, [prepared_product_request(input) for input in inputs])
+
+
+def publish_linked_module(
+    graph: Snapshot, rank: ProducerRank, output: RecordKey, value: bytes,
+    members: list[tuple[RecordKey, bytes]], positioned: RecordKey,
+) -> Result[Snapshot, str]:
+    """Publish a complete module and its scalar range bindings in the same graph transaction."""
+    scope = ReadScope(snapshot=graph.digest, profile=LOWERING_PROFILE)
+    mut source = PreparedBodyRecordSource.open(scope)
+    mut pending = begin(graph)
+    source.add(encode_record_key(positioned)?, b"current position")
+    mut inputs: list[RecordKey] = []
+    for key, payload in members:
+        receipt = source.receipt(scope, key, [])?
+        _ = prepare_evaluation(pending, key.identity, rank, payload, receipt)?
+        source.add(encode_record_key(key)?, payload)
+        inputs.append(key)
+    keys = [encode_record_key(key)? for key in inputs]
+    inputs.append(positioned)
+    receipt = source.receipt(scope, output, [prepared_product_request(key) for key in inputs])?
+    _ = prepare_evaluation(pending, "plan-right", rank, value, receipt)?
+    stage_plan_ranges(pending, output, value, keys, set(keys))?
+    return store_result(commit(pending))
 
 
 pub def verify_returned_plan_product_copy() -> Result[None, str]:
@@ -80,14 +104,9 @@ pub def verify_returned_plan_product_copy() -> Result[None, str]:
     rank = ProducerRank(namespace=0, stage=ProducerStage.PlanFunction, dependency=0)
     empty = store_result(snapshot(disk_root(folder.joinpath("event-store").0)))?
     positioned = positioned_source_key(origin, file)
-    mut graph = store_result(commit(put(begin(empty), encode_record_key(positioned)?, b"current position")))?
-    for key, payload in [(scalar, product), (other_scalar, other_product)]:
-        scalar_scope = ReadScope(snapshot=graph.digest, profile=LOWERING_PROFILE)
-        scalar_receipt = PreparedBodyRecordSource.open(scalar_scope).receipt(scalar_scope, key, [])?
-        graph = publish_evaluation(graph, key.identity, rank, payload, scalar_receipt)?.snapshot
+    graph = store_result(commit(put(begin(empty), encode_record_key(positioned)?, b"current position")))?
     inputs = [scalar, other_scalar, positioned]
-    first_receipt = fixture_fold_receipt(graph, output, inputs)?
-    first = publish_evaluation(graph, "plan-right", rank, value, first_receipt)?.snapshot
+    first = publish_linked_module(graph, rank, output, value, [(other_scalar, other_product), (scalar, product)], positioned)?
     cutoff = EditCutoff(active=true)
     current, selection, frames = refresh_plan_selection(first, origin, rank, output, value_key, value, inputs, cutoff)?
     scope = ReadScope(snapshot=current.digest, profile=LOWERING_PROFILE)
@@ -98,6 +117,7 @@ pub def verify_returned_plan_product_copy() -> Result[None, str]:
     scalar_location = match store_result(locate_value(current, scalar_key))?:
         Some(location) => location
         None => return Err("the partial scalar fixture has no current frame")
+    assert scalar_location.is_embedded(), "the scalar product must select its module's bytes"
     scalar_revision = hexlify(scalar_location.digest)
     scalar_eval = evaluation_record_key(LOWERING_PROFILE, scalar_key)
     scalar_receipt = match evaluation_authority(current, scalar, LOWERING_PROFILE)?:

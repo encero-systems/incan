@@ -48,13 +48,13 @@ pub const REFERENCE_OFFSET_PART: int = 1
 pub const REFERENCE_LENGTH_PART: int = 2
 pub const REFERENCE_DIGEST_PART: int = 3
 
-# Framed locations use nonnegative offsets. A whole shared value needs no range offset.
+# Frame offsets are nonnegative. Whole values use -1 and embedded ranges encode their positive offset below -1.
 const WHOLE_VALUE_OFFSET: int = -1
 const PAGE_VERSION_BYTE: int = 7
 
 
 pub model Location:
-    """Where a key's checked value lives, in a record frame or a content-addressed shared payload."""
+    """The indexed location of a framed record, a whole shared payload, or a raw range inside a frame."""
 
     pub segment: str
     pub offset: int
@@ -67,14 +67,25 @@ pub model Location:
         """Locate a shared value that occupies its full content-addressed file."""
         return Location(segment=segment, offset=WHOLE_VALUE_OFFSET, length=length, digest=digest, tombstone=false)
 
+    @staticmethod
+    pub def embedded_value(segment: str, offset: int, length: int, digest: bytes) -> Location:
+        """Locate a raw value within a frame at its positive physical offset."""
+        return Location(segment=segment, offset=-offset - 1, length=length, digest=digest, tombstone=false)
+
+    pub def is_embedded(self) -> bool:
+        """Whether the index's offset names a value with no physical key prefix."""
+        return self.offset < WHOLE_VALUE_OFFSET
+
     pub def is_shared(self) -> bool:
         """Whether the selected value occupies a whole raw file instead of a framed segment range."""
         return self.offset == WHOLE_VALUE_OFFSET
 
     pub def physical_offset(self) -> int:
-        """Return the byte offset to read from either representation."""
+        """Return the byte offset in the backing file."""
         if self.is_shared():
             return 0
+        if self.is_embedded():
+            return -(self.offset + 1)
         return self.offset
 
 
@@ -705,7 +716,11 @@ def layout(view: MappedView, pack: str) -> Result[Layout, str]:
         return Err("not an index page")
     magic = scalar(view, 0)?
     mut version = 0
-    if magic == u64_at(page_magic(), 0)? or magic == u64_at(shared_page_magic(), 0)?:
+    if (
+        magic == u64_at(page_magic(), 0)?
+        or magic == u64_at(shared_page_magic(), 0)?
+        or magic == u64_at(range_page_magic(), 0)?
+    ):
         version = 2
     elif magic == u64_at(page_file_magic(), 0)?:
         version = 1
@@ -788,12 +803,16 @@ def location_at(view: MappedView, span: Span) -> Result[Location, str]:
     match view.read_u8(span.field + NAME_BYTES + 16 + DIGEST_BYTES):
         None => return Err("location runs past the page")
         Some(kind) =>
-            if kind > 2u8:
+            if kind > 3u8:
                 return Err("unsupported index location kind")
             if kind == 2u8:
                 if start != 0:
                     return Err("shared values must start at the beginning of their file")
                 return Ok(Location.shared_value(segment, length, digest))
+            if kind == 3u8:
+                if start == 0 or view.read_u8(PAGE_VERSION_BYTE) != Some(4u8):
+                    return Err("embedded value has no range page or physical offset")
+                return Ok(Location.embedded_value(segment, start, length, digest))
             return Ok(Location(segment=segment, offset=start, length=length, digest=digest, tombstone=kind == 1u8))
 
 
@@ -1070,9 +1089,12 @@ pub def encode_page(page: Page) -> Result[bytes, str]:
                 append_u64(buffer, location.physical_offset(), "index")?
                 append_u64(buffer, location.length, "index")?
                 append_bytes(buffer, location.digest)
-                if location.is_shared():
-                    # Only leaf pages with a new location require the new reader.
-                    buffer[PAGE_VERSION_BYTE] = shared_page_magic()[PAGE_VERSION_BYTE]
+                if location.is_embedded():
+                    buffer[PAGE_VERSION_BYTE] = range_page_magic()[PAGE_VERSION_BYTE]
+                    append_bytes(buffer, b"\x03")
+                elif location.is_shared():
+                    if buffer[PAGE_VERSION_BYTE] < shared_page_magic()[PAGE_VERSION_BYTE]:
+                        buffer[PAGE_VERSION_BYTE] = shared_page_magic()[PAGE_VERSION_BYTE]
                     append_bytes(buffer, b"\x02")
                 elif location.tombstone:
                     append_bytes(buffer, b"\x01")
@@ -1093,6 +1115,11 @@ def page_magic() -> bytes:
 def shared_page_magic() -> bytes:
     """Identify a page with shared payload locations so earlier readers refuse its new location kind."""
     return b"INCIDX\x00\x03"
+
+
+def range_page_magic() -> bytes:
+    """Fence leaf pages containing raw ranges from readers that require a key prefix at every offset."""
+    return b"INCIDX\x00\x04"
 
 
 def page_file_magic() -> bytes:

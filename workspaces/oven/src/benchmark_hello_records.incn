@@ -547,7 +547,10 @@ model Census:
                 count += reads
                 physical += reads * frame
                 logical += reads * size
-                if reads < 1 or size < 0 or frame - size != 8 + len(key.encode("utf-8")):
+                overhead = match identity in selection.unframed:
+                    true => 0
+                    false => 8 + len(key.encode("utf-8"))
+                if reads < 1 or size < 0 or frame - size != overhead:
                     self.problems.append("invalid graph store accounting: " + key)
                 self.rows.append(f"graph-frame\t{reads}\t{reads * frame}\t{key}\t{revision}")
                 self.rows.append(f"graph-value\t{reads}\t{reads * size}\t{key}\t{revision}")

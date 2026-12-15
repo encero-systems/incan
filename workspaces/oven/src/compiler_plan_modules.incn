@@ -30,6 +30,7 @@ from compiler_graph_records import (
 from compiler_plan_frames import canonical_digest, positioned_admission_at
 from compiler_plan_values import AdmittedPlanModule, LOWERING_PROFILE, admitted_plan
 from compiler_plan_reads import PlanReads
+from loaf.compiler_plan_ranges import stage_plan_ranges
 from compiler_positioned_demands import refresh_positioned_demand
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
 from jec import begin as begin_work, record as record_work
@@ -458,6 +459,7 @@ pub def stage_plan_modules(
     """
     reconciling = begin_work()
     mut modules = folded_modules(staged)
+    newly_staged = set([encode_record_key(plan.plan)? for plan in staged if plan.file in modules])
     mut folded: list[str] = []
     mut carried: list[RecordKey] = []
     mut carried_digests: Dict[str, str] = {}
@@ -542,6 +544,9 @@ pub def stage_plan_modules(
             source.add(encode_record_key(key)?, value)
             carried.append(key)
             carried_namespace = max([carried_namespace, namespace])
+        scalar_keys = [encode_record_key(plan.plan)? for plan in plans]
+        if len([scalar for scalar in scalar_keys if scalar in newly_staged]) > 0:
+            stage_plan_ranges(prepared, key, value, scalar_keys, newly_staged)?
     # 2. Every other rechecked module's earlier record describes bodies that no longer have those products.
     retire_unfolded(prepared, selected, origin, rechecked, folded, plan_reads)?
     record_work(Operation.EngineGraphStaging, "plan-module-reconciliation", reconciling)

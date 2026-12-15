@@ -1,0 +1,107 @@
+"""Bind a staged value to an exact byte range in another immutable value frame."""
+
+from rust::std::rc import Rc
+from loaf.store import Lookup, Snapshot, Transaction, locate_value, read_frame
+from loaf.store.codec import KIND_VALUE, Write, frame_digest, frame_prefix
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure
+from loaf.store.index import Entry, Location
+from loaf.store.pending import matches_payload
+
+
+pub model StagedValueRange:
+    """A range's containing key and the offset relative to the containing value."""
+
+    pub container: str
+    pub offset: int
+
+
+pub def stage_value_range(mut transaction: Transaction, key: str, container: str, offset: int) -> None:
+    """Use a containing frame for this key's staged bytes if publication changes the key."""
+    transaction.ranges[key] = StagedValueRange(container=container, offset=offset)
+
+
+pub def range_entries(
+    latest: Snapshot,
+    writes: Borrowed[list[Rc[Write]]],
+    frames: Borrowed[list[Rc[Write]]],
+    placed: Borrowed[list[Entry]],
+    ranges: Borrowed[Dict[str, StagedValueRange]],
+) -> Result[list[Entry], StoreError]:
+    """Bind the written ranges, authenticating the parent only if it was already published."""
+    containers = set([binding.container for binding in ranges.values()])
+    mut locations: Dict[str, Location] = {}
+    mut sources: Dict[str, Rc[Write]] = {}
+    for entry in placed:
+        if entry.key in containers:
+            if let Some(location) = entry.location:
+                if let Some(previous) = locations.get(entry.key):
+                    if location.digest != previous.digest:
+                        return Err(bad_range(entry.key))
+                locations[entry.key] = location
+    for frame in frames:
+        if frame.as_ref().key in containers:
+            sources[frame.as_ref().key] = frame.clone()
+    mut result: list[Entry] = []
+    for pending in writes:
+        let write: Borrowed[Write] = pending.as_ref()
+        if let Some(binding) = ranges.get(write.key):
+            location = selected_range(latest, write, binding, locations, sources)?
+            result.append(Entry(key=write.key, location=Some(location), child=""))
+    return Ok(result)
+
+
+def selected_range(
+    latest: Snapshot, write: Borrowed[Write], binding: StagedValueRange,
+    locations: Borrowed[Dict[str, Location]], sources: Borrowed[Dict[str, Rc[Write]]],
+) -> Result[Location, StoreError]:
+    """Preserve the framed digest and bind it to a byte-identical extent of an ordinary value."""
+    if write.kind != KIND_VALUE or binding.offset < 0 or write.key == binding.container:
+        return Err(bad_range(write.key))
+    length = write.payload_length()
+    parent = range_parent(latest, write, binding, locations, sources)?
+    if parent.is_embedded() or parent.is_shared() or parent.tombstone:
+        return Err(bad_range(write.key))
+    prefix = frame_prefix(binding.container.encode("utf-8"))?
+    digest = frame_digest(frame_prefix(write.key.encode("utf-8"))?, write)
+    offset = parent.physical_offset() + len(prefix) + binding.offset
+    return Ok(Location.embedded_value(parent.segment, offset, length, digest))
+
+
+def range_parent(
+    latest: Snapshot, write: Borrowed[Write], binding: StagedValueRange,
+    locations: Borrowed[Dict[str, Location]], sources: Borrowed[Dict[str, Rc[Write]]],
+) -> Result[Location, StoreError]:
+    """Check the containing bytes in the staged value or the selected immutable frame."""
+    if let Some(location) = locations.get(binding.container):
+        if not matches_staged_range(write, sources[binding.container].as_ref(), binding.offset):
+            return Err(bad_range(write.key))
+        return Ok(location)
+    located = match locate_value(latest, binding.container)?:
+        Some(location) => location
+        None => return Err(bad_range(write.key))
+    if let Lookup.Found(value) = read_frame(latest.root, binding.container, located)?:
+        if let Some(view) = value.view.slice(binding.offset, write.payload_length()):
+            if matches_payload(write, view):
+                return Ok(located)
+    return Err(bad_range(write.key))
+
+
+def matches_staged_range(write: Borrowed[Write], source: Borrowed[Write], offset: int) -> bool:
+    """Check that the parent supplies the staged bytes without copying either value."""
+    length = write.payload_length()
+    if source.kind != KIND_VALUE or offset > source.payload_length() or length > source.payload_length() - offset:
+        return false
+    if let Some(view) = source.mapped:
+        if let Some(range) = view.slice(offset, length):
+            return matches_payload(write, range)
+        return false
+    tail = source.value.as_slice().split_at(offset.saturating_resize[usize]()).1
+    if let Some(mapped) = write.mapped:
+        return tail.as_slice().starts_with(mapped.0.as_bytes())
+    return tail.as_slice().starts_with(write.value.as_slice())
+
+
+def bad_range(key: str) -> StoreError:
+    """Refuse publication if the value cannot be proven to occupy its declared range."""
+    return failure(StoreFailure.Integrity, key, "the containing frame does not supply the staged value range")

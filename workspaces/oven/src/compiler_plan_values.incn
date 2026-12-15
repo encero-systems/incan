@@ -424,8 +424,11 @@ pub def value_frame(selected: Snapshot, key: RecordKey) -> Result[Option[ValueFr
             segment = selected.root.joinpath("segments").joinpath(f"{location.segment}.seg").value
             if not Path(segment).is_file():
                 return Ok(None)
-            prefix = 8 + len(value_key.encode("utf-8"))
-            return Ok(Some(ValueFrame(segment=segment, offset=location.offset + prefix, length=location.length - prefix)))
+            mut prefix = 0
+            if not location.is_embedded() and not location.is_shared():
+                prefix = 8 + len(value_key.encode("utf-8"))
+            offset = location.physical_offset() + prefix
+            return Ok(Some(ValueFrame(segment=segment, offset=offset, length=location.length - prefix)))
 
 
 const PLAN_MODULE_AUTHORITY_ROW: bytes = b"plnwit\x00"

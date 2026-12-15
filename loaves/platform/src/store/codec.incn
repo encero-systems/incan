@@ -132,12 +132,16 @@ pub def matches_value_frame(write: Borrowed[Write], location: Location) -> Resul
     if location.tombstone or location.is_shared() or write.shared or write.kind != KIND_VALUE:
         return Ok(false)
     key = write.key.encode("utf-8")
-    if location.length != 8 + len(key) + write.payload_length():
+    prefix = frame_prefix(key)?
+    mut size = write.payload_length()
+    if not location.is_embedded():
+        size += len(prefix)
+    if location.length != size:
         return Ok(false)
-    return Ok(frame_digest(frame_prefix(key)?, write) == location.digest)
+    return Ok(frame_digest(prefix, write) == location.digest)
 
 
-def frame_prefix(key: bytes) -> Result[bytes, StoreError]:
+pub def frame_prefix(key: bytes) -> Result[bytes, StoreError]:
     """The little-endian key length and full key at the start of each frame."""
     mut buffer: list[u8] = []
     write_u64(buffer, len(key))?

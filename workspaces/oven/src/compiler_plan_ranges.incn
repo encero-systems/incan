@@ -1,0 +1,114 @@
+"""Bind newly staged scalar Plan products to their byte ranges in a complete module."""
+
+from std.primitives.crumb import Budget
+from std.primitives.crumb.encoding_cursor import EncodingCursor
+from std.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure
+from std.primitives.crumb.encoding_index import CellIndex, read_index, selected
+from std.primitives.views import MappedFile, MappedView
+from pub::incan_platform.store import Transaction
+from pub::incan_platform.store.value_ranges import stage_value_range
+from pub::internal_models.records import RecordKey, encode_record_key
+
+const MODULE_EVENTS: int = 0
+const EVENT_PRODUCT: int = 7
+const DESCRIPTION_DIGEST_BYTES: int = 32
+
+
+pub def stage_plan_ranges(
+    mut transaction: Transaction, key: RecordKey, value: bytes, functions: list[str], newly_staged: set[str],
+) -> Result[None, str]:
+    """
+    1. Locate the encoded event list in the module the Plan writer just produced.
+    2. Bind each newly staged scalar to its product's bounded byte range.
+    """
+    # 1. The original module buffer owns the views. Moving it here needs no second copy for the projection.
+    backing = MappedFile.owned(value)?
+    page = match backing.view(0, backing.len()):
+        Some(view) => view
+        None => return Err("the staged Plan module has no complete view")
+    # Nested row and cell scopes charge their borrowed ranges independently.
+    mut budget = Budget.create(bytes=page.len() * 16, elements=page.len(), depth=8).map_err(
+        (error) => error.message(),
+    )?
+    events = event_list(page, len(functions), budget).map_err((error) => error.message())?
+
+    # 2. Publication will compare each range with the staged scalar before binding it.
+    container = encode_record_key(key)?
+    for index in range(len(functions)):
+        scalar = functions[index]
+        if scalar not in newly_staged:
+            continue
+        offset, length = product_range(events, index, budget).map_err((error) => error.message())?
+        if length > 0:
+            stage_value_range(transaction, scalar, container, offset)
+    return Ok(None)
+
+
+def event_list(page: MappedView, expected: int, mut budget: Budget) -> Result[CellIndex, BinaryError]:
+    """Project the event list by its encoded order, checking it describes each staged module member."""
+    fields = plan_row(page, 0, budget)?
+    cell, origin = selected(fields, MODULE_EVENTS, budget)?
+    mut events = EncodingCursor.create(cell, origin)?
+    count = events.length(budget)?
+    if count != expected:
+        return Err(failure(BinaryFailure.ArityMismatch, origin))
+    return read_index(events, count, budget)
+
+
+def product_range(events: CellIndex, position: int, mut budget: Budget) -> Result[tuple[int, int], BinaryError]:
+    """Resolve the positioned event's product cell without materializing any field values."""
+    event_cell, event_origin = selected(events, position, budget)?
+    event, origin = binary_payload(event_cell, event_origin, budget)?
+    fields = plan_row(event, origin, budget, module=false)?
+    product, product_origin = selected(fields, EVENT_PRODUCT, budget)?
+    view, start = binary_payload(product, product_origin, budget)?
+    return Ok((start, view.len()))
+
+
+def binary_payload(cell: MappedView, origin: int, mut budget: Budget) -> Result[tuple[MappedView, int], BinaryError]:
+    """Return a binary cell's retained data with the offset after its length prefix."""
+    mut cursor = EncodingCursor.create(cell, origin)?
+    length = cursor.length(budget)?
+    start = cursor.absolute()
+    value = cursor.take(length, budget)?
+    cursor.finished()?
+    return Ok((value, start))
+
+
+def plan_row(
+    view: MappedView, origin: int, mut budget: Budget, module: bool = true,
+) -> Result[CellIndex, BinaryError]:
+    """Locate the fields of a single unsealed referenced Plan row emitted by the compiler codec."""
+    mut outer = EncodingCursor.create(view, origin)?
+    if outer.take(7, budget)?.to_bytes() != b"CRMB\x01\x01\x00":
+        return Err(failure(BinaryFailure.UnsupportedProfile, origin))
+    length = outer.length(budget)?
+    start = outer.absolute()
+    body = outer.take(length, budget)?
+    outer.finished()?
+
+    mut row = EncodingCursor.create(body, start)?
+    if row.length(budget)? != 1 or row.byte(budget)? != 1:
+        return Err(failure(BinaryFailure.MissingDescription, start))
+    selector = row.frame(budget)?.to_bytes()
+    count = plan_field_count(selector, module, start)?
+    _ = row.take(DESCRIPTION_DIGEST_BYTES, budget)?
+    if row.length(budget)? != 1 or row.length(budget)? != 0:
+        return Err(failure(BinaryFailure.RecordIndex, row.absolute()))
+    size = row.length(budget)?
+    fields_origin = row.absolute()
+    fields = row.take(size, budget)?
+    row.finished()?
+    return read_index(EncodingCursor.create(fields, fields_origin)?, count, budget)
+
+
+def plan_field_count(selector: bytes, module: bool, origin: int) -> Result[int, BinaryError]:
+    """Recognize the exact required-field layouts that encode Plan modules and events."""
+    if module:
+        if selector == b"plnmod\x00":
+            return Ok(3)
+        if selector in [b"plnmu3\x00", b"plnmu4\x00"]:
+            return Ok(4)
+    elif selector == b"lowevt\x00":
+        return Ok(12)
+    return Err(failure(BinaryFailure.InvalidSelector, origin))

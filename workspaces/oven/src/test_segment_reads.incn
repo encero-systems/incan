@@ -1,14 +1,16 @@
 """Verify that frame reads share immutable segment mappings for the lifetime of a request."""
 
 from rust::std::mem import drop
+from rust::std::sync import Arc
 from rust::std::fs import rename
 from std.fs import Path
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store import (
-    Lookup, Snapshot, begin, begin_request_reads, commit, end_request_reads, get, locate_value, owned,
-    put, read_frame,
+    Lookup, Snapshot, begin, begin_request_reads, commit, end_request_reads, finish_frame_reads, get, locate_value, owned,
+    delete, measure_frame_reads, put, read_frame,
 )
 from pub::incan_platform.store.index import Location
+from pub::incan_platform.store.value_ranges import stage_value_range
 from scratch import scratch_directory
 from store_path_conversion import collect_layouts, compact, snapshot, store_path
 
@@ -53,6 +55,66 @@ pub def test_a_collected_segment_is_released_when_its_request_ends() -> Result[N
     end_request_reads()
     result?
     assert read_frame(store_path(root), "0", location).is_err(), "a finished request kept the deleted segment"
+    return Ok(None)
+
+
+pub def test_a_value_range_outlives_replacement_of_its_container() -> Result[None, str]:
+    """Read one physical product through either key and retain its range through collection."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    initial = store_result(snapshot(root))?
+    product = "product".encode("utf-8")
+    product_start = len("head".encode("utf-8"))
+    legacy = store_result(commit(put(begin(initial), "legacy", product)))?
+    mut writes = put(put(begin(legacy), "module", b"headproducttail"), "scalar", product)
+    stage_value_range(writes, "scalar", "module", product_start)
+    first = store_result(commit(writes))?
+    module = address(first, "module")?
+    scalar = address(first, "scalar")?
+    assert scalar.is_embedded() and scalar.segment == module.segment
+    module_prefix = 8 + len("module".encode("utf-8"))
+    assert scalar.physical_offset() == module.offset + module_prefix + product_start
+    assert scalar.length == len(product)
+    assert not address(first, "legacy")?.is_embedded()
+    assert store_result(get(first, "legacy"))? == store_result(get(first, "scalar"))?
+    segment = segment_at(root, module)
+    mapped = store_path(segment).store_map_read().map_err((error) => error.message())?
+    match mapped.view(0, 16):
+        Some(header) => assert header.read_u64_le(8) == Some(1u64)
+        None => return Err("fixture segment has no directory header")
+    measure_frame_reads(true)
+    whole = store_result(get(first, "module"))
+    whole_reads = finish_frame_reads()
+    assert whole? == Some(b"headproducttail")
+    assert [read.key for read in whole_reads] == ["module"]
+    begin_request_reads()
+    linked = read_range_and_container(first, module, scalar)
+    end_request_reads()
+    linked?
+    replaced = store_result(commit(put(begin(first), "module", b"replaced")))?
+    drop(first)
+    drop(legacy)
+    _ = store_result(collect_layouts(root))?
+    assert store_result(get(replaced, "module"))? == Some(b"replaced")
+    assert store_result(get(replaced, "scalar"))? == Some(b"product")
+    assert segment.is_file(), "the scalar key must retain the original backing"
+    retired = store_result(commit(delete(begin(replaced), "scalar")))?
+    drop(replaced)
+    _ = store_result(collect_layouts(root))?
+    assert store_result(get(retired, "scalar"))? is None
+    assert not segment.exists(), "collection must release the backing after its last indexed range"
+    return Ok(None)
+
+
+def read_range_and_container(first: Snapshot, module: Location, scalar: Location) -> Result[None, str]:
+    """The scalar and module resolve through the same mapping and keep complete authenticated values."""
+    parent = store_result(read_frame(first.root, "module", module))?
+    linked = store_result(read_frame(first.root, "scalar", scalar))?
+    match (parent, linked):
+        (Lookup.Found(full), Lookup.Found(part)) =>
+            assert Arc.ptr_eq(full.mapping(), part.mapping())
+            assert owned(part) == b"product"
+        _ => return Err("fixture lost its module or scalar value")
     return Ok(None)
 
 

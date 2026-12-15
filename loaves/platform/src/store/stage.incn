@@ -12,11 +12,12 @@ from loaf.store.record_journal import RecordObservations
 from loaf.store.segment_data import SegmentData, SegmentFrame
 from loaf.store.path import StorePath as Path
 from loaf.trace.schema import Operation
+from loaf.store.value_ranges import StagedValueRange, range_entries
 
 
 pub def stage_view(
     root: Path, latest: Snapshot, pending: PendingWrites, observed: Borrowed[RecordObservations],
-    staged: Path, writer: PageWriter,
+    staged: Path, writer: PageWriter, ranges: Borrowed[Dict[str, StagedValueRange]],
 ) -> Result[str, StoreError]:
     """
     Prepare the view's additions and removals without exposing them.
@@ -29,6 +30,8 @@ pub def stage_view(
     let writes: Borrowed[list[Rc[Write]]] = pending.writes
     mut changes: list[Entry] = []
     if root.managed_layouts:
+        if len(ranges) > 0:
+            return Err(failure(StoreFailure.Format, latest.view, "managed layouts cannot publish embedded value ranges"))
         frames = [write.clone() for write in writes if write.as_ref().kind != KIND_REMOVE and not write.as_ref().shared]
         changes = place_delta(root, staged, frames)?
         # 2. A removed key leaves no encoded value or tombstone in the next index.
@@ -37,8 +40,13 @@ pub def stage_view(
                 changes.append(Entry(key=write.as_ref().key, location=None, child=""))
             elif write.as_ref().shared:
                 changes.append(shared_entry(root, staged, write)?)
-    else:
+    elif len(ranges) == 0:
         changes = place_delta(root, staged, writes)?
+    else:
+        frames = [write.clone() for write in writes if write.as_ref().key not in ranges]
+        changes = place_delta(root, staged, frames)?
+        linked = range_entries(latest, writes, frames, changes, ranges)?
+        changes.extend(linked)
     # 3. Journal rows and the selected records become visible through the same index root.
     if len(observed.keys) > 0:
         journal = observed.journal_writes(latest, pending.before, changes)?
