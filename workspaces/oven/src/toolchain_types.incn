@@ -47,6 +47,8 @@ pub model Toolchain:
     # When set, a path prefix: the compiler writes its standard output to `<prefix>.out` and its standard error to
     # `<prefix>.err` instead of the caller's streams, so a caller can relay them without owning a terminal.
     pub console: str = ""
+    # One-time preparation notices go directly to the requester, outside retained compiler diagnostics.
+    pub request_console: Option[str] = None
     # Published linking fields are read once within this selection.
     pub native_closures: NativeClosureInput = NativeClosureInput()
     pub registry_lock: str = ""
