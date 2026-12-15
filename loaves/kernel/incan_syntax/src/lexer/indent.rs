@@ -33,6 +33,7 @@ impl<'a> Lexer<'a> {
                     if self.peek() == Some('\n') {
                         self.advance();
                     }
+                    self.retain_trivia(start, self.current_pos);
                     return; // Stay at line start
                 }
                 '\n' => {
@@ -41,6 +42,7 @@ impl<'a> Lexer<'a> {
                     self.advance();
                     self.tokens
                         .push(Token::new(TokenKind::Newline, Span::new(start, self.current_pos)));
+                    self.retain_trivia(start, self.current_pos);
                     return; // Stay at line start
                 }
                 '\r' => {
@@ -52,6 +54,7 @@ impl<'a> Lexer<'a> {
 
         // At end of file?
         if self.is_at_end() {
+            self.retain_trivia(start, self.current_pos);
             self.at_line_start = false;
             return;
         }

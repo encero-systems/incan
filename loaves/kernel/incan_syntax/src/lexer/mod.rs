@@ -59,6 +59,7 @@ pub struct Lexer<'a> {
     bracket_depth: usize,
     tokens: Vec<Token>,
     errors: Vec<CompileError>,
+    trivia: Option<Vec<Span>>,
 }
 
 impl<'a> Lexer<'a> {
@@ -74,6 +75,7 @@ impl<'a> Lexer<'a> {
             bracket_depth: 0,
             tokens: Vec::new(),
             errors: Vec::new(),
+            trivia: None,
         }
     }
 
@@ -105,7 +107,13 @@ impl<'a> Lexer<'a> {
     /// Callers that do not need embedded-fragment support should keep using [`Lexer::tokenize`]/[`lex`]: this
     /// tolerant variant intentionally discards diagnostic information a caller must not silently drop for ordinary
     /// Incan source.
-    pub(crate) fn tokenize_tolerant(mut self) -> (Vec<Token>, Vec<CompileError>) {
+    pub(crate) fn tokenize_tolerant(self) -> (Vec<Token>, Vec<CompileError>) {
+        let (tokens, errors, _) = self.finish();
+        (tokens, errors)
+    }
+
+    /// Drive the same lexer for parser tokens, diagnostics, and requested trivia.
+    fn finish(mut self) -> (Vec<Token>, Vec<CompileError>, Option<Vec<Span>>) {
         while !self.is_at_end() {
             self.scan_token();
         }
@@ -124,7 +132,7 @@ impl<'a> Lexer<'a> {
             Span::new(self.current_pos, self.current_pos),
         ));
 
-        (self.tokens, self.errors)
+        (self.tokens, self.errors, self.trivia)
     }
 
     // ========================================================================
@@ -197,12 +205,30 @@ impl<'a> Lexer<'a> {
 
         match c {
             // Comments
-            '#' => self.scan_comment(),
+            '#' => {
+                self.scan_comment();
+                if self.trivia.is_some() {
+                    let line = self.source[..start].rfind('\n').map_or(0, |offset| offset + 1);
+                    let prefix = self.source[line..start].trim_end_matches([' ', '\t']);
+                    let end = if prefix.is_empty() && self.peek() == Some('\n') {
+                        self.current_pos + 1
+                    } else {
+                        self.current_pos
+                    };
+                    self.retain_trivia(line + prefix.len(), end);
+                }
+            }
 
             // Newlines
             '\n' => {
                 // Implicit line continuation: skip newlines inside brackets
                 if self.bracket_depth > 0 {
+                    if self.trivia.is_some() {
+                        let line = self.source[..start].rfind('\n').map_or(0, |offset| offset + 1);
+                        if self.source[line..start].trim_matches([' ', '\t', '\r']).is_empty() {
+                            self.retain_trivia(line, self.current_pos);
+                        }
+                    }
                     // Inside brackets - don't emit newline, don't trigger indentation
                     return;
                 }
@@ -253,6 +279,15 @@ impl<'a> Lexer<'a> {
                 self.errors
                     .push(errors::unexpected_character(c, Span::new(start, self.current_pos)));
             }
+        }
+    }
+
+    /// Record the full byte extent that the native projection may delete.
+    fn retain_trivia(&mut self, start: usize, end: usize) {
+        if let Some(trivia) = &mut self.trivia
+            && start < end
+        {
+            trivia.push(Span::new(start, end));
         }
     }
 
@@ -530,6 +565,16 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Vec<CompileError>> {
 #[tracing::instrument(skip_all, fields(source_len = source.len()))]
 pub fn lex_tolerant(source: &str) -> (Vec<Token>, Vec<CompileError>) {
     Lexer::new(source).tokenize_tolerant()
+}
+
+/// Lex once for the contextual parser and retain comments and blank lines outside literal tokens.
+#[tracing::instrument(skip_all, fields(source_len = source.len()))]
+pub fn lex_with_trivia(source: &str, trivia: &mut Vec<Span>) -> (Vec<Token>, Vec<CompileError>) {
+    let mut lexer = Lexer::new(source);
+    lexer.trivia = Some(std::mem::take(trivia));
+    let (tokens, errors, retained) = lexer.finish();
+    *trivia = retained.unwrap_or_default();
+    (tokens, errors)
 }
 
 // ============================================================================
