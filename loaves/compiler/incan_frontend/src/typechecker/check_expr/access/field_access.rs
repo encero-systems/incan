@@ -915,8 +915,9 @@ impl TypeChecker {
         self.publish_rust_function_value(span)
     }
 
-    /// Retain callable-value metadata only for Body IR, excluding the checker's existing type and trait name roles.
-    /// Parentheses preserve the identifier's role; legacy resolution and return types remain unchanged.
+    /// Retain a compiler-defined callable name read for Body IR. Its receiver already carries the declaration it
+    /// reads, so the intrinsic must not add a nominal field or an independent source dependency.
+    /// Parentheses preserve the identifier's role; type and trait name reads keep their separate metadata roles.
     pub(super) fn retain_body_ir_callable_name_read(&mut self, base: &Spanned<Expr>, span: Span) {
         let mut receiver = base;
         while let Expr::Paren(inner) = &receiver.node {
@@ -943,15 +944,6 @@ impl TypeChecker {
 
         if field == "__name__" && checker.is_generic_placeholder_type(ty) {
             checker.retain_body_ir_callable_name_read(base, span);
-            if let Some(owner_name) = checker.generic_placeholder_name(ty)
-                && let Some(identity) = checker.synthetic_member_identity_for_named_owner(
-                    owner_name,
-                    field,
-                    SemanticSourceTargetKind::Field,
-                )
-            {
-                checker.type_info.record_resolved_identity(span, identity);
-            }
             return ResolvedType::Str;
         }
         if let Some(elements) = ty.tuple_elements() {
@@ -983,12 +975,6 @@ impl TypeChecker {
             }
             ResolvedType::Function(_, _) if field == "__name__" => {
                 checker.retain_body_ir_callable_name_read(base, span);
-                if let Some(owner) = checker.type_info.resolved_identity(base.span).cloned() {
-                    checker.type_info.record_resolved_identity(
-                        span,
-                        Self::synthetic_member_identity(&owner, field, SemanticSourceTargetKind::Field),
-                    );
-                }
                 ResolvedType::Str
             }
             ResolvedType::Named(type_name) => {
