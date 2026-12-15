@@ -741,7 +741,7 @@ impl TypeChecker {
                 if !(value_ty.stored_callable_signature().is_some()
                     && self.check_stored_callable(default, &default_ty, &value_ty, &param.node.name))
                     && !self.types_compatible(&default_ty, &value_ty)
-                    && !self.record_validated_newtype_coercion_if_possible(&default_ty, &value_ty, default.span)
+                    && !self.record_validated_newtype_coercion_if_possible(&default_ty, &value_ty, default)
                 {
                     self.errors.push(errors::type_mismatch(
                         &self.diagnostic_type(&value_ty),

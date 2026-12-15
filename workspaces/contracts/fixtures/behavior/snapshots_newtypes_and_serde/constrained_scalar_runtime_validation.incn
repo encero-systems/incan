@@ -1,0 +1,23 @@
+# behavior: a runtime scalar is evaluated once per conversion, and the conversion reports the rejected value and bound (#1033)
+# expect-stdout:
+#   5
+# expect-stderr-once:
+#   Positive at
+#   gt=0 (value -10)
+# expect-exit: 101
+
+type Positive = int[gt=0]
+
+
+def charge(value: Positive) -> None:
+    println(value.0)
+
+
+def read_amount(amount: int) -> int:
+    return amount
+
+
+def main() -> None:
+    charge(read_amount(5))
+    charge(read_amount(-10))
+    println("unreachable")

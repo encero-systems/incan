@@ -183,7 +183,7 @@ pub fn callable_descriptions(rich: bool, result_dependencies: bool) -> (Vec<Desc
             ModelField::new(b"produc", "product", "record@37214867b828"),
         ],
     );
-    let mut descriptions = namespace_descriptions_for_signature(rich, false, false, false);
+    let mut descriptions = namespace_descriptions_for_signature(rich, false, false, false, false);
     let type_ref = descriptions.len() - 1;
     descriptions.extend([
         envelope,

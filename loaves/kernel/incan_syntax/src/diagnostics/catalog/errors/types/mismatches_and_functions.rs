@@ -4,6 +4,24 @@ use super::{CompileError, Span, derives};
 
 // -- Type mismatches ---------------------------------------------------------
 
+/// A statically known scalar fails a declared bound at the site where it would be converted.
+pub fn constrained_scalar_value(
+    name: &str,
+    value: &str,
+    primitive: &str,
+    requirement: &str,
+    remedy: &str,
+    span: Span,
+) -> (CompileError, String) {
+    let error = CompileError::type_error(format!("{value} does not fit `{name}`"), span)
+        .with_stable_code("INCAN-T0149")
+        .with_primary_label(format!("this value is {value}"))
+        .with_hint(format!(
+            "Use a value {remedy}, or use `{primitive}` if this value is intended"
+        ));
+    (error, format!("`{name}` requires a value {requirement}"))
+}
+
 /// Build the generic expected-versus-actual type mismatch diagnostic.
 pub fn type_mismatch(expected: &str, found: &str, span: Span) -> CompileError {
     let mut error = CompileError::type_error(

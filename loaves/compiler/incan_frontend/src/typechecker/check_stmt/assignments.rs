@@ -602,7 +602,7 @@ impl TypeChecker {
                 && !stored_callable
                 && local_callable.is_none()
                 && !self.types_compatible(&value_ty, &ann_ty)
-                && !self.record_validated_newtype_coercion_if_possible(&value_ty, &ann_ty, assign.value.span)
+                && !self.record_validated_newtype_coercion_if_possible(&value_ty, &ann_ty, &assign.value)
             {
                 let expected_display = self
                     .alias_surface_type_name(&ty_ann.node)
@@ -755,7 +755,7 @@ impl TypeChecker {
     /// `const_decls` is keyed by spelling for constant evaluation, so consulting it alone mistakes an inner `mut NAME`
     /// for the outer `const NAME`. Pairing it with the active symbol's declaration span preserves normal lexical
     /// shadowing while retaining the dedicated const-reassignment diagnostic for the const itself.
-    pub(super) fn active_binding_is_const(&self, name: &str) -> bool {
+    pub(in crate::typechecker) fn active_binding_is_const(&self, name: &str) -> bool {
         let Some((_, const_span)) = self.const_decls.get(name) else {
             return false;
         };

@@ -1,14 +1,49 @@
 //! Native fail-fast extraction of source-local checked newtype construction results.
 
 use incan_mir_plan_native::{PlanType, SourceSpan};
-use incan_semantics_core::body_ir::{ArgumentElement, Place as SourcePlace};
+use incan_semantics_core::body_ir::{ArgumentElement, Constant, Operand, Place as SourcePlace};
 
 use crate::builtin_calls::fixed_arguments;
 use crate::calls::instantiated_external_call;
 use crate::checked_values::scalar_place;
-use crate::frame::{Builder, place_type};
+use crate::frame::{Builder, external_call, place_type, read_place};
+use crate::list_methods::call_destination;
+use crate::list_values::value_operand;
 use crate::options::result_layout;
 use crate::sequence_builtins::argument_type;
+use crate::text_plan::owned_literal;
+
+/// Attach the native source location to the checked constraint target before entering runtime validation.
+pub fn lower_newtype_constraint_validation(
+    builder: &mut Builder,
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let [
+        ArgumentElement::One(valid),
+        ArgumentElement::One(Operand::Constant(Constant::Str(target))),
+        ArgumentElement::One(constraint),
+    ] = arguments
+    else {
+        return Err("invalid Body IR NewtypeConstraintValidate arguments".into());
+    };
+    let output = call_destination(builder, destination, PlanType::Unit, span)?;
+    let valid = value_operand(builder, valid, span)?;
+    let target = format!("{target} at {}:{}:{}", span.file, span.line, span.column);
+    let target = owned_literal(builder, &target, span);
+    let constraint = value_operand(builder, constraint, span)?;
+    external_call(
+        builder,
+        "incan_native_runtime::validate_newtype_constraint",
+        vec![PlanType::Bool, PlanType::String, PlanType::String],
+        PlanType::Unit,
+        vec![valid, read_place(target, true, span), constraint],
+        output,
+        span,
+    );
+    Ok(())
+}
 
 /// Validate the retained Result and dispatch the chosen fail-fast or sole-field extraction contract.
 pub fn lower_newtype_hook_result(
