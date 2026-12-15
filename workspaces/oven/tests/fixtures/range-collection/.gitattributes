@@ -1,0 +1,5 @@
+CURRENT -text -diff
+FORMAT -text -diff
+indexes/* -text -diff
+segments/* -text -diff
+snapshots/* -text -diff

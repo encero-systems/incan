@@ -273,7 +273,7 @@ def decimal(text: str) -> Option[int]:
     return Some(int(text))
 
 
-def page_digest(reference: str) -> str:
+pub def page_digest(reference: str) -> str:
     """The content digest a page reference names; a page file's name is its digest."""
     if ":" not in reference:
         return reference
@@ -1056,8 +1056,21 @@ pub def packed_page(root: Path, reference: str) -> Result[tuple[str, int], Index
 
 pub def encode_page(page: Page) -> Result[bytes, str]:
     """The canonical bytes of a page written into a pack."""
+    return encode_index_page(page, false)
+
+
+pub def encode_page_file(page: Page) -> Result[bytes, str]:
+    """Keep legacy branch references fixed-width when replacing a legacy page file's selected frames."""
+    return encode_index_page(page, true)
+
+
+def encode_index_page(page: Page, standalone: bool) -> Result[bytes, str]:
+    """Encode the existing standalone or packed representation for the selected backing."""
     mut buffer: list[u8] = []
-    append_bytes(buffer, page_magic())
+    magic = match standalone:
+        true => page_file_magic()
+        false => page_magic()
+    append_bytes(buffer, magic)
     append_u64(buffer, page.level, "index")?
     append_u64(buffer, len(page.entries), "index")?
     for entry in page.entries:
@@ -1080,7 +1093,11 @@ pub def encode_page(page: Page) -> Result[bytes, str]:
                     append_bytes(buffer, b"\x00")
             None =>
                 child = entry.child.encode("utf-8")
-                append_u64(buffer, len(child), "index")?
+                if standalone:
+                    if len(child) != NAME_BYTES:
+                        return Err("a legacy page's child must name a standalone page")
+                else:
+                    append_u64(buffer, len(child), "index")?
                 append_bytes(buffer, child)
     return Ok(buffer)
 

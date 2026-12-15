@@ -1,0 +1,174 @@
+"""Relocate selected frames into one unchanged-format segment per original backing."""
+
+from rust::std::collections import HashMap
+from std.primitives.views import MappedView
+from loaf.store import install_segment
+from loaf.store.bytes import append_bytes, append_u64
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, ensure_directory, failure, io_failure, publication_boundary
+from loaf.store.index import Location, view_digest
+from loaf.store.path import StorePath as Path
+from loaf.store.relocated_frames import EvacuationCursor
+from loaf.store.segment_data import SegmentData, SegmentRanges
+from loaf.store.work_budget import WorkBudget, inventory_bytes
+
+const HEADER_BYTES: int = 16
+const ROW_BYTES: int = 88
+const LOCATOR_BYTES: int = 32
+const DIGEST_OFFSET: int = 48
+const DIRECTORY_BATCH_ROWS: int = 64
+
+
+model SegmentSelection:
+    """The unique selected offsets of one backing and its replacement offsets after relocation."""
+
+    offsets: dict[int, int] = {}
+    replacement: str = ""
+
+
+pub class FrameRelocation:
+    """Collection-only selections derived from authenticated leaf pages."""
+
+    root: Path
+    work: WorkBudget
+    segments: dict[str, SegmentSelection] = {}
+
+    @staticmethod
+    pub def open(root: Path, work: WorkBudget) -> Self:
+        """Start the physical mark against one placement and its shared allowance."""
+        return FrameRelocation(root=root, work=work)
+
+    pub def mark(mut self, location: Location) -> Result[None, StoreError]:
+        """Record one distinct framed address. Managed shared payloads have no internal dead ranges."""
+        if location.is_shared():
+            return Ok(None)
+        name = location.segment
+        if name not in self.segments:
+            self.work.reserve(inventory_bytes(name), "segment selection")?
+            self.segments[name] = SegmentSelection()
+        if location.offset not in self.segments[name].offsets:
+            self.work.reserve(64, "selected segment offset")?
+            self.segments[name].offsets[location.offset] = 0
+        return Ok(None)
+
+    pub def install(mut self, staging: Path) -> Result[bool, StoreError]:
+        """Install one replacement at a time, keeping only its original segment mapped."""
+        mut changed = false
+        for name in sorted([name for name in self.segments.keys()]):
+            mut segment = match HashMap.remove(self.segments, name):
+                None => return Err(invalid_segment(name, "selection was not recorded"))
+                Some(found) => found
+            segment.replacement = self.copy(name, segment.offsets, staging)?
+            if segment.replacement != "":
+                self.segments[name] = segment
+                changed = true
+            else:
+                self.work.release(inventory_bytes(name) + 64 * len(segment.offsets))?
+        return Ok(changed)
+
+    pub def location(self, original: Location) -> Location:
+        """Keep the original authenticated key-frame digest, length and kind at its new coordinates."""
+        if original.segment in self.segments:
+            let selected: Borrowed[SegmentSelection] = self.segments[original.segment]
+            if let Some(offset) = selected.offsets.get(original.offset):
+                mut moved = original.clone()
+                moved.segment = selected.replacement
+                moved.offset = offset
+                return moved
+        return original
+
+    pub def has_replacements(self) -> bool:
+        """Report whether any segment needs a new address in its referring leaves."""
+        return len(self.segments) > 0
+
+    def copy(self, name: str, mut selected: dict[int, int], staging: Path) -> Result[str, StoreError]:
+        """Copy the original frames in directory order, keeping the index's mapping cardinality."""
+        cursor = EvacuationCursor.open(self.root, name)?
+        if len(selected) == cursor.rows():
+            return Ok("")
+        if len(selected) > cursor.rows():
+            return Err(invalid_segment(name, "more selected offsets than directory rows"))
+        buffer = min([1048576, self.work.remaining() // 8])
+        charge = buffer + DIRECTORY_BATCH_ROWS * ROW_BYTES * 3 + len(selected) * 40
+        self.work.reserve(charge, "segment relocation")?
+        parts = staging.joinpath("frame-directory")
+        ensure_directory(parts)?
+        mut data = selected_frames(cursor, name, selected, parts)?
+        data.buffer_bytes = buffer.saturating_resize[usize]()
+        installed = install_segment(self.root, staging.joinpath("delta.seg"), data)?
+        publication_boundary("segment-installed")
+        self.work.release(charge)?
+        return Ok(installed)
+
+
+def selected_frames(
+    cursor: EvacuationCursor, name: str, mut selected: dict[int, int], parts: Path,
+) -> Result[SegmentData, StoreError]:
+    """Reuse the directory's key locator, digest and kind, and stream the exact frame bytes into the replacement."""
+    mut directory: list[u8] = []
+    append_bytes(directory, b"INCSEG\x00\x03")
+    write_number(directory, len(selected), name)?
+    mut ranges: list[tuple[int, int]] = []
+    mut batch = 0
+    mut offset = HEADER_BYTES + ROW_BYTES * len(selected)
+    for position in range(cursor.rows()):
+        row = cursor.row(position)?
+        old = row_number(row, LOCATOR_BYTES, name)?
+        if old not in selected:
+            continue
+        length = row_number(row, LOCATOR_BYTES + 8, name)?
+        frame = cursor.extent(old, length)?
+        tail = required(row.slice(DIGEST_OFFSET, ROW_BYTES - DIGEST_OFFSET), name)?
+        digest = required(tail.slice(0, 32), name)?.to_bytes()
+        if view_digest(frame) != digest:
+            return Err(invalid_segment(name, "selected frame digest does not match its directory"))
+        append_bytes(directory, required(row.slice(0, LOCATOR_BYTES), name)?.to_bytes())
+        write_number(directory, offset, name)?
+        write_number(directory, length, name)?
+        append_bytes(directory, tail.to_bytes())
+        selected[old] = offset
+        ranges.append((old, length))
+        offset += length
+        if len(ranges) % DIRECTORY_BATCH_ROWS == 0:
+            write_directory_part(parts.joinpath(str(batch)), directory)?
+            directory = []
+            batch += 1
+    if len(ranges) != len(selected):
+        return Err(invalid_segment(name, "an indexed offset does not name a directory row"))
+    if len(directory) > 0:
+        write_directory_part(parts.joinpath(str(batch)), directory)?
+        batch += 1
+    return Ok(SegmentData(
+        directory=b"", frames=[], length=offset, parts=Some((parts, batch)),
+        ranges=Some(SegmentRanges(source=cursor.mapping(), coordinates=ranges)),
+    ))
+
+
+def write_directory_part(path: Path, data: bytes) -> Result[None, StoreError]:
+    """Stage a directory batch under the collector's private publication scratch."""
+    return path.store_write_bytes(data).map_err((error) => io_failure(path, error))
+
+
+def write_number(mut output: list[u8], number: int, name: str) -> Result[None, StoreError]:
+    """Write a checked directory coordinate in the existing segment encoding."""
+    return append_u64(output, number, name).map_err((error) => invalid_segment(name, error))
+
+
+def row_number(row: MappedView, offset: int, name: str) -> Result[int, StoreError]:
+    """Require a physical coordinate in the storage integer domain."""
+    if let Some(number) = row.read_u64_le(offset):
+        if let Some(value) = number.try_resize[int]():
+            return Ok(value)
+    return Err(invalid_segment(name, "invalid directory coordinate"))
+
+
+def required(view: Option[MappedView], name: str) -> Result[MappedView, StoreError]:
+    """Qualify an invalid directory slice as damage to its backing segment."""
+    match view:
+        Some(value) => return Ok(value)
+        None => return Err(invalid_segment(name, "directory row runs past its segment"))
+
+
+def invalid_segment(name: str, detail: str) -> StoreError:
+    """Fail before publishing any layout that cannot account for the original selection."""
+    return failure(StoreFailure.Integrity, name, detail)

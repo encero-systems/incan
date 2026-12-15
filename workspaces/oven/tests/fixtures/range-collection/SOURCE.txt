@@ -1,0 +1,1 @@
+Produced by the installed Incan and platform sources at d25d8b82fb24f4988342613aaa6dccc712e22e1f. The first transaction stores "asset" as "before" and "stable" as "unchanged". The second replaces "asset" with "after". The original segment remains selected by "stable". The fixture contains the original immutable records and current pointer.

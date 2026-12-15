@@ -1,4 +1,4 @@
-"""Pack compaction contracts: collection rewrites mostly-dead index packs, and a stopped compaction leaves one index."""
+"""Collection preserves indexed answers and older readers while reclaiming unselected physical ranges."""
 
 from pub::incan_platform.store.collection import collect_records as platform_collect_records
 from rust::std::env import current_exe
@@ -6,10 +6,12 @@ from rust::std::mem import drop
 from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
-from pub::incan_platform.store import HOME_VIEW, admit_manifest, begin, commit, delete, get, lease_token, put
+from pub::incan_platform.store import (
+    HOME_VIEW, Lookup, admit_manifest, begin, commit, delete, get, lease_token, locate_value, lookup, put,
+)
 from pub::incan_platform.store import snapshot as platform_snapshot
 from pub::incan_platform.store.collection import collect_layouts as platform_collect_layouts, registered_readers
-from pub::incan_platform.store.index import REFERENCE_DIGEST_PART, REFERENCE_LENGTH_PART, REFERENCE_PACK_PART, read_page
+from pub::incan_platform.store.index import Location, REFERENCE_LENGTH_PART, REFERENCE_PACK_PART, read_page
 from pub::incan_platform.store.manifest import manifest_path
 from pub::incan_platform.store.memory import root as memory_root
 from pub::incan_platform.store.path import StorePath
@@ -26,28 +28,25 @@ const EDITS: int = 24
 
 model PackReport:
     """
-    The packs in a store's index directory, their bytes, how many of those bytes are pages a view reaches, and the content
-    names of the leaves the views reach, sorted.
+    The packs in a store's index directory and the bytes reached by the current views.
     """
 
     packs: int = 0
     size: int = 0
     live: int = 0
     mostly_dead: int = 0
-    leaves: list[str] = []
 
 
 pub def test_collection_keeps_no_mostly_dead_index_pack() -> Result[None, str]:
     """
     A commit's pack holds every index page it wrote, and later commits replace most of them, so one live page used to
-    keep a whole pack. Collection rewrites the live pages of each pack that is less than half live in bounded batches.
-    The entire live index exceeds the working allowance. The collector keeps every key readable, and a leaf keeps its
-    content name because its bytes are unchanged.
+    keep a whole pack. Collection reclaims every dead page and keeps every key at its original frame digest.
     """
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
     expected = aged_store(root)?
     before = pack_report(root)?
+    original = frame_locations(root, expected)?
     assert before.mostly_dead > 1, "the aged store has no mostly-dead packs"
     allowance = 524288
     assert before.live * 16 > allowance, "the live pages must exceed the allowance in aggregate"
@@ -56,13 +55,54 @@ pub def test_collection_keeps_no_mostly_dead_index_pack() -> Result[None, str]:
     println(f"pack collection mark peak {reclaimed.mark_peak_bytes} bytes of {allowance}")
     after = pack_report(root)?
     assert after.mostly_dead == 0, f"collection kept {after.mostly_dead} mostly-dead packs of {after.packs}"
-    assert after.size <= 2 * after.live, f"collection kept {after.size} pack bytes for {after.live} live page bytes"
-    assert after.leaves == before.leaves, "a leaf compaction moved changed its content name"
+    assert after.size == after.live, f"collection kept {after.size} pack bytes for {after.live} live page bytes"
+    relocated = frame_locations(root, expected)?
+    mut moved = 0
+    for key in expected.keys():
+        old = original[key]
+        current = relocated[key]
+        assert current.digest == old.digest and current.length == old.length
+        if current.segment != old.segment:
+            moved += 1
+            assert not root.joinpath("segments").joinpath(f"{old.segment}.seg").exists()
+    assert moved == KEYS - EDITS * 33
     verify_contents(root, expected)?
     verify_retained_selection(scratch.path().joinpath("retained-store"))?
+    verify_base_store(scratch.path().joinpath("base-store"))?
     println(
         f"pack compaction: {before.packs} packs, {before.size} bytes, {before.live} live; kept {after.packs} packs, {after.size} bytes, {after.live} live",
     )
+    return Ok(None)
+
+
+def frame_locations(root: Path, keys: Dict[str, str]) -> Result[dict[str, Location], str]:
+    """Capture each selected key's physical range and revision from the current index."""
+    view = store_result(snapshot(root))?
+    mut locations: dict[str, Location] = {}
+    for key in keys.keys():
+        match store_result(locate_value(view, key))?:
+            Some(found) => locations[key] = found
+            None => return Err(f"missing location for {key}")
+    return Ok(locations)
+
+
+def verify_base_store(root: Path) -> Result[None, str]:
+    """Collect immutable records written by the preceding installed compiler."""
+    fixture = Path("tests/fixtures/range-collection")
+    _ = io_result(fixture.copy(root, true, false))?
+    expected = {"asset": "after", "stable": "unchanged"}
+    verify_contents(root, expected)?
+    before = frame_locations(root, expected)?
+    original = "5e0842710e3b576ab9d613361a941727611e4429cc47dd01ce7345e6ae500e3e"
+    assert before["stable"].segment == original
+    store_result(collect_layouts(root))?
+    verify_contents(root, expected)?
+    after = frame_locations(root, expected)?
+    assert after["stable"].digest == before["stable"].digest
+    assert after["stable"].segment != original
+    assert after["asset"].segment == before["asset"].segment
+    assert not root.joinpath("segments").joinpath(f"{original}.seg").exists()
+    assert io_result(root.joinpath("FORMAT").read_text("utf-8", "strict"))? == "incan.segment-store/4\n"
     return Ok(None)
 
 
@@ -75,7 +115,14 @@ pub def test_collection_streams_ended_leases_and_preserves_a_live_reader() -> Re
     scratch = scratch_directory()?
     root = store_path(scratch.path().joinpath("bakery"))
     empty = store_result(platform_snapshot(root))?
-    held = store_result(commit(put(begin(empty), "asset", b"before")))?
+    initial = store_result(commit(put(begin(empty), "tombstone", b"retired")))?
+    first = put(put(begin(initial), "asset", b"before"), "stable", b"stable")
+    held = store_result(commit(delete(first, "tombstone")))?
+    drop(initial)
+    original = match store_result(locate_value(held, "stable"))?:
+        Some(found) => found
+        None => return Err("the older reader has no stable frame")
+    segment = root.joinpath("segments").joinpath(f"{original.segment}.seg")
     directory = root.joinpath("leases")
     registered = lock_entry(directory.joinpath(lease_token(held)))
     assert registered.is_file(), "the running reader has no registered name"
@@ -92,8 +139,21 @@ pub def test_collection_streams_ended_leases_and_preserves_a_live_reader() -> Re
     remaining = store_io_result(directory.store_children())?
     assert len(remaining) == 1 and remaining[0].value == registered.value
     assert store_result(get(held, "asset"))? == Some(b"before")
+    assert store_result(get(held, "stable"))? == Some(b"stable")
+    assert segment.is_file(), "the older reader lost its original segment"
+    latest = store_result(platform_snapshot(root))?
+    replacement = match store_result(locate_value(latest, "stable"))?:
+        Some(found) => found
+        None => return Err("collection lost the stable frame")
+    assert replacement.segment != original.segment
+    assert replacement.digest == original.digest
+    match store_result(lookup(latest, "tombstone"))?:
+        Lookup.Deleted => pass
+        _ => return Err("collection lost a selected tombstone")
     drop(held)
     assert not registered.exists(), "an ended reader left its registration behind"
+    store_result(platform_collect_layouts(root))?
+    assert not segment.exists(), "the ended reader still retains the original segment"
     return Ok(None)
 
 
@@ -165,7 +225,7 @@ def publish_retaining_selection(root: StorePath) -> Result[str, str]:
 
 pub def test_a_pack_compaction_stopped_at_any_boundary_leaves_one_complete_index() -> Result[None, str]:
     """
-    Collection publishes the compacted index through the store's one switch. A process stopped at any of the 18
+    Collection publishes the compacted index through the store's one switch. A process stopped at any publication
     publication boundaries leaves either the old generation, whose packs are all present, or the compacted one: every
     key reads as before, and the next collection completes the compaction.
     """
@@ -178,6 +238,9 @@ pub def test_a_pack_compaction_stopped_at_any_boundary_leaves_one_complete_index
         "delta-replaced",
         "segment-installed",
         "pages-staged",
+        "object-written",
+        "object-synced",
+        "object-replaced",
         "pages-installed",
         "manifest-written",
         "manifest-synced",
@@ -190,6 +253,8 @@ pub def test_a_pack_compaction_stopped_at_any_boundary_leaves_one_complete_index
         "current-replaced",
         "current-durable",
         "root-synced",
+        "retention-durable",
+        "layouts-unlinked",
     ]
     scratch = scratch_directory()?
     mut stopped: list[str] = []
@@ -210,11 +275,10 @@ pub def test_a_pack_compaction_stopped_at_any_boundary_leaves_one_complete_index
         assert reopened == old or reopened == old + 1, f"boundary {boundary} left generation {reopened} after {old}"
         verify_contents(root, expected)?
         store_result(collect_layouts(root))?
-        assert pack_report(root)?.mostly_dead == 0, f"after boundary {boundary} collection kept a mostly-dead pack"
+        report = pack_report(root)?
+        assert report.size == report.live, f"after boundary {boundary} collection kept dead pages"
         verify_contents(root, expected)?
-    # A compaction writes no record frames and takes no execution pin, so it passes every other boundary.
-    elsewhere = ["delta-written", "delta-synced", "delta-replaced", "segment-installed", "pin-acquired"]
-    on_path = [name for name in boundaries if name not in elsewhere]
+    on_path = [name for name in boundaries if name != "pin-acquired"]
     assert stopped == on_path, f"collection stopped at {stopped}"
     println(f"pack compaction process-exit matrix: {len(boundaries)} boundaries, {len(stopped)} on its path, 0 partial indexes")
     return Ok(None)
@@ -278,7 +342,6 @@ def pack_report(root: Path) -> Result[PackReport, str]:
     """Every pack in the index directory, with the bytes of the pages the current views reach in each."""
     latest = store_result(snapshot(root))?
     mut live: Dict[str, int] = {}
-    mut leaves: list[str] = []
     mut seen: set[str] = set()
     mut pending: list[str] = [entry.root for entry in latest.views.as_ref()]
     mut position = 0
@@ -293,12 +356,10 @@ def pack_report(root: Path) -> Result[PackReport, str]:
             live.get(parts[REFERENCE_PACK_PART]).unwrap_or(0) + int(parts[REFERENCE_LENGTH_PART])
         )
         page = read_page(store_path(root), reference).map_err((error) => error.detail)?
-        if page.level == 0:
-            leaves.append(parts[REFERENCE_DIGEST_PART])
         if page.level > 0:
             for entry in page.entries:
                 pending.append(entry.child)
-    mut report = PackReport(leaves=sorted(leaves))
+    mut report = PackReport()
     for path in io_result(root.joinpath("indexes").iterdir())?:
         name = path.name()
         if not name.endswith(".pack"):
