@@ -288,6 +288,7 @@ impl<'a> UnitIntake<'a> {
         })?;
         let mut publication = None;
         let mut incan_graph = None;
+        let mut body_count = None;
         let archive_receipt = compiler.compile(declarations, |headers| {
             let mut checked = self
                 .check(resident, Some(sources), Some(headers), Some(native_name))
@@ -300,6 +301,7 @@ impl<'a> UnitIntake<'a> {
                 .checked_warnings(|| checked.prepare_checked_native(arguments))
                 .map_err(|error| error.to_string())?;
             publication = prepared.publication;
+            body_count = prepared.count_report.map(|report| (report, prepared.body_evaluations));
             let archive = if analysis_only {
                 None
             } else {
@@ -334,6 +336,12 @@ impl<'a> UnitIntake<'a> {
         }
         if let Some(receipt) = archive_receipt {
             receipt.write(output)?;
+        }
+        if !analysis_only
+            && let Some((report, body_evaluations)) = body_count
+            && let Err(reason) = crate::checked_body_counts::publish_provider(&report, &arguments[0], body_evaluations)
+        {
+            tracing::warn!(target: "incan::invocation", %reason, "provider body tally unavailable");
         }
         if !analysis_only && let Some(products) = publication {
             let directory = output.parent().ok_or("mixed library output has no directory")?;

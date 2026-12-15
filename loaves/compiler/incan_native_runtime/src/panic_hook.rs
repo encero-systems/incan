@@ -13,13 +13,21 @@ pub(crate) fn initialize_panic_hook() {
 /// Report the payload and an available authored Incan call site in one stderr lock.
 fn report_panic(info: &PanicHookInfo<'_>) {
     let message = info.payload_as_str().unwrap_or("generated program panicked");
-    let location = info.location().filter(|location| location.file().ends_with(".incn"));
+    let location = info.location().and_then(|location| {
+        // rustc wraps the synthetic filename in a joined crate so it stays out of Rust dependency discovery.
+        let name = location.file();
+        let source = name
+            .strip_prefix('<')
+            .and_then(|path| path.strip_suffix('>'))
+            .unwrap_or(name);
+        source.ends_with(".incn").then_some((location, source))
+    });
     let mut stderr = std::io::stderr().lock();
     let result = match location {
-        Some(location) => {
-            let (line, column) =
-                authored_position(location).unwrap_or((i64::from(location.line()), i64::from(location.column())));
-            writeln!(stderr, "{message}\n  --> {}:{line}:{column}", location.file())
+        Some((location, source)) => {
+            let (line, column) = authored_position(location, source)
+                .unwrap_or((i64::from(location.line()), i64::from(location.column())));
+            writeln!(stderr, "{message}\n  --> {source}:{line}:{column}")
         }
         None => writeln!(stderr, "{message}"),
     };
@@ -29,7 +37,7 @@ fn report_panic(info: &PanicHookInfo<'_>) {
 }
 
 /// Open the executable's source map only for a panic that reports an Incan source location.
-fn authored_position(location: &panic::Location<'_>) -> Option<(i64, i64)> {
+fn authored_position(location: &panic::Location<'_>, source: &str) -> Option<(i64, i64)> {
     let rows = executable_positions::read()?;
     let native = (i64::from(location.line()), i64::from(location.column()));
     let mut nearest = None;
@@ -37,7 +45,7 @@ fn authored_position(location: &panic::Location<'_>) -> Option<(i64, i64)> {
         let Some((file, values)) = row.split_once('\t') else {
             continue;
         };
-        if file != location.file() {
+        if file != source {
             continue;
         }
         let mut values = values.split('\t').map(str::parse::<i64>);

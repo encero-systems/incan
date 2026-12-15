@@ -424,7 +424,8 @@ pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal
         }
     };
     match body {
-        Ok(body) => {
+        Ok(mut body) => {
+            body.span = crate::spans::debug_root_span(body.span, tcx.def_span(def));
             let mir = tcx.alloc_steal_mir(body);
             drop(lease);
             mir

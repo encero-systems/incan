@@ -73,6 +73,7 @@ pub(crate) struct MixedArchive {
 /// The immutable rustc invocation surviving the handoff from source intake to the body continuation.
 pub(crate) struct MixedCompiler {
     args: Vec<String>,
+    name: String,
     scope: SourceScope,
     features: Vec<String>,
     search: Vec<rustc_session::search_paths::SearchPath>,
@@ -107,6 +108,7 @@ impl MixedCompiler {
         super::append_native_linkage(&mut args, &[], inputs.identity, None, inputs.access.links_sysroot())?;
         Ok(Self {
             args,
+            name: inputs.source.name,
             scope,
             kind: inputs.kind,
             features: super::declared_features(inputs.access)?,
@@ -186,6 +188,9 @@ impl MixedCompiler {
             return Err(DriverError::Invocation(error));
         }
         result.map_err(|_| DriverError::Compilation)?;
+        if !callback.analysis_only && !callback.archive_reused {
+            super::record_native_codegen(&self.name, callback.kind);
+        }
         if let Some(observation) = callback.observation {
             observation
                 .publish()
@@ -293,11 +298,6 @@ where
         if self.analysis_only || self.archive_reused {
             rustc_driver::Compilation::Stop
         } else {
-            let _native_codegen = tracing::trace_span!(
-                target: "incan::invocation", "incan_rustc_driver::mixed_native_compile",
-                crate_name = %tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE)
-            )
-            .entered();
             self.native.after_analysis(compiler, tcx)
         }
     }
