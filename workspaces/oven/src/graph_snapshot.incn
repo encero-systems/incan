@@ -4,6 +4,7 @@ from files import json_text
 from std.fs import Path
 from std.json import JsonValue
 from graph_cache import GraphUnit, save_observations, tree_inputs, hold_graph_views
+from graph_store import ROWS_ENTRY, artifact_digest
 from observation import Ledger, load_ledger
 from unit_freshness import fingerprint
 
@@ -64,7 +65,10 @@ def snapshot_parts(units: list[GraphUnit], root: str) -> Result[list[str], str]:
     mut parts: list[str] = []
     mut sources: list[str] = []
     for unit in units:
-        coordinates = [unit.root.0, unit.package, unit.version, ledger.digest(unit.stamp_file())?]
+        digest = match unit.path.name() == ROWS_ENTRY:
+            true => artifact_digest(unit.path)?
+            false => ledger.digest(unit.stamp_file())?
+        coordinates = [unit.root.0, unit.package, unit.version, digest]
         parts.append(json_text(JsonValue.array([JsonValue.string(item) for item in coordinates]))?)
         if unit.source_root != "" and unit.source_root not in sources:
             sources.append(unit.source_root)

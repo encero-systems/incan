@@ -13,7 +13,10 @@ from pub::incan_platform.trace import Operation
 from files import json_text, make_directory, parse_json, read, read_bytes, remove
 from graph_cache import content_facts, interface_inputs, is_unchecked, publish_unchecked
 from graph_bindings import read_graph_bindings
-from graph_exports import claim_export, exported, pending_export, publish_export as admit_export
+from graph_exports import (
+    claim_export, exported, pending_export, portable_projection, publish_checked_rows, publish_export as admit_export,
+)
+from graph_store import ROWS_ENTRY, claim_owner
 from publication import publish, publish_binary
 from rust_metadata_admission import RustMetadataInputs, write_metadata_unit
 from rust_library_items import append_linked_record_sets
@@ -46,7 +49,7 @@ from loaf_local_graph import LocalFacet
 from pub::incan_platform.error_text import io_result
 
 # The version of the key an export is cached under; changing it discards every cached export.
-const EXPORT_DOMAIN: str = "incan.codegraph.incan/6"
+const EXPORT_DOMAIN: str = "incan.codegraph.incan/7"
 
 
 pub def inspect_incan(
@@ -153,7 +156,8 @@ pub def inspect_prepared(
     mut cache_root = project.clone()
     if let Some(selected) = owner:
         cache_root = selected
-    digest, source_portable = export_digest(ready, project, toolchain, metadata_only)?
+    stored = owner is None
+    digest, source_portable = export_digest(ready, project, toolchain, metadata_only, stored)?
     portable = source_portable and portable_description(ready, project)
     if portable:
         if let Some(entry) = exported(digest)?:
@@ -188,10 +192,23 @@ pub def inspect_prepared(
         publish_export(pending_entry, interface, ready.package, output, pending, ready.kind == "library")?
     if is_unchecked(pending_entry) or not portable:
         return Ok(pending_entry)
-    current, still_portable = export_digest(ready, project, toolchain, metadata_only)?
+    if stored:
+        owner_key = fingerprint([ready.source, ready.profile, str(metadata_only), str(sorted(ready.active_features))])?
+        held_owner = claim_owner(owner_key)?
+        verify_export_inputs(ready, project, toolchain, metadata_only, stored, digest)?
+        return publish_checked_rows(digest, pending_entry, owner_key, toolchain)
+    verify_export_inputs(ready, project, toolchain, metadata_only, stored, digest)?
+    return admit_export(digest, pending_entry)
+
+
+def verify_export_inputs(
+    ready: UnitDescription, project: Path, toolchain: Toolchain, metadata_only: bool, stored: bool, digest: str,
+) -> Result[None, str]:
+    """Revalidate the selected source and providers at their publication boundary."""
+    current, still_portable = export_digest(ready, project, toolchain, metadata_only, stored)?
     if current != digest or not still_portable:
         return Err("Incan graph inputs changed during export")
-    return admit_export(digest, pending_entry)
+    return Ok(None)
 
 
 def export_metadata(
@@ -245,6 +262,7 @@ pub def publish_prepared_graph(
     if unit_key(ready, toolchain)?.replayed() != key.replayed():
         return Err(f"{package}: inputs changed while exporting its graph; retry the build")
     drop(ready)
+    portable = portable_projection(cached, toolchain)?
     held = write_project_view_lock(directory)?
     marker = read_view(directory)?
     release = directory.joinpath(".oven-inputs.sha256")
@@ -261,7 +279,7 @@ pub def publish_prepared_graph(
     # The graph names source positions and text, so it is current only for the exact authored bytes.
     exported = replay_key(key)
     if staleness([graph], stamp, exported)? != "":
-        publish_binary(graph, read_bytes(cached)?)?
+        publish_binary(graph, read_bytes(portable)?)?
         settle_watched_publication(graph)?
         record(stamp, exported, [graph])?
         # The proof and payload receipt also changed directory membership.
@@ -331,6 +349,7 @@ def export_digest(
     project: Path,
     toolchain: Toolchain,
     metadata_only: bool = false,
+    stored: bool = false,
 ) -> Result[tuple[str, bool], str]:
     """
     Identify checked facts by compiler, effective unit facts, selected relative entry, source contents and interfaces.
@@ -339,6 +358,8 @@ def export_digest(
     appear here. They never identify a graph, and physical publication observations never enter this key.
     """
     mut head = [EXPORT_DOMAIN, compiler_fingerprint(toolchain)?, description_digest(ready)?]
+    if stored:
+        head.append("committed-rows")
     if metadata_only:
         head.append("checked-metadata")
         if len(ready.unadmitted_rust) > 0:
@@ -433,4 +454,6 @@ def publish_export(
 
 pub def interface_directory(entry: Path) -> Path:
     """Keep checking-only manifests separate from ordinary compiled Loaf artifact directories."""
+    if entry.name() == ROWS_ENTRY:
+        return entry.parent().joinpath("unit.incngraph.interface")
     return Path(f"{entry.0}.interface")

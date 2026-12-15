@@ -9,16 +9,19 @@ from std.fs import Path
 from std.primitives.locking import LockGuard
 from bakery import bakery, claim, find, payload_current, seal, staging
 from bakery_records import Fact
-from files import make_directory
+from files import make_directory, remove, write
 from graph_bindings import BOUND, graph_directory
-from observation import observe
-from publication import publish
+from graph_store import ROWS_ENTRY, artifact_digest, project_artifact, publish_rows, retained_rows
+from observation import file_digest, observe, settle_watched_publication
+from publication import publish, publish_binary
 from unit_publication import record_verified_payload
 from store_path_conversion import payload_path
+from toolchain import Toolchain
 from unit_freshness import fingerprint
 
 # The name of a unit's graph inside its export.
 const ENTRY: str = "unit.incngraph"
+const ROWS_STAMP: str = "unit.incnrows.sha256"
 
 
 pub def exported(identity: str) -> Result[Option[Path], str]:
@@ -26,10 +29,20 @@ pub def exported(identity: str) -> Result[Option[Path], str]:
     store = bakery()?
     directory = graph_directory(store).joinpath(identity)
     if directory.joinpath(BOUND).is_file():
-        return Ok(Some(directory.joinpath(ENTRY)))
+        return export_entry(directory)
     match find(store, identity)?:
         None => return Ok(None)
-        Some(fact) => return Ok(Some(bound(store, fact)?.joinpath(ENTRY)))
+        Some(fact) => return export_entry(bound(store, fact)?)
+
+
+def export_entry(directory: Path) -> Result[Option[Path], str]:
+    """An export binding contains the committed row location or a portable artifact supplied by its producer."""
+    if directory.joinpath(ROWS_STAMP).is_file():
+        rows = directory.joinpath(ROWS_ENTRY)
+        if rows.is_file() and retained_rows(rows)? is not None:
+            return Ok(Some(rows))
+        return Ok(None)
+    return Ok(Some(directory.joinpath(ENTRY)))
 
 
 pub def claim_export(identity: str) -> Result[LockGuard, str]:
@@ -54,12 +67,50 @@ pub def pending_export(identity: str, provenance: Path, claimed: str = "") -> Re
 
 pub def publish_export(identity: str, pending: Path, name: str = "") -> Result[Path, str]:
     """Admit a complete checked graph and its interface, and return the graph where the bakery binds it."""
+    return Ok(seal_export(identity, pending.parent(), name)?.joinpath(ENTRY))
+
+
+def seal_export(identity: str, pending: Path, name: str) -> Result[Path, str]:
+    """Seal the portable members before exposing their binding directory."""
     store = bakery()?
     mut binding = name.clone()
     if binding == "":
         binding = f"graph\t{identity}"
-    fact = seal(store, identity, pending.parent(), "graph", binding, [], "checked graph export")?
-    return Ok(bound(store, fact)?.joinpath(ENTRY))
+    fact = seal(store, identity, pending, "graph", binding, [], "checked graph export")?
+    return bound(store, fact)
+
+
+pub def publish_checked_rows(
+    identity: str, pending: Path, owner: str, toolchain: Toolchain, name: str = "",
+) -> Result[Path, str]:
+    """Retain the owner's committed row reference and interface after consuming the compiler's staged graph."""
+    original = file_digest(pending)?
+    location = publish_rows(pending, owner, original, toolchain)?
+    remove(pending)?
+    directory = pending.parent()
+    write(directory.joinpath(ROWS_STAMP), original)?
+    entry = seal_export(identity, directory, name)?.joinpath(ROWS_ENTRY)
+    publish(entry, location)?
+    return Ok(entry)
+
+
+pub def portable_projection(entry: Path, toolchain: Toolchain) -> Result[Path, str]:
+    """Seal the portable graph needed by a dependency reference or an explicit library publication."""
+    if entry.name() != ROWS_ENTRY:
+        return Ok(entry)
+    store = bakery()?
+    digest = artifact_digest(entry)?
+    identity = fingerprint(["incan.codegraph.portable-projection/1", digest])?
+    if let Some(fact) = find(store, identity)?:
+        return Ok(bound(store, fact)?.joinpath(ENTRY))
+    held = claim(store, identity)?
+    if let Some(fact) = find(store, identity)?:
+        return Ok(bound(store, fact)?.joinpath(ENTRY))
+    pending = pending_export(identity, entry)?
+    publish_binary(pending, project_artifact(entry, toolchain)?)?
+    projected = publish_export(identity, pending)?
+    settle_watched_publication(projected)?
+    return Ok(projected)
 
 
 def bound(store: Path, fact: Fact) -> Result[Path, str]:
