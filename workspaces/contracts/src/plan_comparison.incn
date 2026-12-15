@@ -5,44 +5,128 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue, parse
 from families import command, read_program
-from files import io_result, string_of
-from fixture import Fixture, materialize_copy
+from files import io_result, read_bytes, string_of, write_bytes
+from fixture import Fixture, fresh_run, materialize_copy
+from graph_native_commands import native_graph_commands
+from header import Header
 from run import invoke, surface
 
 
-pub def compare_plans(producer: str, scratch: Path, fixture: Fixture) -> Result[list[str], str]:
+pub model PlanLocks:
+    """The root lock bytes a project's command saw before it ran, recorded only for Plan comparisons."""
+
+    pub enabled: bool = false
+    files: dict[int, Result[Option[bytes], str]] = {}
+
+    pub def observe(mut self, index: int, arguments: list[str], project: Path) -> None:
+        """Keep lock evidence separate from the verdict even when it cannot be read."""
+        if not self.enabled or not plan_command(arguments):
+            return
+        lock = project.joinpath("oven.lock")
+        if lock.is_file():
+            self.files[index] = read_bytes(lock).map((content) => Some(content))
+        else:
+            self.files[index] = Ok(None)
+
+    pub def apply(self, index: int, project: Path) -> Result[None, str]:
+        """Restore the observation in an isolated operand project before selecting its inputs."""
+        if index not in self.files:
+            return Ok(None)
+        lock = project.joinpath("oven.lock")
+        match self.files[index]?:
+            Some(content) => return write_bytes(lock, content)
+            None =>
+                if lock.is_file():
+                    return io_result(lock.unlink())
+        return Ok(None)
+
+
+def plan_command(arguments: list[str]) -> bool:
+    """The CLI commands that can ask Incan to build a native Plan."""
+    return len(arguments) > 0 and arguments[0] in ["run", "build", "test"]
+
+
+pub def compare_plans(producer: str, scratch: Path, fixture: Fixture, locks: PlanLocks) -> Result[list[str], str]:
     """Build the case's executable commands through both routes and leave both reports in scratch."""
-    if fixture.family in ["format", "graph"]:
+    if fixture.family == "format":
         return Ok(["not comparable\tcommand produces no native plan"])
     program = read_program(fixture)?
-    mut commands = [command(fixture, program.header)]
-    if program.header.declares("cli-commands"):
-        commands = [[part for part in line.split(" ") if part != ""] for line in program.header.items("cli-commands")]
-        commands.extend(
-            [[part for part in line.split(" ") if part != ""] for line in program.header.items("cli-concurrent")],
-        )
-    directory = fixture.case_path(scratch)
+    commands = plan_commands(fixture, program.header)
+    directory = fixture.case_path(scratch.joinpath("plan-comparison").joinpath(fresh_run(scratch)))
     mut rows: list[str] = []
     for index in range(len(commands)):
-        _name, arguments = surface(commands[index])
-        if len(arguments) == 0 or arguments[0] not in ["run", "build", "test"]:
+        name, arguments = surface(commands[index])
+        if not plan_command(arguments):
             continue
         attempt = directory.joinpath(str(index))
-        project = materialize_copy(fixture, attempt.joinpath("project"))?
-        output = io_result(attempt.absolute())?.joinpath("operands")
-        outcome = invoke(producer, [output.0] + arguments, project, program.header.items("environment"))?
-        if outcome.code != Some(0):
-            return Err(f"plan producer {outcome.exit_text()}: {outcome.stdout}\n{outcome.stderr}")
-        rows.append(compare_operand_row(parse(outcome.stdout.strip()).map_err((error) => error.message())?)?)
+        command_label = f"command {index + 1}"
+        match compare_command(
+            producer, fixture, attempt, arguments, program.header.items("environment"), name.unwrap_or("incan"),
+            locks, index,
+        ):
+            Ok(found) =>
+                for row in found:
+                    rows.append(f"{row}\t{command_label}")
+            Err(reason) => rows.append(f"refused\t{single_line(reason)}\t{command_label}")
     if len(rows) == 0:
         rows.append("not comparable\tcommand produces no native plan")
     return Ok(rows)
 
 
+def plan_commands(fixture: Fixture, header: Header) -> list[list[str]]:
+    """Use the native commands performed by project and graph protocols, or the family's default."""
+    if fixture.family == "graph":
+        return native_graph_commands(fixture.case_name(), fixture.entry)
+    if header.declares("cli-commands"):
+        lines = header.items("cli-commands") + header.items("cli-concurrent")
+        return [[part for part in line.split(" ") if part != ""] for line in lines]
+    return [command(fixture, header)]
+
+
+def compare_command(
+    producer: str, fixture: Fixture, attempt: Path, arguments: list[str], environment: list[str], name: str,
+    locks: PlanLocks, index: int,
+) -> Result[list[str], str]:
+    """Prepare a fresh copy for one command, then compare its requested operands."""
+    project = materialize_copy(fixture, attempt.joinpath("project"))?
+    locks.apply(index, project)?
+    output = io_result(attempt.absolute())?.joinpath("operands")
+    outcome = invoke(producer, [output.0] + arguments, project, environment, Some(name))?
+    if outcome.code != Some(0):
+        evidence = single_line(outcome.stdout + "\n" + outcome.stderr)
+        return Err(f"plan producer {outcome.exit_text()}: {evidence}")
+    document = parse(outcome.stdout.strip()).map_err((error) => error.message())?
+    match document.as_array():
+        None => return Err("plan producer did not report a list of selected unit outcomes")
+        Some(selected) =>
+            if len(selected) == 0:
+                return Err("plan producer reported no outcome")
+            mut rows: list[str] = []
+            for item in selected:
+                row = match compare_operand_row(item):
+                    Ok(value) => value
+                    Err(reason) => "refused\t" + single_line(reason)
+                unit = match item.get("unit"):
+                    Some(value) => "\tunit " + string_of(value)?
+                    None => ""
+                note = match item.get("note"):
+                    Some(value) => "\t" + single_line(string_of(value)?)
+                    None => ""
+                rows.append(row + unit + note)
+            return Ok(rows)
+
+
+def single_line(reason: str) -> str:
+    """Keep a producer's diagnostic in its TSV row without creating extra report lines or fields."""
+    return " ".join([line.strip() for line in reason.replace("\t", " ").split("\n") if line.strip() != ""])
+
+
 def compare_operand_row(row: JsonValue) -> Result[str, str]:
     """Read both complete records and report exact lengths, digests and the first differing offset."""
+    if let Some(reason) = row.get("refused"):
+        return Ok("refused\t" + single_line(string_of(reason)?))
     if let Some(reason) = row.get("reason"):
-        return Ok("not comparable\t" + string_of(reason)?)
+        return Ok("not comparable\t" + single_line(string_of(reason)?))
     whole = io_result(Path(operand_path(row, "whole")?).read_bytes())?
     keyed = io_result(Path(operand_path(row, "keyed")?).read_bytes())?
     if whole == keyed:

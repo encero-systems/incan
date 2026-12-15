@@ -1,0 +1,170 @@
+"""Produce two isolated native interfaces and preserve the compiler evidence for each route."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.primitives.text import copy_frozen_bytes
+from c_interop import archive_arguments
+from codegen import compiled_arguments
+from compiler_body_values import SelectedBodyPage
+from core_process import capture_command
+from driver_command import driver_command
+from compiler_rust_records import supports_rust_records
+from files import read, read_bytes
+from native_references import anchor_arguments
+from rust_target import decoded
+from unit_transport import captured_source_arguments
+from pub::incan_mir_plan import INTERFACE_REPORT, decode_lowering_refusal, decode_native_interface
+from pub::incan_platform.error_text import io_result
+from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_FORMAT, EXECUTABLE_GRAPH_INPUT
+from toolchain import Toolchain
+from unit import UnitDescription, dependency_source_roots
+from unit_compiler import crate_name, described_by, graph_body_output_path, write_selected_records, write_unit
+from unit_freshness import Key, unit_key
+
+# The driver's --certify receipt for a request rejected by the source checker or lowering.
+const REFUSAL_RECEIPT: str = "incan.compiler-refusal/1\n"
+
+
+model Operand:
+    """The compiler's interface path, typed publication refusal, or certified diagnostic before publication."""
+
+    path: Option[Path] = None
+    codec: str = ""
+    diagnostic: str = ""
+    code: i32 = 0
+
+
+pub def paired_operands(unit: UnitDescription, toolchain: Toolchain, directory: Path) -> Result[JsonValue, str]:
+    """Compare only complete reports and distinguish a source refusal from a compiler or protocol failure."""
+    key = unit_key(unit, toolchain)?
+    name = crate_name(unit)
+    descriptor = write_unit(
+        unit, name, Some(directory), described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
+    )?
+    whole = produce_operand(unit, toolchain, key, name, descriptor, directory.joinpath("whole"), false)?
+    if not supports_rust_records(toolchain):
+        return Err("the installed compiler does not support graph Rust records")
+    if unit.checked_context is None:
+        if whole.diagnostic != "":
+            return Ok(excluded(f"compiler refused before publishing a native Plan: {whole.diagnostic}"))
+        if let Some(reason) = withheld_context(unit):
+            return Ok(excluded(reason))
+        return Err("cannot select keyed records without the compiler's complete checked-source context")
+    keyed = produce_operand(unit, toolchain, key, name, descriptor, directory.joinpath("keyed"), true)?
+    if let Some(whole_path) = whole.path:
+        if let Some(keyed_path) = keyed.path:
+            mut fields = {"whole": JsonValue.string(whole_path.0), "keyed": JsonValue.string(keyed_path.0)}
+            if whole.code != 0 or keyed.code != 0:
+                fields["note"] = JsonValue.string(
+                    f"compiler exit after Plan publication: whole {whole.code}, keyed {keyed.code}",
+                )
+            return Ok(JsonValue.object(fields))
+    if whole.diagnostic != "" and whole.diagnostic == keyed.diagnostic:
+        return Ok(excluded(f"both compiler routes refused before publishing a native Plan: {whole.diagnostic}"))
+    if whole.codec != "" and whole.codec == keyed.codec:
+        owner = "native_interface.rs::publish_interface_record"
+        return Ok(excluded(f"native-interface codec refused both routes ({owner}): {whole.codec}"))
+    return Err(f"native-interface availability differs (whole: {evidence(whole)}; keyed: {evidence(keyed)})")
+
+
+def withheld_context(unit: UnitDescription) -> Option[str]:
+    """The source forms whose producer deliberately withholds keyed callable context."""
+    owner = "callable_products.incn::retain_callable_products"
+    if unit.vocab is not None or unit.vocabulary or unit.vocab_desugarer:
+        return Some(f"executable vocabulary has no admitted keyed item producer ({owner})")
+    if len(unit.c_headers) > 0 or len(unit.cloves) > 0:
+        return Some(f"C headers or Cloves have no admitted keyed item producer ({owner})")
+    return None
+
+
+def excluded(reason: str) -> JsonValue:
+    """A selected compilation had no pair of representable interfaces."""
+    return JsonValue.object({"reason": JsonValue.string(reason)})
+
+
+def evidence(operand: Operand) -> str:
+    """State the evidence for one route when its other operand had a different outcome."""
+    if operand.path is not None:
+        return "published a native interface"
+    if operand.codec != "":
+        return f"native-interface codec refused: {operand.codec}"
+    return operand.diagnostic
+
+
+def produce_operand(
+    unit: UnitDescription, toolchain: Toolchain, key: Key, name: str, descriptor: Path, directory: Path, keyed: bool,
+) -> Result[Operand, str]:
+    """Issue a fresh request with its own outputs and read the Plan publication before interpreting compiler status."""
+    report = directory.joinpath("report")
+    io_result(report.mkdir(true, false))?
+    receipt = directory.joinpath("certificate")
+    arguments = compiler_arguments(unit, toolchain, key, name, descriptor, directory, report, receipt, keyed)?
+    mut command = driver_command(toolchain)?
+    for argument in arguments:
+        command.arg(argument)
+    status, _, error = capture_command(command, toolchain.driver)?
+    problem = decoded(error).strip()
+    code = match status.code():
+        Some(value) => value
+        None => return Err(f"{directory.name()} Plan compiler terminated before completing its request: {problem}")
+    interface = report.joinpath(str(INTERFACE_REPORT))
+    if interface.is_file():
+        _ = decode_native_interface(read_bytes(interface)?)?
+        return Ok(Operand(path=Some(interface), code=code))
+    if let Some(codec) = interface_refusal(report)?:
+        return Ok(Operand(codec=codec, code=code))
+    if code == 1 and problem != "" and receipt.is_file() and read(receipt)? == REFUSAL_RECEIPT:
+        return Ok(Operand(diagnostic=problem, code=code))
+    return Err(f"{directory.name()} Plan compiler omitted interface evidence (exit {code}): {problem}")
+
+
+def compiler_arguments(
+    unit: UnitDescription,
+    toolchain: Toolchain,
+    key: Key,
+    name: str,
+    descriptor: Path,
+    directory: Path,
+    report: Path,
+    receipt: Path,
+    keyed: bool,
+) -> Result[list[str], str]:
+    """Use the ordinary native compiler flags with a fresh certificate and explicit report for each request."""
+    library = unit.kind == "library"
+    output_name = match library:
+        true => f"lib{name}.rlib"
+        false => "program"
+    output = directory.joinpath(output_name)
+    mut arguments = ["--unit", descriptor.0, name, output.0, toolchain.sysroot, "--certify", receipt.0]
+    arguments.extend(["--plan-record-report", report.0])
+    arguments.extend(captured_source_arguments(toolchain))
+    arguments.extend(compiled_arguments(
+        unit.profile, key.codegen, unit.project_root, not library, dependency_source_roots(unit), toolchain.sysroot,
+    )?)
+    arguments.extend(anchor_arguments(toolchain.closure_anchors)?)
+    arguments.extend(archive_arguments(unit.c_archives))
+    if toolchain.codegraph_on_request:
+        arguments.append("--no-codegraph")
+    if keyed:
+        products = directory.joinpath("products")
+        marker = SelectedBodyPage(key=EXECUTABLE_GRAPH_INPUT, value=copy_frozen_bytes(EXECUTABLE_GRAPH_FORMAT))
+        write_selected_records(products, unit, [marker])?
+        arguments.extend(["--graph-body-records", products.0, "--plan-record-products", products.0])
+        if not library:
+            checked = directory.joinpath(graph_body_output_path(unit, key).name())
+            arguments.extend(["--graph-body-output", checked.0])
+    return Ok(arguments)
+
+
+def interface_refusal(report: Path) -> Result[Option[str], str]:
+    """Read the typed interface refusal, separate from a declaration's keyed-product refusal."""
+    mut reason: Option[str] = None
+    for path in io_result(report.iterdir())?:
+        if not path.is_file() or not path.name().endswith(".refusal"):
+            continue
+        found = decode_lowering_refusal(read_bytes(path)?)?
+        if found.identity == "native-interface" and found.function == "native-interface":
+            if reason is not None or found.refusal == "":
+                return Err(f"{report.0}: expected one nonempty native-interface refusal")
+            reason = Some(found.refusal)
+    return Ok(reason)

@@ -5,6 +5,7 @@ from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from files import make_directory, read, write
 from protocols import ProtocolRunner, forwarded_lines, run_protocols
+from run import Outcome
 
 
 def executable(path: Path, text: str) -> Path:
@@ -43,3 +44,13 @@ def test_a_family_s_protocol_cases_run_side_by_side() -> None:
     assert "2" in seen, "the protocol cases ran one at a time: " + ", ".join(seen)
     assert forwarded_lines(outcomes["project/cli/first"]).unwrap() == ["PASS project/cli/first"]
     assert forwarded_lines(outcomes["project/cli/second"]).unwrap() == ["PASS project/cli/second"]
+
+
+def test_forward_a_passing_case_with_a_refused_plan() -> Result[None, str]:
+    """The parent's case verdict and Plan row both survive forwarding, with the summary left to the parent."""
+    verdict = "PASS project/cli/build_report"
+    plan = "PLAN\tproject/cli/build_report\trefused\tunknown option"
+    stdout = verdict + "\n" + plan + "\nPlan comparisons: 1 refused\nCONTRACT FAMILY COMPLETE\n"
+    outcome = Outcome(stdout=stdout, stderr="", code=Some(0))
+    assert forwarded_lines(Ok(outcome))? == [verdict, plan]
+    return Ok(None)
