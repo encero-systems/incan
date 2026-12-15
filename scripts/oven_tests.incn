@@ -66,6 +66,7 @@ from check_support import (
     compile_pattern, io_result, make_directory, read, repository_from_working_directory, write, write_stderr,
 )
 from repository_workspace import oven_copy_workspace
+from verification_options import TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views
 from release_support import (
     ReleaseMember,
     ReleaseSpan,
@@ -134,6 +135,8 @@ pub model Invocation:
     pub environment: Dict[str, str] = {}
     # Private runnable test files this invocation may remove after it passes.
     pub owned_execution: str = ""
+    # This command can use read-only dependencies in its assigned verifier project.
+    pub private_dependency_views: bool = false
     # Each invocation's deadline starts at spawn, independent of other invocations or the inventory.
     pub timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
     pub name: str = ""
@@ -344,7 +347,9 @@ def run(options: Options) -> Result[str, str]:
     planned = invocations(root, options.evidence, logs, options.jobs, bakery, scratch.0, options.timeout_seconds)?
     # Once invocations can start residents, only the checked retirement path may delete the tree.
     _ = io_result(temporary.persist())?
-    finished = planned_outcome(options.oven, planned, options.jobs, options.memory, options.keep_going)
+    finished = planned_outcome(
+        options.oven, planned, options.jobs, options.memory, options.keep_going, retire_pooled_workers=true,
+    )
     released = remove_resident_scratch(Path(options.oven), scratch)
     outcome = test_cleanup_outcome(finished, released)?
     remove_worker_projects(planned)?
@@ -408,6 +413,7 @@ pub def invocations(
         shared["OVEN_TEST_SCRATCH"] = scratch
     residents = shared_places(get_or("INCAN_HOME", ""), builder_bakery, scratch)
     execution = get_or(str(EXECUTION_ROOT), "")
+    private_dependencies = disposable_verification_views()
     for source in sources:
         if not source.is_file():
             return Err("Oven test sources are absent")
@@ -426,6 +432,7 @@ pub def invocations(
         planned_source.timeout_seconds = timeout_seconds
         planned_source.environment = invocation_environment(shared, execution, len(planned))
         planned_source.owned_execution = planned_source.environment.get(str(EXECUTION_ROOT), "")
+        planned_source.private_dependency_views = private_dependencies
         planned_source.observe_timing = alone or source.name() == "test_bakery.incn"
         planned_source.shared = residents
         planned.append(planned_source)
@@ -437,6 +444,7 @@ pub def invocations(
         mut planned_loaf = invocation(arguments, loaf.0, reservation_of(source, compiler), logs, len(planned), source)
         planned_loaf.timeout_seconds = timeout_seconds
         planned_loaf.environment = shared
+        planned_loaf.private_dependency_views = private_dependencies
         planned_loaf.shared = residents
         planned_loaf.loaf = loaf.0
         planned.append(planned_loaf)
@@ -496,14 +504,16 @@ pub def planned_outcome(
     jobs: int,
     memory: int,
     keep_going: bool = false,
+    retire_pooled_workers: bool = false,
 ) -> Result[PlannedOutcome, str]:
     """
     Run the pooled invocations beside each settled source's compile-ahead, then each settled source alone.
 
     1. The compile-ahead invocations start first in the pool, so a settled source's compilation overlaps the others.
-    2. Each settled source then runs alone and reuses its compiled unit when its inputs are unchanged.
-    3. Only the planned invocations decide the outcome: a compile-ahead failure repeats in the settled run itself.
-    4. With `keep_going` no failure stops admission, so every planned invocation runs and the outcome covers them all.
+    2. When the caller owns the worker projects, retire the ones the serialized invocations cannot use.
+    3. Each settled source then runs alone and reuses its compiled unit when its inputs are unchanged.
+    4. Only the planned invocations decide the outcome: a compile-ahead failure repeats in the settled run itself.
+    5. With `keep_going` no failure stops admission, so every planned invocation runs and the outcome covers them all.
     """
     # 1. The compile-ahead invocations lead the pool, so their failed positions are the lowest ones.
     early = compile_ahead(planned)
@@ -517,6 +527,10 @@ pub def planned_outcome(
     mut succeeded = len([index for index in first.failed if index >= len(early)]) == 0
     if succeeded or keep_going:
         settled = [item for item in planned if item.alone]
+        if retire_pooled_workers:
+            # A serialized invocation always gets its first worker. Keep that project's views for the later run.
+            readers = [item.workers[0] for item in settled if len(item.workers) > 0]
+            remove_worker_projects(pooled, readers)?
         mut settled_ignored = 0
         if keep_going:
             settled_ignored = len(settled)
@@ -580,6 +594,7 @@ pub def compile_ahead(planned: list[Invocation]) -> list[Invocation]:
                 reservation=item.reservation,
                 log=log,
                 environment=item.environment,
+                private_dependency_views=item.private_dependency_views,
                 timeout_seconds=item.timeout_seconds,
                 name=f"{item.name} (compile-only)",
                 workers=item.workers,
@@ -590,11 +605,13 @@ pub def compile_ahead(planned: list[Invocation]) -> list[Invocation]:
     return ahead
 
 
-pub def remove_worker_projects(planned: list[Invocation]) -> Result[None, str]:
-    """Remove the private checkout holding each worker project, once no invocation can run in it any more."""
+pub def remove_worker_projects(planned: list[Invocation], retained: list[str] = []) -> Result[None, str]:
+    """Remove joined worker checkouts except the ones a later invocation can still select."""
     mut removed: list[str] = []
     for item in planned:
         for worker in item.workers:
+            if worker in retained:
+                continue
             checkout = Path(worker).parent().parent()
             if checkout.0 in removed:
                 continue
@@ -1120,6 +1137,11 @@ def start(oven: str, planned: Invocation, worker: str, observe_timing: bool) -> 
         command.current_dir(planned.directory)
     for name in sorted([name for name in planned.environment.keys()]):
         command.env(name, planned.environment[name])
+    if planned.private_dependency_views:
+        project = match worker:
+            "" => planned.directory
+            _ => worker
+        command.env(str(TEST_DEPENDENCY_VIEW_PROJECT), project)
     if observe_timing:
         directory = planned.log.parent().joinpath(f"{planned.log.stem()}-trace")
         io_result(directory.mkdir(true, false))?

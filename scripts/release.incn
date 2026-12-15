@@ -49,6 +49,7 @@ from release_support import (
     append_timing,
     append_timing_file,
     installed_builder_bakery,
+    native_generations,
     check_baseline,
     counts_json,
     parse_release_options,
@@ -112,7 +113,10 @@ from release_receipts import (
     write_receipt,
 )
 from release_signer import adopt_signed_bundle, stamp_release_signer
-from release_verification import packed_build_scratch, remove_passing_work_trees, verified_installation
+from release_verification import (
+    fixed_point_before_verification, packed_build_scratch, remove_passing_work_trees, verification_bakery,
+    verified_installation,
+)
 from release_verifier_teardown import finish_installed_verifier
 from relink_driver import DriverBuild, Relink, release_relink
 from verify_fixed_point import prove_fixed_point
@@ -152,7 +156,8 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
     4. Build and pack the shipped Oven and language server.
     5. Join the seed census that defines the integration inventory and passing outcomes.
     6. Install the bundle into a second home, then measure memory and the candidate census once in that context.
-    7. When requested, rebuild DD-0010's five named artifacts and require byte identity.
+    7. When requested, rebuild DD-0010's five named artifacts and require byte identity. This gate runs before
+       phase 6 if the installed verification has no compatible candidate build units to read.
 
     The release workflow signs between phases 4 and 6, in a job that runs nothing built here, so it invokes this twice:
     `--stamp-signer` stamps and leaves out phase 6; `--verify-installed BUNDLE` runs phases 1, 5 and 6 on the bundle
@@ -183,16 +188,24 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
     # 1-5. A seed census overlaps the source tool builds; the last seed-home client retires before production continues.
     candidate, reference_log = prepare_and_build(run)?
     # The bundle's size per component against the previous line: a component that grew is named, never refused.
-    _ = report_bundle_sizes(
+    carried = report_bundle_sizes(
         run.paths.bundle.joinpath("toolchain.tar.zst"), run.target, run.root.joinpath(RECORDS), run.paths.output,
     )?
 
-    # 6. The installed verifier prepares and runs its tests with the selected Bakery. A packing invocation leaves it out.
+    # Select the verifier's Bakery from generation one before the proof changes its native set.
+    home = verification_bakery(run.paths).parent()
+    reuse = installed_builder_bakery(get_or("INCAN_BAKERY", ""), run.paths.home, home, carried)?
+    early_proof = fixed_point_before_verification(run.paths, run.options, reuse)
+    if early_proof:
+        reclaim_packed_build_scratch(run, Some(reuse))?
+        fixed_point_phase(run, candidate.context, fixed_point_driver(candidate)?)?
+
+    # Installed verification takes its source and launcher from the committed checkout and packed archive.
     mut installation: Option[PreparedInstallation] = None
     mut installed_directory: Option[Path] = None
     mut verifier_bakery: Option[str] = None
     if not run.options.stamp_signer:
-        prepared = match prepare_installation(run, candidate):
+        prepared = match prepare_installation(run, candidate, reuse, carried):
             Ok(installation) => installation
             Err(message) =>
                 oven = run.paths.output.joinpath("verification-home/bin/incan")
@@ -203,14 +216,14 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
         verifier_bakery = Some(prepared.environment["INCAN_BUILDER_BAKERY"])
         installation = Some(prepared)
     evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, installed_directory)?
-    disposable = packed_build_scratch(run.paths, run.options, verifier_bakery)
-    if len(disposable) > 0:
-        reclaim(run, "packed-build-scratch", disposable)?
+    if not early_proof:
+        reclaim_packed_build_scratch(run, verifier_bakery)?
     mut counts: Option[Counts] = None
     mut verification_receipt = JsonValue.null()
     if let Some(prepared) = installation:
+        baseline = read(prepared.verification.joinpath("workspaces/contracts/pass-baseline.txt"))?
         installed = installed_verification(run, prepared)?
-        candidate_report = candidate_census(run, installed)?
+        candidate_report = candidate_census(run, installed, baseline)?
         store_installed_census(run, prepared.inputs, installed)?
         compare_reference(run, reference_log, candidate_report)?
         counts = Some(candidate_report.counts)
@@ -221,15 +234,23 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
             if not run.options.keep_trees:
                 reclaim(run, "verified-checkout", [prepared.verification])?
 
-    # 7. Fixed-point work is an explicit release gate because it intentionally doubles native production.
+    # Candidate units shared with the verifier remain available until its final reader finishes.
     if adopted:
         reclaim(run, "verified-source", [run.paths.source])?
-    elif run.options.prove_fixed_point:
+    elif run.options.prove_fixed_point and not early_proof:
         fixed_point_phase(run, candidate.context, fixed_point_driver(candidate)?)?
-    else:
+    elif not early_proof:
         reclaim(run, "qualified-build-inputs", [run.paths.home, run.paths.source])?
     complete_receipt(run, counts, verification_receipt, evidence)?
     return Ok(run.paths.output.joinpath(RELEASE_RECEIPT))
+
+
+def reclaim_packed_build_scratch(run: ReleaseRun, verifier_bakery: Option[str]) -> Result[None, str]:
+    """Release the packed build views whose last reader has finished."""
+    roots = packed_build_scratch(run.paths, run.options, verifier_bakery)
+    if len(roots) > 0:
+        return reclaim(run, "packed-build-scratch", roots)
+    return Ok(None)
 
 
 def fixed_point_driver(candidate: Candidate) -> Result[Path, str]:
@@ -701,27 +722,14 @@ def store_installed_census(run: ReleaseRun, inputs: CensusInputs, log: Path) -> 
     return append_timing(run.paths.output.joinpath("timings.tsv"), "installed-census-store", started.elapsed().as_secs_f64())
 
 
-def candidate_census(run: ReleaseRun, log: Path) -> Result[BaselineReport, str]:
+def candidate_census(run: ReleaseRun, log: Path, baseline: str) -> Result[BaselineReport, str]:
     """Read the installed candidate's complete census, enforce the committed baseline, and retain receipt counts."""
     report = check_baseline(
-        read(release_baseline(run)?)?,
+        baseline,
         read(log)?,
     )?
     write_json(run.paths.output.joinpath("counts.json"), counts_json(report.counts))?
     return Ok(report)
-
-
-def release_baseline(run: ReleaseRun) -> Result[Path, str]:
-    """Select the qualified tree's baseline, with the current tree only for an uncommitted rename proof."""
-    relative = "workspaces/contracts/pass-baseline.txt"
-    qualified = run.paths.source.joinpath(relative)
-    if qualified.is_file():
-        return Ok(qualified)
-    current = run.root.joinpath(relative)
-    current_head = command_text("git", ["-C", run.root.0, "rev-parse", "HEAD"])?.strip()
-    if current_head == run.options.source_sha and current.is_file():
-        return Ok(current)
-    return Err(f"release PASS baseline is absent: {qualified.0}")
 
 
 pub model PreparedInstallation:
@@ -733,7 +741,9 @@ pub model PreparedInstallation:
     pub inputs: CensusInputs
 
 
-def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[PreparedInstallation, str]:
+def prepare_installation(
+    run: ReleaseRun, candidate: Candidate, reuse: str, carried: list[str],
+) -> Result[PreparedInstallation, str]:
     """
     Install the packed candidate into a second home beside a fresh checkout, and read the inputs that decide its
     census before verification reclaims the installation.
@@ -770,6 +780,9 @@ def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[Prepar
     install_program(candidate.oven, home.joinpath("bin/incan"))?
     install_program(candidate.lsp, home.joinpath("bin/incan-lsp"))?
     mut environment = build_environment(run, home, home.joinpath("bin/incan"))
+    stdlib = verification.joinpath("loaves/stdlib").0
+    environment["INCAN_STDLIB"] = stdlib
+    environment["SELFBUILD_STDLIB"] = stdlib
     environment["RUSTUP_HOME"] = runtime.home.0
     environment["INCAN_LSP"] = home.joinpath("bin/incan-lsp").0
     environment["INCAN_BAKERY"] = home.joinpath("bakery").0
@@ -799,6 +812,8 @@ def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[Prepar
         return Err(reason)
     cleared?
     toolchain = verification_toolchain(home)?
+    if native_generations(toolchain)? != carried:
+        return Err("installed native generations differ from the packed inventory used to select Bakery reuse")
     inputs = census_inputs(
         home.joinpath("bin/incan"),
         home.joinpath("bin/incan-lsp"),
@@ -813,7 +828,6 @@ def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[Prepar
     environment["INCAN_BUILDER_HOME"] = run.paths.home.0
     # The installed tests reuse the release units from the bakery the builds above compiled into, while the
     # installation carries the native generations those units link.
-    reuse = installed_builder_bakery(get_or("INCAN_BAKERY", ""), run.paths.home, home, toolchain)?
     if reuse == home.joinpath("bakery").0:
         println("installed verification: the build links natives the installation lacks; it reuses no build unit")
     environment["INCAN_BUILDER_BAKERY"] = reuse

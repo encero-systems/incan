@@ -55,7 +55,10 @@ from release_support import (
     write_json,
 )
 from shared_residents import shared_places
-from verification_options import RECLAIM_VERIFICATION_WORK, parse_verification_options
+from verification_bakery_storage import reclaim_verification_layouts
+from verification_options import (
+    RECLAIM_VERIFICATION_WORK, TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views, parse_verification_options,
+)
 from rust_std_dispatch import require_rust_std_dispatch
 
 const GIB: int = 1073741824
@@ -458,8 +461,9 @@ pub def record_verification_phase(
     oven_readers = [VerificationPhase.Oven, VerificationPhase.DriverIntegration]
     loaf_readers = oven_readers + [VerificationPhase.RustFacets]
     checkout_targets = reclaim_targets and phase in loaf_readers
+    bakery_layouts = reclaim_targets and (phase in loaf_readers or phase == VerificationPhase.Census)
     execution_scratch = owned_execution_scratch(installation, phase)?
-    if not checkout_targets and execution_scratch is None:
+    if not checkout_targets and not bakery_layouts and execution_scratch is None:
         return write(phase_timing(installation.run, phase), timing)
     # A reader publishes its timing while holding the same lock as the reclaim decision.
     held = io_result(installation.run.joinpath("verification-targets").lock_exclusive())?
@@ -478,6 +482,8 @@ pub def record_verification_phase(
             size = tree_bytes(scratch)?
             remove_resident_scratch(installation.oven, scratch)?
             append_bytes(bytes_log, f"reclaimed/execution/{group}", size)?
+    if bakery_layouts:
+        reclaim_verification_layouts(installation.home, bytes_log, verification_phase_name(phase))?
     return write(phase_timing(installation.run, phase), timing)
 
 
@@ -788,6 +794,7 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
     mut planned: list[ReservedStep] = []
     mut projects: list[str] = []
     environment = builder_environment(installation, release_builder_bakery())
+    private_dependencies = disposable_verification_views()
     manifests = sorted(
         [path.0 for path in io_result(installation.root.joinpath("loaves").rglob("loaf.toml"))?],
     )
@@ -800,13 +807,16 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
         relative = project.0[len(installation.root.0) + 1:]
         label = relative.replace("/", "-")
         projects.append(relative)
+        mut environment_for_project = environment.clone()
+        if private_dependencies:
+            environment_for_project[str(TEST_DEPENDENCY_VIEW_PROJECT)] = project.0
         planned.append(
             ReservedStep(
                 child=Step(
                     name=relative,
                     executable=installation.oven.0,
                     arguments=["test", project.0, "--profile", "release"],
-                    environment=environment,
+                    environment=environment_for_project,
                     remove_environment=["RUSTC_BOOTSTRAP"],
                     directory=Some(installation.root),
                     log=output.joinpath(f"{label}.log"),
@@ -853,6 +863,8 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
         evidence.joinpath("helper-build.log"),
     )
     helper_build.environment = builder_environment(installation, release_builder_bakery())
+    if disposable_verification_views():
+        helper_build.environment[str(TEST_DEPENDENCY_VIEW_PROJECT)] = helper_source.parent().parent().0
     require_step(helper_build)?
     helper = installation.root.joinpath("workspaces/oven/target/incan/release/bin/oven")
     if not helper.is_file():

@@ -19,7 +19,7 @@ from std.fs import Path
 from pub::incan_platform.directory_retention import remove_retained_tree
 from check_support import io_result, make_directory, read, write, write_stderr
 from release_helpers import command_text
-from release_support import TOOLCHAIN_VERSION
+from release_support import TOOLCHAIN_VERSION, native_generations
 
 pub const RECORDS: str = "bundle-sizes.tsv"
 pub const RECORD_HEADER: str = "line\ttarget\tcomponent\tbytes\n"
@@ -34,6 +34,13 @@ pub model ComponentSize:
 
     pub component: str
     pub bytes: int
+
+
+pub model MeasuredBundle:
+    """Sizes and native generation names observed in the same archive extraction."""
+
+    pub sizes: list[ComponentSize]
+    pub native_generations: list[str]
 
 
 pub model Comparison:
@@ -59,7 +66,7 @@ def main() -> None:
 
 pub def report_bundle_sizes(archive: Path, target: str, records: Path, output: Path) -> Result[list[str], str]:
     """
-    Measure `archive`, write its rows and the comparison into `output`, and return one line per grown component.
+    Measure `archive`, write its rows and the comparison into `output`, and return the native generations it carries.
 
     1. Unpack the archive once into a scratch directory of `output`, which goes when the figures are written.
     2. Compare with the last line before this one that the records hold for `target`.
@@ -68,22 +75,22 @@ pub def report_bundle_sizes(archive: Path, target: str, records: Path, output: P
     scratch = output.joinpath("bundle-size-scratch")
     measured = measure_bundle(archive, scratch)
     removed = remove_retained_tree(scratch.0)
-    sizes = measured?
+    bundle = measured?
     removed?
     recorded = parse_records(read(records)?)?
     previous_line = previous_line_of(recorded, target, TOOLCHAIN_VERSION)
-    compared = compare(sizes, recorded, target, previous_line)
-    write(output.joinpath("bundle-sizes-record.tsv"), record_rows(sizes, target, TOOLCHAIN_VERSION))?
+    compared = compare(bundle.sizes, recorded, target, previous_line)
+    write(output.joinpath("bundle-sizes-record.tsv"), record_rows(bundle.sizes, target, TOOLCHAIN_VERSION))?
     write(output.joinpath("bundle-sizes.tsv"), comparison_rows(compared, previous_line))?
     grown = grown_lines(compared, previous_line)
     write(output.joinpath("bundle-sizes.txt"), "".join([line + "\n" for line in grown]))?
     for line in grown:
         println(line)
-    return Ok(grown)
+    return Ok(bundle.native_generations)
 
 
-pub def measure_bundle(archive: Path, scratch: Path) -> Result[list[ComponentSize], str]:
-    """The archive's own size, then each top-level tree and each standard Loaf, compressed on its own."""
+pub def measure_bundle(archive: Path, scratch: Path) -> Result[MeasuredBundle, str]:
+    """Measure the archive and each component, and identify the native generations from the extracted tree."""
     tree = scratch.joinpath("tree")
     make_directory(tree)?
     unpacked = scratch.joinpath("toolchain.tar")
@@ -100,7 +107,7 @@ pub def measure_bundle(archive: Path, scratch: Path) -> Result[list[ComponentSiz
         for loaf in sorted([entry.name() for entry in io_result(tree.joinpath(LOAVES).iterdir())?]):
             relative = f"{LOAVES}/{loaf}"
             sizes.append(ComponentSize(component=relative, bytes=compressed_tree_bytes(tree, relative, scratch)?))
-    return Ok(sizes)
+    return Ok(MeasuredBundle(sizes=sizes, native_generations=native_generations(tree)?))
 
 
 def compressed_tree_bytes(tree: Path, relative: str, scratch: Path) -> Result[int, str]:

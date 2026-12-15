@@ -74,7 +74,10 @@ def test_each_tree_and_each_loaf_of_an_archive_is_measured_on_its_own() -> Resul
     temporary = io_result(TemporaryDirectory.try_new())?
     root = io_result(temporary.path().resolve())?
     content = root.joinpath("content")
-    for relative in ["bin/incan", "registry/index", "loaves/incan_stdlib_b/lib", "loaves/incan_stdlib_a/lib"]:
+    for relative in [
+        "bin/incan", "registry/index", "loaves/incan_stdlib_b/lib", "loaves/incan_stdlib_a/lib",
+        "native/support-runtime/lib.rlib", "native/.staging/lib.rlib", "native/receipt",
+    ]:
         make_directory(content.joinpath(relative).parent())?
         write(content.joinpath(relative), relative + "\n")?
     plain = root.joinpath("toolchain.tar")
@@ -84,10 +87,12 @@ def test_each_tree_and_each_loaf_of_an_archive_is_measured_on_its_own() -> Resul
     mut target = io_result(archive.open("wb"))?
     zstd.compress_stream(source, target, Some(3)).map_err((error) => error.message())?
 
-    sizes = measure_bundle(archive, root.joinpath("scratch"))?
+    bundle = measure_bundle(archive, root.joinpath("scratch"))?
+    sizes = bundle.sizes
     assert [size.component for size in sizes] == [
-        ARCHIVE_COMPONENT, "bin", "loaves", "registry", "loaves/incan_stdlib_a", "loaves/incan_stdlib_b",
+        ARCHIVE_COMPONENT, "bin", "loaves", "native", "registry", "loaves/incan_stdlib_a", "loaves/incan_stdlib_b",
     ]
+    assert bundle.native_generations == ["support-runtime"]
     for size in sizes:
         assert size.bytes > 0, size.component
     assert sizes[0].bytes == len(io_result(archive.read_bytes())?)

@@ -484,6 +484,25 @@ def test_the_planned_invocations_alone_decide_the_outcome() -> Result[None, str]
     io_result(root.joinpath("pooled").unlink())?
     idle = Invocation(arguments=["-c", "exit 0"], directory=root.0, reservation=GIB, log=logs.joinpath("000-a.log"))
     assert not run_planned("/bin/sh", [idle, settled_run], 2, 0)?
+
+    kept = root.joinpath("worker-0/workspaces/oven")
+    unused = root.joinpath("worker-1/workspaces/oven")
+    write(kept, "warm", "retained work")?
+    write(unused, "warm", "unused work")?
+    unused_checkout = unused.parent().parent()
+    script = "if [ \"$2\" != --list ]; then test -f warm && test ! -e \"$1\"; fi"
+    serial = Invocation(
+        arguments=["-ec", script, "sh", unused_checkout.0],
+        directory="",
+        reservation=GIB,
+        log=logs.joinpath("retire-workers.log"),
+        alone=true,
+        workers=[kept.0, unused.0],
+    )
+    outcome = planned_outcome("/bin/sh", [serial], 2, 0, retire_pooled_workers=true)?
+    assert outcome.succeeded
+    assert kept.joinpath("warm").is_file()
+    assert not unused_checkout.exists()
     return Ok(None)
 
 
