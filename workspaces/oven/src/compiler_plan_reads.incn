@@ -83,10 +83,16 @@ pub model PlanReads:
         self, selected: Snapshot, key: str, role: str, location: Option[Location] = None,
     ) -> Result[Option[MappedView], str]:
         """Borrow a view of one authenticated frame without copying its payload."""
-        mut held = self.state.as_ref().borrow_mut()
-        match held.deref_mut().frame(selected, key, role, location)?:
+        match self.segment_value(selected, key, role, location)?:
             Some(value) => return Ok(Some(value.view))
             None => return Ok(None)
+
+    pub def segment_value(
+        self, selected: Snapshot, key: str, role: str, location: Option[Location] = None,
+    ) -> Result[Option[SegmentValue], str]:
+        """Retain the complete authenticated value and any cells backed by the same segment mapping."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().frame(selected, key, role, location)
 
 
 class PlanReadState:

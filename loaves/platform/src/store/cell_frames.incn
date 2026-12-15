@@ -1,0 +1,101 @@
+"""Authenticate a packed frame as the same keyed bytes its original value supplied."""
+
+from std.primitives.crumb import Budget
+from std.primitives.crumb.encoding_cursor import EncodingCursor
+from std.primitives.hash import sha256
+from std.primitives.views import MappedFile, MappedView
+from loaf.store.cell_layout import CELL_BLOCK_LEN_BYTES, DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES, cell_segment_magic
+from loaf.store.cell_rows import read_cell_value
+from loaf.store.codec import frame_prefix
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure, unreadable_failure
+from loaf.store.index import Location
+from loaf.store.path import StorePath
+from loaf.store.segment_reads import SegmentValue, open_segment
+
+
+pub def read_cell_frame(path: StorePath, key: str, location: Location) -> Result[SegmentValue, StoreError]:
+    """
+    1. Bound the descriptor and dictionary inside the mapping the selected frame already owns.
+    2. Authenticate the logical keyed frame by hashing its retained parts in their original order.
+    """
+    # 1. Neither a dictionary nor a descriptor can select bytes in another segment. The leaf supplies the
+    # canonical length for consumers that own the reconstructed value, while the descriptor supplies its own size.
+    offset = location.physical_offset()
+    owner = open_segment(path, offset, 0).map_err((error) => unreadable_failure(path, error))?
+    let area: Borrowed[MappedFile] = owner.as_ref()
+    prefix = frame_prefix(key.encode("utf-8"))?
+    stored = require_part(path, area.view(offset, len(prefix)))?
+    if not stored.0.as_bytes().starts_with(prefix.as_slice()):
+        return Err(bad_cells(path, "packed frame holds another key"))
+    descriptor_offset = offset + len(prefix)
+    remaining = require_part(path, area.view(descriptor_offset, area.len() - descriptor_offset))?
+    descriptor = descriptor_view(path, remaining)?
+    dictionary = cell_dictionary(path, area, offset)?
+    selected = read_cell_value(key, descriptor, dictionary)?
+    if selected.length != location.length - len(prefix):
+        return Err(bad_cells(path, "packed frame does not supply its original length"))
+
+    # 2. The digest includes the canonical receipt's exact headers, cell table and ordered witnesses.
+    mut digest = sha256.new()
+    digest.update(prefix)
+    digest.update_view(selected.prefix)
+    for cell in selected.cells:
+        digest.update_view(cell)
+    if digest.finalize_bytes() != location.digest:
+        return Err(bad_cells(path, "packed frame does not match its original binding digest"))
+    return Ok(SegmentValue.with_cells(selected.prefix, selected.cells, selected.length, owner))
+
+
+def descriptor_view(path: StorePath, remaining: MappedView) -> Result[MappedView, StoreError]:
+    """Use the bounded Crumb envelope header to select just one packed descriptor."""
+    header = require_part(path, remaining.slice(0, min([17, remaining.len()])))?
+    mut budget = Budget.create(32, 16, 1).map_err((error) => bad_cells(path, error.message()))?
+    mut cursor = EncodingCursor.create(header).map_err((error) => bad_cells(path, error.message()))?
+    _ = cursor.take(7, budget).map_err((error) => bad_cells(path, error.message()))?
+    bytes = cursor.length(budget).map_err((error) => bad_cells(path, error.message()))?
+    start = cursor.absolute()
+    if bytes > remaining.len() - start:
+        return Err(bad_cells(path, "packed frame descriptor runs past its segment"))
+    return require_part(path, remaining.slice(0, start + bytes))
+
+
+def cell_dictionary(path: StorePath, owner: Borrowed[MappedFile], limit: int) -> Result[MappedView, StoreError]:
+    """Find the cell block immediately after the immutable segment's fixed-width directory."""
+    header = require_part(path, owner.view(0, DIRECTORY_HEADER_BYTES))?
+    magic = require_part(path, header.slice(0, 8))?
+    if magic.to_bytes() != cell_segment_magic():
+        return Err(bad_cells(path, "packed frame requires a segment cell block"))
+    count = number(path, header, 8)?
+    if limit < DIRECTORY_HEADER_BYTES + CELL_BLOCK_LEN_BYTES:
+        return Err(bad_cells(path, "segment cell directory runs past its frames"))
+    if count > (limit - DIRECTORY_HEADER_BYTES - CELL_BLOCK_LEN_BYTES) // DIRECTORY_ROW_BYTES:
+        return Err(bad_cells(path, "segment cell directory runs past its frames"))
+    length_at = DIRECTORY_HEADER_BYTES + count * DIRECTORY_ROW_BYTES
+    length_header = require_part(path, owner.view(length_at, CELL_BLOCK_LEN_BYTES))?
+    length = number(path, length_header, 0)?
+    offset = length_at + CELL_BLOCK_LEN_BYTES
+    if length <= 0 or length > limit - offset:
+        return Err(bad_cells(path, "segment cell block runs past its frames"))
+    return require_part(path, owner.view(offset, length))
+
+
+def number(path: StorePath, view: MappedView, offset: int) -> Result[int, StoreError]:
+    """Require a directory coordinate to fit the host storage range."""
+    if let Some(raw) = view.read_u64_le(offset):
+        converted: Option[int] = raw.try_resize()
+        if let Some(value) = converted:
+            return Ok(value)
+    return Err(bad_cells(path, "invalid segment cell coordinate"))
+
+
+def require_part(path: StorePath, part: Option[MappedView]) -> Result[MappedView, StoreError]:
+    """Require a bounded part of the existing segment mapping."""
+    match part:
+        Some(found) => return Ok(found)
+        None => return Err(bad_cells(path, "segment cell extent is outside the mapping"))
+
+
+def bad_cells(path: StorePath, detail: str) -> StoreError:
+    """Describe missing or invalid packed bytes at their selected segment."""
+    return failure(StoreFailure.Integrity, path.value, detail)

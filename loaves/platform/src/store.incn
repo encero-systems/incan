@@ -71,6 +71,7 @@ from loaf.store.files import (
 )
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, binding_revision, frame_prefix
+from loaf.store.cell_frames import read_cell_frame
 pub from loaf.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
 from loaf.store.history import current_revision
 from loaf.store.history_state import HistoryPolicy, ViewHistory, history_lines, with_commits
@@ -489,7 +490,7 @@ def select_binding(view: Snapshot, key: str, materialize: bool) -> Result[Bindin
             revision = binding_revision(key, location)
             match read_frame(view.root, key, location)?:
                 Lookup.Found(value) =>
-                    semantic = hexlify(view_digest(value.view))
+                    semantic = hexlify(value.content_digest())
                     mut selected_value: bytes = b""
                     if materialize:
                         selected_value = owned(value)
@@ -585,7 +586,7 @@ pub def get(view: Snapshot, key: str) -> Result[Option[bytes], StoreError]:
 pub def owned(value: SegmentValue) -> bytes:
     """A found value copied into owned bytes: the one decode of a record out of its segment, counted."""
     counted["decoded"] = counted.get("decoded", 0) + value.len()
-    return value.view.to_bytes()
+    return value.copy_bytes()
 
 
 pub def read_frame(root: Path, key: str, location: Location) -> Result[Lookup, StoreError]:
@@ -598,11 +599,27 @@ pub def read_frame(root: Path, key: str, location: Location) -> Result[Lookup, S
     address = frame_address(path, key, location)
     if let Some(selected) = requested_frame(address):
         return Ok(selected)
-    mapped, offset = open_frame(root, path, location)?
-    frame = part(path, mapped.as_ref().view(offset, location.length), "frame runs past its segment")?
-    selected = read_placed_frame(path, frame, key, location, mapped)?
+    selected = match location.is_cell_value():
+        true => read_packed_value(path, key, location)?
+        false => read_contiguous_frame(root, path, key, location)?
     retain_frame(address, selected)
     return Ok(selected)
+
+
+def read_contiguous_frame(root: Path, path: Path, key: str, location: Location) -> Result[Lookup, StoreError]:
+    """Open and verify a frame whose value is contiguous in its backing."""
+    mapped, offset = open_frame(root, path, location)?
+    frame = part(path, mapped.as_ref().view(offset, location.length), "frame runs past its segment")?
+    return read_placed_frame(path, frame, key, location, mapped)
+
+
+def read_packed_value(path: Path, key: str, location: Location) -> Result[Lookup, StoreError]:
+    """Authenticate and count the same complete logical frame, with its cells kept in the segment mapping."""
+    counted["records"] = counted.get("records", 0) + 1
+    counted["bytes"] = counted.get("bytes", 0) + location.length
+    value = read_cell_frame(path, key, location)?
+    observed_frame(key, location, value.len())
+    return Ok(Lookup.Found(value))
 
 
 def read_placed_frame(

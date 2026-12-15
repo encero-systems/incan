@@ -8,6 +8,7 @@ from rust::std::vec import Vec
 from std.primitives.hash import Sha256Hasher, sha256
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedView
+from loaf.store.cell_layout import CellLayoutProjection
 
 const SEGMENT_BUFFER_BYTES: usize = 1048576
 
@@ -21,6 +22,8 @@ pub model Write:
     pub expect: int
     pub mapped: Option[MappedView] = None
     pub shared: bool = false
+    pub cell_projection: Option[CellLayoutProjection] = None
+    pub packed_identity: Option[tuple[bytes, int]] = None
 
     pub def payload_length(self) -> int:
         """Return the encoded payload length without reading or copying its contents."""
@@ -43,6 +46,7 @@ pub model SegmentData:
     pub frames: list[SegmentFrame]
     pub length: int
     pub buffer_bytes: usize = SEGMENT_BUFFER_BYTES
+    pub cells: list[MappedView] = []
 
     pub def write_file(self, file: File) -> Result[str, str]:
         """
@@ -70,6 +74,8 @@ pub model SegmentData:
     def write_to(self, mut writer: SegmentWriter) -> Result[None, str]:
         """Visit the directory and each frame exactly once in their canonical byte order."""
         writer.append(self.directory)?
+        for cell in self.cells:
+            writer.append_view(cell)?
         for frame in self.frames:
             writer.append(frame.prefix)?
             if let Some(payload) = frame.payload:
@@ -100,15 +106,18 @@ class SegmentWriter:
         """Stream a staged mapping directly into the segment instead of materializing it."""
         match payload.mapped:
             None => return self.append(payload.value)
-            Some(view) =>
-                match self.file:
-                    Some(file) =>
-                        mut output = file.borrow_mut()
-                        output.write_all(view.0.as_bytes()).map_err((error) => str(error))?
-                    None => Vec.extend_from_slice(self.image, view.0.as_bytes())
-                if self.hash_bytes:
-                    self.digest.update_view(view)
-                return Ok(None)
+            Some(view) => return self.append_view(view)
+
+    pub def append_view(mut self, view: MappedView) -> Result[None, str]:
+        """Stream a single immutable range through the existing output and content-name computation."""
+        match self.file:
+            Some(file) =>
+                mut output = file.borrow_mut()
+                output.write_all(view.0.as_bytes()).map_err((error) => str(error))?
+            None => Vec.extend_from_slice(self.image, view.0.as_bytes())
+        if self.hash_bytes:
+            self.digest.update_view(view)
+        return Ok(None)
 
     pub def content_name(mut self) -> str:
         """Finish the requested digest after all segment parts were written."""

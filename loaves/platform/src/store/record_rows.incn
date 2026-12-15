@@ -1,15 +1,15 @@
 """Crumb rows whose identities belong to the store's format."""
 
-from std.primitives.crumb import operation_budget
+from std.primitives.crumb import Budget, operation_budget
 from std.primitives.crumb.descriptions import Description, DescriptionMode
 from std.primitives.crumb.records import RowRecord
 from std.primitives.crumb.registrations import KindRegistry
-from std.primitives.crumb.row_reader import read_rows
+from std.primitives.crumb.row_reader import RowSet, read_rows
 from std.primitives.crumb.row_writer import write_rows
 from std.primitives.crumb.types import AbsentPolicy
 from std.primitives.crumb.values import Metadata, MetadataEntry, Value, ValueField
 from std.primitives.hash import sha256
-from std.primitives.views import MappedFile
+from std.primitives.views import MappedFile, MappedView
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure
 
@@ -68,6 +68,12 @@ pub class StoreRow:
             Some(found) => found
             None => return Err(failure(StoreFailure.Integrity, key, "invalid row backing range"))
         mut budget = operation_budget().map_err((error) => failure(StoreFailure.Integrity, key, error.message()))?
+        rows = self.read_view(key, view, budget)?
+        # 2. Field identities carry the declared order across the physical ordering.
+        return Ok([self.field(key, rows, position, budget)? for position in range(len(self.fields))])
+
+    pub def read_view(self, key: str, view: MappedView, mut budget: Budget) -> Result[RowSet, StoreError]:
+        """Admit one complete envelope directly from the selected immutable value."""
         registry = KindRegistry.create([], budget).map_err(
             (error) => failure(StoreFailure.Integrity, key, error.message()),
         )?
@@ -76,13 +82,25 @@ pub class StoreRow:
         )?
         if rows.len() != 1 or rows.key(0) != self.identity or rows.record_field_count(0) != len(self.fields):
             return Err(failure(StoreFailure.Integrity, key, "wrong store row shape"))
-        # 2. Field identities carry the declared order across the physical ordering.
-        mut values: list[Value] = []
-        for field in self.fields:
-            values.append(rows.read_field(0, field, budget).map_err(
-                (error) => failure(StoreFailure.Integrity, key, error.message()),
-            )?)
-        return Ok(values)
+        return Ok(rows)
+
+    pub def field(self, key: str, rows: Borrowed[RowSet], position: int, mut budget: Budget) -> Result[Value, StoreError]:
+        """Read one field by its declaration position and stable written identity."""
+        if position < 0 or position >= len(self.fields):
+            return Err(failure(StoreFailure.Integrity, key, "unknown store row field"))
+        return rows.read_field(0, self.fields[position], budget).map_err(
+            (error) => failure(StoreFailure.Integrity, key, error.message()),
+        )
+
+    pub def binary_field(
+        self, key: str, rows: Borrowed[RowSet], position: int, mut budget: Budget,
+    ) -> Result[MappedView, StoreError]:
+        """Lend a required binary field from the admitted backing without making a payload copy."""
+        if position < 0 or position >= len(self.fields):
+            return Err(failure(StoreFailure.Integrity, key, "unknown store row field"))
+        return rows.binary_field_view(0, self.fields[position], budget).map_err(
+            (error) => failure(StoreFailure.Integrity, key, error.message()),
+        )
 
 
 def describe_field(identity: bytes, field: tuple[str, str]) -> Metadata:

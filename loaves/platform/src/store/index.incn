@@ -49,13 +49,16 @@ pub const REFERENCE_OFFSET_PART: int = 1
 pub const REFERENCE_LENGTH_PART: int = 2
 pub const REFERENCE_DIGEST_PART: int = 3
 
-# Frame offsets are nonnegative. Whole values use -1 and embedded ranges encode their positive offset below -1.
+# Whole values use -1 and embedded ranges encode their positive offset below -1.
+# A packed frame reserves the top bit of the nonnegative in-memory offset, outside the supported file range.
+# This keeps Location's native carrier stable. On disk, the location kind carries the distinction.
 const WHOLE_VALUE_OFFSET: int = -1
+pub const CELL_VALUE_OFFSET: int = 4611686018427387904
 const PAGE_VERSION_BYTE: int = 7
 
 
 pub model Location:
-    """The indexed location of a framed record, a whole shared payload, or a raw range inside a frame."""
+    """The indexed location of a framed record, a shared payload, or a value using its segment's cells."""
 
     pub segment: str
     pub offset: int
@@ -73,6 +76,17 @@ pub model Location:
         """Locate a raw value within a frame at its positive physical offset."""
         return Location(segment=segment, offset=-offset - 1, length=length, digest=digest, tombstone=false)
 
+    @staticmethod
+    pub def cell_value(segment: str, offset: int, length: int, digest: bytes) -> Location:
+        """Locate a cell-backed frame at an admitted physical offset, with its original logical length."""
+        return Location(
+            segment=segment, offset=CELL_VALUE_OFFSET + offset, length=length, digest=digest, tombstone=false,
+        )
+
+    pub def is_cell_value(self) -> bool:
+        """Whether the selected frame uses the cell table of its segment."""
+        return self.offset >= CELL_VALUE_OFFSET
+
     pub def is_embedded(self) -> bool:
         """Whether the index's offset names a value with no physical key prefix."""
         return self.offset < WHOLE_VALUE_OFFSET
@@ -87,6 +101,8 @@ pub model Location:
             return 0
         if self.is_embedded():
             return -(self.offset + 1)
+        if self.is_cell_value():
+            return self.offset - CELL_VALUE_OFFSET
         return self.offset
 
 
@@ -722,6 +738,7 @@ def layout(view: MappedView, pack: str) -> Result[Layout, str]:
         magic == u64_at(page_magic(), 0)?
         or magic == u64_at(shared_page_magic(), 0)?
         or magic == u64_at(range_page_magic(), 0)?
+        or magic == u64_at(packed_page_magic(), 0)?
     ):
         version = 2
     elif magic == u64_at(page_file_magic(), 0)?:
@@ -805,16 +822,22 @@ def location_at(view: MappedView, span: Span) -> Result[Location, str]:
     match view.read_u8(span.field + NAME_BYTES + 16 + DIGEST_BYTES):
         None => return Err("location runs past the page")
         Some(kind) =>
-            if kind > 3u8:
+            if kind > 4u8:
                 return Err("unsupported index location kind")
             if kind == 2u8:
                 if start != 0:
                     return Err("shared values must start at the beginning of their file")
                 return Ok(Location.shared_value(segment, length, digest))
             if kind == 3u8:
-                if start == 0 or view.read_u8(PAGE_VERSION_BYTE) != Some(4u8):
+                if start == 0 or view.read_u8(PAGE_VERSION_BYTE) not in [Some(4u8), Some(5u8)]:
                     return Err("embedded value has no range page or physical offset")
                 return Ok(Location.embedded_value(segment, start, length, digest))
+            if start >= CELL_VALUE_OFFSET:
+                return Err("framed value offset exceeds supported file range")
+            if kind == 4u8:
+                if start == 0 or length == 0 or view.read_u8(PAGE_VERSION_BYTE) != Some(5u8):
+                    return Err("packed value has no cell-backed page or physical extent")
+                return Ok(Location.cell_value(segment, start, length, digest))
             return Ok(Location(segment=segment, offset=start, length=length, digest=digest, tombstone=kind == 1u8))
 
 
@@ -1091,8 +1114,12 @@ pub def encode_page(page: Page) -> Result[bytes, str]:
                 append_u64(buffer, location.physical_offset(), "index")?
                 append_u64(buffer, location.length, "index")?
                 append_bytes(buffer, location.digest)
-                if location.is_embedded():
-                    buffer[PAGE_VERSION_BYTE] = range_page_magic()[PAGE_VERSION_BYTE]
+                if location.is_cell_value():
+                    buffer[PAGE_VERSION_BYTE] = packed_page_magic()[PAGE_VERSION_BYTE]
+                    append_bytes(buffer, b"\x04")
+                elif location.is_embedded():
+                    if buffer[PAGE_VERSION_BYTE] < range_page_magic()[PAGE_VERSION_BYTE]:
+                        buffer[PAGE_VERSION_BYTE] = range_page_magic()[PAGE_VERSION_BYTE]
                     append_bytes(buffer, b"\x03")
                 elif location.is_shared():
                     if buffer[PAGE_VERSION_BYTE] < shared_page_magic()[PAGE_VERSION_BYTE]:
@@ -1122,6 +1149,11 @@ def shared_page_magic() -> bytes:
 def range_page_magic() -> bytes:
     """Fence leaf pages containing raw ranges from readers that require a key prefix at every offset."""
     return b"INCIDX\x00\x04"
+
+
+def packed_page_magic() -> bytes:
+    """Fence cell-backed locations from readers that require one contiguous logical value."""
+    return b"INCIDX\x00\x05"
 
 
 def page_file_magic() -> bytes:

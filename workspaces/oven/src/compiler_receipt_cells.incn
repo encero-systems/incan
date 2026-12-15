@@ -1,0 +1,242 @@
+"""Project canonical receipt cells for storage and decode selected evidence from its retained ranges."""
+
+from std.primitives.crumb import Budget
+from rust::std::rc import Rc
+from rust::std::vec import Vec
+from std.primitives.crumb.cell_read import cell
+from std.primitives.crumb.description_dictionary import Dictionary
+from std.primitives.crumb.encoding_buffer import offset_table_length, offset_width, valid_offset_width
+from std.primitives.crumb.encoding_cursor import EncodingCursor
+from std.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
+from std.primitives.crumb.encoding_index import offset_at
+from std.primitives.crumb.selectors import parse_type
+from std.primitives.crumb.values import Value
+from std.primitives.views import MappedFile, MappedView
+from pub::incan_platform.store import EXPECT_ANY, SegmentValue, Transaction
+from pub::incan_platform.store.cell_layout import CellLayout
+from pub::incan_platform.store.codec import KIND_VALUE, Write
+from pub::internal_models import decode_read_receipt_view
+from pub::internal_models.graph_crumb_fields import (
+    KEY_TYPE, REQUEST_TYPE, graph_read_budget, items, number, read_key, read_request, text, tuple_items,
+)
+from pub::internal_models.record_scope import valid_request
+from pub::internal_models.records import (
+    AbsentFact, DeletedFact, PreparationEvidence, READ_SCHEMA, ReadReceipt, ReadScope, ReadWitness, RevisionEvidence,
+    encode_record_key,
+)
+
+# The completed-read/3 description, in its canonical field ordering.
+const RESPONSE_BYTES: int = 0
+const OPERATIONS: int = 1
+const OUTPUT: int = 2
+const PROFILE: int = 3
+const RANK: int = 4
+const SCHEMA: int = 5
+const SELECTION: int = 6
+const SNAPSHOT: int = 7
+const WITNESSES: int = 8
+const FIELD_COUNT: int = 9
+
+
+pub def stage_receipt_cells(mut transaction: Transaction, key: str, canonical: bytes) -> Result[None, str]:
+    """Keep the original transport bytes for pending readers, with a projection only changed writes will use."""
+    backing = MappedFile.owned(canonical)?
+    view = match backing.view(0, backing.len()):
+        Some(found) => found
+        None => return Err("compiler receipt has no canonical backing")
+    Vec.push(transaction.writes, Rc.new(Write(
+        key=key, kind=KIND_VALUE, value=b"", expect=EXPECT_ANY, mapped=Some(view),
+        cell_projection=Some(receipt_cell_layout),
+    )))
+    return Ok(None)
+
+
+pub def receipt_cell_layout(value: MappedView) -> Result[CellLayout, str]:
+    """Partition a staged completed receipt without copying or decoding any witness cell."""
+    mut budget = graph_read_budget()?
+    fields = referenced_fields(value, value.len(), budget).map_err((error) => error.message())?
+    witnesses = witness_table(value, fields, budget).map_err((error) => error.message())?
+    spans = witnesses.spans(budget).map_err((error) => error.message())?
+    return Ok(CellLayout(prefix_bytes=witnesses.data, cells=spans))
+
+
+pub def decode_selected_receipt(value: SegmentValue) -> Result[ReadReceipt, str]:
+    """
+    1. Admit the selected receipt's written layout and its ordered witness ranges.
+    2. Decode each witness directly from the segment mapping at its original scope.
+    """
+    # 1. A predecessor's contiguous row already has the native decoder's input layout.
+    if len(value.cells) == 0:
+        return decode_read_receipt_view(value.view)
+    mut budget = graph_read_budget()?
+    fields = referenced_fields(value.view, value.len(), budget).map_err((error) => error.message())?
+    table = witness_table(value.view, fields, budget).map_err((error) => error.message())?
+    if table.data != value.view.len() or table.count != len(value.cells):
+        return Err("selected receipt has inconsistent witness boundaries")
+    spans = table.spans(budget).map_err((error) => error.message())?
+
+    # 2. The selected frame already authenticated its canonical bytes, including the cell list's offset table.
+    mut reader = ReceiptHeader.open(value.view, fields, budget)
+    mut receipt = reader.read()?
+    witness_type = f"tuple<string,{REQUEST_TYPE},list<string>>"
+    witness_node = parse_type(witness_type, budget).map_err((error) => error.message())?
+    dictionary = Dictionary(entries=[], slots={})
+    for position in range(len(spans)):
+        offset, length = spans[position]
+        witness = value.cells[position]
+        if witness.len() != length:
+            return Err("selected receipt has a witness with a different extent")
+        encoded = cell(witness_node, witness, offset, dictionary, budget).map_err((error) => error.message())?
+        receipt.witnesses.append(read_witness(encoded, receipt.scope)?)
+    return Ok(receipt)
+
+
+model ReceiptTable:
+    """The canonical offset table for fields or witnesses, independent of where the cell payload is mapped."""
+
+    view: MappedView
+    origin: int
+    width: int
+    count: int
+    data: int
+    end: int
+
+    pub def span(self, position: int, mut budget: Budget) -> Result[tuple[int, int], BinaryError]:
+        """Find one ordered extent in the logical receipt."""
+        left = offset_at(self.view, position, self.width, self.origin, budget)?
+        right = offset_at(self.view, position + 1, self.width, self.origin, budget)?
+        if left > right or right > self.end - self.data:
+            return Err(failure(BinaryFailure.InvalidOffsets, self.origin))
+        return Ok((self.data + left, right - left))
+
+    pub def spans(self, mut budget: Budget) -> Result[list[tuple[int, int]], BinaryError]:
+        """Verify the complete logical partition once, including its initial and terminal offsets."""
+        mut previous = offset_at(self.view, 0, self.width, self.origin, budget)?
+        if previous != 0:
+            return Err(failure(BinaryFailure.InvalidOffsets, self.origin))
+        mut result: list[tuple[int, int]] = []
+        for position in range(1, self.count + 1):
+            current = offset_at(self.view, position, self.width, self.origin, budget)?
+            if current <= previous or current > self.end - self.data:
+                return Err(failure(BinaryFailure.InvalidOffsets, self.origin))
+            result.append((self.data + previous, current - previous))
+            previous = current
+        if previous != self.end - self.data:
+            return Err(failure(BinaryFailure.InvalidOffsets, self.origin))
+        return Ok(result)
+
+
+def referenced_fields(view: MappedView, total: int, mut budget: Budget) -> Result[ReceiptTable, BinaryError]:
+    """Locate the fields of the canonical completed-read row without reopening the cell payloads."""
+    mut cursor = EncodingCursor.create(view)?
+    if cursor.take(7, budget)?.to_bytes() != b"CRMB\x01\x01\x00":
+        return Err(failure(BinaryFailure.UnsupportedProfile, 0))
+    envelope_bytes = cursor.length(budget)?
+    if envelope_bytes != total - cursor.absolute() or cursor.length(budget)? != 1 or cursor.byte(budget)? != 1:
+        return Err(failure(BinaryFailure.MissingDescription, cursor.absolute()))
+    if cursor.frame(budget)?.to_bytes() != b"readrc\x00":
+        return Err(failure(BinaryFailure.InvalidSelector, cursor.absolute()))
+    _ = cursor.take(32, budget)?
+    if cursor.length(budget)? != 1 or cursor.length(budget)? != 0:
+        return Err(failure(BinaryFailure.RecordIndex, cursor.absolute()))
+    size = cursor.length(budget)?
+    if size != total - cursor.absolute():
+        return Err(failure(BinaryFailure.InvalidOffsets, cursor.absolute()))
+    return read_table(cursor, FIELD_COUNT, total, budget)
+
+
+def witness_table(view: MappedView, fields: ReceiptTable, mut budget: Budget) -> Result[ReceiptTable, BinaryError]:
+    """Read the witness list's offset table while leaving every witness in place."""
+    origin, length = fields.span(WITNESSES, budget)?
+    prefix = match view.slice(origin, view.len() - origin):
+        Some(found) => found
+        None => return Err(failure(BinaryFailure.Truncated, origin))
+    mut cursor = EncodingCursor.create(prefix, origin)?
+    count = cursor.length(budget)?
+    return read_table(cursor, count, origin + length, budget)
+
+
+def read_table(
+    mut cursor: EncodingCursor, count: int, end: int, mut budget: Budget,
+) -> Result[ReceiptTable, BinaryError]:
+    """Admit a bounded canonical table against the logical row extent, even if its data lives in other ranges."""
+    width = cursor.byte(budget)?
+    origin = cursor.absolute()
+    if not valid_offset_width(width) or count > cursor.remaining() // width:
+        return Err(failure(BinaryFailure.InvalidOffsets, origin))
+    table_bytes = offset_table_length(count, width).map_err((error) => primitive(error, origin))?
+    table = cursor.take(table_bytes, budget)?
+    data = cursor.absolute()
+    if data > end or offset_width(end - data).map_err((error) => primitive(error, origin))? != width:
+        return Err(failure(BinaryFailure.InvalidOffsets, origin))
+    return Ok(ReceiptTable(view=table, origin=origin, width=width, count=count, data=data, end=end))
+
+
+class ReceiptHeader:
+    """Decode the canonical header facts through the same primitive cell types as the completed-read codec."""
+
+    view: MappedView
+    fields: ReceiptTable
+    budget: Budget
+
+    @staticmethod
+    pub def open(view: MappedView, fields: ReceiptTable, budget: Budget) -> ReceiptHeader:
+        """Bind the canonical header view to the already admitted field table."""
+        return ReceiptHeader(view=view, fields=fields, budget=budget)
+
+    pub def read(mut self) -> Result[ReadReceipt, str]:
+        """Recover the scope, preparation evidence and counts before binding any witness to them."""
+        schema = text(self.field(SCHEMA, "string")?)?
+        if schema != READ_SCHEMA:
+            return Err("unsupported compiler read receipt schema")
+        scope = ReadScope(
+            snapshot=text(self.field(SNAPSHOT, "string")?)?,
+            profile=text(self.field(PROFILE, "string")?)?,
+        )
+        operations = number(self.field(OPERATIONS, "i64")?)?
+        response = number(self.field(RESPONSE_BYTES, "i64")?)?
+        if scope.snapshot == "" or scope.profile == "" or operations < 0 or response < 0:
+            return Err("compiler read receipt has incomplete scope or counters")
+        return Ok(ReadReceipt(
+            schema=schema, scope=scope, operations=operations, response_bytes=response, witnesses=[],
+            preparation=PreparationEvidence(
+                output=read_key(self.field(OUTPUT, KEY_TYPE)?)?,
+                rank_certificate=text(self.field(RANK, "string")?)?,
+                selector_witnesses=text(self.field(SELECTION, "string")?)?,
+            ),
+        ))
+
+    def field(mut self, position: int, spelling: str) -> Result[Value, str]:
+        """Decode only this validated typed field from the retained canonical header prefix."""
+        start, length = self.fields.span(position, self.budget).map_err((error) => error.message())?
+        field = match self.view.slice(start, length):
+            Some(found) => found
+            None => return Err("compiler read receipt header is truncated")
+        node = parse_type(spelling, self.budget).map_err((error) => error.message())?
+        return cell(node, field, start, Dictionary(entries=[], slots={}), self.budget).map_err(
+            (error) => error.message(),
+        )
+
+
+def read_witness(value: Value, scope: ReadScope) -> Result[ReadWitness, str]:
+    """Bind the witness's own typed request and evidence to the enclosing receipt scope."""
+    fields = tuple_items(value, 3)?
+    kind = text(fields[0])?
+    request = read_request(fields[1])?
+    _ = encode_record_key(request.key)?
+    evidence = items(fields[2])?
+    if not valid_request(request) or len(evidence) == 0:
+        return Err("compiler read witness has an invalid request or empty evidence")
+    first = text(evidence[0])?
+    if first == "":
+        return Err("compiler read witness has an invalid request or empty evidence")
+    match (kind, len(evidence)):
+        ("present", 3) =>
+            return Ok(ReadWitness.Found(
+                RevisionEvidence(scope=scope, request=request, revision=first, semantic_digest=text(evidence[1])?),
+                text(evidence[2])?,
+            ))
+        ("deleted", 1) => return Ok(ReadWitness.Deleted(DeletedFact(scope=scope, request=request, revision=first)))
+        ("absent", 1) => return Ok(ReadWitness.Absent(AbsentFact(scope=scope, request=request, exclusion_digest=first)))
+        ("members", 2) => return Ok(ReadWitness.Members(scope, request, first, text(evidence[1])?))
+        _ => return Err("unknown or malformed compiler read witness")

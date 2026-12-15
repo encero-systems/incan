@@ -1,0 +1,85 @@
+"""The store row that binds a canonical prefix to ordered cells in its own segment."""
+
+from std.primitives.crumb import operation_budget
+from std.primitives.crumb.values import IntegerValue, Value
+from std.primitives.views import MappedView
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure
+from loaf.store.record_rows import StoreRow
+
+const CELL_VALUE_SELECTOR: bytes = b"stclls\x00"
+
+
+pub model CellValueRow:
+    """The original row prefix and a bounded dictionary view for each original suffix cell."""
+
+    pub prefix: MappedView
+    pub cells: list[MappedView]
+    pub length: int
+
+
+pub def encode_cell_value(key: str, prefix: MappedView, ranges: list[tuple[int, int]]) -> Result[bytes, StoreError]:
+    """Write the canonical-prefix and ordered cell-range facts under the versioned storage description."""
+    return shape().encode(key, [Value.Binary(prefix.to_bytes()), Value.List([
+        Value.Tuple([number(offset), number(length)]) for offset, length in ranges
+    ])])
+
+
+pub def read_cell_value(
+    key: str, descriptor: MappedView, dictionary: MappedView,
+) -> Result[CellValueRow, StoreError]:
+    """Borrow the logical value's parts from the mapped descriptor and its bounded same-segment dictionary."""
+    mut budget = operation_budget().map_err((error) => failure(StoreFailure.Integrity, key, error.message()))?
+    description = shape()
+    row = description.read_view(key, descriptor, budget)?
+    prefix = description.binary_field(key, row, 0, budget)?
+    offsets = match description.field(key, row, 1, budget)?:
+        Value.List(values) => values
+        _ => return Err(invalid_range(key))
+    mut cells: list[MappedView] = []
+    mut length = prefix.len()
+    for pair in offsets:
+        offset, size = extent(key, pair)?
+        if size <= 0 or size > 9223372036854775807 - length:
+            return Err(invalid_range(key))
+        match dictionary.slice(offset, size):
+            Some(cell) => cells.append(cell)
+            None => return Err(invalid_range(key))
+        length += size
+    return Ok(CellValueRow(prefix=prefix, cells=cells, length=length))
+
+
+def shape() -> StoreRow:
+    """A versioned record with independent identities for the prefix and ordered witness-range facts."""
+    return StoreRow.define(CELL_VALUE_SELECTOR, "incan.store.cell-backed-value/1", [
+        ("canonical_prefix", "binary"),
+        ("cell_ranges", "list<tuple<i64,i64>>"),
+    ])
+
+
+def number(value: int) -> Value:
+    """Write one segment coordinate as a typed signed integer."""
+    return Value.Integer(IntegerValue.Signed(value.saturating_resize[i128]()))
+
+
+def extent(key: str, pair: Value) -> Result[tuple[int, int], StoreError]:
+    """Require one pair of nonnegative host-sized coordinates."""
+    if let Value.Tuple(fields) = pair:
+        if len(fields) == 2:
+            return Ok((coordinate(key, fields[0])?, coordinate(key, fields[1])?))
+    return Err(invalid_range(key))
+
+
+def coordinate(key: str, value: Value) -> Result[int, StoreError]:
+    """Refuse a coordinate that cannot name a range of the dictionary mapping."""
+    if let Value.Integer(IntegerValue.Signed(signed)) = value:
+        converted: Option[int] = signed.try_resize()
+        if let Some(result) = converted:
+            if result >= 0:
+                return Ok(result)
+    return Err(invalid_range(key))
+
+
+def invalid_range(key: str) -> StoreError:
+    """Describe a packed value that does not select valid ranges of its segment."""
+    return failure(StoreFailure.Integrity, key, "invalid segment-local cell range")

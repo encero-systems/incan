@@ -1,13 +1,12 @@
 """Authenticate receipt frames and reuse their verified namespace metadata across leased selections."""
 
-from pub::incan_platform.store import Lookup, Snapshot, locate_value, read_frame
+from pub::incan_platform.store import Lookup, SegmentValue, Snapshot, locate_value, read_frame
 from pub::incan_platform.store.index import Location
 from pub::incan_platform.trace import Operation
-from pub::internal_models import decode_read_receipt_view
 from pub::internal_models.records import encode_record_key
-from std.primitives.views import MappedView
 from compiler_graph_rows import Evaluation
 from compiler_plan_reads import PlanReads
+from compiler_receipt_cells import decode_selected_receipt
 from graph_read_demands import note_graph_demand
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.error_text import store_result
@@ -21,7 +20,7 @@ pub def receipt_record_key(receipt_root: str) -> str:
     return "incan.engine.receipt\t" + receipt_root
 
 
-pub def authenticated_receipt(selected: Snapshot, receipt_root: str) -> Result[MappedView, str]:
+pub def authenticated_receipt(selected: Snapshot, receipt_root: str) -> Result[SegmentValue, str]:
     """Borrow one receipt from the exact frame named by the pinned graph."""
     key = receipt_record_key(receipt_root)
     location = receipt_location(selected, key)?
@@ -35,11 +34,11 @@ def receipt_location(selected: Snapshot, key: str) -> Result[Location, str]:
         None => return Err("selected compiler evaluation is incomplete")
 
 
-def receipt_frame(selected: Snapshot, key: str, location: Location) -> Result[MappedView, str]:
+def receipt_frame(selected: Snapshot, key: str, location: Location) -> Result[SegmentValue, str]:
     """Authenticate the selected key and digest against the physical frame."""
     note_graph_demand("receipt-frame", selected, key)
     match store_result(read_frame(selected.root, key, location))?:
-        Lookup.Found(mapped) => return Ok(mapped.view)
+        Lookup.Found(mapped) => return Ok(mapped)
         Lookup.Deleted | Lookup.Absent => return Err("selected compiler evaluation is incomplete")
 
 
@@ -110,10 +109,10 @@ pub class ReceiptProjectionCache:
                 if prior.matches(location, stamp):
                     validate_receipt_authority(prior.profile, prior.output, evaluation)?
                     return Ok(prior.certificate)
-        mapped = match frames.frame(selected, key, "receipt-frame", Some(location))?:
+        mapped = match frames.segment_value(selected, key, "receipt-frame", Some(location))?:
             Some(found) => found
             None => return Err("selected compiler evaluation is incomplete")
-        receipt = decode_read_receipt_view(mapped)?
+        receipt = decode_selected_receipt(mapped)?
         output = encode_record_key(receipt.preparation.output)?
         certificate = receipt.preparation.rank_certificate
         validate_receipt_authority(receipt.scope.profile, output, evaluation)?

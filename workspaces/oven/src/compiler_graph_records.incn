@@ -13,10 +13,10 @@ from pub::internal_models.record_scope import checked_row_family, checked_row_re
 from pub::internal_models.source_value_records import SOURCE_PROFILE
 from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
-from std.primitives.views import MappedView
 from pub::incan_platform.store import (
     EXPECT_ANY,
     Lookup,
+    SegmentValue,
     Snapshot,
     Transaction,
     begin,
@@ -34,7 +34,7 @@ from pub::incan_platform.store import (
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, matches_value_frame
 from pub::incan_platform.store.index import Location
 from pub::incan_platform.store.view_layers import visible_entries_for_prefixes, visible_prefix_entries
-from pub::internal_models import ProducerRank, decode_read_receipt_view, encode_read_receipt
+from pub::internal_models import ProducerRank, encode_read_receipt
 from pub::internal_models.records import (
     ReadReceipt,
     ReadWitness,
@@ -46,6 +46,7 @@ from pub::internal_models.records import (
 pub from compiler_graph_witnesses import witness_request, witnesses_validate
 pub from compiler_receipt_projections import ReceiptProjectionCache
 from compiler_receipt_projections import authenticated_receipt, receipt_record_key, validate_receipt_authority
+from compiler_receipt_cells import decode_selected_receipt, stage_receipt_cells
 from compiler_graph_rows import (
     Evaluation,
     IncomingEdge,
@@ -195,12 +196,12 @@ pub def prepare_evaluation(
     edges = normalized_edges(receipt.witnesses)?
     receipt_bytes = encode_read_receipt(receipt)?
     receipt_root = content_digest(receipt_bytes)
-    receipt_key = "incan.engine.receipt\t" + receipt_root
+    receipt_key = receipt_record_key(receipt_root)
     evaluation_key = evaluation_record_key(receipt.scope.profile, value_key)
     evaluation = encode_evaluation(receipt.scope.profile, value_key, claim_key, value_digest, receipt_root, rank)?
 
     stage_put(transaction, value_key, value)
-    stage_put(transaction, receipt_key, receipt_bytes)
+    stage_receipt_cells(transaction, receipt_key, receipt_bytes)?
     stage_put(transaction, evaluation_key, evaluation)
     stage_put(transaction, output_index_key(receipt.scope.profile, value_key)?, encode_pointer(value_key)?)
     forward = forward_reads(value_key, receipt.scope.profile, edges)
@@ -284,19 +285,19 @@ def sized_evaluation_authority(
         None => return Ok(None)
     mapped = evaluation_receipt_frame(selected, evaluation, plan_reads)?
     receipt_bytes = mapped.len()
-    receipt = decode_read_receipt_view(mapped)?
+    receipt = decode_selected_receipt(mapped)?
     validate_receipt_authority(receipt.scope.profile, encode_record_key(receipt.preparation.output)?, evaluation)?
     return Ok(Some((evaluation, receipt, receipt_bytes)))
 
 
 def evaluation_receipt_frame(
     selected: Snapshot, evaluation: Borrowed[Evaluation], plan_reads: PlanReads,
-) -> Result[MappedView, str]:
+) -> Result[SegmentValue, str]:
     """Share authentication of the same lowering receipt during reuse and retirement."""
     if evaluation.profile != LOWERING_PROFILE:
         return authenticated_receipt(selected, evaluation.receipt_root)
-    key = "incan.engine.receipt\t" + evaluation.receipt_root
-    match plan_reads.frame(selected, key, "receipt-frame")?:
+    key = receipt_record_key(evaluation.receipt_root)
+    match plan_reads.segment_value(selected, key, "receipt-frame")?:
         Some(frame) => return Ok(frame)
         None => return Err("selected compiler evaluation is incomplete")
 
@@ -951,7 +952,7 @@ def retire_edges(
         evaluation = match selected_evaluation(selected, reader, profile, plan_reads)?:
             Some(found) => found
             None => return Err("a selected output has no evaluation to retire its reads from")
-        receipt = decode_read_receipt_view(evaluation_receipt_frame(selected, evaluation, plan_reads)?)?
+        receipt = decode_selected_receipt(evaluation_receipt_frame(selected, evaluation, plan_reads)?)?
         validate_receipt_authority(receipt.scope.profile, encode_record_key(receipt.preparation.output)?, evaluation)?
         for read in forward_reads(reader, profile, normalized_edges(receipt.witnesses)?):
             earlier.append(read)

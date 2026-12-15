@@ -1,6 +1,8 @@
 """Share immutable segment mappings while requests and their value views use them."""
 
 from rust::std::sync import Arc, Weak
+from rust::std::vec import Vec
+from std.primitives.hash import sha256
 from std.primitives.views import MappedFile, MappedView
 from loaf.store.path import StoreIoError, StorePath
 
@@ -8,19 +10,47 @@ const PRUNE_INTERVAL: int = 64
 
 
 pub model SegmentValue:
-    """A bounded value and the owner that lets other reads find its backing mapping."""
+    """A bounded logical value and the owner that lets other reads find its backing mapping."""
 
     pub view: MappedView
     owner: Arc[MappedFile]
+    pub cells: list[MappedView] = []
+    logical_length: Option[int] = None
 
     @staticmethod
     pub def anchored(view: MappedView, owner: Arc[MappedFile]) -> SegmentValue:
         """Return a checked value with the same mapping owner the store looked up."""
         return SegmentValue(view=view, owner=owner)
 
+    @staticmethod
+    pub def with_cells(prefix: MappedView, cells: list[MappedView], length: int, owner: Arc[MappedFile]) -> SegmentValue:
+        """Retain the authenticated logical prefix and its ordered suffix cells from the same backing."""
+        return SegmentValue(view=prefix, owner=owner, cells=cells, logical_length=Some(length))
+
     pub def len(self) -> int:
         """Return the size of the value range."""
+        if let Some(length) = self.logical_length:
+            return length
         return self.view.len()
+
+    pub def content_digest(self) -> bytes:
+        """Hash the complete logical payload in its original order, including any borrowed suffix cells."""
+        mut digest = sha256.new()
+        digest.update_view(self.view)
+        for cell in self.cells:
+            digest.update_view(cell)
+        return digest.finalize_bytes()
+
+    pub def copy_bytes(self) -> bytes:
+        """Copy the complete value only for a caller that owns its canonical bytes."""
+        if len(self.cells) == 0:
+            return self.view.to_bytes()
+        mut value: list[u8] = []
+        value.reserve_exact(self.len())
+        Vec.extend_from_slice(value, self.view.0.as_bytes())
+        for cell in self.cells:
+            Vec.extend_from_slice(value, cell.0.as_bytes())
+        return value
 
     pub def mapping(self) -> Arc[MappedFile]:
         """Share the backing handle with a reader that retains several frames."""

@@ -46,7 +46,7 @@ def start(arguments: list[str]) -> Result[i32, str]:
     mut seed = ""
     if standard:
         seed = select_seed_source(
-            location.repo, bootstrap_home, get_or(SEED_SOURCE_OPTION, ""), previous, candidate, rebuild,
+            location.repo, bootstrap_home, get_or(SEED_SOURCE_OPTION, ""), previous, candidate, rebuild, Some(platform),
         )?
 
     # 2. The projected workspace binds every platform edge to the installed sources.

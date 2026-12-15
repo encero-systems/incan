@@ -1,0 +1,22 @@
+"""Describe writable cell ranges and the views retained by one selected value."""
+
+from std.primitives.views import MappedView
+
+pub const DIRECTORY_HEADER_BYTES: int = 16
+pub const DIRECTORY_ROW_BYTES: int = 88
+pub const CELL_BLOCK_LEN_BYTES: int = 8
+
+
+pub model CellLayout:
+    """A contiguous prefix and ordered cells covering the suffix of one canonical row."""
+
+    pub prefix_bytes: int
+    pub cells: list[tuple[int, int]]
+
+
+pub type CellLayoutProjection = Callable[(MappedView) -> Result[CellLayout, str]]
+
+
+pub def cell_segment_magic() -> bytes:
+    """Identify a segment whose directory is followed by a block of shared cells."""
+    return b"INCSEG\x00\x04"

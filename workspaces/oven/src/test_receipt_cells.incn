@@ -1,0 +1,200 @@
+"""Verify that segment-local witness sharing preserves complete receipt evidence and publication ownership."""
+
+from rust::std::env import current_exe
+from rust::std::mem import drop
+from rust::std::process import Command
+from rust::std::sync import Arc
+from std.environ import get_or
+from std.fs import Path
+from std.primitives.hash import sha256
+from std.encoding.hex import hexlify
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Lookup, Snapshot, Transaction, begin, commit, delete, get, locate_value, put
+from pub::incan_platform.store.codec import frame_prefix
+from pub::incan_platform.store.cell_layout import DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES
+from pub::incan_platform.store.index import Location
+from pub::incan_platform.store.segment_reads import SegmentValue
+from pub::internal_models import encode_read_receipt
+from pub::internal_models.records import (
+    AbsentFact, DeletedFact, MemberSelection, PreparationEvidence, READ_SCHEMA, ReadReceipt, ReadScope, ReadWitness,
+    RecordSelection, RevisionEvidence,
+)
+from compiler_graph_record_fixtures import key as record_key, record_request
+from compiler_receipt_cells import decode_selected_receipt, stage_receipt_cells
+from compiler_receipt_projections import receipt_record_key
+from pub::incan_platform.store import lookup
+from scratch import scratch_directory
+from store_path_conversion import collect_layouts, snapshot
+
+
+pub def test_packed_receipts_keep_exact_evidence_and_live_cells() -> Result[None, str]:
+    """Keep distinct receipt identities, one shared cell block, and all bytes reachable from either selected receipt."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("receipt-store")
+    base = store_result(snapshot(root))?
+    legacy = receipt("legacy", "original-scope")
+    legacy_bytes = encode_read_receipt(legacy)?
+    legacy_key = receipt_key(legacy_bytes)
+    mixed = store_result(commit(put(begin(base), legacy_key, legacy_bytes)))?
+    left = receipt("left", "left-scope")
+    right = receipt("right", "right-scope")
+    mut staged = begin(mixed)
+    left_key = stage_receipt(staged, left)?
+    right_key = stage_receipt(staged, right)?
+    selected = store_result(commit(staged))?
+    assert left_key != right_key
+    verify_shared_frame(selected, left_key, right_key, left, right)?
+    assert not address(selected, legacy_key)?.is_cell_value()
+    assert decode_selected_receipt(selected_value(selected, legacy_key)?)? == legacy
+
+    left_location = address(selected, left_key)?
+    path = root.joinpath("segments").joinpath(left_location.segment + ".seg")
+    retained = store_result(commit(delete(begin(selected), left_key)))?
+    drop(selected)
+    drop(mixed)
+    drop(base)
+    _ = store_result(collect_layouts(root))?
+    assert path.is_file()
+    assert decode_selected_receipt(selected_value(retained, right_key)?)? == right
+    retired = store_result(commit(delete(begin(retained), right_key)))?
+    drop(retained)
+    _ = store_result(collect_layouts(root))?
+    assert not path.exists()
+    assert store_result(get(retired, left_key))? is None and store_result(get(retired, right_key))? is None
+    assert decode_selected_receipt(selected_value(retired, legacy_key)?)? == legacy
+    return Ok(None)
+
+
+pub def test_interrupted_cell_publication_keeps_selected_receipts_readable() -> Result[None, str]:
+    """Cross the segment and CURRENT publication boundaries with a second packed batch."""
+    if get_or("INCAN_STORE_PROOF_CHILD", "") == "receipt-cells":
+        root = Path(get_or("INCAN_STORE_PROOF_ROOT", ""))
+        _ = publish_batch(root, "next")?
+        return Ok(None)
+    scratch = scratch_directory()?
+    for boundary in ["segment-installed", "current-replaced"]:
+        root = scratch.path().joinpath(boundary)
+        keys = publish_batch(root, "first")?
+        executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+        mut command = Command.new(executable)
+        command.arg("--exact").arg("test_interrupted_cell_publication_keeps_selected_receipts_readable")
+        command.arg("--test-threads=1")
+        command.env("INCAN_STORE_PROOF_CHILD", "receipt-cells").env("INCAN_STORE_PROOF_ROOT", root.0)
+        command.env("INCAN_STORE_CRASH_AFTER", boundary)
+        assert command.output().map_err((error) => str(error))?.status.code() == Some(86i32)
+        selected = store_result(snapshot(root))?
+        assert decode_selected_receipt(selected_value(selected, keys[0])?)? == receipt("first-left", "left-scope")
+        assert decode_selected_receipt(selected_value(selected, keys[1])?)? == receipt("first-right", "right-scope")
+        verify_interrupted_batch(selected, boundary == "current-replaced")?
+    return Ok(None)
+
+
+def verify_interrupted_batch(selected: Snapshot, committed: bool) -> Result[None, str]:
+    """Require the entire next batch only if the crashed writer switched CURRENT."""
+    for evidence in [receipt("next-left", "left-scope"), receipt("next-right", "right-scope")]:
+        name = receipt_key(encode_read_receipt(evidence)?)
+        if committed:
+            assert decode_selected_receipt(selected_value(selected, name)?)? == evidence
+        else:
+            assert store_result(get(selected, name))? is None
+    return Ok(None)
+
+
+def verify_shared_frame(
+    selected: Snapshot, left_key: str, right_key: str, left: ReadReceipt, right: ReadReceipt,
+) -> Result[None, str]:
+    """The logical keyed bytes match the predecessor format and both readers use one segment mapping."""
+    first = selected_value(selected, left_key)?
+    second = selected_value(selected, right_key)?
+    assert Arc.ptr_eq(first.mapping(), second.mapping())
+    assert len(first.cells) == 4 and len(second.cells) == 4
+    expected_cells = sum([cell.len() for cell in first.cells])
+    assert dictionary_length(first)? == expected_cells
+    assert decode_selected_receipt(first)? == left and decode_selected_receipt(second)? == right
+    for name, evidence in [(left_key, left), (right_key, right)]:
+        canonical = encode_read_receipt(evidence)?
+        location = address(selected, name)?
+        mut digest = sha256.new()
+        digest.update(store_result(frame_prefix(name.encode("utf-8")))?)
+        digest.update(canonical)
+        assert location.is_cell_value() and location.digest == digest.finalize_bytes()
+        assert store_result(get(selected, name))? == Some(canonical)
+    return Ok(None)
+
+
+def publish_batch(root: Path, label: str) -> Result[list[str], str]:
+    """Publish two logical receipts that choose the same ordered cell bytes under different scopes."""
+    mut writes = begin(store_result(snapshot(root))?)
+    left = stage_receipt(writes, receipt(label + "-left", "left-scope"))?
+    right = stage_receipt(writes, receipt(label + "-right", "right-scope"))?
+    _ = store_result(commit(writes))?
+    return Ok([left, right])
+
+
+def stage_receipt(mut writes: Transaction, evidence: ReadReceipt) -> Result[str, str]:
+    """Use the same canonical encoder and segment packing entry point as graph publication."""
+    encoded = encode_read_receipt(evidence)?
+    name = receipt_key(encoded)
+    stage_receipt_cells(writes, name, encoded)?
+    return Ok(name)
+
+
+def receipt(output: str, snapshot_name: str) -> ReadReceipt:
+    """Every witness kind, with selection and continuation evidence and scoped preparation counts."""
+    scope = ReadScope(snapshot=snapshot_name, profile="checker")
+    requested = record_request(record_key("input"))
+    mut members = requested.clone()
+    members.selection = RecordSelection.Members(MemberSelection(
+        selector="children", order="canonical", lower="", upper="", continuation="",
+    ))
+    return ReadReceipt(
+        schema=READ_SCHEMA, scope=scope, operations=4, response_bytes=109,
+        preparation=PreparationEvidence(
+            output=record_key(output), rank_certificate="namespace-rank", selector_witnesses="bound-selector",
+        ),
+        witnesses=[
+            ReadWitness.Found(
+                RevisionEvidence(scope=scope, request=requested, revision="binding", semantic_digest="semantic"),
+                "selected by exact path",
+            ),
+            ReadWitness.Deleted(DeletedFact(scope=scope, request=requested, revision="retired by exact key")),
+            ReadWitness.Absent(AbsentFact(scope=scope, request=requested, exclusion_digest="excluded by exact key")),
+            ReadWitness.Members(scope, members, "ordered membership digest", "continuation"),
+        ],
+    )
+
+
+def receipt_key(encoded: Borrowed[bytes]) -> str:
+    """The graph key addresses the full canonical receipt, including every logical witness."""
+    return receipt_record_key(hexlify(sha256.digest(encoded)))
+
+
+def dictionary_length(receipt: Borrowed[SegmentValue]) -> Result[int, str]:
+    """Measure the exact dictionary extent retained by the receipt's existing test mapping."""
+    backing = receipt.mapping()
+    header = match backing.as_ref().view(0, DIRECTORY_HEADER_BYTES):
+        Some(found) => found
+        None => return Err("fixture has no segment directory")
+    count = match header.read_u64_le(8):
+        Some(found) => int(found)
+        None => return Err("fixture has no directory row count")
+    extent = match backing.as_ref().view(DIRECTORY_HEADER_BYTES + count * DIRECTORY_ROW_BYTES, 8):
+        Some(found) => found
+        None => return Err("fixture has no shared cell extent")
+    match extent.read_u64_le(0):
+        Some(found) => return Ok(int(found))
+        None => return Err("fixture has no shared cell length")
+
+
+def address(selected: Snapshot, key: str) -> Result[Location, str]:
+    """Return one live selected location for the placement assertions."""
+    match store_result(locate_value(selected, key))?:
+        Some(found) => return Ok(found)
+        None => return Err(f"missing receipt location {key}")
+
+
+def selected_value(selected: Snapshot, key: str) -> Result[SegmentValue, str]:
+    """Require an authenticated frame, retaining its backing through receipt decoding."""
+    match store_result(lookup(selected, key))?:
+        Lookup.Found(found) => return Ok(found)
+        _ => return Err(f"missing receipt {key}")

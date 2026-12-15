@@ -60,7 +60,7 @@ def selected_range(
         return Err(bad_range(write.key))
     length = write.payload_length()
     parent = range_parent(latest, write, binding, locations, sources)?
-    if parent.is_embedded() or parent.is_shared() or parent.tombstone:
+    if parent.is_embedded() or parent.is_shared() or parent.tombstone or parent.is_cell_value():
         return Err(bad_range(write.key))
     prefix = frame_prefix(binding.container.encode("utf-8"))?
     digest = frame_digest(frame_prefix(write.key.encode("utf-8"))?, write)

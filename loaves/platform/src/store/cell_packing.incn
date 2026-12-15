@@ -1,0 +1,119 @@
+"""Pack only changed writes, sharing canonical suffix cells inside their next segment."""
+
+from rust::std::rc import Rc
+from std.primitives.hex import hexlify
+from std.primitives.views import MappedView
+from loaf.store.cell_rows import encode_cell_value
+from loaf.store.codec import KIND_VALUE, Write, frame_digest, frame_prefix
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure
+from loaf.store.index import view_digest
+
+
+pub model CellPacking:
+    """Replacement frames and the ordered immutable cell payloads they share in one segment."""
+
+    pub writes: list[Rc[Write]]
+    pub cells: list[MappedView]
+    pub length: int
+
+
+pub def pack_cell_writes(writes: Borrowed[list[Rc[Write]]]) -> Result[Option[CellPacking], StoreError]:
+    """
+    1. Visit pending canonical values that have an indexed suffix.
+    2. Use the dictionary layout only if those values actually share a cell.
+    """
+    # 1. Only the changes surviving index comparison can supply cells to a new segment.
+    mut packing = PendingCells()
+    for staged in writes:
+        packing.add(staged.as_ref())?
+
+    # 2. A segment with no sharing can retain the original value frames.
+    if not packing.repeated:
+        return Ok(None)
+    return Ok(Some(packing.finish(writes)?))
+
+
+model CellAddress:
+    """A dictionary entry's physical coordinate and its view for collision checks."""
+
+    offset: int
+    position: int
+
+
+model CellWrite:
+    """One canonical prefix and the exact coordinates replacing its suffix."""
+
+    prefix: MappedView
+    ranges: list[tuple[int, int]]
+
+
+class PendingCells:
+    """Share only exact cells in this publication batch and release their owners with the segment writer."""
+
+    rows: Dict[str, CellWrite] = {}
+    addresses: Dict[str, CellAddress] = {}
+    cells: list[MappedView] = []
+    length: int = 0
+    pub repeated: bool = false
+
+    pub def add(mut self, write: Borrowed[Write]) -> Result[None, StoreError]:
+        """Retain the complete staged row and determine the exact ranges it can share."""
+        if write.key in self.rows or write.kind != KIND_VALUE:
+            return Ok(None)
+        if let (Some(project), Some(value)) = (write.cell_projection, write.mapped):
+            layout = project(value).map_err((reason) => failure(StoreFailure.Format, write.key, reason))?
+            if len(layout.cells) == 0:
+                return Ok(None)
+            prefix = bounded(write.key, value, 0, layout.prefix_bytes)?
+            mut end = prefix.len()
+            mut ranges: list[tuple[int, int]] = []
+            for offset, length in layout.cells:
+                if offset != end or length <= 0:
+                    return Err(failure(StoreFailure.Format, write.key, "cell layout does not cover its row"))
+                cell = bounded(write.key, value, offset, length)?
+                ranges.append((self.place(write.key, cell)?, length))
+                end += length
+            if end != value.len():
+                return Err(failure(StoreFailure.Format, write.key, "cell layout leaves unaddressed bytes"))
+            self.rows[write.key] = CellWrite(prefix=prefix, ranges=ranges)
+        return Ok(None)
+
+    def place(mut self, key: str, cell: MappedView) -> Result[int, StoreError]:
+        """Use byte equality after the digest lookup and assign one offset to the first occurrence."""
+        digest = hexlify(view_digest(cell))
+        if let Some(prior) = self.addresses.get(digest):
+            if self.cells[prior.position].0.as_bytes() != cell.0.as_bytes():
+                return Err(failure(StoreFailure.Integrity, key, "cell digest collision"))
+            self.repeated = true
+            return Ok(prior.offset)
+        offset = self.length.clone()
+        self.addresses[digest] = CellAddress(offset=offset, position=len(self.cells))
+        self.length += cell.len()
+        self.cells.append(cell)
+        return Ok(offset)
+
+    pub def finish(self, writes: Borrowed[list[Rc[Write]]]) -> Result[CellPacking, StoreError]:
+        """Keep the original keyed digest while replacing each selected value's physical representation."""
+        mut packed: list[Rc[Write]] = []
+        for staged in writes:
+            let write: Borrowed[Write] = staged.as_ref()
+            if let Some(row) = self.rows.get(write.key):
+                prefix = frame_prefix(write.key.encode("utf-8"))?
+                binding = frame_digest(prefix, write)
+                length = len(prefix) + write.payload_length()
+                descriptor = encode_cell_value(write.key, row.prefix, row.ranges)?
+                packed.append(Rc.new(Write(
+                    key=write.key, kind=KIND_VALUE, value=descriptor, expect=write.expect,
+                    packed_identity=Some((binding, length)),
+                )))
+            else:
+                packed.append(staged.clone())
+        return Ok(CellPacking(writes=packed, cells=self.cells, length=self.length))
+
+
+def bounded(key: str, view: MappedView, offset: int, length: int) -> Result[MappedView, StoreError]:
+    """Require each part to remain in its own canonical source buffer."""
+    match view.slice(offset, length):
+        Some(part) => return Ok(part)
+        None => return Err(failure(StoreFailure.Format, key, "cell layout leaves its canonical row"))

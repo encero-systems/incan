@@ -4,13 +4,14 @@ from rust::std::rc import Rc
 from loaf.store import Lookup, Snapshot, lookup, read_frame
 from loaf.store.codec import (
     EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR, KIND_REMOVE, KIND_VALUE, Write,
-    binding_revision, matches_value_frame,
+    binding_revision, frame_digest, matches_value_frame,
 )
 from std.primitives.views import MappedView
 from loaf.store.files import StoreError, failure
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.index import Location
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
+from loaf.store.segment_reads import SegmentValue
 from loaf.store.view_layers import visible_entries_for_keys, visible_location
 
 
@@ -102,7 +103,7 @@ def needed(write: Borrowed[Write], found: Lookup) -> Result[bool, StoreError]:
         Lookup.Found(value) =>
             if (
                 write.kind == KIND_VALUE and value.len() == write.payload_length()
-                and matches_payload(write, value.view)
+                and matches_selected(write, value)
             ):
                 return Ok(false)
             if write.expect not in [EXPECT_ANY, EXPECT_REPAIR]:
@@ -110,6 +111,13 @@ def needed(write: Borrowed[Write], found: Lookup) -> Result[bool, StoreError]:
             return Ok(true)
         Lookup.Deleted => return Ok(write.kind == KIND_VALUE or write.kind == KIND_REMOVE)
         Lookup.Absent => return Ok(write.kind == KIND_VALUE)
+
+
+def matches_selected(write: Borrowed[Write], selected: Borrowed[SegmentValue]) -> bool:
+    """Compare the complete logical payload after the actual frame was authenticated."""
+    if len(selected.cells) > 0:
+        return frame_digest(b"", write) == selected.content_digest()
+    return matches_payload(write, selected.view)
 
 
 pub def matches_payload(write: Borrowed[Write], selected: MappedView) -> bool:
