@@ -347,6 +347,7 @@ impl CheckedUnit<'_> {
             &mut runtime_records,
             &mut plan_admissions,
             &self.dependencies.graph_body_records,
+            &self.dependencies.externs,
         )?;
         let surface = fragments
             .zip(program.manifest.as_ref())

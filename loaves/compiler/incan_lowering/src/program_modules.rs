@@ -1,5 +1,6 @@
 //! Reuse an ordinary module's verified contribution to the joined Plan.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
@@ -38,11 +39,12 @@ pub(crate) struct ModuleContext {
 }
 
 impl ModuleContext {
-    /// Name the joined native layouts, named positions and linkage domain once for their consumers.
+    /// Name the joined layouts and checked bindings without readdressing pages that the exact externs still admit.
     pub(crate) fn new(
         inventory: &Inventories,
         context: &BodyIrModule,
         keyed: &KeyedProducts<'_>,
+        checked_links: &BTreeSet<String>,
         arithmetic: bool,
     ) -> Option<Self> {
         let UnitNominals {
@@ -65,7 +67,7 @@ impl ModuleContext {
             named,
             model_names,
             enum_names,
-            &keyed.linked,
+            checked_links,
             &context.runtime_binding_scopes,
             &context.program_entrypoints,
             &keyed.generation,
@@ -165,6 +167,8 @@ impl ModuleInput {
 /// A complete module's previously checked slots and contribution to the ordinary unit inventories.
 pub(crate) struct PositionedModule {
     key: String,
+    /// Resident slots may skip decoding only when the exact link domain still agrees with their admission.
+    linked: Arc<BTreeSet<String>>,
     functions: Vec<FunctionSlot>,
     externals: Vec<ExternalFunction>,
     requests: Vec<Vec<u8>>,
@@ -242,9 +246,11 @@ impl PositionedModule {
         effects: ModuleEffects,
         carriers: &[EnumDeclaration],
         members: Arc<SettledMembers>,
+        linked: Arc<BTreeSet<String>>,
     ) -> Self {
         Self {
             key: input.context,
+            linked,
             functions: functions.to_vec(),
             externals: effects.externals,
             requests: effects.requests,
@@ -298,6 +304,7 @@ impl PositionedModule {
         }
         Ok(Some(Self {
             key: input.context.clone(),
+            linked: Arc::clone(&keyed.linked),
             functions,
             externals: reuse.externals.clone(),
             requests: reuse.requests.clone(),
@@ -425,8 +432,14 @@ fn reopen_member(
     ));
     let placed = place_mapped_product_record(&event.function, &positions)?;
     let resolved = nominal_references(&references)?;
-    let restored = admitted_function(&AdmittedPlanFunction::Bound(placed), &resolved, &keyed.linked, context)
-        .ok_or("positioned Plan module function cannot restore")?;
+    let restored = admitted_function(&AdmittedPlanFunction::Bound(placed), &resolved, &keyed.linked, context).map_err(
+        |reason| {
+            format!(
+                "positioned Plan module {owner} function {} cannot restore: {reason}",
+                member.function
+            )
+        },
+    )?;
     if restored.slot.name != member.function
         || restored
             .frames
@@ -510,19 +523,22 @@ impl OrdinaryModule<'_> {
         let miss = match &input {
             Err(reason) => *reason,
             Ok(_) if !positioned => "no matching selected positioned Plan page",
-            Ok(input) => match self.try_reuse(
-                input,
-                &page,
-                context,
-                program,
-                emitted,
-                inventories,
-                intrinsics,
-                names,
-                signatures,
-                admissions,
-                keyed,
-            )? {
+            Ok(input) => match self
+                .try_reuse(
+                    input,
+                    &page,
+                    context,
+                    program,
+                    emitted,
+                    inventories,
+                    intrinsics,
+                    names,
+                    signatures,
+                    admissions,
+                    keyed,
+                )
+                .map_err(crate::LoweringError::Admission)?
+            {
                 Ok(reuse) => return Ok(reuse),
                 Err(reason) => reason,
             },
@@ -621,9 +637,9 @@ impl OrdinaryModule<'_> {
             effects.publish(report, self.owner, input, carriers)?;
         }
         let module = match (input, content, members, admission.module_effects) {
-            (Some(input), Some(_), Some(members), Some(effects)) if effects.covers(functions, ordinary) => {
-                Some(PositionedModule::retain(input, functions, effects, carriers, members))
-            }
+            (Some(input), Some(_), Some(members), Some(effects)) if effects.covers(functions, ordinary) => Some(
+                PositionedModule::retain(input, functions, effects, carriers, members, Arc::clone(&keyed.linked)),
+            ),
             _ => None,
         };
         let complete = ordinary != 0 && ordinary == admission.finalized.len() && ordinary == page.events.len();
@@ -650,7 +666,9 @@ impl OrdinaryModule<'_> {
         let (Some(directory), Some(report)) = (keyed.directory, keyed.report) else {
             return Ok(Err("request has no Plan product report"));
         };
-        let cached = page.positioned_module().filter(|module| module.key == input.context);
+        let cached = page
+            .positioned_module()
+            .filter(|module| module.key == input.context && module.linked == keyed.linked);
         let reopened = if cached.is_none() {
             PositionedModule::reopen(input, page, self.owner, self.file, context, keyed)?
         } else {

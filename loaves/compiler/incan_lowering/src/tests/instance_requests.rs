@@ -1,6 +1,6 @@
 //! Generic instance requests a keyed product carries restore the exact overload they were made for.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
@@ -127,7 +127,7 @@ fn governed_generic_instances_use_the_selected_provider_witness() -> Result<(), 
         admitted: BTreeMap::new(),
         report: Some("report".into()),
         overflow_checks: false,
-        linked: BTreeSet::new(),
+        linked: Arc::default(),
     };
     let source = InstanceSource {
         source: "",

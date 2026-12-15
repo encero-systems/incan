@@ -683,17 +683,21 @@ fn input_difference(stored: &[String], current: &[String]) -> &'static str {
 }
 
 /// Restore an admitted product whose declarations resolved in the current unit: its function, the runtime it demands
-/// and the helper frames it carries, from the record already read. A product that does not restore is a miss.
+/// and the helper frames it carries, from the record already read. Retain the exact refusal for callers that
+/// authenticated a complete module rather than selecting a scalar cache candidate.
 pub fn admitted_function(
     function: &AdmittedPlanFunction,
     resolved: &[NominalReference],
     linked: &BTreeSet<String>,
     runtime_scope: &BodyIrModule,
-) -> Option<RestoredSlot> {
+) -> Result<RestoredSlot, String> {
     let placed = match function {
         AdmittedPlanFunction::Bound(placed) => placed,
         AdmittedPlanFunction::Independent(slot) => {
-            return resolved.is_empty().then(|| RestoredSlot {
+            if !resolved.is_empty() {
+                return Err("independent Plan slot has resolved declarations".into());
+            }
+            return Ok(RestoredSlot {
                 slot: slot.clone(),
                 runtime: Vec::new(),
                 frames: Vec::new(),
@@ -703,7 +707,7 @@ pub fn admitted_function(
     };
     let allow = |path: &str| sealed_runtime_path(runtime_scope, path);
     let pending = (!runtime_scope.runtime_binding_scopes.is_empty()).then_some(&allow as &dyn Fn(&str) -> bool);
-    placed.restore_slot(resolved, linked, pending).ok()
+    placed.restore_slot(resolved, linked, pending)
 }
 
 /// Admit deferred call demands only during ordinary planning, where the current sealed scope will resolve them.
