@@ -142,6 +142,7 @@ def test_release_census_shares_compilation_without_dropping_a_family() -> Result
     assert arguments[9:] == [family for family in FAMILIES]
     assert reference_census_jobs(1) == 1
     assert reference_census_jobs(4) == 2
+    assert reference_census_jobs(3, false) == 3
     worker = reference_worker_arguments(Path("source"), Path("out"), Path("home"), Path("lsp"), 4, 120, Path("cache"))
     assert worker == [
         "run",
@@ -156,6 +157,7 @@ def test_release_census_shares_compilation_without_dropping_a_family() -> Result
         "120",
         "cache",
     ]
+    assert reference_worker_arguments(Path("s"), Path("o"), Path("h"), Path("l"), 3, 120, Path("c"), false)[8] == "3"
     return Ok(None)
 
 

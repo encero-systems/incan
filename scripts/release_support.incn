@@ -1112,8 +1112,13 @@ pub def append_timing_file(destination: Path, source: Path) -> Result[None, str]
     return write(destination, text)
 
 
-pub def reference_census_jobs(release_jobs: int) -> int:
-    """Give the overlapped seed census at most half the release workers while always admitting one."""
+pub def reference_census_jobs(release_jobs: int, overlapped: bool = true) -> int:
+    """
+    Give a seed census that overlaps the candidate build at most half the release workers while always admitting one.
+    A release that adopts a bundle builds nothing beside it, so its census has them all.
+    """
+    if not overlapped:
+        return release_jobs
     if release_jobs <= 2:
         return 1
     return release_jobs // 2
@@ -1127,6 +1132,7 @@ pub def reference_worker_arguments(
     release_jobs: int,
     timeout_seconds: int,
     cache: Path,
+    overlapped: bool = true,
 ) -> list[str]:
     """Describe the internal Incan worker that owns the complete seed census and its private timings."""
     return [
@@ -1138,7 +1144,7 @@ pub def reference_worker_arguments(
         output.0,
         seed_home.0,
         seed_lsp.0,
-        str(reference_census_jobs(release_jobs)),
+        str(reference_census_jobs(release_jobs, overlapped)),
         str(timeout_seconds),
         cache.0,
     ]

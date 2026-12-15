@@ -60,6 +60,7 @@ from pub::incan_platform.children import spawn_unmasked
 from pub::incan_platform.directory_retention import remove_retained_tree
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from release_memory import await_release_headroom, guarded_release_memory
+from release_residents import ReleaseResidents
 from shared_residents import shared_places, spared_members
 from check_support import (
     compile_pattern, io_result, make_directory, read, repository_from_working_directory, write, write_stderr,
@@ -147,6 +148,8 @@ pub model Invocation:
     pub shared: list[str] = []
     # For a Loaf's own tests, the Loaf they build in place; empty for any other invocation.
     pub loaf: str = ""
+    # The next invocation compiles again in the workers this one leaves, so a pool that gives residents back keeps them.
+    pub serves_next: bool = false
 
 
 pub model Summary:
@@ -727,9 +730,14 @@ pub def run_all_failures(
     jobs: int,
     memory: int,
     ignored_prefix: int = 0,
+    quiet: Option[ReleaseResidents] = None,
 ) -> Result[list[int], str]:
-    """Run within the count and memory budgets, stopping after the first failure outside `ignored_prefix`."""
-    return Ok(run_pool(oven, planned, jobs, memory, ignored_prefix)?.failed)
+    """
+    Run within the count and memory budgets, stopping after the first failure outside `ignored_prefix`. With `quiet`,
+    whenever every started invocation has ended, those residents go back before the next one starts, unless one that
+    ended since the last give-back `serves_next`.
+    """
+    return Ok(run_pool(oven, planned, jobs, memory, ignored_prefix, quiet=quiet)?.failed)
 
 
 def run_pool(
@@ -740,6 +748,7 @@ def run_pool(
     ignored_prefix: int,
     order: list[int] = [],
     trace: Option[ReleaseTrace] = None,
+    quiet: Option[ReleaseResidents] = None,
 ) -> Result[PoolOutcome, str]:
     """
     Keep the positions this run admitted so earlier logs cannot stand in for unscheduled work. `order` is the order
@@ -756,6 +765,7 @@ def run_pool(
     mut started_count = 0
     pool_started = Instant.now()
     guarded_memory = guarded_release_memory(host_memory())
+    mut keep_residents = false
     while len(waiting) > 0 or len(active) > 0:
         settled = settle_active(active, ignored_prefix, trace)
         for position in settled.failed:
@@ -768,6 +778,13 @@ def run_pool(
         for item in active:
             if item.position not in still:
                 builds.finish(planned[item.position])
+                keep_residents = keep_residents or planned[item.position].serves_next
+        # Nothing the pool started is running, so only an invocation still waiting could use what they left in the home.
+        if let Some(residents) = quiet:
+            if len(active) > 0 and len(settled.running) == 0:
+                if not keep_residents:
+                    residents.retire()?
+                keep_residents = false
 
         ready = [index for index in waiting if builds.ready(planned[index], index)]
         if guarded_memory > 0 and len(ready) > 0 and len(settled.running) == 0:
