@@ -7,7 +7,7 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from pub::incan_platform.error_text import io_result
-from loaf.dwarf_line_program import LineAnchor, LineCoordinate
+from loaf.dwarf_line_program import LineAnchor, line_positions
 from loaf.files import make_directory, write
 from loaf.macho_debug_object import authored_debug_object
 
@@ -120,28 +120,6 @@ def archive_member(line: str, archives: Path) -> Result[Option[tuple[str, str]],
     if member == "" or Path(member).name() != member or Path(archive).parent().parent() != archives:
         return Err("Darwin debug map member is outside its admitted archive")
     return Ok(Some((archive, member)))
-
-
-def line_positions(rows: str) -> Result[Dict[str, list[LineAnchor]], str]:
-    """Index the same authenticated file anchors that the executable carries."""
-    mut result: Dict[str, list[LineAnchor]] = {}
-    for row in rows.split("\n"):
-        if row == "":
-            continue
-        fields = row.split("\t")
-        if len(fields) != 9:
-            return Err("malformed source-position row for the debug linker")
-        anchor = LineAnchor(
-            authored_start=LineCoordinate(line=int(fields[1]), column=int(fields[2])),
-            authored_end=LineCoordinate(line=int(fields[3]), column=int(fields[4])),
-            native_start=LineCoordinate(line=int(fields[5]), column=int(fields[6])),
-            native_end=LineCoordinate(line=int(fields[7]), column=int(fields[8])),
-        )
-        file = fields[0]
-        if file not in result:
-            result[file] = []
-        result[file].append(anchor)
-    return Ok(result)
 
 
 def debug_tool(arguments: list[str]) -> Result[str, str]:
