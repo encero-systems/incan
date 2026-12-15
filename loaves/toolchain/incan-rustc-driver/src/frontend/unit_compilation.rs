@@ -188,6 +188,19 @@ impl<'a> UnitIntake<'a> {
             )?,
             requests: incan_driver::session::imported_rust_paths(sources.modules()),
         };
+        if let Some(reuse) = &mut self.dependencies.native_library_reuse
+            && let Some(metadata) = self
+                .dependencies
+                .rustc_args
+                .iter_mut()
+                .find(|argument| argument.starts_with("-Cmetadata=incan-unit-"))
+        {
+            *metadata = reuse.mixed_disambiguator(
+                &self.unit.project_root,
+                sources.modules(),
+                sources.native_documentation(),
+            )?;
+        }
         let compiler = MixedCompiler::prepare(MixedInputs {
             source,
             project: &self.unit.project_root,
@@ -201,6 +214,7 @@ impl<'a> UnitIntake<'a> {
             overflow: self.unit.profile != "release",
         })?;
         let mut publication = None;
+        let mut native_library = None;
         let mut incan_graph = None;
         let receipt = self.receipt.clone();
         compiler.compile(declarations, |headers| {
@@ -219,7 +233,10 @@ impl<'a> UnitIntake<'a> {
                 .map_err(|error| error.to_string())?;
             let handoff = prepared.handoff;
             publication = handoff.publication;
+            native_library = handoff.native_library;
             Ok(MixedBodies {
+                source_positions: handoff.native_documentation,
+                archive_reused: native_library.as_ref().is_some_and(|receipt| receipt.reused),
                 plan: Arc::try_unwrap(handoff.plan).map_err(|_| "mixed native session retained the lowered plan")?,
                 report: handoff.plan_record_report,
                 definitions: handoff.compact_definitions.unwrap_or_default(),
@@ -232,6 +249,9 @@ impl<'a> UnitIntake<'a> {
             let mut staged = tempfile::NamedTempFile::new_in(parent)?;
             std::io::Write::write_all(&mut staged, &graph)?;
             staged.persist(path)?;
+        }
+        if !analysis_only && let Some(receipt) = native_library {
+            receipt.write(output)?;
         }
         if !analysis_only && let Some(products) = publication {
             let directory = output.parent().ok_or("mixed library output has no directory")?;
@@ -534,7 +554,7 @@ impl CheckedUnit<'_> {
 
         // Clove archives a checked binding links are found in the directories Oven compiled them into (RFC 159).
         let mut rustc_args = dependencies.rustc_args;
-        let native_library = if self.kind == UnitKind::Library && self.mixed_name.is_none() {
+        let native_library = if self.kind == UnitKind::Library {
             let metadata = crate::native_plan_report::library_metadata(
                 &plan,
                 &self.project_root,

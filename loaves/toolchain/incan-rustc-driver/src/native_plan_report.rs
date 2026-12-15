@@ -55,7 +55,9 @@ pub(crate) fn library_metadata(
     args: &mut [String],
     positions: &std::sync::Arc<crate::spans::NativeDocumentation>,
 ) -> Result<Option<usize>, String> {
-    let Some(metadata) = args.iter().position(|arg| arg.starts_with("-Cmetadata=incan-unit-")) else {
+    let Some(metadata) = args.iter().position(|arg| {
+        arg.starts_with("-Cmetadata=incan-unit-") || arg.starts_with("-Cmetadata=incan-mixed-library-")
+    }) else {
         return Ok(None);
     };
     let (_, plan_digest) = incan_mir_plan_native::with_logical_span_paths(root, || {

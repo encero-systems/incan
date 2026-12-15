@@ -56,6 +56,8 @@ pub(crate) struct MixedBodies {
     pub(crate) report: Option<PathBuf>,
     pub(crate) definitions: Vec<incan_mir_plan_native::AdmittedDefinition>,
     pub(crate) source_texts: std::collections::BTreeMap<String, String>,
+    pub(crate) source_positions: Arc<crate::spans::NativeDocumentation>,
+    pub(crate) archive_reused: bool,
 }
 
 /// The immutable rustc invocation surviving the handoff from source intake to the body continuation.
@@ -149,6 +151,8 @@ impl MixedCompiler {
                 deferred: None,
             },
             capture: None,
+            archive_reused: false,
+            native_codegen: None,
             project: self.project,
             graph: self.graph,
             observation: None,
@@ -185,6 +189,8 @@ struct Mixed<F> {
     refusal: Option<String>,
     native: Callbacks,
     capture: Option<crate::spans::CapturedSourceScope>,
+    archive_reused: bool,
+    native_codegen: Option<tracing::span::EnteredSpan>,
     project: PathBuf,
     graph: Option<PathBuf>,
     observation: Option<crate::rust_codegraph::StagedObservation>,
@@ -265,9 +271,16 @@ where
                 }
             }
         }
-        if self.analysis_only {
+        if self.analysis_only || self.archive_reused {
             rustc_driver::Compilation::Stop
         } else {
+            self.native_codegen = Some(
+                tracing::trace_span!(
+                    target: "incan::invocation", "incan_rustc_driver::mixed_native_compile",
+                    crate_name = %tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE)
+                )
+                .entered(),
+            );
             self.native.after_analysis(compiler, tcx)
         }
     }
@@ -297,6 +310,7 @@ where
         let headers = RustAbiCache::decode_owned(bytes).map_err(|error| error.to_string())?;
         let finish = self.finish.take().ok_or("the mixed body phase already ran")?;
         let bodies = finish(Arc::new(headers))?;
+        self.archive_reused = bodies.archive_reused;
         let plan = PlanReader::for_unit(
             Arc::new(bodies.plan),
             bodies.report.as_deref(),
@@ -313,6 +327,7 @@ where
         self.capture = Some(crate::spans::captured_source_scope(
             crate::spans::CapturedSourceInput {
                 texts: bodies.source_texts,
+                documentation: bodies.source_positions,
                 ..Default::default()
             },
             crate::spans::CapturedSourceNames::Diagnostics,
