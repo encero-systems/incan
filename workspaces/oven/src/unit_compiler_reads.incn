@@ -48,8 +48,6 @@ pub def unit_compiler_reads(
     reads.extend(rust_fact_files(interfaces))
     if unit.graph_rust_cache != "":
         reads.append(unit.graph_rust_cache)
-    if unit.graph_rust_slots != "":
-        reads.append(unit.graph_rust_slots)
     if let Some(index) = unit.search_index:
         reads.append(index)
     if toolchain.captured_source_directory != "":

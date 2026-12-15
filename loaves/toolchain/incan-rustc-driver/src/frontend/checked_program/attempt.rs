@@ -28,6 +28,8 @@ pub(super) struct AttemptRequest<'a> {
     pub(super) resident: bool,
     pub(super) receipt: &'a RefusalReceipt,
     pub(super) graph_body_output: Option<PathBuf>,
+    /// Witnesses from this activation, including selectors a completed owner will not look up again on retry.
+    pub(super) rust_lookup_capture: Option<incan_frontend::loaf_index::RustLookupCapture>,
     pub(super) collect_codegraph: bool,
     pub(super) inspection: bool,
     /// Check the library's sources for its checked metadata only: no Rust facts and no native verification.
@@ -319,6 +321,9 @@ fn analyzed_attempt(
         )?,
     };
     let library = unit.kind == UnitKind::Library;
+    if let Some(capture) = &request.rust_lookup_capture {
+        session.capture_rust_lookup_witnesses(capture);
+    }
     let mut observers = AttemptObservers {
         callable_products: callable_products::CallableProducts::prepare(unit, &mut session),
         graph_body_output: graph_body_output::GraphBodyOutput::prepare(
