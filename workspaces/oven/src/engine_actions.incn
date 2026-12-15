@@ -30,6 +30,7 @@ from pub::incan_platform.store import (
     Publication, PublicationOrder, SnapshotAdmission, Transaction, begin as begin_selection, commit,
     read_counts, measure_frame_reads, finish_frame_reads, begin_request_reads, end_request_reads,
 )
+from pub::incan_platform.store.segment_reads import begin_segment_reads, end_segment_reads
 from observation import FileDigest, trace
 from jec import begin, record
 from pub::incan_platform.trace import Operation
@@ -96,12 +97,14 @@ pub def finish_request(
     reasons the request records travel back with its completion, so they reach the caller's own trace channel.
     """
     begin_command()
+    begin_segment_reads()
     serve_from(pending.directory)
     collect_reasons()
     mut action = pending.clone()
     settled = settled_request(store, admission, action, channel, receipts)
     notes = "\n".join(collected_reasons())
     served()
+    end_segment_reads()
     end_command()
     mut ready = settled?
     ready.message.notes = notes

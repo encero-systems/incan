@@ -9,7 +9,8 @@ from pub::incan_platform.store import (
     Lookup, Snapshot, begin, begin_request_reads, commit, end_request_reads, finish_frame_reads, get, locate_value, owned,
     delete, measure_frame_reads, put, read_frame,
 )
-from pub::incan_platform.store.index import Location
+from pub::incan_platform.store.files import index_failure
+from pub::incan_platform.store.index import Location, page_file
 from pub::incan_platform.store.value_ranges import stage_value_range
 from scratch import scratch_directory
 from store_path_conversion import collect_layouts, compact, snapshot, store_path
@@ -38,6 +39,27 @@ pub def test_thousands_of_frames_reuse_the_same_segment_mapping() -> Result[None
     result = read_after_rename(current, segment, count)
     end_request_reads()
     return result
+
+
+pub def test_distinct_index_pages_share_one_pack_mapping() -> Result[None, str]:
+    """Keep opening new pages from an admitted immutable pack only for the life of the request."""
+    scratch = scratch_directory()?
+    current = populated(scratch.path(), 128)?
+    pack = store_result(page_file(current.root, current.index).map_err(index_failure))?
+    begin_request_reads()
+    result = read_distinct_pages(current, pack.value)
+    end_request_reads()
+    result?
+    assert get(current, "60").is_err(), "the request retained an index pack mapping after it ended"
+    return Ok(None)
+
+
+def read_distinct_pages(current: Snapshot, pack: str) -> Result[None, str]:
+    """Make another map of this pack fail before selecting a distinct leaf."""
+    assert store_result(get(current, "0"))? == Some(b"0")
+    rename(pack, pack + ".renamed").map_err((error) => str(error))?
+    assert store_result(get(current, "99"))? == Some(b"99")
+    return Ok(None)
 
 
 pub def test_a_collected_segment_is_released_when_its_request_ends() -> Result[None, str]:

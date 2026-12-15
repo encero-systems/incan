@@ -93,6 +93,7 @@ from project_source_identity import ProjectSourceIdentity, project_source_identi
 from source_identity_inputs import SOURCE_OPTION, SOURCE_UNAVAILABLE
 from pub::incan_platform.trace import WorkObserver
 from pub::incan_platform.store.files import observe_work
+from pub::incan_platform.store.segment_reads import begin_segment_reads, end_segment_reads
 from trace_adapter import finish as finish_trace, notice_former_compiler_variables
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
@@ -127,8 +128,19 @@ const PROOFS_FLAG_OPERAND: int = 2
 def main() -> None:
     """Dispatch the CLI and drain observations on normal return; explicit exits drain at their own boundary."""
     observe_work(WorkObserver(start=Some(begin_work), finish=Some(record_work)))
-    command_line()
+    dispatch_with_store_reads()
     finish_command()
+
+
+def dispatch_with_store_reads() -> None:
+    """Share backing mappings through a short command or let the resident service scope each request."""
+    arguments = [argument for argument in args()]
+    if len(arguments) > 1 and arguments[1] in ["build", "check"]:
+        begin_segment_reads()
+        command_line()
+        end_segment_reads()
+    else:
+        command_line()
 
 
 def finish_command() -> None:

@@ -36,6 +36,7 @@ from std.primitives.views import MappedFile, MappedView
 from loaf.store.bytes import append_bytes, append_u64
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.path import StoreIoError, StorePath as Path
+from loaf.store.segment_reads import open_segment
 
 const FANOUT: int = 32
 const NAME_BYTES: int = 64
@@ -673,11 +674,12 @@ def mapped_page(root: Path, reference: str, keep: bool = true) -> Result[Layout,
         found.pack = location.pack
         return Ok(found)
     path = location.file
-    mapped = path.store_map_read().map_err((error) => unreadable(path, error))?
+    # Distinct page digests can share one immutable pack within a request.
+    mapped = open_segment(path, location.offset, max([location.length, 0])).map_err((error) => unreadable(path, error))?
     mut length = location.length.clone()
     if length < 0:
-        length = mapped.len()
-    match mapped.view(location.offset, length):
+        length = mapped.as_ref().len()
+    match mapped.as_ref().view(location.offset, length):
         None => return Err(malformed(path, "the page lies outside its file"))
         Some(view) =>
             pages_read["checked"] = pages_read.get("checked", 0) + 1
