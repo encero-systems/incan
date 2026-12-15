@@ -1,0 +1,10 @@
+# behavior: the toolchain supplies the cc Rust library with default features disabled (#4533)
+# expect-stdout:
+#   1
+
+from rust::cc_probe import registered_input_count
+
+
+def main() -> None:
+    """Observe the file registered through the cc library."""
+    println(registered_input_count())

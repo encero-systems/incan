@@ -684,6 +684,7 @@ interop/dependencies/registry_alias
 interop/dependencies/registry_feature_refused
 interop/dependencies/registry_version_refused
 interop/emit/borrowed_map_associated_get_issue2229
+interop/emit/cc_registry_supply_issue4533
 interop/emit/crc_multi_artifacts_issue2244
 interop/emit/rust_std_duration_field_method_by_value
 interop/lowering/rust_box_generic_receiver
