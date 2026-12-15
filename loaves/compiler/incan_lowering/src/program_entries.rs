@@ -35,9 +35,7 @@ use crate::namespace_executable::NamespaceBodyDemand;
 use crate::nominal_records::{plan_frame_witness, product_nominal_table, retain_named_scalar, sync_carriers};
 use crate::plan_indices::table_position;
 use crate::plan_modules::{AdmittedProduct, ModulePage, PlanAdmissions};
-use crate::plan_product_inputs::{
-    ProductInputs, linked_crates, ordinary_product_inputs, producer_generation, recorded_meaning,
-};
+use crate::plan_product_inputs::{ProductInputs, ordinary_product_inputs, producer_generation, recorded_meaning};
 use crate::producer_trace::{enter_producer, finish_producer};
 use crate::program_context::ProgramContext;
 
@@ -92,7 +90,8 @@ pub fn no_emitted_frames() -> EmittedFrames {
 /// Lower selected source frames in module order, retaining synthesized callees and checked instance requests.
 ///
 /// The reference lowers contiguous module ranges in parallel and merges them in module order, falling back to this
-/// order whenever a worker admitted its own carrier; both produce this serial result.
+/// order whenever a worker admitted its own carrier. Checked links keep the layout address stable, while the
+/// full link domain governs admission of products that read native values.
 #[allow(clippy::too_many_arguments)]
 pub fn lower_ordinary_bodies(
     context: &BodyIrModule,
@@ -112,6 +111,8 @@ pub fn lower_ordinary_bodies(
     scalar_bodies: &BTreeMap<CompilerNodeId, String>,
     record_report: Option<&str>,
     admitted_records: &mut PlanAdmissions,
+    checked_links: &BTreeSet<String>,
+    linked: Arc<BTreeSet<String>>,
 ) -> Result<(), crate::LoweringError> {
     let directory = scalar_products.as_deref();
     let mut keyed = KeyedProducts {
@@ -120,13 +121,13 @@ pub fn lower_ordinary_bodies(
         report: record_report,
         generation: producer_generation(directory),
         nominals: product_nominal_table(program, intrinsics, directory),
-        linked: linked_crates(context),
+        linked,
     };
     let module_bodies = program.body_indices.modules()?;
     let mut names = function_names();
     let mut signatures = external_index();
     let mut layout = (kind == "program" && directory.is_some() && record_report.is_some())
-        .then(|| ModuleContext::new(inventories, context, &keyed, program.overflow_checks))
+        .then(|| ModuleContext::new(inventories, context, &keyed, checked_links, program.overflow_checks))
         .flatten();
     let mut routes =
         (kind == "program" && std::env::var_os("INCAN_NATIVE_TIMING").is_some()).then(ModuleRoutes::default);
@@ -321,8 +322,8 @@ pub struct KeyedProducts<'a> {
     pub report: Option<&'a str>,
     pub generation: Option<String>,
     pub nominals: UnitNominals,
-    /// The crates the unit links; a restored product names functions of no other crate.
-    pub linked: BTreeSet<String>,
+    /// The link domain a restored product can name in its native functions and values.
+    pub linked: Arc<BTreeSet<String>>,
 }
 
 /// The source text and file an ordinary frame lowers in.
@@ -908,7 +909,7 @@ fn restore_admitted(
             unresolved_nominal(placed.nominals(), &keyed.nominals).unwrap_or("a declaration it names does not resolve"),
         );
     };
-    let Some(restored) = admitted_function(placed, &resolved, &keyed.linked, context) else {
+    let Ok(restored) = admitted_function(placed, &resolved, &keyed.linked, context) else {
         return Admission::Missed("its product does not restore at the resolved declarations");
     };
     let Some(requests) = restore_requests(encoded, context, Some(program)) else {
