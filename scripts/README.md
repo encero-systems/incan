@@ -34,7 +34,7 @@ Run the stock relink from the root of the Incan checkout with the installed Inca
 incan run scripts/relink_driver.incn --profile release -- --release --standard
 ```
 
-The entry uses the selected Incan home and its installed platform source Loaf. It builds the relink implementation and the first native support helper together. The checkout's platform is first used when the running relink prepares the candidate providers. Relink work files live under `relink-work/` in the home by default.
+The entry builds the relink implementation and first native support helper against the installed platform source Loaf. Starting toolchains that ship no platform source Loaf, including dev.15, compile against the checkout's platform path. The entry reports which source it selected. Relink work files live under `relink-work/` in the home by default.
 
 Set `INCAN_DRIVER_INSTALL=0` for a build-only measurement, which may leave `--standard` out. `INCAN_RELINK_TRACE=1` prints phase durations; `INCAN_RELINK_LOG` selects the retained build log.
 
@@ -54,7 +54,7 @@ A relink that stops before its commit says so and names its candidate. Nothing t
 A stop inside the commit leaves the home on either the earlier complete generation or the new one, with the Oven that belongs to it. The next install clears an unfinished generation or retires one left behind after the switch. The commit repeats an install the candidate has just passed with the same Oven and archive.
 
 
-When a relink needs the source closure, it searches the checkout's ancestry within the candidate and installed versions for the closest match to the helper home's recorded native source digest. It uses the matching commit for the first helper and the installed platform Loaf for the bootstrap program. The candidate providers use the working tree, including same-version changes to a crate such as `incan_lang`. If no ancestor matches, the relink stops before it builds and reports the crate and digest it searched for. Set `SELFBUILD_SEED_SOURCE` to the full commit that built the helper home's toolchain to override the search. The phase logs and timings go to `relink-standard/` beside `INCAN_RELINK_LOG`.
+When a relink needs the source closure, it searches the checkout's ancestry within the candidate and installed versions for the closest match to the helper home's recorded native source digest. It uses the matching commit for the first helper. The candidate providers use the working tree, including same-version changes to a crate such as `incan_lang`. If no ancestor matches, the relink stops before it builds and reports the crate and digest it searched for. Set `SELFBUILD_SEED_SOURCE` to the full commit that built the helper home's toolchain to override the search. The phase logs and timings go to `relink-standard/` beside `INCAN_RELINK_LOG`.
 
 ## Repository checks
 

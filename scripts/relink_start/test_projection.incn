@@ -1,0 +1,19 @@
+"""Check which platform source the stock relink projects for a pre-platform seed."""
+
+from std.tempfile import TemporaryDirectory
+from bootstrap_io import io_result, make_directory, write
+from projection import select_platform
+
+
+def test_seed_without_platform_selects_checkout_loaf() -> Result[None, str]:
+    """A seed that ships no platform source selects the checkout's path dependency."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    repo = scratch.path().joinpath("checkout")
+    seed = scratch.path().joinpath("installation")
+    platform = repo.joinpath("loaves/platform")
+    make_directory(seed)?
+    make_directory(platform)?
+    write(platform.joinpath("loaf.toml"), "[project]\nname = \"incan_platform\"\nversion = \"0.6.0-dev.16\"\n")?
+
+    assert select_platform(repo, seed) == platform
+    return Ok(None)

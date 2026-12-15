@@ -1,4 +1,4 @@
-"""Start the stock relink without selecting a native provider from the checkout."""
+"""Start the stock relink against the starting toolchain's platform source view."""
 
 from rust::std::env import args
 from rust::std::process import Command, exit
@@ -7,7 +7,7 @@ from std.fs import Path
 from std.json import JsonValue
 from bootstrap_io import io_result, json_result, make_directory, read, required_text, write_stderr
 from options import relink_location
-from projection import prepare_bootstrap
+from projection import prepare_bootstrap, select_platform
 from relink_seed_selection import SEED_SOURCE_OPTION, manifest_field, native_sources_changed, select_seed_source
 from toolchain_location import selected_generation
 
@@ -24,11 +24,11 @@ def main() -> None:
 
 def start(arguments: list[str]) -> Result[i32, str]:
     """
-    1. Select the same installed source generation for the relink and its first support tool.
+    1. Select one platform source view and seed source for the relink and its first support tool.
     2. Build their shared executable from the selected providers and current scripts.
     3. Start the relink. Later support calls use the same executable.
     """
-    # 1. A bootstrap selects a physical source generation before using any checkout providers.
+    # 1. Select the source views before invoking the bootstrap build.
     standard = "--standard" in arguments
     location = relink_location()?
     make_directory(location.lane)?
@@ -36,9 +36,7 @@ def start(arguments: list[str]) -> Result[i32, str]:
     selected = installed(location.home)?
     bootstrap_home = location.helper_home.clone()
     toolchain = installed(bootstrap_home)?
-    platform = toolchain.joinpath("platform")
-    if not platform.joinpath("loaf.toml").is_file():
-        return Err(f"the installed toolchain at {toolchain.0} does not ship its platform source Loaf")
+    platform = select_platform(location.repo, toolchain)
     manifest = json_result(JsonValue.parse(read(selected.joinpath("toolchain.json"))?))?
     previous = required_text(manifest, "name")?
     candidate = manifest_field(read(location.repo.joinpath("scripts/loaf.toml"))?, "project.version")?
@@ -49,7 +47,7 @@ def start(arguments: list[str]) -> Result[i32, str]:
             location.repo, bootstrap_home, get_or(SEED_SOURCE_OPTION, ""), previous, candidate, rebuild,
         )?
 
-    # 2. The projected workspace binds every platform edge to the installed sources.
+    # 2. The projected workspace binds every platform edge to the selected sources.
     project = prepare_bootstrap(location, platform, seed)?
     incan = bootstrap_home.joinpath("bin/incan")
     mut build = Command.new(incan.0)

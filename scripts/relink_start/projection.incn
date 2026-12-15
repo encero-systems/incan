@@ -10,10 +10,21 @@ from release_git import command_text
 const NATIVE_MAIN: str = "def main() -> Result[None, str]:"
 
 
+pub def select_platform(repo: Path, toolchain: Path) -> Path:
+    """Select the installed source Loaf when present, or the path dependency for a pre-platform toolchain."""
+    installed = toolchain.joinpath("platform")
+    if installed.joinpath("loaf.toml").is_file():
+        println(f"relink platform: installed source Loaf at {installed.0}")
+        return installed
+    checkout = repo.joinpath("loaves/platform")
+    println(f"relink platform: checkout source Loaf at {checkout.0}; the toolchain ships no platform source Loaf")
+    return checkout
+
+
 pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -> Result[Path, str]:
     """
     1. Materialize the native helper's source view without a Git checkout.
-    2. Bind its platform dependency to the shipped source Loaf and add the calling checkout's scripts.
+    2. Bind its platform dependency to the selected source Loaf and add the calling checkout's scripts.
     3. Expose both entry points in a single program under the ordinary native helper workspace manifest.
     """
     # 1. Use the same native helper source that the support build would have used.
@@ -21,7 +32,7 @@ pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -
     make_directory(root)?
     project = root.joinpath("workspaces/oven")
     archive_support(location.repo, root, seed)?
-    # 2. All relative platform edges in the projected workspace select this installed source view.
+    # 2. All relative platform edges in the projected workspace select this source view.
     platform_view = root.joinpath("loaves/platform")
     if platform_view.is_symlink():
         io_result(platform_view.unlink())?
