@@ -831,7 +831,7 @@ pub class ProgramLaunch:
         if let Some(fact) = made.fact:
             if let Some(file) = fact_member(fact, binary.name()):
                 if file.program:
-                    return ProgramLaunch.prepare(bakery()?, binary, fact.identity, file.digest)
+                    return ProgramLaunch.retain_view(bakery()?, binary, fact.identity, file.digest, made.launch)
             return Err(f"the selected unit has no executable named {binary.name()}")
         return Ok(ProgramLaunch(program=made.launch.0, logical=binary.0, lease=None, scratch=made.scratch))
 
@@ -839,16 +839,21 @@ pub class ProgramLaunch:
     pub def prepare(
         store: Path, binary: Path, identity: str, digest: str, positions: list[str] = [],
     ) -> Result[ProgramLaunch, str]:
-        """Publish the execution pin for the baked unit and its dependencies while the selection is still held."""
-        preparing = begin_work()
-        lease = lease_unit(store, identity)?
+        """Resolve the image selected by the native descriptor while the build's lease still holds."""
         rows = runtime_positions(positions)?
         key = positioned_image_key(digest, rows)?
         program = execution_file(binary, identity, key)?
+        return ProgramLaunch.retain_view(store, binary, identity, digest, program)
+
+    @staticmethod
+    def retain_view(store: Path, binary: Path, identity: str, digest: str, program: Path) -> Result[ProgramLaunch, str]:
+        """Lease the baked unit and authenticate any position-specific executable selected for this launch."""
+        preparing = begin_work()
+        lease = lease_unit(store, identity)?
         mut executable_digest = digest.clone()
-        if key != digest:
+        if program != execution_file(binary, identity, digest)?:
             admitted = verified_payload(program)?
-            if admitted.identity != key:
+            if program != execution_file(binary, identity, admitted.identity)?:
                 return Err("positioned executable differs from its selected source positions")
             executable_digest = admitted.payload
         record_work(Operation.ProgramPrepare, program.0, preparing)
