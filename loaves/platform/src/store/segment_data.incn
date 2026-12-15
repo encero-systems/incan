@@ -4,11 +4,13 @@ from rust::std::cell import RefCell
 from rust::std::fs import File
 from rust::std::io import BufWriter, Write as ByteWriter
 from rust::std::rc import Rc
+from rust::std::sync import Arc
 from rust::std::vec import Vec
 from std.primitives.hash import Sha256Hasher, sha256
 from std.primitives.hex import hexlify
-from std.primitives.views import MappedView
+from std.primitives.views import MappedFile, MappedView
 from loaf.store.cell_layout import CellLayoutProjection
+from loaf.store.path import StorePath as Path
 
 const SEGMENT_BUFFER_BYTES: usize = 1048576
 
@@ -39,6 +41,13 @@ pub model SegmentFrame:
     pub payload: Option[Rc[Write]]
 
 
+pub model SegmentRanges:
+    """Selected ranges streamed from the same immutable mapping, in output order."""
+
+    pub source: Arc[MappedFile]
+    pub coordinates: list[tuple[int, int]]
+
+
 pub model SegmentData:
     """The directory and ordered frames of one segment, with the byte length declared by its directory."""
 
@@ -47,6 +56,8 @@ pub model SegmentData:
     pub length: int
     pub buffer_bytes: usize = SEGMENT_BUFFER_BYTES
     pub cells: list[MappedView] = []
+    pub parts: Option[tuple[Path, int]] = None
+    pub ranges: Option[SegmentRanges] = None
 
     pub def write_file(self, file: File) -> Result[str, str]:
         """
@@ -80,6 +91,17 @@ pub model SegmentData:
             writer.append(frame.prefix)?
             if let Some(payload) = frame.payload:
                 writer.append_payload(payload.as_ref())?
+        if let Some(parts) = self.parts:
+            for position in range(parts.1):
+                mapped = parts.0.joinpath(str(position)).store_map_read().map_err((error) => error.message())?
+                match mapped.view(0, mapped.len()):
+                    Some(view) => writer.append_view(view)?
+                    None => return Err("staged output part was truncated")
+        if let Some(ranges) = self.ranges:
+            for coordinate in ranges.coordinates:
+                match ranges.source.as_ref().view(coordinate.0, coordinate.1):
+                    Some(view) => writer.append_view(view)?
+                    None => return Err("mapped output range runs past its source")
         return Ok(None)
 
 

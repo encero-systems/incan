@@ -1,7 +1,4 @@
-"""
-Explicit collection of a segment store's obsolete layouts and unreferenced payloads under live leases, after the live
-pages of mostly-dead index packs are rewritten in bounded packs.
-"""
+"""Collection of obsolete ranges, layouts and unreferenced payloads under live snapshot leases."""
 
 from rust::std::mem import drop
 from rust::std::process import id
@@ -169,8 +166,7 @@ pub def collect_records(
     """
     Reclaim obsolete storage while current views, live readers and active preparations retain their content.
 
-    1. Pause publication, rewrite mostly-dead packs' live pages in bounded packs, and trace current views through their
-       owning codecs.
+    1. Pause publication, relocate selected ranges, and trace current views through their owning codecs.
     2. Mark newly registered old readers, then expire all unretained historical descriptors atomically.
     3. Remove obsolete layouts and unreferenced payloads whose preparation locks are free.
 
@@ -192,7 +188,7 @@ def collect_scoped(
     initial = snapshot(root)?
     recover_releases(initial)?
     mut latest = settle_all(initial)?
-    compacted = compacted_packs(root, latest, work.remaining())?
+    compacted = compacted_ranges(root, latest, work.remaining())?
     if compacted.generation != latest.generation:
         # The replaced generation stays live only for the readers that still hold it, not for this collector.
         latest.pin = None
@@ -212,6 +208,7 @@ def collect_scoped(
         if len(pending) == 0:
             # 3. A producer that registered during traversal retains its digest under the same OS lock.
             mut result = sweep_layouts(root, marked, len(latest.histories.as_ref()) > 0)?
+            publication_boundary("layouts-unlinked")
             result.holders = marked.holders
             if payloads:
                 reclaimed = sweep_payloads(root, marked.payloads, work)?
@@ -227,49 +224,40 @@ def collect_scoped(
     return Err(failure(StoreFailure.Busy, root.value, "collection deferred because new snapshot leases kept arriving"))
 
 
-def compacted_packs(root: Path, latest: Snapshot, working_bytes: int) -> Result[Snapshot, StoreError]:
+def compacted_ranges(root: Path, latest: Snapshot, working_bytes: int) -> Result[Snapshot, StoreError]:
     """
-    Rewrite the live pages of mostly-dead index packs into bounded packs and switch every view to the roots that name
-    it, so the sweep that follows drops the old packs; `latest` itself when no pack is mostly dead.
-
-    A commit's pack holds every page it wrote and later commits replace most of them, so one live page used to keep a
-    whole pack. A pack is mostly dead when less than half its bytes are pages the current views reach. The rewritten
-    pages hold the same entries, so every lookup answers as before. The new packs are installed and their names ordered
-    before the switch, the store's one visibility boundary: a process stopped before `CURRENT` names the compacted
-    generation leaves the previous one, whose packs are all still present. The caller holds publication's lock.
+    Replace only mixed current backings and index pages whose references change. Older roots keep their old files
+    through the existing mark and lease handshake. The caller holds publication's lock, so the staging name also
+    identifies an interrupted previous relocation that can be discarded before retrying.
     """
-    staged = root.joinpath("staging").joinpath(f"repack-{id()}")
-    remove_tree(staged)
+    staged = root.joinpath("staging").joinpath("collect-ranges")
+    if staged.exists():
+        staged.store_remove_tree().map_err((error) => io_failure(staged, error))?
     ensure_directory(staged)?
-    result = repack_views(root, latest, staged, working_bytes)
+    result = relocate_views(root, latest, staged, working_bytes)
     remove_tree(staged)
     return result
 
 
-def repack_views(root: Path, latest: Snapshot, staged: Path, working_bytes: int) -> Result[Snapshot, StoreError]:
-    """1. Count pages once across views. 2. Rewrite in bounded packs. 3. Switch all roots after installation."""
-    # 1. Count shared physical pages once.
+def relocate_views(root: Path, latest: Snapshot, staged: Path, working_bytes: int) -> Result[Snapshot, StoreError]:
+    """1. Mark current ranges once. 2. Install replacements. 3. Publish their roots together."""
+    # 1. Derive selected physical ranges from the current indexes.
     mut traversal = Repacking.open(root, staged, working_bytes)?
     for entry in latest.views.as_ref():
         traversal.count(entry.root)?
-    if not traversal.choose()?:
-        return Ok(latest)
 
-    # 2. Rewrite each changed branch once, keeping the previous snapshot readable.
+    # 2. Order the new layouts before making any change to the selected snapshot.
     publication_boundary("staging-created")
-    mut built: list[ViewRoot] = []
-    for entry in latest.views.as_ref():
-        replacement = traversal.replace(entry.root)?
-        built.append(ViewRoot(view=entry.view, root=replacement))
-    publication_boundary("pages-staged")
-    traversal.finish()?
+    if not traversal.install()?:
+        return Ok(latest)
     sync_directory(page_directory(root))?
     publication_boundary("pages-installed")
 
     # 3. The only visible change is the manifest switch.
-    for index in range(len(built)):
-        built[index].root = traversal.installed(built[index].root)?
-    return switch(root, latest, built, f"pack-compaction-{id()}")
+    mut built: list[ViewRoot] = []
+    for entry in latest.views.as_ref():
+        built.append(ViewRoot(view=entry.view, root=traversal.installed(entry.root)?))
+    return switch(root, latest, built, f"range-collection-{id()}")
 
 
 def collect_handshake(root: Path, latest: Snapshot, mut marked: Marked) -> Result[list[Snapshot], StoreError]:
@@ -283,6 +271,7 @@ def collect_handshake(root: Path, latest: Snapshot, mut marked: Marked) -> Resul
     place_barriered(registry, data)?
     sync_directory(root)?
     sync_durable(registry)?
+    publication_boundary("retention-durable")
     return Ok([])
 
 

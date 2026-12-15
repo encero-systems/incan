@@ -101,17 +101,34 @@ pub model EvacuationCursor:
         """Visit one bounded directory row and present only its frame extent."""
         if position >= self.count:
             return Ok(None)
-        let area: Borrowed[MappedFile] = self.mapped.as_ref()
-        row_offset = DIRECTORY_HEADER_BYTES + position * DIRECTORY_ROW_BYTES
-        row = require_view(self.path, area.view(row_offset, DIRECTORY_ROW_BYTES))?
+        row = self.row(position)?
         offset = number(self.path, row, FRAME_OFFSET)?
         length = number(self.path, row, FRAME_LENGTH)?
         digest = hexlify(require_view(self.path, row.slice(FRAME_DIGEST, 32))?.to_bytes())
-        if offset < DIRECTORY_HEADER_BYTES + self.count * DIRECTORY_ROW_BYTES:
-            return Err(bad_directory(self.path))
-        frame = require_view(self.path, area.view(offset, length))?
+        frame = self.extent(offset, length)?
         key = extent_key(self.segment, offset, length, digest)
         return Ok(Some(EvacuationFrame(key=key, digest=digest, view=frame)))
+
+    pub def row(self, position: int) -> Result[MappedView, StoreError]:
+        """Bound a directory row by the checked count, before interpreting its coordinates."""
+        if position < 0 or position >= self.count:
+            return Err(bad_directory(self.path))
+        offset = DIRECTORY_HEADER_BYTES + position * DIRECTORY_ROW_BYTES
+        return require_view(self.path, self.mapped.as_ref().view(offset, DIRECTORY_ROW_BYTES))
+
+    pub def rows(self) -> int:
+        """Return the number of bounded directory entries."""
+        return self.count
+
+    pub def mapping(self) -> Arc[MappedFile]:
+        """Share the checked directory's immutable backing with a streaming writer."""
+        return self.mapped.clone()
+
+    pub def extent(self, offset: int, length: int) -> Result[MappedView, StoreError]:
+        """Select a complete immutable frame beyond the segment directory."""
+        if offset < DIRECTORY_HEADER_BYTES + self.count * DIRECTORY_ROW_BYTES:
+            return Err(bad_directory(self.path))
+        return require_view(self.path, self.mapped.as_ref().view(offset, length))
 
 
 pub def segment_for_extent(key: str) -> str:
