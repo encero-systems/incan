@@ -32,7 +32,7 @@ from json_fields import required_text
 from observation import file_metadata, trace
 from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, begin, commit, fork, get, put, view_snapshot
 from pub::incan_platform.store.failure_kind import StoreFailure
-from store_path_conversion import ClientStoreAdmission, claim, snapshot, store_path
+from loaf.store_path_conversion import ClientStoreAdmission, claim, snapshot, store_path
 from view_directory import clone as clone_view
 from view_lock import write_view_lock
 from toolchain import load_toolchain, toolchain_directory
