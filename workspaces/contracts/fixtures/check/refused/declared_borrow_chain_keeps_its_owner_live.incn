@@ -1,0 +1,9 @@
+# behavior: Editing a list is refused while a declared shared borrow of another borrow still has a later read (RFC 164).
+# expect-diagnostic: INCAN-T0126
+
+def main() -> None:
+    mut values = [1, 2]
+    view: Borrowed[list[int]] = values
+    alias: Borrowed[list[int]] = view
+    values.append(3)
+    println(len(alias))
