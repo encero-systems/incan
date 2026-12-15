@@ -73,23 +73,31 @@ pub fn carrier_callable_operand(
     Ok(value)
 }
 
-/// Close checked call arguments in their trait scope and method scope, then require admitted carriers.
-pub fn checked_type_arguments(builder: &Builder, arguments: &[IncanType]) -> Result<Vec<IncanType>, String> {
+/// Close checked call arguments in their trait and method scopes without demanding a runtime value layout.
+fn close_type_arguments(builder: &Builder, arguments: &[IncanType]) -> Result<Vec<IncanType>, String> {
     let retained = close_trait_dispatch_arguments(&builder.trait_environment, arguments.to_vec());
-    let mut closed = Vec::with_capacity(retained.len());
-    for argument in &retained {
-        let concrete = substitute(argument, &builder.type_parameters, &builder.type_arguments)
-            .map_err(|reason| format!("{reason} in checked call arguments of {}", builder.name))?;
+    retained
+        .iter()
+        .map(|argument| {
+            substitute(argument, &builder.type_parameters, &builder.type_arguments)
+                .map_err(|reason| format!("{reason} in checked call arguments of {}", builder.name))
+        })
+        .collect()
+}
+
+/// Close checked call arguments where dispatch requires the arguments' admitted native carriers.
+pub fn checked_type_arguments(builder: &Builder, arguments: &[IncanType]) -> Result<Vec<IncanType>, String> {
+    let closed = close_type_arguments(builder, arguments)?;
+    for concrete in &closed {
         native_source_type(
             builder.constructors(),
             builder.nominals(),
             builder.enums(),
             &builder.unions,
-            &concrete,
+            concrete,
             &builder.intrinsics,
             "",
         )?;
-        closed.push(concrete);
     }
     Ok(closed)
 }
@@ -166,7 +174,7 @@ pub fn lower_named_target(
     lower_local_call(module, builder, target, body, arguments, destination, span)
 }
 
-/// Schedule the checker-selected closed frame, refusing every unadmitted type argument before use.
+/// Schedule the checker-selected closed frame. Its signature and operations resolve the layouts they actually use.
 fn lower_type_parameter_call(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -178,7 +186,7 @@ fn lower_type_parameter_call(
 ) -> Result<(), String> {
     static_receiver_owner(builder, module, target)?;
     let indexed = indexed_static_type_arguments(builder.constructors(), target)?;
-    let closed = checked_type_arguments(builder, &indexed)?;
+    let closed = close_type_arguments(builder, &indexed)?;
     let typed_body = instantiate(body, &closed, &[])?;
     let owned = owned_callable_slots(builder, body, &typed_body, arguments, &target.binding, 0)?;
     let concrete_body = if owned.is_empty() {

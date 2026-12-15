@@ -8,7 +8,7 @@ use incan_semantics_core::body_ir::{Body, BodyIrModule};
 
 use crate::native_type_identity::{ConstructorIndex, native_owner};
 
-use super::{LinkedLoan, SignatureLoans, child_binder, has_generic_loans, type_lifetimes};
+use super::{SignatureLoan, SignatureLoans, child_binder, has_generic_loans, type_lifetimes};
 use crate::plan_indices::plan_index;
 
 /// Source templates are the authority for which binder each native field stores, and in which order.
@@ -50,7 +50,7 @@ impl SignatureLayouts<'_> {
 
     /// Retain the declaration's binder paths inside a linked nominal, where its Rust type parameters are still
     /// structural type arguments. Source-owned closed layouts use the separate field-order signature above.
-    pub(crate) fn linked_loans(&self, body: &Body, names: &[String], arguments: &[IncanType]) -> Vec<LinkedLoan> {
+    pub(crate) fn linked_loans(&self, body: &Body, names: &[String], arguments: &[IncanType]) -> Vec<SignatureLoan> {
         let borrowed: BTreeMap<_, _> = names
             .iter()
             .zip(arguments)
@@ -93,12 +93,12 @@ impl SignatureLayouts<'_> {
         linked: bool,
         slot: i64,
         path: &mut Vec<i64>,
-        loans: &mut Vec<LinkedLoan>,
+        loans: &mut Vec<SignatureLoan>,
     ) {
         let (children, linked) = match ty {
             IncanType::TypeVar(name) => {
                 if linked && let Some(parameter) = binders.get(name.as_str()) {
-                    loans.push(LinkedLoan {
+                    loans.push(SignatureLoan {
                         slot,
                         path: path.clone(),
                         parameter: *parameter,
