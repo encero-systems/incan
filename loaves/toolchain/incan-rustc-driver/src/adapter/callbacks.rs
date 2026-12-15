@@ -223,6 +223,7 @@ impl rustc_driver::Callbacks for Callbacks {
     /// into the trace sink without enabling unstable command-line options or changing compilation policy.
     /// The source map owns one filename copied from the plan's shared file handle.
     fn config(&mut self, config: &mut interface::Config) {
+        super::authored_diagnostics::configure(config);
         if config
             .opts
             .unstable_opts

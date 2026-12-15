@@ -220,6 +220,7 @@ where
 {
     /// Keep the authored Rust root and install the plan queries only for this native unit.
     fn config(&mut self, config: &mut Config) {
+        super::authored_diagnostics::configure(config);
         config.opts.unstable_opts.threads = None;
         config.file_loader = Some(Box::new(self.scope.clone()));
         config.opts.logical_env.extend(std::mem::take(&mut self.environment));
