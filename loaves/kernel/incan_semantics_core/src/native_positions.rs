@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(original.native(point(5, 5)), point(4, 5));
         assert_eq!(edited.native(point(7, 5)), point(4, 5));
         assert_eq!(edited.authored(point(4, 5)), point(7, 5));
-        assert_eq!(edited.authored(edited.native(point(4, 10))), point(4, 10));
+        assert_eq!(edited.authored(edited.native(point(5, 10))), point(5, 10));
         assert_eq!(edited.native(point(3, 1)), point(2, 1));
         assert_eq!(edited.authored(point(2, 5)), point(5, 5));
         Ok(())
