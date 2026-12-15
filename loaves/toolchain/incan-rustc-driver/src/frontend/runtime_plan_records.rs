@@ -6,7 +6,7 @@ use incan_lowering::{
     RuntimeInputs, RuntimeRequirement, UnitAttempt, UnitContinuation, complete_recorded_runtime_plan,
 };
 use incan_mir_plan_native::source_span;
-use incan_semantics_core::{decode_incan_symbol_identity, encode_incan_symbol_identity};
+use incan_semantics_core::{decode_checked_declaration_identity, encode_checked_declaration_identity};
 use internal_models_native::PlanSourceSpanRecord;
 use internal_models_native::runtime_requirement_rows::{
     RuntimeRequirementRow, decode_runtime_requirement_batches, encode_runtime_requirement_batches,
@@ -126,7 +126,7 @@ fn planning_requirement(row: RuntimeRequirementRow) -> Result<RuntimeRequirement
         .canonical
         .as_deref()
         .map(|identity| {
-            decode_incan_symbol_identity(identity)
+            decode_checked_declaration_identity(identity)
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| "runtime requirement has no canonical symbol identity".to_owned())
         })
@@ -142,7 +142,7 @@ fn planning_requirement(row: RuntimeRequirementRow) -> Result<RuntimeRequirement
 fn graph_requirement(requirement: RuntimeRequirement) -> RuntimeRequirementRow {
     RuntimeRequirementRow {
         path: requirement.path,
-        canonical: requirement.canonical.as_ref().map(encode_incan_symbol_identity),
+        canonical: requirement.canonical.as_ref().map(encode_checked_declaration_identity),
         span: PlanSourceSpanRecord {
             file: requirement.span.file.as_str().to_owned(),
             line: requirement.span.line,

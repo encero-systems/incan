@@ -127,8 +127,8 @@ fn read_requirement(value: Value) -> Result<RuntimeRequirementRow, String> {
 #[cfg(test)]
 mod tests {
     use incan_semantics_core::{
-        CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, decode_incan_symbol_identity,
-        encode_incan_symbol_identity,
+        CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, decode_checked_declaration_identity,
+        encode_checked_declaration_identity,
     };
 
     use super::{
@@ -160,8 +160,8 @@ mod tests {
         );
         let mut generated = authored.generated_member("shim", SemanticSourceTargetKind::Method);
         generated.declaration_span = generated.declaration_span.with_expansion(Some([3; 32]));
-        let authored_token = encode_incan_symbol_identity(&authored);
-        let generated_token = encode_incan_symbol_identity(&generated);
+        let authored_token = encode_checked_declaration_identity(&authored);
+        let generated_token = encode_checked_declaration_identity(&generated);
         let encoded_path = format!("primitives::{generated_token}");
         let batches = vec![
             vec![requirement("primitives::read", Some(authored_token), 8)],
@@ -178,7 +178,7 @@ mod tests {
             .iter()
             .flatten()
             .filter_map(|row| row.canonical.as_deref())
-            .map(decode_incan_symbol_identity)
+            .map(decode_checked_declaration_identity)
             .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(exact, [Some(authored), Some(generated)]);
         assert_eq!(encode_runtime_requirement_batches(decoded)?, bytes);

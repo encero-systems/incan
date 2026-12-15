@@ -5,7 +5,7 @@ use super::compiler_records::{CompilerRecord, RecordFamily};
 use super::executable_surface::own_public_identities;
 use super::{ExecutableRepresentationExport, LibraryManifest};
 use incan_semantics_core::executable_representation::{DeclarationCoverage, SurfaceReader, representation_version};
-use incan_semantics_core::{CanonicalSymbolId, encode_incan_symbol_identity};
+use incan_semantics_core::{CanonicalSymbolId, encode_checked_declaration_identity};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -112,7 +112,7 @@ pub(crate) fn prepare_ranges(
             records.push(CompilerRecord {
                 family: RecordFamily::ExecutableRange,
                 index: 0,
-                name: encode_incan_symbol_identity(identity),
+                name: encode_checked_declaration_identity(identity),
                 value: crate::library_manifest::fact_value::encode(&record)?,
             });
         }

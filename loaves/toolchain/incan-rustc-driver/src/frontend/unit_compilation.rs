@@ -353,8 +353,9 @@ impl CheckedUnit<'_> {
             .map(|(surface, manifest)| {
                 let sources = publication_sources(program, &self.project_root);
                 let native_export = |identity: &CanonicalSymbolId| {
-                    let name = incan_semantics_core::encode_incan_symbol_identity(identity);
-                    plan.exports.iter().any(|export| export.name == name)
+                    plan.exports
+                        .iter()
+                        .any(|export| export.declaration.as_ref() == Some(identity))
                 };
                 let surface = surface
                     .encode(manifest, true, native_export, &sources, &program.modules[program.own..])

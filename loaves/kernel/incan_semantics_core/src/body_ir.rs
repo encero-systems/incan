@@ -103,7 +103,7 @@ pub use module_declarations::{
     ConstantDeclaration, DecoratedBinding, DecoratedInitialization, EntrypointEffect, LINKED_STATIC_ACCESSOR_PREFIX,
     LinkedStaticAccessors, LinkedStaticGuardAccessors, LoafCallable, NativeCallableParameter, NativeUnionDeclaration,
     RuntimeCallableBinding, StaticDeclaration, StaticInitializer, StringConversionContract, StringConversionSelection,
-    TypeAliasDeclaration, loaf_crate_name, loaf_item_path,
+    TypeAliasDeclaration, loaf_crate_name, loaf_item_path, loaf_symbol_path,
 };
 use nominal_declarations::is_rust_identifier;
 pub use nominal_declarations::{
@@ -244,7 +244,7 @@ pub fn class_callable_identity(owner: &CanonicalSymbolId, implementation: &Canon
     let mut member = owner.generated_member(implementation.declaration_name.clone(), implementation.kind.clone());
     let mut digest = Sha256::new();
     digest.update(b"incan.class-receiver-abi/1\0");
-    digest.update(crate::encode_incan_symbol_identity(implementation));
+    digest.update(crate::encode_checked_declaration_identity(implementation));
     if let Some(expansion) = owner.declaration_span.expansion {
         digest.update(b"\0owner-expansion\0");
         digest.update(expansion);

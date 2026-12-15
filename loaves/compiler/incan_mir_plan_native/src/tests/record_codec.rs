@@ -248,10 +248,12 @@ fn complete_native_inventory() -> Result<(), String> {
     });
     plan.exports = vec![
         PlanExport {
+            declaration: None,
             name: "Published".to_owned(),
             path: "crate::Provider".to_owned(),
         },
         PlanExport {
+            declaration: None,
             name: "Imported".to_owned(),
             path: "::dependency::Name".to_owned(),
         },

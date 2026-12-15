@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use incan_semantics_core::{
-    CanonicalSymbolId, HirSourceSpan, decode_incan_symbol_identity, encode_incan_symbol_identity,
+    CanonicalSymbolId, HirSourceSpan, decode_checked_declaration_identity, encode_checked_declaration_identity,
 };
 
 use crate::checker_field_grammar::full_digest;
@@ -197,7 +197,7 @@ pub fn encode_namespace_layouts(
                 Value::List(
                     call_targets
                         .iter()
-                        .map(|target| Value::Text(encode_incan_symbol_identity(target)))
+                        .map(|target| Value::Text(encode_checked_declaration_identity(target)))
                         .collect(),
                 ),
             ),
@@ -220,7 +220,7 @@ fn encode_preparation(preparation: NamespacePreparationRecord) -> Result<Value, 
             let start = i64::try_from(site.span.start).map_err(|error| error.to_string())?;
             let end = i64::try_from(site.span.end).map_err(|error| error.to_string())?;
             Ok(Value::Tuple(vec![
-                Value::Text(encode_incan_symbol_identity(&site.target)),
+                Value::Text(encode_checked_declaration_identity(&site.target)),
                 Value::Boolean(site.named),
                 integer(start),
                 integer(end),
@@ -260,7 +260,7 @@ fn decode_preparation(value: Value) -> Result<NamespacePreparationRecord, String
         else {
             return Err("invalid namespace call site fields".into());
         };
-        let target = decode_incan_symbol_identity(&text_value(target)?)
+        let target = decode_checked_declaration_identity(&text_value(target)?)
             .map_err(|error| error.to_string())?
             .ok_or("namespace call site has no canonical target")?;
         let start = usize::try_from(number(&start)?).map_err(|error| error.to_string())?;
@@ -296,8 +296,8 @@ fn decode_preparation(value: Value) -> Result<NamespacePreparationRecord, String
 fn encode_receiver_call(call: NamespaceReceiverCall) -> Result<Value, String> {
     let index = |value: usize| i64::try_from(value).map(integer).map_err(|error| error.to_string());
     Ok(Value::Tuple(vec![
-        Value::Text(encode_incan_symbol_identity(&call.method)),
-        Value::Text(encode_incan_symbol_identity(&call.target)),
+        Value::Text(encode_checked_declaration_identity(&call.method)),
+        Value::Text(encode_checked_declaration_identity(&call.target)),
         index(call.slot)?,
         index(call.span.start)?,
         index(call.span.end)?,
@@ -313,7 +313,7 @@ fn decode_receiver_call(value: Value) -> Result<NamespaceReceiverCall, String> {
         .try_into()
         .map_err(|_| "invalid namespace receiver call fields")?;
     let identity = |value| {
-        decode_incan_symbol_identity(&text_value(value)?)
+        decode_checked_declaration_identity(&text_value(value)?)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "namespace receiver call has no canonical identity".to_owned())
     };
@@ -477,7 +477,7 @@ fn decode_call_targets(rows: Vec<Value>) -> Result<Arc<[CanonicalSymbolId]>, Str
     let mut previous = Vec::with_capacity(rows.len());
     for row in rows {
         let token = text_value(row)?;
-        let identity = decode_incan_symbol_identity(&token)
+        let identity = decode_checked_declaration_identity(&token)
             .map_err(|error| error.to_string())?
             .ok_or("namespace call target has no canonical identity")?;
         if previous.last().is_some_and(|last| last >= &identity) {

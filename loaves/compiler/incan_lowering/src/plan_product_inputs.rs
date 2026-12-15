@@ -4,12 +4,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use incan_mir_plan_native::{SourceSpan, native_crate, source_span};
-use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault};
+use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::stable_identity::StableDeclarationId;
-use incan_semantics_core::stable_identity::source_signature::SourceSignatureContext;
 use incan_semantics_core::{
-    CompilerNodeId, IncanCallableParam, SemanticSourceTargetKind, SymbolNamespace, encode_incan_symbol_identity,
+    CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, encode_checked_declaration_identity,
 };
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 use sha2::{Digest, Sha256};
@@ -72,7 +71,7 @@ pub fn namespace_plan_frames(
         frames.push(PlanFrameWitness {
             owner: body.direct_call_id.path().to_owned(),
             declaration: signed_template(body).map_or_else(
-                || encode_incan_symbol_identity(canonical),
+                || encode_checked_declaration_identity(canonical),
                 |identity| identity.render_compact(),
             ),
             meaning,
@@ -246,29 +245,9 @@ pub(crate) fn recorded_meaning<'a>(frame: &'a PlanFrameWitness, body: &Body) -> 
     .map_err(|error| error.to_string())
 }
 
-/// Project the checked overload through the same source signature used by the checker and instance requests.
+/// Project the checked overload through the same signature used by the native declaration.
 pub fn signed_template(body: &Body) -> Option<StableDeclarationId> {
-    let canonical = body.canonical.as_ref()?;
-    let parameters: Vec<IncanCallableParam> = body
-        .params
-        .iter()
-        .map(|param| IncanCallableParam {
-            name: None,
-            ty: param.ty.clone(),
-            kind: param.kind.clone(),
-            has_default: !matches!(param.default, CallableParamDefault::Required),
-            is_partial_preset: false,
-            is_mut: param.mutable,
-            native_owned: param.native_owned,
-            input_access: param.input_access,
-        })
-        .collect();
-    let signature = SourceSignatureContext {
-        nominals: body.named_type_identities.as_ref(),
-        binders: &body.type_parameters,
-    };
-    let value = signature.method(&parameters, &body.return_type, body.is_async, &body.implements)?;
-    StableDeclarationId::from_canonical(canonical, Some(value), None)
+    StableDeclarationId::from_canonical(body.canonical.as_ref()?, Some(body.checked_callable_signature()?), None)
 }
 
 /// Whether the compiled graph records this body as an owner: a module-level declaration, never a member.

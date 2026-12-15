@@ -1,6 +1,6 @@
 //! Validation of trait implementation records whose trait another module, the standard library or an SDK declares.
 
-use incan_semantics_core::body_ir::{BodyIrModule, TraitImplementation, loaf_item_path};
+use incan_semantics_core::body_ir::{BodyIrModule, TraitImplementation};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
 use crate::nominal_frames::closed_arguments;
@@ -194,8 +194,12 @@ fn module_retains_body(module: &BodyIrModule, identity: &CanonicalSymbolId, modu
         if declaration.canonical != *identity {
             continue;
         }
-        if let Some(path) = loaf_item_path(identity)
-            && declaration.item == path
+        if declaration
+            .declaration_frame()
+            .and_then(|frame| frame.stable_callable_identity(None))
+            .and_then(|stable| incan_semantics_core::body_ir::loaf_symbol_path(&stable))
+            .as_deref()
+            == Some(declaration.item.as_str())
             && identity.namespace == SymbolNamespace::Member
             && identity.scope_discriminant.is_none()
             && (identity.kind == SemanticSourceTargetKind::Method

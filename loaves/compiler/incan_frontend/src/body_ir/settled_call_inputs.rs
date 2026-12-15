@@ -1,8 +1,8 @@
 //! Project the argument ownership settled by the frontend onto actual authored call targets.
 use super::{bir, shared_reads};
 use incan_semantics_core::{
-    CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin, decode_incan_symbol_identity,
-    encode_incan_symbol_identity,
+    CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin, decode_checked_declaration_identity,
+    encode_checked_declaration_identity,
     semantic_digest::{DigestError, semantic_digest},
     stable_identity::StableDeclarationId,
 };
@@ -89,7 +89,7 @@ impl SettledCallInputs {
                 let body = callable.declaration_frame()?;
                 (demanded.contains(id)
                     || retained.contains(contract_key(id).as_str())
-                    || retained.contains(encode_incan_symbol_identity(id).as_str()))
+                    || retained.contains(encode_checked_declaration_identity(id).as_str()))
                 .then_some((id, body))
             })
         });
@@ -142,7 +142,7 @@ impl SettledCallInputs {
                     signatures
                         .next()
                         .flatten()
-                        .unwrap_or_else(|| encode_incan_symbol_identity(&id))
+                        .unwrap_or_else(|| encode_checked_declaration_identity(&id))
                 } else {
                     name.clone()
                 };
@@ -203,7 +203,7 @@ impl SettledCallInputs {
                 .strip_prefix(keywords::as_str(KeywordId::Pub))
                 .is_some_and(|path| path.starts_with("::"));
         }
-        matches!(decode_incan_symbol_identity(target), Ok(Some(id)) if matches!(id.origin, SymbolOrigin::Package { .. }))
+        matches!(decode_checked_declaration_identity(target), Ok(Some(id)) if matches!(id.origin, SymbolOrigin::Package { .. }))
     }
 
     /// The settled reads the bodies of `module` make: one per calling body and direct function or method target indexed
@@ -288,7 +288,7 @@ fn signed_method_keys<'a>(
 fn contract_key(id: &CanonicalSymbolId) -> String {
     StableDeclarationId::from_canonical(id, None, None)
         .map(|stable| stable.render_compact())
-        .unwrap_or_else(|| encode_incan_symbol_identity(id))
+        .unwrap_or_else(|| encode_checked_declaration_identity(id))
 }
 
 /// Before any per-owner read witness has been staged, a partial restore can still keep a body

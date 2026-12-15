@@ -2,7 +2,8 @@
 
 use incan_mir_plan_native::{CalleeKind, ForeignFunction, Operand, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{ArgumentElement, CheckedForeignCall, Place as SourcePlace};
-use incan_semantics_core::{IncanType, encode_incan_symbol_identity};
+use incan_semantics_core::stable_identity::StableDeclarationId;
+use incan_semantics_core::{IncanType, encode_emitted_symbol};
 
 use crate::builtin_calls::coerce_numeric_operand;
 use crate::callable_calls::lower_callable_result;
@@ -28,8 +29,10 @@ pub fn lower_foreign_call(
         parameters.push(builder_native_type(builder, parameter)?);
     }
     let output = builder_native_type(builder, &target.return_type)?;
+    let binding = StableDeclarationId::from_canonical(&target.binding, None, None)
+        .ok_or("foreign declaration lacks its checked module owner")?;
     let declared = ForeignFunction {
-        name: format!("{}__c_{}", encode_incan_symbol_identity(&target.binding), target.member),
+        name: format!("{}__c_{}", encode_emitted_symbol(&binding), target.member),
         symbol: target.symbol.clone(),
         library: target.library.clone(),
         clove: target.clove.clone(),

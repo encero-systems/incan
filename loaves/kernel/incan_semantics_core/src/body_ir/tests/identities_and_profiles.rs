@@ -25,8 +25,8 @@ fn primitive_metadata_keeps_source_ownership() -> Result<(), String> {
         .strip_prefix("incan_stdlib_primitives::")
         .ok_or("metadata layout belongs to the wrong native crate")?;
     assert_eq!(
-        crate::decode_incan_symbol_identity(symbol).map_err(|error| error.to_string())?,
-        Some(sdk.clone())
+        crate::decode_emitted_symbol(symbol).map_err(|error| error.to_string())?,
+        crate::stable_identity::StableDeclarationId::from_canonical(&sdk, None, None)
     );
     let mut local = sdk.clone();
     local.origin = crate::SymbolOrigin::Package {
@@ -45,8 +45,8 @@ fn primitive_metadata_keeps_source_ownership() -> Result<(), String> {
         let (native, symbol) = path.split_once("::").ok_or("missing native crate separator")?;
         assert_eq!(native, incan_loaf_names::native_crate_name(package));
         assert_eq!(
-            crate::decode_incan_symbol_identity(symbol).map_err(|error| error.to_string())?,
-            Some(scoped)
+            crate::decode_emitted_symbol(symbol).map_err(|error| error.to_string())?,
+            crate::stable_identity::StableDeclarationId::from_canonical(&scoped, None, None)
         );
     }
     Ok(())

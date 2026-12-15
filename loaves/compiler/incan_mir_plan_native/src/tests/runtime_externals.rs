@@ -2,10 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use incan_semantics_core::{
-    CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
-    encode_incan_symbol_identity,
-};
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin, encode_emitted_symbol};
 
 use super::support::{assign_at, block, empty_function, local, place_at, returning};
 use crate::body::{
@@ -408,7 +405,7 @@ fn package_symbol(
     namespace: SymbolNamespace,
     kind: SemanticSourceTargetKind,
 ) -> String {
-    encode_incan_symbol_identity(&CanonicalSymbolId {
+    encode_emitted_symbol(&incan_semantics_core::stable_identity::StableDeclarationId {
         namespace,
         kind,
         origin: SymbolOrigin::Package {
@@ -416,7 +413,7 @@ fn package_symbol(
             module_path: module.iter().map(|part| (*part).to_owned()).collect(),
         },
         declaration_name: name.to_owned(),
-        scope_discriminant: None,
-        declaration_span: HirSourceSpan::new(3, 8),
+        location: incan_semantics_core::stable_identity::StableDeclarationLocation::ModuleLevel,
+        signature: None,
     })
 }

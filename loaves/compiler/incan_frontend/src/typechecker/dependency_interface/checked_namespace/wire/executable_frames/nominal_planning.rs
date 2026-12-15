@@ -1,6 +1,8 @@
 //! Project authored nominal-frame inputs through the same typed dictionary as checked Body IR.
 
-use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
+use incan_semantics_core::{
+    CanonicalSymbolId, IncanType, decode_checked_declaration_identity, encode_checked_declaration_identity,
+};
 use internal_models_native::namespace_nominal_records::{
     FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, GenericCallFacts, NominalFrameFacts,
     decode_nominal_frame_atoms, encode_nominal_frame_atoms,
@@ -16,7 +18,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
     let rows = frames.iter().map(|frame| {
         Cell::Tuple(vec![
             frame.owner.project(),
-            Cell::Text(encode_incan_symbol_identity(&frame.canonical)),
+            Cell::Text(encode_checked_declaration_identity(&frame.canonical)),
             frame.local_count.project(),
             Cell::List(frame.generic_calls.iter().map(project_generic_call).collect()),
             project_demands(&frame.demands),
@@ -28,7 +30,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
 /// Project the checked target locator and open type arguments needed by the generic layout worklist.
 fn project_generic_call(call: &GenericCallFacts) -> Cell {
     Cell::Tuple(vec![
-        call.target.as_ref().map(encode_incan_symbol_identity).project(),
+        call.target.as_ref().map(encode_checked_declaration_identity).project(),
         call.receiver.project(),
         IncanType::project_list(&call.arguments),
         call.rebindable.project(),
@@ -117,7 +119,7 @@ fn project_carrier_read(read: &FrameCarrierRead) -> Cell {
             rebindable,
         } => (
             0i64,
-            Some(encode_incan_symbol_identity(target)),
+            Some(encode_checked_declaration_identity(target)),
             arguments.as_slice(),
             None,
             *rebindable,
@@ -164,11 +166,11 @@ fn project_member_read(read: &FrameMemberRead) -> Cell {
         FrameMemberReceiver::Token(ty) => (None, &[][..], Cell::Some(Box::new(ty.project()))),
     };
     Cell::Tuple(vec![
-        encode_incan_symbol_identity(&read.target).project(),
+        encode_checked_declaration_identity(&read.target).project(),
         local.project(),
         Cell::List(
             path.iter()
-                .map(|field| encode_incan_symbol_identity(field).project())
+                .map(|field| encode_checked_declaration_identity(field).project())
                 .collect(),
         ),
         token,
@@ -253,7 +255,7 @@ fn restore_generic_call(value: Cell) -> Result<GenericCallFacts, String> {
 
 /// Validate the canonical symbol spelling used by this producer's positioned facts.
 fn restore_identity(token: &str) -> Result<CanonicalSymbolId, String> {
-    decode_incan_symbol_identity(token)
+    decode_checked_declaration_identity(token)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "namespace nominal selection has no canonical identity".to_owned())
 }

@@ -14,6 +14,7 @@ impl TypeChecker {
     pub fn collect_written_declarations(&mut self, program: &Program) {
         self.collect_declarations_for_check(&program.declarations);
         self.resolve_forward_type_references(&program.declarations);
+        self.record_source_declaration_identities(program);
     }
 
     /// Collect concrete declarations first, then resolve aliases and partials in dependency order.

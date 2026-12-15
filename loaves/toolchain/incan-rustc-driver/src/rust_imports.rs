@@ -149,6 +149,7 @@ pub(crate) fn mixed_declarations(
     use crate::plan::{Function, Plan};
     use incan_frontend::typechecker::TypeChecker;
     use incan_mir_plan_native::PlanExport;
+    use incan_semantics_core::stable_identity::StableDeclarationId;
     use std::collections::BTreeSet;
 
     let mut names = BTreeSet::new();
@@ -172,10 +173,13 @@ pub(crate) fn mixed_declarations(
                     && let Some(binding) = checker.check_environment().lookup(&model.source_name)
                     && let Some(identity) = binding.canonical
                 {
-                    exports.push(PlanExport {
-                        name: incan_semantics_core::encode_incan_symbol_identity(identity),
-                        path: format!("crate::{}", model.name),
-                    });
+                    if let Some(stable) = StableDeclarationId::from_canonical(identity, None, None) {
+                        exports.push(PlanExport {
+                            name: incan_semantics_core::encode_emitted_symbol(&stable),
+                            path: format!("crate::{}", model.name),
+                            declaration: Some(identity.clone()),
+                        });
+                    }
                 }
                 // Published Loaves expose the native layout while the manifest keeps source visibility.
                 model.public |= package.is_some();
@@ -202,9 +206,14 @@ pub(crate) fn mixed_declarations(
             if package.is_some()
                 && let Some(identity) = &header.identity
             {
+                let stable = checker
+                    .declaration_view()
+                    .source_identity(identity)
+                    .ok_or_else(|| failure("checked source signature is unavailable"))?;
                 exports.push(PlanExport {
-                    name: incan_semantics_core::encode_incan_symbol_identity(identity),
+                    name: incan_semantics_core::encode_emitted_symbol(stable),
                     path: format!("crate::{}", function.name),
+                    declaration: Some(identity.clone()),
                 });
             }
             let dependency = inferred_callback_dependency(module, function, &header.return_type, rust_crate);

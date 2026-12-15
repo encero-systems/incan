@@ -176,7 +176,7 @@ fn sealed_ranges_read_only_the_requested_trait_and_refuse_changed_bytes_and_wron
     use crate::library_manifest::executable_ranges::{RANGE, prepare_ranges, record_key};
     use crate::library_manifest::executable_surface::own_public_identities;
     use incan_semantics_core::body_ir::BodyIrModule;
-    use incan_semantics_core::encode_incan_symbol_identity;
+    use incan_semantics_core::encode_checked_declaration_identity;
     use incan_semantics_core::executable_representation::{
         DeclarationCoverage, SurfaceReader, build_surface, representation_version,
     };
@@ -205,8 +205,8 @@ fn sealed_ranges_read_only_the_requested_trait_and_refuse_changed_bytes_and_wron
     let path = dir.join("prices.incnbody");
     fs::write(&path, &bytes)?;
     let mut set = installed_library(root.path(), &manifest)?;
-    let first_key = record_key(RANGE, &encode_incan_symbol_identity(first));
-    let other_key = record_key(RANGE, &encode_incan_symbol_identity(other));
+    let first_key = record_key(RANGE, &encode_checked_declaration_identity(first));
+    let other_key = record_key(RANGE, &encode_checked_declaration_identity(other));
     let mut other_content = None;
     for record in prepare_ranges(&manifest, &content_name(b"prices manifest"), &bytes)? {
         let key = record.key();

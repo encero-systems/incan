@@ -118,6 +118,11 @@ pub struct StableDeclarationContext {
 pub struct DeclarationSignature(String);
 
 impl DeclarationSignature {
+    /// Restore a signature already selected by the checker from a versioned declaration encoding.
+    pub(crate) fn from_wire(spelling: String) -> Self {
+        Self(spelling)
+    }
+
     /// The canonical rendering.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -433,6 +438,11 @@ mod tests {
             StableDeclarationId::from_canonical(&two_arguments, signature([&str_type, &str_type], &result), None),
         );
         assert_ne!(with.0, with.1, "the signature separates them");
+        assert_ne!(
+            with.0.as_ref().map(crate::encode_emitted_symbol),
+            with.1.as_ref().map(crate::encode_emitted_symbol),
+            "the two source overloads must publish distinct native names"
+        );
     }
 
     /// Renaming a parameter does not produce a different declaration, so names must stay out of the signature.

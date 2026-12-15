@@ -452,7 +452,7 @@ impl LoafIndex {
             &indexed.dir,
             &indexed.name,
             RANGE,
-            &incan_semantics_core::encode_incan_symbol_identity(identity),
+            &incan_semantics_core::encode_checked_declaration_identity(identity),
         )
     }
 

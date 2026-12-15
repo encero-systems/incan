@@ -6,13 +6,12 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{
     AdmittedFunction, AdmittedPlacement, Carrier, EnumDeclaration, EventPosition, EventReference, ExternalFunction,
-    Function, FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, ModelDeclaration, NominalReference, Plan,
-    PlanExport, PlanType, SourceSpan, UnitNominals, open_lowering_event, resolve_nominals, source_span,
-    unresolved_nominal,
+    Function, FunctionSlot, ModelDeclaration, NominalReference, Plan, PlanType, SourceSpan, UnitNominals,
+    open_lowering_event, resolve_nominals, source_span, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{
-    CanonicalSymbolId, CompilerNodeId, IncanType, SymbolOrigin, canonical_module_identity, encode_incan_symbol_identity,
+    CanonicalSymbolId, CompilerNodeId, IncanType, canonical_module_identity, encode_checked_declaration_identity,
 };
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 
@@ -466,7 +465,7 @@ fn positioned_slots(
             continue;
         }
         let reads = keyed.admitted.get(&body.direct_call_id)?;
-        let identity = body.canonical.as_ref().map(encode_incan_symbol_identity)?;
+        let identity = body.canonical.as_ref().map(encode_checked_declaration_identity)?;
         let placement = frame.placement(body, &[], program.recorded.is_deferred(body)).ok()?;
         let name = evaluator_name(context, body);
         let inputs = RestoreInputs {
@@ -779,7 +778,7 @@ impl RecordOwner {
             )?,
             Some(identity) => {
                 owner.module = body_module_identity(body)?;
-                owner.identity = encode_incan_symbol_identity(identity);
+                owner.identity = encode_checked_declaration_identity(identity);
             }
         }
         if !witnessed {
@@ -853,7 +852,7 @@ fn restore_admitted(
     let current_identity = body
         .canonical
         .as_ref()
-        .map(encode_incan_symbol_identity)
+        .map(encode_checked_declaration_identity)
         .unwrap_or_default();
     // A physical-symbol fallback has no independent stable owner to carry across a rename or move.
     if selected.identity == selected.symbol && selected.symbol != current_identity {
@@ -1176,88 +1175,6 @@ fn test_return_type(ty: &PlanType, enums: &[EnumDeclaration]) -> bool {
         return false;
     }
     declaration.variants[0].fields == [PlanType::Unit] && declaration.variants[1].fields.len() == 1
-}
-
-/// Export every body and type a Loaf compiles at its crate root, under the encoding of its canonical identity.
-///
-/// A checked inherited receiver has its own compiled ABI identity. Other bodies emitted in several frames under
-/// one identity have no single item. Generic nominal exports name their retained templates.
-pub fn loaf_exports(
-    context: &BodyIrModule,
-    emitted: &[usize],
-    declarations: &BodyIrModule,
-    templates: &[GenericModelDeclaration],
-    enum_templates: &[GenericEnumDeclaration],
-) -> Vec<PlanExport> {
-    let mut exports: Vec<PlanExport> = Vec::new();
-    let mut ambiguous: Vec<String> = Vec::new();
-    let derived_receivers: std::collections::BTreeMap<_, _> = context
-        .nominal_declarations
-        .iter()
-        .filter(|owner| owner.class_inheritance.is_some() && owner.type_parameters.is_empty())
-        .map(|owner| (owner.name.as_str(), owner))
-        .collect();
-    for position in emitted {
-        let body = &context.bodies[*position];
-        if let Some(identity) = &body.canonical
-            && is_package_identity(identity)
-        {
-            let receiver = body.locals.first().and_then(|local| match (&local.origin, &local.ty) {
-                (incan_semantics_core::body_ir::LocalOrigin::Receiver { .. }, IncanType::Named(name)) => {
-                    derived_receivers.get(name.as_str())
-                }
-                _ => None,
-            });
-            let derived = receiver
-                .map(|owner| incan_semantics_core::body_ir::class_callable_identity(&owner.canonical, identity));
-            let name = encode_incan_symbol_identity(derived.as_ref().unwrap_or(identity));
-            if exports.iter().any(|export| export.name == name) {
-                ambiguous.push(name);
-            } else {
-                exports.push(PlanExport {
-                    name,
-                    path: format!("crate::{}", function_name(context, body)),
-                });
-            }
-        }
-    }
-    for declaration in &declarations.nominal_declarations {
-        if !declaration.type_parameters.is_empty()
-            && !templates.iter().any(|template| template.name == declaration.name)
-        {
-            continue;
-        }
-        if declaration.native_item.is_empty() && is_package_identity(&declaration.canonical) {
-            exports.push(PlanExport {
-                name: encode_incan_symbol_identity(&declaration.canonical),
-                path: format!("crate::{}", declaration.name),
-            });
-        }
-    }
-    for declaration in &declarations.enum_declarations {
-        if !declaration.type_parameters.is_empty()
-            && !enum_templates
-                .iter()
-                .any(|template| template.name == declaration.carrier_name())
-        {
-            continue;
-        }
-        if declaration.native_item.is_empty() && is_package_identity(&declaration.canonical) {
-            exports.push(PlanExport {
-                name: encode_incan_symbol_identity(&declaration.canonical),
-                path: format!("crate::{}", declaration.name),
-            });
-        }
-    }
-    exports
-        .into_iter()
-        .filter(|export| !ambiguous.contains(&export.name))
-        .collect()
-}
-
-/// Whether a package declares `identity`, so a Loaf compiles it.
-fn is_package_identity(identity: &CanonicalSymbolId) -> bool {
-    matches!(identity.origin, SymbolOrigin::Package { .. })
 }
 
 /// Whether a checked module's body lowers as an ordinary function, for compilation and the census alike.
