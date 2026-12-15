@@ -557,7 +557,7 @@ impl CheckedUnit<'_> {
             capabilities.as_ref().map(serde_json::to_vec).transpose()?,
         )?;
         if let Some(receipt) = archive_receipt {
-            receipt.write()?;
+            receipt.write(self.output)?;
         }
         if let Some(publication) = publication {
             publication.publish(self.output.parent().ok_or("native publication has no directory")?)?;

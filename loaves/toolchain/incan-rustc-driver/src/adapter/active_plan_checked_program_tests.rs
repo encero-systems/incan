@@ -282,6 +282,7 @@ fn compile_program(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
         shared_store: store.as_deref(),
         installed: &Default::default(),
         kind,
+        archive_reuse: None,
         overflow_checks: true,
         library_facades: Default::default(),
         plan_record_report: Some(&reports),

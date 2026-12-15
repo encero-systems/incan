@@ -40,17 +40,12 @@ impl Request {
         sources: &BTreeMap<String, String>,
         positions: &NativeDocumentation,
     ) -> Result<Prepared, String> {
-        let directory = output.parent().ok_or("native library archive has no parent")?;
         let key = self.key(root, compiler_metadata, facades, sources, positions)?;
         let mut reused = false;
         if let Some(candidate) = self.receipt {
             reused = candidate.select(output, &key)?;
         }
-        Ok(Prepared {
-            path: directory.join(RECEIPT),
-            key,
-            reused,
-        })
+        Ok(Prepared { key, reused })
     }
 
     /// Key normalized source geometry and bytes, the settled native Plan, native facades, and Oven's exact
@@ -112,15 +107,17 @@ impl Candidate {
 /// A selected native receipt stays private until the archive is available and the Loaf publishes.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Prepared {
-    path: PathBuf,
     key: String,
     pub(crate) reused: bool,
 }
 
 impl Prepared {
-    /// Publish the same input receipt for an archive rebuilt or authenticated from a prior unit.
-    pub(crate) fn write(self) -> io::Result<()> {
-        std::fs::write(self.path, self.key)
+    /// Publish beside the actual archive, including when a governed worker relocated it into its output exchange.
+    pub(crate) fn write(self, archive: &Path) -> io::Result<()> {
+        let directory = archive
+            .parent()
+            .ok_or_else(|| io::Error::other("native library archive has no parent"))?;
+        std::fs::write(directory.join(RECEIPT), self.key)
     }
 }
 

@@ -211,7 +211,7 @@ impl PositionedNativeHandoff {
         }
         publish_companions(&output, self.tests, self.capabilities)?;
         if let Some(receipt) = self.archive_receipt {
-            receipt.write()?;
+            receipt.write(&output)?;
         }
         if let Some(publication) = self.publication {
             publication.publish(publication_directory)?;
