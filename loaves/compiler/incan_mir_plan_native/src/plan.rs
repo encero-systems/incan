@@ -113,6 +113,31 @@ impl FunctionSlot {
         self.placement_independent
     }
 
+    /// Give back executable storage while keeping the signature and source span available to later queries.
+    /// A frame shared with a reusable plan product keeps that product intact.
+    pub fn release_executable(&mut self) {
+        if let Some(function) = Arc::get_mut(&mut self.function) {
+            function.locals = Vec::new();
+            function.blocks = Vec::new();
+            return;
+        }
+        let source = &self.function;
+        self.function = Arc::new(Function {
+            name: source.name.clone(),
+            parameters: source.parameters.clone(),
+            return_type: source.return_type.clone(),
+            locals: Vec::new(),
+            blocks: Vec::new(),
+            span: source.span.clone(),
+            is_async: source.is_async,
+            future_callee: source.future_callee.clone(),
+            attributes: source.attributes.clone(),
+            signature_lifetimes: source.signature_lifetimes.clone(),
+            generic_loans: source.generic_loans.clone(),
+            retained_result_source: source.retained_result_source,
+        });
+    }
+
     /// Change this request's function without changing a previously retained value.
     pub fn make_mut(&mut self) -> &mut Function {
         self.placement_independent = false;
