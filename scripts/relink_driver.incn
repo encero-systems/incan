@@ -227,8 +227,8 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
        provider home as the driver.
     3. Start a candidate home beside the installation, as a release starts its candidate home from its seed, with that
        Oven or the home's own, and install the driver there.
-    4. Rebuild the support crates and standard Loaves with the relinked compiler. Build the candidate helper
-       with that compiler when the native providers already match, or with the private source-matched providers.
+    4. Rebuild the support crates and standard Loaves with the relinked compiler. When native provider APIs match,
+       the seed helper prepares these inputs before the candidate compiler builds its own support reader.
     5. Pack the candidate's toolchain with the release's own pack, install the archive into the candidate with its
        own install, and build and run one program through the candidate's Oven and compiler.
     6. Commit as a release install does: the candidate's Oven installs the archive into the home and selects their
@@ -501,7 +501,7 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
     println(f"{building.profile} driver installed in the candidate: {driver.0}")
     if building.readmit:
         readmit(building.builder, building.toolchain_home, [])?
-    if let Some(helper) = select_candidate_support(building, relinked)?:
+    if let Some(helper) = relinked.helper:
         # 4. The support crates and the standard Loaves, with the relinked compiler.
         rebuild_standard(standard_context(building)?, helper)?
         # The support helper admitted the providers using its own installation-page format. The consumer may
@@ -509,7 +509,11 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
         if building.readmit:
             readmit(building.builder, building.toolchain_home, [])?
         context = standard_context(building)?
-        complete_registry_supply(context, helper, target, supply)?
+        if relinked.build_candidate_helper:
+            candidate_helper = prepare_candidate_support(context)?
+            complete_registry_supply(context, candidate_helper, target, supply)?
+        else:
+            complete_registry_supply(context, helper, target, supply)?
     # 5. The candidate's archive, installed and run in the candidate before anything reaches the home.
     context = standard_context(building)?
     identity = match relinked.source_identity:
@@ -522,13 +526,6 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
     install_release_archive(context, context.home.joinpath("bin/incan"), archive, "relink-candidate-install")?
     require_relinked_generation(context, building.repo, relinked.conductor)?
     return Ok(archive)
-
-
-def select_candidate_support(building: Relink, relinked: InstalledRelink) -> Result[Option[Path], str]:
-    """Build the helper with the candidate driver once its compatible providers are admitted."""
-    if relinked.build_candidate_helper:
-        return prepare_candidate_support(standard_context(building)?).map((built) => Some(built))
-    return Ok(relinked.helper.clone())
 
 
 def require_relinked_generation(context: NativeContext, repo: Path, conductor: Option[Path]) -> Result[None, str]:
