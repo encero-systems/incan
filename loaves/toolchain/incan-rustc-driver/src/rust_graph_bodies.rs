@@ -69,7 +69,7 @@ impl<'tcx> Visitor<'tcx> for Signature<'_, 'tcx> {
                 canonical_owner: None,
                 stable_identity: Some(identity(self.tcx, target)),
                 span: span(self.tcx, node.span),
-                provenance: CodegraphProvenance::Checked,
+                provenance: CodegraphProvenance::RustInspection,
                 degraded: false,
             }));
         }
@@ -154,7 +154,7 @@ impl<'tcx> Visitor<'tcx> for Body<'_, 'tcx> {
                     canonical_owner: None,
                     stable_identity: Some(identity(self.tcx, target)),
                     span: span(self.tcx, node.span),
-                    provenance: CodegraphProvenance::Checked,
+                    provenance: CodegraphProvenance::RustInspection,
                     degraded: false,
                 }));
             }
@@ -182,7 +182,7 @@ impl Body<'_, '_> {
             canonical_owner: None,
             stable_identity: Some(identity(self.tcx, target)),
             span: span(self.tcx, expression.span),
-            provenance: CodegraphProvenance::Checked,
+            provenance: CodegraphProvenance::RustInspection,
             degraded: false,
         }));
     }
@@ -209,7 +209,7 @@ impl Body<'_, '_> {
             canonical_owner: None,
             stable_identity: target.map(|def| identity(self.tcx, def)),
             span: span(self.tcx, expression.span),
-            provenance: CodegraphProvenance::Checked,
+            provenance: CodegraphProvenance::RustInspection,
             degraded: false,
         }));
     }

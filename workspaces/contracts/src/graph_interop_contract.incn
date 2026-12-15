@@ -1,0 +1,167 @@
+"""Prove the public interop records against two independent native bakes."""
+
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import file_digest
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from files import io_result, items, json_text, optional_text, parse_json, read, required, required_text
+from compare import compare
+from graph_mixed_contract import unit_receipt
+from header import Header
+from run import Outcome, invoke
+
+
+pub def check_interop_receipts(incan: str, fixture: Path, header: Header) -> Result[list[str], str]:
+    """Compare exact relationship identities and source anchors from two cold builds."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = scratch.path()
+    mut snapshots: list[list[str]] = []
+    for attempt in ["first", "second"]:
+        project = root.joinpath(attempt).joinpath("project")
+        io_result(fixture.copy(project, true, false))?
+        store = root.joinpath(attempt).joinpath("bakery")
+        environment = [f"INCAN_BAKERY={store.0}"]
+        result = check_build(incan, project, environment, header)
+        stop_home = store.joinpath("stop-home")
+        stop_environment = environment + [f"INCAN_HOME={stop_home.0}"]
+        stopped = invoke(incan, ["owner", "stop"], project, stop_environment, Some("oven"))?
+        require_success(stopped, "retire the selected build's processes")?
+        snapshots.append(result?)
+    if snapshots[0] != snapshots[1]:
+        return Err("mixed declaration, boundary and artifact identities changed between cold builds")
+    return Ok([])
+
+
+def check_build(incan: str, project: Path, environment: list[str], header: Header) -> Result[list[str], str]:
+    """Require a Rust import, a generated executable and a verified Rust-to-Incan library edge."""
+    built = invoke(incan, ["build", "src/main.incn", "--engine-report"], project, environment)?
+    require_success(built, "build the mixed fixture")?
+    proof = parse_json(built.stdout.split("\n")[0])?
+    if optional_text(proof, "schema") != "incan.engine.proofs/3":
+        return Err("mixed build did not return Oven work counts")
+    command = header.items("graph-commands")[0].split(" ")
+    selected = invoke(incan, ["inspect", "codegraph"] + command, project, environment)?
+    require_success(selected, "inspect the fixture's Rust definition")?
+    shown = Outcome(stdout=selected.stdout.replace(f"{project.0}/", ""), stderr=selected.stderr, code=selected.code)
+    mismatches = compare("graph", header, shown, project)
+    if len(mismatches) != 0:
+        return Err("\n".join(mismatches))
+    rows = export(incan, project, environment, [])?
+    imported = only(rows, "reference", "name", "rust::interop_receipt_native::receipt_delta")?
+    declaration = only(rows, "declaration", "name", "receipt_delta")?
+    edge = only(rows, "edge", "kind", "shared_package_boundary")?
+    origin = only(rows, "edge", "kind", "generated_from")?
+    generated = only(rows, "edge", "kind", "incan_generates_rust_artifact")?
+    if required_text(imported, "target_id")? != required_text(declaration, "id")?:
+        return Err("the import reference did not name the checked Rust declaration")
+    receipt = required(imported, "native_publication")?
+    if json_text(receipt)? != json_text(required(declaration, "native_publication")?)?:
+        return Err("the checked import and Rust declaration name different publications")
+    unit_receipt(project, receipt)?
+    artifact = only(rows, "artifact", "id", required_text(origin, "source_id")?)?
+    entry = only(rows, "declaration", "id", required_text(origin, "target_id")?)?
+    check_origin(project, origin, generated, artifact, entry)?
+    check_filters(incan, project, environment)?
+    consumer = check_consumer(incan, project, environment)?
+    mut stable: list[str] = []
+    for row in [imported, declaration, edge, entry, artifact, generated, origin, consumer]:
+        stable.append(required_text(row, "id")?.replace(project.0 + "/", ""))
+        stable.append(json_text(row.get("span").unwrap_or(JsonValue.null()))?.replace(project.0 + "/", ""))
+    return Ok(stable)
+
+
+def check_origin(
+    project: Path,
+    origin: JsonValue,
+    generated: JsonValue,
+    artifact: JsonValue,
+    entry: JsonValue,
+) -> Result[None, str]:
+    """Both directions address the same compiler entry and the same completed native output."""
+    if required_text(entry, "name")? != "main":
+        return Err("the native product did not name the selected Incan entry")
+    if required_text(generated, "source_id")? != required_text(origin, "target_id")?:
+        return Err("the two artifact edges name different declaration origins")
+    if required_text(generated, "target_id")? != required_text(origin, "source_id")?:
+        return Err("the two artifact edges name different artifacts")
+    proof = required(artifact, "native_publication")?
+    for row in [origin, generated]:
+        if json_text(required(row, "native_publication")?)? != json_text(proof)?:
+            return Err("an artifact edge names another completed receipt")
+    binary = project.joinpath("target/incan/debug/bin").joinpath(required_text(proof, "artifact")?)
+    digest = hexlify(file_digest(binary, "sha256").map_err((error) => error.message())?)
+    if required_text(proof, "payload_digest")? != digest:
+        return Err("the generated artifact receipt does not identify the built executable's bytes")
+    for field in ["plan", "receipt", "unit", "target"]:
+        if required_text(proof, field)? == "":
+            return Err(f"the artifact receipt omitted {field}")
+    return Ok(None)
+
+
+def check_filters(incan: str, project: Path, environment: list[str]) -> Result[None, str]:
+    """Intersect language and provenance and keep checked, resolved and generated facts distinguishable."""
+    for language, provenance, kind in [
+        ("rust", "rust_inspection", "declaration"),
+        ("incan", "checked", "declaration"),
+        ("rust", "oven_resolved", "target"),
+        ("rust", "generated", "artifact"),
+    ]:
+        rows = export(incan, project, environment, ["--language", language, "--provenance", provenance])?
+        if len([row for row in rows if optional_text(row, "record") == kind]) == 0:
+            return Err(f"no {language} {provenance} {kind} in the filtered export")
+        for row in rows[1:]:
+            if optional_text(row, "language") != language or optional_text(row, "provenance") != provenance:
+                return Err("a filtered record did not satisfy both predicates")
+    return Ok(None)
+
+
+def check_consumer(incan: str, project: Path, environment: list[str]) -> Result[JsonValue, str]:
+    """Only the Rust consumer's completed receipt reaches the separately compiled Incan library."""
+    consumer = project.joinpath("consumer")
+    absent = export(incan, project, environment, [])?
+    if len([row for row in absent if optional_text(row, "kind") == "rust_consumes_incan_library"]) != 0:
+        return Err("the project's Rust facet acquired an unselected Incan dependency")
+    built = invoke(incan, ["build", "."], consumer, environment)?
+    require_success(built, "build the Rust consumer against the Incan facade")?
+    rows = export(incan, consumer, environment, [])?
+    edge = only(rows, "edge", "kind", "rust_consumes_incan_library")?
+    target = only(rows, "target", "id", required_text(edge, "target_id")?)?
+    selected = parse_json(read(consumer.joinpath("target/incan/rust/debug/units.json"))?)?
+    units = items(required(selected, "units")?)?
+    provider = only_unit(units, "receipt_provider")?
+    member = required_text(provider, "artifact")?
+    receipt = parse_json(read(Path(f"{member}.oven-unit"))?)?
+    if required_text(target, "unit")? != required_text(receipt, "unit")?:
+        return Err("the consumer edge names a different Incan provider than the bake's receipt")
+    return Ok(edge)
+
+
+def only_unit(units: list[JsonValue], name: str) -> Result[JsonValue, str]:
+    """Recover a unique crate entry in the native build's unit receipt."""
+    found = [unit for unit in units if optional_text(unit, "crate") == name]
+    if len(found) != 1:
+        return Err(f"expected one built native unit for {name}")
+    return Ok(found[0])
+
+
+def export(incan: str, project: Path, environment: list[str], flags: list[str]) -> Result[list[JsonValue], str]:
+    """Read one raw export through the same selected Bakery that completed the fixture build."""
+    answer = invoke(incan, ["inspect", "codegraph", ".", "--format", "json"] + flags, project, environment)?
+    require_success(answer, "inspect the completed interoperability graph")?
+    return items(parse_json(answer.stdout)?)
+
+
+def only(rows: list[JsonValue], kind: str, field: str, value: str) -> Result[JsonValue, str]:
+    """Require one exact record or relationship in the graph."""
+    matches = [row for row in rows if optional_text(row, "record") == kind and optional_text(row, field) == value]
+    if len(matches) != 1:
+        return Err(f"expected one {kind} with {field}={value}, found {len(matches)}")
+    return Ok(matches[0])
+
+
+def require_success(outcome: Outcome, action: str) -> Result[None, str]:
+    """Propagate the failing public invocation with its diagnostics."""
+    if outcome.code != Some(0):
+        return Err(f"{action} failed: {outcome.stderr}")
+    return Ok(None)
