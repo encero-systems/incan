@@ -34,7 +34,7 @@ from pub::internal_models.records import encode_record_key
 from std.json import JsonValue, parse
 from std.primitives.text import copy_frozen_bytes
 from driver_command import driver_command
-from codegen import SOURCE_PREFIX, compiled_arguments
+from loaf.codegen import SOURCE_PREFIX, compiled_arguments
 from rust_caller_demand import CallerActivation
 from c_interop import archive_arguments
 from mixed_rust_inputs import mixed_rust_arguments, verify_mixed_rust
@@ -131,6 +131,7 @@ pub model NativeLibraryReuse:
 
     pub argument: str
     pub files: list[str] = []
+    pub prior_key_digest: str = ""
 
 
 pub def compile_prepared_unit_completion(

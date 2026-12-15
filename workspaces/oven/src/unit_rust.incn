@@ -32,7 +32,7 @@ from bakery import (
     unit_name,
 )
 from bakery_records import Fact
-from store_path_conversion import payload_path
+from loaf.store_path_conversion import payload_path
 from bakery_registration import Registration
 from unit_registration import registration_label
 from compiler_signature_documentation import (
@@ -58,11 +58,11 @@ from sysroot_access import declared_libraries, runtime_sysroot
 from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler
 from standalone_rust import bind_published, standalone_crates
 from unit import CheckedProductRefusal, UnitDescription, UnitLoaf, describe
-from observation import trace
+from observation import reasoning_traced, trace
 from intake import ManifestReader
 from native_closure_input import NativeClosureInput
 from native_references import closure_reference, native_anchors
-from unit_compiler import NativeLibraryReuse, PreparedUnitCompletion, compile_prepared_unit_completion
+from loaf.unit_compiler import NativeLibraryReuse, PreparedUnitCompletion, compile_prepared_unit_completion
 from provider_body_work import ProviderBodyWork
 from callable_products import retain_callable_products
 from preparation_evidence import PreparationEvidence
@@ -74,13 +74,18 @@ from provider_call_shapes import (
     stage_provider_call_shapes,
 )
 from scratch import scratch_directory
-from unit_freshness import Key, fingerprint, open_caller_key, published_artifact_files, unit_key
+from loaf.unit_freshness import Key, fingerprint, open_caller_key, published_artifact_files, unit_key
 from unit_publication import record_payload
 from compiler_facts import admit_fact, rust_fact_files
 from compiler_refusals import ordinary_compilation, replay_checked_warnings, retain_checked_warnings, warning_identity
 from frozen_inputs import observation as frozen_observation
 from vocabulary import prepare_vocabulary, published_workers, selected_vocabulary_entry, stage_vocabulary
 from compile_time_trust import MissingTrust, combine as combine_trust, decide, decide_registry
+
+
+const NATIVE_LIBRARY_INPUTS: str = ".native-library-inputs"
+pub const NATIVE_LIBRARY_CODE_GENERATED: str = "native library code generation: "
+pub const NATIVE_LIBRARY_WORK_UNAVAILABLE: str = "native library work unavailable for "
 
 
 pub def describe_native(
@@ -411,6 +416,10 @@ def bake_library(
     mut checked = bind_provider_rust_records(store, library, toolchain)?
     if checked.own_rust_signature != "":
         checked = retain_callable_products(checked, toolchain)?
+    native_reuse = native_library_request(store, library, toolchain, base, output.name(), previous)?
+    prior_native_key = match native_reuse:
+        Some(reuse) => Some(reuse.prior_key_digest)
+        None => None
     compiled = compile_prepared_unit_completion(
         checked,
         toolchain,
@@ -421,7 +430,7 @@ def bake_library(
         library_checked_output=rows,
         provider_counts=provider_counts,
         caller_activation=activation.clone(),
-        native_library_reuse=native_library_request(store, library, toolchain, base, output.name(), previous)?,
+        native_library_reuse=native_reuse,
     )?
     if compiled.code != 0:
         _ = staged.remove_tree()
@@ -435,15 +444,17 @@ def bake_library(
         warnings = match warning:
             "" => ""
             _ => warning_identity(selected)?
-        completed = seal_library(store, library, staged, directory, selected, warnings, rows, compiled)?
+        completed = seal_library(
+            store, library, staged, directory, selected, warnings, rows, compiled, prior_native_key,
+        )?
         retain_caller_items(library, base, inventory)
         return Ok(completed)
-    return seal_library(store, library, staged, directory, base, warning, rows, compiled)
+    return seal_library(store, library, staged, directory, base, warning, rows, compiled, prior_native_key)
 
 
 def seal_library(
     store: Path, library: UnitDescription, staged: Path, directory: Path, key: Key,
-    warnings: str, rows: Option[Path], compiled: PreparedUnitCompletion,
+    warnings: str, rows: Option[Path], compiled: PreparedUnitCompletion, prior_native_key: Option[str],
 ) -> Result[PreparedUnitCompletion, str]:
     """Admit all required artifacts and retain their exact producer and dependency reach."""
     # 4. Publication can add an indexed Rust ABI cache, and the new manifest decides whether a vocabulary worker
@@ -466,12 +477,26 @@ def seal_library(
     _ = retain_checked_warnings(store, warnings, library, staged.joinpath(".checked-warnings"), false)?
     reaches = reached(store, [loaf.dir for loaf in library.loaves])?
     fact = seal(store, unit_identity(key), staged, "library", unit_name(library), reaches, f"incan library {library.profile}")?
+    if reasoning_traced():
+        if let Some(prior_digest) = prior_native_key:
+            trace_native_library_completion(fact, library.package, prior_digest)
     return Ok(PreparedUnitCompletion(
         code=compiled.code,
         plan_module_selection_digest=compiled.plan_module_selection_digest,
         provider_body_count=compiled.provider_body_count,
         library_fact=Some(fact),
     ))
+
+
+def trace_native_library_completion(fact: Fact, package: str, prior_digest: str) -> None:
+    """Use the sealed native receipt to observe the compiler's archive selection for either source placement."""
+    if let Some(current) = fact_member(fact, NATIVE_LIBRARY_INPUTS):
+        if current.digest == prior_digest:
+            trace(f"native library archive reuse: {package}")
+        else:
+            trace(NATIVE_LIBRARY_CODE_GENERATED + package)
+    else:
+        trace(NATIVE_LIBRARY_WORK_UNAVAILABLE + f"{package}: the resulting archive has no native input receipt")
 
 
 def previous_native_library(
@@ -496,19 +521,23 @@ def native_library_request(
     ])?
     mut fields = {"scope": JsonValue.string(scope)}
     mut files: list[str] = []
+    mut prior_key_digest = ""
     if let Some(prior) = previous:
-        if let Some(receipt) = fact_member(prior, ".native-library-inputs"):
+        if let Some(receipt) = fact_member(prior, NATIVE_LIBRARY_INPUTS):
             if let Some(native) = fact_member(prior, archive):
                 key_path = payload_path(store, receipt.digest).0
                 archive_path = payload_path(store, native.digest).0
                 files = [key_path, archive_path]
+                prior_key_digest = receipt.digest
                 fields["receipt"] = JsonValue.object({
                     "key": JsonValue.string(key_path),
                     "key_digest": JsonValue.string(receipt.digest),
                     "archive": JsonValue.string(archive_path),
                     "archive_digest": JsonValue.string(native.digest),
                 })
-    return Ok(Some(NativeLibraryReuse(argument=json_text(JsonValue.object(fields))?, files=files)))
+    return Ok(Some(NativeLibraryReuse(
+        argument=json_text(JsonValue.object(fields))?, files=files, prior_key_digest=prior_key_digest,
+    )))
 
 
 def retained_library(
