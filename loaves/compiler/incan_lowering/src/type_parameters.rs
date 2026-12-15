@@ -370,7 +370,10 @@ pub fn callable_storage_arguments(
 }
 
 /// Keep source nominal arguments semantic; their declared generic value fields already retain owning storage.
-fn source_nominal_storage(owners: &BTreeMap<String, CanonicalSymbolId>, ty: &IncanType) -> Result<IncanType, String> {
+fn source_nominal_storage(
+    owners: &incan_semantics_core::body_ir::IdentityScope,
+    ty: &IncanType,
+) -> Result<IncanType, String> {
     let close = |inner: &IncanType| source_nominal_storage(owners, inner);
     match ty {
         IncanType::Generic { base, args } => {
@@ -409,7 +412,7 @@ fn source_nominal_storage(owners: &BTreeMap<String, CanonicalSymbolId>, ty: &Inc
 }
 
 /// Read the frame's checked scope, where a direct alias takes precedence over a computed carrier.
-pub fn source_nominal_owner(owners: &BTreeMap<String, CanonicalSymbolId>, name: &str) -> bool {
+pub fn source_nominal_owner(owners: &incan_semantics_core::body_ir::IdentityScope, name: &str) -> bool {
     if let Some(identity) = owners.get(name) {
         return source_nominal_identity(identity);
     }

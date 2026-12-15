@@ -419,8 +419,8 @@ fn equal_identity_maps_share_one_map() {
     );
     let module_wide = std::collections::BTreeMap::from([("Point".to_string(), point)]);
     let mut bodies = vec![sample_body(), sample_body(), sample_body()];
-    bodies[0].named_type_identities = std::sync::Arc::new(module_wide.clone());
-    bodies[1].named_type_identities = std::sync::Arc::new(module_wide.clone());
+    bodies[0].named_type_identities = crate::body_ir::IdentityScope::share(module_wide.clone());
+    bodies[1].named_type_identities = crate::body_ir::IdentityScope::share(module_wide.clone());
 
     share_equal_identity_maps(&mut bodies);
 
@@ -432,6 +432,6 @@ fn equal_identity_maps_share_one_map() {
         &bodies[0].named_type_identities,
         &bodies[2].named_type_identities
     ));
-    assert_eq!(*bodies[1].named_type_identities, module_wide);
+    assert_eq!(bodies[1].named_type_identities.to_owned_bindings(), module_wide);
     assert!(bodies[2].named_type_identities.is_empty());
 }

@@ -133,39 +133,62 @@ pub(super) fn retain_native_type_identities(modules: &mut [BodyIrModule], native
             .iter_mut()
             .flat_map(|module| module.bodies.iter_mut())
             .map(|body| &mut body.named_type_identities),
-        &identities,
+        identities,
     );
 }
 
-/// Add each missing identity to the bodies' shared identity maps. A map that already names every identity is kept,
-/// and the maps that were one shared map stay one shared extension: this runs again on every runtime resolution, and
-/// a private copy per body of a module-wide map multiplied the checked program.
+/// Extend each existing allocation once and share its incoming native bindings with every other checked scope.
 fn extend_shared_identities<'a>(
     maps: impl Iterator<Item = &'a mut incan_semantics_core::body_ir::SharedIdentities>,
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: BTreeMap<String, CanonicalSymbolId>,
 ) {
-    // Keyed by the shared map's address; holding the original keeps that address from being reused while it is a key.
-    let mut extended = std::collections::HashMap::new();
-    for map in maps {
-        if identities.keys().all(|name| map.contains_key(name)) {
-            continue;
-        }
-        // A map no other body or copy holds is extended in place.
-        if let Some(owned) = std::sync::Arc::get_mut(map) {
-            for (name, identity) in identities {
-                owned.entry(name.clone()).or_insert_with(|| identity.clone());
-            }
-            continue;
-        }
-        let (_, shared) = extended.entry(std::sync::Arc::as_ptr(map)).or_insert_with(|| {
-            let mut copy = map.as_ref().clone();
-            for (name, identity) in identities {
-                copy.entry(name.clone()).or_insert_with(|| identity.clone());
-            }
-            (std::sync::Arc::clone(map), std::sync::Arc::new(copy))
-        });
-        *map = std::sync::Arc::clone(shared);
+    use incan_semantics_core::body_ir::IdentityScope;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    if identities.is_empty() {
+        return;
     }
+    let incoming = Arc::new(identities);
+    // Retaining the originals keeps their addresses valid while they are memo keys.
+    let mut extended = HashMap::new();
+    let mut native_tables = HashMap::new();
+    for scope in maps {
+        let (_, shared) = extended.entry(Arc::as_ptr(scope)).or_insert_with(|| {
+            if incoming.keys().all(|name| scope.contains_key(name)) {
+                return (Arc::clone(scope), Arc::clone(scope));
+            }
+            let native = match scope.native_bindings() {
+                None => Arc::clone(&incoming),
+                Some(previous) => {
+                    let (_, combined) = native_tables.entry(Arc::as_ptr(previous).addr()).or_insert_with(|| {
+                        let combined = combine_native_identities(previous, &incoming);
+                        (Arc::clone(previous), combined)
+                    });
+                    Arc::clone(combined)
+                }
+            };
+            (Arc::clone(scope), IdentityScope::with_native(scope, native))
+        });
+        scope.clone_from(shared);
+    }
+}
+
+/// Keep earlier native choices when one runtime resolution brings additional names into the same unit.
+fn combine_native_identities(
+    previous: &std::sync::Arc<BTreeMap<String, CanonicalSymbolId>>,
+    incoming: &BTreeMap<String, CanonicalSymbolId>,
+) -> std::sync::Arc<BTreeMap<String, CanonicalSymbolId>> {
+    if incoming.keys().all(|name| previous.contains_key(name)) {
+        return std::sync::Arc::clone(previous);
+    }
+    let mut combined = previous.as_ref().clone();
+    for (name, identity) in incoming {
+        if !combined.contains_key(name) {
+            combined.insert(name.clone(), identity.clone());
+        }
+    }
+    std::sync::Arc::new(combined)
 }
 
 /// Retain canonical declarations for calls introduced by native lowering.
@@ -681,7 +704,7 @@ pub(super) fn rust_value_modules(
 mod shared_identity_tests {
     use super::{BTreeMap, CanonicalSymbolId, SemanticSourceTargetKind, extend_shared_identities};
     use incan_semantics_core::HirSourceSpan;
-    use incan_semantics_core::body_ir::SharedIdentities;
+    use incan_semantics_core::body_ir::{IdentityScope, SharedIdentities};
     use std::sync::Arc;
 
     /// One canonical model identity for a fixture map entry.
@@ -698,29 +721,52 @@ mod shared_identity_tests {
     /// is kept as it is, so a repeated runtime resolution adds no private copy per body.
     #[test]
     fn shared_identity_maps_stay_shared_when_extended() -> Result<(), Box<dyn std::error::Error>> {
-        let module_wide: SharedIdentities = Arc::new(BTreeMap::from([("Owned".to_owned(), identity("Owned"))]));
-        let complete: SharedIdentities = Arc::new(BTreeMap::from([("Native".to_owned(), identity("Native"))]));
+        let module_wide: SharedIdentities =
+            IdentityScope::share(BTreeMap::from([("Owned".to_owned(), identity("Owned"))]));
+        let complete: SharedIdentities =
+            IdentityScope::share(BTreeMap::from([("Native".to_owned(), identity("Native"))]));
         let mut maps = vec![
             Arc::clone(&module_wide),
             Arc::clone(&module_wide),
             Arc::clone(&complete),
+            IdentityScope::share(BTreeMap::from([("Other".to_owned(), identity("Other"))])),
         ];
         let native = BTreeMap::from([("Native".to_owned(), identity("Native"))]);
 
-        extend_shared_identities(maps.iter_mut(), &native);
+        extend_shared_identities(maps.iter_mut(), native);
 
-        let [first, second, kept] = &maps[..] else {
-            return Err("the fixture holds three maps".into());
+        let [first, second, kept, other] = &maps[..] else {
+            return Err("the fixture holds four maps".into());
         };
         assert!(
             Arc::ptr_eq(first, second),
             "bodies that shared one map received private copies"
         );
         assert!(first.contains_key("Owned") && first.contains_key("Native"));
+        let first_native = first.get("Native").ok_or("missing first native identity")?;
+        let other_native = other.get("Native").ok_or("missing other native identity")?;
+        assert!(std::ptr::eq(first_native, other_native));
+        let original_native = first_native.clone();
         assert!(
             Arc::ptr_eq(kept, &complete),
             "a map that already named every identity was copied"
         );
+        extend_shared_identities(
+            maps.iter_mut(),
+            BTreeMap::from([
+                ("Native".to_owned(), identity("Rebound")),
+                ("Next".to_owned(), identity("Next")),
+            ]),
+        );
+        let [first, second, kept, other] = &maps[..] else {
+            return Err("the fixture holds four maps".into());
+        };
+        assert!(Arc::ptr_eq(first, second));
+        assert_eq!(first.get("Native"), Some(&original_native));
+        assert_eq!(kept.get("Native"), complete.get("Native"));
+        let first_next = first.get("Next").ok_or("missing first follow-up identity")?;
+        let other_next = other.get("Next").ok_or("missing other follow-up identity")?;
+        assert!(std::ptr::eq(first_next, other_next));
         Ok(())
     }
 }

@@ -139,12 +139,15 @@ pub fn native_source_type(
             return Ok(PlanType::TypeToken(vec![resolve(represented, source_file)?]));
         }
         IncanType::Trait(identity) => {
-            return Ok(PlanType::Trait(authored_plan_symbol_id(
-                identity,
-                source_file,
-                &constructors.source_files,
-                &constructors.package_versions,
-            )?));
+            return Ok(PlanType::Trait(
+                authored_plan_symbol_id(
+                    identity,
+                    source_file,
+                    &constructors.source_files,
+                    &constructors.package_versions,
+                )?
+                .into(),
+            ));
         }
         IncanType::Unsupported(description) => return Err(format!("unsupported Body IR type {description}")),
         IncanType::NativeBuiltin(RuntimeBuiltinType::ValidationError) => return Ok(PlanType::ValidationError),
@@ -689,7 +692,7 @@ fn pair_layout(
         return None;
     }
     match layout_tuple_type(constructors, nominals, enums, unions, elements, intrinsics) {
-        Ok(PlanType::Tuple(pair)) => Some(PlanType::ZipIterator(pair[0].clone(), pair[1].clone())),
+        Ok(PlanType::Tuple(pair)) => Some(PlanType::ZipIterator(pair[0].clone().into(), pair[1].clone().into())),
         _ => None,
     }
 }
