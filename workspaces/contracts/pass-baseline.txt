@@ -861,6 +861,7 @@ project/refusals/source_refusal_reads_alike_from_every_command
 project/refusals/uncopyable_imported_callable_input
 project/refusals/unfixed_generic_calls
 project/refusals/unknown_default_feature
+project/storage/stored_float_walker_uses_checked_callback
 project/storage/typed_db_reopen
 project/storage/typed_db_sequences
 project/units/bakery_concurrent_builds_bake_once
