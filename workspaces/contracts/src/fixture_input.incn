@@ -27,16 +27,56 @@ model Reading:
     pub program: Option[ProgramInput] = None
 
 
+model DirectoryInventory:
+    """Stored names handed from discovery to staging for one directory."""
+
+    pub path: Path
+    pub entries: list[Path]
+
+
 model Readings:
     """Mutable readings owned by a discovered fixture, never a process-global snapshot table."""
 
     pub files: Dict[str, Reading] = {}
+    # Discovery records src before the fixture root. Staging visits the root before descending into src.
+    directories: list[DirectoryInventory] = []
+
+    def remember_directory(mut self, path: Path, entries: list[Path]) -> None:
+        """Retain the directory entries until the first stage takes ownership."""
+        self.directories.append(DirectoryInventory(path=path, entries=entries))
+
+    def take_directory(mut self, path: Path) -> Option[list[Path]]:
+        """Move out the directory inventory so another stage has to list it again."""
+        count = len(self.directories)
+        if count == 0 or self.directories[count - 1].path.0 != path.0:
+            return None
+        directory = self.directories.pop()
+        return Some(directory.entries)
+
+    def discard_directories(mut self) -> None:
+        """Release inventories a failed stage did not reach."""
+        self.directories = []
 
 
 pub model FixtureInput:
     """A shared handle whose clones retain source readings without copying the complete table."""
 
     pub state: Rc[RefCell[Readings]] = Rc.new(RefCell.new(Readings()))
+
+    pub def remember_directory(self, path: Path, entries: list[Path]) -> None:
+        """Hand the directory inventory that classified the fixture to its first stage."""
+        mut held = self.state.as_ref().borrow_mut()
+        held.deref_mut().remember_directory(path, entries)
+
+    pub def take_directory(self, path: Path) -> Option[list[Path]]:
+        """Consume the discovery inventory once. A later stage reads the current entries."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().take_directory(path)
+
+    pub def discard_directories(self) -> None:
+        """Make a retry read any directory whose discovery inventory was never consumed."""
+        mut held = self.state.as_ref().borrow_mut()
+        held.deref_mut().discard_directories()
 
     pub def bytes(self, path: Path) -> Result[bytes, str]:
         """Read authored bytes once per unchanged generation; never use this for scratch outputs."""
