@@ -936,8 +936,8 @@ def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missin
 
 def test_a_home_relink_keeps_the_homes_oven_when_the_sources_match() -> Result[None, str]:
     """
-    With a matching Oven source identity, the relink proceeds directly to candidate driver installation, here as far
-    as the fixture driver's identity check.
+    A matching source identity keeps the home's Oven. It builds the seed helper for bootstrap, then the candidate
+    driver and the helper for the candidate's native providers. The fixture stops at the driver's identity check.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
@@ -948,7 +948,7 @@ def test_a_home_relink_keeps_the_homes_oven_when_the_sources_match() -> Result[N
             stopped = "relink stopped before its commit, and the home is unchanged: "
             assert reason.startswith(stopped + "standard Rust ABI driver identity failed"), reason
     observed = read(root.joinpath("requests"))?
-    assert observed == "source\nhelper:seed\ndriver:candidate\n", observed
+    assert observed == "source\nhelper:seed\ndriver:candidate\nhelper:candidate\n", observed
     return Ok(None)
 
 

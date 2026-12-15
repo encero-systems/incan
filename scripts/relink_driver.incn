@@ -226,7 +226,8 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
        provider home as the driver.
     3. Start a candidate home beside the installation, as a release starts its candidate home from its seed, with that
        Oven or the home's own, and install the driver there.
-    4. Rebuild the support crates and the standard Loaves there with the relinked compiler.
+    4. Rebuild the support crates and standard Loaves with the relinked compiler. When relinking across a seed
+       source boundary, use a helper built from the candidate's source and native providers.
     5. Pack the candidate's toolchain with the release's own pack, install the archive into the candidate with its
        own install, and build and run one program through the candidate's Oven and compiler.
     6. Commit as a release install does: the candidate's Oven installs the archive into the home and selects their
@@ -262,9 +263,13 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     compiler_home = relink.compiler_home()
     prepared = prepare_relink_build(relink, context, toolchain, seed_version, helper, rebuild_native)?
     outcome = compile_relink(relink, prepared, sysroot, source, started)
+    mut candidate_support: Result[Option[Path], str] = Ok(helper)
+    if outcome.is_ok() and relink.install and seed != "" and get_or("INCAN_DRIVER_INSTALL", "1") != "0":
+        candidate_support = prepare_candidate_support(prepared).map((built) => Some(built))
     if rebuild_native:
         remove_resident_scratch(Path(builder), prepared.home)?
     built, before_compile, compiled, schema, conductor = outcome?
+    helper = candidate_support?
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
         return Ok(built)
     if relink.install:
@@ -295,6 +300,15 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
         ],
     )
     return Ok(built)
+
+
+pub def prepare_candidate_support(prepared: NativeContext) -> Result[Path, str]:
+    """Build the support reader with the candidate Oven's sources and admitted native providers."""
+    mut tools = prepared.clone()
+    tools.lane = prepared.lane.joinpath("candidate-tools")
+    tools.evidence = prepared.evidence.joinpath("candidate-tools")
+    make_directory(tools.evidence)?
+    return build_support_tool(tools, prepared.home)
 
 
 def prepare_relink_build(
