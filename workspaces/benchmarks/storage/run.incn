@@ -1,0 +1,121 @@
+"""Verify the storage layout comparisons and emit one row of work counts per case."""
+
+from std.environ import args
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from benchmark_support import io_error
+from checkpoint import Checkpoint, file_bytes
+from layout import Layout, WorkingSet
+from records import Corpus, input_row
+
+const ROWS: int = 128
+const EDIT_ROUNDS: int = 128
+const EDIT_WIDTH: int = 8
+const COLUMNS: str = (
+    "layout\tcorpus\tworkload\tvalues_written\tvalues_read\tallocations\tcopies\tcopied_bytes"
+    + "\tencodes\tdecodes\tstored_bytes\tpeak_held_bytes\tfinal_held_bytes"
+    + "\tcheckpoint_writes\tcheckpoint_reads\tcheckpoint_bytes_written\tcheckpoint_bytes_read\tdisk_file_bytes"
+)
+
+
+enum Workload(str):
+    """Choose whether to reuse the writer's layout, reopen it, or edit and reopen it."""
+
+    Fresh = "fresh"
+    Warm = "warm"
+    Edits = "edits"
+
+
+def main() -> Result[None, str]:
+    """1. Select the full comparison or one case. 2. Verify each selected case before printing its counts."""
+    # 1. Select the full comparison or one case.
+    arguments = args().map_err((error) => str(error))?
+    if len(arguments) != 1 and len(arguments) != 4:
+        return Err("usage: storage-benchmark [LAYOUT CORPUS WORKLOAD]")
+
+    # 2. Verify each selected case before printing its counts.
+    println(COLUMNS)
+    if len(arguments) == 4:
+        match (Layout.from_value(arguments[1]), Corpus.from_value(arguments[2]), Workload.from_value(arguments[3])):
+            (Some(layout), Some(corpus), Some(workload)) => return run_case(layout, corpus, workload)
+            _ => return Err("unknown layout, corpus, or workload")
+    for layout in [Layout.Owned, Layout.Shared, Layout.Encoded, Layout.Hybrid]:
+        for corpus in [Corpus.Repeated, Corpus.Distinct]:
+            for workload in [Workload.Fresh, Workload.Warm, Workload.Edits]:
+                run_case(layout, corpus, workload)?
+    return Ok(None)
+
+
+def run_case(layout: Layout, corpus: Corpus, workload: Workload) -> Result[None, str]:
+    """
+    1. Populate an isolated disk store.
+    2. Verify the selected warm, reopened, or edit workload.
+    3. Report the work and the selected and physical checkpoint lengths.
+    """
+    # 1. Populate an isolated disk store.
+    scratch = TemporaryDirectory.try_new().map_err(io_error)?
+    path = scratch.path().joinpath("checkpoint")
+    mut disk = Checkpoint.open(path)?
+    disk.initialize()?
+    mut state = WorkingSet(layout=layout, corpus=corpus)
+    mut versions = [0 for _ in range(ROWS)]
+    seed(state, disk)?
+
+    # 2. Verify from the selected layout and commit sequence.
+    mut expected_writes = ROWS
+    if workload == Workload.Edits:
+        edit(state, disk, versions)?
+        expected_writes += EDIT_ROUNDS * EDIT_WIDTH
+    if workload == Workload.Warm:
+        for key in range(ROWS):
+            state.check(key, versions[key])?
+    else:
+        state.discard()
+        disk.close()
+        verify_reopened(state, path, versions)?
+
+    # 3. Report only completed cases with a full set of verified values.
+    if state.counts.written != expected_writes or state.counts.read != expected_writes:
+        name = f"{layout.value()} {corpus.value()} {workload.value()}"
+        return Err(f"{name} did not write and read {expected_writes} rows")
+    if workload == Workload.Warm and state.counts.checkpoint_reads != 0:
+        return Err("warm verification unexpectedly loaded checkpoint frames")
+    if workload != Workload.Warm and state.counts.checkpoint_reads < ROWS:
+        return Err("reopened verification did not load every row from its checkpoint")
+    numbers = state.counts.columns(file_bytes(path)?)
+    println("\t".join([layout.value(), corpus.value(), workload.value()] + numbers))
+    return Ok(None)
+
+
+def seed(mut state: WorkingSet, disk: Checkpoint) -> Result[None, str]:
+    """Publish the complete initial corpus as one batch."""
+    mut batch = disk.begin()?
+    for key in range(ROWS):
+        state.put(batch, key, input_row(state.corpus, key, 0))?
+    return batch.commit()
+
+
+def edit(mut state: WorkingSet, disk: Checkpoint, mut versions: list[int]) -> Result[None, str]:
+    """Publish and verify each edit batch while keeping the selected layout open."""
+    for round in range(EDIT_ROUNDS):
+        mut batch = disk.begin()?
+        first = (round * EDIT_WIDTH) % ROWS
+        for key in range(first, first + EDIT_WIDTH):
+            versions[key] += 1
+            state.put(batch, key, input_row(state.corpus, key, versions[key]))?
+        batch.commit()?
+        for key in range(first, first + EDIT_WIDTH):
+            state.check(key, versions[key])?
+    return Ok(None)
+
+
+def verify_reopened(mut state: WorkingSet, path: Path, versions: list[int]) -> Result[None, str]:
+    """Reacquire a disk store and rebuild each row from its committed frames before checking it."""
+    mut disk = Checkpoint.open(path)?
+    mut selected = disk.snapshot()?
+    for key in range(ROWS):
+        state.load(disk, selected, key)?
+        state.check(key, versions[key])?
+    selected.close()
+    disk.close()
+    return Ok(None)

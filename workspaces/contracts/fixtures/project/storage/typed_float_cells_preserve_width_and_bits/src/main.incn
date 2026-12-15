@@ -1,0 +1,59 @@
+# behavior: Typed float cells preserve finite f32 values, signed zero, and canonical f64 NaN
+# cli-commands:
+#   run src/main.incn --profile release
+# expect-stdout:
+#   float cells agree
+
+from rust::std::primitive import f32 as RustF32, f64 as RustF64
+from std.primitives.crumb import Budget, CrumbError, operation_budget
+from std.primitives.crumb.scalar_read import typed_float
+from std.primitives.crumb.types import ScalarKind
+from std.primitives.crumb.typed_value import decode, encode
+from std.primitives.views import MappedFile
+
+const SIGNALING_NAN_64: u64 = 9218868437227405313u64
+const QUIET_NAN_64: u64 = 9221120237041090560u64
+
+pub model Reading:
+    pub ordinary: float
+    pub narrow: f32
+    pub wide: f64
+
+def main() -> Result[None, CrumbError]:
+    mut budget = operation_budget()?
+    sign_32 = RustF32.to_bits(-0.0)
+    sign_64 = RustF64.to_bits(-0.0)
+    first = Reading(
+        ordinary=-0.0,
+        narrow=1.5,
+        wide=0.0,
+    )
+    first_crumb = encode(first, budget)?
+    first_reading = decode[Reading](first_crumb, budget)?
+    assert RustF64.to_bits(first_reading.ordinary) == sign_64
+    assert first_reading.narrow == first.narrow
+    assert RustF64.to_bits(first_reading.wide) == 0u64
+    second = Reading(
+        ordinary=0.0,
+        narrow=RustF32.from_bits(sign_32),
+        wide=RustF64.from_bits(sign_64 | SIGNALING_NAN_64),
+    )
+    second_crumb = encode(second, budget)?
+    second_reading = decode[Reading](second_crumb, budget)?
+    assert RustF64.to_bits(second_reading.ordinary) == 0u64
+    assert RustF32.to_bits(second_reading.narrow) == sign_32
+    assert RustF64.to_bits(second_reading.wide) == QUIET_NAN_64
+    assert_nonfinite_binary32_refused(b"\x00\x00\x80\x7f", budget)?
+    assert_nonfinite_binary32_refused(b"\x00\x00\xc0\x7f", budget)?
+    println("float cells agree")
+    return Ok(None)
+
+
+def assert_nonfinite_binary32_refused(data: bytes, mut budget: Budget) -> Result[None, CrumbError]:
+    """Keep the source f32 finite when reading a raw infinity or canonical NaN cell."""
+    mapped = MappedFile.owned(data).map_err((error) => CrumbError.invalid_input(error))?
+    view = match mapped.view(0, mapped.len()):
+        Some(view) => view
+        None => return Err(CrumbError.invalid_input("missing float cell view"))
+    assert typed_float(ScalarKind.Fp32, view, 0, budget).is_err()
+    return Ok(None)

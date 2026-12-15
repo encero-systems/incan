@@ -1,0 +1,10 @@
+# behavior: Replacing a retained projected field cannot invalidate a live borrow of its binary buffer.
+# expect-diagnostic: INCAN-T0126
+
+from std import db
+
+
+def replace(mut field: Owned[db.ProjectedBytes], next_field: Owned[db.ProjectedBytes]) -> int:
+    view = field.view()
+    field = next_field
+    return view.len()

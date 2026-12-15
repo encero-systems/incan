@@ -1,5 +1,6 @@
 """Direct RFC 173 column encoding and reconstruction under caller-supplied descriptions."""
 
+from rust::std::rc import Rc
 from std.derives.copying import Clone
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.column_block_header import read_header
@@ -58,7 +59,7 @@ model TypedColumnGroup:
 pub class TypedColumnWriter:
     """Collect completed root walkers and emit the ordinary unsealed indexed column envelope."""
 
-    dictionary: Dictionary
+    dictionary: Rc[Dictionary]
     rows: list[TypedColumnRow]
     budget: Budget
 
@@ -74,20 +75,23 @@ pub class TypedColumnWriter:
             return Err(CrumbError.invalid_input("typed column seals are not available"))
         mut owned_budget = budget.snapshot()
         dictionary = admit_dictionary(descriptions, registry, owned_budget)?
-        return Ok(TypedColumnWriter(dictionary=dictionary, rows=[], budget=owned_budget.snapshot()))
+        return Ok(TypedColumnWriter(dictionary=Rc.new(dictionary), rows=[], budget=owned_budget.snapshot()))
 
     pub def root(self, shape: ShapeInfo) -> Result[TypedCellWriter, CrumbError]:
         """Return a Walker bound to one exact caller-supplied root description."""
         mut budget = self.budget.snapshot()
         key = model_key(shape, budget)?
-        description = slot(self.dictionary, key, budget)?
-        return Ok(TypedCellWriter.create_root(self.dictionary.entries[description], budget.snapshot()))
+        description = slot(self.dictionary.as_ref(), key, budget)?
+        selected = self.dictionary.as_ref().entries[description]
+        if selected.kind != NominalKind.Record:
+            return Err(CrumbError.invalid_input("typed column root must be a record"))
+        return Ok(TypedCellWriter.create_root(selected, budget.snapshot(), self.dictionary.clone()))
 
     pub def append(mut self, writer: TypedCellWriter) -> Result[None, CrumbError]:
         """Retain one completed root's typed cells without constructing a schema-less record."""
         completed = writer.finish_root_cell()?
-        description = slot(self.dictionary, completed.key, self.budget)?
-        expected = len(self.dictionary.entries[description].fields)
+        description = slot(self.dictionary.as_ref(), completed.key, self.budget)?
+        expected = len(self.dictionary.as_ref().entries[description].fields)
         if len(completed.cells) != expected or len(completed.present) != expected:
             return Err(CrumbError.invalid_input("typed column field count"))
         self.rows.append(TypedColumnRow(description=description, cells=completed.cells, present=completed.present))
@@ -97,8 +101,8 @@ pub class TypedColumnWriter:
         """Emit descriptions and maximal typed groups with the Value writer's indexed default bytes."""
         mut budget = self.budget.clone()
         mut body = EncodingBuffer.create()
-        body.count(len(self.dictionary.entries), budget)?
-        for admitted in self.dictionary.entries:
+        body.count(len(self.dictionary.as_ref().entries), budget)?
+        for admitted in self.dictionary.as_ref().entries:
             body.append(encode_entry(admitted, budget)?, budget)?
         mut groups: list[bytes] = []
         mut prefixes: list[int] = [0]
@@ -108,7 +112,9 @@ pub class TypedColumnWriter:
             while end < len(self.rows) and self.rows[end].description == self.rows[start].description:
                 budget.charge_elements(1)?
                 end += 1
-            groups.append(write_typed_group(self.rows[start].description, self.dictionary, self.rows, start, end, budget)?)
+            groups.append(write_typed_group(
+                self.rows[start].description, self.dictionary.as_ref(), self.rows, start, end, budget,
+            )?)
             prefixes.append(end)
             start = end
         body.count(len(self.rows), budget)?
