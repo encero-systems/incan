@@ -6,7 +6,8 @@ from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
 from loaf.store.path import (
     MemoryFile, SpoolPolicy, StoreContext, StoreContextRef, StorePath, StorePathOps,
-    directory_entry_bytes, record_spool_bytes, restore_context as _restore, spill_policy, spool_bytes, store_context,
+    child_key, directory_entry_bytes, record_spool_bytes, restore_context as _restore,
+    spill_policy, spool_bytes, store_context,
     take_context as _take,
 )
 from loaf.store.segment_data import SegmentData
@@ -52,6 +53,7 @@ def _operations() -> StorePathOps:
         lock_exclusive=_lock,
         try_lock_exclusive=_try_lock,
         digest=_digest,
+        memory_children=true,
     )
 
 
@@ -64,9 +66,12 @@ def _join(_context: StoreContextRef, path: str, segment: str) -> str:
 
 def _parent(_context: StoreContextRef, path: str) -> str:
     """Return one lexical parent, or the memory root."""
+    return _parent_path(path)
+
+
+def _parent_path(path: str) -> str:
+    """Find the logical parent of a placement name without consulting the store."""
     parts = path.split("/")
-    if len(parts) <= 1:
-        return ""
     return "/".join(parts[:-1])
 
 
@@ -121,6 +126,8 @@ def _create_directory(context: StoreContextRef, path: str, parents: bool, exist_
         return Err("parent directory does not exist")
     for directory in _ancestors(context.clone(), path):
         current.directories.add(directory)
+        if directory != "":
+            _ = current.child_names.insert(child_key(_parent(context.clone(), directory), directory))
     _restore(context, current)
     return Ok(None)
 
@@ -162,6 +169,7 @@ def _install(mut current: BorrowedMut[StoreContext], path: str, mapping: MappedF
     """Give newly stored bytes a distinct backing identity, even when they replace an equal-length object."""
     current.file_generation += 1
     current.files[path] = MemoryFile(mapping=mapping, generation=current.file_generation)
+    _ = current.child_names.insert(child_key(_parent_path(path), path))
 
 
 def _read_all(context: StoreContextRef, path: str) -> Result[bytes, str]:
@@ -257,6 +265,7 @@ def _copy(context: StoreContextRef, source: str, target: str) -> Result[None, st
         _restore(context, current)
         return Err("target parent directory does not exist")
     current.files[target] = file
+    _ = current.child_names.insert(child_key(_parent_path(target), target))
     _restore(context, current)
     return Ok(None)
 
@@ -274,6 +283,7 @@ def _remove(context: StoreContextRef, path: str) -> Result[None, str]:
         _restore(context, current)
         return Err("object does not exist")
     _ = HashMap.remove(current.files, path)
+    _ = current.child_names.remove(child_key(_parent_path(path), path))
     _ = HashMap.remove(current.leases, path)
     _restore(context, current)
     return Ok(None)
@@ -283,6 +293,12 @@ def _remove_tree(context: StoreContextRef, path: str) -> Result[None, str]:
     """Remove one logical directory tree and every object named beneath it."""
     mut current = _take(context.clone())
     prefix = f"{path}/"
+    for name in current.directories:
+        if name == path or name.startswith(prefix):
+            _ = current.child_names.remove(child_key(_parent_path(name), name))
+    for name in HashMap.keys(current.files):
+        if name == path or name.startswith(prefix):
+            _ = current.child_names.remove(child_key(_parent_path(name), name))
     current.files = {name: current.files[name].clone() for name in current.files.keys() if name != path and not name.startswith(
         prefix,
     )}
@@ -304,7 +320,9 @@ def _replace(context: StoreContextRef, source: str, target: str) -> Result[None,
         _restore(context, current)
         return Err("replace requires a non-directory target")
     _ = HashMap.remove(current.files, source)
+    _ = current.child_names.remove(child_key(_parent_path(source), source))
     current.files[target] = file
+    _ = current.child_names.insert(child_key(_parent_path(target), target))
     _restore(context, current)
     return Ok(None)
 
