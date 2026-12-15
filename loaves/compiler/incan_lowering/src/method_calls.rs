@@ -108,7 +108,7 @@ fn lower_checked_method_call(
         return Ok(());
     }
     if let Some(path) = builder.constructors().open_callees.get(identity).cloned() {
-        return lower_open_method_call(builder, target, identity, path, arguments, destination, span);
+        return lower_open_method_call(module, builder, target, identity, path, arguments, destination, span);
     }
     if crate::stored_walking::lower_stored_walk(module, builder, target, arguments, destination, span)? {
         return Ok(());
