@@ -28,7 +28,8 @@ pub from engine_program_records import NativeUnit, ProgramOutcome, SealedProgram
 pub from engine_native_results import restore_program
 from engine_native_results import executable_payload, stored_program
 from engine_program_records import (
-    RestoredProgramSelection, SELECTION_KEY, STANDALONE_PROGRAM_PREFIX, encode_selection, program_key, program_view,
+    RestoredProgramSelection, SELECTION_KEY, STANDALONE_PROGRAM_PREFIX, decode_standalone_index, encode_selection,
+    program_key, program_view,
     selected_program_handle,
 )
 from home import StandardPackage, configured_stdlib, dependency_artifact_dir
@@ -40,7 +41,7 @@ from project_library import planned_program
 from provider_body_work import ProviderBodyTotal, ProviderBodyWork
 from selected_provider_call_shapes import ProviderCallShapeSelection
 from pub::incan_platform.store import (
-    EXPECT_REPAIR, HOME_VIEW, PreparedPayload, Snapshot, SnapshotAdmission, Transaction, begin, commit, put,
+    EXPECT_REPAIR, HOME_VIEW, PreparedPayload, Snapshot, SnapshotAdmission, Transaction, begin, commit, get, put,
 )
 from compile_time_trust import MISSING_TRUST_CODE
 from engine_overlay import OverlayDiagnostic, is_editor_view
@@ -62,7 +63,7 @@ from unit_transport import CompilerSourceCapture
 from callable_products import desugared_by_a_dependency, select_graph_rust_facts
 from compiler_rust_records import bind_program_rust_records, supports_rust_records
 from home_paths import bakery as selected_bakery
-from unit_freshness import Key, descriptor_digest, fingerprint, unit_key, unit_key_and_reach
+from unit_freshness import Key, descriptor_digest, fingerprint, unit_key_and_reach
 from unit_sources import SourceGraph
 from observation import FileMetadata, SourceReading, file_metadata, trace
 from shared_link import development_link, linkage_key
@@ -272,14 +273,16 @@ pub def obtain(
         selector = standalone_selector(epoch, producer)?
     mut indexed_retry: Option[NativeUnit] = None
     if not listing_refusals:
-        if let Some(unit) = indexed_program(epoch, selector, admission)?:
+        if let Some((unit, entry_only)) = indexed_program(epoch, selector, admission)?:
             # A miss in the held request view cannot be replaced by another variant of that same Unit.
             if (
                 len(epoch.declarations) == 0 and view_retry is None
                 and restore_program(store, unit, console, for_execution=for_execution, entry=epoch.roots[0])?
             ):
                 register_indexed_program(store, epoch, unit)?
-                return Ok(ProgramOutcome(code=0, unit=Some(unit), console=console, epoch_reads=epoch_reads))
+                return Ok(ProgramOutcome(
+                    code=0, unit=Some(unit), console=console, epoch_reads=epoch_reads, entry_only=entry_only,
+                ))
             indexed_retry = Some(unit)
     preparation = match prepared:
         Some(found) => found
@@ -300,7 +303,8 @@ pub def obtain(
         None => return Err("prepared records program has no unit key")
     request = RecordProgramRequest(
         store=store, view=request_view, unit=ready, toolchain=toolchain, compiled_key=compiled_key,
-        selector=selector, console=console, epoch_reads=epoch_reads, record_writer=record_writer,
+        selector=selector, entry_only=selector is not None and entry_only_graph(ready.source, preparation.reach),
+        console=console, epoch_reads=epoch_reads, record_writer=record_writer,
         listing_refusals=listing_refusals, report_lowering=report_lowering, for_execution=for_execution,
     )
     mut outcome = retried_record_program(request, epoch, admission, previous_view, view_retry, indexed_retry, receipts)?
@@ -594,7 +598,7 @@ def index_baked_program(
         shared = native
         view_records = Some(request_transaction)
     indexing = begin_work()
-    indexed = index_program(request.store, request.selector, unit, shared)?
+    indexed = index_program(request.store, request.selector, unit, shared, request.entry_only)?
     record_work(Operation.EngineProgramIndex, key.digest, indexing)
     return Ok((indexed, view_records, sealed))
 
@@ -769,7 +773,7 @@ def whole_unit_program(
                 library=true,
             ),
         )
-    compiled_key = unit_key(ready, toolchain)?
+    compiled_key, reach = unit_key_and_reach(ready, toolchain)?
     if compiled_key.refusal != "":
         return Err(compiled_key.refusal)
     key = linkage_key(compiled_key, development_link(ready, true))?
@@ -805,7 +809,9 @@ def whole_unit_program(
     mut sealed: Option[SealedProgram] = None
     if produced.transaction is not None:
         sealed = Some(SealedProgram(fact=fact, binary=binary.0, shared=development_link(ready, true)))
-    indexed = index_program(store, selector, unit, produced.transaction)?
+    indexed = index_program(
+        store, selector, unit, produced.transaction, selector is not None and entry_only_graph(ready.source, reach),
+    )?
     mut outcome = ProgramOutcome(
         code=0,
         unit=Some(unit),
@@ -1018,24 +1024,33 @@ def program_retry(view: Option[NativeUnit], indexed: Option[NativeUnit], identit
     return None
 
 
+def entry_only_graph(source: str, reach: Borrowed[Option[SourceGraph]]) -> bool:
+    """Prove the standalone index can restore the capture by entry name alone."""
+    if let Some(graph) = reach:
+        return len(graph.read) == 1 and graph.read[0] == source and len(graph.absent) == 0
+    return false
+
+
 def indexed_program(
     epoch: Borrowed[BuildEpoch], selector: Option[str], mut admission: SnapshotAdmission,
-) -> Result[Option[NativeUnit], str]:
-    """Resolve a finalized unit index and give its executable the requesting project's ordinary projection path."""
+) -> Result[Option[tuple[NativeUnit, bool]], str]:
+    """Resolve a finalized unit index and its capture witness in the requesting project."""
     match selector:
         None => return Ok(None)
         Some(key) =>
             selected = store_result(admission.open())?
             note_graph_demand("standalone-selector", selected, key)
-            match stored_program(selected, key)?:
+            match store_result(get(selected, key))?:
                 None => return Ok(None)
-                Some(unit) =>
+                Some(data) =>
+                    unit, entry_only = decode_standalone_index(key, data)?
                     if names_no_entry(unit.binary) or Path(unit.binary).name() != unit.binary:
                         return Err("standalone native index contains an invalid executable name")
                     binary = executable_view(Path(epoch.roots[0]).parent(), epoch.selection.profile, "bin", unit.binary)
-                    return Ok(Some(NativeUnit(
+                    local_unit = NativeUnit(
                         identity=unit.identity, payload=unit.payload, binary=binary.0, warnings=unit.warnings,
-                    )))
+                    )
+                    return Ok(Some((local_unit, entry_only)))
 
 
 def register_indexed_program(store: Path, epoch: BuildEpoch, unit: NativeUnit) -> Result[None, str]:
@@ -1051,11 +1066,12 @@ pub def index_program(
     selector: Option[str],
     unit: NativeUnit,
     native: Option[Transaction],
+    entry_only: bool,
 ) -> Result[Option[Transaction], str]:
     """
     Add a path-independent finalized-unit index to the same atomic request, never a second publication. The index names
     the unit's sealed record, so it is written under the record's own expectation: a unit linked again to different
-    bytes replaces its record, and its index with it.
+    bytes replaces its record, and its index with it. An entry-only graph adds its reach witness to that row.
     """
     match selector:
         None => return Ok(native)
@@ -1066,5 +1082,5 @@ pub def index_program(
             descriptor = NativeUnit(
                 identity=unit.identity, payload=unit.payload, binary=Path(unit.binary).name(), warnings=unit.warnings,
             )
-            stage_put(transaction, key, descriptor.encoded(key)?, EXPECT_REPAIR)
+            stage_put(transaction, key, descriptor.encoded(key, entry_only=entry_only)?, EXPECT_REPAIR)
             return Ok(Some(transaction))
