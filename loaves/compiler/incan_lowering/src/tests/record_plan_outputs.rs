@@ -1106,7 +1106,7 @@ fn positioned_selection(digest: &str, output: &str, pin: [u8; 32]) -> PlanModule
     )
 }
 
-/// Produce one whole module, then reopen its sealed page without an executable or a per-frame declaration read.
+/// Reopen a whole module carrying an external constant without reading its executable or per-frame declarations.
 #[test]
 fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1116,15 +1116,27 @@ fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), Strin
         PLAN_MODULE_REUSE_REPORT, POSITIONED_MODULE_PAGE, PlanModuleFunction, PlanModuleValue,
         encode_plan_module_with_reuse,
     };
-    use incan_semantics_core::body_ir::BodyIrModule;
-    use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, SemanticSourceTargetKind};
+    use incan_semantics_core::body_ir::{BodyIrModule, Constant, Operand, Statement, StatementKind};
+    use incan_semantics_core::{
+        CanonicalSymbolId, CompilerNodeId, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
+    };
     use sha2::{Digest, Sha256};
 
     use crate::plan_product_inputs::namespace_plan_frames;
     use crate::program_context::synthetic_program_context;
 
-    const SOURCE: &str = "def unchanged() -> None:\n    pass\n";
+    const SOURCE: &str = "from rust::provider import VALUE\ndef unchanged() -> int:\n    return VALUE\n";
     let mut body = super::bodies::empty_body("unchanged");
+    body.return_type = IncanType::Primitive(IncanPrimitiveType::Int);
+    Arc::make_mut(&mut body.block).stmts.push(Statement {
+        kind: StatementKind::Return {
+            value: Some(Operand::Constant(Constant::RustItem(
+                "provider::VALUE".into(),
+                body.return_type.clone(),
+            ))),
+        },
+        span: body.span,
+    });
     body.canonical = Some(CanonicalSymbolId::module_declaration(
         vec!["m".into()],
         "unchanged",
@@ -1145,7 +1157,7 @@ fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), Strin
     program.recorded = Arc::new(recorded);
 
     let mut fresh = Request::new("durable-module-producer")?;
-    let initial = lower_test_module(&mut fresh, &module, &mut program, SOURCE, &witnesses)?;
+    let initial = lower_test_module(&mut fresh, &module, &mut program, SOURCE, &witnesses, Some("provider"))?;
     let events = file_access::read_dir(&fresh.report)?;
     let path = events
         .iter()
@@ -1179,8 +1191,22 @@ fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), Strin
     selected.select_plan_frames("m", Arc::new(SealedRoster(revision)), Arc::default())?;
     program.recorded = Arc::new(selected);
 
-    let restored = lower_test_module(&mut reopened, &module, &mut program, SOURCE, &witnesses)?;
-    let again = lower_test_module(&mut reopened, &module, &mut program, SOURCE, &witnesses)?;
+    let restored = lower_test_module(
+        &mut reopened,
+        &module,
+        &mut program,
+        SOURCE,
+        &witnesses,
+        Some("provider"),
+    )?;
+    let again = lower_test_module(
+        &mut reopened,
+        &module,
+        &mut program,
+        SOURCE,
+        &witnesses,
+        Some("provider"),
+    )?;
     assert_eq!(initial.len(), 1);
     assert_eq!(initial, restored);
     assert!(
@@ -1188,13 +1214,30 @@ fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), Strin
         "a settled slot was decoded again"
     );
     assert!(ordinary_events(&reopened)?.is_empty());
+    match lower_test_module(&mut reopened, &module, &mut program, SOURCE, &witnesses, None) {
+        Err(crate::LoweringError::Admission(reason)) => assert!(
+            reason.contains("crate provider, which this unit does not link"),
+            "{reason}"
+        ),
+        Err(error) => return Err(format!("unlinked crate produced a non-admission error: {error}")),
+        Ok(_) => return Err("a positioned module restored a value from an unlinked crate".into()),
+    }
 
     let mut changed = crate::RecordedLayouts::default();
     changed.select_plan_frames("m", Arc::new(SealedRoster("2b".repeat(32))), Arc::default())?;
     program.recorded = Arc::new(changed);
-    match lower_test_module(&mut reopened, &module, &mut program, SOURCE, &witnesses) {
+    match lower_test_module(
+        &mut reopened,
+        &module,
+        &mut program,
+        SOURCE,
+        &witnesses,
+        Some("provider"),
+    ) {
         Err(reason) => assert!(
-            reason.contains("whole module tried to read scalar position witnesses"),
+            reason
+                .to_string()
+                .contains("whole module tried to read scalar position witnesses"),
             "{reason}"
         ),
         Ok(_) => return Err("a different positioned companion reused the whole module".into()),
@@ -1202,74 +1245,4 @@ fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), Strin
     Ok(())
 }
 
-/// A selected namespace whose exact companion is enough to authorize whole-module replay.
-#[derive(Debug)]
-struct SealedRoster(String);
-
-impl crate::nominal_records::PlanFrameSource for SealedRoster {
-    /// Name the exact companion originally used to lower the module.
-    fn positioned_revision(&self) -> Option<&str> {
-        Some(&self.0)
-    }
-
-    /// Refuse a scalar position read because no changed frame was requested.
-    fn read_plan_frames(
-        &self,
-    ) -> Result<std::sync::Arc<[internal_models_native::namespace_layout_records::PlanFrameWitness]>, String> {
-        Err("whole module tried to read scalar position witnesses".into())
-    }
-
-    /// Refuse executable facts because no changed frame was requested.
-    fn read_nominal_frames(
-        &self,
-    ) -> Result<std::sync::Arc<[internal_models_native::namespace_nominal_records::NominalFrameFacts]>, String> {
-        Err("whole module tried to read nominal body witnesses".into())
-    }
-}
-
-/// Use the ordinary lowering entry point so the fixture exercises production and replay under the same module key.
-fn lower_test_module(
-    request: &mut Request,
-    module: &incan_semantics_core::body_ir::BodyIrModule,
-    program: &mut crate::program_context::ProgramContext,
-    source: &str,
-    witnesses: &std::collections::BTreeMap<incan_semantics_core::CompilerNodeId, String>,
-) -> Result<Vec<incan_mir_plan_native::FunctionSlot>, String> {
-    let mut inventories = crate::lowering::Inventories::default();
-    crate::program_entries::lower_ordinary_bodies(
-        module,
-        program,
-        &["m".into()],
-        &[source.to_owned()],
-        &["m.incn".into()],
-        0,
-        "program",
-        &[],
-        &mut Vec::new(),
-        &mut inventories,
-        &mut crate::program_entries::no_emitted_frames(),
-        &[],
-        false,
-        Some(request.products.clone()),
-        witnesses,
-        Some(&request.report),
-        &mut request.admissions,
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(inventories.functions)
-}
-
-/// Report actual emitted scalar definitions, omitting the ordinary pseudo-entry binding.
-fn ordinary_events(request: &Request) -> Result<Vec<String>, String> {
-    let mut names = Vec::new();
-    for path in file_access::read_dir(&request.report)? {
-        if path.extension().is_some_and(|suffix| suffix == "event") {
-            let event = decode_lowering_event(&file_access::read_file(&path)?)?;
-            if event.role != "entry" {
-                names.push(event.function);
-            }
-        }
-    }
-    names.sort();
-    Ok(names)
-}
+include!("record_plan_positioned.rs");

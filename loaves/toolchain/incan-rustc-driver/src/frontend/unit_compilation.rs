@@ -356,6 +356,7 @@ impl CheckedUnit<'_> {
             &mut runtime_records,
             &mut plan_admissions,
             &self.dependencies.graph_body_records,
+            &self.dependencies.externs,
         )?;
         let surface = if let (Some(surface), Some(manifest)) = (fragments, program.manifest.as_ref()) {
             // The Plan has consumed the provider modules. The archive reads only authored implementations.
