@@ -1,6 +1,7 @@
 """Example runs shared by the lowering record tests: building a report fixture, counting engine proofs and stopping
 the example engine."""
 
+from rust::incan_semantics_core import INCAN_SYMBOL_RUST_PREFIX
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
@@ -738,9 +739,11 @@ def stale_saved_runtime_batch(store: Path, source: Path) -> Result[None, str]:
         batches = decode_runtime_requirement_batches(value)?
         assert len(batches) == 2 and len(batches[1]) == 1, "expected two runtime batches and one late binding"
         selected = batches[1][0]
-        assert selected.path.startswith("incan_stdlib_primitives::__incan_v1_"), "expected the exact linked spelling"
+        assert selected.path.startswith(
+            "incan_stdlib_primitives::" + INCAN_SYMBOL_RUST_PREFIX,
+        ), "expected the exact linked spelling"
         stale = RuntimeRequirementRow(
-            path=selected.path.replace("__incan_v1_", "__incan_v0_"),
+            path=selected.path.replace(INCAN_SYMBOL_RUST_PREFIX, "__incan_v0_"),
             canonical=selected.canonical,
             span=selected.span,
         )
