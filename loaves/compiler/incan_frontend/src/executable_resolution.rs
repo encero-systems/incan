@@ -1047,7 +1047,7 @@ impl OpenSurface {
         }
         tracing::trace!(
             target: "incan::invocation", phase = "body_fragment_read", path = %self.path.display(),
-            loaf = %package.surface.name, identity = %incan_semantics_core::encode_incan_symbol_identity(identity),
+            loaf = %package.surface.name, identity = %incan_semantics_core::encode_checked_declaration_identity(identity),
             offset, absolute_offset = absolute, bytes = length, range_authenticated = package.range_head.is_some(),
             fragment_digest = sealed_digest.unwrap_or(""),
         );

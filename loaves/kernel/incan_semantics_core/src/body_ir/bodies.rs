@@ -6,6 +6,9 @@ use super::{
     LocalOrigin, PanicFact, Rvalue, ScopeInfo, Serialize, SharedIdentities, Statement, StatementKind,
     TraitTypeArgument, render_block, shared_value,
 };
+use crate::stable_identity::source_signature::SourceSignatureContext;
+use crate::stable_identity::{StableDeclarationContext, StableDeclarationId};
+use crate::{IncanCallableParam, SymbolNamespace};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -170,6 +173,77 @@ impl Body {
             retired_rust_facade_wire: self.retired_rust_facade_wire.clone(),
             native_attributes: self.native_attributes.clone(),
         }
+    }
+
+    /// Compute the native declaration key from checked parameter types and retained owner identity.
+    /// The optional ABI owner is the adopting class when an inherited frame is published under that class.
+    pub fn stable_callable_identity(&self, abi_owner: Option<&CanonicalSymbolId>) -> Option<StableDeclarationId> {
+        let canonical = self.canonical.as_ref()?;
+        let owner = if canonical.namespace == SymbolNamespace::Member {
+            let owner = abi_owner.or_else(|| self.callable_owner())?;
+            let owner = StableDeclarationId::from_canonical(owner, None, None)?;
+            Some(StableDeclarationContext {
+                owner,
+                binding_ordinal: 0,
+            })
+        } else {
+            None
+        };
+        let signature = self.checked_callable_signature()?;
+        StableDeclarationId::from_canonical(canonical, Some(signature), owner)
+    }
+
+    /// The common checked source signature used by callable identities and instance requests.
+    pub fn checked_callable_signature(&self) -> Option<crate::stable_identity::DeclarationSignature> {
+        let parameters: Vec<IncanCallableParam> = self
+            .params
+            .iter()
+            .map(|param| IncanCallableParam {
+                name: None,
+                ty: if matches!(
+                    self.locals.get(param.local.index()).map(|local| &local.origin),
+                    Some(LocalOrigin::Receiver { .. })
+                ) {
+                    IncanType::SelfType
+                } else {
+                    param.ty.clone()
+                },
+                kind: param.kind.clone(),
+                has_default: !matches!(param.default, CallableParamDefault::Required),
+                is_partial_preset: false,
+                is_mut: param.mutable,
+                native_owned: param.native_owned,
+                input_access: param.input_access,
+            })
+            .collect();
+        let signature = SourceSignatureContext {
+            nominals: self.named_type_identities.as_ref(),
+            binders: &self.type_parameters,
+        };
+        signature.method(&parameters, &self.return_type, self.is_async, &self.implements)
+    }
+
+    /// Find a member's exact nominal declaration in the frame's retained checked type environment.
+    fn callable_owner(&self) -> Option<&CanonicalSymbolId> {
+        let canonical = self.canonical.as_ref()?;
+        let receiver_name = self.declaring_receiver_type().and_then(|ty| match ty {
+            IncanType::Named(name) | IncanType::Generic { base: name, .. } => Some(name),
+            _ => None,
+        });
+        let enclosing = self.named_type_identities.values().find(|identity| {
+            identity.origin == canonical.origin
+                && matches!(
+                    identity.kind,
+                    crate::SemanticSourceTargetKind::Class
+                        | crate::SemanticSourceTargetKind::Model
+                        | crate::SemanticSourceTargetKind::Enum
+                        | crate::SemanticSourceTargetKind::Newtype
+                        | crate::SemanticSourceTargetKind::Trait
+                )
+                && identity.declaration_span.start <= canonical.declaration_span.start
+                && identity.declaration_span.end >= canonical.declaration_span.end
+        });
+        enclosing.or_else(|| self.named_type_identities.get(receiver_name?))
     }
 
     /// Borrow the declaring nominal receiver that closes an instance signature.

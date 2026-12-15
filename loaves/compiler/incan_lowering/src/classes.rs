@@ -236,51 +236,30 @@ fn module_prefix(owner: &str) -> String {
     prefix
 }
 
-/// Name a frame that only its host's plan calls, and that is lowered with it: a compiler-generated frame, a frame
-/// without a checked declaration, and a function scoped inside another.
+/// Name a compiler-generated or internal frame by its checked declaration, signature and receiver specialization.
 fn host_frame_name(module: &BodyIrModule, body: &Body) -> String {
+    let owner = body.canonical.as_ref().and_then(canonical_module_identity);
+    let mut name = module_prefix(owner.as_deref().unwrap_or_else(|| module.module_id.path()));
     let receiver = body
         .locals
         .first()
-        .filter(|first| receiver_mode(&first.origin).is_some())
-        .map(|first| type_component(&first.ty))
-        .unwrap_or_default();
-    // Instances of one generic frame share its span; the instantiated name tells them apart.
-    let instance = if body.type_parameters.is_empty() {
-        String::new()
+        .filter(|first| receiver_mode(&first.origin).is_some());
+    if let Some(receiver) = receiver {
+        name.push_str("_receiver");
+        name.push_str(&type_component(&receiver.ty));
+    }
+    if let Some(identity) = &body.canonical {
+        name.push_str(&symbol_component(identity.kind.as_str()));
+        name.push_str(&signature(body, identity));
     } else {
-        symbol_component(&body.name)
-    };
-    let foreign = body
-        .canonical
-        .as_ref()
-        .and_then(canonical_module_identity)
-        .filter(|owner| owner.as_str() != module.module_id.path());
-    match foreign {
-        Some(owner) => {
-            let receiver = if receiver.is_empty() {
-                receiver
-            } else {
-                format!("_receiver{receiver}")
-            };
-            format!(
-                "{}{receiver}{instance}_{}_{}",
-                module_prefix(&owner),
-                body_span_symbol(body),
-                body.span.end
-            )
+        name.push_str("_helper");
+        name.push_str(&symbol_component(&body.name));
+        for parameter in &body.params {
+            name.push_str(&type_component(&parameter.ty));
         }
-        None => format!("__incan_body_{}{receiver}{instance}", body_span_symbol(body)),
+        name.push_str(&type_component(&body.return_type));
     }
-}
-
-/// Retain authored symbols while distinguishing generated frames by their complete checked declaration identity.
-fn body_span_symbol(body: &Body) -> String {
-    let mut symbol = body.span.start.to_string();
-    if body.span.is_generated() {
-        symbol.push_str(&symbol_component(body.direct_call_id.path()));
-    }
-    symbol
+    name
 }
 
 /// Read explicit checked entry identities; an ordinary imported main keeps ordinary function semantics.

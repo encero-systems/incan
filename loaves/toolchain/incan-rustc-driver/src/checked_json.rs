@@ -10,7 +10,7 @@ use crate::{
 use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use incan_lang::lang::surface::constructors::{self, ConstructorId};
 use incan_lang::lang::traits::{self, TraitId};
-use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin, decode_incan_symbol_identity};
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin, decode_emitted_symbol};
 use rustc_ast as ast;
 use rustc_span::{Span, Symbol};
 use thin_vec::{ThinVec, thin_vec};
@@ -128,16 +128,19 @@ fn is_source_conversion_trait(path: &str) -> bool {
     let Some((_, item)) = path.split_once("::") else {
         return false;
     };
-    let Ok(Some(identity)) = decode_incan_symbol_identity(item) else {
+    let Ok(Some(identity)) = decode_emitted_symbol(item) else {
         return false;
     };
     identity.kind == SemanticSourceTargetKind::Trait
         && identity.namespace == SymbolNamespace::OrdinaryLexical
-        && identity.scope_discriminant.is_none()
+        && matches!(
+            identity.location,
+            incan_semantics_core::stable_identity::StableDeclarationLocation::ModuleLevel
+        )
         && identity.declaration_name == traits::as_str(TraitId::TryFrom)
         && matches!(&identity.origin, SymbolOrigin::Package { library, module_path }
             if library == STDLIB_PRIMITIVES_LOAF && module_path == &["traits", "convert"])
-        && incan_semantics_core::body_ir::loaf_item_path(&identity).as_deref() == Some(path)
+        && incan_semantics_core::body_ir::loaf_symbol_path(&identity).as_deref() == Some(path)
 }
 
 /// Share only the owned input and standard Result geometry. The forwarding root has crate-local access to the slot.

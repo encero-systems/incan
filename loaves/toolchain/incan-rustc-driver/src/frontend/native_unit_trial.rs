@@ -282,8 +282,10 @@ impl CheckedUnit<'_> {
                             &self.project_root,
                         );
                         let native_export = |identity: &incan_semantics_core::CanonicalSymbolId| {
-                            let name = incan_semantics_core::encode_incan_symbol_identity(identity);
-                            declarations.exports.iter().any(|export| export.name == name)
+                            declarations
+                                .exports
+                                .iter()
+                                .any(|export| export.declaration.as_ref() == Some(identity))
                         };
                         let surface = stage
                             .encode_checked_archive(&manifest.name, |archive| {

@@ -547,6 +547,10 @@ pub struct ZipCarrier {
 pub struct PlanExport {
     pub name: String,
     pub path: String,
+    /// The checked publication binding, used before the adapter consumes the resolved crate-relative path.
+    /// Authored placement is never part of the serialized native export.
+    #[serde(skip)]
+    pub declaration: Option<incan_semantics_core::CanonicalSymbolId>,
 }
 
 /// One computed module static's native storage: a lazily initialized cell holding a value of `ty`.
