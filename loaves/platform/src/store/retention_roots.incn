@@ -1,0 +1,54 @@
+"""Exact snapshot coordinates carried by authenticated managed retention edges."""
+
+from loaf.store import Snapshot, lease_token
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure, natural
+
+pub const RETENTION_EDGE_PREFIX: str = "retains:"
+
+
+pub model RetainedRoot:
+    """The immutable manifest and scoped selection authenticated by an owning leaf entry."""
+
+    pub generation: int
+    pub digest: str
+    pub token: str
+
+
+pub def retention_marker(owner: str, identity: str, selected: Snapshot) -> str:
+    """Bind the owner and complete reference identity to its exact authenticated snapshot."""
+    return RETENTION_EDGE_PREFIX + owner + "!" + identity + "!" + lease_token(selected)
+
+
+pub def selected_root(key: str) -> Result[Option[RetainedRoot], StoreError]:
+    """Recover a managed marker's exact root coordinate without following an untyped record body."""
+    if not key.startswith(RETENTION_EDGE_PREFIX):
+        return Ok(None)
+    members = key.split("!")
+    if len(members) == 2:
+        return Ok(None)
+    if len(members) != 3:
+        return Err(bad_root(key))
+    token = members[2]
+    fields = token.split("-")
+    if len(fields) != 3 or not digest_text(fields[1]) or not digest_text(fields[2]):
+        return Err(bad_root(key))
+    if let Some(generation) = natural(fields[0]):
+        if generation > 0:
+            return Ok(Some(RetainedRoot(generation=generation, digest=fields[1], token=token)))
+    return Err(bad_root(key))
+
+
+def digest_text(text: str) -> bool:
+    """Admit only a complete canonical lowercase SHA-256 digest."""
+    if len(text) != 64:
+        return false
+    for letter in text:
+        if letter not in "0123456789abcdef":
+            return false
+    return true
+
+
+def bad_root(key: str) -> StoreError:
+    """Refuse an invalid retaining edge before it can authorize physical retirement."""
+    return failure(StoreFailure.Integrity, key, "invalid retained root coordinate")

@@ -1,14 +1,21 @@
 """Pack compaction contracts: collection rewrites mostly-dead index packs, and a stopped compaction leaves one index."""
 
+from pub::incan_platform.store.collection import collect_records as platform_collect_records
 from rust::std::env import current_exe
 from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
-from pub::incan_platform.store import begin, commit, get, put
+from pub::incan_platform.store import HOME_VIEW, admit_manifest, begin, commit, delete, get, put
+from pub::incan_platform.store import snapshot as platform_snapshot
+from pub::incan_platform.store.collection import collect_layouts as platform_collect_layouts, registered_readers
 from pub::incan_platform.store.index import REFERENCE_DIGEST_PART, REFERENCE_LENGTH_PART, REFERENCE_PACK_PART, read_page
+from pub::incan_platform.store.manifest import manifest_path
+from pub::incan_platform.store.path import StorePath
+from pub::incan_platform.store.releases import manage_layouts
+from pub::incan_platform.store.retention_roots import retention_marker, selected_root
 from scratch import scratch_directory
 from store_path_conversion import collect_layouts, snapshot, store_path
-from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.error_text import io_result, store_io_result, store_result
 
 const KEYS: int = 2048
 const EDITS: int = 24
@@ -30,25 +37,66 @@ model PackReport:
 pub def test_collection_keeps_no_mostly_dead_index_pack() -> Result[None, str]:
     """
     A commit's pack holds every index page it wrote, and later commits replace most of them, so one live page used to
-    keep a whole pack. Collection rewrites the live pages of each pack that is less than half live into a new pack and
-    drops the old one: every pack it keeps is at least half live, and every key reads as before. A leaf moves with its
-    bytes, so it keeps its content name; only the pages above a moved page change, and they get new names.
+    keep a whole pack. Collection rewrites the live pages of each pack that is less than half live in bounded batches.
+    The entire live index exceeds the working allowance. The collector keeps every key readable, and a leaf keeps its
+    content name because its bytes are unchanged.
     """
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
     expected = aged_store(root)?
     before = pack_report(root)?
     assert before.mostly_dead > 1, "the aged store has no mostly-dead packs"
-    store_result(collect_layouts(root))?
+    allowance = 524288
+    assert before.live * 16 > allowance, "the live pages must exceed the allowance in aggregate"
+    reclaimed = store_result(platform_collect_records(store_path(root), (_key, _value) => Ok([]), false, allowance))?
+    assert reclaimed.mark_peak_bytes <= allowance
+    println(f"pack collection mark peak {reclaimed.mark_peak_bytes} bytes of {allowance}")
     after = pack_report(root)?
     assert after.mostly_dead == 0, f"collection kept {after.mostly_dead} mostly-dead packs of {after.packs}"
     assert after.size <= 2 * after.live, f"collection kept {after.size} pack bytes for {after.live} live page bytes"
     assert after.leaves == before.leaves, "a leaf compaction moved changed its content name"
     verify_contents(root, expected)?
+    verify_retained_selection(scratch.path().joinpath("retained-store"))?
     println(
         f"pack compaction: {before.packs} packs, {before.size} bytes, {before.live} live; kept {after.packs} packs, {after.size} bytes, {after.live} live",
     )
     return Ok(None)
+
+
+def verify_retained_selection(path: Path) -> Result[None, str]:
+    """Keep an exact old root across collection using only the marker selected by the owning record."""
+    root = store_path(path).managed()
+    store_io_result(root.store_mkdir(false, false))?
+    store_result(manage_layouts(root, registered_readers))?
+    marker = publish_retaining_selection(root)?
+    store_result(platform_collect_layouts(root))?
+    retained = match store_result(selected_root(marker))?:
+        Some(root) => root
+        None => return Err("the retained root identity was lost")
+    historical = store_result(admit_manifest(root, retained.generation, retained.digest, HOME_VIEW, None))?
+    assert store_result(get(historical, "asset"))? == Some(b"first")
+    remove_retaining_selection(root, marker)?
+    store_result(platform_collect_layouts(root))?
+    assert not manifest_path(root, retained.generation, retained.digest).is_file()
+    return Ok(None)
+
+
+def remove_retaining_selection(root: StorePath, marker: str) -> Result[None, str]:
+    """Release the retaining owner and drop its old selection before collection."""
+    latest = store_result(platform_snapshot(root))?
+    assert store_result(get(latest, "asset"))? == Some(b"second")
+    _ = store_result(commit(delete(begin(latest), marker)))?
+    return Ok(None)
+
+
+def publish_retaining_selection(root: StorePath) -> Result[str, str]:
+    """Release the live historical handle before the caller collects the selected graph."""
+    empty = store_result(platform_snapshot(root))?
+    first = store_result(commit(put(begin(empty), "asset", b"first")))?
+    marker = retention_marker("owner", "asset", first)
+    staged = put(begin(first), marker, b"")
+    _ = store_result(commit(put(staged, "asset", b"second")))?
+    return Ok(marker)
 
 
 pub def test_a_pack_compaction_stopped_at_any_boundary_leaves_one_complete_index() -> Result[None, str]:

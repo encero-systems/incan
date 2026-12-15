@@ -1,5 +1,7 @@
 """Export and admit portable, canonical record sets without selecting or activating their namespaces."""
 
+from rust::std::fs import File
+from rust::std::io import Read, copy as copy_stream
 from rust::std::rc import Rc
 from rust::std::string import String as RustString
 from rust::std::vec import Vec
@@ -26,8 +28,10 @@ from pub::incan_platform.store import (
 )
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure
+from pub::incan_platform.store.payloads import payload_intact
 from pub::incan_platform.store.codec import KIND_VALUE, Write, encode_segment
 from pub::incan_platform.store.repair import quarantine_record
+from pub::incan_platform.store.work_budget import COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes
 from store_path_conversion import payload_path, store_path
 
 pub from sealed_set_types import ExternalReference, Profile, Record, SetSpec
@@ -56,6 +60,14 @@ const SET_PREFIX: str = "sealed/set/"
 const REVISION_PREFIX: str = "sealed/record/"
 
 
+pub model AdmissionLimits:
+    """Bounds for verification metadata, inventory width and private staging."""
+
+    pub working_bytes: int = COLLECTION_WORK_BYTES
+    pub members: int = 262144
+    pub staging_bytes: int = 68719476736
+
+
 pub def payload_record_prefixes() -> list[str]:
     """The record families whose values own sealed payloads."""
     return [SET_PREFIX, REVISION_PREFIX]
@@ -74,13 +86,15 @@ pub const MANIFEST_INDEX_PART: int = 9
 const ENVELOPE_ENTRY_PART: int = 2
 
 
-pub def export_set(view: Snapshot, spec: SetSpec, directory: Path) -> Result[str, StoreError]:
+pub def export_set(
+    view: Snapshot, spec: SetSpec, directory: Path, limits: AdmissionLimits = AdmissionLimits(),
+) -> Result[str, StoreError]:
     """
     Export explicitly selected source records to a new transport directory and return its full content root.
 
     1. Pin the source snapshot and canonicalize the selection.
     2. Export shared value and payload files, checking their exact identities.
-    3. Write a canonical indexed base and manifest, excluding local generations and paths.
+    3. Write a canonical indexed base and manifest, then verify the transport within the supplying adapter's limits.
 
     Export is maintenance work over the selected records, not a bounded activation API. The adapter owns family
     encoding and source authority; this boundary preserves its opaque bytes and exact profile.
@@ -113,11 +127,13 @@ pub def export_set(view: Snapshot, spec: SetSpec, directory: Path) -> Result[str
     document = manifest_bytes(selected, entries, files, content_digest(index))?
     write_file(directory.joinpath("manifest.json"), document)?
     root = content_digest(document)
-    verify(directory, root, selected.profile)?
+    verify(directory, root, selected.profile, limits)?
     return Ok(root)
 
 
-pub def verify(directory: Path, root: str, supported: Profile) -> Result[SetSpec, StoreError]:
+pub def verify(
+    directory: Path, root: str, supported: Profile, limits: AdmissionLimits = AdmissionLimits(),
+) -> Result[SetSpec, StoreError]:
     """
     Verify a canonical transport and every declared object's full digest and length before any store write.
 
@@ -128,28 +144,31 @@ pub def verify(directory: Path, root: str, supported: Profile) -> Result[SetSpec
     Trust, signatures and native-unit compatibility belong to the supplying adapter. A required unknown codec is
     refused here; opaque native files alone never assert that a native unit is applicable.
     """
-    return Ok(verify_transport(directory, root, supported)?.spec)
+    return Ok(verify_transport(directory, root, supported, limits)?.spec)
 
 
-pub def admit(root: Path, directory: Path, set_root: str, supported: Profile) -> Result[Snapshot, StoreError]:
+pub def admit(
+    root: Path, directory: Path, set_root: str, supported: Profile, limits: AdmissionLimits = AdmissionLimits(),
+) -> Result[Snapshot, StoreError]:
     """Admit the verified transport and return the resulting snapshot."""
-    published, _spec = admit_with_spec(root, directory, set_root, supported)?
+    published, _spec = admit_with_spec(root, directory, set_root, supported, limits)?
     return Ok(published)
 
 
 pub def admit_with_spec(
-    root: Path, directory: Path, set_root: str, supported: Profile,
+    root: Path, directory: Path, set_root: str, supported: Profile, limits: AdmissionLimits = AdmissionLimits(),
 ) -> Result[tuple[Snapshot, SetSpec], StoreError]:
     """Admit a verified transport and return the exact authenticated specification used for the publication."""
-    verified = verify_transport(directory, set_root, supported)?
-    return publish_verified(root, directory, set_root, verified)
+    verified = verify_transport(directory, set_root, supported, limits)?
+    return publish_verified(root, directory, set_root, verified, limits)
 
 
 pub def verify_content_revisions(
     directory: Path, set_root: str, supported: Profile, origin: str, producer: str,
+    limits: AdmissionLimits = AdmissionLimits(),
 ) -> Result[SetSpec, StoreError]:
     """Verify a self-contained transport whose revisions name the exact producer's value bytes."""
-    verified = verify_transport(directory, set_root, supported)?
+    verified = verify_transport(directory, set_root, supported, limits)?
     if verified.spec.origin != origin:
         return Err(failure(StoreFailure.Integrity, set_root, "sealed record origin differs from the selected origin"))
     if verified.spec.producer != producer:
@@ -173,27 +192,32 @@ pub def verify_content_revisions(
 
 
 def publish_verified(
-    root: Path, directory: Path, set_root: str, verified: VerifiedSet,
+    root: Path, directory: Path, set_root: str, verified: VerifiedSet, limits: AdmissionLimits,
 ) -> Result[tuple[Snapshot, SetSpec], StoreError]:
     """Install the verified payloads and publish all immutable envelopes and the receipt in one transaction."""
     # Older collectors also take this lock before tracing the store and sweeping payloads.
     mut publication = ordered_admission(root, verified.spec.dependencies)?
     view = publication.home()?
-    check_dependencies(view, verified.spec.dependencies)?
-    check_external(view, verified.spec.records)?
+    work = WorkBudget.open(limits.working_bytes)?
+    work.reserve(len(verified.document) * 32, "sealed manifest")?
+    check_dependencies(view, verified.spec.dependencies, work)?
+    check_external(view, verified.spec.records, work)?
     receipt_key = SET_PREFIX + set_root
-    stored = get(view, receipt_key)?
+    stored, _receipt_bytes = bounded_value(view, receipt_key, work, 32)?
     already = stored != None
     mut transaction = begin(view)
     for dependency in verified.spec.dependencies:
         key = SET_PREFIX + dependency
-        transaction = put(transaction, key, required_value(view, key)?, EXPECT_ABSENT)
+        value = bounded_required_value(view, key, work, 4)?
+        transaction = put(transaction, key, value, EXPECT_ABSENT)
     for record in verified.spec.records:
         for reference in record.external:
-            transaction = put(transaction, reference.key, required_value(view, reference.key)?, EXPECT_ABSENT)
+            value = bounded_required_value(view, reference.key, work, 4)?
+            transaction = put(transaction, reference.key, value, EXPECT_ABSENT)
     for entry in verified.entries:
         key = record_key(verified.spec, entry.record)?
-        value = selected_envelope(view, key, verified.spec, entry, already)?
+        value = selected_envelope(view, key, verified.spec, entry, already, Some(work))?
+        reserve_envelope(work, key, value)?
         transaction = put(transaction, key, value, EXPECT_ABSENT)
     mut receipt = b""
     match stored:
@@ -210,9 +234,10 @@ def publish_verified(
             receipt = local_receipt(set_root, verified).map_err(
                 (detail) => failure(StoreFailure.Format, receipt_key, detail),
             )?
+    reserve_envelope(work, receipt_key, receipt)?
     transaction = put(transaction, receipt_key, receipt, EXPECT_ABSENT)
     # 2. Content names are checked by both the transport verifier and the store's immutable installer.
-    install_objects(root, directory, verified.objects, already, publication)?
+    install_objects(root, directory, verified.objects, already, publication, limits.staging_bytes)?
     if already:
         publication.release()
         return Ok((view, verified.spec))
@@ -265,15 +290,21 @@ pub def selected_value(view: Snapshot, spec: SetSpec, record: Record, digest: st
     return Ok(path)
 
 
-def verify_transport(directory: Path, root: str, supported: Profile) -> Result[VerifiedSet, StoreError]:
+def verify_transport(
+    directory: Path, root: str, supported: Profile, limits: AdmissionLimits = AdmissionLimits(),
+) -> Result[VerifiedSet, StoreError]:
     """Validate metadata, identities and all physical objects for both inspection and admission."""
     # 1. The caller's pinned root is authority, never a root read from an untrusted manifest.
     check_digest(root)?
+    if limits.members <= 0 or limits.staging_bytes < 0:
+        return Err(failure(StoreFailure.Busy, root, "invalid sealed admission limits"))
+    work = WorkBudget.open(limits.working_bytes)?
     manifest = transport_file(directory, "manifest.json")?
-    document = read_file(manifest)?
+    document = read_file(manifest, work.remaining() // 32)?
+    work.reserve(len(document) * 32, "sealed manifest")?
     if content_digest(document) != root:
         return Err(failure(StoreFailure.Integrity, manifest.0, "manifest differs from the pinned set root"))
-    verified = decode_manifest(document)?
+    verified = decode_manifest(document, limits.members)?
     if profile_fields(verified.spec.profile) != profile_fields(supported):
         return Err(failure(StoreFailure.Format, root, "unsupported identity, schema or codec profile"))
     # 2. Re-encoding rejects alternate encodings, duplicate keys, unknown fields and unsorted inventories.
@@ -284,12 +315,15 @@ def verify_transport(directory: Path, root: str, supported: Profile) -> Result[V
     check_closure(verified)?
     # 3. Objects use digest-only names; paths and symlinks are never supplied by a record.
     index_path = transport_file(directory, "index.seg")?
-    expected_index = index_bytes(canonical, verified.entries)?
-    if content_digest(expected_index) != verified.index or read_file(index_path)? != expected_index:
+    expected_index = index_bytes(canonical, verified.entries, Some(work))?
+    actual_index = read_file(index_path, len(expected_index)).map_err(
+        (error) => failure(StoreFailure.Integrity, index_path.0, error.detail),
+    )?
+    if content_digest(expected_index) != verified.index or actual_index != expected_index:
         return Err(failure(StoreFailure.Integrity, index_path.0, "index does not match its records"))
     for object in verified.objects:
         path = transport_file(directory, f"payloads/{object.digest}")?
-        if checked_length(path, object.digest)? != object.length:
+        if checked_length(path, object.digest, Some(object.length))? != object.length:
             return Err(failure(StoreFailure.Integrity, path.0, "object length differs from its manifest"))
     return Ok(verified)
 
@@ -342,7 +376,7 @@ def canonical_entries(spec: SetSpec, entries: list[Entry]) -> list[Entry]:
 
 def check_closure(verified: VerifiedSet) -> Result[None, StoreError]:
     """Require exact record/value/payload inventories and roots; external sets remain explicit dependencies."""
-    records = [record.key for record in verified.spec.records]
+    records = set([record.key for record in verified.spec.records])
     mut required: set[str] = set()
     if len(verified.entries) != len(records):
         return Err(failure(StoreFailure.Integrity, "records", "record inventory differs from selection"))
@@ -378,19 +412,22 @@ def check_closure(verified: VerifiedSet) -> Result[None, StoreError]:
     return Ok(None)
 
 
-def check_dependencies(view: Snapshot, dependencies: list[str]) -> Result[None, StoreError]:
+def check_dependencies(view: Snapshot, dependencies: list[str], work: WorkBudget) -> Result[None, StoreError]:
     """Every external set must already have an admitted immutable receipt in this home."""
     for dependency in dependencies:
-        document = required_value(view, SET_PREFIX + dependency)?
-        admitted = admitted_receipt(dependency, document)?
+        document, bytes = bounded_value(view, SET_PREFIX + dependency, work, 32)?
+        let contents: bytes = require_contents(document, SET_PREFIX + dependency)?
+        admitted = admitted_receipt(dependency, contents)?
         for entry in admitted.entries:
             key = record_key(admitted.spec, entry.record)?
-            _ = selected_envelope(view, key, admitted.spec, entry, true)?
+            _ = selected_envelope(view, key, admitted.spec, entry, true, Some(work))?
         for object in admitted.objects:
-            if checked_length(payload_path(view.root, object.digest), object.digest)? != object.length:
+            path = payload_path(view.root, object.digest)
+            if checked_length(path, object.digest, Some(object.length))? != object.length:
                 return Err(
                     failure(StoreFailure.Integrity, dependency, "admitted dependency has an inconsistent payload"),
                 )
+        work.release(bytes)?
     return Ok(None)
 
 
@@ -400,6 +437,7 @@ def install_objects(
     objects: list[Object],
     admitted: bool,
     publication: Borrowed[PublicationOrder],
+    maximum: int,
 ) -> Result[None, StoreError]:
     """
     Stage only missing content in private files, validating every copy before asking the store to install it.
@@ -408,15 +446,23 @@ def install_objects(
     store only receives files whose full digest and length were checked after copying. Existing damage is an error.
     """
     mut missing: list[Object] = []
+    mut remaining = maximum.clone()
+    mut largest = 0
     for object in objects:
         target = payload_path(root, object.digest)
         if target.exists():
-            if target.is_symlink() or checked_length(target, object.digest)? != object.length:
+            if target.is_symlink() or checked_length(target, object.digest, Some(object.length))? != object.length:
                 return Err(failure(StoreFailure.Integrity, target.0, "installed object differs from its identity"))
         else:
             if admitted:
                 return Err(failure(StoreFailure.Integrity, target.0, "admitted set is missing a required object"))
+            if object.length > remaining:
+                return Err(failure(StoreFailure.Busy, "sealed staging", f"staging byte limit {maximum} exceeded"))
+            remaining -= object.length
+            largest = max([largest, object.length])
             missing.append(object)
+    if largest > remaining:
+        return Err(failure(StoreFailure.Busy, "sealed staging", f"staging byte limit {maximum} exceeded"))
     if len(missing) == 0:
         return Ok(None)
     staging = root.joinpath("staging")
@@ -427,7 +473,7 @@ def install_objects(
     for object in missing:
         source = transport_file(directory, f"payloads/{object.digest}")?
         target = private.path().joinpath(object.digest)
-        copy_file(source, target)?
+        copy_exact(source, target, object.length)?
         if checked_length(target, object.digest)? != object.length:
             return Err(failure(StoreFailure.Integrity, target.0, "transport object changed during staging"))
     # Every object is synced and renamed into place, and its directories ordered, before one drive flush covers them
@@ -456,9 +502,17 @@ pub def payload_references(key: str, value: bytes) -> Result[list[str], StoreErr
     return Ok([])
 
 
-def selected_envelope(view: Snapshot, key: str, spec: SetSpec, entry: Entry, required: bool) -> Result[bytes, StoreError]:
+def selected_envelope(
+    view: Snapshot, key: str, spec: SetSpec, entry: Entry, required: bool, work: Option[WorkBudget] = None,
+) -> Result[bytes, StoreError]:
     """Compare the record in its original representation. New identities receive a typed local revision."""
-    match get(view, key)?:
+    mut selected: Option[bytes] = None
+    mut scratch = 0
+    if let Some(budget) = work:
+        selected, scratch = bounded_value(view, key, budget, 4)?
+    else:
+        selected = get(view, key)?
+    match selected:
         None =>
             if required:
                 return Err(failure(StoreFailure.Integrity, key, "required record is absent"))
@@ -475,6 +529,8 @@ def selected_envelope(view: Snapshot, key: str, spec: SetSpec, entry: Entry, req
                         failure(StoreFailure.Integrity, key, "admitted revision differs from the selected contract"),
                     )
                 return Err(failure(StoreFailure.Conflict, key, "immutable identity already names another value"))
+            if let Some(budget) = work:
+                budget.release(scratch)?
             return Ok(previous)
 
 
@@ -493,7 +549,33 @@ def admitted_receipt(root: str, data: bytes) -> Result[VerifiedSet, StoreError]:
 
 def required_value(view: Snapshot, key: str) -> Result[bytes, StoreError]:
     """Read a required source record, preserving store integrity errors and refusing missing closure members."""
-    match get(view, key)?:
+    return require_contents(get(view, key)?, key)
+
+
+def bounded_required_value(view: Snapshot, key: str, work: WorkBudget, factor: int) -> Result[bytes, StoreError]:
+    """Keep the reservation through publication for a copied, already selected dependency record."""
+    data, _bytes = bounded_value(view, key, work, factor)?
+    return require_contents(data, key)
+
+
+def bounded_value(
+    view: Snapshot, key: str, work: WorkBudget, factor: int,
+) -> Result[tuple[Option[bytes], int], StoreError]:
+    """Inspect an authenticated value's extent before acquiring owned bytes and decode scratch."""
+    match lookup(view, key)?:
+        Lookup.Found(value) =>
+            base = inventory_bytes(key)
+            if value.len() > (work.remaining() - base) // factor:
+                return Err(failure(StoreFailure.Busy, key, "admitted record exceeds sealed working allowance"))
+            bytes = base + value.len() * factor
+            work.reserve(bytes, key)?
+            return Ok((Some(owned(value)), bytes))
+        _ => return Ok((None, 0))
+
+
+def require_contents(data: Option[bytes], key: str) -> Result[bytes, StoreError]:
+    """Refuse an absent dependency or revision envelope."""
+    match data:
         Some(value) => return Ok(value)
         None => return Err(failure(StoreFailure.Integrity, key, "required record is absent"))
 
@@ -512,14 +594,24 @@ def envelope_bytes(spec: SetSpec, entry: Entry) -> Result[bytes, StoreError]:
     )
 
 
-def index_bytes(spec: SetSpec, entries: list[Entry]) -> Result[bytes, StoreError]:
+def index_bytes(spec: SetSpec, entries: list[Entry], work: Option[WorkBudget] = None) -> Result[bytes, StoreError]:
     """The store's canonical indexed base encoding of the selected record envelopes."""
     mut writes: list[Rc[Write]] = []
     for entry in entries:
         key = record_key(spec, entry.record)?
         value = envelope_bytes(spec, entry)?
+        if let Some(budget) = work:
+            reserve_envelope(budget, key, value)?
         Vec.push(writes, Rc.new(Write(key=key, kind=KIND_VALUE, value=value, expect=EXPECT_ABSENT)))
     return encode_segment(writes)
+
+
+def reserve_envelope(work: WorkBudget, key: str, value: Borrowed[bytes]) -> Result[None, StoreError]:
+    """Admit retained frame bytes and the scratch for encoding their canonical segment."""
+    bytes = inventory_bytes(key)
+    if len(value) > (work.remaining() - bytes) // 4:
+        return Err(failure(StoreFailure.Busy, key, "sealed envelope exceeds working allowance"))
+    return work.reserve(bytes + len(value) * 4, key)
 
 
 def entry_json(entry: Entry, membership: bool = true) -> Result[JsonValue, StoreError]:
@@ -563,7 +655,7 @@ def object_json(object: Object) -> JsonValue:
     return JsonValue.array([JsonValue.string(object.digest), JsonValue.int(object.length)])
 
 
-def decode_manifest(document: bytes) -> Result[VerifiedSet, StoreError]:
+def decode_manifest(document: bytes, member_limit: int = 262144) -> Result[VerifiedSet, StoreError]:
     """Decode the versioned transport shape; canonical encoding and reference closure are checked separately."""
     text = RustString.from_utf8(document).map_err((error) => failure(StoreFailure.Integrity, "manifest", str(error)))?
     parsed = JsonValue.parse(str(text)).map_err(
@@ -575,8 +667,12 @@ def decode_manifest(document: bytes) -> Result[VerifiedSet, StoreError]:
     profile = string_list(fields[MANIFEST_PROFILE_PART])?
     if len(profile) != 3:
         return Err(failure(StoreFailure.Format, "manifest", "profile requires identity, schema and codec"))
+    entry_fields = array(fields[MANIFEST_ENTRIES_PART])?
+    object_fields = array(fields[MANIFEST_OBJECTS_PART])?
+    if len(entry_fields) > member_limit or len(object_fields) > member_limit - len(entry_fields):
+        return Err(failure(StoreFailure.Busy, "sealed manifest", f"member limit {member_limit} exceeded"))
     mut entries: list[Entry] = []
-    for value in array(fields[MANIFEST_ENTRIES_PART])?:
+    for value in entry_fields:
         item = array(value, 6)?
         entries.append(
             Entry(
@@ -591,7 +687,7 @@ def decode_manifest(document: bytes) -> Result[VerifiedSet, StoreError]:
             ),
         )
     mut objects: list[Object] = []
-    for value in array(fields[MANIFEST_OBJECTS_PART])?:
+    for value in object_fields:
         item = array(value, 2)?
         length = match item[1].as_int():
             Some(number) => number
@@ -686,8 +782,12 @@ def transport_file(directory: Path, relative: str) -> Result[Path, StoreError]:
     return Ok(path)
 
 
-def checked_length(path: Path, digest: str) -> Result[int, StoreError]:
+def checked_length(path: Path, digest: str, expected: Option[int] = None) -> Result[int, StoreError]:
     """Verify a complete object with a streaming file digest and return its exact byte length."""
+    if let Some(length) = expected:
+        file = path.stat().map_err((error) => failure(StoreFailure.Integrity, path.0, error.message()))?
+        if file.size().map_err((error) => failure(StoreFailure.Integrity, path.0, error.message()))? != length:
+            return Err(failure(StoreFailure.Integrity, path.0, "object length differs from its manifest"))
     actual = file_digest(path, "sha256").map_err((error) => failure(StoreFailure.Integrity, path.0, error.message()))?
     if hexlify(actual) != digest:
         return Err(failure(StoreFailure.Integrity, path.0, "object does not match its content name"))
@@ -695,9 +795,16 @@ def checked_length(path: Path, digest: str) -> Result[int, StoreError]:
     return info.size().map_err((error) => failure(StoreFailure.Integrity, path.0, error.message()))
 
 
-def read_file(path: Path) -> Result[bytes, StoreError]:
-    """Read transport metadata, preserving damage as an explicit error."""
-    return path.read_bytes().map_err((error) => failure(StoreFailure.Integrity, path.0, error.message()))
+def read_file(path: Path, maximum: int) -> Result[bytes, StoreError]:
+    """Limit a mutable transport file during the read as well as before parsing it."""
+    mut file = File.open(path.0).map_err((error) => failure(StoreFailure.Integrity, path.0, str(error)))?
+    ceiling = min([maximum, 9223372036854775806])
+    mut reader = Read.by_ref(file).take((ceiling + 1).saturating_resize[u64]())
+    mut data: bytes = b""
+    _ = reader.read_to_end(data).map_err((error) => failure(StoreFailure.Integrity, path.0, str(error)))?
+    if len(data) > maximum:
+        return Err(failure(StoreFailure.Busy, path.0, f"transport byte limit {maximum} exceeded"))
+    return Ok(data)
 
 
 def write_file(path: Path, data: bytes) -> Result[None, StoreError]:
@@ -708,6 +815,18 @@ def write_file(path: Path, data: bytes) -> Result[None, StoreError]:
 def copy_file(source: Path, target: Path) -> Result[None, StoreError]:
     """Copy an immutable payload to a transport without embedding a local source path."""
     source.copy(target, true, true).map_err((error) => failure(StoreFailure.Io, target.0, error.message()))?
+    return Ok(None)
+
+
+def copy_exact(source: Path, target: Path, count: int) -> Result[None, StoreError]:
+    """Copy within the reservation even if the caller changes the transport during admission."""
+    mut input = File.open(source.0).map_err((error) => failure(StoreFailure.Io, source.0, str(error)))?
+    mut output = File.create(target.0).map_err((error) => failure(StoreFailure.Io, target.0, str(error)))?
+    expected = count.saturating_resize[u64]()
+    mut limited = Read.by_ref(input).take(expected)
+    copied = copy_stream(limited, output).map_err((error) => failure(StoreFailure.Io, target.0, str(error)))?
+    if copied != expected:
+        return Err(failure(StoreFailure.Integrity, source.0, "transport object changed during staging"))
     return Ok(None)
 
 
@@ -745,11 +864,13 @@ def decode_external(value: JsonValue) -> Result[list[ExternalReference], StoreEr
     return Ok(references)
 
 
-def check_external(view: Snapshot, records: list[Record]) -> Result[None, StoreError]:
+def check_external(view: Snapshot, records: list[Record], work: WorkBudget) -> Result[None, StoreError]:
     """Require each exact target to belong to the named admitted set, never merely exist in this home."""
     for record in records:
         for reference in record.external:
-            dependency = admitted_receipt(reference.set_root, required_value(view, SET_PREFIX + reference.set_root)?)?
+            key = SET_PREFIX + reference.set_root
+            data, bytes = bounded_value(view, key, work, 32)?
+            dependency = admitted_receipt(reference.set_root, require_contents(data, key)?)?
             mut supplied = false
             for entry in dependency.entries:
                 if (
@@ -763,6 +884,7 @@ def check_external(view: Snapshot, records: list[Record]) -> Result[None, StoreE
                 return Err(
                     failure(StoreFailure.Integrity, reference.key, "dependency does not supply the exact revision"),
                 )
+            work.release(bytes)?
     return Ok(None)
 
 
@@ -778,7 +900,9 @@ def external_fields(references: list[ExternalReference], membership: bool) -> Re
     return Ok(JsonValue.array([targets[key] for key in sorted([key for key in targets.keys()])]))
 
 
-pub def readmit(root: Path, directory: Path, set_root: str, supported: Profile) -> Result[Snapshot, StoreError]:
+pub def readmit(
+    root: Path, directory: Path, set_root: str, supported: Profile, limits: AdmissionLimits = AdmissionLimits(),
+) -> Result[Snapshot, StoreError]:
     """
     Explicitly re-admit frozen records and payloads from a completely verified, externally pinned set.
 
@@ -791,24 +915,42 @@ pub def readmit(root: Path, directory: Path, set_root: str, supported: Profile) 
     3. Re-admit exact payload bytes and commit the replacement frames together.
     """
     # 1. Repair receives the same complete integrity and profile checks as ordinary admission.
-    verified = verify_transport(directory, set_root, supported)?
+    verified = verify_transport(directory, set_root, supported, limits)?
     mut publication = ordered_admission(root, verified.spec.dependencies)?
     view = publication.home()?
-    check_dependencies(view, verified.spec.dependencies)?
-    check_external(view, verified.spec.records)?
+    work = WorkBudget.open(limits.working_bytes)?
+    work.reserve(len(verified.document) * 32, "sealed manifest")?
+    check_dependencies(view, verified.spec.dependencies, work)?
+    check_external(view, verified.spec.records, work)?
+    mut missing: list[Object] = []
+    for object in verified.objects:
+        if payload_intact(view.root, object.digest):
+            continue
+        if object.length > limits.staging_bytes // 2:
+            return Err(failure(StoreFailure.Busy, "sealed staging", "frozen object exceeds staging allowance"))
+        missing.append(object)
     # 2. Quarantine preserves damage; only a new transaction can change selected frames.
     mut transaction = begin(view)
     for entry in verified.entries:
         key = record_key(verified.spec, entry.record)?
         encoded = local_envelope(verified.spec, entry).map_err((detail) => failure(StoreFailure.Format, key, detail))?
+        reserve_envelope(work, key, encoded)?
         transaction = restored_frame(transaction, view, key, encoded, envelope_bytes(verified.spec, entry)?)?
     receipt_key = SET_PREFIX + set_root
     receipt = local_receipt(set_root, verified).map_err((detail) => failure(StoreFailure.Format, receipt_key, detail))?
+    reserve_envelope(work, receipt_key, receipt)?
     transaction = restored_frame(transaction, view, receipt_key, receipt, verified.document, Some(set_root))?
     # 3. Collection waits until the replacement payloads and frames are published.
-    for object in verified.objects:
+    for object in missing:
         source = transport_file(directory, f"payloads/{object.digest}")?
-        publication.readmit_payload(store_path(source), object.digest)?
+        staging = root.joinpath("staging")
+        staging.mkdir(true, true).map_err((error) => failure(StoreFailure.Io, staging.0, error.message()))?
+        private = TemporaryDirectory.try_new_with("sealed-repair-", "", Some(staging)).map_err(
+            (error) => failure(StoreFailure.Io, staging.0, error.message()),
+        )?
+        copy = private.path().joinpath(object.digest)
+        copy_exact(source, copy, object.length)?
+        publication.readmit_payload(store_path(copy), object.digest)?
     return publication.commit([transaction]).map((published) => published.snapshot)
 
 

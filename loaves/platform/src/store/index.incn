@@ -48,15 +48,34 @@ pub const REFERENCE_OFFSET_PART: int = 1
 pub const REFERENCE_LENGTH_PART: int = 2
 pub const REFERENCE_DIGEST_PART: int = 3
 
+# Framed locations use nonnegative offsets. A whole shared value needs no range offset.
+const WHOLE_VALUE_OFFSET: int = -1
+const PAGE_VERSION_BYTE: int = 7
+
 
 pub model Location:
-    """Where one key's newest frame lives: segment, byte range, frame digest, and whether it is a tombstone."""
+    """Where a key's checked value lives, in a record frame or a content-addressed shared payload."""
 
     pub segment: str
     pub offset: int
     pub length: int
     pub digest: bytes
     pub tombstone: bool
+
+    @staticmethod
+    pub def shared_value(segment: str, length: int, digest: bytes) -> Location:
+        """Locate a shared value that occupies its full content-addressed file."""
+        return Location(segment=segment, offset=WHOLE_VALUE_OFFSET, length=length, digest=digest, tombstone=false)
+
+    pub def is_shared(self) -> bool:
+        """Whether the selected value occupies a whole raw file instead of a framed segment range."""
+        return self.offset == WHOLE_VALUE_OFFSET
+
+    pub def physical_offset(self) -> int:
+        """Return the byte offset to read from either representation."""
+        if self.is_shared():
+            return 0
+        return self.offset
 
 
 pub model Entry:
@@ -361,6 +380,7 @@ model CursorPage:
     pub reference: str
     pub layout: Layout
     pub next: int
+    pub working_bytes: int = 0
 
 
 pub class IndexCursor:
@@ -368,13 +388,21 @@ pub class IndexCursor:
 
     root: Path
     prefix: str
+    lower: str
     top: str
     stack: list[CursorPage] = []
+    allowance: Option[int] = None
+    working_bytes: int = 0
 
     @staticmethod
-    pub def open(root: Path, top: str, prefix: str = "") -> Self:
+    pub def open(root: Path, top: str, prefix: str = "", allowance: Option[int] = None) -> Self:
         """Describe a cursor without opening pages until its first advancement."""
-        return IndexCursor(root=root, prefix=prefix, top=top)
+        return IndexCursor(root=root, prefix=prefix, lower=prefix, top=top, allowance=allowance)
+
+    @staticmethod
+    pub def seek(root: Path, top: str, prefix: str, lower: str) -> Self:
+        """Start the prefix walk at a checked inclusive lower key in that prefix."""
+        return IndexCursor(root=root, prefix=prefix, lower=lower, top=top)
 
     pub def next(mut self) -> Result[Option[Entry], IndexError]:
         """Advance across each matching leaf once, closing exhausted branches as they are left."""
@@ -385,6 +413,7 @@ pub class IndexCursor:
             last = len(self.stack) - 1
             mut parent = self.stack[last].clone()
             if parent.next >= len(parent.layout.spans.as_ref()):
+                self.working_bytes -= parent.working_bytes
                 _ = self.stack.pop()
                 continue
             span = parent.layout.spans.as_ref()[parent.next]
@@ -395,6 +424,7 @@ pub class IndexCursor:
                     (detail) => malformed_at(parent.reference, detail),
                 )?:
                     self.stack = []
+                    self.working_bytes = 0
                     return Ok(None)
                 item = entry_at(parent.layout, span).map_err((detail) => malformed_at(parent.reference, detail))?
                 return Ok(Some(item))
@@ -404,18 +434,24 @@ pub class IndexCursor:
 
     def descend(mut self, reference: str, seek: bool) -> Result[None, IndexError]:
         """Select the first child that may reach the prefix, or start a subsequent page from its first entry."""
+        mut reserved = 0
+        if let Some(ceiling) = self.allowance:
+            reserved = page_working_bytes(self.root, reference)?
+            if reserved > ceiling - self.working_bytes:
+                return Err(IndexError(kind=StoreFailure.Busy, object=reference, detail="index cursor working limit"))
         page = mapped_page(self.root, reference, false)?
         if page.level > 63:
             return Err(malformed_at(reference, "index depth exceeds its supported range"))
         if len(self.stack) > 0 and self.stack[len(self.stack) - 1].layout.level != page.level + 1:
             return Err(malformed_at(reference, "a child has the wrong index level"))
         mut position = 0
-        if seek and self.prefix != "":
-            boundary, exact = seek_position(page, self.prefix).map_err((detail) => malformed_at(reference, detail))?
+        if seek and self.lower != "":
+            boundary, exact = seek_position(page, self.lower).map_err((detail) => malformed_at(reference, detail))?
             position = boundary
             if page.level > 0 and not exact and position > 0:
                 position -= 1
-        self.stack.append(CursorPage(reference=reference, layout=page, next=position))
+        self.working_bytes += reserved
+        self.stack.append(CursorPage(reference=reference, layout=page, next=position, working_bytes=reserved))
         if seek and page.level > 0 and position < len(page.spans.as_ref()):
             self.stack[len(self.stack) - 1].next += 1
             child = child_at(page, page.spans.as_ref()[position]).map_err((detail) => malformed_at(reference, detail))?
@@ -587,6 +623,22 @@ pub def read_page(root: Path, reference: str) -> Result[Page, IndexError]:
     return decoded_page(mapped_page(root, reference)?, reference)
 
 
+pub def page_working_bytes(root: Path, reference: str) -> Result[int, IndexError]:
+    """Reserve decode space from the checked locator before opening an owned page."""
+    location = located_page(root, reference)?
+    mut length = location.length.clone()
+    if length < 0:
+        length = location.file.store_stat().map_err((error) => unreadable(location.file, error))?.length
+    if length > (9223372036854775807 - 4096) // 16:
+        return Err(IndexError(kind=StoreFailure.Busy, object=reference, detail="index page exceeds working range"))
+    return Ok(4096 + length * 16)
+
+
+pub def read_transient_page(root: Path, reference: str) -> Result[Page, IndexError]:
+    """Decode a collection page without adding it to the process's persistent page cache."""
+    return decoded_page(mapped_page(root, reference, keep=false)?, reference)
+
+
 def decoded_page(page: Layout, reference: str) -> Result[Page, IndexError]:
     """Decode all checked entries in order and qualify failures by their page reference."""
     mut result: list[Entry] = []
@@ -653,7 +705,7 @@ def layout(view: MappedView, pack: str) -> Result[Layout, str]:
         return Err("not an index page")
     magic = scalar(view, 0)?
     mut version = 0
-    if magic == u64_at(page_magic(), 0)?:
+    if magic == u64_at(page_magic(), 0)? or magic == u64_at(shared_page_magic(), 0)?:
         version = 2
     elif magic == u64_at(page_file_magic(), 0)?:
         version = 1
@@ -736,8 +788,13 @@ def location_at(view: MappedView, span: Span) -> Result[Location, str]:
     match view.read_u8(span.field + NAME_BYTES + 16 + DIGEST_BYTES):
         None => return Err("location runs past the page")
         Some(kind) =>
-            tombstone = int(kind) != 0
-            return Ok(Location(segment=segment, offset=start, length=length, digest=digest, tombstone=tombstone))
+            if kind > 2u8:
+                return Err("unsupported index location kind")
+            if kind == 2u8:
+                if start != 0:
+                    return Err("shared values must start at the beginning of their file")
+                return Ok(Location.shared_value(segment, length, digest))
+            return Ok(Location(segment=segment, offset=start, length=length, digest=digest, tombstone=kind == 1u8))
 
 
 def copied(view: MappedView, offset: int, size: int) -> Result[bytes, str]:
@@ -799,12 +856,15 @@ pub def insert(root: Path, top: str, writer: PageWriter, additions: list[Entry])
     """
     The root of the index that holds `top`'s entries with `additions` replacing or adding entries by key.
 
+    A new entry without a location removes its key without writing a tombstone.
     The additions are merged in one pass: each changed page is read once and placed once in `writer`'s pack, and every
     other page is shared. Every page placed is reachable from the returned root, a reference inside that pack until
     `install_pack` names it (`installed_reference`).
     """
     ordered = sorted_entries(additions)
     if top == "":
+        if root.managed_layouts:
+            return build(writer, [entry for entry in ordered if entry.location is not None])
         return build(writer, ordered)
     if len(ordered) == 0:
         return Ok(top)
@@ -814,6 +874,8 @@ pub def insert(root: Path, top: str, writer: PageWriter, additions: list[Entry])
     while len(parts) > 1:
         parts = written_chunks(writer, level, parts)?
         level += 1
+    if len(parts) == 0:
+        return Ok("")
     return Ok(parts[0].child)
 
 
@@ -844,14 +906,18 @@ def merged_leaves(entries: list[Entry], additions: list[Entry]) -> list[Entry]:
     mut taken = 0
     for entry in entries:
         while taken < len(additions) and additions[taken].key < entry.key:
-            result.append(additions[taken])
+            if additions[taken].location is not None:
+                result.append(additions[taken])
             taken += 1
         if taken < len(additions) and additions[taken].key == entry.key:
-            result.append(additions[taken])
+            if additions[taken].location is not None:
+                result.append(additions[taken])
             taken += 1
         else:
             result.append(entry)
-    result.extend(additions[taken:])
+    for position in range(taken, len(additions)):
+        if additions[position].location is not None:
+            result.append(additions[position])
     return result
 
 
@@ -979,80 +1045,16 @@ def pack_bytes(state: Borrowed[PackState]) -> bytes:
     return data
 
 
-# ---- Repacking ----
-
-
-pub def pack_usage(root: Path, tops: list[str]) -> Result[Dict[str, int], IndexError]:
-    """The bytes of the pages reachable from `tops` that each pack holds, every page counted once."""
-    mut usage: Dict[str, int] = {}
-    for reference in tree_order(root, tops)?.order:
-        location = located_page(root, reference)?
-        if location.pack != "":
-            usage[location.pack] = usage.get(location.pack, 0) + location.length
-    return Ok(usage)
-
-
-pub def repacked(root: Path, top: str, writer: PageWriter, moving: set[str]) -> Result[str, IndexError]:
-    """
-    The root of `top`'s index once every page that lies in a `moving` pack is placed again in `writer`'s pack, together
-    with the pages above it, whose child references change. Every other page is shared and every entry is unchanged, so
-    every lookup answers as before. Returns `top` when no page below it moves.
-
-    A page placed again with its bytes unchanged, as every leaf is, keeps its content name in the new pack. A page above
-    a moved one holds new child references, so it is a new page under a new name: no page's bytes change under its name.
-    Pages are placed children first, from the end of the breadth-first order, so a parent meets its moved children's
-    new references.
-    """
-    if top == "":
-        return Ok(top)
-    tree = tree_order(root, [top])?
-    mut moved: Dict[str, str] = {}
-    for back in range(len(tree.order)):
-        reference = tree.order[len(tree.order) - 1 - back]
-        page = tree.pages[reference]
-        mut changes = located_page(root, reference)?.pack in moving
-        mut entries: list[Entry] = []
-        for entry in page.entries:
-            if page.level > 0 and entry.child in moved:
-                changes = true
-                entries.append(Entry(key=entry.key, location=None, child=moved[entry.child]))
-            else:
-                entries.append(entry)
-        if changes:
-            moved[reference] = write_page(writer, Page(level=page.level, entries=entries))?
-    return Ok(moved.get(top, top))
-
-
-model TreeOrder:
-    """The pages reachable from some roots, each once, in breadth-first order, and each page decoded."""
-
-    order: list[str] = []
-    pages: Dict[str, Page] = {}
-
-
-def tree_order(root: Path, tops: list[str]) -> Result[TreeOrder, IndexError]:
-    """Every page reachable from `tops`, each read once, parents before their children."""
-    mut tree = TreeOrder()
-    mut pending = tops.clone()
-    mut position = 0
-    while position < len(pending):
-        reference = pending[position].clone()
-        position += 1
-        if reference == "" or reference in tree.pages:
-            continue
-        page = read_page(root, reference)?
-        tree.order.append(reference)
-        if page.level > 0:
-            for entry in page.entries:
-                pending.append(entry.child)
-        tree.pages[reference] = page
-    return Ok(tree)
+pub def packed_page(root: Path, reference: str) -> Result[tuple[str, int], IndexError]:
+    """Return the physical pack and length from the same locator used to read the page."""
+    location = located_page(root, reference)?
+    return Ok((location.pack, location.length))
 
 
 # ---- Encoding ----
 
 
-def encode_page(page: Page) -> Result[bytes, str]:
+pub def encode_page(page: Page) -> Result[bytes, str]:
     """The canonical bytes of a page written into a pack."""
     mut buffer: list[u8] = []
     append_bytes(buffer, page_magic())
@@ -1065,10 +1067,14 @@ def encode_page(page: Page) -> Result[bytes, str]:
         match entry.location:
             Some(location) =>
                 append_bytes(buffer, location.segment.encode("utf-8"))
-                append_u64(buffer, location.offset, "index")?
+                append_u64(buffer, location.physical_offset(), "index")?
                 append_u64(buffer, location.length, "index")?
                 append_bytes(buffer, location.digest)
-                if location.tombstone:
+                if location.is_shared():
+                    # Only leaf pages with a new location require the new reader.
+                    buffer[PAGE_VERSION_BYTE] = shared_page_magic()[PAGE_VERSION_BYTE]
+                    append_bytes(buffer, b"\x02")
+                elif location.tombstone:
                     append_bytes(buffer, b"\x01")
                 else:
                     append_bytes(buffer, b"\x00")
@@ -1082,6 +1088,11 @@ def encode_page(page: Page) -> Result[bytes, str]:
 def page_magic() -> bytes:
     """The header every page in a pack starts with: inner entries name their child by a length-prefixed reference."""
     return b"INCIDX\x00\x02"
+
+
+def shared_page_magic() -> bytes:
+    """Identify a page with shared payload locations so earlier readers refuse its new location kind."""
+    return b"INCIDX\x00\x03"
 
 
 def page_file_magic() -> bytes:

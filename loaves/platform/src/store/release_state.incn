@@ -1,0 +1,305 @@
+"""Durable mutations of the managed store's layout references and release queue."""
+
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, ensure_directory, failure, io_failure, natural, place_synced, read_text
+from loaf.store.files import place_barriered, sync_directory
+from loaf.store.path import StorePath as Path
+from loaf.store.relocated_frames import fragment_path, valid_extent
+
+const SCHEMA: str = "incan.store.releases/1"
+
+
+pub model Reference:
+    """One immutable layout dependency list and its incoming reference count."""
+
+    pub count: int
+    pub edges: list[str] = []
+
+
+pub model QueueRange:
+    """The occupied positions of the store's durable FIFO."""
+
+    pub head: int = 0
+    pub tail: int = 0
+
+
+pub class ReleaseState:
+    """An overlay of reference and queue mutations to install together under the writer lock."""
+
+    directory: Path
+    pub positions: QueueRange
+    references: dict[str, Option[Reference]] = {}
+    queue: dict[int, str] = {}
+    files: list[str] = []
+    pub initialize: bool = false
+
+    @staticmethod
+    pub def open(root: Path) -> Result[Self, StoreError]:
+        """Get the queue positions after any earlier redo record has settled."""
+        directory = release_directory(root)
+        state = directory.joinpath("queue")
+        if not state.is_file():
+            return Ok(ReleaseState(directory=directory, positions=QueueRange()))
+        positions = queue_range(checked_text(state)?, state)?
+        return Ok(ReleaseState(directory=directory, positions=positions))
+
+    pub def reference(self, key: str) -> Result[Option[Reference], StoreError]:
+        """Read a reference through this mutation's overlay."""
+        if key in self.references:
+            return Ok(self.references[key])
+        return load_reference(self.directory, key)
+
+    pub def set_reference(mut self, key: str, item: Option[Reference]) -> None:
+        """Stage a replacement or a removal of one reference."""
+        self.references[key] = item
+
+    pub def enqueue(mut self, key: str) -> None:
+        """Stage an item after all existing queue entries."""
+        self.queue[self.positions.tail] = key
+        self.positions.tail += 1
+
+    pub def dequeue(mut self) -> Result[str, StoreError]:
+        """Read and retire the next queue entry, which can have become live again."""
+        position = self.positions.head
+        path = queue_path(self.directory, position)
+        key = checked_text(path)?
+        if not valid_key(key):
+            return Err(damaged(path))
+        self.queue[position] = ""
+        self.positions.head += 1
+        return Ok(key)
+
+    pub def retire_file(mut self, key: str) -> None:
+        """Delete the physical file after its reference and queue changes are durable."""
+        self.files.append(key)
+
+    pub def prepare(self, coordinate: str) -> Result[None, StoreError]:
+        """Make one redo record durable before exposing the matching CURRENT selection."""
+        mut lines = [SCHEMA, coordinate, f"{self.positions.head} {self.positions.tail}", str(self.initialize)]
+        for key in sorted([key for key in self.references.keys()]):
+            match self.references[key]:
+                None => lines.append(f"drop {key}")
+                Some(item) => lines.append(f"ref {reference_text(key, item)}")
+        for position in sorted([position for position in self.queue.keys()]):
+            lines.append(f"queue {position} {self.queue[position]}")
+        for key in self.files:
+            lines.append(f"unlink {key}")
+        journal = self.directory.joinpath("pending")
+        place_barriered(journal, checked_bytes("\n".join(lines)))?
+        sync_directory(self.directory)?
+        return sync_directory(self.directory.parent())
+
+
+pub def release_directory(root: Path) -> Path:
+    """The managed database's layout reference journal, separate from the provider's layout."""
+    return root.joinpath("releases-v2")
+
+
+pub def recover_legacy(root: Path, coordinate: str) -> Result[None, StoreError]:
+    """Finish an older whole-file release transaction before admitting the frame graph."""
+    return settle_at(root, root.joinpath("releases"), coordinate)
+
+
+pub def tracked(root: Path) -> bool:
+    """Recognize a managed store whose starting reference inventory has been installed."""
+    return release_directory(root).joinpath("ready").is_file()
+
+
+pub def load_reference(directory: Path, key: str) -> Result[Option[Reference], StoreError]:
+    """Read one checked reference row and verify that it names the requested object."""
+    path = reference_path(directory, key)
+    if not path.is_file():
+        return Ok(None)
+    fields = checked_text(path)?.split(" ")
+    if len(fields) < 2 or fields[0] != key:
+        return Err(damaged(path))
+    return Ok(Some(read_reference(fields, path)?))
+
+
+pub def settle(root: Path, coordinate: str) -> Result[None, StoreError]:
+    """Replay the matching mutation idempotently or discard a publication that never selected it."""
+    return settle_at(root, release_directory(root), coordinate)
+
+
+def settle_at(root: Path, directory: Path, coordinate: str) -> Result[None, StoreError]:
+    """Settle a release journal before the next layout operation uses its reference rows."""
+    journal = directory.joinpath("pending")
+    if not journal.is_file():
+        return Ok(None)
+    lines = checked_text(journal)?.split("\n")
+    if len(lines) < 4 or lines[0] != SCHEMA or lines[3] not in ["true", "false"]:
+        return Err(damaged(journal))
+    if lines[1] == coordinate:
+        range = queue_range(lines[2], journal)?
+        # 1. Install all new reference and queue rows before retiring any physical file.
+        mut touched: set[str] = set()
+        for line in lines[4:]:
+            path = apply_row(directory, line, journal)?
+            if path != "":
+                touched.add(path)
+        write_checked(directory.joinpath("queue"), f"{range.head} {range.tail}")?
+        for path in touched:
+            sync_directory(root.at(path))?
+        refs = directory.joinpath("refs")
+        if refs.is_dir():
+            sync_directory(refs)?
+        if lines[3] == "true":
+            write_checked(directory.joinpath("ready"), SCHEMA)?
+        sync_directory(directory)?
+        # 2. If the redo was created after CURRENT, order it and the reference changes before unlinking layouts.
+        if len([line for line in lines[4:] if line.startswith("unlink ")]) > 0:
+            journal.store_sync().map_err((error) => io_failure(journal, error))?
+        mut retired: set[str] = set()
+        for line in lines[4:]:
+            if line.startswith("unlink "):
+                key = line[7:]
+                path = layout_path(root, key)?
+                unlink(path)?
+                retired.add(path.parent().value)
+        for parent in retired:
+            if root.at(parent).is_dir():
+                sync_directory(root.at(parent))?
+    # Retire the redo only after the reference rows and the directory changes it names are durable.
+    journal.store_sync().map_err((error) => io_failure(journal, error))?
+    unlink(journal)?
+    return sync_directory(directory)
+
+
+def apply_row(directory: Path, line: str, journal: Path) -> Result[str, StoreError]:
+    """Apply one validated redo instruction and name the directory that needs ordering."""
+    fields = line.split(" ")
+    if len(fields) < 2:
+        return Err(damaged(journal))
+    if fields[0] == "queue" and len(fields) == 3:
+        if let Some(position) = natural(fields[1]):
+            path = queue_path(directory, position)
+            if fields[2] == "":
+                unlink(path)?
+            elif valid_key(fields[2]):
+                write_checked(path, fields[2])?
+            else:
+                return Err(damaged(journal))
+            return Ok(path.parent().value)
+    elif fields[0] == "unlink" and len(fields) == 2:
+        _ = layout_path(directory.parent(), fields[1])?
+        return Ok("")
+    elif valid_key(fields[1]):
+        path = reference_path(directory, fields[1])
+        if fields[0] == "drop" and len(fields) == 2:
+            unlink(path)?
+            return Ok(path.parent().value)
+        elif fields[0] == "ref" and len(fields) >= 3:
+            item = read_reference(fields[1:], journal)?
+            write_checked(path, reference_text(fields[1], item))?
+            return Ok(path.parent().value)
+    return Err(damaged(journal))
+
+
+def read_reference(fields: list[str], path: Path) -> Result[Reference, StoreError]:
+    """Decode a checked count and a bounded immutable edge list."""
+    if let Some(count) = natural(fields[1]):
+        edges = fields[2:]
+        for edge in edges:
+            if not valid_key(edge):
+                return Err(damaged(path))
+        return Ok(Reference(count=count, edges=edges))
+    return Err(damaged(path))
+
+
+def reference_text(key: str, item: Reference) -> str:
+    """Encode a reference row without ambiguous key or edge delimiters."""
+    return " ".join([key, str(item.count)] + item.edges)
+
+
+def queue_range(text: str, path: Path) -> Result[QueueRange, StoreError]:
+    """Decode the consecutive queue positions, refusing a reversed or malformed range."""
+    fields = text.split(" ")
+    if len(fields) == 2:
+        if let Some(head) = natural(fields[0]):
+            if let Some(tail) = natural(fields[1]):
+                if tail >= head:
+                    return Ok(QueueRange(head=head, tail=tail))
+    return Err(damaged(path))
+
+
+def reference_path(directory: Path, key: str) -> Path:
+    """Address a row by the digest of its complete typed key."""
+    name = hexlify(sha256.digest(key.encode("utf-8")))
+    return directory.joinpath("refs").joinpath(name[:2]).joinpath(name)
+
+
+def queue_path(directory: Path, position: int) -> Path:
+    """Address a queue entry by its stable sequence number."""
+    return directory.joinpath("entries").joinpath(str(position))
+
+
+def write_checked(path: Path, text: str) -> Result[None, StoreError]:
+    """Store checked metadata by atomic replacement."""
+    return place_synced(path, checked_bytes(text))
+
+
+def checked_bytes(text: str) -> bytes:
+    """Encode the checksum and payload shared by the mutable journal and its reference rows."""
+    digest = hexlify(sha256.digest(text.encode("utf-8")))
+    return (digest + "\n" + text).encode("utf-8")
+
+
+def checked_text(path: Path) -> Result[str, StoreError]:
+    """Verify metadata before using it as deletion evidence."""
+    contents = read_text(path)?
+    if len(contents) < 65 or contents[64] != "\n":
+        return Err(damaged(path))
+    text = contents[65:]
+    if hexlify(sha256.digest(text.encode("utf-8"))) != contents[:64]:
+        return Err(damaged(path))
+    return Ok(text)
+
+
+def unlink(path: Path) -> Result[None, StoreError]:
+    """Repeat an already-started unlink safely after interruption."""
+    if not path.exists():
+        return Ok(None)
+    return path.store_unlink().map_err((error) => io_failure(path, error))
+
+
+def valid_key(key: str) -> bool:
+    """Refuse path separators, whitespace, and unexpected object kinds in a persisted key."""
+    if len(key) < 3 or key[1] != ":" or key[0] not in "vpmifsxe":
+        return false
+    for character in key[2:]:
+        if character not in "0123456789abcdef-:.":
+            return false
+    if key.startswith("x:"):
+        return valid_extent(key)
+    if key.startswith("e:"):
+        return len(key) == 66
+    return true
+
+
+def layout_path(root: Path, key: str) -> Result[Path, StoreError]:
+    """Resolve a file node within its exact store layout directory."""
+    if not valid_key(key):
+        return Err(damaged(release_directory(root)))
+    name = key[2:]
+    if key[0] == "m":
+        parts = name.split(".")
+        if len(parts) == 2 and natural(parts[0]) is not None and len(parts[1]) == 16:
+            return Ok(root.joinpath("snapshots").joinpath(name + ".manifest"))
+    if key[0] == "s" and len(name) == 64:
+        return Ok(root.joinpath("segments").joinpath(name + ".seg"))
+    if key[0] == "x":
+        return Ok(fragment_path(root, key))
+    if key[0] == "i" and len(name) == 64:
+        return Ok(root.joinpath("indexes").joinpath(name + ".pack"))
+    if key[0] == "f" and len(name) == 64:
+        return Ok(root.joinpath("indexes").joinpath(name + ".page"))
+    if key[0] == "v":
+        return Ok(root.joinpath("leases").joinpath(f".{name}.incan.lock"))
+    return Err(damaged(release_directory(root)))
+
+
+def damaged(path: Path) -> StoreError:
+    """Refuse deletion on corrupt reachability evidence."""
+    return failure(StoreFailure.Integrity, path.value, "invalid managed release state")

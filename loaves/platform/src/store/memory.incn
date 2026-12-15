@@ -1,25 +1,25 @@
 """Strictly in-memory placement for the shared segment-store engine."""
 
+from rust::std::collections import HashMap
 from std.primitives.hash import sha256
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
-from loaf.store.path import MemoryFile, StoreContext, StoreContextRef, StorePath, StorePathOps, store_context
+from loaf.store.path import (
+    MemoryFile, SpoolPolicy, StoreContext, StoreContextRef, StorePath, StorePathOps,
+    directory_entry_bytes, record_spool_bytes, restore_context as _restore, spill_policy, spool_bytes, store_context,
+    take_context as _take,
+)
 from loaf.store.segment_data import SegmentData
 
 
 static roots: int = 0
 
 
-pub def root() -> StorePath:
+pub def root(write_limit: Option[int] = None, spool: Option[SpoolPolicy] = None) -> StorePath:
     """Create an isolated memory placement without opening or naming any filesystem resource."""
     roots += 1
     placement = f"memory:{roots}"
-    return StorePath.create("", placement, _operations(), store_context())
-
-
-def _empty() -> StoreContext:
-    """Return an empty state used both for initialization and `RefCell.replace` access."""
-    return StoreContext(files={}, directories=set([""]), leases={})
+    return StorePath.create("", placement, _operations(), store_context(spool=spool, write_limit=write_limit))
 
 
 def _operations() -> StorePathOps:
@@ -53,16 +53,6 @@ def _operations() -> StorePathOps:
         try_lock_exclusive=_try_lock,
         digest=_digest,
     )
-
-
-def _take(state: StoreContextRef) -> StoreContext:
-    """Move the state out of its cell so Incan can inspect and update its fields."""
-    return state.replace(_empty())
-
-
-def _restore(state: StoreContextRef, current: StoreContext) -> None:
-    """Put a state moved out by `_take` back into its cell."""
-    _ = state.replace(current)
 
 
 def _join(_context: StoreContextRef, path: str, segment: str) -> str:
@@ -184,38 +174,74 @@ def _read_all(context: StoreContextRef, path: str) -> Result[bytes, str]:
 
 def _write_all(context: StoreContextRef, path: str, data: bytes) -> Result[None, str]:
     """Replace one complete memory object with a new immutable owner anchor."""
-    mapping = MappedFile.owned(data)?
-    mut current = _take(context.clone())
-    if _parent(context.clone(), path) not in current.directories:
-        _restore(context, current)
+    _check_parent(context.clone(), path)?
+    mapping = spool_bytes(context.clone(), data)?
+    _install_backing(context, path, mapping)
+    return Ok(None)
+
+
+def _check_parent(context: StoreContextRef, path: str) -> Result[None, str]:
+    """Require the target directory before allocating a backing object."""
+    if not _is_directory(context.clone(), _parent(context, path)):
         return Err("parent directory does not exist")
+    return Ok(None)
+
+
+def _install_backing(context: StoreContextRef, path: str, mapping: MappedFile) -> None:
+    """Publish a complete immutable backing under its logical name."""
+    mut current = _take(context.clone())
     _install(current, path, mapping)
     _restore(context, current)
-    return Ok(None)
 
 
 def _write_segment(context: StoreContextRef, path: str, data: SegmentData) -> Result[str, str]:
     """Store one immutable memory object and return the same content name as disk placement."""
+    _check_parent(context.clone(), path)?
+    if let Some(policy) = spill_policy(context.clone(), data.length):
+        write = policy.write_segment
+        backing, name = write(data)?
+        record_spool_bytes(context.clone(), data.length, true)
+        _install_backing(context, path, backing)
+        return Ok(name)
     image, name = data.materialize(true)?
-    _write_all(context, path, image)?
+    mapping = MappedFile.owned(image)?
+    record_spool_bytes(context.clone(), data.length, false)
+    _install_backing(context, path, mapping)
     return Ok(name)
 
 
-def _children(context: StoreContextRef, path: str) -> Result[list[str], str]:
-    """Return direct logical children in deterministic name order."""
+def _children(context: StoreContextRef, path: str, maximum: int) -> Result[Option[list[str]], str]:
+    """Borrow placement state during bounded name discovery and restore it before returning."""
     current = _take(context.clone())
+    found = child_names(current, context, path, maximum)
+    _restore(context, current)
+    return found
+
+
+def child_names(
+    current: Borrowed[StoreContext], context: StoreContextRef, path: str, maximum: int,
+) -> Result[Option[list[str]], str]:
+    """Return ordered names within the allowance without collecting the backing dictionaries' keys."""
     if path not in current.directories:
-        _restore(context, current)
         return Err("directory does not exist")
-    mut found: set[str] = set()
+    mut found: list[str] = []
+    mut consumed = 0
     for candidate in current.directories:
         if candidate != path and _parent(context.clone(), candidate) == path:
-            found.add(candidate)
-    for candidate in current.files.keys():
-        if _parent(context.clone(), candidate) == path:
-            found.add(candidate)
-    _restore(context, current)
-    return Ok(sorted([candidate for candidate in found]))
+            cost = directory_entry_bytes(candidate)
+            if maximum >= 0 and cost > maximum - consumed:
+                return Ok(None)
+            consumed += cost
+            found.append(candidate)
+    for borrowed in HashMap.keys(current.files):
+        candidate = str(borrowed)
+        if candidate not in current.directories and _parent(context.clone(), candidate) == path:
+            cost = directory_entry_bytes(candidate)
+            if maximum >= 0 and cost > maximum - consumed:
+                return Ok(None)
+            consumed += cost
+            found.append(candidate)
+    return Ok(Some(sorted(found)))
 
 
 def _length(context: StoreContextRef, path: str) -> Result[int, str]:
@@ -247,8 +273,8 @@ def _remove(context: StoreContextRef, path: str) -> Result[None, str]:
     if path not in current.files:
         _restore(context, current)
         return Err("object does not exist")
-    current.files = {name: current.files[name].clone() for name in current.files.keys() if name != path}
-    current.leases = {name: current.leases[name].clone() for name in current.leases.keys() if name != path}
+    _ = HashMap.remove(current.files, path)
+    _ = HashMap.remove(current.leases, path)
     _restore(context, current)
     return Ok(None)
 
@@ -277,7 +303,7 @@ def _replace(context: StoreContextRef, source: str, target: str) -> Result[None,
     if target in current.directories:
         _restore(context, current)
         return Err("replace requires a non-directory target")
-    current.files = {name: current.files[name].clone() for name in current.files.keys() if name != source}
+    _ = HashMap.remove(current.files, source)
     current.files[target] = file
     _restore(context, current)
     return Ok(None)
@@ -310,15 +336,17 @@ def _try_lock(context: StoreContextRef, path: str) -> Result[Option[LockGuard], 
     entry = _lock_entry(context.clone(), path)?
     empty = MappedFile.owned(b"")?
     mut current = _take(context.clone())
-    mut anchor = LockGuard.memory()
     if entry in current.leases:
-        anchor = current.leases[entry].clone()
-        if anchor.reference_count() > 2:
+        let registered: Borrowed[LockGuard] = current.leases[entry]
+        if registered.reference_count() > 1:
             _restore(context, current)
             return Ok(None)
-    else:
-        current.leases[entry] = anchor.clone()
-        _install(current, entry, empty)
+        anchor = registered.clone()
+        _restore(context, current)
+        return Ok(Some(anchor))
+    anchor = LockGuard.memory()
+    current.leases[entry] = anchor.clone()
+    _install(current, entry, empty)
     _restore(context, current)
     return Ok(Some(anchor))
 

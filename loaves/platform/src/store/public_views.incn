@@ -4,7 +4,7 @@ from rust::std::rc import Rc
 from loaf.store import Snapshot, ViewRoot, begin, snapshot, switch, switch_history
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, ensure_directory, failure, io_failure
-from loaf.store.history_state import HistoryPolicy, ViewHistory, check_policy
+from loaf.store.history_state import HistoryPolicy, ViewHistory, check_policy, history_clock
 from loaf.store.manifest import check_view_key
 
 
@@ -71,6 +71,7 @@ def publish_view(
             mut revision = current.generation + 1
             if contains_view(current, name):
                 revision = current.generation
-            remembered[name] = ViewHistory(head=revision, policy=default)
+            published = history_clock(current.root, checkpoint=true)?
+            remembered[name] = ViewHistory(head=revision, policy=default, published_at=published)
         return switch_history(current, roots, transaction, Rc.new(remembered))
     return switch(current.root, current, roots, transaction)

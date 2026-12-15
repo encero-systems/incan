@@ -7,6 +7,7 @@ from rust::std::rc import Rc
 from rust::std::vec import Vec
 from std.primitives.hash import Sha256Hasher, sha256
 from std.primitives.hex import hexlify
+from std.primitives.views import MappedView
 
 const SEGMENT_BUFFER_BYTES: usize = 1048576
 
@@ -18,6 +19,14 @@ pub model Write:
     pub kind: int
     pub value: bytes
     pub expect: int
+    pub mapped: Option[MappedView] = None
+    pub shared: bool = false
+
+    pub def payload_length(self) -> int:
+        """Return the encoded payload length without reading or copying its contents."""
+        match self.mapped:
+            Some(view) => return view.len()
+            None => return len(self.value)
 
 
 pub model SegmentFrame:
@@ -64,7 +73,7 @@ pub model SegmentData:
         for frame in self.frames:
             writer.append(frame.prefix)?
             if let Some(payload) = frame.payload:
-                writer.append(payload.as_ref().value)?
+                writer.append_payload(payload.as_ref())?
         return Ok(None)
 
 
@@ -86,6 +95,20 @@ class SegmentWriter:
         if self.hash_bytes:
             self.digest.update(data)
         return Ok(None)
+
+    pub def append_payload(mut self, payload: Borrowed[Write]) -> Result[None, str]:
+        """Stream a staged mapping directly into the segment instead of materializing it."""
+        match payload.mapped:
+            None => return self.append(payload.value)
+            Some(view) =>
+                match self.file:
+                    Some(file) =>
+                        mut output = file.borrow_mut()
+                        output.write_all(view.0.as_bytes()).map_err((error) => str(error))?
+                    None => Vec.extend_from_slice(self.image, view.0.as_bytes())
+                if self.hash_bytes:
+                    self.digest.update_view(view)
+                return Ok(None)
 
     pub def content_name(mut self) -> str:
         """Finish the requested digest after all segment parts were written."""

@@ -1,0 +1,189 @@
+"""Measure retention age using elapsed time evidenced by a monotonic clock and a durable checkpoint."""
+
+from rust::std::env::consts import OS
+from rust::std::fs import read_to_string
+from rust::std::process import Command
+from rust::std::time import Instant
+from rust::incan_platform_clock import raw_uptime_ns
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from loaf.store import sync_durable
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, decode_text, ensure_directory, failure, io_failure, natural
+from loaf.store.files import place_barriered, read_text, sync_directory
+from loaf.store.path import StorePath as Path
+
+const SCHEMA: str = "incan.store.age/1"
+const NANOS: int = 1000000000
+const MAX_STAMP: int = 9223372036854775807
+
+
+pub model AgeSample:
+    """One elapsed-time reading whose ticks are comparable only within its boot session."""
+
+    pub session: str
+    pub tick: int
+
+
+pub model AgeCheckpoint:
+    """A durable lower bound on elapsed age and the exact clock that measured it."""
+
+    pub origin: AgeSample
+    pub elapsed: int
+
+    pub def advance(self, sample: AgeSample) -> AgeCheckpoint:
+        """Carry the proven age forward, charging only forward ticks from the same clock session."""
+        if sample.session != self.origin.session:
+            return AgeCheckpoint(origin=sample, elapsed=self.elapsed)
+        if sample.tick <= self.origin.tick:
+            return self
+        increment = sample.tick - self.origin.tick
+        elapsed = self.elapsed + min([increment, MAX_STAMP - self.elapsed])
+        return AgeCheckpoint(origin=sample, elapsed=elapsed)
+
+    pub def save(self, path: Path) -> Result[None, StoreError]:
+        """Install the checkpoint atomically before a caller reports a durable transition."""
+        stamp = self.origin.tick
+        age = self.elapsed
+        values = f"{stamp // NANOS} {stamp % NANOS} {age // NANOS} {age % NANOS}"
+        body = f"{SCHEMA}\n{self.origin.session} {values}\n"
+        digest = hexlify(sha256.digest(body.encode("utf-8")))
+        place_barriered(path, (digest + "\n" + body).encode("utf-8"))?
+        sync_directory(path.parent())?
+        return sync_durable(path)
+
+    @staticmethod
+    pub def load(path: Path) -> Result[AgeCheckpoint, StoreError]:
+        """Verify and restore the clock origin and its proven elapsed time."""
+        size = path.store_stat().map_err((error) => io_failure(path, error))?.length
+        if size > 256:
+            return Err(bad_clock(path))
+        text = read_text(path)?
+        if len(text) <= 65 or text[64] != "\n":
+            return Err(bad_clock(path))
+        body = text[65:]
+        if hexlify(sha256.digest(body.encode("utf-8"))) != text[:64]:
+            return Err(bad_clock(path))
+        lines = body.strip().split("\n")
+        if len(lines) != 2 or lines[0] != SCHEMA:
+            return Err(bad_clock(path))
+        parts = lines[1].split(" ")
+        if len(parts) != 5 or not valid_session(parts[0]):
+            return Err(bad_clock(path))
+        tick = stamp(parts[1], parts[2], path)?
+        elapsed = stamp(parts[3], parts[4], path)?
+        return Ok(AgeCheckpoint(origin=AgeSample(session=parts[0], tick=tick), elapsed=elapsed))
+
+
+class ClockSource:
+    """Read each process's boot identity once and retain the ephemeral clock origin."""
+
+    session: str = ""
+    ephemeral: Option[Instant] = None
+
+    pub def disk(mut self) -> Result[AgeSample, StoreError]:
+        """Pair the platform's monotonic ticks with the kernel's boot identity."""
+        if self.session == "":
+            self.session = boot_session()?
+        nanos = raw_uptime_ns().map_err((error) => failure(StoreFailure.Io, "retention clock", str(error)))?
+        match nanos.try_resize[int]():
+            Some(tick) => return Ok(AgeSample(session=self.session, tick=tick))
+            None => return Err(failure(StoreFailure.Io, "retention clock", "monotonic reading exceeds range"))
+
+    pub def local(mut self) -> int:
+        """Read an ephemeral store's clock without opening any host file."""
+        now = Instant.now()
+        if let Some(origin) = self.ephemeral:
+            if let Some(elapsed) = now.duration_since(origin).as_nanos().try_resize[int]():
+                return elapsed
+            return MAX_STAMP
+        self.ephemeral = Some(now)
+        return 0
+
+
+static SOURCE: ClockSource = ClockSource()
+
+
+pub def age_clock(root: Path, checkpoint: bool = false) -> Result[int, StoreError]:
+    """
+    Return the proven elapsed age for this store.
+
+    1. Read the monotonic clock for the active placement.
+    2. Reuse a same-boot disk checkpoint for observation, or serialize an updated checkpoint.
+    """
+    # 1. Memory and spooled stores cannot outlive this process, so their clock needs no checkpoint.
+    if root.placement != "disk":
+        return Ok(SOURCE.local())
+    current = SOURCE.disk()?
+    # 2. Reads on the same clock neither rewrite the anchor nor take the writer's locks.
+    path = root.joinpath("AGE_CLOCK")
+    if not checkpoint and path.is_file():
+        saved = AgeCheckpoint.load(path)?
+        if saved.origin.session == current.session:
+            return Ok(saved.advance(current).elapsed)
+    return checkpoint_age(root, path)
+
+
+def checkpoint_age(root: Path, path: Path) -> Result[int, StoreError]:
+    """Serialize initialization, a new boot origin or the latest proven age across all publishers."""
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    lock = locks.joinpath("retention-clock")
+    held = lock.store_lock_exclusive().map_err((error) => io_failure(lock, error))?
+    sample = SOURCE.disk()?
+    mut next = AgeCheckpoint(origin=sample, elapsed=0)
+    if path.is_file():
+        saved = AgeCheckpoint.load(path)?
+        next = saved.advance(sample)
+        if next.origin.session == saved.origin.session and next.origin.tick == saved.origin.tick:
+            return Ok(saved.elapsed)
+    next.save(path)?
+    return Ok(next.elapsed)
+
+
+pub def boot_session() -> Result[str, StoreError]:
+    """Read the kernel's current boot identity without consulting a wall clock."""
+    mut session = ""
+    if str(OS) == "linux":
+        raw = read_to_string("/proc/sys/kernel/random/boot_id").map_err(
+            (error) => failure(StoreFailure.Io, "retention boot identity", str(error)),
+        )?
+        session = str(raw).strip()
+    elif str(OS) == "macos":
+        mut command = Command.new("/usr/sbin/sysctl")
+        command.args(["-n", "kern.bootsessionuuid"])
+        output = command.output().map_err((error) => failure(StoreFailure.Io, "retention boot identity", str(error)))?
+        if output.status.success():
+            if let Some(raw) = decode_text(output.stdout):
+                session = raw.strip()
+    if not valid_session(session):
+        return Err(failure(StoreFailure.Format, "retention clock", "boot identity unavailable"))
+    return Ok(session)
+
+
+def valid_session(session: str) -> bool:
+    """Accept only the disambiguating UUID shape returned by the supported host clocks."""
+    if len(session) != 36:
+        return false
+    for offset in range(36):
+        letter = session[offset]
+        if offset in [8, 13, 18, 23]:
+            if letter != "-":
+                return false
+        elif letter not in "0123456789abcdefABCDEF":
+            return false
+    return true
+
+
+def stamp(seconds: str, nanos: str, path: Path) -> Result[int, StoreError]:
+    """Decode bounded signed nanoseconds without overflowing while doing arithmetic."""
+    if let Some(whole) = natural(seconds):
+        if let Some(fraction) = natural(nanos):
+            if fraction < NANOS and whole <= (MAX_STAMP - fraction) // NANOS:
+                return Ok(whole * NANOS + fraction)
+    return Err(bad_clock(path))
+
+
+def bad_clock(path: Path) -> StoreError:
+    """Refuse torn or malformed checkpoint evidence before aging any record."""
+    return failure(StoreFailure.Integrity, path.value, "invalid retention clock checkpoint")

@@ -12,7 +12,7 @@ from pub::incan_platform.store import begin, commit, stage_put
 from files import read_bytes, read_json
 from json_fields import required_items, required_text, string_value
 from observation import file_digest
-from sealed_set import Profile, Record, SetSpec, export_set, verify_content_revisions
+from sealed_set import AdmissionLimits, Profile, Record, SetSpec, export_set, verify_content_revisions
 from pub::incan_worker_host.record_directory import directory_member_key, read_directory
 from store_path_conversion import snapshot
 from pub::incan_platform.error_text import store_result
@@ -20,6 +20,8 @@ from pub::incan_platform.error_text import store_result
 pub const COMPILER_RECORD_PROFILE: str = "incan.compiler-records/2"
 const EXPORT_SCHEMA: str = "incan.compiler-record-export/2"
 const COMPILER_RECORD_ORIGIN: str = "installed-toolchain"
+# Packing and installation verify one sealed inventory across both shipped profiles and all standard Loaves.
+const COMPILER_RECORD_WORK_BYTES: int = 2 * 1024 * 1024 * 1024
 # The directory, beside the installed Loaves, where a toolchain archive ships their compiler records as exported.
 pub const SHIPPED_RECORDS: str = "compiler-record-export"
 
@@ -85,7 +87,8 @@ pub def convert(
     )
     relative = "compiler-records"
     transport = installation.joinpath(relative)
-    digest = store_result(export_set(view, spec, transport))?
+    limits = AdmissionLimits(working_bytes=COMPILER_RECORD_WORK_BYTES)
+    digest = store_result(export_set(view, spec, transport, limits))?
     # The sealed set now holds every shipped object, so the input export can be released.
     if converted.0 == shipped.0:
         remove_dir_all(shipped.0).map_err((error) => f"cannot remove shipped compiler records {shipped.0}: {error}")?
@@ -163,8 +166,12 @@ pub def installed_records(
         if transport.joinpath("manifest.json").is_file():
             spec = store_result(
                 verify_content_revisions(
-                    transport, pin.digest, compiler_record_profile(), COMPILER_RECORD_ORIGIN,
+                    transport,
+                    pin.digest,
+                    compiler_record_profile(),
+                    COMPILER_RECORD_ORIGIN,
                     file_digest(Path(driver))?,
+                    AdmissionLimits(working_bytes=COMPILER_RECORD_WORK_BYTES),
                 ),
             )?
             if pin.directory != "":

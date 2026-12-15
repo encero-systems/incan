@@ -1,0 +1,73 @@
+"""Place one transaction's changed frames and index paths before publication."""
+
+from rust::std::rc import Rc
+from loaf.store import Lookup, Snapshot, install_segment, read_frame
+from loaf.store.codec import KIND_REMOVE, KIND_VALUE, Write, encoded_frames, frame_digest, leaf_entries
+from loaf.store.files import StoreError, begin_work, failure, index_failure, publication_boundary, record_work
+from loaf.store.index import Entry, Location, PageWriter, insert
+from std.primitives.hex import hexlify
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.pending import matches_payload
+from loaf.store.segment_data import SegmentData, SegmentFrame
+from loaf.store.path import StorePath as Path
+from loaf.trace.schema import Operation
+
+
+pub def stage_view(
+    root: Path, latest: Snapshot, writes: list[Rc[Write]], staged: Path, writer: PageWriter,
+) -> Result[str, StoreError]:
+    """
+    Prepare the view's additions and removals without exposing them.
+
+    1. Place the new frames, when there are any.
+    2. Merge additions and removals into the existing index in one pass.
+    """
+    # 1. Internal index removals have no physical frame.
+    staging = begin_work()
+    frames = match root.managed_layouts:
+        true => [write for write in writes if write.as_ref().kind != KIND_REMOVE and not write.as_ref().shared]
+        false => writes
+    mut changes: list[Entry] = []
+    if len(frames) > 0:
+        data, encoded = encoded_frames(frames)?
+        delta = staged.joinpath("delta.seg")
+        segment = install_segment(root, delta, data)?
+        record_work(Operation.StoreDeltaStage, delta.value, staging)
+        publication_boundary("segment-installed")
+        changes = leaf_entries(encoded, segment)
+    # 2. A removed key leaves no encoded value or tombstone in the next index.
+    if root.managed_layouts:
+        for write in writes:
+            if write.as_ref().kind == KIND_REMOVE:
+                changes.append(Entry(key=write.as_ref().key, location=None, child=""))
+            elif write.as_ref().shared:
+                changes.append(shared_entry(root, staged, write)?)
+    paging = begin_work()
+    index = insert(root, latest.index, writer, changes).map_err(index_failure)?
+    record_work(Operation.StorePagesStage, staged.value, paging)
+    publication_boundary("pages-staged")
+    return Ok(index)
+
+def shared_entry(root: Path, staged: Path, write: Rc[Write]) -> Result[Entry, StoreError]:
+    """Install one raw payload by full digest and bind it to a distinct logical index key."""
+    let value: Borrowed[Write] = write.as_ref()
+    if value.kind != KIND_VALUE:
+        return Err(failure(StoreFailure.Format, value.key, "only values can share a payload"))
+    digest = frame_digest(b"", value)
+    name = hexlify(digest)
+    location = Location.shared_value(name, value.payload_length(), digest)
+    target = root.joinpath("segments").joinpath(f"{name}.seg")
+    if target.is_file():
+        match read_frame(root, value.key, location)?:
+            Lookup.Found(found) =>
+                if not matches_payload(value, found.view):
+                    return Err(failure(StoreFailure.Integrity, value.key, "shared payload digest collision"))
+            _ => return Err(failure(StoreFailure.Integrity, value.key, "shared payload is missing"))
+    else:
+        frame = SegmentFrame(prefix=b"", payload=Some(write.clone()))
+        data = SegmentData(directory=b"", frames=[frame], length=location.length)
+        placed = install_segment(root, staged.joinpath("shared.seg"), data)?
+        if placed != name:
+            return Err(failure(StoreFailure.Integrity, name, "placed payload differs from its admitted digest"))
+        publication_boundary("segment-installed")
+    return Ok(Entry(key=value.key, location=Some(location), child=""))

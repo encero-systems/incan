@@ -1,0 +1,69 @@
+"""Account for retained storage work and temporary decode capacity before creating either."""
+
+from rust::std::cell import RefCell
+from rust::std::rc import Rc
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure
+
+pub const COLLECTION_WORK_BYTES: int = 268435456
+
+
+model Use:
+    """The live and peak working bytes attributed to one operation."""
+
+    live: int = 0
+    peak: int = 0
+
+
+pub model WorkBudget:
+    """A shared operation ceiling for the inventories and scratch it owns."""
+
+    ceiling: int
+    usage: Rc[RefCell[Use]]
+
+    @staticmethod
+    pub def open(ceiling: int) -> Result[WorkBudget, StoreError]:
+        """Require a positive reservation before starting an inventory."""
+        if ceiling <= 0:
+            return Err(failure(StoreFailure.Busy, "working resources", "working byte limit must be positive"))
+        return Ok(WorkBudget(ceiling=ceiling, usage=Rc.new(RefCell.new(Use()))))
+
+    pub def remaining(self) -> int:
+        """Return the available working allowance at the next sequential stage."""
+        seen = self.usage.replace(Use())
+        value = self.ceiling - seen.live
+        _ = self.usage.replace(seen)
+        return value
+
+    pub def peak(self) -> int:
+        """Return the greatest simultaneous charge observed by the operation."""
+        seen = self.usage.replace(Use())
+        value = seen.peak.clone()
+        _ = self.usage.replace(seen)
+        return value
+
+    pub def reserve(self, bytes: int, object: str) -> Result[None, StoreError]:
+        """Charge capacity before allocating it, leaving the budget unchanged on refusal."""
+        mut seen = self.usage.replace(Use())
+        if bytes < 0 or bytes > self.ceiling - seen.live:
+            _ = self.usage.replace(seen)
+            return Err(failure(StoreFailure.Busy, object, f"working byte limit {self.ceiling} exceeded"))
+        seen.live += bytes
+        seen.peak = max([seen.peak, seen.live])
+        _ = self.usage.replace(seen)
+        return Ok(None)
+
+    pub def release(self, bytes: int) -> Result[None, StoreError]:
+        """Return the capacity of scratch the current phase has finished using."""
+        mut seen = self.usage.replace(Use())
+        if bytes < 0 or bytes > seen.live:
+            _ = self.usage.replace(seen)
+            return Err(failure(StoreFailure.Integrity, "working resources", "unbalanced working reservation"))
+        seen.live -= bytes
+        _ = self.usage.replace(seen)
+        return Ok(None)
+
+
+pub def inventory_bytes(name: str) -> int:
+    """Charge one indexed name with space for its hash entry, reference and ordering scratch."""
+    return 256 + len(name) * 8

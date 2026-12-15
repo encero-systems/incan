@@ -1,13 +1,14 @@
 """Disk placement for the shared segment-store engine."""
 
-from rust::std::fs import File, metadata
+from rust::std::fs import File, metadata, read_dir
 from rust::std::os::unix::fs import MetadataExt
+from rust::std::path import Path as RustPath
 from std.primitives.hash import sha256
 from std.primitives.locking import LockGuard
 from std.primitives.fs import MappedFile, Path, exclusive, map_read, try_exclusive, shared
 from std.primitives.fs import open_read, read_chunk
 from loaf.durability import barrier, sync_ordered
-from loaf.store.path import StoreContextRef, StorePath, StorePathOps, store_context
+from loaf.store.path import StoreContextRef, StorePath, StorePathOps, directory_entry_bytes, store_context
 from loaf.store.segment_data import SegmentData
 
 
@@ -110,12 +111,20 @@ def _write_segment(_context: StoreContextRef, path: str, data: SegmentData) -> R
     return data.write_file(file)
 
 
-def _children(_context: StoreContextRef, path: str) -> Result[list[str], str]:
-    """Return direct disk children in host iteration order."""
+def _children(_context: StoreContextRef, path: str, maximum: int) -> Result[Option[list[str]], str]:
+    """Stream direct children in host order and stop before retaining an over-budget entry."""
     mut values: list[str] = []
-    for child in _path(path).children()?:
-        values.append(child.value)
-    return Ok(values)
+    mut consumed = 0
+    children = read_dir(RustPath.new(path)).map_err((error) => str(error))?
+    for read in children:
+        child = read.map_err((error) => str(error))?
+        name = child.path().to_string_lossy().into_owned()
+        cost = directory_entry_bytes(name)
+        if maximum >= 0 and cost > maximum - consumed:
+            return Ok(None)
+        consumed += cost
+        values.append(name)
+    return Ok(Some(values))
 
 
 def _length(_context: StoreContextRef, path: str) -> Result[int, str]:
