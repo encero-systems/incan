@@ -481,14 +481,6 @@ fn borrow_dictionary_value(
     if types.len() != 2 {
         return Err("unsupported Body IR set indexing".into());
     }
-    // Legacy dictionary indexing requires Display for its missing-key diagnostic; tuples and unit lack that bound.
-    match types[0] {
-        PlanType::Tuple(_) => {
-            return Err("tuple dictionary keys cannot satisfy the lookup's Display requirement".into());
-        }
-        PlanType::Unit => return Err("unit dictionary keys cannot satisfy the lookup's Display requirement".into()),
-        _ => {}
-    }
     let result = mutable_reference_type(&types[1])?;
     let key = value_operand(builder, index, span)?;
     let reference = borrow_collection(builder, &container, true, span)?;

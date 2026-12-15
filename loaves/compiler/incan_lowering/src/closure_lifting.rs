@@ -19,6 +19,7 @@ use crate::closures::{
     exclusive_capture, function_assignment, packed_input, reference_capture,
 };
 use crate::collections::is_owned_collection;
+use crate::dictionary_key_text::is_dictionary_key_formatter;
 use crate::element_places::is_element_place;
 use crate::explicit_arguments::{explicit_place_argument, reference_contract};
 use crate::frame::{
@@ -461,10 +462,13 @@ fn lift_closure(
         let value = return_operand(&mut lifted, closure.result, span)?;
         finish_return(&mut lifted, value, span)?;
     }
-    // Guarded helpers operate on their receiver directly. They do not create or capture a nested closure environment.
+    // Guarded operations and key formatters synthesize ordinary functions without closure environments.
     let guard_methods = guarded_methods(&lifted);
     for function in std::mem::take(&mut lifted.synthesized) {
-        if !function.name.starts_with("__incan_generator_step_") && !guard_methods.contains(&function.name) {
+        if !function.name.starts_with("__incan_generator_step_")
+            && !guard_methods.contains(&function.name)
+            && !is_dictionary_key_formatter(name, &function)
+        {
             return Err("unsupported Body IR closure nested in a closure".into());
         }
         synthesize(builder, function);
