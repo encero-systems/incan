@@ -1,0 +1,67 @@
+"""The source inventory and digest format shared by native reuse and installed seed selection."""
+
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from std.json import JsonValue
+
+
+pub def relative_source_binding(path: str) -> str:
+    """Bind a project-relative source path independently of where the project was checked out."""
+    return path.replace("/", "::")
+
+
+# The input proofs of an installed producer, in order of preference.
+pub const SOURCE_PROOFS: FrozenList[str] = ["library.portable-inputs", "library.oven-inputs"]
+const SOURCES_PART: str = "sources "
+
+
+pub def dependency_inputs(text: str) -> Result[tuple[list[str], list[str]], str]:
+    """Read rustc's first dependency rule and tracked environment names, never its recorded values."""
+    mut paths: list[str] = []
+    mut variables: list[str] = []
+    for line in text.replace("\\\n", "").split("\n"):
+        if len(paths) == 0 and ": " in line and not line.startswith("#"):
+            paths = dependency_paths(": ".join(line.split(": ")[1:]))?
+        if line.startswith("# env-dep:"):
+            variables.append(line[10:].split("=")[0])
+    if len(paths) == 0:
+        return Err("Rust dependency evidence contains no source files")
+    return Ok((paths, variables))
+
+
+def dependency_paths(text: str) -> Result[list[str], str]:
+    """Decode make-style escaped spaces and backslashes; malformed evidence triggers compilation."""
+    mut paths: list[str] = []
+    mut path = ""
+    mut escaped = false
+    for character in text:
+        if escaped:
+            path += character
+            escaped = false
+        elif character == "\\":
+            escaped = true
+        elif character in " \t":
+            if path != "":
+                paths.append(path)
+                path = ""
+        else:
+            path += character
+    if escaped:
+        return Err("Rust dependency evidence ends with an escape")
+    if path != "":
+        paths.append(path)
+    return Ok(paths)
+
+
+pub def fingerprint(inputs: list[str]) -> Result[str, str]:
+    """Frame every input independently before hashing so paths and contents cannot alias each other."""
+    text = JsonValue.array([JsonValue.string(value) for value in inputs]).to_json().map_err((error) => error.message())?
+    return Ok(hexlify(sha256.digest(text.encode("utf-8"))))
+
+
+pub def recorded_sources_part(text: str) -> Option[str]:
+    """Parse the first `sources` dimension in a producer's input proof."""
+    for line in text.split("\n"):
+        if line.startswith(SOURCES_PART):
+            return Some(line[len(SOURCES_PART):])
+    return None

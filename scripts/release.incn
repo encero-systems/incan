@@ -114,7 +114,7 @@ from release_receipts import (
 from release_signer import adopt_signed_bundle, stamp_release_signer
 from release_verification import packed_build_scratch, remove_passing_work_trees, verified_installation
 from release_verifier_teardown import finish_installed_verifier
-from relink_driver import DriverBuild, Relink, release_relink
+from relink import DriverBuild, Relink, release_relink
 from verify_fixed_point import prove_fixed_point
 from verification_options import RECLAIM_VERIFICATION_WORK
 

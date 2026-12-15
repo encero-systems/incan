@@ -1,0 +1,42 @@
+"""Run the stock home relink and dispatch its first native support operations."""
+
+from rust::std::env import args, current_exe
+from rust::std::process import exit
+from std.environ import get_or
+from std.fs import Path
+from check_support import write_stderr
+from relink import Relink, relink_arguments, run_bootstrap
+from toolchain_native import run_native_support
+
+
+def main() -> Result[None, str]:
+    """Use the bootstrap's source selection or dispatch a native support operation."""
+    arguments = [argument for argument in args()]
+    if len(arguments) >= 8 and arguments[1] == "--relink-home":
+        match relink_arguments(arguments[8:], get_or("INCAN_DRIVER_INSTALL", "1") != "0"):
+            Err(reason) =>
+                write_stderr(f"{reason}\n")
+                exit(2)
+            Ok((profile, standard)) => return relink(arguments, profile, standard)
+    return run_native_support()
+
+
+def relink(arguments: list[str], profile: str, standard: bool) -> Result[None, str]:
+    """Bind the parsed relink options to the source view and helper the launcher selected."""
+    repo = Path(arguments[2])
+    bootstrap = Path(arguments[3]).joinpath("bootstrap")
+    helper = current_exe().map_err((error) => f"cannot locate the bootstrap executable: {error}")?
+    selected = Relink(
+        repo=repo,
+        bootstrap=bootstrap,
+        toolchain_home=Path(arguments[4]),
+        builder=arguments[5],
+        stdlib=get_or("SELFBUILD_STDLIB", repo.joinpath("loaves/stdlib").0),
+        profile=profile,
+        log=Path(get_or("INCAN_RELINK_LOG", bootstrap.joinpath("driver-build.log").0)),
+        readmit=true,
+        standard=standard,
+        seed_source=arguments[6],
+        install=standard,
+    )
+    return run_bootstrap(selected, Path(helper.to_string_lossy().into_owned()), arguments[7] == "true")
