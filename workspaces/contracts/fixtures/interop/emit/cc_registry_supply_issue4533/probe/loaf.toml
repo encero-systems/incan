@@ -1,0 +1,10 @@
+[project]
+name = "cc-probe"
+version = "0.1.0"
+
+[rust]
+name = "cc_probe"
+type = "lib"
+
+[dependencies]
+cc = { loaf = "crates-io/cc", version = "=1.2.57", default-features = false }
