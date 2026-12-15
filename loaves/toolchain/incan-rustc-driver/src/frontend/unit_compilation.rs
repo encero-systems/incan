@@ -533,12 +533,13 @@ fn library_publication(
     let position_records = program
         .native_documentation
         .iter()
-        .map(|(path, positions)| {
+        .enumerate()
+        .map(|(index, (path, positions))| {
             let file = Path::new(path)
                 .strip_prefix(root)
                 .map_err(|_| format!("source position record is outside the declaring Loaf: {path}"))?;
             let file = file.to_str().ok_or("source position record file is not UTF-8")?;
-            incan_frontend::library_manifest::compiler_records::source_position_record(file, positions)
+            incan_frontend::library_manifest::compiler_records::source_position_record(index, file, positions)
                 .map_err(|error| error.to_string())
         })
         .collect::<Result<_, String>>()?;
