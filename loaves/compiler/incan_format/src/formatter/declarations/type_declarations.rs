@@ -454,6 +454,8 @@ impl Formatter {
         self.format_type_params(&nt.type_params);
         if nt.is_rusttype {
             self.writer.write(" = rusttype ");
+        } else if nt.is_constrained_scalar {
+            self.writer.write(" = ");
         } else {
             self.writer.write(" = newtype ");
         }
