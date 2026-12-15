@@ -48,7 +48,7 @@ pub fn executable_type_descriptions(include_declarations: bool) -> Vec<Descripti
 
 /// Return every shape description of the checked namespace closure, in generated alphabetical order.
 pub fn namespace_descriptions() -> Vec<Description> {
-    namespace_descriptions_for_signature(true, true, true)
+    namespace_descriptions_for_signature(true, true, true, true)
 }
 
 /// Select extended descriptions only for namespaces that publish their additional facts.
@@ -56,6 +56,7 @@ pub(crate) fn namespace_descriptions_for_signature(
     rich: bool,
     method_reads: bool,
     result_dependencies: bool,
+    check_known_scalars: bool,
 ) -> Vec<Description> {
     vec![
         shape_access_mode(),
@@ -116,7 +117,7 @@ pub(crate) fn namespace_descriptions_for_signature(
         shape_native_union_owner_export(),
         shape_native_union_projection(),
         shape_newtype_constraint_export(),
-        shape_newtype_constraint_key_export(),
+        shape_newtype_constraint_key_export(check_known_scalars),
         shape_nominal_type_origin_export(),
         shape_numeric_type_id(),
         shape_ownership_contract(),
@@ -149,6 +150,22 @@ pub(crate) fn namespace_descriptions_for_signature(
         shape_type_param_export(),
         shape_type_ref(rich),
     ]
+}
+
+/// The namespace dictionary slot for the ordered bounds of a constrained primitive.
+pub(crate) const NEWTYPE_CONSTRAINT_KEY_DESCRIPTION: usize = 58;
+
+/// Canonical bound keys that also require checking known scalar values at conversion.
+pub(crate) const CHECKED_SCALAR_KEYS: [(&[u8], &str); 4] = [
+    (b"\xf3\xe6\x66\x37\x8d\xbc", "CheckGe"),
+    (b"\xb6\xab\x66\xb3\xbf\xdc", "CheckGt"),
+    (b"\x37\xf0\x4a\x14\xff\x77", "CheckLe"),
+    (b"\xcd\x6c\x30\x30\x68\x37", "CheckLt"),
+];
+
+/// Supply the extended dictionary only when a namespace publishes checked scalar bounds.
+pub(crate) fn checked_scalar_key_description() -> Description {
+    shape_newtype_constraint_key_export(true)
 }
 
 /// Field identity of a checked method's read-time applications.
