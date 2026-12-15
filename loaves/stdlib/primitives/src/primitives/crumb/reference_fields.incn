@@ -1,0 +1,75 @@
+"""Match retained reference cells to the checked storage selectors that authorize their representation."""
+
+from rust::std::cell import RefCell
+from rust::std::rc import Rc
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.identity import closed_selector
+from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.types import NominalKind, ScalarKind, TypeNode
+from loaf.primitives.text import encode_utf8
+
+
+pub enum ReferenceKind(str):
+    """Retention modes that a typed reference cell may declare."""
+
+    Revision = "revision"
+    Payload = "payload"
+
+
+pub model ReferenceField:
+    """The selected reference mode, exact closed referent type and canonical declaration identity."""
+
+    pub kind: ReferenceKind
+    pub selector: bytes
+    pub declaration: bytes
+
+    @staticmethod
+    pub def check(node: TypeNode, kind: ReferenceKind, mut budget: Budget) -> Result[ReferenceField, CrumbError]:
+        """Resolve the checked referent of a reference field and refuse an unrelated field kind."""
+        match node:
+            TypeNode.Reference(arguments) =>
+                if len(arguments) != 1:
+                    return Err(CrumbError.invalid_input("reference field type arity"))
+                referent = arguments[0]
+                match (kind, referent):
+                    (ReferenceKind.Revision, TypeNode.Nominal(NominalKind.Record, _, Some(identity), _)) =>
+                        selector = closed_selector(referent, budget)?
+                        return Ok(ReferenceField(kind=kind, selector=selector, declaration=identity))
+                    (ReferenceKind.Payload, TypeNode.Scalar(ScalarKind.Binary)) =>
+                        spelling = selector_spelling(referent, budget)?
+                        budget.charge_bytes(len(spelling))?
+                        return Ok(ReferenceField(kind=kind, selector=encode_utf8(spelling), declaration=b""))
+                    _ => return Err(CrumbError.invalid_input("incompatible reference field target"))
+            _ => return Err(CrumbError.invalid_input("field has no checked reference selector"))
+
+
+pub model StoredReference:
+    """One typed reference occurrence, still inert until the store validates its local target."""
+
+    pub field: ReferenceField
+    pub identity: bytes
+
+
+pub class ReferenceInventory:
+    """Retain the references visited by one complete typed row walk."""
+
+    occurrences: Rc[RefCell[list[StoredReference]]]
+
+    @staticmethod
+    pub def open() -> ReferenceInventory:
+        """Start the one inventory shared by every nested cell in a record."""
+        return ReferenceInventory(occurrences=Rc.new(RefCell.new([])))
+
+    pub def add(self, field: ReferenceField, identity: bytes, mut budget: Budget) -> Result[None, CrumbError]:
+        """Charge and retain a bounded authenticated-format occurrence for the database."""
+        budget.charge_elements(1)?
+        budget.charge_bytes(len(identity) + len(field.selector) + len(field.declaration))?
+        mut recorded = self.occurrences.replace([])
+        recorded.append(StoredReference(field=field, identity=identity))
+        _ = self.occurrences.replace(recorded)
+        return Ok(None)
+
+    pub def finish(self) -> list[StoredReference]:
+        """Transfer all occurrences to the publication that owns the encoded row."""
+        return self.occurrences.replace([])

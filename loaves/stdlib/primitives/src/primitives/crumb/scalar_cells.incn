@@ -1,5 +1,6 @@
 """Exact typed scalar cells; physical widths never change logical numeric values."""
 
+from rust::std::primitive import f64 as RustF64
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.errors import CrumbError
 from loaf.primitives.crumb.framing import encode_native_signed, frame
@@ -157,6 +158,16 @@ def decimal_digits(coefficient: i128) -> int:
         remaining = remaining // 10u128
         digits += 1
     return digits
+
+
+pub def typed_float_cell(value: f64, width: int, mut budget: Budget) -> Result[bytes, CrumbError]:
+    """Encode the widened walker value at the width carried by its checked declaration."""
+    if width == 32 and not value.is_finite():
+        return Err(CrumbError.invalid_input("typed binary32 requires a finite value"))
+    budget.charge_bytes(8)?
+    raw = RustF64.to_bits(value)
+    bits: bytes = [(raw >> (8 * index)).wrapping_resize[u8]() for index in range(7, -1, -1)]
+    return float_cell(64, bits, width, budget)
 
 
 pub def float_cell(width: int, bits: bytes, target: int, mut budget: Budget) -> Result[bytes, CrumbError]:
