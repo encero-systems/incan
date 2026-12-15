@@ -29,6 +29,7 @@ from installed_read_report import ask_installed_read_report, installed_read_repo
 pub from engine_program_records import NativeUnit, ProgramOutcome, SealedProgram
 pub from engine_native_results import restore_program
 from engine_native_results import executable_payload, stored_program
+from runtime_source_positions import library_position_sources
 from engine_program_records import (
     RestoredProgramSelection, SELECTION_KEY, STANDALONE_PROGRAM_PREFIX, decode_standalone_index, encode_selection,
     program_key, program_view,
@@ -595,6 +596,7 @@ def settle_record_program(
     fact = produced_fact(produced.fact)?
     unit = NativeUnit(
         identity=key.digest, payload=executable_payload(fact, binary.name())?, binary=binary.0, warnings=produced.warnings,
+        position_sources=library_position_sources(request.unit, request.toolchain),
     )
     indexed, view_records, sealed = index_baked_program(
         request, produced, key, unit, fact, binary, request_transaction, native, shared_graph,
@@ -878,6 +880,7 @@ def whole_unit_program(
         None => None
     if let Some(report) = report_directory:
         ask_installed_read_report(report)?
+    position_sources = library_position_sources(ready, toolchain)
     produced = obtain_executable(
         ready, toolchain, binary, compiled_key, not transient, Some(store), true,
         report_directory=report_directory,
@@ -899,6 +902,7 @@ def whole_unit_program(
     fact = produced_fact(produced.fact)?
     unit = NativeUnit(
         identity=identity, payload=executable_payload(fact, binary.name())?, binary=binary.0, warnings=produced.warnings,
+        position_sources=position_sources,
     )
     mut sealed: Option[SealedProgram] = None
     if produced.transaction is not None:

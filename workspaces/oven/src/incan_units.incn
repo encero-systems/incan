@@ -22,6 +22,7 @@ from rust::std::process import Child, Command, Stdio
 from rust::incan_authority::authority import LaunchAuthority
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile, TemporaryDirectory
+from runtime_source_positions import runtime_position_file
 from std.primitives.locking import LockGuard
 from rust::std::rc import Rc
 from pub::incan_platform.process_lease import ProcessLease, held
@@ -796,6 +797,7 @@ pub class ProgramLaunch:
     lease: Option[ProcessLease]
     scratch: Option[TemporaryDirectory] = None
     temporary: Option[NamedTemporaryFile] = None
+    positions: Option[NamedTemporaryFile] = None
     digest: str = ""
     baked: Option[tuple[Path, str]] = None
     authority: Option[Rc[LaunchAuthority]] = None
@@ -828,6 +830,11 @@ pub class ProgramLaunch:
                 program=program, logical=binary.0, lease=Some(lease), digest=digest, baked=Some((store, identity)),
             ),
         )
+
+    pub def select_positions(mut self, sources: list[str]) -> Result[None, str]:
+        """Prepare launch-only positions from the current Loaf selection."""
+        self.positions = runtime_position_file(sources)?
+        return Ok(None)
 
     pub def select_authority(mut self, policy: ProgramPolicy, rust_catalog: Option[str] = None) -> Result[None, str]:
         """Resolve launch-only policy against the selected executable's catalog under its retained lease."""
@@ -903,6 +910,10 @@ pub class ProgramLaunch:
             None => _ = command.arg0(self.logical)
         for argument in arguments:
             command.arg(argument)
+        if let Some(positions) = self.positions:
+            command.env("INCAN_NATIVE_POSITION_MAP", positions.path().0)
+        else:
+            command.env_remove("INCAN_NATIVE_POSITION_MAP")
         trace_launch(self.program)
         trace_failed = flush_trace()
         match self.authority:
@@ -918,7 +929,7 @@ pub class ProgramLaunch:
                 transport_policy(command, Some(selected.policy))
             None => transport_policy(command, None)
         # 2. A waiting launcher ends its hold only after the child has exited.
-        if wait or trace_failed or self.scratch is not None:
+        if wait or trace_failed or self.scratch is not None or self.positions is not None:
             finished = wait_for_command(command, self.logical)
             self.release_pin()
             return Ok(waited_status(finished?, "run", "the program"))
