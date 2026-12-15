@@ -1,0 +1,19 @@
+"""Reclaim obsolete layouts in the private installed-verification Bakery."""
+
+from std.fs import Path
+from pub::incan_platform.store.collection import collect_layouts
+from pub::incan_platform.store.disk import root as disk_root
+from release_support import append_bytes
+
+
+pub def reclaim_verification_layouts(home: Path, evidence: Path, gate: str) -> Result[None, str]:
+    """
+    Return superseded store layouts between installed gates. The store's collector follows current views and
+    active readers under its publication lock, so another gate may still be using the same store. Preserve every
+    reusable unit, binding, payload and staging directory, including units a later test has yet to select.
+    """
+    bakery = home.joinpath("bakery")
+    if not bakery.joinpath("CURRENT").is_file():
+        return Ok(None)
+    reclaimed = collect_layouts(disk_root(bakery.0)).map_err((error) => error.message())?
+    return append_bytes(evidence, f"reclaimed/bakery-layouts/{gate}", reclaimed.bytes)

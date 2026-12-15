@@ -33,25 +33,25 @@ pub def view_directory(store: Path, fact: Fact, destination: Path, prefix: str =
     return publish_directory_view(store, fact, destination, prefix, false)
 
 
-pub def view_rust_test_dependencies(store: Path, fact: Fact, destination: Path) -> Result[bool, str]:
-    """Bind read-only Rust inputs in release-owned scratch, keeping any intact view and independent mutable evidence."""
+pub def view_test_dependencies(store: Path, fact: Fact, destination: Path) -> Result[bool, str]:
+    """Bind read-only dependencies in verifier-owned scratch, keeping intact views and independent mutable evidence."""
     canonical = io_result(store.resolve())?
     return publish_directory_view(canonical, fact, destination, "", true)
 
 
 def publish_directory_view(
-    store: Path, fact: Fact, destination: Path, prefix: str, link_rust_inputs: bool,
+    store: Path, fact: Fact, destination: Path, prefix: str, link_test_inputs: bool,
 ) -> Result[bool, str]:
     """Publish the selected placement under the standard view lock and work observation."""
     clock = begin_work()
     held = write_view_lock(destination)?
-    viewed = view_unit_directory(store, fact, destination, prefix, link_rust_inputs)
+    viewed = view_unit_directory(store, fact, destination, prefix, link_test_inputs)
     record_work(Operation.BakeryView, destination.0, clock)
     return viewed
 
 
 def view_unit_directory(
-    store: Path, fact: Fact, destination: Path, prefix: str = "", link_rust_inputs: bool = false,
+    store: Path, fact: Fact, destination: Path, prefix: str = "", link_test_inputs: bool = false,
 ) -> Result[bool, str]:
     """
     Make the directory `destination` a view of a whole unit, or of its files below `prefix`.
@@ -72,7 +72,7 @@ def view_unit_directory(
         same_identity
         and not destination.is_symlink()
         and destination.is_dir()
-        and all_same(store, files, destination, prefix, link_rust_inputs)
+        and all_same(store, files, destination, prefix, link_test_inputs)
     ):
         return Ok(false)
     # 2. Only the publisher can write the copies before their receipts are bound.
@@ -85,9 +85,9 @@ def view_unit_directory(
         target = staged.joinpath(relative_to(file.path, prefix))
         make_directory(target.parent())?
         source = payload_path(store, file.digest)
-        if link_rust_inputs and rust_test_input(file):
+        if link_test_inputs and test_dependency_input(file):
             if not payload_current(store, file):
-                return Err(f"{source.0}: cannot bind an unverified Rust input")
+                return Err(f"{source.0}: cannot bind an unverified test dependency")
             io_result(target.symlink_to(source))?
         else:
             clone(source, target, file.program)?
@@ -220,8 +220,8 @@ def matched_view_stamp(source: Path, view: Path, digest: str, just_published: bo
     return Some(stamp)
 
 
-def all_same(store: Path, files: list[FactFile], view: Path, prefix: str, link_rust_inputs: bool) -> bool:
-    """Keep verified writable members, and accept verified links only in private Rust test views."""
+def all_same(store: Path, files: list[FactFile], view: Path, prefix: str, link_test_inputs: bool) -> bool:
+    """Keep verified writable members, and accept verified links only in private test dependency views."""
     for file in files:
         target = view.joinpath(relative_to(file.path, prefix))
         source = payload_path(store, file.digest)
@@ -229,7 +229,7 @@ def all_same(store: Path, files: list[FactFile], view: Path, prefix: str, link_r
             if not target.is_file():
                 return false
         elif target.is_symlink():
-            if not link_rust_inputs or not rust_test_input(file):
+            if not link_test_inputs or not test_dependency_input(file):
                 return false
             match read_link(target.0):
                 Ok(link) =>
@@ -241,10 +241,13 @@ def all_same(store: Path, files: list[FactFile], view: Path, prefix: str, link_r
     return true
 
 
-def rust_test_input(file: FactFile) -> bool:
-    """Select only the archive and graph inputs the verifier reads from a Rust facet's private view."""
+def test_dependency_input(file: FactFile) -> bool:
+    """Select private test dependencies that readers can bind to a sealed archive, graph, or checked body."""
     return not file.program and (
-        file.path.endswith(".rlib") or file.path.endswith(".incngraph") or file.path.endswith(".incngraph.rustabi")
+        file.path.endswith(".rlib")
+        or file.path.endswith(".incngraph")
+        or file.path.endswith(".incngraph.rustabi")
+        or file.path.endswith(".incnchecked")
     )
 
 

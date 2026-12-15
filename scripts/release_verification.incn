@@ -17,6 +17,17 @@ pub const FIXED_POINT_SOURCE_TARGETS: FrozenList[str] = [
 ]
 
 
+pub def verification_bakery(paths: ReleasePaths) -> Path:
+    """The fresh installation's own work store, independent of the candidate build."""
+    return paths.output.joinpath("verification-home/bakery")
+
+
+pub def fixed_point_before_verification(paths: ReleasePaths, options: ReleaseOptions, selected_bakery: str) -> bool:
+    """Reclaim the candidate before verification only for a disposable proof with no shared build units."""
+    local_proof = options.prove_fixed_point and options.verified_bundle == ""
+    return local_proof and not options.keep_trees and selected_bakery == verification_bakery(paths).0
+
+
 pub def packed_build_scratch(
     paths: ReleasePaths, options: ReleaseOptions, verifier_bakery: Option[str],
 ) -> list[Path]:
@@ -32,7 +43,7 @@ pub def packed_build_scratch(
         return [lsp_target, paths.lane.joinpath("support-build")]
     mut scratch = [lsp_target, paths.lane]
     scratch += [paths.source.joinpath(target) for target in FIXED_POINT_SOURCE_TARGETS]
-    if verifier_bakery is None or verifier_bakery == Some(paths.output.joinpath("verification-home/bakery").0):
+    if verifier_bakery is None or verifier_bakery == Some(verification_bakery(paths).0):
         scratch.append(paths.home)
     return scratch
 

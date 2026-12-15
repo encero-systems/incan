@@ -5,7 +5,8 @@ from std.fs import Path
 from rust::std::rc import Rc
 from rust::std::mem import drop
 from view_lock import project_view_paths, read_view_locks
-from view_directory import replace_view_directory
+from view_directory import replace_view_directory, view_test_dependencies
+from verification_execution_layout import verification_dependency_views, verification_library_view
 from files import make_directory
 from pub::incan_platform.error_text import io_result
 from std.json import JsonValue
@@ -197,7 +198,8 @@ def compile_retained_library(
     The caller supplies its selected toolchain and exact output path after dependency preparation is complete.
 
     Compiler consumers bind its artifacts through the bakery's store-owned filename layout (`library_directory`),
-    so a native closure never depends on a project's mutable view.
+    so a native closure never depends on a project's mutable view. A verifier-owned target can also reference its
+    verified dependency inputs directly because the verifier owns their lifetime.
 
     1. Key the library; a sealed fact of its identity is viewed and no compiler starts.
     2. Otherwise claim the identity, and view a fact another command sealed meanwhile.
@@ -221,7 +223,10 @@ def compile_retained_library(
     # Drop this request's input holds and producer claim before waiting on the output view.
     drop(library)
     if let Some(fact) = completed.library_fact:
-        view_directory(store, fact, directory)?
+        if verification_library_view(directory)?:
+            _ = view_test_dependencies(store, fact, directory)?
+        else:
+            _ = view_directory(store, fact, directory)?
     return Ok(completed)
 
 def select_library(
@@ -605,6 +610,7 @@ def resolve_dependencies(
         manifests=prepared.manifests,
         unattended=prepared.unattended,
         covered_by=prepared.covered_by,
+        private_rust_test_views=verification_dependency_views(prepared.project_root)?,
     )
     built = build_dependencies(request, facets)?
     # 4. The unit searches what was built, names its own crate, and binds each edge under the alias it is written by.
