@@ -21,6 +21,8 @@ Repository checks, release production, and development utilities are Incan progr
 
 Run the installed verifier, Oven inventory, and memory budget commands from the checkout they should verify. The release assigns that checkout as their working directory even when Oven places their executables in temporary storage.
 
+The release reuses the candidate Oven observation from the build that produces the shipped executable. The observation records the build tree and a separate `serving_peak_upper_bound_bytes` column in `memory.tsv` for the Bakery's recorded engines, compiler workers, and their descendants. Serving processes can overlap the build tree or serve concurrent work, so read the two peaks independently. Either peak can put the candidate over the informational budget. Cold rows and earlier observations without a serving sample leave the serving column empty.
+
 The release writes `receipt.json`, `timings.tsv`, `memory.tsv`, memory timelines and summaries, per-phase logs, `bundle/{incan,incan-lsp,toolchain.tar.zst}`, and installed-verification evidence below `ci/run.*/`. While a phase works the receipt says `running`; a failed phase leaves a refused receipt and its complete log.
 
 The release stops the seed home's resident workers after its source-tool builds and reference census finish, and stops the candidate build workers before starting installed verification. It also retires the installed verifier and each fixed-point build at their handoff. These stops use `oven owner stop` and preserve compiled Bakery records. A resident that survives retirement refuses the release with its home and process in the diagnostic.
