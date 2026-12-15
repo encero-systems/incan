@@ -9,8 +9,8 @@ use incan_lang::interop::{
     RustAutoTraitImpl, RustImplementedTrait, RustItemKind, RustItemMetadata, RustThreadSafety, RustVisibility,
 };
 use internal_models_native::library_declaration_cells::InternedDeclarationCell;
-use internal_models_native::library_declaration_rows::LibraryDeclarationRow;
 pub use internal_models_native::library_declaration_rows::{LibraryDeclarationKey, LibraryDeclarationKind};
+use internal_models_native::library_declaration_rows::{LibraryDeclarationRow, library_declaration_semantic_digest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -27,6 +27,8 @@ pub struct NativeDeclaration {
     pub exporting_library: Option<String>,
     /// Stable identity of the public binding when the definition is re-exported.
     pub alias: Option<LibraryDeclarationKey>,
+    /// Signature digest supplied by the defining record. Storage-only projections have no signature.
+    pub signature_digest: Option<[u8; 32]>,
     /// Digest of the body available to downstream native compilation, when supplied by rustc.
     pub body_digest: Option<Vec<u8>>,
     /// Signature and storage dependencies named by their declaration keys.
@@ -36,6 +38,15 @@ pub struct NativeDeclaration {
 }
 
 impl NativeDeclaration {
+    /// Compute the digest of a declaration's body-independent Crumb signature projection.
+    pub(crate) fn digest_signature(&self, exported: bool, kind: &RustItemKind) -> Result<[u8; 32], RustAbiCacheError> {
+        let row = signature_row(self, exported, kind).map_err(|error| RustAbiCacheError::Record(error.to_string()))?;
+        library_declaration_semantic_digest(&self.definition, row)
+            .map_err(RustAbiCacheError::Record)?
+            .try_into()
+            .map_err(|_| RustAbiCacheError::Malformed)
+    }
+
     /// Return the logical path in the defining crate, independent of user-level re-exports and callable overload keys.
     pub fn definition_path(&self) -> &str {
         let identity = self.definition.identity.as_str();
@@ -166,7 +177,7 @@ impl NativeLookup {
             .map(|declaration| {
                 signature_row(
                     declaration,
-                    &self.item,
+                    self.item.visibility == RustVisibility::Public,
                     self.defining_kind.as_ref().unwrap_or(&self.item.kind),
                 )
             })
@@ -191,6 +202,29 @@ impl NativeFacts {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Seal each selected signature once before exporting both the ABI and the graph rows.
+    pub fn seal_signatures(&mut self) -> Result<(), RustAbiCacheError> {
+        let mut definitions = BTreeMap::new();
+        for (path, declaration) in &self.declarations {
+            if rust_thread_safety_owner(path).is_none()
+                && let Some(item) = self.items.get(path)
+            {
+                select_definition(&mut definitions, declaration, item);
+            }
+        }
+        let digests = definitions
+            .into_iter()
+            .map(|(key, (declaration, item))| {
+                let digest = declaration.digest_signature(item.visibility == RustVisibility::Public, &item.kind)?;
+                Ok((key.clone(), digest))
+            })
+            .collect::<Result<BTreeMap<_, _>, RustAbiCacheError>>()?;
+        for declaration in self.declarations.values_mut() {
+            declaration.signature_digest = digests.get(&declaration.definition).copied();
+        }
+        Ok(())
+    }
 }
 
 /// Project the checked signature of a resolved definition into the shared declaration model.
@@ -199,25 +233,39 @@ pub fn rust_signature_row(
     declaration: &NativeDeclaration,
     item: &RustItemMetadata,
 ) -> Result<LibraryDeclarationRow, serde_json::Error> {
-    signature_row(declaration, item, &item.kind)
+    signature_row(declaration, item.visibility == RustVisibility::Public, &item.kind)
 }
 
 /// Keep the declaration's signature projection distinct from its selected name and visibility.
 fn signature_row(
     declaration: &NativeDeclaration,
-    item: &RustItemMetadata,
+    exported: bool,
     kind: &RustItemKind,
 ) -> Result<LibraryDeclarationRow, serde_json::Error> {
     Ok(LibraryDeclarationRow {
         language: "rust".into(),
         library: declaration.defining_library.clone(),
-        exported: item.visibility == RustVisibility::Public,
+        exported,
         signature: serde_json::to_vec(kind)?,
         signature_positions: None,
         references: Vec::new(),
         storage: None,
         body_digest: None,
     })
+}
+
+/// A defining spelling takes precedence over any alias projection of that definition.
+fn select_definition<'a>(
+    definitions: &mut BTreeMap<&'a LibraryDeclarationKey, (&'a NativeDeclaration, &'a RustItemMetadata)>,
+    declaration: &'a NativeDeclaration,
+    item: &'a RustItemMetadata,
+) {
+    let selected = definitions
+        .entry(&declaration.definition)
+        .or_insert((declaration, item));
+    if declaration.alias.is_none() {
+        *selected = (declaration, item);
+    }
 }
 
 impl<const N: usize> From<[(String, RustItemMetadata); N]> for NativeFacts {
@@ -317,7 +365,13 @@ fn encode_definition<'a>(
     implementations: &mut Implementations<'a>,
 ) -> Result<InternedDeclarationCell, RustAbiCacheError> {
     let signature = item
-        .map(|item| encode_signature(&item.kind, table, implementations))
+        .map(|item| {
+            let digest = match declaration.signature_digest {
+                Some(digest) => digest,
+                None => declaration.digest_signature(item.visibility == RustVisibility::Public, &item.kind)?,
+            };
+            encode_signature(&item.kind, &digest, table, implementations)
+        })
         .transpose()?
         .unwrap_or_default();
     let storage = storage
@@ -342,17 +396,33 @@ fn encode_definition<'a>(
 /// consumer's public spelling projection.
 fn encode_signature<'a>(
     kind: &'a RustItemKind,
+    digest: &[u8; 32],
     table: &RefCell<strings::StringTable>,
     implementations: &mut Implementations<'a>,
 ) -> Result<Vec<u8>, RustAbiCacheError> {
     let keys = implementations.select(implementation_templates(kind))?;
     let signature = strings::encode_signature(kind, table).map_err(RustAbiCacheError::Record)?;
     let references = strings::encode(&keys, table).map_err(RustAbiCacheError::Record)?;
-    let mut encoded = Vec::with_capacity(4 + signature.len() + references.len());
+    let mut encoded =
+        Vec::with_capacity(SIGNATURE_DIGEST_TAG.len() + digest.len() + 4 + signature.len() + references.len());
+    encoded.extend_from_slice(&SIGNATURE_DIGEST_TAG);
+    encoded.extend_from_slice(digest);
     encoded.extend_from_slice(&super::narrow(signature.len())?.to_le_bytes());
     encoded.extend(signature);
     encoded.extend(references);
     Ok(encoded)
+}
+
+/// This length cannot name a signature in a bounded ABI record block. It introduces the digest in layout 21.
+const SIGNATURE_DIGEST_TAG: [u8; 4] = u32::MAX.to_le_bytes();
+
+/// Borrow the exact signature payload and its stored digest. Layout 20 contains only the payload.
+pub(super) fn split_signature(bytes: &[u8]) -> Result<(Option<[u8; 32]>, &[u8]), RustAbiCacheError> {
+    let Some(tagged) = bytes.strip_prefix(&SIGNATURE_DIGEST_TAG) else {
+        return Ok((None, bytes));
+    };
+    let (digest, signature) = tagged.split_first_chunk().ok_or(RustAbiCacheError::Malformed)?;
+    Ok((Some(*digest), signature))
 }
 
 /// The extractor supplies native identity. Synthetic checker fixtures identify their structural proof by content.

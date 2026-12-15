@@ -1,11 +1,11 @@
 //! Retain authenticated implementation rows while their selected cache or publication remains open.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use super::{LibraryDeclarationKey, RustAbiCache};
+use super::{LibraryDeclarationKey, RustAbiCache, strings::PathProjection};
 use incan_lang::interop::RustImplementedTrait;
 
 const RETAINED_ROWS: usize = 8_192;
@@ -19,7 +19,7 @@ pub(crate) struct CheckedImplementations {
 
 /// Implementation projections of one admitted reader under one unit's fixed native type bindings.
 #[derive(Debug, Default)]
-pub(crate) struct CheckedImplementationRows(RefCell<BTreeMap<LibraryDeclarationKey, RustImplementedTrait>>);
+pub(crate) struct CheckedImplementationRows(RefCell<BTreeMap<LibraryDeclarationKey, (RustImplementedTrait, bool)>>);
 
 impl CheckedImplementations {
     /// Keep a reader alive while it supplies memo entries, so a new reader cannot reuse its key.
@@ -49,12 +49,34 @@ impl RustSignatureView<'_> {
         matches!(self, Self::Publication | Self::Checking(_, true))
     }
 
-    /// Reuse an authenticated, projected template by its original key, before resolving a spelling alias.
+    /// Share a projected template and report its spelling changes even when this lookup uses the memo.
     pub(crate) fn implementation<E>(
         self,
         key: &LibraryDeclarationKey,
-        read: impl FnOnce() -> Result<RustImplementedTrait, E>,
+        project: Option<&PathProjection<'_>>,
+        changed: &Cell<bool>,
+        read: impl FnOnce(Option<&PathProjection<'_>>) -> Result<RustImplementedTrait, E>,
     ) -> Result<RustImplementedTrait, E> {
+        let (template, renamed) = self.memo_implementation(key, || {
+            let projected = Cell::new(false);
+            let observe = |display: &str| {
+                let selected = project.and_then(|project| project(display));
+                projected.set(projected.get() || selected.is_some());
+                selected
+            };
+            let template = read(project.map(|_| &observe as &PathProjection<'_>))?;
+            Ok((template, projected.get()))
+        })?;
+        changed.set(changed.get() || renamed);
+        Ok(template)
+    }
+
+    /// Reuse the implementation projection and its spelling evidence under this selection.
+    fn memo_implementation<E>(
+        self,
+        key: &LibraryDeclarationKey,
+        read: impl FnOnce() -> Result<(RustImplementedTrait, bool), E>,
+    ) -> Result<(RustImplementedTrait, bool), E> {
         let Self::Checking(rows, _) = self else {
             return read();
         };

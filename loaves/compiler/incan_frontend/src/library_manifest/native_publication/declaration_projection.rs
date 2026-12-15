@@ -16,11 +16,12 @@ use super::{
     CompilerRecord, ImplementationKeys, LibraryManifestError, NativeAliasBinding, REACHABLE_DECLARATION_ORDINAL,
     declaration_family, defining_library, fact_value, implementation_spellings, invalid,
 };
-use crate::rust_abi_cache::{NativeDeclaration, NativeLookup, attach_implementations};
+use crate::rust_abi_cache::{NativeDeclaration, NativeLookup, RustSignatureView, attach_implementations};
 
 const IMPLEMENTATION_SLOTS: &str = "implementation_slots";
 const STRUCTURAL_IMPLEMENTATIONS: &str = "structural_implementations";
 const THREAD_SAFETY_FIELD: &str = "thread_safety";
+const SIGNATURE_DIGEST: &str = "signature_digest";
 
 /// Exact Rust facts selected for a definition while building its library's record set.
 pub(super) struct Definition<'a> {
@@ -54,6 +55,19 @@ impl Definition<'_> {
             kind: (!matches!(self.item.kind, RustItemKind::ThreadSafety(_))).then_some(&self.item.kind),
         };
         let mut signature = project_metadata(&signature).map_err(invalid)?;
+        if !matches!(self.item.kind, RustItemKind::ThreadSafety(_)) {
+            let digest = match self.declaration.signature_digest {
+                Some(digest) => digest,
+                None => self
+                    .declaration
+                    .digest_signature(self.item.visibility == RustVisibility::Public, &self.item.kind)
+                    .map_err(|error| invalid(error.to_string()))?,
+            };
+            signature_fields(&mut signature)?.push(MetadataEntry {
+                key: SIGNATURE_DIGEST.into(),
+                value: Metadata::Text(hex::encode(digest)),
+            });
+        }
         replace_implementation_templates(&mut signature, &self.item.kind, &signature_slots)?;
         if let Some(item) = evidence {
             write_structural_evidence(&mut signature, item, &structural_slots)?;
@@ -328,12 +342,13 @@ pub(super) fn restore_native(
     exported: bool,
     alias: Option<NativeAliasBinding>,
     project: Option<&dyn Fn(&str) -> Option<String>>,
-    keep_signature: bool,
-    templates: impl Fn(
-        &[LibraryDeclarationKey],
-        &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Vec<RustImplementedTrait>, LibraryManifestError>,
+    view: RustSignatureView<'_>,
+    read_template: impl Fn(
+        &LibraryDeclarationKey,
+        Option<&dyn Fn(&str) -> Option<String>>,
+    ) -> Result<RustImplementedTrait, LibraryManifestError>,
 ) -> Result<NativeLookup, LibraryManifestError> {
+    let keep_signature = view.keeps_definition();
     let changed = Cell::new(false);
     let display = |text: &str| {
         let changed_text = project.and_then(|project| project(text));
@@ -343,6 +358,18 @@ pub(super) fn restore_native(
     let thread_lookup = rust_thread_safety_owner(path).is_some();
     let mut metadata = read_embedded(row.signature).map_err(invalid)?;
     let fields = signature_fields(&mut metadata)?;
+    let signature_digest = fields
+        .iter()
+        .position(|field| field.key == SIGNATURE_DIGEST)
+        .map(|index| {
+            let Metadata::Text(digest) = fields.remove(index).value else {
+                return Err(invalid("invalid native signature digest"));
+            };
+            let mut bytes = [0; 32];
+            hex::decode_to_slice(digest, &mut bytes).map_err(|error| invalid(error.to_string()))?;
+            Ok(bytes)
+        })
+        .transpose()?;
     let slots: Vec<u32> = fields
         .iter()
         .position(|field| field.key == IMPLEMENTATION_SLOTS)
@@ -390,14 +417,23 @@ pub(super) fn restore_native(
     let defining = (keep_signature && project.is_some()).then(|| metadata.clone());
     let mut signature: NativeSignature<Option<String>, RustItemKind> =
         restore_projected(metadata, &display).map_err(invalid)?;
-    signature.kind = restore_implementations(signature.kind, templates(&keys, &display)?, &flags)?;
+    let templates = |view: RustSignatureView<'_>, project: Option<&dyn Fn(&str) -> Option<String>>| {
+        keys.iter()
+            .map(|key| view.implementation(key, project, &changed, |select| read_template(key, select)))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    signature.kind = restore_implementations(
+        signature.kind,
+        templates(view, project.map(|_| &display as &dyn Fn(&str) -> Option<String>))?,
+        &flags,
+    )?;
     let defining_kind = if keep_signature && changed.get() {
         let defining: NativeSignature<Option<String>, RustItemKind> =
             restore(defining.ok_or_else(|| invalid("native signature projection lost its defining facts"))?)
                 .map_err(invalid)?;
         Some(restore_implementations(
             defining.kind,
-            templates(&keys, &|_| None)?,
+            templates(RustSignatureView::Metadata, None)?,
             &flags,
         )?)
     } else {
@@ -421,6 +457,23 @@ pub(super) fn restore_native(
         ),
         None => (None, None, signature.path),
     };
+    let mut declaration = NativeDeclaration {
+        definition: key,
+        defining_library: row.library,
+        alias,
+        exporting_library,
+        body_digest: row.body_digest,
+        signature_digest,
+        references: row.references,
+        fields,
+    };
+    if keep_signature && !thread_lookup && declaration.signature_digest.is_none() {
+        declaration.signature_digest = Some(
+            declaration
+                .digest_signature(row.exported, defining_kind.as_ref().unwrap_or(&signature.kind))
+                .map_err(|error| invalid(error.to_string()))?,
+        );
+    }
     Ok(NativeLookup {
         item: RustItemMetadata {
             canonical_path: path.to_owned(),
@@ -432,15 +485,7 @@ pub(super) fn restore_native(
             },
             kind: signature.kind,
         },
-        declaration: Some(NativeDeclaration {
-            definition: key,
-            defining_library: row.library,
-            alias,
-            exporting_library,
-            body_digest: row.body_digest,
-            references: row.references,
-            fields,
-        }),
+        declaration: Some(declaration),
         defining_kind,
         public_type: None,
     })

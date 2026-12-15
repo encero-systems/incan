@@ -13,7 +13,9 @@ use incan_lang::interop::{RustImplementedTrait, RustItemKind, RustItemMetadata, 
 use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration,
 };
-use internal_models_native::library_fact_values::{Metadata, decode_projected, read_embedded, restore_projected};
+use internal_models_native::library_fact_values::{
+    Metadata, decode_projected, read_embedded, restore, restore_projected,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -624,21 +626,9 @@ impl NativeLibraryReader {
         } else {
             (key.clone(), binding, None)
         };
-        let templates = |keys: &[LibraryDeclarationKey], project: &dyn Fn(&str) -> Option<String>| {
-            keys.iter()
-                .map(|key| view.implementation(key, || self.read_implementation(key, project)))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        restore_native(
-            path,
-            key,
-            row,
-            exported,
-            alias,
-            project,
-            view.keeps_definition(),
-            templates,
-        )
+        restore_native(path, key, row, exported, alias, project, view, |key, select| {
+            self.read_implementation(key, select)
+        })
         .map(Some)
     }
 
@@ -746,7 +736,7 @@ impl NativeLibraryReader {
     fn read_implementation(
         &self,
         key: &LibraryDeclarationKey,
-        project: &dyn Fn(&str) -> Option<String>,
+        project: Option<&dyn Fn(&str) -> Option<String>>,
     ) -> Result<RustImplementedTrait, LibraryManifestError> {
         let alias = implementation_spellings::is_alias(key)
             .then(|| self.implementation_alias(key))
@@ -769,7 +759,11 @@ impl NativeLibraryReader {
         if let Some(alias) = alias.as_ref() {
             implementation_spellings::restore(&mut metadata, &alias.spellings)?;
         }
-        let template = restore_projected(metadata, &project).map_err(invalid)?;
+        let template = match project {
+            Some(project) => restore_projected(metadata, &project),
+            None => restore(metadata),
+        }
+        .map_err(invalid)?;
         Ok(address_implementation(template, key))
     }
 
