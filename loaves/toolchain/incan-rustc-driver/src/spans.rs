@@ -115,7 +115,7 @@ impl CapturedSources {
 struct AuthoredCapture {
     logical: String,
     source: Option<(FileName, String)>,
-    registered: Option<Arc<SourceFile>>,
+    registered: Option<StableSourceFileId>,
 }
 
 /// Translate a rustc span at the diagnostic boundary without changing the span in the compiled unit.
@@ -137,15 +137,15 @@ pub(crate) fn authored_span(map: &SourceMap, span: Span) -> Span {
         }
         let positions = capture.input.documentation.get(&source.logical)?;
         if let Some((name, text)) = source.source.take() {
-            source.registered = Some(map.new_source_file(name, text));
+            source.registered = Some(map.new_source_file(name, text).stable_id);
         }
-        let file = source.registered.as_deref()?;
+        let file = map.source_file_by_stable_id(source.registered?)?;
         let authored_pos = |location: rustc_span::Loc| {
             let at = positions.authored(SourceCoordinate {
                 line: i64::try_from(location.line).ok()?,
                 column: i64::try_from(location.col.to_usize()).ok()? + 1,
             });
-            char_pos(file, at)
+            char_pos(&file, at)
         };
         Some(Span::new(
             authored_pos(lo)?,
