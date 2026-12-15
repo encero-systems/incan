@@ -1,6 +1,8 @@
 //! Canonical language panic reporting through the standard native hook.
 
 use std::io::Write;
+
+mod executable_positions;
 use std::panic::{self, PanicHookInfo};
 
 /// Install canonical reporting before native entry execution, preserving unwinding and exit status.
@@ -26,10 +28,12 @@ fn report_panic(info: &PanicHookInfo<'_>) {
     }
 }
 
-/// Read the launch's source map only for a panic with an Incan source location. Ordinary executions do no map I/O.
+/// Open the executable's source map only for a panic that reports an Incan source location.
 fn authored_position(location: &panic::Location<'_>) -> Option<(i64, i64)> {
-    let path = std::env::var_os("INCAN_NATIVE_POSITION_MAP")?;
-    let rows = std::fs::read_to_string(path).ok()?;
+    let rows = executable_positions::read().or_else(|| {
+        let path = std::env::var_os("INCAN_NATIVE_POSITION_MAP")?;
+        std::fs::read_to_string(path).ok()
+    })?;
     let native = (i64::from(location.line()), i64::from(location.column()));
     let mut nearest = None;
     for row in rows.lines() {
