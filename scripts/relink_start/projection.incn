@@ -1,9 +1,40 @@
-"""Compose the release scripts with the seed Platform in a private workspace."""
+"""Compose the release scripts and seed-native helper in one Oven workspace."""
 
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile
 from bootstrap_io import io_result, make_directory, read, write
+from options import RelinkLocation
 from release_git import command_text
+
+# The seed tool predates this entry point. Its main is exposed only inside the projected bootstrap program.
+const NATIVE_MAIN: str = "def main() -> Result[None, str]:"
+
+
+pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -> Result[Path, str]:
+    """
+    1. Materialize the native helper's source view without a Git checkout.
+    2. Bind its platform dependency to the shipped source Loaf and add the calling checkout's scripts.
+    3. Expose both entry points in a single program under the ordinary native helper workspace manifest.
+    """
+    # 1. Use the same native helper source that the support build would have used.
+    root = location.lane.joinpath("relink-bootstrap")
+    make_directory(root)?
+    project = root.joinpath("workspaces/oven")
+    archive_support(location.repo, root, seed)?
+    # 2. Every relative Platform edge selects the seed's sources.
+    bind_seed_platform(root, platform, seed)?
+    sources = project.joinpath("src")
+    stage_scripts(location.repo.joinpath("scripts"), sources)?
+    # 3. The native helper's argument handling and release build plan stay intact.
+    native = sources.joinpath("toolchain_native.incn")
+    original = read(native)?
+    if len(original.split(NATIVE_MAIN)) != 2:
+        return Err(f"{native.0}: expected one native support entry")
+    write(native, original.replace(NATIVE_MAIN, "pub def run_native_support() -> Result[None, str]:"))?
+    entry = location.repo.joinpath("scripts/relink_bootstrap/main.incn.in")
+    write(sources.joinpath("main.incn"), read(entry)?)?
+    return Ok(project)
+
 
 pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path, seed: str) -> Result[None, str]:
     """Project the current scripts and their local dependencies with the same seed Platform as stock relink."""
@@ -36,6 +67,23 @@ def bind_seed_platform(root: Path, platform: Path, seed: str) -> Result[None, st
     return Ok(None)
 
 
+def archive_support(repo: Path, root: Path, seed: str) -> Result[None, str]:
+    """Export only the native helper's authored source tree, with live edits when using the checkout's helper."""
+    children = ["loaves", "workspaces/oven/src"]
+    for child in children:
+        projected = root.joinpath(child)
+        if projected.is_dir():
+            io_result(projected.remove_tree())?
+    mut revision = seed.clone()
+    if revision == "":
+        revision = "HEAD"
+    paths = ["loaf.toml", "loaves", "workspaces/oven/src", "workspaces/oven/loaf.toml"]
+    archive_paths(repo, root, revision, paths)?
+    if seed == "":
+        apply_working_sources(repo, root, paths)?
+    return Ok(None)
+
+
 def archive_paths(repo: Path, root: Path, revision: str, paths: list[str]) -> Result[None, str]:
     """Materialize committed source paths without checking out or building another worktree."""
     archive = io_result(NamedTemporaryFile.try_new_with("relink-sources-", ".tar", Some(root)))?
@@ -59,4 +107,16 @@ def apply_working_sources(repo: Path, root: Path, paths: list[str]) -> Result[No
         if source.is_file() or source.is_symlink():
             make_directory(destination.parent())?
             _ = io_result(source.copy(destination, false, false))?
+    return Ok(None)
+
+
+def stage_scripts(scripts: Path, sources: Path) -> Result[None, str]:
+    """Add current script modules beside the seed modules, refusing a name collision."""
+    for script in io_result(scripts.iterdir())?:
+        name = script.name()
+        if name.endswith(".incn") and not name.startswith("test_") and not script.is_symlink():
+            destination = sources.joinpath(name)
+            if destination.exists():
+                return Err(f"{name} names both a relink script and a native support module")
+            _ = io_result(script.copy(destination, true, false))?
     return Ok(None)

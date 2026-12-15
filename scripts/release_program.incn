@@ -121,8 +121,8 @@ from release_verification import (
     verified_installation,
 )
 from release_verifier_teardown import finish_installed_verifier
-from relink_driver import DriverBuild, Relink, release_relink
-from relink_seed import SEED_SOURCE_OPTION
+from relink import DriverBuild, Relink, release_relink
+from relink_seed_selection import SEED_SOURCE_OPTION
 from verify_fixed_point import prove_fixed_point
 from verification_options import RECLAIM_VERIFICATION_WORK
 
