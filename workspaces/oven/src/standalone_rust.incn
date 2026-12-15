@@ -1,6 +1,5 @@
 """Resolve the registry dependencies of standalone source before checking its Rust items."""
 
-from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from view_lock import read_view_locks
 from std.json import JsonValue
@@ -125,7 +124,7 @@ pub def published_bindings(
     for loaf in unit.loaves:
         if loaf.standard != standard:
             continue
-        closure = Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.native.json")
+        closure = loaf.native_closure()
         if closure.0 in seen or not closure.is_file():
             continue
         seen.add(closure.0)

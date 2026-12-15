@@ -5,15 +5,17 @@ from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from std.json import JsonValue, parse
+from std.vocab import VOCAB_METADATA_VERSION
 from files import json_text, read, read_json, write
-from json_fields import required_text
+from json_fields import required_int, required_text
 from observation import file_digest, observe
 from graph_queries import nested
 from publication import publish
 from rust_target import decoded
 from toolchain import Toolchain
 from unit import UnitDescription
-from unit_compiler import compile_prepared_unit
+from unit_compiler import compile_prepared_unit_completion
+from preparation_evidence import PreparationCause, PreparationRefusal, record_compiler_refusal
 from unit_freshness import Key, fingerprint, unit_key
 from bakery import bakery, bind_library_fact, claim, find, seal, staging, view
 from bakery_roots import register_root
@@ -72,9 +74,12 @@ pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> 
                 if unit.trust_stop == "":
                     unit.trust_stop = missing_stop(unit.package, unit.project_root)
                 return Ok(unit)
-    code = compile_prepared_unit(registration.program, toolchain, output, Some(key))?
-    if code != 0:
-        return Err(f"vocabulary entry for {unit.package} was refused (exit {code})")
+    compiled = compile_prepared_unit_completion(registration.program, toolchain, output, Some(key))?
+    if compiled.code != 0:
+        message = f"vocabulary entry for {unit.package} was refused (exit {compiled.code})"
+        return Err(record_compiler_refusal(
+            unit.preparation, PreparationCause.VocabularyEntry, message, compiled.rejection,
+        ))
     record_payload(output, key.digest, key.provenance, key.refusal)?
     # 3. Run only at the producer and carry the existing VocabMetadata payload into its library manifest.
     payload = run_registration(output)?
@@ -83,10 +88,13 @@ pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> 
         worker_unit = worker_description(registration.program, registration.import_module, directory)?
         worker_key = unit_key(worker_unit, toolchain)?
         executable = directory.joinpath("desugar")
-        worker_code = compile_prepared_unit(worker_unit, toolchain, executable, Some(worker_key))?
-        if worker_code != 0:
+        worker_result = compile_prepared_unit_completion(worker_unit, toolchain, executable, Some(worker_key))?
+        if worker_result.code != 0:
             contract = "vocabulary entry must export pub def desugar(request: DesugarRequest) -> Result[DesugarResponse, DesugarError]"
-            return Err(f"{contract} ({worker_unit.package}; compiler {Path(toolchain.driver).name()})")
+            message = f"{contract} ({worker_unit.package}; compiler {Path(toolchain.driver).name()})"
+            return Err(record_compiler_refusal(
+                unit.preparation, PreparationCause.VocabularyWorker, message, worker_result.rejection,
+            ))
         worker = worker_metadata(executable, worker_key, nested(nested(payload, "desugarer"), "abi_version"))?
     prepared = JsonValue.object(
         {
@@ -102,6 +110,19 @@ pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> 
         bake_registration(store, identity, directory, unit)?
     unit.vocab = Some(metadata.0)
     return Ok(unit)
+
+
+pub def unsupported_registration_schema(unit: UnitDescription) -> Result[Option[PreparationRefusal], str]:
+    """Explain a prepared registration that the driver refuses while admitting the unit description."""
+    if let Some(path) = unit.vocab:
+        registration = read_json(Path(path))?
+        metadata = json_result(registration.require("metadata"))?
+        if metadata.get("metadata_version") is not None:
+            version = required_int(metadata, "metadata_version")?
+            if version != VOCAB_METADATA_VERSION:
+                message = f"vocabulary schema version {version}; supported version {VOCAB_METADATA_VERSION}"
+                return Ok(Some(PreparationRefusal(cause=PreparationCause.VocabularySchema, message=message)))
+    return Ok(None)
 
 
 pub def read_vocabulary(described: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:

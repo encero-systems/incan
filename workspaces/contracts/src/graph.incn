@@ -35,6 +35,7 @@ from graph_document import GraphDocument, check_reader, document
 from graph_preparation_contract import check_registry_preparation, check_source_preparation
 from graph_page_contract import check_warm_pages
 from graph_mixed_contract import build_mixed_fixture, check_mixed_receipt
+from graph_native_commands import CHECKED_PROVIDER, graph_publication_builds
 
 
 pub def compare_graph(incan: str, selected: Path, header: Header, mixed_receipt: bool = false) -> Result[list[str], str]:
@@ -603,8 +604,8 @@ def check_published_graph(incan: str, project: Path) -> Result[None, str]:
 
     A provider admitted by copy is read from the copy, so steps 3 to 5 act on the consumer's view of the copy's graph.
     """
-    provider = project.joinpath("deps").joinpath("checked")
-    if not provider.joinpath("src").joinpath("lib.incn").is_file():
+    provider = project.joinpath(CHECKED_PROVIDER)
+    if not provider.joinpath("src/lib.incn").is_file():
         return Ok(None)
     bakery = project.joinpath("target").joinpath("graph-contract-bakery")
     published = check_graph_publication(incan, project, provider, bakery)
@@ -629,18 +630,19 @@ def check_graph_publication(incan: str, project: Path, provider: Path, bakery: P
     checked_digest = helper_digest(checked.stdout)?
     # 1. Native compilation does not pay for inspection until publication is explicitly requested.
     publications_before = published_graph_identities(project, provider)?
-    built = invoke(incan, ["build", source.0], project, environment)?
+    builds = graph_publication_builds(provider)
+    built = invoke(incan, builds[0], project, environment)?
     if built.code != Some(0):
         return Err(f"provider build failed: {built.stderr}")
     if published_graph_identities(project, provider)? != publications_before:
         return Err("an ordinary provider build collected an unrequested graph")
     native_before = library_artifacts(provider)?
-    requested = invoke(incan, ["build", source.0, "--codegraph"], project, environment)?
+    requested = invoke(incan, builds[1], project, environment)?
     if requested.code != Some(0):
         return Err(f"provider graph publication failed: {requested.stderr}")
     if library_artifacts(provider)? != native_before:
         return Err("requesting a graph recompiled an unchanged native library")
-    consumer = invoke(incan, ["build", "src/main.incn"], project, environment)?
+    consumer = invoke(incan, builds[2], project, environment)?
     if consumer.code != Some(0):
         return Err(f"consumer preparation failed: {consumer.stderr}")
     mut publications = published_graphs(project, provider)

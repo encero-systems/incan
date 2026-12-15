@@ -4,6 +4,7 @@ The compiler reads no manifest; it reads this. Its fields are the compiler's `in
 """
 
 from request_environment import get_or
+from rust::incan_loaf_names import artifact_stem, native_crate_name
 from std.fs import Path
 from std.fs.locking import FileLock
 from std.json import JsonValue
@@ -18,6 +19,7 @@ from workspace_inheritance import stands_alone
 from loaf_local_graph import LocalFacet, root_purpose
 from rust::std::rc import Rc
 from observation import SourceReading
+from preparation_evidence import PreparationEvidence
 from rust_activation import ActivationPurpose
 from toolchain import NativeCrate, Toolchain
 from toolchain_access import ToolchainAccess
@@ -52,6 +54,14 @@ pub model UnitLoaf:
         """Identify a project-authored dependency rather than a standard provider or compiler facade."""
         return not self.standard and not self.toolchain_provided
 
+    pub def native_library(self) -> Path:
+        """Locate the archive under the publisher's native crate name."""
+        return Path(self.dir).joinpath(f"lib{native_crate_name(self.name)}.rlib")
+
+    pub def native_closure(self) -> Path:
+        """Locate the closure under the publisher's artifact stem."""
+        return Path(self.dir).joinpath(f"{artifact_stem(self.name)}.native.json")
+
     pub def to_json(self) -> JsonValue:
         """The Loaf as the description spells it."""
         mut fields = {"key": JsonValue.string(self.key), "name": JsonValue.string(self.name), "dir": JsonValue.string(
@@ -63,12 +73,22 @@ pub model UnitLoaf:
         return JsonValue.object(fields)
 
 
+pub enum CheckedProductRefusal:
+    """Why Oven could not provide the context required for keyed compilation."""
+
+    Vocabulary
+    CInterop
+    Unavailable(str)
+
+
 pub model UnitDescription:
     """One unit: its source, its package and every Loaf it reaches."""
 
     pub source: str
     pub project_root: str
     pub source_root: str
+    # Present only when the requesting comparison needs a typed reason for a prerequisite refusal.
+    pub preparation: Option[PreparationEvidence] = None
     # Request-only readings are derived from capture and never enter the portable unit description.
     pub source_readings: Option[Rc[Dict[str, SourceReading]]] = None
     # The selected member and authored project are keyed by the same immutable library directory the Loaf links.
@@ -140,6 +160,8 @@ pub model UnitDescription:
     # Source-independent semantic context and private independently validated callable products.
     pub checked_context: Option[str] = None
     pub checked_products: Option[str] = None
+    # Request-local evidence. It does not participate in the descriptor or unit key.
+    pub checked_product_refusal: Option[CheckedProductRefusal] = None
     # Lowering also validates each body and its checked feature witnesses. External compiler inputs stay in this key.
     pub lowering_context: Option[str] = None
     # Native artifact and ABI identities for graph receipts. The compiler descriptor does not carry this digest.
@@ -369,6 +391,7 @@ pub def describe(
     direct: bool = false,
     purpose: ActivationPurpose = ActivationPurpose.Normal,
     selected_standard: Option[list[StandardPackage]] = None,
+    preparation: Option[PreparationEvidence] = None,
 ) -> Result[UnitDescription, str]:
     """Describe `source` for its owning purpose, bypassing a Loaf only for explicit direct source execution."""
     clock = begin()
@@ -382,6 +405,7 @@ pub def describe(
         selected_facets,
         direct,
         purpose,
+        preparation,
     )
     key = (f"{source.0}|{profile}|{",".join(sorted(request.features))}|{request.default_features}|" + f"{request.all_features}|direct={direct}|purpose={purpose.value()}")
     record(Operation.UnitDescription, key, clock)
@@ -398,6 +422,7 @@ def described(
     selected_facets: list[LocalFacet],
     direct: bool,
     purpose: ActivationPurpose,
+    preparation: Option[PreparationEvidence],
 ) -> Result[UnitDescription, str]:
     """Resolve the source's canonical project unless an explicit direct invocation requires a standalone unit."""
     named = source.absolute().map_err((error) => f"{source.0}: {error.message()}")?
@@ -415,7 +440,9 @@ def described(
             root = found.resolve().map_err((error) => f"{found.0}: {error.message()}")?
             active = resolve_features(graph, root.0, request, reader, selected_toolchain, selected_facets, purpose)?
             projects = projects_by_root(graph.projects)
-            return project_unit(entry, projects[root.0], profile, root.0, active, projects, reader, selected_standard)
+            return project_unit(
+                entry, projects[root.0], profile, root.0, active, projects, reader, selected_standard, preparation,
+            )
 
 
 pub def with_c_abi_target(unit: UnitDescription, triple: str) -> Result[UnitDescription, str]:
@@ -464,6 +491,7 @@ def project_unit(
     projects: Dict[str, LocalProject],
     reader: ManifestReader,
     selected_standard: Option[list[StandardPackage]],
+    preparation: Option[PreparationEvidence],
 ) -> Result[UnitDescription, str]:
     """Describe one project in the root's selected graph; dependency builds share its artifact layout."""
     return Ok(
@@ -471,6 +499,7 @@ def project_unit(
             source=entry.0,
             project_root=own.root,
             source_root=source_root_of(own)?,
+            preparation=preparation,
             package=own.intent.name,
             registry_id=own.intent.registry_id,
             version=own.intent.version,
@@ -481,7 +510,7 @@ def project_unit(
             rust_crates=rust_crates_of(own, active.facets),
             contract_models=own.intent.contract_models,
             c_headers=own.intent.c_headers,
-            cloves=project_cloves(own, profile, active, projects)?,
+            cloves=project_cloves(own, profile, active, projects, preparation)?,
             c_archives=linked_archives(own.root, own.intent.c_targets)?,
             vocab_entry=own.intent.vocab_entry,
             toolchain_access=own.intent.toolchain_access,
@@ -497,6 +526,7 @@ def project_cloves(
     profile: str,
     active: ActiveGraph,
     projects: Dict[str, LocalProject],
+    preparation: Option[PreparationEvidence],
 ) -> Result[list[CloveUnit], str]:
     """
     The project's own C facet and every reached project's, each compiled or reused as its own unit (RFC 159) under
@@ -508,7 +538,7 @@ def project_cloves(
             continue
         project = projects[root]
         if let Some(facet) = project.intent.c_facet:
-            cloves.append(clove_unit(project.intent.name, root, facet, profile, root)?)
+            cloves.append(clove_unit(project.intent.name, root, facet, profile, root, preparation)?)
     return Ok(cloves)
 
 

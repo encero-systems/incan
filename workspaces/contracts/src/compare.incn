@@ -134,6 +134,17 @@ def stderr_and_exit(header: Header, outcome: Outcome) -> list[str]:
     return failures
 
 
+pub def expected_prerequisite_refusal(header: Header, diagnostic: str, project: Path) -> bool:
+    """Require an authored stderr expectation and exit one for a failed dependency without a source certificate."""
+    expected = (
+        header.items("expect-stderr") + header.items("expect-stderr-contains") + header.items("expect-stderr-once")
+    )
+    if header.expected_exit() != 1 or len([line for line in expected if line.strip() != ""]) == 0:
+        return false
+    outcome = located(Outcome(stdout="", stderr=diagnostic, code=Some(1)), project)
+    return len(stderr_and_exit(header, outcome)) == 0
+
+
 def described(header: Header, outcome: Outcome) -> list[str]:
     """A unit description whose dependencies, standard packages and active features are what the header declares."""
     mut failures = stderr_and_exit(header, outcome)

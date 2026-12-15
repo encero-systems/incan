@@ -10,6 +10,7 @@ use incan_mir_plan_native::{
     read_module_admission, source_span,
 };
 
+use crate::async_::integer_entry;
 use crate::file_access;
 use crate::native_interface::{publish_whole_plan_record, read_report_plan};
 use crate::plan_modules::{
@@ -369,7 +370,8 @@ fn keyed_plan_with_a_generated_runtime_frame_reports_the_plan_without_an_entry_e
     Ok(())
 }
 
-/// A returning main is part of the interface but cannot use the synchronous unit entry record.
+/// An integer-returning main has no synchronous unit entry binding, including when its product carries a generated
+/// unit-returning wrapper.
 #[test]
 fn keyed_plan_with_a_returning_main_refuses_the_entry_event() -> Result<(), String> {
     let request = Request::new("returning-main")?;
@@ -386,6 +388,35 @@ fn keyed_plan_with_a_returning_main_refuses_the_entry_event() -> Result<(), Stri
             .iter()
             .any(|refusal| refusal.function == "main" && refusal.refusal.contains("synchronous unit main")),
         "the report did not explain the missing entry event"
+    );
+    let request = Request::new("returning-main-wrapper")?;
+    main.name = "authored_main".into();
+    let wrapper = integer_entry(&main, "main".into());
+    let inputs = inputs(&main);
+    let references = product_nominals(&main, &[], std::slice::from_ref(&wrapper))?;
+    retain_scalar(
+        &request.products,
+        &inputs,
+        &main,
+        &[],
+        &[],
+        &[],
+        std::slice::from_ref(&wrapper),
+        &[],
+    )?;
+    report_scalar(
+        Some(&request.report),
+        &event(&request, &inputs, &main.name, false, &references),
+    )?;
+    let unit = plan(vec![main, wrapper], &[]);
+    publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
+    assert_eq!(request.interface_plan()?, unit);
+    assert!(request.entry_event()?.is_none());
+    assert!(
+        request
+            .refusals()?
+            .iter()
+            .any(|refusal| refusal.function == "main" && refusal.refusal.contains("independent main witness"))
     );
     Ok(())
 }

@@ -82,6 +82,7 @@ from publication import place
 from view_directory import replace_view_directory
 from view_lock import write_view_lock
 from unit_freshness import Key, unit_key
+from preparation_evidence import CompilerRejection, PreparationCause, record_compiler_refusal
 from unit_rust import obtain_library_unit, prepare_native
 from shared_link import carriers_present, development_link, library_witness, linkage_key
 from jec import begin as begin_work, record as record_work
@@ -193,6 +194,7 @@ pub model Made:
 
     # The compiler's exit code; zero when the output exists.
     pub code: i32
+    pub rejection: Option[CompilerRejection] = None
     # The executable view to start, also reported by the host's executable-path lookup.
     pub launch: Path
     # Whole-unit producer evaluations and published native units of an executable; a bakery hit evaluates and bakes
@@ -256,7 +258,9 @@ pub def make_unit(
     # 3. Both libraries and executables reuse their complete, unchanged artifact sets.
     if ready.kind == "library":
         built = obtain_library_unit(ready, toolchain, output)?
-        return Ok(Made(code=built.code, launch=output, fact=built.library_fact))
+        return Ok(Made(
+            code=built.code, launch=output, fact=built.library_fact, rejection=built.rejection,
+        ))
     return obtain_executable(
         ready, toolchain, output, unit_key(ready, toolchain)?, development, for_execution=for_execution,
     )
@@ -275,7 +279,10 @@ pub def prepare_project_library(
     if let Some(key) = unit.project_library:
         library_path = library_output(unit, key, native_crate_name(key))
         program = unit.kind == "program"
-        built = compile_project_library(shared_library(unit, key)?, toolchain, library_path, program, provider_body_work)?
+        mut library = shared_library(unit, key)?
+        if program:
+            library.preparation = None
+        built = compile_project_library(library, toolchain, library_path, program, provider_body_work)?
         if built.code == 0:
             mut loaf = library_loaf(unit, key, library_path)
             if let Some(fact) = built.fact:
@@ -285,8 +292,17 @@ pub def prepare_project_library(
             described.project_library = None
             described.excluded_sources = []
         else:
+            _ = record_compiler_refusal(
+                unit.preparation, PreparationCause.DependencyLibrary,
+                project_library_refusal(built.code), built.rejection,
+            )
             return Ok((described, built.code))
     return Ok((described, 0))
+
+
+pub def project_library_refusal(code: i32) -> str:
+    """Report a project library that the requesting test requires."""
+    return f"the required project library compiler exited with {code}"
 
 
 def compile_project_library(

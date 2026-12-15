@@ -38,7 +38,7 @@ from codegen import compiled_arguments
 from c_interop import archive_arguments
 from darwin_executable import normalize_release_executable
 from bakery import bakery
-from compiler_refusals import PreparedWarnings, check_for_warnings, compile_or_replay, replay_checked_warnings
+from compiler_refusals import PreparedWarnings, check_for_warnings, compile_or_replay_status, replay_checked_warnings
 from compiler_rust_records import bind_request_rust_records, rust_record_digest, supports_rust_records
 from compiler_worker import compile_resident, served_resident
 from compiler_body_rows import PROJECT_SOURCE_MODULES_MARKER
@@ -225,11 +225,11 @@ pub def compile_prepared_unit_completion(
     invocation = ["--unit", path.0, compiled, output.0, toolchain.sysroot]
     # 3. Refusal replay preserves the owner's request-local console routing.
     trace_boundary("compiler_request")
-    code = compile_or_replay(
+    outcome = compile_or_replay_status(
         unit, toolchain, invocation, native, bakery()?, key, reason, checked_warnings, selected_rust,
     )?
-    if code != 0:
-        return Ok(PreparedUnitCompletion(code=code))
+    if outcome.code != 0:
+        return Ok(PreparedUnitCompletion(code=outcome.code, rejection=outcome.rejection))
     if executable:
         normalize_release_executable(output, unit.profile)?
     if get_or("INCAN_ENGINE_TRACE", "") != "":

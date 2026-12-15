@@ -45,7 +45,8 @@ pub(crate) fn publication_member_visits() -> usize {
     PUBLICATION_MEMBER_VISITS.with(std::cell::Cell::get)
 }
 
-/// Publish loss-checked plan output and a reusable ordinary-entry binding before native compilation.
+/// Publish loss-checked plan output before native compilation. A generated main carried by another function's product
+/// belongs to the interface but has no independent witness for a reusable ordinary-entry binding.
 pub fn publish_plan_records(
     plan: &Plan,
     products: &str,
@@ -93,12 +94,16 @@ pub fn publish_plan_records(
     if publish_interface_record(plan, report_path, Some(Path::new(products)))? && complete {
         match ordinary_entry(plan) {
             Ok(main) => {
-                let selected = members
-                    .get(main.as_str())
-                    .and_then(|member| *member)
-                    .map(PublicationMember::entry)
-                    .ok_or("plan-function(entry) has no unique witnessed main function")?;
-                publish_entry_record(plan, products, report_path, &main, selected)?;
+                if let Some(selected) = members.get(main.as_str()).and_then(|member| *member) {
+                    publish_entry_record(plan, products, report_path, &main, selected.entry())?;
+                } else {
+                    report_scalar_refusal(
+                        Some(report),
+                        INTERFACE_IDENTITY,
+                        &main,
+                        "plan-function(entry) requires an independent main witness",
+                    )?;
+                }
             }
             Err(refusal) => report_scalar_refusal(Some(report), INTERFACE_IDENTITY, "main", &refusal)?,
         }
