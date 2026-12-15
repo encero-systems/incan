@@ -1,8 +1,8 @@
 //! Graph body output and provenance fixture controls.
 
 use super::{
-    GraphBodyOutput, canonical_lowering_inputs, fallback_identity, library_executable_suffix, publish_rows,
-    ranked_executable_suffix,
+    GraphBodyOutput, PendingBodyFallback, canonical_lowering_inputs, fallback_identity, library_executable_suffix,
+    publish_rows, ranked_executable_suffix,
 };
 
 /// Explicit sidecar roots resolve aliases and refuse missing roots. Failed publication removes its incomplete staging.
@@ -83,6 +83,51 @@ fn fallback_identity_normalizes_empty_presence() {
     assert_eq!(fallback_identity(Some(String::new())), None);
     assert_eq!(fallback_identity(None), None);
     assert_eq!(fallback_identity(Some("owner".to_owned())), Some("owner".to_owned()));
+}
+
+/// Identity-less overloads share one published spelling while the checker report still counts each declaration.
+#[test]
+fn identity_less_overloads_publish_union_of_fallback_reads() -> Result<(), Box<dyn std::error::Error>> {
+    use internal_models_native::compiled_body_rows::{CompiledBodyOutput, decode_compiled_body_row};
+
+    let scratch = tempfile::tempdir()?;
+    let path = scratch.path().join(format!("library{}", library_executable_suffix()));
+    let mut output = GraphBodyOutput::prepare(Some(path.clone()), scratch.path().to_owned(), true)?;
+    for (name, reason) in [("second", "second overload"), ("first", "first overload")] {
+        output.fallbacks.push(PendingBodyFallback {
+            module: "src/lib.incn".into(),
+            name: "spawn".into(),
+            identity: None,
+            reason: reason.into(),
+            artifact_refusals: Vec::new(),
+            dependency_reads: vec![internal_models::CompiledBodyDependencyRead {
+                package: None,
+                module: "lib".into(),
+                name: name.into(),
+                identity: name.into(),
+                reference_subject: name.into(),
+            }],
+        });
+    }
+
+    output.publish(&incan_frontend::checker_records::GraphBodyRecords::default(), None)?;
+    let report = std::fs::read(super::checker_report_path(&path))?;
+    assert_eq!(internal_models::decode_checker_counts(&report)?.all_declarations, 2);
+    let bytes = std::fs::read(super::compiled_row_path(&path, 0))?;
+    let CompiledBodyOutput::Fallback(row) = decode_compiled_body_row(&bytes).map_err(|error| format!("{error:?}"))?
+    else {
+        return Err("the overloads did not publish their fallback".into());
+    };
+    assert_eq!(row.name, "spawn");
+    assert_eq!(row.reason, "second overload\nfirst overload");
+    let reads = row
+        .dependency_reads
+        .iter()
+        .map(|read| read.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(reads, ["first", "second"]);
+    assert!(!super::compiled_row_path(&path, 1).exists());
+    Ok(())
 }
 
 /// Check one module `source`, lower its Body IR and attach it to a graph-body collector, as a compile does.

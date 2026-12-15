@@ -685,12 +685,10 @@ impl GraphBodyOutput {
         // ---- Canonical order and companion reports ----
         self.values
             .sort_by(|left, right| (&left.module, &left.identity).cmp(&(&right.module, &right.identity)));
-        self.fallbacks.sort_by(|left, right| {
-            (&left.module, &left.name, &left.identity).cmp(&(&right.module, &right.name, &right.identity))
-        });
         self.namespaces.sort_by(|left, right| left.module.cmp(&right.module));
         let methods = self.settle_method_reads(selected)?;
         let report = self.checker_report()?;
+        canonical_fallback_rows(&mut self.fallbacks);
         let body_count = self.values.len();
         let body_ir_bytes: usize = self.values.iter().map(|value| value.body_ir.len()).sum();
         let import_order = self
@@ -991,6 +989,28 @@ fn canonical_dependency_reads(dependency_reads: &mut Vec<internal_models::Compil
             && left.name == right.name
             && left.identity == right.identity
             && left.reference_subject == right.reference_subject
+    });
+}
+
+/// Publish one fallback row per wire key. When overloads have no stable identity, their shared row must retain
+/// every declaration read. The separate checker report still counts each declaration and its own refusal.
+fn canonical_fallback_rows(fallbacks: &mut Vec<PendingBodyFallback>) {
+    fallbacks.sort_by(|left, right| {
+        (&left.module, &left.name, &left.identity).cmp(&(&right.module, &right.name, &right.identity))
+    });
+    fallbacks.dedup_by(|duplicate, retained| {
+        if (&duplicate.module, &duplicate.name, &duplicate.identity)
+            != (&retained.module, &retained.name, &retained.identity)
+        {
+            return false;
+        }
+        retained.dependency_reads.append(&mut duplicate.dependency_reads);
+        canonical_dependency_reads(&mut retained.dependency_reads);
+        if retained.reason != duplicate.reason {
+            retained.reason.push('\n');
+            retained.reason.push_str(&duplicate.reason);
+        }
+        true
     });
 }
 
