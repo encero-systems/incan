@@ -1,0 +1,27 @@
+"""Validate the identity and languages reported by a checked graph header."""
+
+from std.json import JsonValue
+from graph_cache import GraphUnit
+from graph_queries import text
+from json_fields import required_items, string_value
+
+
+pub def check_identity(unit: GraphUnit, header: JsonValue) -> Result[None, str]:
+    """Refuse a graph whose header names no Loaf, or another Loaf or version than the unit it was read for."""
+    package = header.get("package")
+    if unit.package != "" and package is None:
+        return Err(f"{unit.path.0}: graph has no Loaf identity")
+    if let Some(value) = package:
+        if unit.package != "" and text(value, "name") != unit.package:
+            return Err(f"{unit.path.0}: graph names a different Loaf")
+        if unit.version != "" and text(value, "version") != unit.version:
+            return Err(f"{unit.path.0}: graph has a different Loaf version")
+    return Ok(None)
+
+
+pub def header_languages(header: JsonValue) -> Result[list[str], str]:
+    """The languages a graph header says its facts are in."""
+    mut names: list[str] = []
+    for language in required_items(header, "languages")?:
+        names.append(string_value(language)?)
+    return Ok(names)

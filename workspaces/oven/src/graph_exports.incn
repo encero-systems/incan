@@ -7,18 +7,24 @@ query.
 
 from std.fs import Path
 from std.primitives.locking import LockGuard
-from bakery import bakery, claim, find, payload_current, seal, staging
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import commit
+from bakery import bakery, claim, fact_member, find, payload_current, prepare_seal, seal, staging
 from bakery_records import Fact
-from files import make_directory
+from files import make_directory, write
 from graph_bindings import BOUND, graph_directory
+from graph_store import ROWS_ENTRY, artifact_digest, publish_rows, retained_rows
 from observation import observe
 from publication import publish
 from unit_publication import record_verified_payload
 from store_path_conversion import payload_path
+from toolchain import Toolchain
 from unit_freshness import fingerprint
 
 # The name of a unit's graph inside its export.
 const ENTRY: str = "unit.incngraph"
+const ROWS_REQUIRED: str = "unit.incnrows-required"
+const ROWS_STAMP: str = "unit.incnrows.sha256"
 
 
 pub def exported(identity: str) -> Result[Option[Path], str]:
@@ -26,10 +32,20 @@ pub def exported(identity: str) -> Result[Option[Path], str]:
     store = bakery()?
     directory = graph_directory(store).joinpath(identity)
     if directory.joinpath(BOUND).is_file():
-        return Ok(Some(directory.joinpath(ENTRY)))
+        return export_entry(directory)
     match find(store, identity)?:
         None => return Ok(None)
-        Some(fact) => return Ok(Some(bound(store, fact)?.joinpath(ENTRY)))
+        Some(fact) => return export_entry(bound(store, fact)?)
+
+
+def export_entry(directory: Path) -> Result[Option[Path], str]:
+    """An export binding contains the committed row location or a portable artifact supplied by its producer."""
+    if directory.joinpath(ROWS_REQUIRED).is_file() or directory.joinpath(ROWS_STAMP).is_file():
+        rows = directory.joinpath(ROWS_ENTRY)
+        if rows.is_file() and retained_rows(rows)? is not None:
+            return Ok(Some(rows))
+        return Ok(None)
+    return Ok(Some(directory.joinpath(ENTRY)))
 
 
 pub def claim_export(identity: str) -> Result[LockGuard, str]:
@@ -54,12 +70,61 @@ pub def pending_export(identity: str, provenance: Path, claimed: str = "") -> Re
 
 pub def publish_export(identity: str, pending: Path, name: str = "") -> Result[Path, str]:
     """Admit a complete checked graph and its interface, and return the graph where the bakery binds it."""
+    return Ok(seal_export(identity, pending.parent(), name)?.joinpath(ENTRY))
+
+
+def seal_export(identity: str, pending: Path, name: str) -> Result[Path, str]:
+    """Seal the portable members before exposing their binding directory."""
     store = bakery()?
-    mut binding = name.clone()
-    if binding == "":
-        binding = f"graph\t{identity}"
-    fact = seal(store, identity, pending.parent(), "graph", binding, [], "checked graph export")?
-    return Ok(bound(store, fact)?.joinpath(ENTRY))
+    fact = seal(store, identity, pending, "graph", export_name(identity, name), [], "checked graph export")?
+    return bound(store, fact)
+
+
+def export_name(identity: str, name: str) -> str:
+    """Use the caller's binding or the export's content-derived name."""
+    if name == "":
+        return f"graph\t{identity}"
+    return name
+
+
+pub def publish_checked_rows(
+    identity: str, pending: Path, owner: str, toolchain: Toolchain, name: str = "",
+) -> Result[Path, str]:
+    """Prepare the compiler's exact export once, then bind the committed rows to that immutable payload."""
+    store = bakery()?
+    directory = pending.parent()
+    write(directory.joinpath(ROWS_REQUIRED), "")?
+    prepared = prepare_seal(
+        store, identity, directory, "graph", export_name(identity, name), [], "checked graph export",
+    )?
+    artifact = match fact_member(prepared.fact, ENTRY):
+        Some(member) => member
+        None => return Err("a prepared checked graph has no portable artifact")
+    location = publish_rows(payload_path(store, artifact.digest), owner, artifact.digest, toolchain)?
+    _ = store_result(commit(prepared.transaction))?
+    entry = bound(store, prepared.fact)?.joinpath(ROWS_ENTRY)
+    publish(entry, location)?
+    return Ok(entry)
+
+
+pub def portable_artifact(entry: Path) -> Result[Path, str]:
+    """Select the exact compiler artifact identified by the committed rows when an export needs portable bytes."""
+    if entry.name() != ROWS_ENTRY:
+        return Ok(entry)
+    store = bakery()?
+    fact = match find(store, entry.parent().name())?:
+        Some(found) => found
+        None => return Err(f"{entry.0}: the graph export is missing")
+    artifact = match fact_member(fact, ENTRY):
+        Some(member) => member
+        None => return Err(f"{entry.0}: the graph export has no portable artifact")
+    if artifact.digest != artifact_digest(entry)? or not payload_current(store, artifact):
+        return Err(f"{entry.0}: the portable graph differs from its committed rows")
+    expected = payload_path(store, artifact.digest)
+    graph = entry.parent().joinpath(ENTRY)
+    if io_result(graph.resolve())? != io_result(expected.resolve())?:
+        return Err(f"{graph.0}: the graph binding selects a different payload")
+    return Ok(graph)
 
 
 def bound(store: Path, fact: Fact) -> Result[Path, str]:
