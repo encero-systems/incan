@@ -98,6 +98,8 @@ from loaf.store.segment_data import SegmentData
 from loaf.store.stage import stage_view
 from loaf.store.value_ranges import StagedValueRange
 from loaf.store.releases import advance_releases, check_selection, finish_publication
+pub from loaf.store.reader_leases import ReaderLease
+from loaf.store.reader_leases import acquire_reader
 from loaf.store.releases import prepare_publication, recover_releases
 
 const FORMAT: str = "incan.segment-store/4"
@@ -175,7 +177,7 @@ pub model Snapshot:
     pub index: str
     pub views: Rc[list[ViewRoot]]
     pub histories: Rc[dict[str, ViewHistory]] = Rc.new({})
-    pub pin: Option[Rc[LockGuard]] = None
+    pub pin: Option[ReaderLease] = None
 
 
 pub model Transaction:
@@ -341,7 +343,8 @@ def registered_snapshot(root: Path, view: str, manifest: Option[Snapshot]) -> Re
             mut selected = admit_manifest(root, generation, fields[1], view, manifest)?
             if selected.index != "":
                 # The lease names the root just decoded from this manifest under the same gate; it needs no second read.
-                selected.pin = Some(Rc.new(register_lease(selected)?))
+                check_retained(selected)?
+                selected.pin = Some(register_lease(selected)?)
             return Ok(selected)
 
 
@@ -361,11 +364,11 @@ pub def view_snapshot(selected: Snapshot, name: str) -> Result[Snapshot, StoreEr
     if selected.view == name:
         mut held = selected.clone()
         if held.generation > 0 and held.index != "" and held.pin is None:
-            held.pin = Some(Rc.new(lease(held)?))
+            held.pin = Some(lease(held)?)
         return Ok(held)
     mut result = manifest_view(selected, name)
     if result.generation > 0 and result.index != "":
-        result.pin = Some(Rc.new(lease(result)?))
+        result.pin = Some(lease(result)?)
     return Ok(result)
 
 
@@ -812,7 +815,7 @@ pub model Publication:
     """One atomic generation and its optional already-held execution pin."""
 
     pub snapshot: Snapshot
-    pub pin: Option[Rc[LockGuard]] = None
+    pub pin: Option[ReaderLease] = None
 
 
 pub class PublicationOrder:
@@ -1158,17 +1161,18 @@ def pinned_publication(view: Snapshot, name: str, publishing: bool = false) -> R
     mut selected = view.clone()
     if name == "":
         if selected.pin is None:
-            selected.pin = Some(Rc.new(lease(selected, publishing=publishing)?))
+            selected.pin = Some(lease(selected, publishing=publishing)?)
         return Ok(Publication(snapshot=selected))
     if view.view != name:
         return Err(failure(StoreFailure.Format, name, "execution pin must name the returned view"))
     if selected.pin is None:
-        selected.pin = Some(Rc.new(lease(selected, publishing=publishing)?))
+        selected.pin = Some(lease(selected, publishing=publishing)?)
     publication_boundary("pin-acquired")
-    return Ok(Publication(snapshot=selected, pin=selected.pin))
+    pin = selected.pin.clone()
+    return Ok(Publication(snapshot=selected, pin=pin))
 
 
-pub def lease(view: Snapshot, publishing: bool = false) -> Result[LockGuard, StoreError]:
+pub def lease(view: Snapshot, publishing: bool = false) -> Result[ReaderLease, StoreError]:
     """
     Register a lease on `view`'s generation and view for as long as the returned lock is held.
 
@@ -1185,24 +1189,24 @@ pub def lease(view: Snapshot, publishing: bool = false) -> Result[LockGuard, Sto
     return lease_registered(view)
 
 
-def lease_registered(view: Snapshot) -> Result[LockGuard, StoreError]:
-    """Register a validated immutable root while its caller holds the lifecycle gate; expired roots cannot reopen."""
-    held = register_lease(view)?
+def lease_registered(view: Snapshot) -> Result[ReaderLease, StoreError]:
+    """Check retention before opening a manifest that collection may already have removed."""
+    check_retained(view)?
     if view.generation > 0:
         checked = read_manifest(view.root, view.generation, view.digest, view.view)?
         if checked.index != view.index:
             return Err(
                 failure(StoreFailure.Integrity, lease_path(view).value, "lease disagrees with its immutable manifest"),
             )
-    return Ok(held)
+    return register_lease(view)
 
 
-def register_lease(view: Snapshot) -> Result[LockGuard, StoreError]:
-    """Hold the lease of a root the caller decoded from its manifest under the lifecycle gate; expired roots refuse."""
-    check_retained(view)?
+def register_lease(view: Snapshot) -> Result[ReaderLease, StoreError]:
+    """Hold the lease of a checked root while the caller still owns the lifecycle gate."""
     path = lease_path(view)
     ensure_directory(path.parent())?
-    return path.store_lock_shared().map_err((error) => io_failure(path, error))
+    gate = view.root.joinpath("locks/lifecycle")
+    return acquire_reader(path, gate).map_err((error) => io_failure(path, error))
 
 
 def lease_path(view: Snapshot) -> Path:
