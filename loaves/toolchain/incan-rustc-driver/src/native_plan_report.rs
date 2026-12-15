@@ -53,11 +53,14 @@ pub(crate) fn library_metadata(
     root: &std::path::Path,
     target: &str,
     args: &mut [String],
-) -> Result<(), String> {
+    positions: &std::sync::Arc<crate::spans::NativeDocumentation>,
+) -> Result<Option<usize>, String> {
     let Some(metadata) = args.iter().position(|arg| arg.starts_with("-Cmetadata=incan-unit-")) else {
-        return Ok(());
+        return Ok(None);
     };
-    let (_, plan_digest) = incan_mir_plan_native::with_logical_span_paths(root, || whole_plan_digest(plan))?;
+    let (_, plan_digest) = incan_mir_plan_native::with_logical_span_paths(root, || {
+        incan_mir_plan_native::with_native_positions(positions, || whole_plan_digest(plan))
+    })?;
     let options = args.iter().enumerate().filter_map(|(index, arg)| {
         if index == metadata || arg == "--remap-path-prefix" {
             None
@@ -83,7 +86,7 @@ pub(crate) fn library_metadata(
         digest.update(input);
     }
     args[metadata] = format!("-Cmetadata=incan-library-plan-{}", hex::encode(digest.finalize()));
-    Ok(())
+    Ok(Some(metadata))
 }
 
 /// Count and fingerprint the bytes an existing serialization feeds to its writer.
@@ -148,7 +151,7 @@ mod digest_tests {
                 "--remap-path-prefix".to_owned(),
                 mapping.to_owned(),
             ];
-            library_metadata(&plan, Path::new(root), target, &mut args)?;
+            library_metadata(&plan, Path::new(root), target, &mut args, &Default::default())?;
             metadata.push(args.remove(0));
         }
         assert_ne!(metadata[0], "-Cmetadata=incan-unit-input");

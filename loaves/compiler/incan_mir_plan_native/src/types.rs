@@ -1,6 +1,12 @@
 //! Plan value types and source spans: scalars, sized numerics, list leaves, tuple elements and their projections.
 
-use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use incan_semantics_core::native_positions::{NativePositionMap, SourceCoordinate};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::record_types::CanonicalSymbolId;
 use crate::span_file::SpanFile;
@@ -55,11 +61,53 @@ pub enum TupleElement {
 
 /// One-based location retaining a shared file handle, so copying a span never copies its path text. The handle
 /// serializes as its path, and decoding a plan restores one shared handle per file.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 pub struct SourceSpan {
     pub file: SpanFile,
     pub line: i64,
     pub column: i64,
+}
+
+thread_local! {
+    static NATIVE_POSITIONS: RefCell<Option<Arc<BTreeMap<String, NativePositionMap>>>> = const { RefCell::new(None) };
+}
+
+/// Serialize the native position projection for a producer digest. Ordinary transported plan records keep their
+/// authored positions so the adapter or an inspecting tool can choose its own coordinate presentation.
+pub fn with_native_positions<T>(positions: &Arc<BTreeMap<String, NativePositionMap>>, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<BTreeMap<String, NativePositionMap>>>);
+
+    impl Drop for Restore {
+        /// Restore the caller's encoding, including on an error path.
+        fn drop(&mut self) {
+            NATIVE_POSITIONS.with(|active| active.replace(self.0.take()));
+        }
+    }
+
+    let _restore = Restore(NATIVE_POSITIONS.with(|active| active.replace(Some(Arc::clone(positions)))));
+    work()
+}
+
+impl Serialize for SourceSpan {
+    /// Preserve the transport shape while choosing the coordinates appropriate to this output.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let authored = SourceCoordinate {
+            line: self.line,
+            column: self.column,
+        };
+        let point = NATIVE_POSITIONS.with(|active| {
+            active
+                .borrow()
+                .as_ref()
+                .and_then(|positions| positions.get(self.file.as_str()))
+                .map_or(authored, |positions| positions.native(authored))
+        });
+        let mut span = serializer.serialize_struct("SourceSpan", 3)?;
+        span.serialize_field("file", &self.file)?;
+        span.serialize_field("line", &point.line)?;
+        span.serialize_field("column", &point.column)?;
+        span.end()
+    }
 }
 
 /// Scalar, flat tuple, Copy function pointer, and exact retained nominal/carrier leaves; hash keys still require

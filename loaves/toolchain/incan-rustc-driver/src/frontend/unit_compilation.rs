@@ -531,6 +531,7 @@ impl CheckedUnit<'_> {
                 &self.project_root,
                 &self.identity.target,
                 &mut rustc_args,
+                &native_documentation,
             )?;
         }
         rustc_args.extend(

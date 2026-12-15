@@ -158,15 +158,18 @@ pub(super) fn checked_attempt(
     let native_documentation = if library && request.rust.local_headers.is_none() {
         modules
             .iter()
-            .filter_map(|module| {
+            .map(|module| {
                 let docs = incan_frontend::api_metadata::native_documentation_spans(&module.ast);
-                (!docs.is_empty()).then(|| {
-                    let mut spans: Vec<_> = docs.into_iter().map(|span| span.start..span.end).collect();
-                    spans.sort_unstable_by_key(|span| (span.start, span.end));
-                    (module.file_path.to_string_lossy().into_owned(), spans)
-                })
+                let mut ranges: Vec<_> = docs.into_iter().map(|span| span.start..span.end).collect();
+                ranges.sort_unstable_by_key(|range| (range.start, range.end));
+                let positions = incan_semantics_core::native_positions::NativePositionMap::from_documentation(
+                    &module.source,
+                    ranges,
+                )
+                .map_err(|error| format!("{}: {error}", module.file_path.display()))?;
+                Ok::<_, String>((module.file_path.to_string_lossy().into_owned(), positions))
             })
-            .collect()
+            .collect::<Result<_, _>>()?
     } else {
         BTreeMap::new()
     };
