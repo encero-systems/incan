@@ -130,12 +130,13 @@ pub def remap_arguments(
     project: str,
     dependencies: list[Tuple[str, str]] = [],
     sysroot: str = "",
+    source_prefix: str = SOURCE_PREFIX,
 ) -> Result[list[str], str]:
     """Keep compiler source filenames independent of the checkout and selected toolchain locations."""
     working = working_directory()?
     mut mappings: list[Tuple[str, str]] = [
         (working, str(WORKSPACE_PREFIX)),
-        (project, str(SOURCE_PREFIX)),
+        (project, source_prefix),
     ]
     for name, root in dependencies:
         mappings.append((root, f"{SOURCE_PREFIX}/loaves/{name}"))
@@ -179,13 +180,14 @@ pub def compiled_arguments(
     executable: bool = false,
     dependencies: list[Tuple[str, str]] = [],
     sysroot: str = "",
+    source_prefix: str = SOURCE_PREFIX,
 ) -> Result[list[str], str]:
     """
     Use one effective unit profile and symbol identity for Oven and direct native source producers. A cross build
     compiles for its target, and links an executable against the target's platform files.
     """
     mut arguments = driver_arguments(profile, executable) + ["--rustc-arg", "-C" + unit_metadata(identity)]
-    for argument in remap_arguments(project, dependencies, sysroot)?:
+    for argument in remap_arguments(project, dependencies, sysroot, source_prefix)?:
         arguments.extend(["--rustc-arg", argument])
     target = cross_target()
     if target != "":

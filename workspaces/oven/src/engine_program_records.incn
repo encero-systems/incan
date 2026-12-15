@@ -2,14 +2,14 @@
 
 from rust::std::str import from_utf8
 from std.primitives.crumb.descriptions import Description
-from std.primitives.crumb.values import Value
+from std.primitives.crumb.values import Value, ValueField
 from rust::std::rc import Rc
 from bakery_registration import Registration
 from std.primitives.locking import LockGuard
 from pub::incan_platform.store import FrameRead, Snapshot, Transaction, get
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.records import RecordKey
-from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text
 from bakery_records import Fact
 from compiler_graph_records import InputReaders
 from compiler_refusals import PreparedWarnings
@@ -21,6 +21,7 @@ from stale_retention import StaleRetention
 from files import parse_json
 from pub::incan_platform.error_text import store_result
 
+const POSITION_DESCRIPTOR_ROW: bytes = b"natun5\x00"
 const DESCRIPTOR_ROW: bytes = b"natun4\x00"
 const ROOT_WARNINGS_ROW: bytes = b"natun3\x00"
 const OLD_DESCRIPTOR_ROW: bytes = b"natuni\x00"
@@ -35,6 +36,7 @@ const DESCRIPTOR_PAYLOAD_FIELD: int = 3
 const DESCRIPTOR_WARNINGS_FIELD: int = 4
 const DESCRIPTOR_PREPARATION_FIELD: int = 4
 const DESCRIPTOR_COMPLETE_WARNINGS_FIELD: int = 5
+const DESCRIPTOR_POSITION_SOURCES_FIELD: int = 6
 # Where each field of a decoded native selection sits.
 const SELECTION_HANDLE_FIELD: int = 0
 const SELECTION_KEY_FIELD: int = 1
@@ -51,6 +53,9 @@ pub model NativeUnit:
     pub warnings: str = ""
     # Diagnostics emitted by dependency preparation for this exact request view.
     pub preparation: bytes = b""
+    # Exact library publications selected by the current request, including a publication with fresh source positions
+    # when the executable's native bytes were replayed.
+    pub position_sources: list[str] = []
 
     pub def encoded(self, key: str) -> Result[bytes, str]:
         """Bind the descriptor to the exact program handle or standalone selector used to retrieve it."""
@@ -61,9 +66,12 @@ pub model NativeUnit:
             required_value(b"paylod", Value.Text(self.payload)),
             required_value(b"warn__", Value.Text(self.warnings)),
         ]
-        if len(self.preparation) == 0:
+        if len(self.preparation) == 0 and len(self.position_sources) == 0:
             return encode_graph_row(ROOT_WARNINGS_ROW, descriptor_description(false), fields)
         fields.append(required_value(b"prepar", Value.Binary(self.preparation)))
+        if len(self.position_sources) > 0:
+            fields.append(required_value(b"zzpos_", Value.List([Value.Text(source) for source in self.position_sources])))
+            return encode_graph_row(POSITION_DESCRIPTOR_ROW, descriptor_description(true, true), fields)
         return encode_graph_row(DESCRIPTOR_ROW, descriptor_description(true), fields)
 
 
@@ -84,7 +92,7 @@ pub model RestoredProgramSelection:
         )
 
 
-def descriptor_description(prepared: bool) -> Description:
+def descriptor_description(prepared: bool, positions: bool = false) -> Description:
     """The selected native unit and its root warnings, with a preparation stream when one was delivered."""
     mut fields = [
         ModelField(identity=b"binary", name="binary", storage="string"),
@@ -95,6 +103,9 @@ def descriptor_description(prepared: bool) -> Description:
     ]
     if prepared:
         fields.append(ModelField(identity=b"prepar", name="preparation", storage="binary"))
+        if positions:
+            fields.append(ModelField(identity=b"zzpos_", name="position_sources", storage="list<string>"))
+            return model_description(POSITION_DESCRIPTOR_ROW, "incan.engine.native-unit/5", fields)
         return model_description(DESCRIPTOR_ROW, "incan.engine.native-unit/4", fields)
     return model_description(ROOT_WARNINGS_ROW, "incan.engine.native-unit/3", fields)
 
@@ -112,19 +123,11 @@ def old_descriptor_description() -> Description:
 pub def decode_program(key: str, data: bytes) -> Result[NativeUnit, str]:
     """Open a keyed descriptor or validate the predecessor's native-unit JSON schema."""
     if data[:4] == b"CRMB":
+        if let Ok(fields) = decode_graph_row(data, POSITION_DESCRIPTOR_ROW, descriptor_description(true, true), 7):
+            positions = [text(value)? for value in items(fields[DESCRIPTOR_POSITION_SOURCES_FIELD].value)?]
+            return positioned_descriptor(key, fields, positions)
         if let Ok(fields) = decode_graph_row(data, DESCRIPTOR_ROW, descriptor_description(true), 6):
-            if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
-                return Err("native descriptor was stored under a different key")
-            match fields[DESCRIPTOR_PREPARATION_FIELD].value:
-                Value.Binary(preparation) =>
-                    return Ok(NativeUnit(
-                        binary=text(fields[DESCRIPTOR_BINARY_FIELD].value)?,
-                        identity=text(fields[DESCRIPTOR_IDENTITY_FIELD].value)?,
-                        payload=text(fields[DESCRIPTOR_PAYLOAD_FIELD].value)?,
-                        warnings=text(fields[DESCRIPTOR_COMPLETE_WARNINGS_FIELD].value)?,
-                        preparation=preparation,
-                    ))
-                _ => return Err("native descriptor preparation diagnostics are not bytes")
+            return positioned_descriptor(key, fields, [])
         if let Ok(fields) = decode_graph_row(data, ROOT_WARNINGS_ROW, descriptor_description(false), 5):
             if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
                 return Err("native descriptor was stored under a different key")
@@ -146,6 +149,23 @@ pub def decode_program(key: str, data: bytes) -> Result[NativeUnit, str]:
     if required_text(value, "schema")? != "incan.engine.native-unit/1":
         return Err("unsupported native unit descriptor")
     return Ok(NativeUnit(identity=required_text(value, "unit")?, payload=required_text(value, "payload")?, binary=required_text(value, "binary")?))
+
+
+def positioned_descriptor(key: str, fields: list[ValueField], positions: list[str]) -> Result[NativeUnit, str]:
+    """Decode a native selection with a preparation stream and optional current position sources."""
+    if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
+        return Err("native descriptor was stored under a different key")
+    match fields[DESCRIPTOR_PREPARATION_FIELD].value:
+        Value.Binary(preparation) =>
+            return Ok(NativeUnit(
+                binary=text(fields[DESCRIPTOR_BINARY_FIELD].value)?,
+                identity=text(fields[DESCRIPTOR_IDENTITY_FIELD].value)?,
+                payload=text(fields[DESCRIPTOR_PAYLOAD_FIELD].value)?,
+                warnings=text(fields[DESCRIPTOR_COMPLETE_WARNINGS_FIELD].value)?,
+                preparation=preparation,
+                position_sources=positions,
+            ))
+        _ => return Err("native descriptor preparation diagnostics are not bytes")
 
 
 def selection_description() -> Description:
