@@ -1,5 +1,7 @@
 //! One unit through the native pipeline: check its source, lower its plan, and compile or hand off rustc.
 
+use std::collections::BTreeMap;
+
 use super::{
     Arc, BTreeSet, CanonicalSymbolId, CheckedProgram, Dependencies, LibraryManifest, LoafNativeClosure, NativeAnchors,
     NativeUnionDeclaration, Path, PathBuf, PlanAdmissions, PreparedSurface, RefusalReceipt, RuntimePlanRecords,
@@ -352,11 +354,12 @@ impl CheckedUnit<'_> {
             .zip(program.manifest.as_ref())
             .map(|(surface, manifest)| {
                 let sources = publication_sources(program, &self.project_root);
-                let native_export = |identity: &CanonicalSymbolId| {
-                    plan.exports
-                        .iter()
-                        .any(|export| export.declaration.as_ref() == Some(identity))
-                };
+                let native_exports: BTreeMap<_, _> = plan
+                    .exports
+                    .iter()
+                    .filter_map(|export| Some((export.declaration.as_ref()?, export.name.as_str())))
+                    .collect();
+                let native_export = |identity: &CanonicalSymbolId| native_exports.get(identity).copied();
                 let surface = surface
                     .encode(manifest, true, native_export, &sources, &program.modules[program.own..])
                     .map_err(|error| error.to_string())?;

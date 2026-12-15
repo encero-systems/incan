@@ -51,8 +51,8 @@ use incan_semantics_core::authority::CapabilityGrantDeclaration;
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::body_ir::NativeUnionDeclaration;
 use incan_semantics_core::executable_representation::{
-    EXECUTABLE_REPRESENTATION_VERSION, PreparedSurface, PublicationSource, SurfaceFragments, SurfaceReader,
-    prepare_surface_fragments,
+    EXECUTABLE_REPRESENTATION_VERSION, ExecutableDeclaration, PreparedSurface, PublicationSource, SurfaceFragments,
+    SurfaceReader, prepare_surface_fragments,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 
@@ -572,7 +572,7 @@ pub fn prepare_executable_surface(
     native_storage: bool,
 ) -> CliResult<PreparedSurface> {
     let surface = prepare_executable_fragments(manifest, bodies, native_storage)?;
-    surface.encode(manifest, native_storage, |_| false, &BTreeMap::new(), bodies)
+    surface.encode(manifest, native_storage, |_| None, &BTreeMap::new(), bodies)
 }
 
 /// Checked Loaf fragments and the exact public identities used to select them.
@@ -583,20 +583,27 @@ pub struct LoafSurfaceFragments {
 }
 
 impl LoafSurfaceFragments {
-    /// Encode checked fragments and bind a generic newtype to its native item only when the plan exports it.
-    pub fn encode(
+    /// Encode each checked fragment with the compiled callable or newtype item its native plan exports.
+    pub fn encode<'native>(
         self,
         manifest: &LibraryManifest,
         native_storage: bool,
-        native_export: impl Fn(&CanonicalSymbolId) -> bool,
+        native_export: impl Fn(&CanonicalSymbolId) -> Option<&'native str>,
         sources: &BTreeMap<&str, PublicationSource<'_>>,
         bodies: &[BodyIrModule],
     ) -> CliResult<PreparedSurface> {
-        let linked_layout = |fragment: &mut incan_semantics_core::executable_representation::ExecutableDeclaration| {
+        let linked_layout = |fragment: &mut ExecutableDeclaration| {
+            if let ExecutableDeclaration::CompiledCallableFrame {
+                frame, native_symbol, ..
+            } = fragment
+            {
+                *native_symbol = frame.canonical.as_ref().and_then(&native_export).map(str::to_owned);
+                return None;
+            }
             if let Some(model) = fragment.nominal_mut()
                 && model.canonical.kind == SemanticSourceTargetKind::Newtype
                 && !model.type_parameters.is_empty()
-                && native_export(&model.canonical)
+                && native_export(&model.canonical).is_some()
                 && let Some(path) = incan_semantics_core::body_ir::loaf_item_path(&model.canonical)
             {
                 model.native_item = path;
