@@ -93,6 +93,43 @@ pub struct NewtypePrimitiveConstraint {
     pub key: TypeConstraintKey,
     pub value: i64,
     pub repr: String,
+    /// Whether a known value is checked at its conversion site.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub check_known_values: bool,
+}
+
+impl NewtypePrimitiveConstraint {
+    /// Round the integer limit once in the same float carrier used by the generated predicate.
+    pub(crate) fn float_limit(&self) -> f64 {
+        let magnitude = crate::numeric_conversions::nearest_f64(u128::from(self.value.unsigned_abs()));
+        if self.value.is_negative() {
+            -magnitude
+        } else {
+            magnitude
+        }
+    }
+
+    /// Test the comparison result against this bound. A value unordered with its limit fails the bound.
+    pub(crate) fn accepts_ordering(&self, order: Option<std::cmp::Ordering>) -> bool {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        matches!(
+            (self.key, order),
+            (TypeConstraintKey::Gt | TypeConstraintKey::Ge, Some(Greater))
+                | (TypeConstraintKey::Lt | TypeConstraintKey::Le, Some(Less))
+                | (TypeConstraintKey::Ge | TypeConstraintKey::Le, Some(Equal))
+        )
+    }
+
+    /// Describe the bound using the terminology shared by diagnostics and the conversion hint.
+    pub(crate) fn requirement(&self) -> String {
+        let comparison = match self.key {
+            TypeConstraintKey::Gt => "greater than",
+            TypeConstraintKey::Ge => "greater than or equal to",
+            TypeConstraintKey::Lt => "less than",
+            TypeConstraintKey::Le => "less than or equal to",
+        };
+        format!("{comparison} {}", self.repr)
+    }
 }
 
 /// Enum information

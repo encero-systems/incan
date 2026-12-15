@@ -354,18 +354,25 @@ fn shape_newtype_constraint_export() -> Description {
     )
 }
 
-/// The `checked_namespace.NewtypeConstraintKeyExport` enum description: the greater-or-equal, greater, less-or-equal
-/// and less bound keys.
-fn shape_newtype_constraint_key_export() -> Description {
+/// Select the enum alternatives used in a namespace. Runtime-only constraints keep their existing dictionary.
+fn shape_newtype_constraint_key_export(check_known_scalars: bool) -> Description {
+    let mut keys = vec![
+        variant_schema(b"\x95\x4e\xdb\xbc\x5f\x5c", "Ge", &[]),
+        variant_schema(b"\x12\xb5\xd5\x58\xbc\xfd", "Gt", &[]),
+        variant_schema(b"\xa2\xfb\xc7\x54\xb9\xee", "Le", &[]),
+        variant_schema(b"\xc2\x8e\x01\xd0\x9a\xdf", "Lt", &[]),
+    ];
+    if check_known_scalars {
+        keys.extend(
+            CHECKED_SCALAR_KEYS
+                .iter()
+                .map(|(selector, name)| variant_schema(selector, name, &[])),
+        );
+    }
     enum_schema(
         b"\x90\x0c\x47\x12\x55\x3d\x00",
         "checked_namespace.NewtypeConstraintKeyExport",
-        vec![
-            variant_schema(b"\x95\x4e\xdb\xbc\x5f\x5c", "Ge", &[]),
-            variant_schema(b"\x12\xb5\xd5\x58\xbc\xfd", "Gt", &[]),
-            variant_schema(b"\xa2\xfb\xc7\x54\xb9\xee", "Le", &[]),
-            variant_schema(b"\xc2\x8e\x01\xd0\x9a\xdf", "Lt", &[]),
-        ],
+        keys,
     )
 }
 

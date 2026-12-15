@@ -30,7 +30,7 @@ use crate::list_methods::{
 };
 use crate::list_values::{list_borrow, sequence_read_storage, value_operand};
 use crate::lists::{list_element, list_shape, require_list_shape};
-use crate::newtype_hooks::lower_newtype_hook_result;
+use crate::newtype_hooks::{lower_newtype_constraint_validation, lower_newtype_hook_result};
 use crate::newtype_sums::{lower_newtype_sum_add, lower_newtype_sum_extract};
 use crate::numerics::{float_conversion, integer_conversion};
 use crate::numerics::{has_sized_numeric, numeric_carrier, numeric_name};
@@ -506,21 +506,7 @@ pub fn lower_runtime_helper(
             Ok(())
         }
         HelperOp::NewtypeConstraintValidate => {
-            if arguments.len() != 3 {
-                return Err("invalid Body IR NewtypeConstraintValidate arity".into());
-            }
-            let output = call_destination(builder, destination, PlanType::Unit, span)?;
-            let operands = fixed_arguments(builder, arguments, span)?;
-            external_call(
-                builder,
-                "incan_native_runtime::validate_newtype_constraint",
-                vec![PlanType::Bool, PlanType::String, PlanType::String],
-                PlanType::Unit,
-                operands,
-                output,
-                span,
-            );
-            Ok(())
+            lower_newtype_constraint_validation(builder, arguments, destination, span)
         }
         HelperOp::NewtypeHookExtract => lower_newtype_hook_result(builder, arguments, destination, false, span),
         HelperOp::NewtypeFieldHookExtract => lower_newtype_hook_result(builder, arguments, destination, true, span),
