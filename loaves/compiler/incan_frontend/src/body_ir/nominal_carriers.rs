@@ -5,6 +5,7 @@
 
 use crate::body_ir::ContextModules;
 use constructor_arguments::ConstructorCarriers;
+use incan_semantics_core::body_ir::NominalLookup;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -34,7 +35,7 @@ pub(super) fn retain_checked_type(ty: &mut IncanType, checked: &crate::symbols::
     let checked = semantic_type_from_resolved(checked);
     let mut leaves = Vec::new();
     super::named_leaf_paths(&checked, &mut Vec::new(), &mut leaves);
-    let identities = leaves
+    let identities: Identities = leaves
         .into_iter()
         .filter_map(|(_, leaf)| {
             let super::RetainedTypeLeaf::Named(name) = leaf else {
@@ -52,7 +53,7 @@ pub(super) fn retain_checked_type(ty: &mut IncanType, checked: &crate::symbols::
 }
 
 /// Project a selected declaration's own checked field binding, without consulting a consumer's spelling table.
-pub(super) fn retain_declared_type(ty: &mut IncanType, identities: &Identities) {
+pub(super) fn retain_declared_type(ty: &mut IncanType, identities: &dyn NominalLookup) {
     qualify_type(ty, None, identities);
 }
 
@@ -65,7 +66,6 @@ pub(super) fn retain(
 ) {
     retain_return_owners(module, context, selected);
     let constructors = constructor_arguments::collect(module, context);
-    let module_identities = super::parameter_types::retained_type_identities(facts);
     for declaration in &mut module.nominal_declarations {
         retain_declaration_carrier(declaration);
         for ty in &mut declaration.field_types {
@@ -93,12 +93,22 @@ pub(super) fn retain(
             }
         }
     }
-    for implementation in &mut module.trait_implementations {
-        for argument in &mut implementation.slot_arguments {
-            qualify_type(argument, None, &module_identities);
-        }
-        for binding in &mut implementation.type_arguments {
-            qualify_type(&mut binding.argument, None, &module_identities);
+    let mut trait_arguments = module
+        .trait_implementations
+        .iter_mut()
+        .flat_map(|implementation| {
+            implementation.slot_arguments.iter_mut().chain(
+                implementation
+                    .type_arguments
+                    .iter_mut()
+                    .map(|binding| &mut binding.argument),
+            )
+        })
+        .peekable();
+    if trait_arguments.peek().is_some() {
+        let module_identities = super::parameter_types::shared_retained_type_identities(facts);
+        for argument in trait_arguments {
+            qualify_type(argument, None, module_identities);
         }
     }
     for body in &mut module.bodies {
@@ -120,7 +130,7 @@ pub(super) fn retain(
 
 /// Use the original checked leaf where projection erased its qualified name; otherwise keep the retained type.
 /// Generic owners use the same retained identity as plain nominal leaves; their arguments retain separate owners.
-fn qualify_type(ty: &mut IncanType, checked: Option<&IncanType>, identities: &Identities) {
+fn qualify_type(ty: &mut IncanType, checked: Option<&IncanType>, identities: &dyn NominalLookup) {
     qualify_type_storage(ty, checked, identities, false);
 }
 
@@ -130,7 +140,7 @@ fn qualify_type(ty: &mut IncanType, checked: Option<&IncanType>, identities: &Id
 fn qualify_type_storage(
     ty: &mut IncanType,
     checked: Option<&IncanType>,
-    identities: &Identities,
+    identities: &dyn NominalLookup,
     nominal_storage: bool,
 ) {
     if let IncanType::Generic { base, .. } = ty {
@@ -148,11 +158,11 @@ fn qualify_type_storage(
         IncanType::Named(name) => {
             let selected = match checked {
                 Some(IncanType::Named(original)) => identities
-                    .get(original)
+                    .binding(original)
                     .filter(|identity| identity.declaration_name == *name || original == name),
                 _ => None,
             }
-            .or_else(|| identities.get(name));
+            .or_else(|| identities.binding(name));
             if let Some(key) = selected.and_then(nominal_carrier_key) {
                 *name = key;
             }
@@ -244,14 +254,15 @@ fn retain_body(body: &mut bir::Body, facts: &TypeCheckInfo, constructors: &Const
 pub(crate) fn retain_published_frame(body: &mut bir::Body) {
     let identities = &mut body.named_type_identities;
     let additions: Vec<_> = identities
-        .values()
+        .entries()
+        .map(|(_, binding)| binding)
         .filter_map(|identity| {
             let key = nominal_carrier_key(identity)?;
-            (!identities.contains_key(&key)).then(|| (key, identity.clone()))
+            (identities.binding(&key).is_none()).then(|| (key, identity.clone()))
         })
         .collect();
     if !additions.is_empty() {
-        let owned = std::sync::Arc::make_mut(identities);
+        let owned = std::sync::Arc::make_mut(identities).make_mut();
         for (key, identity) in additions {
             owned.entry(key).or_insert(identity);
         }
@@ -493,7 +504,7 @@ fn retain_copied_local(
     destination: &bir::Place,
     source: &bir::Place,
     locals: &mut [bir::LocalDecl],
-    identities: &Identities,
+    identities: &dyn NominalLookup,
 ) {
     if !destination.projection.is_empty() || !source.projection.is_empty() {
         return;
@@ -506,7 +517,7 @@ fn retain_copied_local(
         return;
     };
     let Some(owner) = identities
-        .get(key)
+        .binding(key)
         .filter(|owner| nominal_carrier_key(owner).as_ref() == Some(key))
     else {
         return;
@@ -516,8 +527,8 @@ fn retain_copied_local(
         return;
     };
     if matches!(&local.ty, IncanType::Named(name)
-        if (name == &owner.declaration_name || identities.get(name) == Some(owner))
-            && identities.get(name).is_none_or(|checked| checked == owner))
+        if (name == &owner.declaration_name || identities.binding(name) == Some(owner))
+            && identities.binding(name).is_none_or(|checked| checked == owner))
     {
         local.ty = retained;
     }
@@ -541,7 +552,7 @@ fn retain_constructed_local(
         return;
     };
     let IncanType::Named(name) = &mut local.ty else { return };
-    if *name != identity.declaration_name && *name != target.name && identities.get(name) != Some(identity) {
+    if *name != identity.declaration_name && *name != target.name && identities.binding(name) != Some(identity) {
         return;
     }
     retain_binding(identities, &key, identity);
@@ -551,12 +562,14 @@ fn retain_constructed_local(
 /// Keep the original shared table when the carrier is already present. Only a changed checked fact owns a copy.
 pub(super) fn retain_binding(bindings: &mut bir::SharedIdentities, name: &str, identity: &CanonicalSymbolId) {
     if bindings.get(name) != Some(identity) {
-        std::sync::Arc::make_mut(bindings).insert(name.to_owned(), identity.clone());
+        std::sync::Arc::make_mut(bindings)
+            .make_mut()
+            .insert(name.to_owned(), identity.clone());
     }
 }
 
 /// Deferred computations carry the declaring frame's canonical type map and never read a caller's namespace.
-fn retain_default(default: &mut bir::CallableParamDefault, identities: &Identities) {
+fn retain_default(default: &mut bir::CallableParamDefault, identities: &dyn NominalLookup) {
     if let bir::CallableParamDefault::Source(computation) = default {
         retain_statements(&mut computation.stmts, identities);
         retain_operand(&mut computation.result, identities);
@@ -564,7 +577,7 @@ fn retain_default(default: &mut bir::CallableParamDefault, identities: &Identiti
 }
 
 /// Qualify nested type-bearing operations without changing execution order, ownership or target selection.
-fn retain_statements(statements: &mut [bir::Statement], identities: &Identities) {
+fn retain_statements(statements: &mut [bir::Statement], identities: &dyn NominalLookup) {
     for statement in statements {
         retain_statement_operands(&mut statement.kind, identities);
         match &mut statement.kind {
@@ -603,7 +616,7 @@ fn retain_statements(statements: &mut [bir::Statement], identities: &Identities)
 }
 
 /// Carry canonical nominal leaves through explicit function and method instantiations already selected by checking.
-fn retain_callee(callee: &mut bir::Callee, identities: &Identities) {
+fn retain_callee(callee: &mut bir::Callee, identities: &dyn NominalLookup) {
     let (arguments, trait_arguments) = match callee {
         bir::Callee::Function(bir::CallableTarget::Named(target)) => {
             if let Some(receiver) = &mut target.receiver_type {
@@ -632,7 +645,7 @@ fn retain_callee(callee: &mut bir::Callee, identities: &Identities) {
 }
 
 /// Keep represented closure/default/match computations on the same checked carrier as their enclosing frame.
-fn retain_rvalue(value: &mut bir::Rvalue, identities: &Identities) {
+fn retain_rvalue(value: &mut bir::Rvalue, identities: &dyn NominalLookup) {
     retain_rvalue_operands(value, identities);
     match value {
         bir::Rvalue::ResultVariant(variant) => {
@@ -663,7 +676,7 @@ fn retain_rvalue(value: &mut bir::Rvalue, identities: &Identities) {
 }
 
 /// Keep nominal global storage and union/Option payload projections on their already checked carrier.
-fn retain_place(place: &mut bir::Place, identities: &Identities) {
+fn retain_place(place: &mut bir::Place, identities: &dyn NominalLookup) {
     if let bir::PlaceRoot::Global(global) = &mut place.root {
         qualify_type(&mut global.ty, None, identities);
     }
@@ -690,7 +703,7 @@ fn retain_place(place: &mut bir::Place, identities: &Identities) {
 }
 
 /// Preserve a read's ownership and source position while qualifying only its type-bearing storage projections.
-fn retain_operand(operand: &mut bir::Operand, identities: &Identities) {
+fn retain_operand(operand: &mut bir::Operand, identities: &dyn NominalLookup) {
     match operand {
         bir::Operand::Place(read) => retain_place(&mut read.place, identities),
         bir::Operand::Constant(bir::Constant::FrozenAggregate(ty, _)) => qualify_type(ty, None, identities),
@@ -699,7 +712,7 @@ fn retain_operand(operand: &mut bir::Operand, identities: &Identities) {
 }
 
 /// Carry the same qualified storage through fixed, named and spread argument operands.
-fn retain_elements(elements: &mut [bir::ArgumentElement], identities: &Identities) {
+fn retain_elements(elements: &mut [bir::ArgumentElement], identities: &dyn NominalLookup) {
     for element in elements {
         match element {
             bir::ArgumentElement::One(operand) | bir::ArgumentElement::Named { operand, .. } => {
@@ -711,7 +724,7 @@ fn retain_elements(elements: &mut [bir::ArgumentElement], identities: &Identitie
 }
 
 /// Qualify immediate storage reads and writes separately from nested statement computations.
-fn retain_statement_operands(statement: &mut bir::StatementKind, identities: &Identities) {
+fn retain_statement_operands(statement: &mut bir::StatementKind, identities: &dyn NominalLookup) {
     match statement {
         bir::StatementKind::Assign { place, .. } => retain_place(place, identities),
         bir::StatementKind::Call {
@@ -780,7 +793,7 @@ fn retain_statement_operands(statement: &mut bir::StatementKind, identities: &Id
 }
 
 /// Qualify rvalue storage reads without changing the order in which an expression evaluates them.
-fn retain_rvalue_operands(value: &mut bir::Rvalue, identities: &Identities) {
+fn retain_rvalue_operands(value: &mut bir::Rvalue, identities: &dyn NominalLookup) {
     match value {
         bir::Rvalue::Use(operand) | bir::Rvalue::UnaryOp(_, operand) => retain_operand(operand, identities),
         bir::Rvalue::BinaryOp(_, left, right) => {
@@ -842,7 +855,7 @@ fn retain_rvalue_operands(value: &mut bir::Rvalue, identities: &Identities) {
 }
 
 /// A union pattern's checked member carrier follows its original module; field bindings keep their existing locals.
-fn retain_pattern(pattern: &mut bir::Pattern, identities: &Identities) {
+fn retain_pattern(pattern: &mut bir::Pattern, identities: &dyn NominalLookup) {
     match pattern {
         bir::Pattern::UnionMember { ty, fields } => {
             qualify_type(ty, None, identities);
@@ -951,17 +964,17 @@ fn return_carriers(module: &bir::BodyIrModule, context: ContextModules<'_>) -> R
 }
 
 /// Project only the canonical bindings reachable from one declared return type.
-fn return_type_identities(ty: &IncanType, source: &Identities) -> Identities {
+fn return_type_identities(ty: &IncanType, source: &dyn NominalLookup) -> Identities {
     let mut selected = Identities::new();
     retain_return_type_identities(ty, source, &mut selected);
     selected
 }
 
 /// Retain exactly the spellings read by contextual type qualification, without inventing carrier bindings.
-fn retain_return_type_identities(ty: &IncanType, source: &Identities, selected: &mut Identities) {
+fn retain_return_type_identities(ty: &IncanType, source: &dyn NominalLookup, selected: &mut Identities) {
     let mut select = |name: &str| {
         if !selected.contains_key(name)
-            && let Some(identity) = source.get(name)
+            && let Some(identity) = source.binding(name)
         {
             selected.insert(name.to_owned(), identity.clone());
         }
@@ -1100,7 +1113,7 @@ fn retain_local_value_carrier(
     source: &bir::Place,
     element: bool,
     locals: &mut [bir::LocalDecl],
-    identities: &Identities,
+    identities: &dyn NominalLookup,
 ) {
     if !destination.projection.is_empty() || !source.projection.is_empty() {
         return;
@@ -1134,7 +1147,7 @@ fn retain_pattern_binding_carriers(
     pattern: &bir::Pattern,
     matched: &IncanType,
     locals: &mut [bir::LocalDecl],
-    identities: &Identities,
+    identities: &dyn NominalLookup,
 ) {
     let mut matched = matched;
     while let IncanType::Ref(inner) | IncanType::RefMut(inner) = matched {
@@ -1196,12 +1209,14 @@ fn retain_pattern_binding_carriers(
 pub(super) fn retain_declared_return_type(
     ty: &mut IncanType,
     declared: &IncanType,
-    source: &Identities,
+    source: &dyn NominalLookup,
     destination: &mut bir::SharedIdentities,
 ) {
     match (ty, declared) {
         (IncanType::Named(name), IncanType::Named(declared)) => {
-            let Some(identity) = source.get(declared) else { return };
+            let Some(identity) = source.binding(declared) else {
+                return;
+            };
             if destination.get(name).is_some_and(|existing| existing != identity) {
                 return;
             }
@@ -1230,7 +1245,7 @@ pub(super) fn retain_declared_return_type(
                 && *base == retained
                 && !destination
                     .get(base)
-                    .is_some_and(|identity| source.get(declared_base) == Some(identity))
+                    .is_some_and(|identity| source.binding(declared_base) == Some(identity))
             {
                 return;
             }

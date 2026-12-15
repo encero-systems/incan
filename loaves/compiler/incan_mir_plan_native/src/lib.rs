@@ -81,8 +81,8 @@ pub use records::plan_module_reuse::{PlanModuleReference, PlanModuleReuse, PlanM
 pub use records::unit_interface::UnitTable;
 pub use span_file::SpanFile;
 pub use types::{
-    ListLeaf, PlanType, SizedNumeric, SourceSpan, TupleElement, list_leaf_type, range_field_types, sized_plan_type,
-    source_span, tuple_element_type,
+    ListLeaf, PlanType, SharedPlanValue, SizedNumeric, SourceSpan, TupleElement, ZipElement, list_leaf_type,
+    range_field_types, sized_plan_type, source_span, tuple_element_type,
 };
 
 #[cfg(test)]

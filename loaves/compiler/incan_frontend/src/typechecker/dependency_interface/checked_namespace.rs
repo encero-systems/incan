@@ -982,8 +982,10 @@ mod tests {
             incan_semantics_core::HirSourceSpan::new(1, 9).with_expansion(Some([11; 32])),
         );
         Arc::make_mut(&mut retained.nominal_scope).insert("PrivateState".into(), external.clone());
-        let reopened_scope = restore_executable_scope_value(executable_scope_value(&retained.nominal_scope))?;
-        assert_eq!(reopened_scope, retained.nominal_scope);
+        let checked_scope =
+            incan_semantics_core::body_ir::IdentityScope::share(retained.nominal_scope.as_ref().clone());
+        let reopened_scope = restore_executable_scope_value(executable_scope_value(&checked_scope))?;
+        assert_eq!(reopened_scope, checked_scope);
         let providers = crate::body_ir::ProviderOperationCatalog::new();
         let expected = crate::body_ir::build_body_ir_module(
             &program,

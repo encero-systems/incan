@@ -203,11 +203,13 @@ impl<'hasher, 'body> ser::Serializer for DigestSerializer<'hasher, 'body> {
     /// Tag a string and write its bytes, length-delimited so adjacent values cannot run together.
     fn serialize_str(mut self, value: &str) -> Result<(), DigestError> {
         if self.mode == DigestMode::Nominal {
-            if let Some(context) = self.body.filter(|context| context.nominals.contains_key(value)) {
+            if let Some(context) = self.body
+                && let Some(canonical) = context.nominals.binding(value)
+            {
                 let identity = context
                     .nominal_identity(value)
                     .ok_or_else(|| DigestError("checked nominal has no stable declaration identity".into()))?;
-                return (identity, context.nominals[value].declaration_span.expansion).serialize(DigestSerializer {
+                return (identity, canonical.declaration_span.expansion).serialize(DigestSerializer {
                     hasher: self.hasher,
                     mode: DigestMode::Meaning,
                     body: None,
@@ -534,7 +536,7 @@ impl ser::SerializeStruct for StructDigest<'_, '_> {
         {
             let identities = context
                 .nominals
-                .iter()
+                .entries()
                 .map(|(name, canonical)| {
                     context
                         .nominal_identity(name)

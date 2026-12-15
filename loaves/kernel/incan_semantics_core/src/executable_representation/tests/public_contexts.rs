@@ -555,6 +555,7 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
             let mut private_type = identity("private_layout_secret", 4);
             private_type.kind = SemanticSourceTargetKind::Model;
             std::sync::Arc::make_mut(&mut nominal.named_type_identities)
+                .make_mut()
                 .insert("private_layout_secret".into(), private_type);
             let bytes = publish(&module, &complete_public)?;
             assert!(!SurfaceReader::open(&bytes)?.covers(&type_id));
@@ -597,19 +598,20 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
                 span: exported.span,
                 default: CallableParamDefault::Required,
             });
-            exported.named_type_identities = std::collections::BTreeMap::from([
+            exported.named_type_identities = crate::body_ir::IdentityScope::share(std::collections::BTreeMap::from([
                 ("First".into(), first.clone()),
                 ("Second".into(), second.clone()),
                 ("unused_private_secret".into(), identity("unused_private_secret", 3)),
-            ])
-            .into();
+            ]));
             let bytes = publish(&module(vec![exported]), &BTreeSet::from([identity("exported", 1)]))?;
             let reader = SurfaceReader::open(&bytes)?;
             let decoded = reader.declaration(&identity("exported", 1))?;
             assert_eq!(
                 decoded.named_type_identities,
-                std::collections::BTreeMap::from([("First".into(), first.clone()), ("Second".into(), second.clone())])
-                    .into()
+                crate::body_ir::IdentityScope::share(std::collections::BTreeMap::from([
+                    ("First".into(), first.clone()),
+                    ("Second".into(), second.clone()),
+                ]))
             );
             let DeclarationCoverage::Covered { requirements, .. } =
                 reader.index().coverage(&identity("exported", 1))?

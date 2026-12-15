@@ -337,13 +337,13 @@ fn remap_composite_type(ty: &PlanType, remap: &mut NominalRemap) -> Result<PlanT
         }
         PlanType::TypeToken(types) => PlanType::TypeToken(remap_types(types, remap)?),
         PlanType::ZipIterator(left, right) => {
-            PlanType::ZipIterator(remap_element(left, remap)?, remap_element(right, remap)?)
+            PlanType::ZipIterator(remap_element(left, remap)?.into(), remap_element(right, remap)?.into())
         }
         PlanType::ZipIteratorRef(left, right) => {
-            PlanType::ZipIteratorRef(remap_element(left, remap)?, remap_element(right, remap)?)
+            PlanType::ZipIteratorRef(remap_element(left, remap)?.into(), remap_element(right, remap)?.into())
         }
         PlanType::ZipIteratorMutRef(left, right) => {
-            PlanType::ZipIteratorMutRef(remap_element(left, remap)?, remap_element(right, remap)?)
+            PlanType::ZipIteratorMutRef(remap_element(left, remap)?.into(), remap_element(right, remap)?.into())
         }
         PlanType::FunctionPointer(types) => PlanType::FunctionPointer(remap_types(types, remap)?),
         PlanType::FunctionItem(name, types) => PlanType::FunctionItem(name.clone(), remap_types(types, remap)?),

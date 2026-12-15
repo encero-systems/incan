@@ -2,7 +2,6 @@
 //! type arguments; a spelling alone, a member outside the standard trait or a foreign return selects none.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use incan_mir_plan_native::PlanType;
 use incan_semantics_core::body_ir::{
@@ -110,7 +109,7 @@ fn standard_module(trait_origin: SymbolOrigin, member_span: (usize, usize)) -> (
     let mut body = empty_body("take");
     body.canonical = Some(slot.clone());
     body.return_type = IncanType::Named("TakeFallibleIterator".into());
-    body.named_type_identities = Arc::new(BTreeMap::from([(
+    body.named_type_identities = incan_semantics_core::body_ir::IdentityScope::share(BTreeMap::from([(
         "TakeFallibleIterator".to_owned(),
         declaration.canonical.clone(),
     )]));
@@ -178,7 +177,7 @@ fn a_return_of_another_carrier_refuses_and_an_unbound_return_selects_none() -> R
     module.nominal_declarations[0] = carrier("MapFallibleIterator", Vec::new());
     assert!(fallible_factory(&constructors, &module, &target, &result(), &[]).is_err());
     let (mut unbound, target) = standard_module(collection(), (200, 300));
-    unbound.bodies[0].named_type_identities = Arc::new(BTreeMap::new());
+    unbound.bodies[0].named_type_identities = incan_semantics_core::body_ir::IdentityScope::share(BTreeMap::new());
     assert_eq!(
         fallible_factory(&constructors, &unbound, &target, &result(), &[])?,
         None

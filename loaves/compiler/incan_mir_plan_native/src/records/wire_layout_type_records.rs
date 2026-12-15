@@ -894,16 +894,16 @@ fn read_plan_type_alternative_1(
         ),
         b"\xaf\xd5\xff\xa5\xa9\x15" if fields.is_empty() => PlanType::RangeValue,
         b"\xda\x10<v\xc1;" if fields.len() == 2 => PlanType::ZipIterator(
-            read_tuple_element(&fields[0].value, positions)?,
-            read_tuple_element(&fields[1].value, positions)?,
+            read_tuple_element(&fields[0].value, positions)?.into(),
+            read_tuple_element(&fields[1].value, positions)?.into(),
         ),
         b"\xc8O\xb0\x89\x03!" if fields.len() == 2 => PlanType::ZipIteratorRef(
-            read_tuple_element(&fields[0].value, positions)?,
-            read_tuple_element(&fields[1].value, positions)?,
+            read_tuple_element(&fields[0].value, positions)?.into(),
+            read_tuple_element(&fields[1].value, positions)?.into(),
         ),
         b"|\x0a\x10\xd6\xf4\x8f" if fields.len() == 2 => PlanType::ZipIteratorMutRef(
-            read_tuple_element(&fields[0].value, positions)?,
-            read_tuple_element(&fields[1].value, positions)?,
+            read_tuple_element(&fields[0].value, positions)?.into(),
+            read_tuple_element(&fields[1].value, positions)?.into(),
         ),
         b"\x1a\xde`\xab\xe9?" if fields.len() == 2 => {
             PlanType::Generator(read_list_leaf(&fields[0].value, positions)?, number(&fields[1].value)?)

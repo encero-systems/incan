@@ -409,7 +409,7 @@ fn finish_replayed_export(
             projection,
             canonical: Some(canonical),
             source_signature: identity.source_signature.clone(),
-            type_origins: origins,
+            type_origins: origins.into(),
         },
         kind: shape,
     })

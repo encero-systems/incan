@@ -94,7 +94,9 @@ fn retarget_frame(frame: &mut Body, owner: &NominalDeclaration, identity: &Canon
     let ty = IncanType::Named(carrier.clone());
     local.ty = ty.clone();
     parameter.ty = ty;
-    std::sync::Arc::make_mut(&mut frame.named_type_identities).insert(carrier, owner.canonical.clone());
+    std::sync::Arc::make_mut(&mut frame.named_type_identities)
+        .make_mut()
+        .insert(carrier, owner.canonical.clone());
     let declaration = CompilerNodeId::declaration_at(&module, identity.declaration_span);
     frame.decl_id = declaration.clone();
     frame.direct_call_id = declaration;

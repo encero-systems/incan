@@ -1,13 +1,10 @@
 //! Editable namespace snapshots share each checked nominal environment across its owners.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use crate::CanonicalSymbolId;
-use crate::body_ir::{BodyIrModule, SharedIdentities};
-
-type Bindings = BTreeMap<String, CanonicalSymbolId>;
+use crate::body_ir::{BodyIrModule, IdentityScope, SharedIdentities};
 
 /// Visit visible bodies, models, enums, aliases and then decorator originals in graph scope-directory order.
 /// Nested executable bodies keep their own inline scope facts.
@@ -63,7 +60,7 @@ pub fn executable_scope_directory(module: &mut BodyIrModule) -> (Vec<SharedIdent
 #[derive(Default)]
 struct ScopeDirectory {
     maps: Vec<SharedIdentities>,
-    by_address: HashMap<*const Bindings, usize>,
+    by_address: HashMap<*const IdentityScope, usize>,
     by_hash: HashMap<u64, Vec<usize>>,
 }
 

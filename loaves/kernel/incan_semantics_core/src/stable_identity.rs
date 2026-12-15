@@ -73,8 +73,8 @@ impl StableIdentityProjection {
     }
 
     /// Resolve a nominal type through its retained checked binding, keeping ordinary unbound type names literal.
-    pub fn type_name(&self, name: &str, bindings: &BTreeMap<String, CanonicalSymbolId>) -> Option<String> {
-        if let Some(identity) = bindings.get(name) {
+    pub fn type_name(&self, name: &str, bindings: &dyn crate::body_ir::NominalLookup) -> Option<String> {
+        if let Some(identity) = bindings.binding(name) {
             return Some(self.declaration(identity)?.render_compact());
         }
         (!name.starts_with(crate::body_ir::NOMINAL_CARRIER_KEY_PREFIX)).then(|| name.to_owned())

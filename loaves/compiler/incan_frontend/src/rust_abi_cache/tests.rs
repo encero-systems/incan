@@ -1,9 +1,11 @@
+use crate::loaf_index::LoafIndex;
 use crate::test_rows::{MutRow, run_mut_rows};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use incan_lang::interop::{
-    RustAssociatedTypeBinding, RustImplTemplate, RustItemKind, RustItemMetadata, RustModuleChild, RustModuleChildKind,
-    RustModuleInfo, RustTypeInfo, RustVisibility,
+    RustAssociatedTypeBinding, RustImplTemplate, RustImplementedTrait, RustItemKind, RustItemMetadata, RustModuleChild,
+    RustModuleChildKind, RustModuleInfo, RustTypeInfo, RustVisibility,
 };
 
 use super::{
@@ -482,7 +484,43 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
             Some(expected)
         );
     }
+
+    check_shared_native_templates(library, path, alias, carrier_path)
+}
+
+/// Share a projected implementation through its exact reader until the unit releases its checking facts.
+fn check_shared_native_templates(
+    library: RustAbiCache,
+    path: &str,
+    alias: &str,
+    carrier_path: &str,
+) -> Result<(), String> {
+    let mut index = LoafIndex::default();
+    index.add_rust_abi_cache(Arc::new(library));
+    let shape = checked_implementation(&index, path)?;
+    let reexport = checked_implementation(&index, alias)?;
+    let carrier = checked_implementation(&index, carrier_path)?;
+    assert!(std::ptr::eq(&*shape, &*reexport));
+    assert_eq!(shape.path, "std::os::fd::AsFd");
+    assert_eq!(carrier.path, "rustix::fd::AsFd");
+    assert!(!std::ptr::eq(&*shape, &*carrier));
+    index.release_resolved_rust_items();
+    let restored = checked_implementation(&index, path)?;
+    assert_eq!(shape, restored);
+    assert!(!std::ptr::eq(&*shape, &*restored));
     Ok(())
+}
+
+/// Read a type's first projected implementation while keeping its checked allocation.
+fn checked_implementation(index: &LoafIndex, path: &str) -> Result<RustImplementedTrait, String> {
+    let item = index.rust_abi_item(path).ok_or("missing checked Rust item")?;
+    let RustItemKind::Type(info) = &item.kind else {
+        return Err("expected a checked type".into());
+    };
+    info.implemented_traits
+        .first()
+        .cloned()
+        .ok_or("missing implementation".into())
 }
 
 /// A re-export names the same declaration as its defining library without restoring the full metadata item.
@@ -527,6 +565,11 @@ fn native_layout_identity_follows_the_definition_row() -> Result<(), RustAbiCach
     assert_eq!(cache.declaration_identity("demo::Projection")?, Some(None));
     assert_eq!(cache.declaration_identity("demo::Missing")?, None);
     assert_eq!(cache.full_item_restorations(), 0);
+    let mut index = LoafIndex::default();
+    index.add_rust_abi_cache(Arc::new(cache));
+    let definition = checked_implementation(&index, path).map_err(RustAbiCacheError::Record)?;
+    let alias = checked_implementation(&index, alias).map_err(RustAbiCacheError::Record)?;
+    assert!(std::ptr::eq(&*definition, &*alias));
     Ok(())
 }
 

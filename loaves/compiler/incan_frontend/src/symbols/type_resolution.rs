@@ -189,7 +189,7 @@ where
                 .module_type_identity(name)
                 .filter(|identity| identity.kind == SemanticSourceTargetKind::Trait)
                 .cloned()
-                .map(ResolvedType::Trait)
+                .map(|identity| ResolvedType::Trait(identity.into()))
                 .unwrap_or(represented),
             _ => represented,
         };

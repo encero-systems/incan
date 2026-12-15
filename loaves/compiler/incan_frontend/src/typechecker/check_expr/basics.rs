@@ -263,7 +263,7 @@ impl TypeChecker {
                     return self.finish_identifier_read(
                         span,
                         IdentKind::Value,
-                        ResolvedType::TypeToken(Box::new(ResolvedType::Trait(identity))),
+                        ResolvedType::TypeToken(Box::new(ResolvedType::Trait(identity.into()))),
                         source_target,
                     );
                 }

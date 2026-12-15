@@ -98,7 +98,7 @@ impl<'a> PublicationAudit<'a> {
         module: &'a BodyIrModule,
         library: &'a str,
         eligible: &'a BTreeSet<CanonicalSymbolId>,
-        checked_nominal_types: &'a BTreeMap<String, CanonicalSymbolId>,
+        checked_nominal_types: &'a dyn crate::body_ir::NominalLookup,
     ) -> Self {
         // ---- Declarations: source-owned nominal identities ----
         let mut nominal_types = BTreeMap::new();
@@ -277,7 +277,7 @@ impl<'a> PublicationAudit<'a> {
     /// select an exact native identity already present in the executable storage inventory.
     pub(super) fn named_type(&mut self, name: &str) -> Result<(), CoverageReason> {
         let local = self.nominal_types.get(name);
-        let checked = self.checked_nominal_types.get(name);
+        let checked = self.checked_nominal_types.binding(name);
         if matches!((local, checked), (Some(local), Some(checked)) if local != checked) {
             return Err(CoverageReason::UnresolvedReference);
         }

@@ -1,6 +1,9 @@
 //! Plan value types and source spans: scalars, sized numerics, list leaves, tuple elements and their projections.
 
-use serde::{Deserialize, Serialize};
+use std::ops::Deref;
+use std::sync::Arc;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::record_types::CanonicalSymbolId;
 use crate::span_file::SpanFile;
@@ -40,6 +43,66 @@ pub enum TupleElement {
     FrozenCollection(String, Vec<PlanType>),
     /// An owned, uninhabited field retains the checked type even in a tuple no expression can construct.
     Never,
+}
+
+/// One rare native type payload that would reserve space in every Plan type if held inline.
+///
+/// Copies keep the same immutable allocation, and writers serialize the payload in its original shape.
+#[derive(PartialEq, Eq)]
+pub struct SharedPlanValue<T>(Arc<T>);
+
+/// One retained tuple element layout shared by a zip owner and its checked references.
+pub type ZipElement = SharedPlanValue<TupleElement>;
+
+impl<T> Clone for SharedPlanValue<T> {
+    /// Share the payload without copying its layout or declaration identity.
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for SharedPlanValue<T> {
+    /// Render exactly the original value in Plan diagnostics and native alias names.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.0.as_ref(), formatter)
+    }
+}
+
+impl<T> From<T> for SharedPlanValue<T> {
+    /// Move the selected payload into one allocation reused by its Plan carriers.
+    fn from(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+}
+
+impl<T> Deref for SharedPlanValue<T> {
+    type Target = T;
+
+    /// Read the checked payload without allocating storage for another carrier.
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone> SharedPlanValue<T> {
+    /// Reclaim an owned payload when its consumer needs to move it to a different representation.
+    pub fn into_value(self) -> T {
+        Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl<T: Serialize> Serialize for SharedPlanValue<T> {
+    /// Persist the original value without including the sharing handle.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for SharedPlanValue<T> {
+    /// Restore the same value written by the previous inline representation.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(Self::from)
+    }
 }
 
 /// One-based location retaining a shared file handle, so copying a span never copies its path text. The handle
@@ -206,9 +269,9 @@ pub enum PlanType {
     /// A source range value: four Copy scalar fields in declared range field order.
     RangeValue,
     /// Lazy zip over independent owned list snapshots; references retain poll authority.
-    ZipIterator(TupleElement, TupleElement),
-    ZipIteratorRef(TupleElement, TupleElement),
-    ZipIteratorMutRef(TupleElement, TupleElement),
+    ZipIterator(ZipElement, ZipElement),
+    ZipIteratorRef(ZipElement, ZipElement),
+    ZipIteratorMutRef(ZipElement, ZipElement),
     /// Lazy runtime generators retain the admitted immediate element representation.
     Generator(ListLeaf, i64),
     GeneratorMutRef(ListLeaf, i64),
@@ -254,7 +317,7 @@ pub enum PlanType {
     Boxed(Vec<PlanType>),
     /// Canonical source-trait identity admitted only as a `TypeToken`'s represented type. This remains last so older
     /// serialized plan discriminants keep their existing values.
-    Trait(CanonicalSymbolId),
+    Trait(SharedPlanValue<CanonicalSymbolId>),
 }
 
 /// Recover one admitted leaf's exact representation for lowering and adapter consumers.

@@ -75,7 +75,7 @@ pub(super) fn retain_returns(
             refine_block(
                 &mut Arc::make_mut(&mut body.block).stmts,
                 &mut body.locals,
-                std::sync::Arc::make_mut(&mut body.named_type_identities),
+                std::sync::Arc::make_mut(&mut body.named_type_identities).make_mut(),
                 &ReturnContext {
                     nominals: &nominals,
                     implementations: &implementations,
@@ -138,7 +138,9 @@ fn retain_return_annotation(body: &mut bir::Body, program: &ast::Program, facts:
     let Some(name) = type_base(&declared) else {
         return;
     };
-    std::sync::Arc::make_mut(&mut body.named_type_identities).insert(name.to_owned(), identity.clone());
+    std::sync::Arc::make_mut(&mut body.named_type_identities)
+        .make_mut()
+        .insert(name.to_owned(), identity.clone());
 }
 
 /// Find the physical return annotation for one frame; nested method spans must match exactly within their owner.
@@ -168,7 +170,7 @@ fn signature(body: &bir::Body) -> ReturnSignature {
         original: body.return_type.clone(),
         carrier: body.return_type.clone(),
         parameters: body.type_parameters.clone(),
-        identities: (*body.named_type_identities).clone(),
+        identities: body.named_type_identities.to_owned_bindings(),
         opaque: trait_type(&body.return_type, &body.named_type_identities),
         hidden_inputs: body
             .params
@@ -413,14 +415,14 @@ fn async_call_carrier(is_async: bool, carrier: IncanType) -> IncanType {
 /// Conflicting caller bindings grant no carrier; unrelated names from the producer's namespace are never imported.
 fn retain_witness_identities(
     ty: &IncanType,
-    source: &BTreeMap<String, CanonicalSymbolId>,
+    source: &dyn incan_semantics_core::body_ir::NominalLookup,
     destination: &mut BTreeMap<String, CanonicalSymbolId>,
 ) -> bool {
     let name = match ty {
         IncanType::Named(name) | IncanType::Generic { base: name, .. } => Some(name),
         _ => None,
     };
-    if let Some((name, identity)) = name.and_then(|name| source.get(name).map(|identity| (name, identity))) {
+    if let Some((name, identity)) = name.and_then(|name| source.binding(name).map(|identity| (name, identity))) {
         if destination.get(name).is_some_and(|previous| previous != identity) {
             return false;
         }
@@ -445,17 +447,17 @@ fn retain_witness_identities(
 /// An encoded carrier requires an existing checked owner binding; a conflicting direct binding grants no witness.
 fn retained_return_owner<'module>(
     name: &str,
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: &dyn incan_semantics_core::body_ir::NominalLookup,
     nominals: &[&'module bir::NominalDeclaration],
 ) -> Option<&'module bir::NominalDeclaration> {
-    let direct = identities.get(name);
+    let direct = identities.binding(name);
     nominals.iter().copied().find(|owner| {
         if direct == Some(&owner.canonical) {
             return true;
         }
         direct.is_none()
             && bir::nominal_carrier_key(&owner.canonical).as_deref() == Some(name)
-            && identities.values().any(|identity| identity == &owner.canonical)
+            && identities.entries().any(|(_, identity)| identity == &owner.canonical)
     })
 }
 
@@ -558,7 +560,7 @@ fn call_carrier(
 fn return_witness(
     block: &bir::Block,
     locals: &[bir::LocalDecl],
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: &dyn incan_semantics_core::body_ir::NominalLookup,
 ) -> Option<IncanType> {
     let mut returns = Vec::new();
     collect_returns(&block.stmts, &mut returns);
@@ -647,9 +649,9 @@ fn substitute(ty: &IncanType, parameters: &[String], arguments: &[IncanType]) ->
 }
 
 /// Whether a named carrier position has a checked trait identity, rather than an ordinary nominal layout.
-fn trait_type(ty: &IncanType, identities: &BTreeMap<String, CanonicalSymbolId>) -> bool {
+fn trait_type(ty: &IncanType, identities: &dyn incan_semantics_core::body_ir::NominalLookup) -> bool {
     type_base(ty)
-        .and_then(|name| identities.get(name))
+        .and_then(|name| identities.binding(name))
         .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Trait)
 }
 

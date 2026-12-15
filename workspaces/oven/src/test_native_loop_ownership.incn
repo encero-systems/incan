@@ -2,10 +2,10 @@
 
 from rust::std::collections import BTreeMap
 from rust::std::sync import Arc
-from rust::incan_semantics_core import CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanPrimitiveType, IncanType
-from rust::incan_semantics_core::body_ir import Block, Body, BodyIrModule, ScopeId
+from rust::incan_semantics_core import CompilerNodeId, HirSourceSpan, IncanPrimitiveType, IncanType
+from rust::incan_semantics_core::body_ir import Block, Body, BodyIrModule, IdentityScope, ScopeId
 
-type Identities = Arc[BTreeMap[str, CanonicalSymbolId]]
+type Identities = Arc[IdentityScope]
 
 
 def frame(name: str, is_async: bool, identities: Borrowed[Identities]) -> Body:
@@ -63,7 +63,7 @@ def first_async(module: Borrowed[BodyIrModule], identities: Borrowed[Identities]
 
 pub def test_foreign_loop_items_borrow_on_reads_and_own_an_escaping_body() -> None:
     """Inspect native list items without copies and acquire only the frame that leaves the loop."""
-    identities: Identities = Arc.new(BTreeMap.new())
+    identities: Identities = IdentityScope.share(BTreeMap.new())
     bodies = [frame("skip", false, identities), frame("take", true, identities)]
     baseline = Arc.strong_count(identities)
     assert baseline == 3usize

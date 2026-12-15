@@ -89,6 +89,40 @@ fn generator_calls_round_trip_with_other_revised_targets() -> Result<(), String>
     Ok(())
 }
 
+/// Keep zip's two checked layouts shared by its owner and borrow carriers through Plan assembly.
+#[test]
+fn zip_carriers_share_their_checked_elements() -> Result<(), String> {
+    let left = crate::ZipElement::from(TupleElement::Int);
+    let right = crate::ZipElement::from(TupleElement::Dict(ListLeaf::Str, ListLeaf::Int));
+    let owned = PlanType::ZipIterator(left.clone(), right.clone());
+    let shared = PlanType::ZipIteratorRef(left.clone(), right.clone());
+    let exclusive = PlanType::ZipIteratorMutRef(left, right);
+    let (
+        PlanType::ZipIterator(owned_left, owned_right),
+        PlanType::ZipIteratorRef(shared_left, shared_right),
+        PlanType::ZipIteratorMutRef(exclusive_left, exclusive_right),
+    ) = (&owned, &shared, &exclusive)
+    else {
+        return Err("missing checked zip carriers".into());
+    };
+    assert!(std::ptr::eq(&**owned_left, &**shared_left));
+    assert!(std::ptr::eq(&**owned_right, &**exclusive_right));
+    assert!(std::ptr::eq(&**shared_right, &**exclusive_right));
+    assert!(std::ptr::eq(&**exclusive_left, &**owned_left));
+
+    let span = source_span("zip_carriers.incn", 1, 1);
+    let functions = vec![
+        empty_function("owned_zip", owned, &span),
+        empty_function("shared_zip", shared, &span),
+        empty_function("exclusive_zip", exclusive, &span),
+    ];
+    let plan = Plan::new(Vec::new(), Vec::new(), functions, Vec::new(), span);
+    let restored = decode_record_plan(&encode_record_plan(&plan)?)?;
+    assert_eq!(restored.functions.len(), 3);
+    assert!(restored == plan);
+    Ok(())
+}
+
 /// Concrete collection fields, uninhabited aggregate slots and typed enum witnesses survive the complete-plan check.
 #[test]
 fn complete_plan_round_trip() -> Result<(), String> {

@@ -69,7 +69,7 @@ impl NamespaceExecutableSource for SelectedExecutable {
                 Arc::clone(&source.named_type_identities),
             );
             if extra.keys().any(|name| !body.named_type_identities.contains_key(name)) {
-                let bindings = Arc::make_mut(&mut body.named_type_identities);
+                let bindings = Arc::make_mut(&mut body.named_type_identities).make_mut();
                 for (name, identity) in extra.iter() {
                     bindings.entry(name.clone()).or_insert_with(|| identity.clone());
                 }
