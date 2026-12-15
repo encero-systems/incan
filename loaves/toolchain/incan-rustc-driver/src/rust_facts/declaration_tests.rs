@@ -562,6 +562,30 @@ fn rust_extraction_follows_only_consumer_observable_private_bodies() -> TestResu
     let symbol = definition("symbol").ok_or("symbol dependency missing")?;
     assert!(generic.references.contains(&symbol.definition));
 
+    // The change gives a consumer new MIR without changing the selected signature.
+    let updated = source.replace(
+        "symbol() + runtime_const_helper()",
+        "symbol() + runtime_const_helper() + 1",
+    );
+    let artifact = compile(&sysroot, root.path(), "provider_native", &updated, &[])?;
+    let edited = provider_facts(&sysroot, artifact, None)?;
+    let path = "provider_native::generic";
+    let updated = edited
+        .declarations
+        .get(path)
+        .ok_or("edited generic definition missing")?;
+    assert_eq!(generic.definition, updated.definition);
+    assert_eq!(generic.references, updated.references);
+    assert_ne!(generic.body_digest, updated.body_digest);
+    let original_item = facts.items.get(path).ok_or("original generic signature missing")?;
+    let updated_item = edited.items.get(path).ok_or("edited generic signature missing")?;
+    let original_signature = rust_signature_row(generic, original_item)?;
+    let updated_signature = rust_signature_row(updated, updated_item)?;
+    assert_eq!(
+        library_declaration_semantic_digest(&generic.definition, original_signature)?,
+        library_declaration_semantic_digest(&updated.definition, updated_signature)?,
+    );
+
     // The bakery receives the same audited body digests the extractor selected from rustc.
     let records = root.path().join("records");
     let requested = BTreeSet::from(["provider_native".to_owned()]);
