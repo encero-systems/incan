@@ -449,7 +449,11 @@ impl CheckedUnit<'_> {
             target: "incan::invocation", "incan_rustc_driver::prepare_native_inputs",
         )
         .entered();
-        let library_facades = crate::library_exports::resolve_facades(&plan, self.program.manifest.as_ref())?;
+        let library_facades = crate::library_exports::resolve_facades(
+            &plan,
+            self.program.manifest.as_ref(),
+            &self.program.dependencies.loaves,
+        )?;
         let native_externs = crate::native_crates::link_externs(
             &plan,
             &library_facades,
