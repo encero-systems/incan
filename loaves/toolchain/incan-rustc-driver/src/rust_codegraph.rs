@@ -17,6 +17,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::rust_graph_records::GraphSignature;
 use crate::rust_source_scope::SourceScope;
 
 /// Analyze a Rust invocation and publish only a complete checked graph. Failed analysis never creates a cache entry.
@@ -593,21 +594,36 @@ impl Observer {
     }
 }
 
-/// Hash the checked signature for every named source declaration while its ABI projection is still available.
+/// Retain the checked signature and the definition path of each declaration available to Incan lookup.
 fn signature_digests(
     facts: &incan_frontend::rust_abi_cache::NativeFacts,
     bindings: std::collections::HashMap<rustc_hir::def_id::DefId, String>,
-) -> Result<std::collections::HashMap<rustc_hir::def_id::DefId, String>, String> {
+) -> Result<std::collections::HashMap<rustc_hir::def_id::DefId, GraphSignature>, String> {
     let mut digests = std::collections::HashMap::with_capacity(bindings.len());
     for (def, path) in bindings {
         let record = facts
             .declarations
             .get(&path)
             .ok_or_else(|| format!("missing Rust declaration {path}"))?;
-        let item = &facts.items[&path];
+        let item = facts
+            .items
+            .get(&path)
+            .ok_or_else(|| format!("missing Rust item {path}"))?;
         let row = rust_signature_row(record, item).map_err(|error| error.to_string())?;
         let digest = library_declaration_semantic_digest(&record.definition, row)?;
-        digests.insert(def, hex::encode(digest));
+        let interop_path = (!path.starts_with('\0')).then(|| {
+            item.definition_path
+                .as_deref()
+                .unwrap_or(&item.canonical_path)
+                .to_owned()
+        });
+        digests.insert(
+            def,
+            GraphSignature {
+                digest: hex::encode(digest),
+                interop_path,
+            },
+        );
     }
     Ok(digests)
 }

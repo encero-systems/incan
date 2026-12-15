@@ -129,6 +129,31 @@ pub fn reencode(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+/// Transfer one checked publication to Oven's store writer as independently encoded rows.
+pub fn store_rows(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [path] = arguments else {
+        return Err("usage: --codegraph-store-rows GRAPH".into());
+    };
+    let graph = incan_codegraph::artifact::GraphArtifact::decode(&std::fs::read(path)?)?;
+    let mut output = BufWriter::new(std::io::stdout().lock());
+    graph.write_store_rows(&mut output)?;
+    output.flush()?;
+    Ok(())
+}
+
+/// Render the selected committed rows for the caller's root and requested field projection.
+pub fn read_store_rows(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [input, root, fields] = arguments else {
+        return Err("usage: --read-codegraph-store-rows INPUT ROOT FIELDS_JSON".into());
+    };
+    let fields = serde_json::from_str(fields)?;
+    let file = BufReader::new(std::fs::File::open(input)?);
+    let mut output = BufWriter::new(std::io::stdout().lock());
+    incan_codegraph::artifact::project_store_rows(file, Path::new(root), &fields, &mut output)?;
+    output.flush()?;
+    Ok(())
+}
+
 /// Decode a portable Loaf graph for a requested JSON projection. An optional per-kind field map trims transport after
 /// wire validation; query semantics and the field selection remain in Oven.
 pub fn read(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
