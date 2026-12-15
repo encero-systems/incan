@@ -153,9 +153,9 @@ impl SourceSignatureContext<'_> {
         None
     }
 
-    /// Recursively project checked source shape without invoking Body IR's representation rewrite.
+    /// Project the checked source shape, reading through Body IR storage for callable values.
     fn ty(&self, ty: &IncanType) -> Option<SourceType> {
-        Some(match ty {
+        Some(match ty.callable_view_signature() {
             IncanType::Named(name) => return self.named(name),
             IncanType::TypeVar(name) => SourceType::Parameter(self.binders.iter().rposition(|binder| binder == name)?),
             IncanType::Generic { base, args } => SourceType::Apply(
