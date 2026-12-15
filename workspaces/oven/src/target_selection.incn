@@ -91,6 +91,11 @@ pub def targets_apple() -> bool:
     return "-apple-" in selected_target()
 
 
+pub def targets_linux() -> bool:
+    """Whether the selected target uses Linux ELF executable views."""
+    return "-linux-" in selected_target()
+
+
 pub def target_support(release: Path, triple: str) -> Path:
     """The directory of one target's support component inside a release directory."""
     return release.joinpath(TARGET_SUPPORT).joinpath(triple)
