@@ -11,11 +11,12 @@ from loaf.bakery import payload_current
 from loaf.bakery_records import FactFile
 from loaf.store_path_conversion import payload_path
 from loaf.darwin_executable import append_image_positions
+from loaf.darwin_debug_positions import write_authored_debug_bundle
 from loaf.files import make_directory
 from loaf.publication import place
 from loaf.target_selection import targets_apple
 from loaf.unit_freshness import fingerprint
-from loaf.view_directory import clone
+from loaf.view_directory import clone, replace_view_directory
 from loaf.view_lock import read_view_lock
 from loaf.toolchain import Toolchain
 from loaf.unit import UnitDescription
@@ -56,7 +57,9 @@ pub def positioned_image_key(code: str, rows: str) -> Result[str, str]:
     return fingerprint(["incan.positioned-executable/1", code, rows])
 
 
-pub def view_positioned_image(store: Path, code: FactFile, destination: Path, rows: str) -> Result[None, str]:
+pub def view_positioned_image(
+    store: Path, code: FactFile, destination: Path, rows: str, debug: bool,
+) -> Result[bool, str]:
     """
     Under the executable view hold, retain a matching position image or publish a complete one.
 
@@ -65,9 +68,8 @@ pub def view_positioned_image(store: Path, code: FactFile, destination: Path, ro
     """
     # 1. The view and the baked code have separate receipts.
     key = positioned_image_key(code.digest, rows)?
-    if let Ok(found) = verified_payload(destination):
-        if found.identity == key:
-            return Ok(None)
+    if let Some(debug_ready) = current_positioned_view(destination, key)?:
+        return Ok(debug_ready)
     if not payload_current(store, code):
         return Err(f"{code.path}: native payload changed before position publication")
     # 2. A reader never sees the partially updated or unsigned file.
@@ -81,8 +83,40 @@ pub def view_positioned_image(store: Path, code: FactFile, destination: Path, ro
     else:
         file = io_result(staged.open("ab"))?
         _ = io_result(file.write_bytes(footer))?
+    staged_debug = bundle_path(staged)
+    target_debug = bundle_path(destination)
+    mut members: list[str] = []
+    if debug and targets_apple():
+        if write_authored_debug_bundle(store, staged, rows, scratch.path(), staged_debug)?:
+            replace_view_directory(staged_debug, target_debug)?
+            record_payload(debug_data(target_debug, destination.name()), key)?
+            members.append("authored-dsym")
     place(staged, destination)?
-    return record_payload(destination, key)
+    record_payload(destination, key, members)?
+    return Ok(len(members) > 0)
+
+
+def current_positioned_view(destination: Path, key: str) -> Result[Option[bool], str]:
+    """Check the signed executable and any debug data as separately authenticated outputs."""
+    if let Ok(found) = verified_payload(destination):
+        if found.identity == key:
+            if "authored-dsym" not in found.provenance:
+                return Ok(Some(false))
+            data = debug_data(bundle_path(destination), destination.name())
+            if let Ok(debug) = verified_payload(data):
+                if debug.identity == key:
+                    return Ok(Some(true))
+    return Ok(None)
+
+
+pub def bundle_path(binary: Path) -> Path:
+    """Name the platform debugger's separate bundle for this executable."""
+    return Path(f"{binary.0}.dSYM")
+
+
+def debug_data(bundle: Path, name: str) -> Path:
+    """Select the DWARF image named for the executable inside Apple's bundle."""
+    return bundle.joinpath("Contents/Resources/DWARF").joinpath(name)
 
 
 def position_payload(rows: str) -> Result[bytes, str]:
