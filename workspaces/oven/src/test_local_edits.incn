@@ -281,11 +281,14 @@ def prepare_position_fixture(root: Path, joined: bool) -> Result[tuple[Path, Pat
     write(provider.joinpath("loaf.toml"), project)?
     manifest = "[project]\nname = \"ordinary\"\nversion = \"0.1.0\"\n[project.scripts]\nmain = \"src/main.incn\"\n"
     write(app.joinpath("loaf.toml"), manifest + "[dependencies]\ndoc_provider = { path = \"../doc_provider\" }\n")?
+    calls = match joined:
+        true => "    println(second(identity(3)))\n    println(first(3))\n"
+        false => "    println(second(identity(first())))\n"
     write(
         app.joinpath("src/main.incn"),
         "from pub::doc_provider import first, identity, second\nfrom std.environ import get_or\n\n"
         + "def main() -> None:\n    if get_or(\"DOCSTRING_POSITION_PROBE\", \"\") != \"\":\n        second(-1)\n"
-        + "    println(second(identity(first())))\n",
+        + calls,
     )?
     return Ok((app, provider.joinpath("src/lib.incn")))
 
@@ -296,18 +299,18 @@ def check_position_edits(app: Path, library: Path, store: Path, profile: str, jo
     longer = "A longer docstring on a single line."
     multiline = "A description.\n\n    Another paragraph."
     build = ["build", "src/main.incn", "--profile", profile]
-    source = native_documentation_provider(baseline_doc, 3, joined)
+    source = native_documentation_provider(baseline_doc, joined)
     write(library, source)?
     _ = run(oven(), ["update", "doc_provider"], app, store)?
     _ = run(binary(), build, app, store)?
-    final_documentation = native_documentation_provider(multiline, 3, joined)
+    final_documentation = native_documentation_provider(multiline, joined)
     above = final_documentation.replace("pub def first", "# Above the next declaration.\npub def first")
     inside = above.replace("    if value < 0:", "    # Inside a body.\n    if value < 0:")
     blank = inside.replace("    if value < 0:", "\n    if value < 0:")
     for label, edited in [
-        ("same-length", native_documentation_provider("The other text with padding.", 3, joined)),
-        ("equal-byte-multiline", native_documentation_provider("Short text.\n\n    More text. ", 3, joined)),
-        ("longer", native_documentation_provider(longer, 3, joined)),
+        ("same-length", native_documentation_provider("The other text with padding.", joined)),
+        ("equal-byte-multiline", native_documentation_provider("Short text.\n\n    More text. ", joined)),
+        ("longer", native_documentation_provider(longer, joined)),
         ("multiline", final_documentation),
         ("comment-above", above),
         ("comment-inside", inside),
@@ -324,28 +327,42 @@ def check_position_edits(app: Path, library: Path, store: Path, profile: str, jo
             check_debug_line(app, expected)?
         operations = native_library_work(trace)?
         assert len(operations) == 0, f"{profile} {label}: {operations}"
-    write(library, native_documentation_provider(multiline, 4, joined))?
+    write(library, native_documentation_provider(multiline, joined, signature_edit=true))?
     trace = attempt_trace(app, f"{profile}-signature")?
     _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace))?
     arguments = ["run", "src/main.incn", "--profile", profile]
-    assert run(binary(), arguments, app, store, Some(trace))?.printed.strip() == "7"
+    expected_output = match joined:
+        true => "5\n4.5"
+        false => "7"
+    assert run(binary(), arguments, app, store, Some(trace))?.printed.strip() == expected_output
     operations = native_library_work(trace)?
-    assert len(operations) >= 2, f"{profile}: the signature edit must compile both units: {operations}"
+    assert len(operations) == 2, f"{profile}: the signature edit must compile both units: {operations}"
     return Ok(None)
 
 
-def native_documentation_provider(documentation: str, default_value: int, joined: bool) -> str:
-    """Retain a generic callable and two closures on opposite sides of the edited source geometry."""
-    rust_import, rust_call = match joined:
-        true => ("from rust::doc_provider_native import native_value\n", " + native_value()")
-        false => ("", "")
+def native_documentation_provider(documentation: str, joined: bool, signature_edit: bool = false) -> str:
+    """Retain two closures and exercise the written signatures available in each placement."""
+    mut rust_import = ""
+    mut header = "pub def first(value: int = 3) -> int:"
+    mut returned = "local(value)"
+    mut identity = "pub def identity[T](value: T) -> T:"
+    if joined:
+        rust_import = "from rust::doc_provider_native import native_value\n"
+        header = "pub def first(value: int) -> int:"
+        returned = "local(value) + native_value()"
+        identity = "pub def identity(value: int) -> int:"
+        if signature_edit:
+            header = "pub def first(value: int) -> float:"
+            returned = "float(local(value) + native_value()) + 0.5"
+    elif signature_edit:
+        header = "pub def first(value: int = 4) -> int:"
     return (
         "from rust::std::panic import panic_any\n" + rust_import + "\n"
-        + f"pub def first(value: int = {default_value}) -> int:\n"
+        + f"{header}\n"
         + f"    \"\"\"{documentation}\"\"\"\n"
         + "    local: Callable[(int) -> int] = (amount) => amount + 1\n"
-        + f"    return local(value){rust_call}\n\n"
-        + "pub def identity[T](value: T) -> T:\n    return value\n\n"
+        + f"    return {returned}\n\n"
+        + f"{identity}\n    return value\n\n"
         + "pub def second(value: int) -> int:\n"
         + "    local: Callable[(int) -> int] = (amount) => amount + 2\n"
         + "    if value < 0:\n        panic_any(\"docstring position probe\")\n"
@@ -371,19 +388,47 @@ def check_docstring_failure(app: Path, store: Path, profile: str, trace: Path, l
 def check_debug_line(app: Path, expected: int) -> Result[None, str]:
     """Check the platform debugger's own line rows for the selected provider statement."""
     bundle = app.joinpath("target/incan/debug/bin/ordinary.dSYM")
-    tool = Command.new("/usr/bin/xcrun").args(["dwarfdump", "--debug-line", bundle.0])
+    tool = Command.new("/usr/bin/xcrun").args(["dwarfdump", "--debug-info", "--debug-line", bundle.0])
     outcome = tool.output().map_err((error) => str(error))?
     errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
     assert outcome.status.success(), errors
     text = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    owned = provider_line_tables(text)
     for unit in text.split("debug_line["):
-        if "source/loaves/doc_provider/src" not in unit or "lib.incn" not in unit:
+        if unit.split("]")[0] not in owned and "source/loaves/doc_provider/src" not in unit:
             continue
+        files = provider_debug_files(unit)
         for line in unit.split("\n"):
             fields = [field for field in line.strip().split(" ") if field != ""]
-            if len(fields) >= 3 and fields[0].startswith("0x") and fields[1] == str(expected) and fields[2] == "9":
-                return Ok(None)
+            if len(fields) >= 4 and fields[0].startswith("0x") and fields[3] in files:
+                if fields[1] == str(expected) and fields[2] == "9":
+                    return Ok(None)
     return Err(f"debug rows did not include authored src/lib.incn:{expected}:9")
+
+
+def provider_line_tables(text: str) -> set[str]:
+    """Find the line-table offsets owned by the provider's compilation units."""
+    mut offsets: set[str] = set()
+    for unit in text.split("DW_TAG_compile_unit"):
+        attributes = unit.split("\n0x")[0]
+        if "source/loaves/doc_provider" not in attributes:
+            continue
+        for line in attributes.split("\n"):
+            if "DW_AT_stmt_list" in line and "(" in line:
+                offsets.add(line.split("(")[1].split(")")[0])
+    return offsets
+
+
+def provider_debug_files(unit: str) -> set[str]:
+    """Pick Incan file indexes so a colocated Rust row cannot satisfy the source check."""
+    mut files: set[str] = set()
+    mut index = ""
+    for line in unit.split("\n"):
+        if line.startswith("file_names["):
+            index = line.split("[")[1].split("]")[0].strip()
+        elif "name:" in line and (line.endswith('lib.incn"') or line.endswith('lib.incn>"')):
+            files.add(index)
+    return files
 
 
 def native_library_work(trace: Path) -> Result[list[str], str]:
@@ -393,7 +438,7 @@ def native_library_work(trace: Path) -> Result[list[str], str]:
         if not json_text_is(record, "operation", "invocation") or not json_text_is(record, "kind", "begin"):
             continue
         name = required_text(record, "function")?
-        if name.endswith("::native_compile") or name.endswith("::mixed_native_compile"):
+        if name.endswith("::native_codegen_completed"):
             work.append(name)
     return Ok(work)
 
