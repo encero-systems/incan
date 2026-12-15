@@ -11,7 +11,7 @@ incan inspect codegraph . --format jsonl --allow-errors
 ## Stream
 
 - Every line is one JSON object with a `record` discriminator. The first record is the `header`. An export carries the requested project's records; dependency records remain in their published graphs, addressed by the header's `dependencies`. The unit's `diagnostic` records follow its other records; with `--risk`, `risk_signal` records come last.
-- The record kinds are `header`, `file`, `namespace`, `module`, `declaration`, `import`, `export`, `reference`, `call`, `containment`, `registry`, `capability`, `c_binding`, `c_binding_call`, `c_binding_facade` and `diagnostic`, and with `--risk`, `risk_signal`.
+- The record kinds are `header`, `file`, `namespace`, `module`, `declaration`, `import`, `export`, `reference`, `call`, `containment`, `registry`, `capability`, `c_binding`, `c_binding_call`, `c_binding_facade` and `diagnostic`, plus `package`, `target`, `artifact` and `edge` when a native receipt supplies interop facts, and with `--risk`, `risk_signal`.
 - The records and their order are deterministic for the same compiler version, source and filesystem layout. An `id` is unique within one export. Ids are not stable across file moves, renames or schema versions.
 
 ## Modes and degraded state
@@ -35,7 +35,7 @@ A plain raw export omits `--query`, `--task`, `--stale` and `--risk`.
 | `degraded` | Every record | Whether the record belongs to a partial graph recovered from diagnostics. |
 | `id` | Every record but the header | Export-local id. |
 | `language` | Every record but the header | `"incan"` or `"rust"`. |
-| `provenance` | Every record but the header | Where the fact came from: `source` (source text or filesystem shape), `syntax` (parsed syntax), `checked` (checked compiler facts), `diagnostic` (compiler diagnostics) or, on `risk_signal`, `process_observed`. |
+| `provenance` | Every record but the header | Where the fact came from: `source` (source text or filesystem shape), `syntax` (parsed syntax), `checked` (checked compiler facts), `diagnostic` (compiler diagnostics), `tooling` (manifest or tooling context), `rust_inspection` (Rust facts from rustc), `oven_resolved` (Oven selection or receipt), `generated` (native artifact or origin), or, on `risk_signal`, `process_observed`. |
 | `span` | Source-backed records | A source span, or `null` when none applies. |
 
 `language` identifies the source language of the represented fact. Rust declarations and their checked relationships can appear alongside Incan declarations.
@@ -89,7 +89,7 @@ A module path segment that starts with one underscore, and not two, marks a modu
 | `doc_digest` | A `sha256:` digest of the declaration's documentation; omitted when there is none. |
 | `span` | The declaration's source span. |
 
-Provenance is `checked` when `canonical_identity` is present, else `syntax`.
+Incan declarations have provenance `checked` when `canonical_identity` is present, else `syntax`. Rust declarations have provenance `rust_inspection`.
 
 `import`: one import declaration.
 
@@ -101,7 +101,7 @@ Provenance is `checked` when `canonical_identity` is present, else `syntax`.
 | `bindings` | One entry per local binding in source order: `local_name`, `canonical_identity` (or `null`) and `stable_identity` (when proven). |
 | `visibility`, `span` | `public` or `private`, and the import's source span. |
 
-Provenance is `checked` when a binding carries a `canonical_identity`, else `syntax`.
+Incan imports have provenance `checked` when a binding carries a `canonical_identity`, else `syntax`. Rust imports observed by rustc have provenance `rust_inspection`.
 
 `export`: a public name of a module.
 
@@ -141,7 +141,29 @@ A `type` reference is a type the compiler proved at an expression's span. An exp
 | `target_id`, `canonical_identity`, `canonical_owner`, `stable_identity` | As for `reference`, for the uniquely selected callable. A failed or ambiguous selection has no identity. |
 | `span` | The call's source span. |
 
-Provenance of a `reference` or `call` is `checked` when `canonical_identity` is present, else `syntax`.
+Incan references and calls have provenance `checked` when `canonical_identity` is present, else `syntax`. This includes the reference recorded at an Incan `rust::` import. Rust references and calls observed by rustc have provenance `rust_inspection`.
+
+## Oven interoperability
+
+The interoperability graph covers Rust declarations, targets and artifacts that participate in an Incan or Oven build.
+
+| Record | Fields |
+| --- | --- |
+| `package` | Loaf `name` and `version`. |
+| `target` | `package_id`, target `name`, target triple in `target`, `profile`, selected `features` and `native_publication`. A reached Incan library target carries its receipt's `name`, `version`, `profile` and `unit`. |
+| `artifact` | The generated output's file `name`, enclosing `target_id` and `native_publication`. |
+| `edge` | `kind`, `source_id`, `target_id` and `native_publication`. Artifact origin edges also carry the declaration's `span`. |
+
+A Rust declaration and the checked Incan import reference or call that reaches it carry the same `native_publication` when Oven has a verified publication. An imported item uses the existing `reference` record with `kind: imported_item` and the target's declaration `target_id`.
+
+The publication names the effective Oven input plan in `plan`, the completed producer in `unit`, and one receipt member in `receipt`. The latter identifies the producer, artifact filename and exact `payload_digest` together. The publication also carries `engine: oven`, the `artifact` filename, `target` triple and build `profile`. Rust publications additionally carry `crate`, `package`, `version`, `features` and any verified Incan library dependencies.
+
+| Edge kind | Source → target | Provenance |
+| --- | --- | --- |
+| `shared_package_boundary` | A Loaf → its Rust target in the same graph. | `oven_resolved` |
+| `rust_consumes_incan_library` | A Rust target → an Incan native library reached by the Rust unit's completed receipt. | `oven_resolved` |
+| `incan_generates_rust_artifact` | A checked Incan program entry → the native executable Oven baked from it. | `generated` |
+| `generated_from` | That executable → its checked Incan entry. | `generated` |
 
 ## Containment
 

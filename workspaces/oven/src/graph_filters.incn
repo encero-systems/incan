@@ -1,0 +1,48 @@
+"""Filter the presentation of a completed graph without changing its source selection."""
+
+from std.json import JsonValue
+from graph_queries import text
+
+
+pub model ExportFilter:
+    """Optional exact filters on the record's existing language and provenance fields."""
+
+    pub language: str = ""
+    pub provenance: str = ""
+
+    pub def key(self) -> list[str]:
+        """Keep filtered answers distinct in the request and presentation caches."""
+        return [self.language, self.provenance]
+
+    pub def validate(self, export: bool) -> Result[None, str]:
+        """Admit only the public record vocabulary on raw JSON and JSONL exports."""
+        if self.language not in ["", "incan", "rust"]:
+            return Err("--language is incan or rust")
+        if self.provenance not in [
+            "",
+            "source",
+            "syntax",
+            "checked",
+            "diagnostic",
+            "tooling",
+            "rust_inspection",
+            "oven_resolved",
+            "generated",
+            "process_observed",
+        ]:
+            return Err(f"unknown graph provenance `{self.provenance}`")
+        if not export and (self.language != "" or self.provenance != ""):
+            return Err("--language and --provenance require a raw codegraph export")
+        return Ok(None)
+
+    pub def records(self, all_records: list[JsonValue]) -> list[JsonValue]:
+        """Retain the complete header and the records that satisfy both requested predicates."""
+        if self.language == "" and self.provenance == "":
+            return all_records
+        return [all_records[0]] + [record for record in all_records[1:] if self.matches(record)]
+
+    def matches(self, record: JsonValue) -> bool:
+        """Require each field for which the request supplied a value."""
+        language = self.language == "" or text(record, "language") == self.language
+        provenance = self.provenance == "" or text(record, "provenance") == self.provenance
+        return language and provenance
