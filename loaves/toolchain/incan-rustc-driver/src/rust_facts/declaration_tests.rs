@@ -280,7 +280,18 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
         record["stable_identity"]["origin"]["path"],
         serde_json::json!(["provider_native", "native_len"])
     );
+    let canonical = incan_semantics_core::body_ir::rust_item_identity(path).ok_or("missing checked Rust identity")?;
+    let canonical = incan_driver::inspect::codegraph::codegraph_canonical_identity(&canonical);
+    assert_eq!(record["canonical_identity"], serde_json::to_value(canonical)?);
     assert_eq!(record["semantic_digest"], digest);
+    let carrier = records
+        .iter()
+        .find(|record| record["name"] == "Carrier")
+        .ok_or("missing re-exported carrier declaration in the graph")?;
+    assert_eq!(
+        carrier["canonical_identity"]["origin"]["path"],
+        serde_json::json!(["provider_native", "Carrier"])
+    );
     check_published_derive_macro(directory, &sysroot)
 }
 

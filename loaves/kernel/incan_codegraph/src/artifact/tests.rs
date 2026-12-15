@@ -265,6 +265,18 @@ fn every_record_kind_round_trips_through_its_typed_columns() -> Result<(), Box<d
         assert_eq!(graph.find(Path::new("."), id)?, vec![record.clone()], "{id}");
     }
     assert!(graph.find(Path::new("."), "missing")?.is_empty());
+    let mut transfer = Vec::new();
+    graph.write_store_rows(&mut transfer)?;
+    let (_, rows) = std::str::from_utf8(&transfer)?
+        .split_once('\n')
+        .ok_or("missing transfer origins")?;
+    let mut projected = Vec::new();
+    super::project_store_rows(rows.as_bytes(), Path::new("."), &Default::default(), &mut projected)?;
+    let restored = std::str::from_utf8(&projected)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<Value>, _>>()?;
+    assert_eq!(restored, graph.records(Path::new("."), "")?);
     Ok(())
 }
 
