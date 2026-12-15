@@ -59,6 +59,8 @@ const MAX_SETTLEMENTS: int = 16
 const ACCEPT_RETRY_MS: int = 25
 # How long a retiring settlement process has to exit on its own before it is ended, in milliseconds.
 const RETIRE_GRACE_MS: int = 2000
+# The most characters of unfinished work a `Stopping` answer names, well inside one frame.
+const STOPPING_REPORT_CHARACTERS: int = 8192
 # Where each operand of the internal engine role sits: its store directory, store id, profile, service and compiler
 # generations, and idle seconds.
 const STORE_ARGUMENT: int = 0
@@ -472,7 +474,8 @@ class Coordinator:
             Message.Stop(_) =>
                 self.state.stopping = true
                 _ = flush_trace()
-                return send(client.channel, request, Message.Event(Event(status="Stopping", trace_handle="")))
+                unfinished = Event(status="Stopping", trace_handle=self.unfinished())
+                return send(client.channel, request, Message.Event(unfinished))
             _ => return Err(Refusal(kind=RefusalKind.Schema, detail="message family has no E1 handler"))
 
     def accept(mut self, mut client: Client, request: bytes, submit: Submit) -> Result[None, Refusal]:
@@ -865,6 +868,21 @@ class Coordinator:
                 if pending.prefix == console:
                     return
         discard_file(Path(f"{console}.err"))
+
+    def unfinished(self) -> str:
+        """
+        The requests this engine still has to finish before a stop lets it exit, one line each, for `oven owner stop`
+        to report while it waits: the command, its requested root and profile, and whether its caller still waits.
+        """
+        mut lines: list[str] = []
+        for slot in self.slots:
+            if let Some(active) = slot.active:
+                submit = active.work.submit
+                mut caller = "for a caller that has ended"
+                if self.client_index(active.work.session) is not None:
+                    caller = "for a waiting caller"
+                lines.append(f"{submit.command} {submit.requested_roots} ({submit.input_selection}) {caller}")
+        return "\n".join(lines)[:STOPPING_REPORT_CHARACTERS]
 
     def client_index(self, session: bytes) -> Option[int]:
         """Look up a live client by its authenticated session, never by an untrusted request id alone."""

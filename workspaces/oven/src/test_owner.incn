@@ -1,18 +1,21 @@
 """
 `oven owner stop` ends the selected home's engines, of every generation, before it returns, and leaves another store's
-engine serving; it withdraws the home's compiler workers wherever they listen; a resident's socket path stays short
-however deep its home is.
+engine serving; while it waits, it names the request an engine is still finishing. It withdraws the home's compiler
+workers wherever they listen; a resident's socket path stays short however deep its home is.
 """
 
 from std.fs import Path
 from std.environ import get_or
 from rust::std::os::unix::process import CommandExt
-from rust::std::process import Command
+from rust::std::process import Command, Stdio
 from rust::std::string import String as RustString
-from rust::std::time import Instant
+from rust::std::thread import sleep
+from rust::std::time import Duration, Instant
 from pub::incan_platform.ipc import Connection, Listener, listen
 from pub::incan_platform.resident_processes import SNAPSHOT_WORKER_DIRECTORY
-from files import remove, write
+from core_process import Process
+from decimal_text import digits_only
+from files import open_stream, read, remove, write
 from resident_endpoints import Endpoint, bindable, record_socket, socket_prefix, worker_record
 from engine_client import service_generation, service_identity
 from engine_endpoint import connect_with, endpoint
@@ -23,6 +26,13 @@ from std.tempfile import TemporaryDirectory
 from home import home
 from pub::incan_platform.error_text import io_result
 
+# The trace record of the settlement process an engine starts, before its own and the settlement's process ids.
+const SETTLEMENT_STARTED: str = "engine settlement started: coordinator="
+# How long a build may take to reach its settlement, and a held stop to end once it goes on, in milliseconds.
+const HELD_BUILD_MILLIS: u64 = 90000
+# How long a stop may take to say what it waits for, in milliseconds.
+const STOP_REPORT_MILLIS: u64 = 30000
+const POLL_MILLIS: u64 = 5
 
 pub def test_owner_stop_ends_every_engine_of_the_home_before_it_returns() -> Result[None, str]:
     """
@@ -239,6 +249,109 @@ def listens_under(root: Path, named: str) -> Result[bool, str]:
         elif entry.name().startswith(named) and entry.name().endswith(".sock"):
             return Ok(true)
     return Ok(false)
+
+
+pub def test_owner_stop_names_the_request_an_engine_still_finishes() -> Result[None, str]:
+    """
+    A stop issued while an engine still compiles for a build that has ended says at once which engine it waits for and
+    which request that engine is finishing, and returns once that request is done (#4521).
+
+    1. Start a release build, and end it as soon as its engine has started the settlement process that compiles it.
+    2. Hold that settlement, so its compilation stays in flight. It is held only once the build has ended: the
+       operating system ends a process group that loses its last outside parent while one of its processes is held.
+    3. Require the stop's report to name the engine and the build, let the settlement go on, and require the stop to
+       end the engine.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("store")
+    trace = root.joinpath("trace")
+    io_result(trace.mkdir(true, true))?
+    project = root.joinpath("held_build")
+    io_result(project.joinpath("src").mkdir(true, true))?
+    write(
+        project.joinpath("loaf.toml"),
+        "[project]\nname = \"held_build\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
+    )?
+    write(project.joinpath("src/main.incn"), "def main() -> None:\n    println(\"held\")\n")?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{home()?.0}/bin/incan")
+    # 1. The build ends once its engine has started the settlement.
+    mut build = Command.new(binary)
+    build.args(["build", project.0, "--profile", "release"])
+    build.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+    build.stdout(Stdio.null()).stderr(Stdio.null())
+    mut builder = Process.from_child(build.spawn().map_err((error) => str(error))?)
+    started = started_settlement(trace)
+    _ = builder.terminate()
+    coordinator, settlement = started?
+    # 2. A settlement left held would keep the engine, and the scratch's own stop, waiting.
+    signal("STOP", settlement)?
+    stopped = stop_while_held(binary, root, store, settlement)
+    if stopped.is_err():
+        _ = signal("CONT", settlement)
+    reported, printed = stopped?
+    # 3. The report names the engine, the build's project and profile, and that no build waits for it.
+    assert f"waiting for engine {coordinator}, which is finishing build {project.0}" in reported, reported
+    assert "(release) for a caller that has ended (waited 0 s)\n" in reported, reported
+    assert printed.startswith("stopped 1 engine(s) and "), printed
+    return Ok(None)
+
+
+def started_settlement(trace: Path) -> Result[tuple[str, str], str]:
+    """Wait for the engine's trace to name the settlement process it started; return its own and that process's ids."""
+    started = Instant.now()
+    while started.elapsed() < Duration.from_millis(HELD_BUILD_MILLIS):
+        for path in io_result(trace.iterdir())?:
+            parts = read(path).unwrap_or("").split(SETTLEMENT_STARTED)
+            # A record still being written has no closing quote after the settlement's id yet.
+            if len(parts) < 2 or len(parts[1].split("\"")) < 2:
+                continue
+            fields = parts[1].split("\"")[0].split(" settlement=")
+            if len(fields) == 2 and len(fields[0]) > 0 and len(fields[1]) > 0:
+                if digits_only(fields[0]) and digits_only(fields[1]):
+                    return Ok((fields[0], fields[1]))
+        sleep(Duration.from_millis(POLL_MILLIS))
+    return Err("the build's engine started no settlement")
+
+
+def stop_while_held(binary: str, root: Path, store: Path, settlement: str) -> Result[tuple[str, str], str]:
+    """
+    Run `oven owner stop` over `store` from a home with no compiler workers while the settlement is held, and return
+    its standard error up to its first report and its standard output once it has ended.
+    """
+    errors = root.joinpath("stop.err")
+    output = root.joinpath("stop.out")
+    mut command = Command.new(binary)
+    command.arg0("oven").args(["owner", "stop"])
+    command.env("INCAN_HOME", root.joinpath("home").0).env("INCAN_BAKERY", store.0)
+    command.stdout(Stdio.from(open_stream(output.0)?)).stderr(Stdio.from(open_stream(errors.0)?))
+    mut stop = Process.from_child(command.spawn().map_err((error) => str(error))?)
+    started = Instant.now()
+    mut reported = ""
+    while reported == "" and started.elapsed() < Duration.from_millis(STOP_REPORT_MILLIS):
+        text = read(errors).unwrap_or("")
+        if text.endswith("\n"):
+            reported = text
+        elif stop.poll()? is not None:
+            return Err(f"`oven owner stop` ended without a report: {read(output)?}{text}")
+        sleep(Duration.from_millis(POLL_MILLIS))
+    signal("CONT", settlement)?
+    while started.elapsed() < Duration.from_millis(HELD_BUILD_MILLIS):
+        match stop.poll()?:
+            Some(success) =>
+                assert success, read(errors).unwrap_or("")
+                return Ok((reported, read(output)?))
+            None => sleep(Duration.from_millis(POLL_MILLIS))
+    _ = stop.terminate()
+    return Err(f"`oven owner stop` did not end after the settlement went on; it reported: {reported}")
+
+
+def signal(name: str, pid: str) -> Result[None, str]:
+    """Send the signal `name` to the process `pid` through the system's `kill`."""
+    status = Command.new("kill").args([f"-{name}", pid]).status().map_err((error) => str(error))?
+    if not status.success():
+        return Err(f"kill -{name} {pid} failed")
+    return Ok(None)
 
 
 @test_fixture(autouse=true)
