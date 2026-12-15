@@ -1,0 +1,231 @@
+"""Find a changed input’s current readers and derive the reuse cutoff in a pinned compiler graph."""
+
+from graph_read_demands import note_graph_demand
+from pub::incan_platform.store import Snapshot, get, first_stored_key, keys_with_prefix, owned
+from pub::internal_models.records import RecordKey, encode_record_key
+from compiler_graph_rows import IncomingEdge, read_incoming, read_pointer
+from pub::incan_platform.error_text import store_result
+
+# Where each field sits in an encoded six-field record key.
+pub const KEY_FAMILY_FIELD: int = 0
+pub const KEY_IDENTITY_PROFILE_FIELD: int = 1
+pub const KEY_ORIGIN_FIELD: int = 2
+pub const KEY_IDENTITY_FIELD: int = 3
+pub const KEY_FACET_FIELD: int = 4
+pub const KEY_CONTEXT_FIELD: int = 5
+
+
+pub model EditCutoff:
+    """
+    The selected evaluations whose witnesses an edit can have made stale, named once from the prior graph's reverse
+    edges: every evaluation that reads a record the edit changed, and every evaluation that reads such an
+    evaluation's output, in the profiles the edit is read in. Every other evaluation is valid by the snapshot it is
+    selected from, so its witnesses are not read back through the store. The default cutoff is inactive and validates
+    every selected evaluation.
+    """
+
+    pub active: bool = false
+    pub stale: set[str] = set()
+    # The unit's modules captured with the bytes their selected projection was made from: their source records are
+    # the selected graph's, so a retained owner's current source need not be projected to be compared with them.
+    pub carried: set[str] = set()
+
+    pub def revalidates(self, value_key: str) -> bool:
+        """Whether the evaluation of this output must have its witnesses read back before it is reused."""
+        return not self.active or value_key in self.stale
+
+
+pub def edit_cutoff(selected: Snapshot, changed: list[RecordKey], profiles: list[str]) -> Result[EditCutoff, str]:
+    """Name every evaluation of `profiles` that reads one of the `changed` records, directly or through other readers."""
+    return Ok(select_edit_readers(selected, changed, profiles, true)?.cutoff)
+
+
+pub model DirectReader:
+    """A selected output and the producer profile under which it read the input."""
+
+    pub profile: str
+    pub output: RecordKey
+
+
+pub model InputReaders:
+    """The exact input and current outputs whose prior evaluations read it."""
+
+    pub input: RecordKey
+    pub readers: list[DirectReader] = []
+
+
+pub model EditReaders:
+    """The direct readers of changed inputs and the transitive cutoff derived from the same snapshot."""
+
+    pub direct: list[InputReaders]
+    pub cutoff: EditCutoff
+
+
+pub def select_edit_readers(
+    selected: Snapshot, changed: list[RecordKey], profiles: list[str], follow_readers: bool,
+) -> Result[EditReaders, str]:
+    """
+    Load the direct readers once for all profiles and retain the exact input causes for downstream selection.
+    When requested, follow those same readers to build the cutoff. Only this walk owns the decoded index rows.
+    """
+    mut ranges = ReaderRanges()
+    direct = ranges.select(selected, changed, profiles)?
+    if not follow_readers:
+        return Ok(EditReaders(direct=direct, cutoff=EditCutoff()))
+    mut cutoff = EditCutoff(active=true)
+    mut frontier = stale_reader_outputs(direct, cutoff)?
+    while len(frontier) > 0:
+        readers = ranges.select(selected, frontier, profiles)?
+        frontier = stale_reader_outputs(readers, cutoff)?
+    return Ok(EditReaders(direct=direct, cutoff=cutoff))
+
+
+def stale_reader_outputs(
+    inputs: Borrowed[list[InputReaders]], mut cutoff: EditCutoff,
+) -> Result[list[RecordKey], str]:
+    """Mark every reached output stale and visit a shared or cyclic reader's own range at most once."""
+    mut frontier: list[RecordKey] = []
+    for input in inputs:
+        for reader in input.readers:
+            output = encode_record_key(reader.output)?
+            if output not in cutoff.stale:
+                cutoff.stale.add(output)
+                frontier.append(reader.output)
+    return Ok(frontier)
+
+
+pub def readers_of(selected: Snapshot, changed: list[RecordKey], profile: str) -> Result[list[RecordKey], str]:
+    """Return the ordered, deduplicated reader outputs of the selected profile."""
+    mut ranges = ReaderRanges()
+    mut readers: Dict[str, RecordKey] = {}
+    for input in ranges.select(selected, changed, [profile])?:
+        for reader in input.readers:
+            readers[encode_record_key(reader.output)?] = reader.output
+    return Ok([readers[key] for key in sorted([item for item in readers.keys()])])
+
+
+model ReaderRanges:
+    """
+    Authenticated reverse ranges and output slots for one walk of one pinned view. A slot's edge frames are decoded
+    once, even when the walk reaches different exact contexts in that slot. Nothing is retained across selections.
+    """
+
+    visited: set[str] = set()
+    incoming: Dict[str, Dict[str, list[IncomingEdge]]] = {}
+    outputs: Dict[str, Option[RecordKey]] = {}
+
+    def select(
+        mut self, selected: Snapshot, inputs: list[RecordKey], profiles: list[str],
+    ) -> Result[list[InputReaders], str]:
+        """Resolve each exact input against the cached range for its slot, in the caller's input order."""
+        mut result: list[InputReaders] = []
+        if len(profiles) == 0:
+            return Ok(result)
+        for target in inputs:
+            exact = encode_record_key(target)?
+            if exact in self.visited:
+                continue
+            self.visited.add(exact)
+            slot = record_slot(exact)?
+            if slot not in self.incoming:
+                self.incoming[slot] = read_incoming_range(selected, slot)?
+            if target.context not in self.incoming[slot]:
+                continue
+            readers = select_input_readers(selected, self.incoming[slot][target.context], self.outputs, profiles)?
+            if len(readers) > 0:
+                result.append(InputReaders(input=target, readers=readers))
+        return Ok(result)
+
+
+def read_incoming_range(selected: Snapshot, slot: str) -> Result[Dict[str, list[IncomingEdge]], str]:
+    """Read one reverse range, grouping its authenticated readers by exact target context."""
+    mut edges: Dict[str, list[IncomingEdge]] = {}
+    prefix = "incan.engine.edge-in/3\t" + slot + "\t"
+    for indexed in store_result(keys_with_prefix(selected, prefix))?:
+        note_graph_demand("reverse-edge", selected, indexed)
+        edge = read_incoming(required_value(selected, indexed)?, slot)?
+        if edge.context not in edges:
+            edges[edge.context] = []
+        edges[edge.context].append(edge)
+    return Ok(edges)
+
+
+def select_input_readers(
+    selected: Snapshot, edges: Borrowed[list[IncomingEdge]], mut outputs: Dict[str, Option[RecordKey]],
+    profiles: list[str],
+) -> Result[list[DirectReader], str]:
+    """Resolve prior witnesses of an exact input through each selected profile's current output index."""
+    mut readers: list[DirectReader] = []
+    for edge in edges:
+        if edge.profile not in profiles:
+            continue
+        key = edge.profile + "\t" + edge.reader
+        if key not in outputs:
+            outputs[key] = match current_reader(selected, edge.profile, edge.reader)?:
+                Some(output) => Some(decode_record_key(output)?)
+                None => None
+        if let Some(output) = outputs[key]:
+            readers.append(DirectReader(profile=edge.profile, output=output))
+    return Ok(readers)
+
+
+pub def index_components(selected: Snapshot, prefix: str) -> Result[list[str], str]:
+    """Seek each immediately nested component once. A tab's byte successor skips the entire component."""
+    mut components: list[str] = []
+    mut lower = prefix.clone()
+    while let Some(key) = store_result(first_stored_key(selected, lower))?:
+        if not key.startswith(prefix):
+            break
+        fields = key[len(prefix):].split("\t")
+        if len(fields) < 2 or fields[0] == "":
+            return Err(f"invalid compiler output index component under {prefix}")
+        components.append(fields[0])
+        lower = prefix + fields[0] + "\n"
+    return Ok(components)
+
+
+pub def record_slot(key: str) -> Result[str, str]:
+    """An encoded record key's slot: every field but the evaluated context, which an edit changes."""
+    fields = key.split("\t")
+    if len(fields) != 6:
+        return Err("compiler graph record key is malformed")
+    return Ok("\t".join(fields[:5]))
+
+
+pub def decode_record_key(encoded: str) -> Result[RecordKey, str]:
+    """Decode the canonical six-field record key retained verbatim as the output index's value."""
+    fields = encoded.split("\t")
+    if len(fields) != 6:
+        return Err("compiler output index contains a malformed record key")
+    return Ok(
+        RecordKey(
+            family=fields[KEY_FAMILY_FIELD],
+            identity_profile=fields[KEY_IDENTITY_PROFILE_FIELD],
+            origin=fields[KEY_ORIGIN_FIELD],
+            identity=fields[KEY_IDENTITY_FIELD],
+            facet=fields[KEY_FACET_FIELD],
+            context=fields[KEY_CONTEXT_FIELD],
+        ),
+    )
+
+
+def current_reader(selected: Snapshot, profile: str, reader: str) -> Result[Option[str], str]:
+    """
+    The record an incoming entry's reader names now. The entry names the reading slot, and the output index names the
+    slot's current record; an entry an earlier Oven wrote names the reading record itself.
+    """
+    if len(reader.split("\t")) == 6:
+        return Ok(Some(reader))
+    indexed = "incan.engine.output/2\t" + profile + "\t" + reader
+    note_graph_demand("output-slot", selected, indexed)
+    match store_result(get(selected, indexed))?:
+        Some(output) =>
+            return Ok(Some(read_pointer(output)?))
+        None => return Ok(None)
+
+
+pub def required_value(selected: Snapshot, key: str) -> Result[bytes, str]:
+    """Read one graph-owned value whose absence makes the selected evaluation incomplete."""
+    match store_result(get(selected, key))?:
+        Some(value) => return Ok(value)
+        None => return Err("selected compiler evaluation is incomplete")
