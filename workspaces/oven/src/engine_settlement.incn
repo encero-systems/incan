@@ -12,6 +12,7 @@ from pub::incan_platform.ipc import Connection
 from pub::incan_platform.probes import current_footprint
 from pub::incan_platform.store import SnapshotAdmission
 from pub::incan_platform.trace import Operation, flush as flush_trace
+from apple_sdk import reset_sdk_diagnostic
 from bakery import forget_verified, verification_entries
 from core_process import Process, executable, set_environment
 from compiler_graph_records import ReceiptProjectionCache
@@ -150,6 +151,7 @@ pub class Settlement:
         settled = self.settle_with_environment(request, submit)
         served()
         end_environment()
+        reset_sdk_diagnostic()
         # Request values and observations are gone. Return their free heap pages while keeping the worker and its pins.
         release_request_heap()
         return settled
