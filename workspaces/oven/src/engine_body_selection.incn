@@ -3,7 +3,7 @@
 from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, begin, get
 from pub::incan_platform.trace import Operation
 from pub::internal_models.checker_records import CHECKER_PROFILE
-from compiler_body_values import reached_body_owners, select_body_inventory_except
+from compiler_body_values import ReachedBodyOwners, reached_body_owners, select_body_inventory_except
 from compiler_captured_sources import PreparedSourceInputs, prepare_captured_source_inputs, source_origin
 from compiler_graph_records import EditReaders, select_edit_readers
 from compiler_plan_values import LOWERING_PROFILE
@@ -34,7 +34,7 @@ pub model BodySelection:
     """A request view's checked-body records for one prepared unit, selected before the compiler checks it."""
 
     pub reading: BodyReading
-    pub invalid: list[str]
+    pub invalid: ReachedBodyOwners
     pub reached: EditReaders
     pub provider_shapes: ProviderCallShapeSelection = ProviderCallShapeSelection()
     pub recheck_provider_callers: bool = false
@@ -111,14 +111,16 @@ pub def select_bodies(
         [CHECKER_PROFILE, LOWERING_PROFILE],
         not listing_refusals and not validated and not reading.unmarked,
     )?
-    mut invalid: list[str] = []
+    mut invalid = ReachedBodyOwners()
     if listing_refusals:
-        invalid = [record.identity for record in select_body_inventory_except(reading.graph, CHECKER_PROFILE, origin, [])?]
+        invalid.checking = [
+            record.identity for record in select_body_inventory_except(reading.graph, CHECKER_PROFILE, origin, [])?
+        ]
     else:
         invalid = reached_body_owners(reached.direct, CHECKER_PROFILE)
     recheck_provider_callers = not listing_refusals and len(changed_shapes) > 0 and len(reached_body_owners(
         [input for input in reached.direct if input.input in changed_shapes], CHECKER_PROFILE,
-    )) > 0
+    ).checking) > 0
     record_work(Operation.EngineSelect, "edit-readers", selecting)
     return Ok(BodySelection(reading=reading, invalid=invalid, reached=reached, provider_shapes=provider_shapes,
         recheck_provider_callers=recheck_provider_callers))

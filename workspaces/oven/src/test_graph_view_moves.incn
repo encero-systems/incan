@@ -18,11 +18,13 @@ from pub::internal_models.records import (
 )
 from store_path_conversion import snapshot, store_path
 from compiler_graph_records import (
-    output_index_key, prepare_evaluation, retire_output, reusable_evaluation, supersede_outputs,
+    output_index_key, prepare_evaluation, retire_output, reusable_evaluation, select_edit_readers, supersede_outputs,
 )
+from compiler_body_keys import body_key
+from compiler_owner_retirement import retire_stale_readers
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_prepared_records import PreparedBodyRecordSource
-from compiler_source_projection import SourceProjectionRecord, owner_source_key, raw_source_key
+from compiler_source_projection import SourceProjectionRecord, owner_source_key, owner_span_key, raw_source_key
 from graph_view_moves import holding_evaluations, settle_on_moved_view
 from pub::incan_platform.error_text import store_result
 
@@ -273,6 +275,44 @@ pub def test_a_held_function_output_retires_the_current_page_that_folds_the_outp
     page_slot = output_index_key(LOWERING_PROFILE, encode_record_key(current_page)?)?
     selected = store_result(get(published, page_slot))?
     assert selected is None, "the current page still folds the function output this publication replaced"
+    return Ok(None)
+
+
+pub def test_a_moved_declaration_withdraws_its_reader_frame_but_keeps_the_restored_plan_slot() -> Result[None, str]:
+    """A native hit can publish a moved declaration without lowering its reader again (#3581)."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    identity = "function:main"
+    check_position_only_retirement(root.joinpath("ordinary"), identity, nothing())?
+    return check_position_only_retirement(root.joinpath("kept"), identity, set([identity]))
+
+
+def check_position_only_retirement(root: Path, identity: str, kept: set[str]) -> Result[None, str]:
+    """Keep the original checked and lowering slots after invalidating the frame's exact positional input."""
+    steady = dependency(root, "steady", "before")?
+    initial = store_result(snapshot(root))?
+    span = owner_span_key("origin", "src/value.incn", "variant:enum:Value:Ready")
+    frame = body_key("body-ir", "origin", identity, "checked", "value")
+    local = body_key("local", "origin", identity, "checked", "value")
+    plan = body_key("plan-function", "origin", identity, "body:main", "value")
+    page = body_key("plan-module", "origin", "src/main.incn", "checked", "value")
+    mut first = evaluated(initial, local, [steady])?
+    evaluate_captured_source(initial, first, frame, span, "20+8")?
+    lower(first, initial, plan, [steady])?
+    fold(first, initial, page, [plan])?
+    base = store_result(commit(first))?
+    reached = select_edit_readers(base, [span], [CHECKER_PROFILE, LOWERING_PROFILE], false)?
+    moved = SourceProjectionRecord(key=span, text="40+8", start=0, end=0).encoded()?
+    mut transaction = begin(base)
+    stage_put(transaction, encode_record_key(span)?, moved)
+    _ = retire_stale_readers(base, transaction, reached.direct, kept, nothing())?
+    current = store_result(commit(transaction))?
+    frame_slot = output_index_key(CHECKER_PROFILE, encode_record_key(frame)?)?
+    assert store_result(get(current, frame_slot))? is None, "the reader frame still names the previous location"
+    for selected in [(CHECKER_PROFILE, local), (LOWERING_PROFILE, plan), (LOWERING_PROFILE, page)]:
+        profile, output = selected
+        key = output_index_key(profile, encode_record_key(output)?)?
+        assert store_result(get(current, key))? == store_result(get(base, key))?, f"the move changed {output.family}"
     return Ok(None)
 
 
