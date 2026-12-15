@@ -13,13 +13,16 @@ from pub::incan_platform.store import (
     commit,
     delete,
     finish_frame_reads,
+    fork,
     get,
     keys_with_prefix,
+    locate_value,
     measure_frame_reads,
     put,
     read_counts,
 )
 from pub::incan_platform.store.disk import root as disk_root
+from pub::incan_platform.store.index import Location
 from pub::incan_platform.store import snapshot as store_snapshot
 from pub::incan_platform.store.memory import root as memory_root
 from pub::incan_platform.trace import Operation
@@ -38,6 +41,9 @@ from pub::internal_models import (
     decode_graph_body_values,
     decode_namespace_header,
     encode_compiled_body_rows,
+    NamespaceReference,
+    decode_namespace_references,
+    encode_namespace_references,
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily
 from pub::internal_models.namespace_references import (
@@ -996,6 +1002,7 @@ pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[Non
     match reusable_evaluation(published.snapshot, interface_key, CHECKER_PROFILE)?:
         Some(found) => assert found.value == b"interface"
         None => return Err("a published namespace has no positioned interface")
+    verify_positioned_interface(published.snapshot, namespace_key("main", "main.incn"), interface_key)?
     layout_key = namespace_layout_key("main", "main.incn")
     match reusable_evaluation(published.snapshot, layout_key, CHECKER_PROFILE)?:
         Some(found) => assert found.value == b"compiler planning facts"
@@ -1006,3 +1013,44 @@ pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[Non
     assert reusable_evaluation(edited.snapshot, interface_key, CHECKER_PROFILE)?.is_none()
     assert reusable_evaluation(edited.snapshot, layout_key, CHECKER_PROFILE)?.is_none()
     return Ok(None)
+
+
+def verify_positioned_interface(selected: Snapshot, namespace: RecordKey, key: RecordKey) -> Result[None, str]:
+    """Keep the original binding and one frame read across publication, replacement, and an older selection."""
+    namespace_address = encode_record_key(namespace)?
+    interface_address = encode_record_key(key)?
+    location = required_location(selected, interface_address)?
+    container = required_location(selected, namespace_address)?
+    assert location.is_embedded() and location.segment == container.segment
+
+    legacy_root = store_result(store_snapshot(memory_root()))?
+    legacy = store_result(commit(put(begin(legacy_root), interface_address, b"interface")))?
+    legacy_location = required_location(legacy, interface_address)?
+    assert not legacy_location.is_embedded() and legacy_location.digest == location.digest
+    assert store_result(get(legacy, interface_address))? == Some(b"interface")
+
+    reference = NamespaceReference(
+        key=key, segment=location.segment, offset=location.offset, length=location.length,
+        frame_digest=location.digest, value_digest=hexlify(sha256.digest(b"interface")),
+    )
+    assert decode_namespace_references(encode_namespace_references([reference])?)? == [reference]
+
+    branch = store_result(fork(selected, "replaced"))?
+    replaced = store_result(commit(put(begin(branch), namespace_address, b"replacement")))?
+    assert store_result(get(replaced, namespace_address))? == Some(b"replacement")
+    measure_frame_reads(true)
+    value = store_result(get(replaced, interface_address))
+    reads = finish_frame_reads()
+    assert value? == Some(b"interface")
+    assert [(read.key, read.reads) for read in reads] == [(interface_address, 1)]
+    retired = store_result(commit(delete(begin(replaced), interface_address)))?
+    assert store_result(get(retired, interface_address))? is None
+    assert store_result(get(selected, interface_address))? == Some(b"interface")
+    return Ok(None)
+
+
+def required_location(selected: Snapshot, key: str) -> Result[Location, str]:
+    """Return the authenticated index address of a fixture value."""
+    match store_result(locate_value(selected, key))?:
+        Some(found) => return Ok(found)
+        None => return Err(f"missing published key {key}")

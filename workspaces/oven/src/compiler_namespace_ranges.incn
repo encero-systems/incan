@@ -1,0 +1,80 @@
+"""Place the positioned checked interface inside its already admitted namespace row."""
+
+from std.primitives.crumb import Budget
+from rust::std::vec import Vec
+from std.primitives.crumb.encoding_buffer import offset_table_length, valid_offset_width
+from std.primitives.crumb.encoding_cursor import EncodingCursor
+from std.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
+from std.primitives.crumb.encoding_index import offset_at
+from std.primitives.views import MappedFile, MappedView
+from pub::incan_platform.store import Transaction
+from pub::incan_platform.store.value_ranges import stage_value_range
+
+# The largest row prefix holds the envelope, description reference and all ten eight-byte field boundaries.
+const NAMESPACE_PREFIX_BYTES: int = 160
+const DESCRIPTION_DIGEST_BYTES: int = 32
+const INTERFACE_FIELD: int = 2
+
+
+pub def stage_checked_interface(
+    mut transaction: Transaction, namespace: str, interface: str, encoded: Borrowed[bytes], length: int,
+) -> Result[None, str]:
+    """
+    1. Locate the interface in the prefix of the namespace record the compiler codec admitted.
+    2. Bind its staged key without changing the existing payload or frame digest.
+    """
+    # 1. Only the field table is needed here. Body IR can be larger than the interface and precedes it on the wire.
+    count = min([len(encoded), NAMESPACE_PREFIX_BYTES]).saturating_resize[usize]()
+    mut prefix: bytes = b""
+    Vec.extend_from_slice(prefix, encoded.as_slice().split_at(count).0)
+    owner = MappedFile.owned(prefix)?
+    view = match owner.view(0, owner.len()):
+        Some(found) => found
+        None => return Err("the checked namespace has no field table")
+    offset = interface_offset(view, length, len(encoded)).map_err((error) => error.message())?
+
+    # 2. The store independently requires the selected range to supply the exact staged value.
+    stage_value_range(transaction, interface, namespace, offset)
+    return Ok(None)
+
+
+def interface_offset(prefix: MappedView, length: int, total: int) -> Result[int, BinaryError]:
+    """Find the admitted binary payload by field position, including the cell's shortest length prefix."""
+    mut budget = Budget.create(NAMESPACE_PREFIX_BYTES * 4, NAMESPACE_PREFIX_BYTES, 2).map_err((e) => primitive(e, 0))?
+    mut cursor = EncodingCursor.create(prefix)?
+    if cursor.take(7, budget)?.to_bytes() != b"CRMB\x01\x01\x00":
+        return Err(failure(BinaryFailure.UnsupportedProfile, 0))
+    _ = cursor.length(budget)?
+    if cursor.length(budget)? != 1 or cursor.byte(budget)? != 1:
+        return Err(failure(BinaryFailure.MissingDescription, cursor.absolute()))
+    selector = cursor.frame(budget)?.to_bytes()
+    fields = namespace_field_count(selector, cursor.absolute())?
+    _ = cursor.take(DESCRIPTION_DIGEST_BYTES, budget)?
+    if cursor.length(budget)? != 1 or cursor.length(budget)? != 0:
+        return Err(failure(BinaryFailure.RecordIndex, cursor.absolute()))
+
+    field_bytes = cursor.length(budget)?
+    field_origin = cursor.absolute()
+    width = cursor.byte(budget)?
+    if not valid_offset_width(width) or field_bytes != total - field_origin:
+        return Err(failure(BinaryFailure.InvalidOffsets, field_origin))
+    table_length = offset_table_length(fields, width).map_err((e) => primitive(e, field_origin))?
+    table_origin = cursor.absolute()
+    table = cursor.take(table_length, budget)?
+    left = offset_at(table, INTERFACE_FIELD, width, table_origin, budget)?
+    right = offset_at(table, INTERFACE_FIELD + 1, width, table_origin, budget)?
+    data_origin = cursor.absolute()
+    if right > total - data_origin or right < left or right - left <= length:
+        return Err(failure(BinaryFailure.InvalidOffsets, table_origin))
+    return Ok(data_origin + right - length)
+
+
+def namespace_field_count(selector: bytes, origin: int) -> Result[int, BinaryError]:
+    """Recognize the admitted namespace layouts that carry an identity proof and positioned interface."""
+    if selector == b"grnam4\x00":
+        return Ok(7)
+    if selector == b"grnam5\x00":
+        return Ok(8)
+    if selector == b"grnam6\x00":
+        return Ok(9)
+    return Err(failure(BinaryFailure.InvalidSelector, origin))

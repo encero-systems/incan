@@ -126,7 +126,8 @@ fn description() -> Description {
     )
 }
 
-/// Admit only a canonical namespace record key and a bounded frame in a content-named segment.
+/// Admit a canonical namespace record key and bounded bytes in a content-named segment. A positioned interface may
+/// select the store's embedded range, whose signed offset encodes a physical start and whose length excludes a key.
 fn validate(reference: &NamespaceReference) -> Result<(), String> {
     let (origin, module) = (&reference.key.origin, &reference.key.identity);
     let key = encode_record_key(&reference.key)?;
@@ -139,12 +140,13 @@ fn validate(reference: &NamespaceReference) -> Result<(), String> {
     {
         return Err("invalid namespace frame authority".into());
     }
-    let maximum = MAX_CHECKER_ROW_BYTES + record_length(key.len()) + 8;
-    if reference.offset < 0
-        || reference.length <= maximum - MAX_CHECKER_ROW_BYTES
-        || reference.length > maximum
-        || reference.frame_digest.len() != 32
-    {
+    let prefix = record_length(key.len()) + 8;
+    let valid_extent = if reference.offset < -1 && reference.key.family == NAMESPACE_INTERFACE_FAMILY {
+        (1..=MAX_CHECKER_ROW_BYTES).contains(&reference.length)
+    } else {
+        reference.offset >= 0 && (prefix + 1..=prefix + MAX_CHECKER_ROW_BYTES).contains(&reference.length)
+    };
+    if !valid_extent || reference.frame_digest.len() != 32 {
         return Err("invalid namespace frame extent or digest".into());
     }
     Ok(())
