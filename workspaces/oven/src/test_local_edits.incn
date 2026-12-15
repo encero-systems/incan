@@ -250,15 +250,32 @@ def check_documentation_replay(form: DocumentationForm) -> Result[None, str]:
 
 
 def check_documentation_native_reuse() -> Result[None, str]:
-    """Exercise provider archive selection and ordinary consumer replay through the installed build command."""
+    """Prove the installed driver reuses native code for both source placements and profiles."""
     scratch = scratch_directory()?
-    root = scratch.path()
-    store = root.joinpath("bakery")
+    for joined in [false, true]:
+        name = "joined" if joined else "standalone"
+        root = scratch.path().joinpath(name)
+        store = root.joinpath("bakery")
+        app, library = prepare_position_fixture(root, joined)?
+        for profile in ["debug", "release"]:
+            check_position_edits(app, library, store, profile, joined)?
+        stop_example_engine(binary(), store)?
+    return Ok(None)
+
+
+def prepare_position_fixture(root: Path, joined: bool) -> Result[tuple[Path, Path], str]:
+    """Select the same provider with either Incan alone or the existing native callback fixture."""
     app = root.joinpath("ordinary")
     provider = root.joinpath("doc_provider")
     make_directory(provider.joinpath("src"))?
     make_directory(app.joinpath("src"))?
-    write(provider.joinpath("loaf.toml"), "[project]\nname = \"doc_provider\"\nversion = \"0.1.0\"\n")?
+    mut project = "[project]\nname = \"doc_provider\"\nversion = \"0.1.0\"\n"
+    if joined:
+        project += "[incan.source]\nroot = 'src'\n[rust]\nname = 'doc_provider_native'\ntype = 'lib'\n"
+        project += "build-script = false\n[rust.source]\nroot = 'rust'\n"
+        make_directory(provider.joinpath("rust/src"))?
+        write(provider.joinpath("rust/src/lib.rs"), native("0"))?
+    write(provider.joinpath("loaf.toml"), project)?
     manifest = "[project]\nname = \"ordinary\"\nversion = \"0.1.0\"\n[project.scripts]\nmain = \"src/main.incn\"\n"
     write(app.joinpath("loaf.toml"), manifest + "[dependencies]\ndoc_provider = { path = \"../doc_provider\" }\n")?
     write(
@@ -267,42 +284,61 @@ def check_documentation_native_reuse() -> Result[None, str]:
         + "def main() -> None:\n    if get_or(\"DOCSTRING_POSITION_PROBE\", \"\") != \"\":\n        second(-1)\n"
         + "    println(second(identity(first())))\n",
     )?
-    library = provider.joinpath("src/lib.incn")
-    for profile in ["debug", "release"]:
-        write(library, native_documentation_provider("The first text with padding.", 3))?
-        _ = run(oven(), ["update", "doc_provider"], app, store)?
-        arguments = ["run", "src/main.incn", "--profile", profile]
-        assert run(binary(), arguments, app, store)?.printed.strip() == "6"
-        for label, documentation in [
-            ("same-length", "The other text with padding."),
-            ("longer", "A longer docstring on a single line."),
-            ("multiline", "Short text.\n\n    More text. "),
-        ]:
-            write(library, native_documentation_provider(documentation, 3))?
-            trace = attempt_trace(root, f"{profile}-{label}")?
-            _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace))?
-            assert run(binary(), arguments, app, store, Some(trace))?.printed.strip() == "6"
-            operations = native_library_work(trace)?
-            assert len(operations) == 0, f"{profile} {label}: {operations}"
-        failure_trace = attempt_trace(root, f"{profile}-authored-failure")?
-        check_docstring_failure(app, store, arguments, failure_trace)?
-        write(library, native_documentation_provider("Short text.\n\n    More text. ", 4))?
-        trace = attempt_trace(root, f"{profile}-signature")?
+    return Ok((app, provider.joinpath("src/lib.incn")))
+
+
+def check_position_edits(app: Path, library: Path, store: Path, profile: str, joined: bool) -> Result[None, str]:
+    """Build each provider edit and check both program launch routes at the authored failure line."""
+    baseline_doc = "The first text with padding."
+    longer = "A longer docstring on a single line."
+    multiline = "A description.\n\n    Another paragraph."
+    build = ["build", "src/main.incn", "--profile", profile]
+    source = native_documentation_provider(baseline_doc, 3, joined)
+    write(library, source)?
+    _ = run(oven(), ["update", "doc_provider"], app, store)?
+    _ = run(binary(), build, app, store)?
+    final_documentation = native_documentation_provider(multiline, 3, joined)
+    above = final_documentation.replace("pub def second", "# Above the next declaration.\npub def second")
+    inside = above.replace("    if value < 0:", "    # Inside a body.\n    if value < 0:")
+    blank = inside.replace("    if value < 0:", "\n    if value < 0:")
+    for label, edited in [
+        ("same-length", native_documentation_provider("The other text with padding.", 3, joined)),
+        ("equal-byte-multiline", native_documentation_provider("Short text.\n\n    More text. ", 3, joined)),
+        ("longer", native_documentation_provider(longer, 3, joined)),
+        ("multiline", final_documentation),
+        ("comment-above", above),
+        ("comment-inside", inside),
+        ("blank", blank),
+        ("remove-comment", blank.replace("# Above the next declaration.\n", "")),
+    ]:
+        write(library, edited)?
+        trace = attempt_trace(app, f"{profile}-{label}")?
         _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace))?
-        assert run(binary(), arguments, app, store, Some(trace))?.printed.strip() == "7"
+        _ = run(binary(), build, app, store, Some(trace))?
+        expected = len(edited.split("panic_any(\"docstring position probe\")")[0].split("\n"))
+        check_docstring_failure(app, store, profile, trace, expected)?
         operations = native_library_work(trace)?
-        assert len(operations) >= 2, f"{profile}: the signature edit must compile both units: {operations}"
-    return stop_example_engine(binary(), store)
+        assert len(operations) == 0, f"{profile} {label}: {operations}"
+    write(library, native_documentation_provider(multiline, 4, joined))?
+    trace = attempt_trace(app, f"{profile}-signature")?
+    _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace))?
+    arguments = ["run", "src/main.incn", "--profile", profile]
+    assert run(binary(), arguments, app, store, Some(trace))?.printed.strip() == "7"
+    operations = native_library_work(trace)?
+    assert len(operations) >= 2, f"{profile}: the signature edit must compile both units: {operations}"
+    return Ok(None)
 
 
-def native_documentation_provider(documentation: str, default_value: int) -> str:
+def native_documentation_provider(documentation: str, default_value: int, joined: bool) -> str:
     """Retain a generic callable and two closures on opposite sides of the edited source geometry."""
+    rust_import = "from rust::doc_provider_native import native_value\n" if joined else ""
+    rust_call = " + native_value()" if joined else ""
     return (
-        "from rust::std::panic import panic_any\n\n"
+        "from rust::std::panic import panic_any\n" + rust_import + "\n"
         + f"pub def first(value: int = {default_value}) -> int:\n"
         + f"    \"\"\"{documentation}\"\"\"\n"
         + "    local: Callable[(int) -> int] = (amount) => amount + 1\n"
-        + "    return local(value)\n\n"
+        + f"    return local(value){rust_call}\n\n"
         + "pub def identity[T](value: T) -> T:\n    return value\n\n"
         + "pub def second(value: int) -> int:\n"
         + "    if value < 0:\n        panic_any(\"docstring position probe\")\n"
@@ -311,27 +347,29 @@ def native_documentation_provider(documentation: str, default_value: int) -> str
     )
 
 
-def check_docstring_failure(app: Path, store: Path, arguments: list[str], trace: Path) -> Result[None, str]:
-    """The same linked consumer reports the current authored line when the provider panics."""
-    mut command = Command.new(binary())
-    _ = command.args(arguments).current_dir(app.0)
-    _ = command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0).env("DOCSTRING_POSITION_PROBE", "1")
-    outcome = command.output().map_err((error) => str(error))?
-    errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
-    assert not outcome.status.success(), "the authored-location probe must fail"
-    assert "docstring position probe" in errors and "src/lib.incn:15:" in errors, errors
-    assert len(native_library_work(trace)?) == 0, "the failure must come from the already linked executable"
+def check_docstring_failure(app: Path, store: Path, profile: str, trace: Path, line: int) -> Result[None, str]:
+    """The executable and Oven's launch both display the current authored line and column."""
+    direct = app.joinpath(f"target/incan/{profile}/bin/ordinary")
+    managed = ["run", "src/main.incn", "--profile", profile]
+    for program, arguments in [(direct.0, []), (binary(), managed)]:
+        mut command = Command.new(program)
+        _ = command.args(arguments).current_dir(app.0)
+        _ = command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0).env("DOCSTRING_POSITION_PROBE", "1")
+        outcome = command.output().map_err((error) => str(error))?
+        errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+        assert not outcome.status.success(), "the authored-location probe must fail"
+        assert "docstring position probe" in errors and f"src/lib.incn:{line}:9" in errors, errors
     return Ok(None)
 
 
 def native_library_work(trace: Path) -> Result[list[str], str]:
-    """Count native compilation and linker entries without counting source checking or record publication."""
+    """Count native code generation for standalone and joined units."""
     mut work: list[str] = []
     for record in engine_trace_records(trace)?:
         if not json_text_is(record, "operation", "invocation") or not json_text_is(record, "kind", "begin"):
             continue
         name = required_text(record, "function")?
-        if name.endswith("::native_compile") or name.endswith("::run_linker"):
+        if name.endswith("::native_compile") or name.endswith("::mixed_native_compile"):
             work.append(name)
     return Ok(work)
 
