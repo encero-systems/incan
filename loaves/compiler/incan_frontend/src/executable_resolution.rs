@@ -686,9 +686,16 @@ fn retain_declaration(module: &mut BodyIrModule, declaration: ExecutableDeclarat
         ExecutableDeclaration::Body(body) => {
             module.bodies.push(*body);
         }
-        ExecutableDeclaration::CompiledCallableFrame { mut frame, callables } => {
+        ExecutableDeclaration::CompiledCallableFrame {
+            mut frame,
+            callables,
+            native_symbol,
+        } => {
             crate::body_ir::retain_published_frame(&mut frame);
-            if let Some(callable) = incan_semantics_core::body_ir::LoafCallable::from_owned_frame(frame) {
+            if let Some(symbol) = native_symbol
+                && let Some(callable) =
+                    incan_semantics_core::body_ir::LoafCallable::from_published_frame(frame, &symbol)
+            {
                 module.loaf_callables.push(callable);
             }
             retain_native_callables(module, callables);

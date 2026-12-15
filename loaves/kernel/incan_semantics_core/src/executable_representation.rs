@@ -131,7 +131,8 @@ use crate::body_ir::{
 /// Version 70 retains checked primitive predicates for final-state reconstruction of newtypes.
 /// Version 71 retains checked provider-operation authority.
 /// Version 72 carries checked callable result dependencies in executable declaration frames.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 73;
+/// Version 74 binds compiled callable frames to the emitted name selected by their native plan.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 74;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned
@@ -309,6 +310,8 @@ pub enum ExecutableDeclaration {
         frame: Box<Body>,
         /// Producer-selected native callees used by retained default computations.
         callables: Vec<crate::body_ir::LoafCallable>,
+        /// The exact identifier exported by this Loaf's native plan. A source-only publication has no native item.
+        native_symbol: Option<String>,
     },
     /// A generic wrapper, original and initializer template close together and use the checked per-instance policy.
     GenericDecoratedBody {
@@ -417,8 +420,17 @@ impl ExecutableDeclaration {
             Self::NativeBody { body, callables } => (!callables.is_empty() && valid_native_calls(callables))
                 .then_some(body.canonical.as_ref())
                 .flatten(),
-            Self::CompiledCallableFrame { frame, callables } => crate::body_ir::LoafCallable::compiled_identity(frame)
-                .filter(|_| frame.block.stmts.is_empty() && valid_native_calls(callables)),
+            Self::CompiledCallableFrame {
+                frame,
+                callables,
+                native_symbol,
+            } => crate::body_ir::LoafCallable::compiled_identity(frame).filter(|identity| {
+                frame.block.stmts.is_empty()
+                    && valid_native_calls(callables)
+                    && native_symbol
+                        .as_deref()
+                        .is_none_or(|symbol| crate::body_ir::LoafCallable::compiled_symbol_matches(symbol, identity))
+            }),
             Self::InvocationDecoratedBody { .. } => None,
             Self::GenericDecoratedBody {
                 body,
