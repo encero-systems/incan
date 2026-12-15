@@ -464,13 +464,25 @@ mod tests {
         Ok(())
     }
 
-    /// A differing parameter type is a differing declaration; a differing return type is too.
+    /// Parameter and return types distinguish declarations. Callback storage preserves the checked callback shape.
     #[test]
-    fn signature_tracks_types_in_both_positions() {
+    fn signature_tracks_types_in_both_positions() -> Result<(), Box<dyn std::error::Error>> {
         let str_type = IncanType::Primitive(IncanPrimitiveType::Str);
         let int_type = IncanType::Primitive(IncanPrimitiveType::Int);
         assert_ne!(signature([&str_type], &int_type), signature([&int_type], &int_type));
         assert_ne!(signature([&str_type], &int_type), signature([&str_type], &str_type));
+
+        let callback = crate::types::function_type(Vec::new(), int_type.clone());
+        let source = signature([&callback], &str_type).ok_or("missing checked callback signature")?;
+        for storage in [
+            crate::OWNED_CALLABLE_STORAGE,
+            crate::MUTABLE_CALLABLE_STORAGE,
+            crate::BORROWING_CALLABLE_STORAGE,
+        ] {
+            let stored = crate::types::generic(storage.to_string(), vec![callback.clone()]);
+            assert_eq!(signature([&stored], &str_type).as_ref(), Some(&source));
+        }
+        Ok(())
     }
 
     /// The rendering is persisted and compared across edits, so it must carry no offset at all.
