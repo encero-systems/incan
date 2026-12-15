@@ -301,7 +301,7 @@ def check_position_edits(app: Path, library: Path, store: Path, profile: str, jo
     _ = run(oven(), ["update", "doc_provider"], app, store)?
     _ = run(binary(), build, app, store)?
     final_documentation = native_documentation_provider(multiline, 3, joined)
-    above = final_documentation.replace("pub def second", "# Above the next declaration.\npub def second")
+    above = final_documentation.replace("pub def first", "# Above the next declaration.\npub def first")
     inside = above.replace("    if value < 0:", "    # Inside a body.\n    if value < 0:")
     blank = inside.replace("    if value < 0:", "\n    if value < 0:")
     for label, edited in [
