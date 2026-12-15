@@ -6,7 +6,7 @@ from reference_cache import reference_cache_root
 from release_helpers import reclaim_release_scratch
 from release_receipts import phase
 from release_residents import ReleaseResidents
-from release_run import ReleaseRun, release_step
+from release_run import ReleasePaths, ReleaseRun, release_step
 from release_support import (
     BackgroundStep,
     append_timing,
@@ -16,6 +16,17 @@ from release_support import (
     reference_worker_arguments,
     start_background_step,
 )
+
+
+pub const SEED_BRIDGE_SOURCE: str = "seed-bridge-source"
+pub const SEED_TOOL_SOURCE: str = "seed-tool-source"
+
+
+pub def seed_projection_scratch(paths: ReleasePaths, keep_trees: bool) -> list[Path]:
+    """The seed-projected checkouts the release can retire after the qualified compiler and registry are ready."""
+    if keep_trees:
+        return []
+    return [paths.output.joinpath(SEED_TOOL_SOURCE), paths.output.joinpath(SEED_BRIDGE_SOURCE)]
 
 
 pub def finish_seed[T](run: ReleaseRun, worker: BackgroundStep, outcome: Result[T, str]) -> Result[tuple[T, Path], str]:
