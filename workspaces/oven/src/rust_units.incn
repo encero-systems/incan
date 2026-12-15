@@ -98,7 +98,8 @@ from rust_build import (
 )
 from rust_binaries import compile_binary
 from rust_scheduler import RustUnitSchedule, unit_reservation
-from rust_unit_receipts import baked_caller_plan, receipt_document, receipt_units
+from rust_unit_receipts import baked_caller_plan, read_receipt, receipt_document, receipt_units
+from apple_sdk import defer_sdk_link_diagnostic
 from rust_worker_reply import RustWorkerReply, completed_scheduled_unit
 from pub::incan_platform.error_text import io_result
 
@@ -364,6 +365,7 @@ def scheduler_executable() -> Result[str, str]:
 
 pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, reply: Path) -> Result[RustWorkerReply, str]:
     """Compile exactly one parent-admitted facet against its completed dependency receipt."""
+    defer_sdk_link_diagnostic()
     mut worker_request = prepared_build(request)?
     root = Path(worker_request.project).resolve().map_err((error) => f"cannot {error.message()}")?
     demand = LocalDemand(
