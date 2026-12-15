@@ -30,7 +30,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(METADATA.contains("std::toml::parse"));
     basic_config(Level::WARN, LogFormat::HUMAN, LogStyle::MINIMAL, ColorPolicy::NEVER, "stdout".to_owned())?;
     record_warning()?;
-    println!("ordinal map visible: {}", std::mem::size_of::<OrdinalMap<String>>() > 0);
+    let keys = [String::from("first"), String::from("zürich"), String::from("third")];
+    let ordinals = OrdinalMap::<String>::from_keys(&keys).map_err(|error| format!("{error:?}"))?;
+    assert_eq!(ordinals.get(keys[0].clone()), Some(0));
+    assert_eq!(ordinals.get(keys[1].clone()), Some(1));
+    assert_eq!(ordinals.require(keys[2].clone()).ok(), Some(2));
+    assert_eq!(ordinals.get(String::from("missing")), None);
+    assert!(ordinals.require(String::from("missing")).is_err());
     Ok(())
 }
 
