@@ -1,0 +1,14 @@
+[project]
+name = "interop_receipt"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[rust]
+name = "interop_receipt_native"
+type = "lib"
+build-script = false
+
+[rust.source]
+root = "rust"

@@ -1,0 +1,69 @@
+"""Read identity columns and addresses from the selected compiler graph publications."""
+
+from std.json import JsonValue
+from error_text import json_result
+from graph_cache import GraphUnit
+from graph_identity import keyed
+from graph_queries import text
+from files import json_text, parse_json
+from json_fields import required_items, string_value
+from observation import Ledger
+from toolchain import Toolchain
+
+
+pub def dependency_reference(unit: GraphUnit, mut ledger: Ledger) -> Result[JsonValue, str]:
+    """
+    Address original immutable graph bytes by digest, retaining their package and source-anchor provenance. The digest
+    comes through the requesting project's artifact observations, so a settled graph is hashed once, not per export.
+    """
+    mut fields: Dict[str, JsonValue] = {}
+    fields["id"] = JsonValue.string(f"graph:sha256:{ledger.digest(unit.path)?}")
+    fields["graph"] = JsonValue.string(unit.path.0)
+    fields["root_path"] = JsonValue.string(unit.root.0)
+    fields["package"] = JsonValue.string(unit.package)
+    fields["version"] = JsonValue.string(unit.version)
+    return Ok(JsonValue.object(fields))
+
+
+pub def provider_keys(paths: list[GraphUnit], toolchain: Toolchain) -> Result[list[JsonValue], str]:
+    """Read only identity columns from published declarations; dependency payloads never enter an export."""
+    columns = [JsonValue.string(field) for field in ["record", "id", "kind", "stable_identity"]]
+    fields = json_text(JsonValue.object({"declaration": JsonValue.array(columns)}))?
+    mut records: list[JsonValue] = []
+    for unit in paths:
+        mut package = unit.package.clone()
+        for line in unit.read_graph(toolchain, "declaration", fields)?.split("\n"):
+            if line == "":
+                continue
+            mut record = parse_json(line)?
+            if text(record, "record") == "header":
+                check_identity(unit, record)?
+                package = text(record.get("package").unwrap_or(JsonValue.null()), "name")
+            else:
+                if let Some(publication) = unit.native_publication:
+                    mut declared = json_result(record.expect_object())?
+                    declared["native_publication"] = publication
+                    record = JsonValue.object(declared)
+                records.append(keyed(record, package)?)
+    return Ok(records)
+
+
+pub def check_identity(unit: GraphUnit, header: JsonValue) -> Result[None, str]:
+    """Refuse a graph whose header names no Loaf, or another Loaf or version than the unit it was read for."""
+    package = header.get("package")
+    if unit.package != "" and package is None:
+        return Err(f"{unit.path.0}: graph has no Loaf identity")
+    if let Some(value) = package:
+        if unit.package != "" and text(value, "name") != unit.package:
+            return Err(f"{unit.path.0}: graph names a different Loaf")
+        if unit.version != "" and text(value, "version") != unit.version:
+            return Err(f"{unit.path.0}: graph has a different Loaf version")
+    return Ok(None)
+
+
+pub def header_languages(header: JsonValue) -> Result[list[str], str]:
+    """The languages a graph header says its facts are in."""
+    mut names: list[str] = []
+    for language in required_items(header, "languages")?:
+        names.append(string_value(language)?)
+    return Ok(names)
