@@ -3,6 +3,9 @@
 
 mod crumb;
 mod paths;
+mod store_rows;
+
+pub use store_rows::project_store_rows;
 
 use crate::CodegraphRecord;
 use crumb::{
@@ -293,15 +296,7 @@ impl GraphArtifact {
             if !group.is_empty() && entry.kind != "header" && !selected {
                 continue;
             }
-            let mut value = self.value(entry)?;
-            if entry.kind != "header"
-                && let Some(kept) = fields.get(&entry.kind)
-                && let Some(object) = value.as_object_mut()
-            {
-                object.retain(|field, _| kept.contains(field));
-            }
-            paths::restore(&mut value, root);
-            records.push(value);
+            records.push(project_value(self.value(entry)?, &entry.kind, root, fields));
         }
         Ok(records)
     }
@@ -315,23 +310,40 @@ impl GraphArtifact {
             .get(&entry.kind)
             .and_then(|codec| codec.read(&self.payload[offset..offset + length], &entry.id))
             .ok_or_else(|| GraphArtifactError::Malformed("graph Crumb row does not match its index".into()))?;
-        let Value::Object(mut value) = decode_graph_value(&payload, &self.index.fields)? else {
-            return Err(GraphArtifactError::Malformed("expected graph record fields".into()));
-        };
-        if value.contains_key("record") || value.contains_key("id") {
-            return Err(GraphArtifactError::Malformed("repeated graph record identity".into()));
-        }
-        value.insert("record".into(), Value::String(entry.kind.clone()));
-        if !entry.id.is_empty() {
-            value.insert("id".into(), Value::String(entry.id.clone()));
-        }
-        if entry.kind == "header"
-            && value.get("schema_version").and_then(Value::as_u64) != Some(u64::from(crate::CODEGRAPH_SCHEMA_VERSION))
-        {
-            return Err(GraphArtifactError::Malformed("unsupported graph wire schema".into()));
-        }
-        Ok(Value::Object(value))
+        record_value(&payload, &self.index.fields, &entry.kind, &entry.id)
     }
+}
+
+/// Admit the decoded row's identity and header schema for both storage placements.
+fn record_value(payload: &[u8], fields: &[String], kind: &str, id: &str) -> Result<Value, GraphArtifactError> {
+    let Value::Object(mut value) = decode_graph_value(payload, fields)? else {
+        return Err(GraphArtifactError::Malformed("expected graph record fields".into()));
+    };
+    if value.contains_key("record") || value.contains_key("id") {
+        return Err(GraphArtifactError::Malformed("repeated graph record identity".into()));
+    }
+    if kind == "header"
+        && value.get("schema_version").and_then(Value::as_u64) != Some(u64::from(crate::CODEGRAPH_SCHEMA_VERSION))
+    {
+        return Err(GraphArtifactError::Malformed("unsupported graph wire schema".into()));
+    }
+    value.insert("record".into(), Value::String(kind.to_owned()));
+    if !id.is_empty() {
+        value.insert("id".into(), Value::String(id.to_owned()));
+    }
+    Ok(Value::Object(value))
+}
+
+/// Apply the same consumer field selection and source anchoring to any admitted graph row.
+fn project_value(mut value: Value, kind: &str, root: &Path, fields: &BTreeMap<String, Vec<String>>) -> Value {
+    if kind != "header"
+        && let Some(kept) = fields.get(kind)
+        && let Some(object) = value.as_object_mut()
+    {
+        object.retain(|field, _| kept.contains(field));
+    }
+    paths::restore(&mut value, root);
+    value
 }
 
 /// Prepare each registered row model once per graph, for both the writer and the lazy reader.
@@ -420,6 +432,7 @@ mod tests {
     }
 
     /// Index each row independently and give repeated rows of one kind the same external model.
+    /// Independently published rows use the portable artifact projection.
     #[test]
     fn every_indexed_graph_record_is_an_independent_crumb_row() -> Result<(), Box<dyn std::error::Error>> {
         let records = vec![
@@ -476,6 +489,19 @@ mod tests {
             super::paths::restore(value, Path::new("."));
         }
         assert_eq!(graph.records(Path::new("."), "")?, expected);
+
+        let mut transfer = Vec::new();
+        graph.write_store_rows(&mut transfer)?;
+        let (_, rows) = std::str::from_utf8(&transfer)?
+            .split_once('\n')
+            .ok_or("missing transfer origins")?;
+        let mut projected = Vec::new();
+        super::project_store_rows(rows.as_bytes(), Path::new("."), &Default::default(), &mut projected)?;
+        let presented = std::str::from_utf8(&projected)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<serde_json::Value>, _>>()?;
+        assert_eq!(presented, expected);
         Ok(())
     }
 
