@@ -383,7 +383,10 @@ pub(super) fn check_collected_modules(
     loop {
         let (attempt, warnings) =
             capture_warning_output(|| checked_attempt(&request, &graph_body_records, collected.take()));
-        if !matches!(&attempt, Ok(CheckedAttempt::Reopen(..))) {
+        if !matches!(
+            &attempt,
+            Ok(CheckedAttempt::Reopen(..) | CheckedAttempt::ReopenNamespaces(..))
+        ) {
             for warning in warnings {
                 emit_warning_output(warning);
             }
@@ -392,6 +395,10 @@ pub(super) fn check_collected_modules(
             CheckedAttempt::Complete(mut program) => {
                 program.body_evaluations = program.body_evaluations.saturating_add(prior_body_evaluations);
                 return Ok(program);
+            }
+            CheckedAttempt::ReopenNamespaces(sources, body_evaluations) => {
+                prior_body_evaluations = prior_body_evaluations.saturating_add(body_evaluations);
+                graph_body_records.reopen_namespace_headers(sources)?;
             }
             CheckedAttempt::Reopen(changes, current, body_evaluations) => {
                 prior_body_evaluations = prior_body_evaluations.saturating_add(body_evaluations);

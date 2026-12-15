@@ -92,6 +92,17 @@ impl CompilationAnalysis {
         self.namespace_bodies.contains(path)
     }
 
+    /// Identify only retained namespaces that contributed an exact external requirement to this check.
+    pub fn namespaces_requiring(
+        &self,
+        identity: &incan_semantics_core::CanonicalSymbolId,
+    ) -> impl Iterator<Item = &str> {
+        self.lowering_namespaces
+            .iter()
+            .filter(move |header| header.package_roots.contains(identity))
+            .map(|header| header.source.as_str())
+    }
+
     /// Borrow the exact executable frame for a selected source when a consumer needs its body.
     pub fn namespace_body_for_path(
         &self,
