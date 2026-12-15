@@ -180,17 +180,14 @@ fn a_reexport_adopts_the_matching_entrypoint_identity_issue1298() {
     let mut matching = constant("cap", Some(canonical("limit")));
     matching.identity.source_path = vec!["entry".to_string(), "cap".to_string()];
     let other = constant("cap", Some(canonical("other")));
-    let entrypoint = HashMap::from([("cap".to_string(), vec![other.clone(), matching.clone()])]);
-
-    let projected = provider.projected_through_reexport("cap", Some(&entrypoint));
+    let projected = provider.projected_through_reexport("cap", &[&other, &matching]);
     assert_eq!(projected.name, "cap");
     assert_eq!(projected.identity.source_path, matching.identity.source_path);
 
-    let lone = HashMap::from([("cap".to_string(), vec![other.clone()])]);
-    let projected = provider.projected_through_reexport("cap", Some(&lone));
+    let projected = provider.projected_through_reexport("cap", &[&other]);
     assert_eq!(projected.identity.canonical, other.identity.canonical);
 
-    let projected = provider.projected_through_reexport("cap", None);
+    let projected = provider.projected_through_reexport("cap", &[]);
     assert_eq!(projected.identity.source_path, provider.identity.source_path);
     assert_eq!(projected.identity.canonical, provider.identity.canonical);
 }

@@ -138,16 +138,18 @@ impl CompilationAnalysis {
     }
 
     /// Validate inherited receiver arguments in the same authenticated selection the request passes to lowering.
+    /// Validation is the last reader of the source receiver facts, so it takes their ownership from the analysis.
     pub fn validate_receiver_inheritance(
-        &self,
+        &mut self,
         selection: &ReceiverSelection,
         modules: &[ParsedModule],
         published: &[incan_semantics_core::body_ir::BodyIrModule],
         package: Option<&str>,
     ) -> Result<(), CliDiagnosticFailure> {
+        let source_receivers = std::mem::take(&mut self.source_receivers);
         selection.validate(
             modules,
-            &self.source_receivers,
+            &source_receivers,
             |index| self.namespace_bodies.declarations(&modules[index].file_path),
             |index| {
                 let source = &modules[index].file_path;

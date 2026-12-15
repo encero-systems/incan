@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use incan_driver::loaf_publication::PreparedLoafPublication;
+use incan_driver::loaf_publication::StagedLoafPublication;
 use incan_driver::unit::{ToolchainAccess, UnitKind};
 use incan_lowering::PlanModuleSelection;
 use incan_mir_plan_native::CompactAdmissionPin;
@@ -68,7 +68,7 @@ pub(crate) struct RustcHandoff {
     /// A test unit's collected tests, written beside the executable once it links.
     pub(crate) tests: Option<Vec<u8>>,
     /// A library unit's Loaf and the directory it is published in once the rlib exists (DD-0007).
-    pub(crate) publication: Option<(PathBuf, PreparedLoafPublication)>,
+    pub(crate) publication: Option<StagedLoafPublication>,
     /// The test files checked with generated case entries, each with the text it was checked as: the plan's spans
     /// resolve against these texts, and the checking process's record of them ends with that process. Filled when
     /// the handoff is written; a compile in the checking process reads its own record.
@@ -123,8 +123,9 @@ impl RustcHandoff {
         if let Some(tests) = self.tests {
             std::fs::write(self.output.with_extension("tests.json"), tests)?;
         }
-        if let Some((directory, publication)) = self.publication {
-            publication.write(&directory).map_err(|error| error.to_string())?;
+        if let Some(publication) = self.publication {
+            let directory = self.output.parent().ok_or("library output has no directory")?;
+            publication.publish(directory).map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -198,6 +199,11 @@ impl RustcHandoff {
         } else {
             write(&self, &path)
         };
+        if written.is_ok()
+            && let Some(publication) = self.publication.take()
+        {
+            publication.transfer();
+        }
         drop(self);
         if let Err(error) = written {
             let _ = std::fs::remove_file(&path);
@@ -234,12 +240,19 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
     )
     .entered();
     let encoded = std::fs::read(path)?;
-    let handoff: RustcHandoff = postcard::from_bytes(&encoded)?;
+    let mut handoff: RustcHandoff = postcard::from_bytes(&encoded)?;
     if timing.observes_handoff() {
         handoff.record_packet("reader", path, (encoded.len(), Sha256::digest(&encoded).into()));
     }
     drop(encoded);
+    let adopted = if let Some(publication) = &mut handoff.publication {
+        let directory = handoff.output.parent().ok_or("library output has no directory")?;
+        publication.adopt(directory).map_err(|error| error.to_string())
+    } else {
+        Ok(())
+    };
     std::fs::remove_file(path)?;
+    adopted?;
     timing.mark("rustc_handoff_read");
     crate::spans::retain_checked_sources(&handoff.checked_sources)?;
     drop(reading);
@@ -270,8 +283,8 @@ fn encode_handoff<W: Write>(handoff: &RustcHandoff, writer: W) -> Result<W, Box<
 #[cfg(test)]
 mod tests {
     use super::{
-        BTreeMap, CompactAdmissionPin, DriverIdentity, Path, PathBuf, Plan, PlanRecordProducts,
-        PreparedLoafPublication, RustcHandoff, ToolchainAccess, UnitKind, write, write_with_proof,
+        BTreeMap, CompactAdmissionPin, DriverIdentity, Path, PathBuf, Plan, PlanRecordProducts, RustcHandoff,
+        StagedLoafPublication, ToolchainAccess, UnitKind, write, write_with_proof,
     };
     use incan_mir_plan_native::{
         ADMITTED_MODULE_NOTE, NativeInterface, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE,
@@ -640,23 +653,21 @@ mod tests {
         kind: UnitKind,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let root = fixture.root.path();
-        let packet = root.join("refused.rustc-handoff");
         for failure in ["missing report", "foreign selection", "missing note"] {
             let (selection, notes) = fixture.stage_selection(SELECTION_A)?;
-            let [mut request, _] = fixture.requests(selection, Some(notes), true)?;
+            let [mut resident, mut handed] = fixture.requests(selection, Some(notes), true)?;
             let output = tempfile::tempdir_in(root)?;
-            request.output = output.path().join("probe");
-            request.sysroot = identity.sysroot.clone();
-            request.kind = kind;
-            if kind == UnitKind::Test {
-                request.tests = Some(b"[]".to_vec());
-            } else {
-                request.publication = Some((output.path().to_path_buf(), prepare_probe_loaf(output.path())?));
+            for request in [&mut resident, &mut handed] {
+                request.output = output.path().join("probe");
+                request.sysroot = identity.sysroot.clone();
+                request.kind = kind;
+                if kind == UnitKind::Test {
+                    request.tests = Some(b"[]".to_vec());
+                }
+                if failure == "missing report" {
+                    request.plan_record_report = None;
+                }
             }
-            if failure == "missing report" {
-                request.plan_record_report = None;
-            }
-            write(&request, &packet)?;
             let expected = match failure {
                 "missing report" => "no native report directory",
                 "foreign selection" => {
@@ -682,15 +693,22 @@ mod tests {
                 );
                 Ok(())
             };
-            check("resident", request.compile(identity))?;
+            if kind == UnitKind::Library {
+                resident.publication = Some(stage_probe_loaf(output.path())?);
+            }
+            check("resident", resident.compile(identity))?;
+            if kind == UnitKind::Library {
+                handed.publication = Some(stage_probe_loaf(output.path())?);
+            }
+            let packet = handed.hand_off(&mut crate::native_timing::Timing::requested())?;
             check("handoff", super::serve(&[packet.to_string_lossy().into_owned()]))?;
             assert!(!packet.exists(), "the detached entry did not consume its handoff");
         }
         Ok(())
     }
 
-    /// Prepare a real Loaf artifact set before testing that a failed native request keeps it private.
-    fn prepare_probe_loaf(directory: &Path) -> Result<PreparedLoafPublication, String> {
+    /// Stage a real Loaf artifact set before testing that a failed native request keeps it private.
+    fn stage_probe_loaf(directory: &Path) -> Result<StagedLoafPublication, String> {
         use incan_driver::loaf_publication::{prepare_executable_surface, prepare_loaf_publication};
         use incan_frontend::library_manifest::LibraryManifest;
         use incan_frontend::loaf_index::{LoafNativeClosure, NativeAnchors};
@@ -706,6 +724,7 @@ mod tests {
             None,
             None,
         )
+        .and_then(|publication| publication.stage(directory))
         .map_err(|error| error.message)
     }
 

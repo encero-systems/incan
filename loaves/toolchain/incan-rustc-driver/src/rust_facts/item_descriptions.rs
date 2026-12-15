@@ -10,7 +10,7 @@ use super::{
     display, macro_forms, resolve, sym, ty, visible_path,
 };
 use incan_lang::interop::metadata::{
-    RustImplPredicateEvidence, RustNativePredicate, RustNativePredicateRequirement, RustSizeEvidence,
+    RustImplPredicateEvidence, RustImplTemplate, RustNativePredicate, RustNativePredicateRequirement, RustSizeEvidence,
 };
 use rustc_infer::infer::TyCtxtInferExt;
 use rustc_middle::traits::ObligationCause;
@@ -624,8 +624,7 @@ pub(super) fn trait_impl_template(
     Some(recorded_impl_template(tcx, implementation, named))
 }
 
-/// Reuse the checked template without losing the dependency edges of the owner that asks for it. Each owner keeps
-/// its own metadata value for the ABI writer, which emits the keyed implementation only once.
+/// Share the checked template with each owner while preserving the dependencies that owner reads.
 pub(super) fn recorded_impl_template(
     tcx: TyCtxt<'_>,
     implementation: DefId,
@@ -670,7 +669,7 @@ fn describe_impl_template(tcx: TyCtxt<'_>, implementation: DefId, named: &mut Ha
         .collect();
     named.insert(reference.def_id);
     let id = tcx.def_path_hash(implementation);
-    RustImplementedTrait {
+    RustImplTemplate {
         definition: Some(format!(
             "{}::{:016x}{:016x}",
             tcx.crate_name(implementation.krate),
@@ -699,6 +698,7 @@ fn describe_impl_template(tcx: TyCtxt<'_>, implementation: DefId, named: &mut Ha
         predicate_evidence: Some(impl_predicate_evidence(tcx, implementation)),
         associated_type_bindings,
     }
+    .into()
 }
 
 /// Record static outlives obligations and flag clause forms whose identities the declaration row cannot express.

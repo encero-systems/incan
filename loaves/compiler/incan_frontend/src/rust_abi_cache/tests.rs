@@ -2,8 +2,8 @@ use crate::test_rows::{MutRow, run_mut_rows};
 use std::collections::{BTreeMap, BTreeSet};
 
 use incan_lang::interop::{
-    RustAssociatedTypeBinding, RustImplementedTrait, RustItemKind, RustItemMetadata, RustModuleChild,
-    RustModuleChildKind, RustModuleInfo, RustTypeInfo, RustVisibility,
+    RustAssociatedTypeBinding, RustImplTemplate, RustItemKind, RustItemMetadata, RustModuleChild, RustModuleChildKind,
+    RustModuleInfo, RustTypeInfo, RustVisibility,
 };
 
 use super::{
@@ -244,7 +244,7 @@ fn type_item(path: &str, alias_target: Option<&str>, implementations: usize) -> 
             type_params: vec!["T".to_owned()],
             alias_target: alias_target.map(str::to_owned),
             implemented_traits: (0..implementations)
-                .map(|index| RustImplementedTrait {
+                .map(|index| RustImplTemplate {
                     definition: None,
                     predicate_evidence: None,
                     path: format!("demo::Trait{index}"),
@@ -259,6 +259,7 @@ fn type_item(path: &str, alias_target: Option<&str>, implementations: usize) -> 
                         value_path: "T".to_owned(),
                     }],
                 })
+                .map(Into::into)
                 .collect(),
             ..RustTypeInfo::default()
         }),
@@ -314,7 +315,7 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
     let RustItemKind::Type(info) = &mut alias_item.kind else {
         return Err("expected an alias type fixture".into());
     };
-    info.implemented_traits[0].definition = Some("demo::baked-implementation".to_owned());
+    info.implemented_traits[0].make_mut().definition = Some("demo::baked-implementation".to_owned());
     for (path, kind) in [
         (alias_path, LibraryDeclarationKind::TypeAlias),
         (nominal_path, LibraryDeclarationKind::Class),
@@ -358,7 +359,7 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
     let RustItemKind::Type(info) = &mut alias_item.kind else {
         return Err("expected an alias type fixture".into());
     };
-    info.implemented_traits[0].definition = Some("demo::rebaked-implementation".to_owned());
+    info.implemented_traits[0].make_mut().definition = Some("demo::rebaked-implementation".to_owned());
     assert_eq!(
         serde_json::to_vec(alias_item).map_err(|error| error.to_string())?,
         original
@@ -402,11 +403,12 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
         return Err("expected a type fixture".into());
     };
     let template = info.implemented_traits.first_mut().ok_or("missing fixture template")?;
-    template.definition = Some("demo::shared_implementation".into());
-    template.self_type = "&T".into();
-    template.path = "std::os::fd::AsFd".into();
+    let signature = template.make_mut();
+    signature.definition = Some("demo::shared_implementation".into());
+    signature.self_type = "&T".into();
+    signature.path = "std::os::fd::AsFd".into();
     let mut alternate = template.clone();
-    alternate.path = "rustix::fd::AsFd".into();
+    alternate.make_mut().path = "rustix::fd::AsFd".into();
     let mut carrier = type_item(carrier_path, None, 0);
     let RustItemKind::Type(info) = &mut carrier.kind else {
         return Err("expected a type fixture".into());

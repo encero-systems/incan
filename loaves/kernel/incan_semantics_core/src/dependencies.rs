@@ -1,5 +1,6 @@
 //! Checked declaration relationships shared by execution requirements and inspection graph projections.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{CanonicalSymbolId, CompilerNodeId, HirSourceSpan, SemanticFactKind, SemanticFactStore, SemanticFactValue};
@@ -39,9 +40,11 @@ pub struct CheckedDependencyGraph {
 
 impl CheckedDependencyGraph {
     /// Join checked declaration and reference-owner facts from one analysis's module snapshots.
-    pub fn from_fact_stores<'a>(stores: impl IntoIterator<Item = &'a SemanticFactStore>) -> Self {
+    /// A caller projecting fresh stores can yield them by value so each store drops after its edges are joined.
+    pub fn from_fact_stores(stores: impl IntoIterator<Item = impl Borrow<SemanticFactStore>>) -> Self {
         let mut graph = Self::default();
-        for facts in stores {
+        for store in stores {
+            let facts = store.borrow();
             for fact in facts.facts_by_kind(SemanticFactKind::DeclarationIdentity) {
                 if let SemanticFactValue::CanonicalIdentity(identity) = &fact.value {
                     graph.dependencies.entry(identity.clone()).or_default();

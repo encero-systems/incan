@@ -31,7 +31,7 @@ from toolchain import (
 from compiler_facts import admit_fact, verified_fact, relocate_fact, fact_identity
 from unit_rust import add_extern, compile_library_unit, prepare_linked
 from unit_publication import admit_payload, import_publication, published_facts, published_identity, record_path, record_payload, verified_payload, relocate_payload
-from pub::internal_models.unit_admission import decode_unit_admission, encode_unit_admission
+from pub::internal_models_bindings.unit_admission import PayloadAdmission, decode_unit_admission, encode_unit_admission
 from unit_freshness import ArtifactIdentities, artifact_files, record, fingerprint
 from engine_client import service_generation, service_identity
 from engine_endpoint import connect_with
@@ -1198,6 +1198,8 @@ def verify_closure_readings(path: Path) -> Result[None, str]:
 
 def check_unit_admission(scratch: Path) -> Result[None, str]:
     """A refused, transported manifest keeps its proof through cache migration, import and a directory rename."""
+    empty = PayloadAdmission(identity="unit proof", payload="payload", observation="observation", provenance=[])
+    assert empty.facts == "" and empty.refusal == ""
     stage = scratch.joinpath("unit-cache-stage")
     manifest = stage.joinpath("fixture.incnlib")
     write(manifest, "fixture manifest")?
