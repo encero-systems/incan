@@ -15,6 +15,7 @@ use incan_lang::interop::metadata::{
 use rustc_infer::infer::TyCtxtInferExt;
 use rustc_middle::traits::ObligationCause;
 use rustc_middle::ty::TypeVisitableExt;
+use rustc_middle::ty::fast_reject::{TreatParams, simplify_type};
 use rustc_trait_selection::traits::{ObligationCtxt, query::evaluate_obligation::InferCtxtExt};
 
 thread_local! {
@@ -574,7 +575,8 @@ fn projected_bounds(
 
 /// Retain candidate impl templates once per nominal owner. Predicates remain explicit: a blanket impl is never
 /// unconditional trait evidence, and rustc verifies the selected closed trait reference before native emission.
-/// Primitive filtering considers the same owned and borrowed receivers used to collect candidates.
+/// Rustc always visits blanket implementations and searches either a simplified Self bucket or all buckets.
+/// Collect their union for the owned and borrowed receivers, then test primitive applicability.
 pub(super) fn trait_impls<'tcx>(
     tcx: TyCtxt<'tcx>,
     owner: Ty<'tcx>,
@@ -586,14 +588,22 @@ pub(super) fn trait_impls<'tcx>(
         Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, owner),
         Ty::new_mut_ref(tcx, tcx.lifetimes.re_erased, owner),
     ];
+    let buckets = receivers.map(|receiver| simplify_type(tcx, receiver, TreatParams::AsRigid));
     for trait_id in tcx
         .all_traits_including_private()
         .filter(|id| tcx.visibility(*id).is_public())
     {
-        for receiver in receivers {
-            tcx.for_each_relevant_impl(trait_id, receiver, |implementation| {
-                implementations.insert(implementation);
-            });
+        let candidates = tcx.trait_impls_of(trait_id);
+        implementations.extend(candidates.blanket_impls().iter().copied());
+        let concrete = candidates.non_blanket_impls();
+        if buckets.contains(&None) {
+            implementations.extend(concrete.values().flatten().copied());
+        } else {
+            for bucket in buckets.into_iter().flatten() {
+                if let Some(implementations_for_bucket) = concrete.get(&bucket) {
+                    implementations.extend(implementations_for_bucket.iter().copied());
+                }
+            }
         }
     }
     let mut implementations = implementations.into_iter().collect::<Vec<_>>();

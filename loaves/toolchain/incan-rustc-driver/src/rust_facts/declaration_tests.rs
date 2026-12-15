@@ -145,6 +145,81 @@ fn sparse_public_rust_facts_demand_only_missing_storage() -> TestResult {
     Ok(())
 }
 
+/// The native ABI distinguishes lexical scopes that rustc uses to select different trait implementations.
+#[test]
+fn scoped_trait_implementation_records_match_both_rust_routes() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let directory = root.path();
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let input = directory.join("lib.rs");
+    fs::write(&input, include_str!("../fixtures/abi_trait_scopes.rs"))?;
+    let mut receipts = Vec::new();
+    for (name, route) in [
+        ("analysis", crate::rust_codegraph::export as fn(&[String]) -> TestResult),
+        ("compile", crate::rust_codegraph::compile),
+    ] {
+        let graph = directory.join(format!("{name}.incngraph"));
+        route(&[
+            graph.display().to_string(),
+            directory.display().to_string(),
+            "--sysroot".into(),
+            sysroot.display().to_string(),
+            "--crate-name=trait_facts".into(),
+            "--crate-type=rlib".into(),
+            "--edition=2024".into(),
+            "--out-dir".into(),
+            directory.display().to_string(),
+            input.display().to_string(),
+        ])?;
+        receipts.push(graph.with_extension("incngraph.rustabi"));
+    }
+    let [analysis, compiled] = receipts.as_slice() else {
+        return Err("expected one ABI for each Rust route".into());
+    };
+    assert!(fs::read(analysis)? == fs::read(compiled)?);
+    let cache = RustAbiCache::open(compiled)?;
+    let carrier = cache.get("trait_facts::Carrier")?.ok_or("missing Carrier trait")?;
+    let RustItemKind::Trait(carrier) = carrier.kind else {
+        return Err("Carrier had no Rust trait record".into());
+    };
+    assert_eq!(carrier.implementations.len(), 2);
+
+    let mut owners = BTreeSet::new();
+    for template in &carrier.implementations {
+        let [binding] = template.associated_type_bindings.as_slice() else {
+            return Err("Carrier implementation had no unique associated output".into());
+        };
+        let (path, _) = binding
+            .value_path
+            .split_once('<')
+            .ok_or("missing output type arguments")?;
+        assert!(owners.insert(path));
+        let hidden = cache
+            .get_with_origin(path)?
+            .ok_or("associated type lost its own declaration")?;
+        assert_eq!(hidden.item.visibility, incan_lang::interop::RustVisibility::Restricted);
+        let origin = hidden.declaration.ok_or("associated type lost its native identity")?;
+        assert_eq!(origin.definition.identity, path);
+        let RustItemKind::Type(hidden) = hidden.item.kind else {
+            return Err("associated type had no Rust type record".into());
+        };
+        let witnesses = hidden
+            .implemented_traits
+            .iter()
+            .filter(|implementation| implementation.path == "trait_facts::Witness")
+            .collect::<Vec<_>>();
+        let [witness] = witnesses.as_slice() else {
+            return Err("expected one Witness implementation for the exact associated output".into());
+        };
+        assert_eq!(witness.self_type, binding.value_path);
+        assert!(witness.definition.is_some());
+        assert_eq!(witness.type_arguments, [template.self_type.as_str()]);
+        assert_eq!(witness.bounds, template.bounds);
+    }
+    assert_eq!(owners.len(), 2);
+    Ok(())
+}
+
 /// Keep fixture extraction bounded to the requested paths without expanding type name indexes.
 fn routes_without_names(index: &LoafIndex) -> super::TypeRouteDemand<'_> {
     super::TypeRouteDemand {

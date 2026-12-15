@@ -304,7 +304,8 @@ pub(crate) fn definition_key(tcx: TyCtxt<'_>, def: DefId) -> Option<LibraryDecla
         DefKind::TyAlias => TypeAlias,
         _ => return None,
     };
-    let identity = crate::rust_graph_records::definition_identity(tcx, def);
+    let identity = super::public_paths::scoped_nominal_path(tcx, def)
+        .unwrap_or_else(|| crate::rust_graph_records::definition_identity(tcx, def));
     Some(LibraryDeclarationKey { kind, identity })
 }
 
