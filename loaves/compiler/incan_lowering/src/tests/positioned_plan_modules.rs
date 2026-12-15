@@ -456,8 +456,7 @@ fn positioned_selection(digest: &str, output: &str, pin: [u8; 32]) -> PlanModule
 }
 
 /// Reopen a whole module carrying an external constant without reading its executable or per-frame declarations.
-#[test]
-fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), String> {
+pub(super) fn verify_positioned_module_reopens_without_consulting_its_frames() -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 

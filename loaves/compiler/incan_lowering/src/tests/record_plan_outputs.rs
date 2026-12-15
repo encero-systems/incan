@@ -673,3 +673,9 @@ pub(super) fn assert_interface_plan_matches(request: &Request, unit: &Plan) -> R
     assert_eq!(native, expected);
     Ok(())
 }
+
+/// Reopen the linked Rust value through the recorded Plan using the established contract case ID.
+#[test]
+fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), String> {
+    super::positioned_plan_modules::verify_positioned_module_reopens_without_consulting_its_frames()
+}
