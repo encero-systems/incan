@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 mod active_plan;
+mod authored_diagnostics;
 mod callbacks;
 mod compilation_session;
 mod completed_codegen;
