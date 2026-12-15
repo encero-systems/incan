@@ -397,9 +397,34 @@ impl LoafCallable {
 
     /// Move a checked callable into its declaration frame, dropping its implementation statements. Async items
     /// expose the same retained boxed-future ABI as calls within their declaring package.
-    pub fn from_owned_frame(mut frame: Box<Body>) -> Option<Self> {
-        let canonical = Self::compiled_identity(&frame)?.clone();
-        let item = loaf_symbol_path(&frame.stable_callable_identity(None)?)?;
+    pub fn from_owned_frame(frame: Box<Body>) -> Option<Self> {
+        let native = frame.stable_callable_identity(None)?;
+        Self::from_published_frame(frame, &crate::encode_emitted_symbol(&native))
+    }
+
+    /// Validate the emitted identifier's declaration before a loaded frame may name its library's native item.
+    pub(crate) fn compiled_symbol_matches(symbol: &str, identity: &CanonicalSymbolId) -> bool {
+        crate::decode_emitted_symbol(symbol)
+            .ok()
+            .flatten()
+            .is_some_and(|native| {
+                native.origin == identity.origin
+                    && native.namespace == identity.namespace
+                    && native.kind == identity.kind
+                    && native.declaration_name == identity.declaration_name
+                    && native.signature.is_some()
+            })
+    }
+
+    /// Select the exact compiled item after the executable record has authenticated the symbol's declaration.
+    /// The frame's projected types serve its ABI and defaults.
+    pub fn from_published_frame(mut frame: Box<Body>, symbol: &str) -> Option<Self> {
+        let canonical = Self::compiled_identity(&frame)?;
+        let crate::SymbolOrigin::Package { library, .. } = &canonical.origin else {
+            return None;
+        };
+        let item = format!("{}::{symbol}", loaf_crate_name(library));
+        let canonical = canonical.clone();
         drop(frame.take_statement_block());
         Some(Self {
             item,
