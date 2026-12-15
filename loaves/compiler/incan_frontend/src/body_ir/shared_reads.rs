@@ -539,7 +539,7 @@ fn retain_body_calls(
         }
         visited += 1;
     });
-    ended_loans::drop_after_last_loans(body, signatures, candidates, &ended);
+    ended_loans::drop_after_last_loans(body, signatures, candidates, &field_types.places, &ended);
     if !copies.is_empty() {
         call_copies::insert(&mut body.block.stmts, &mut copies);
     }
