@@ -770,9 +770,13 @@ fn function_source(
     let (mode, body) = boundary_call(&site, &call, function.is_async);
     let result = CallResult::new(&result);
     let error_module = format!("super::errors::r#{name}");
+    let docs = crate::rust_caller_defaults::attributes(crate::rust_caller_defaults::get(
+        &surface.manifest.contract_metadata.caller_default_docs,
+        anchor,
+    ));
     Ok((
         format!(
-            "pub {mode}fn r#{name}{generics}({}) -> {}{predicates} {{ {check}{} }}\n",
+            "{docs}pub {mode}fn r#{name}{generics}({}) -> {}{predicates} {{ {check}{} }}\n",
             parameters.join(", "),
             result.signature(&error_module),
             result.body(&body, &error_module),

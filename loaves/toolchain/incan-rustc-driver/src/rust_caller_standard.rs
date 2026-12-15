@@ -47,11 +47,13 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
     let mut capabilities = BTreeMap::new();
     let mut operations = BTreeMap::new();
     let mut functions = BTreeMap::new();
+    let mut defaults = BTreeMap::new();
     for path in &inputs.manifests {
         let manifest = LibraryManifest::read_from_path(path)?;
         collect_exports(&manifest, &mut candidates)?;
         collect_functions(&manifest, &mut functions);
         compilers.insert(manifest.incan_version);
+        defaults.extend(manifest.contract_metadata.caller_default_docs);
         for definition in manifest.contract_metadata.provider.capability_declarations {
             capabilities.insert(definition.identity.clone(), definition);
         }
@@ -107,9 +109,14 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
                         .ok_or_else(|| format!("standard caller export `{public_path}` has no admitted capability"))?;
                     authority = Some(standard_authority(&export, function, operation, definition)?);
                 }
-                if let Some((wrapped, error)) =
-                    standard_boundary(&export, &spelling, function, authority.as_ref(), receipt)
-                {
+                if let Some((wrapped, error)) = standard_boundary(
+                    &export,
+                    &spelling,
+                    function,
+                    authority.as_ref(),
+                    crate::rust_caller_defaults::get(&defaults, &export.anchor),
+                    receipt,
+                ) {
                     if let Some(error) = error {
                         let error_path = spelling
                             .iter()
@@ -213,6 +220,7 @@ fn standard_boundary(
     spelling: &[String],
     function: &RustFunctionSig,
     authority: Option<&ProviderAuthority>,
+    default_docs: &[String],
     receipt: &str,
 ) -> Option<(String, Option<String>)> {
     let CanonicalIdentityOriginExport::Package { library, .. } = &export.anchor.origin else {
@@ -253,9 +261,10 @@ fn standard_boundary(
         .collect::<Vec<_>>()
         .join("::");
     let error_module = format!("crate::__incan_caller_errors::{module}");
+    let docs = crate::rust_caller_defaults::attributes(default_docs);
     Some((
         format!(
-            "pub {mode}fn r#{name}{binders}({}) -> {}{predicates} {{ {guard}{} }}\n",
+            "{docs}pub {mode}fn r#{name}{binders}({}) -> {}{predicates} {{ {guard}{} }}\n",
             parameters.join(", "),
             result.signature(&error_module),
             result.body(&body, &error_module),

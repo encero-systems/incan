@@ -47,7 +47,10 @@ impl Callbacks {
                 Ok(item) => item,
                 Err(error) => compiler.sess.dcx().fatal(error.to_string()),
             };
-            if function.open_owner.is_some() {
+            if let Some(owner) = &function.open_owner {
+                item.attrs.extend(owner.default_docs.iter().map(|doc| {
+                    crate::native_attributes::doc_attribute(&compiler.sess.psess.attr_id_generator, doc, span)
+                }));
                 match crate::open_methods::declaration(item, function, span) {
                     Ok(implementation) => krate.items.push(implementation),
                     Err(error) => compiler.sess.dcx().fatal(error.to_string()),
