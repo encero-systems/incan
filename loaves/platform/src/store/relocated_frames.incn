@@ -1,0 +1,154 @@
+"""Evacuate individual frames without changing an authenticated index location."""
+
+from rust::std::rc import Rc
+from rust::std::sync import Arc
+from std.primitives.hex import hexlify
+from std.primitives.views import MappedFile, MappedView
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure, natural, place_segment, sync_directory, unreadable_failure
+from loaf.store.index import Location, view_digest
+from loaf.store.path import StorePath as Path
+from loaf.store.segment_data import SegmentData, SegmentFrame, Write
+from loaf.store.segment_reads import open_segment
+
+const DIRECTORY_HEADER_BYTES: int = 16
+const DIRECTORY_ROW_BYTES: int = 88
+const FRAME_OFFSET: int = 32
+const FRAME_LENGTH: int = 40
+const FRAME_DIGEST: int = 48
+
+
+pub def segment_path(root: Path, segment: str) -> Path:
+    """Address the original immutable segment named by index locations."""
+    return root.joinpath("segments").joinpath(segment + ".seg")
+
+
+pub def frame_key(location: Location) -> str:
+    """Name an authenticated physical extent independently of its index pages."""
+    if location.is_shared():
+        return "s:" + location.segment
+    return extent_key(location.segment, location.offset, location.length, hexlify(location.digest))
+
+
+pub def fragment_path(root: Path, key: str) -> Path:
+    """Address the copy of one indexed extent by its original coordinates and digest."""
+    return root.joinpath("evacuated").joinpath(key[2:].replace(":", ".") + ".frame")
+
+
+pub def open_frame(root: Path, path: Path, location: Location) -> Result[tuple[Arc[MappedFile], int], StoreError]:
+    """Open the original extent or its checked independent backing after the original has retired."""
+    offset = location.physical_offset()
+    match open_segment(path, offset, location.length):
+        Ok(mapped) => return Ok((mapped, offset))
+        Err(error) =>
+            if not root.managed_layouts or location.is_shared() or path.exists():
+                return Err(unreadable_failure(path, error))
+            fragment = fragment_path(root, frame_key(location))
+            mapped = open_segment(fragment, 0, location.length).map_err(
+                (problem) => unreadable_failure(fragment, problem),
+            )?
+            if mapped.as_ref().len() != location.length:
+                return Err(failure(StoreFailure.Integrity, fragment.value, "evacuated frame length differs"))
+            return Ok((mapped, 0))
+
+
+pub model EvacuationFrame:
+    """A bounded directory item and its original immutable bytes."""
+
+    pub key: str
+    pub digest: str
+    pub view: MappedView
+
+    pub def install(self, root: Path) -> Result[None, StoreError]:
+        """Order a checked independent frame before allowing the segment reference to expire."""
+        path = fragment_path(root, self.key)
+        if hexlify(view_digest(self.view)) != self.digest:
+            return Err(failure(StoreFailure.Integrity, path.value, "frame digest differs during evacuation"))
+        data = SegmentData(
+            directory=b"", length=self.view.len(),
+            frames=[SegmentFrame(prefix=b"", payload=Some(Rc.new(Write(
+                key="", kind=0, value=b"", expect=0, mapped=Some(self.view),
+            ))))],
+        )
+        _ = place_segment(path, data)?
+        return sync_directory(path.parent())
+
+
+pub model EvacuationCursor:
+    """One immutable segment mapping shared by a bounded batch of relocation steps."""
+
+    path: Path
+    segment: str
+    mapped: Arc[MappedFile]
+    count: int
+
+    @staticmethod
+    pub def open(root: Path, segment: str) -> Result[EvacuationCursor, StoreError]:
+        """Check the directory extent before selecting any frame."""
+        path = segment_path(root, segment)
+        mapped = open_segment(path, 0, DIRECTORY_HEADER_BYTES).map_err((error) => unreadable_failure(path, error))?
+        let area: Borrowed[MappedFile] = mapped.as_ref()
+        header = require_view(path, area.view(0, DIRECTORY_HEADER_BYTES))?
+        magic = require_view(path, header.slice(0, 8))?
+        if magic.to_bytes() != b"INCSEG\x00\x03":
+            return Err(bad_directory(path))
+        count = number(path, header, 8)?
+        if count > (area.len() - DIRECTORY_HEADER_BYTES) // DIRECTORY_ROW_BYTES:
+            return Err(bad_directory(path))
+        return Ok(EvacuationCursor(path=path, segment=segment, mapped=mapped, count=count))
+
+    pub def at(self, position: int) -> Result[Option[EvacuationFrame], StoreError]:
+        """Visit one bounded directory row and present only its frame extent."""
+        if position >= self.count:
+            return Ok(None)
+        let area: Borrowed[MappedFile] = self.mapped.as_ref()
+        row_offset = DIRECTORY_HEADER_BYTES + position * DIRECTORY_ROW_BYTES
+        row = require_view(self.path, area.view(row_offset, DIRECTORY_ROW_BYTES))?
+        offset = number(self.path, row, FRAME_OFFSET)?
+        length = number(self.path, row, FRAME_LENGTH)?
+        digest = hexlify(require_view(self.path, row.slice(FRAME_DIGEST, 32))?.to_bytes())
+        if offset < DIRECTORY_HEADER_BYTES + self.count * DIRECTORY_ROW_BYTES:
+            return Err(bad_directory(self.path))
+        frame = require_view(self.path, area.view(offset, length))?
+        key = extent_key(self.segment, offset, length, digest)
+        return Ok(Some(EvacuationFrame(key=key, digest=digest, view=frame)))
+
+
+pub def segment_for_extent(key: str) -> str:
+    """Extract the segment coordinate from a checked frame reference key."""
+    return key[2:66]
+
+
+pub def valid_extent(key: str) -> bool:
+    """Validate the fixed digests and bounded coordinates before using an extent as a path."""
+    parts = key.split(":")
+    if len(parts) != 5 or len(parts[1]) != 64 or len(parts[4]) != 64:
+        return false
+    return natural(parts[2]) is not None and natural(parts[3]) is not None
+
+
+def extent_key(segment: str, offset: int, length: int, digest: str) -> str:
+    """Encode the exact identity shared by an index location and its segment directory row."""
+    return f"x:{segment}:{offset}:{length}:{digest}"
+
+
+def number(path: Path, view: MappedView, offset: int) -> Result[int, StoreError]:
+    """Read a directory coordinate only when it fits the storage integer domain."""
+    match view.read_u64_le(offset):
+        Some(value) =>
+            if let Some(selected) = value.try_resize[int]():
+                return Ok(selected)
+        None => pass
+    return Err(bad_directory(path))
+
+
+def require_view(path: Path, view: Option[MappedView]) -> Result[MappedView, StoreError]:
+    """Keep an extent only when entirely contained in the original mapping."""
+    match view:
+        Some(selected) => return Ok(selected)
+        None => return Err(bad_directory(path))
+
+
+def bad_directory(path: Path) -> StoreError:
+    """Report a damaged segment without treating it as a released frame."""
+    return failure(StoreFailure.Integrity, path.value, "invalid evacuation directory")

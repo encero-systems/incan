@@ -2,6 +2,7 @@
 
 from std.primitives.hex import hexlify
 from loaf.store.index import Location
+from loaf.store.codec import binding_revision
 from loaf.store.path import StorePath as Path
 from loaf.store.segment_reads import SegmentValue, begin_segment_reads, end_segment_reads
 
@@ -91,7 +92,7 @@ class FrameReadMeasurement:
     pub def record(mut self, key: str, location: Location, value_size: int) -> None:
         """Count one authenticated read by frame revision during the active observation."""
         if self.active:
-            revision = hexlify(location.digest)
+            revision = binding_revision(key, location)
             if revision in self.frames:
                 previous = self.frames[revision]
                 self.frames[revision] = FrameRead(key=key, revision=revision, reads=previous.reads + 1,
@@ -130,5 +131,9 @@ pub def frame_address(path: Path, key: str, location: Location) -> Option[FrameA
     """Name an exact physical frame only while an owner has opened a request reader."""
     if not request_frames.active:
         return None
-    physical = f"{location.offset}:{location.length}:{hexlify(location.digest)}:{location.tombstone}"
-    return Some(f"{len(path.placement)}:{path.placement}{len(path.value)}:{path.value}{physical}:{key}")
+    digest = hexlify(location.digest)
+    physical = f"{location.offset}:{location.length}:{digest}:{location.tombstone}:{location.is_shared()}"
+    binding = match location.is_shared():
+        true => ""
+        false => key
+    return Some(f"{len(path.placement)}:{path.placement}{len(path.value)}:{path.value}{physical}:{binding}")

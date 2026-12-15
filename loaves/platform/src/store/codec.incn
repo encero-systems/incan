@@ -16,6 +16,8 @@ const ENTRY_BYTES: int = 88
 const HEADER_BYTES: int = 16
 pub const KIND_VALUE: int = 0
 pub const KIND_TOMBSTONE: int = 1
+# Internal index maintenance removes a binding without serializing a frame.
+pub const KIND_REMOVE: int = 2
 # Preconditions carried by a staged write.
 pub const EXPECT_ANY: int = 0
 pub const EXPECT_ABSENT: int = 1
@@ -64,13 +66,15 @@ pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[Segmen
     mut entries: Dict[str, SegmentEntry] = {}
     for position in range(len(writes)):
         let write: Borrowed[Write] = writes[position].as_ref()
+        if write.kind != KIND_VALUE and write.kind != KIND_TOMBSTONE:
+            return Err(failure(StoreFailure.Format, write.key, "index removal cannot be encoded as a frame"))
         key = write.key.encode("utf-8")
         prefix = frame_prefix(key)?
         digest = frame_digest(prefix, write)
         order = fingerprint(key) + "\t" + frame_identity(write.key, digest, write.kind == KIND_TOMBSTONE)
         mut length = len(prefix)
         if write.kind == KIND_VALUE:
-            length += len(write.value)
+            length += write.payload_length()
         entries[order] = SegmentEntry(position=position, prefix=prefix, digest=digest, length=length)
 
     ordered = sorted([order for order in entries.keys()])
@@ -110,12 +114,25 @@ pub def frame_identity(key: str, digest: bytes, tombstone: bool) -> str:
     return key + "\t" + hexlify(digest) + kind
 
 
+pub def binding_revision(key: str, location: Location) -> str:
+    """Bind the physical content to its full logical key, preserving either layout's revision identity."""
+    if not location.is_shared():
+        return hexlify(location.digest)
+    return hexlify(sha256.digest(("incan.store.shared-revision/1:" + hexlify(location.digest) + key).encode("utf-8")))
+
+
+pub def tombstone_revision(key: str) -> Result[str, StoreError]:
+    """Identify a tombstone before writing its exact canonical key frame."""
+    prefix = frame_prefix(key.encode("utf-8"))?
+    return Ok(hexlify(sha256.digest(prefix)))
+
+
 pub def matches_value_frame(write: Borrowed[Write], location: Location) -> Result[bool, StoreError]:
     """Whether a staged value supplies the exact full key and bytes authenticated in this live index location."""
-    if location.tombstone or write.kind != KIND_VALUE:
+    if location.tombstone or location.is_shared() or write.shared or write.kind != KIND_VALUE:
         return Ok(false)
     key = write.key.encode("utf-8")
-    if location.length != 8 + len(key) + len(write.value):
+    if location.length != 8 + len(key) + write.payload_length():
         return Ok(false)
     return Ok(frame_digest(frame_prefix(key)?, write) == location.digest)
 
@@ -128,12 +145,14 @@ def frame_prefix(key: bytes) -> Result[bytes, StoreError]:
     return Ok(buffer)
 
 
-def frame_digest(prefix: bytes, write: Borrowed[Write]) -> bytes:
+pub def frame_digest(prefix: bytes, write: Borrowed[Write]) -> bytes:
     """Return the SHA-256 digest of the frame prefix and, for a value frame, its payload."""
     mut hasher = sha256.new()
     hasher.update(prefix)
     if write.kind == KIND_VALUE:
-        hasher.update(write.value)
+        match write.mapped:
+            Some(view) => hasher.update_view(view)
+            None => hasher.update(write.value)
     return hasher.finalize_bytes()
 
 

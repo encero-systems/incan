@@ -2,7 +2,10 @@
 
 from rust::std::rc import Rc
 from loaf.store import Lookup, Snapshot, lookup, read_frame
-from loaf.store.codec import EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR, KIND_VALUE, Write, matches_value_frame
+from loaf.store.codec import (
+    EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR, KIND_REMOVE, KIND_VALUE, Write, matches_value_frame,
+)
+from std.primitives.views import MappedView
 from loaf.store.files import StoreError, failure
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.index import Location
@@ -74,12 +77,19 @@ def needed(write: Borrowed[Write], found: Lookup) -> Result[bool, StoreError]:
     match found:
         Lookup.Found(value) =>
             if (
-                write.kind == KIND_VALUE and value.len() == len(write.value)
-                and value.view.0.as_bytes().starts_with(write.value.as_slice())
+                write.kind == KIND_VALUE and value.len() == write.payload_length()
+                and matches_payload(write, value.view)
             ):
                 return Ok(false)
             if write.expect not in [EXPECT_ANY, EXPECT_REPAIR]:
                 return Err(failure(StoreFailure.Conflict, write.key, "another value was committed under this key"))
             return Ok(true)
-        Lookup.Deleted => return Ok(write.kind == KIND_VALUE)
+        Lookup.Deleted => return Ok(write.kind == KIND_VALUE or write.kind == KIND_REMOVE)
         Lookup.Absent => return Ok(write.kind == KIND_VALUE)
+
+
+pub def matches_payload(write: Borrowed[Write], selected: MappedView) -> bool:
+    """Compare equally sized staged and selected payloads in place."""
+    match write.mapped:
+        Some(view) => return selected.0.as_bytes().starts_with(view.0.as_bytes())
+        None => return selected.0.as_bytes().starts_with(write.value.as_slice())
