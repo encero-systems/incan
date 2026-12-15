@@ -14,8 +14,9 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from files import make_directory, write
-from engine_protocol_fixtures import json_text_is
-from json_fields import required_text
+from loaf.engine_protocol_fixtures import json_text_is
+from loaf.json_fields import required_text
+from loaf.unit_rust import NATIVE_LIBRARY_CODE_GENERATED, NATIVE_LIBRARY_WORK_UNAVAILABLE
 from local_admission import loaf_entries
 from source_archive_codec import archive_digest
 from lowering_record_fixtures import (
@@ -437,14 +438,23 @@ def provider_debug_files(unit: str) -> set[str]:
 
 
 def native_library_work(trace: Path) -> Result[list[str], str]:
-    """Count native code generation for standalone and joined units."""
+    """Count native code generation from sealed library receipts and completed program invocations."""
     mut work: list[str] = []
     for record in engine_trace_records(trace)?:
+        if json_text_is(record, "operation", "reason"):
+            marker = required_text(record, "key")?
+            if marker.startswith("oven: " + NATIVE_LIBRARY_WORK_UNAVAILABLE):
+                return Err(marker)
+            if marker.startswith("oven: " + NATIVE_LIBRARY_CODE_GENERATED):
+                work.append(marker)
+            continue
         if not json_text_is(record, "operation", "invocation") or not json_text_is(record, "kind", "begin"):
             continue
         name = required_text(record, "function")?
         if name.endswith("::native_codegen_completed"):
-            work.append(name)
+            if let Some(fields) = record.get("fields"):
+                if json_text_is(fields, "kind", "Program"):
+                    work.append(name)
     return Ok(work)
 
 

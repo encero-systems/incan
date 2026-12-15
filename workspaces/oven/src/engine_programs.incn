@@ -29,7 +29,7 @@ from installed_read_report import ask_installed_read_report, installed_read_repo
 pub from engine_program_records import NativeUnit, ProgramOutcome, SealedProgram
 pub from engine_native_results import restore_program
 from engine_native_results import executable_payload, stored_program
-from runtime_source_positions import library_position_sources
+from loaf.runtime_source_positions import library_position_sources
 from engine_program_records import (
     RestoredProgramSelection, SELECTION_KEY, STANDALONE_PROGRAM_PREFIX, encode_selection, program_key, program_view,
     selected_program_handle,

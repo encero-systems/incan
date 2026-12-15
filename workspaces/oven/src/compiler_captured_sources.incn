@@ -33,12 +33,12 @@ from compiler_source_projection import (
 from compiler_rust_witnesses import stage_rust_replay
 from compiler_signature_documentation import SignatureDocSelection, stage_current_documentation
 from core_process import executable
-from observation import FileMetadata, Ledger, observe, source_reading, trace
+from loaf.observation import FileMetadata, Ledger, observe, source_reading, trace
 from jec import begin as begin_work, record as record_work
 from compiler_graph_records import decode_record_key
 from engine_capture import CapturedInput, InputRole
 from project_library import provides_source
-from semantic_text import documentation_free, source_comments
+from loaf.semantic_text import documentation_free, source_comments
 from unit import UnitDescription, dependency_source_roots
 from files import read_bytes
 from git_store import GitStore
