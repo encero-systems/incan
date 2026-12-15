@@ -1,0 +1,76 @@
+"""A bounded equality index of one binary field pinned to one database selection."""
+
+from pub::incan_platform.store import Snapshot as StoreSnapshot
+from std.data import BatchLimits, DataError, SourceStatus
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from loaf.projections import BinarySelector, ProjectedBytes
+from loaf.retention import ExpiryHorizon
+from loaf.sequences import BinaryScan
+
+const CANDIDATE_BYTES: int = 4
+
+
+pub class BinaryIndex:
+    """An immutable candidate index for a single checked binary field."""
+
+    selection: StoreSnapshot
+    selector: BinarySelector
+    buckets: dict[str, list[ProjectedBytes]] = {}
+
+    @staticmethod
+    pub def build(
+        selection: StoreSnapshot, prefix: str, selector: BinarySelector, limits: BatchLimits, horizon: ExpiryHorizon,
+    ) -> Result[BinaryIndex, DataError]:
+        """
+        1. Admit only complete projected rows within the caller's record and byte limits.
+        2. Require exhaustion before returning an index.
+        """
+        if limits.records <= 0 or limits.bytes <= 0:
+            return Err(DataError.Limit(limits))
+        mut source = BinaryScan.open(selection, prefix, selector, horizon)
+        mut index = BinaryIndex(selection=selection, selector=selector)
+        mut remaining = limits.bytes.clone()
+
+        # 1. The source charges each row before opening its mapping.
+        for _ in range(limits.records):
+            step = source.pull(remaining)?
+            match step.status:
+                SourceStatus.End => return Ok(index)
+                SourceStatus.Item =>
+                    index.add(step.read()?)
+                    remaining -= step.bytes
+                _ => return Err(DataError.Limit(limits))
+
+        # 2. Even a zero-length field occupies a nonempty encoded row, so probing with zero does not admit a payload.
+        end = source.pull(0)?
+        if end.status != SourceStatus.End:
+            return Err(DataError.Limit(limits))
+        return Ok(index)
+
+    pub def equality_profile(self) -> str:
+        """Return the versioned equality profile for byte-for-byte field values."""
+        return "incan.db.binary-equality/1"
+
+    pub def field_identity(self) -> bytes:
+        """Return the checked identity of the indexed field."""
+        return self.selector.field
+
+    pub def find(self, value: bytes) -> list[str]:
+        """Verify typed byte equality for every digest candidate and return each matching logical identity."""
+        digest = candidate_key(sha256.digest(value))
+        if digest not in self.buckets:
+            return []
+        return [field.record_identity() for field in self.buckets[digest] if field.matches(value)]
+
+    def add(mut self, field: ProjectedBytes) -> None:
+        """Register one record once in its candidate bucket."""
+        digest = candidate_key(field.digest())
+        if digest not in self.buckets:
+            self.buckets[digest] = []
+        self.buckets[digest].append(field)
+
+
+def candidate_key(digest: bytes) -> str:
+    """Use a compact digest prefix as an accelerator; it conveys no equality or record identity."""
+    return hexlify(digest[:CANDIDATE_BYTES])

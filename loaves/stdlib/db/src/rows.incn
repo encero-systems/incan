@@ -1,0 +1,142 @@
+"""Typed family handles, logical record identities and the states selected by a snapshot."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.reflection import ShapeInfo
+
+from loaf.errors import DbError, DbFailure, failure
+from loaf.row_keys import binding_key
+
+
+pub model FamilyState[M]:
+    """The checked construction inputs for an acquired Family."""
+
+    pub store: str
+    pub label: str
+    pub prefix: str
+    pub model_descriptor: Description
+    pub model_shape: ShapeInfo
+
+
+pub model Family[T]:
+    """A family name in one store and its checked model descriptor."""
+
+    store: str
+    label: str
+    prefix: str
+    model_descriptor: Description
+    model_shape: ShapeInfo
+
+    @staticmethod
+    pub def capture(state: FamilyState[T]) -> Self:
+        """Retain the module's checked construction inputs."""
+        return Family(
+            store=state.store,
+            label=state.label,
+            prefix=state.prefix,
+            model_descriptor=state.model_descriptor,
+            model_shape=state.model_shape,
+        )
+
+    pub def store_identity(self) -> str:
+        """Return the originating store identity."""
+        return self.store
+
+    pub def name(self) -> str:
+        """Return the declared family name within the store."""
+        return self.label
+
+    pub def namespace(self) -> str:
+        """Return the store's key namespace for this family."""
+        return self.prefix
+
+    pub def descriptor(self) -> Description:
+        """Return the checked model description associated with this family handle."""
+        return self.model_descriptor
+
+    pub def shape(self) -> ShapeInfo:
+        """Return the checked model shape used to plan reconstruction for this family."""
+        return self.model_shape
+
+
+pub model RecordIdState[M]:
+    """The checked construction inputs for an acquired RecordId."""
+
+    pub store: str
+    pub family: str
+    pub key: str
+
+
+pub model RecordId[T]:
+    """The stable identity of one record, scoped to its originating store and family."""
+
+    store: str
+    family: str
+    key: str
+
+    @staticmethod
+    pub def capture(state: RecordIdState[T]) -> Self:
+        """Retain the module's checked construction inputs."""
+        return RecordId(
+            store=state.store,
+            family=state.family,
+            key=state.key,
+        )
+
+    pub def identity(self) -> str:
+        """Return the record identity within its family."""
+        return self.key
+
+    pub def store_identity(self) -> str:
+        """Return the scope of the record's originating store."""
+        return self.store
+
+    pub def family_identity(self) -> str:
+        """Return the originating family scope within the store."""
+        return self.family
+
+
+pub model RecordVersion[T]:
+    """A typed value and the immutable revision selected by a snapshot."""
+
+    pub record: RecordId[T]
+    pub revision: str
+    pub value: T
+
+
+pub model Tombstone:
+    """The revision that made a record absent from the live family."""
+
+    pub revision: str
+    pub expired: bool = false
+
+
+pub enum RecordState[T]:
+    """A live value, retained deletion or genuinely absent identity."""
+
+    Present(RecordVersion[T])
+    Deleted(Tombstone)
+    Absent
+
+
+pub def scoped_id[T](identity: str, family: Family[T], key: str) -> Result[RecordId[T], DbError]:
+    """Create a scoped handle for an opaque identity."""
+    check_store(identity, family.store_identity(), "record identity", family.name())?
+    if key == "":
+        return Err(failure(DbFailure.Scope, "record identity", family.name()))
+    return Ok(RecordId.capture(RecordIdState[T](store=identity, family=family.namespace(), key=key)))
+
+
+pub def checked_key[T](identity: str, family: Family[T], record: RecordId[T], op: str) -> Result[str, DbError]:
+    """Refuse foreign handles before reading their key or payload."""
+    check_store(identity, family.store_identity(), op, family.name())?
+    check_store(identity, record.store_identity(), op, family.name())?
+    if record.family_identity() != family.namespace():
+        return Err(failure(DbFailure.Scope, op, family.name()))
+    return Ok(binding_key(family.namespace(), record.identity()))
+
+
+pub def check_store(expected: str, found: str, op: str, object: str) -> Result[None, DbError]:
+    """Require the handle's store identity to match the acquired resource."""
+    if expected != found:
+        return Err(failure(DbFailure.Scope, op, object))
+    return Ok(None)

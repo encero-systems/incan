@@ -1,0 +1,22 @@
+# behavior: A Crumb-only consumer resolves only the primitives and native runtime Loaves
+# cli-commands:
+#   oven inspect dependencies src/main.incn
+# expect-stdout-contains:
+#   program `closure_of_crumb_primitives` reaches 2 packages
+#   incan_native_runtime
+#   std/primitives
+# expect-exit: 0
+
+from std.primitives.crumb import Budget, CrumbError
+from std.primitives.crumb.typed_value import encode_bytes
+
+
+model Item:
+    pub key: str
+
+
+def main() -> Result[None, CrumbError]:
+    """Select the typed Crumb codec without importing an application store."""
+    mut budget = Budget.create(8192, 8192, 16)?
+    _ = encode_bytes(Item(key="primitive"), budget)?
+    return Ok(None)

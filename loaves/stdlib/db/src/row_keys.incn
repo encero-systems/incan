@@ -1,0 +1,18 @@
+"""Canonical store keys for family declarations and scoped record identities."""
+
+from std.primitives.hex import hexlify
+
+
+pub def schema_key(prefix: str) -> str:
+    """Return the key of a family's declaration in one selected view."""
+    return "schema:" + prefix
+
+
+pub def binding_key(family: str, identity: str) -> str:
+    """Encode the family and record coordinates for one exact binding lookup."""
+    return record_prefix(family) + hexlify(identity.encode("utf-8"))
+
+
+pub def record_prefix(family: str) -> str:
+    """Select only the bindings of one family in the shared index."""
+    return "record:" + family + ":"

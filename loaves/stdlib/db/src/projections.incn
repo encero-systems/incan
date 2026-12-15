@@ -1,0 +1,127 @@
+"""Retain mapped bytes for a required checked binary field."""
+
+from pub::incan_platform.store import Snapshot as StoreSnapshot
+from std.primitives.crumb import Budget, CrumbError, CrumbFailure
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_reader import read_rows
+from std.primitives.crumb.typed_cells import as_crumb, model_key
+from std.primitives.crumb.typed_schema import describe_field
+from std.primitives.crumb.types import AbsentPolicy, ScalarKind, TypeNode
+from std.primitives.hash import sha256
+from std.primitives.reflection import ShapeInfo
+from std.primitives.views import MappedView
+
+
+pub model BinarySelector:
+    """The checked model and field coordinates used by both point and scan projections."""
+
+    pub selector: bytes
+    pub field: bytes
+    pub name: str
+
+    @staticmethod
+    pub def resolve(shape: ShapeInfo, name: str, mut budget: Budget) -> Result[BinarySelector, CrumbError]:
+        """Select a declared, required bytes field in this model's checked stored shape."""
+        for declared in shape.fields:
+            if str(declared.name) != name:
+                continue
+            field = describe_field(declared, budget)?
+            match (field.storage_type, field.absent):
+                (TypeNode.Scalar(ScalarKind.Binary), AbsentPolicy.Required) =>
+                    return Ok(BinarySelector(selector=model_key(shape, budget)?, field=field.identity, name=name))
+                _ => return Err(CrumbError.invalid_input("binary projection requires a field declared as bytes"))
+        return Err(CrumbError.invalid_input("binary projection field is absent from the model"))
+
+    pub def read(
+        self, selection: StoreSnapshot, row: MappedView, record: str, revision: str, mut budget: Budget,
+    ) -> Result[ProjectedBytes, CrumbError]:
+        """Bind the selected mapped payload and its retention lease."""
+        view = self.read_view(row, budget)?
+        return Ok(ProjectedBytes.capture(selection, view, record, revision, self.name))
+
+    pub def read_view(self, row: MappedView, mut budget: Budget) -> Result[MappedView, CrumbError]:
+        """Borrow the payload of the checked required field from the admitted immutable row."""
+        registry = KindRegistry.create([], budget)?
+        rows = read_rows(row, [], registry, false, budget).map_err(as_crumb)?
+        if rows.len() != 1 or rows.key(0) != self.selector:
+            return Err(CrumbError(
+                kind=CrumbFailure.ModelIdentityMismatch, detail="projected row has a different model selector",
+            ))
+        return rows.binary_field_view(0, self.field, budget).map_err(as_crumb)
+
+
+pub class BinaryBuffer:
+    """An immutable bounded byte range borrowed from a retained field."""
+
+    backing: MappedView
+
+    @staticmethod
+    pub def capture(backing: MappedView) -> BinaryBuffer:
+        """Bind the admitted byte payload's exact range."""
+        return BinaryBuffer(backing=backing)
+
+    pub def len(self) -> int:
+        """Return the size of the selected byte payload."""
+        return self.backing.len()
+
+    pub def read_u8(self, index: int) -> Option[u8]:
+        """Read a byte when the offset is inside the payload."""
+        return self.backing.read_u8(index)
+
+    pub def to_bytes(self) -> bytes:
+        """Copy the selected payload into an independently owned byte sequence."""
+        return self.backing.to_bytes()
+
+
+    pub def digest(self) -> bytes:
+        """Hash this bounded byte range without materializing it."""
+        mut hasher = sha256.new()
+        hasher.update_view(self.backing)
+        return hasher.finalize_bytes()
+
+    pub def matches(self, other: bytes) -> bool:
+        """Compare with the exact caller value, including length."""
+        return len(other) == self.backing.len() and self.backing.0.as_bytes().starts_with(other.as_slice())
+
+
+pub class ProjectedBytes:
+    """One independently retained binary field, its identity and its immutable selection lease."""
+
+    selection: StoreSnapshot
+    buffer: BinaryBuffer
+    record: str
+    revision: str
+    field: str
+
+    @staticmethod
+    pub def capture(
+        selection: StoreSnapshot, backing: MappedView, record: str, revision: str, field: str,
+    ) -> ProjectedBytes:
+        """Keep an immutable backing and the snapshot whose record supplied it."""
+        return ProjectedBytes(
+            selection=selection, buffer=BinaryBuffer.capture(backing), record=record, revision=revision, field=field,
+        )
+
+    pub def view(self) -> Borrowed[BinaryBuffer] from self.buffer:
+        """Borrow the payload range for as long as this retained field remains live."""
+        return self.buffer
+
+    pub def record_identity(self) -> str:
+        """Return the record's logical identity in its originating family."""
+        return self.record
+
+    pub def revision_identity(self) -> str:
+        """Return the immutable revision selected by the projection."""
+        return self.revision
+
+    pub def field_name(self) -> str:
+        """Return the checked field's name in the requesting declaration."""
+        return self.field
+
+    pub def digest(self) -> bytes:
+        """Hash the binary field value in place for candidate selection."""
+        return self.buffer.digest()
+
+    pub def matches(self, other: bytes) -> bool:
+        """Confirm exact value equality without copying the projected bytes."""
+        return self.buffer.matches(other)

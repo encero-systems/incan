@@ -1,0 +1,65 @@
+"""Authenticate one selected row before reconstructing or projecting its contents."""
+
+from pub::incan_platform.store import BindingLookup, PresentBinding, Snapshot as StoreSnapshot
+from pub::incan_platform.store import lookup_binding, lookup_binding_metadata
+from pub::incan_platform.store.codec import tombstone_revision
+from std.primitives.crumb import operation_budget
+from std.primitives.crumb.typed_schema import RowCompatibility
+from std.primitives.crumb.typed_value import decode_view
+from std.primitives.reflection import Reconstruct, Walk
+from std.primitives.views import MappedFile, MappedView
+from loaf.errors import DbError, DbFailure, codec_error, failure, store_error
+from loaf.retention import ExpiryHorizon, expired as row_expired
+from loaf.rows import RecordId, RecordState, RecordVersion, Tombstone
+
+
+pub def view_bytes(data: bytes, op: str, key: str) -> Result[MappedView, DbError]:
+    """Give independently owned bytes a retained view."""
+    owner = MappedFile.owned(data).map_err((_) => failure(DbFailure.Io, op, key))?
+    match owner.view(0, owner.len()):
+        Some(view) => return Ok(view)
+        None => return Err(failure(DbFailure.Corruption, op, key))
+
+
+pub def read_selected[T with (Reconstruct, Walk)](
+    selected: StoreSnapshot, key: str, record: RecordId[T],
+    compatibility: RowCompatibility, horizon: ExpiryHorizon,
+) -> Result[RecordState[T], DbError]:
+    """Return the exact committed state at an authenticated binding."""
+    if horizon.due(selected, key)?:
+        match lookup_binding_metadata(selected, key).map_err((error) => store_error("get", error))?:
+            BindingLookup.Present(_) =>
+                revision = tombstone_revision(key).map_err((error) => store_error("get", error))?
+                return Ok(RecordState.Deleted(Tombstone(revision=revision, expired=true)))
+            _ => return Err(failure(DbFailure.Corruption, "record expiry", key))
+    state = select_row(selected, key)?
+    match state:
+        BindingLookup.Absent(_) => return Ok(RecordState.Absent)
+        BindingLookup.Deleted(tombstone) =>
+            expiry = row_expired(selected, key).map_err((error) => store_error("get", error))?
+            return Ok(RecordState.Deleted(Tombstone(revision=tombstone.revision, expired=expiry)))
+        BindingLookup.Present(found) =>
+            decoded = decode_binding[T](found, key, record, compatibility)?
+            return Ok(RecordState.Present(decoded))
+
+
+def select_row(selected: StoreSnapshot, key: str) -> Result[BindingLookup, DbError]:
+    """Authenticate the storage binding before choosing any typed reconstruction."""
+    return lookup_binding(selected, key).map_err((error) => store_error("get", error))
+
+
+pub def decode_binding[T with (Reconstruct, Walk)](
+    found: PresentBinding, key: str, record: RecordId[T],
+    compatibility: RowCompatibility,
+) -> Result[RecordVersion[T], DbError]:
+    """Decode the authenticated present binding and retain its exact revision."""
+    value = decode_row[T](view_bytes(found.value, "get", key)?, key, compatibility)?
+    return Ok(RecordVersion(record=record, revision=found.revision, value=value))
+
+
+pub def decode_row[T with (Reconstruct, Walk)](
+    data: MappedView, key: str, compatibility: RowCompatibility,
+) -> Result[T, DbError]:
+    """Reconstruct one complete value using the checked model's Crumb codec."""
+    mut budget = operation_budget().map_err((error) => codec_error("get", key, error))?
+    return decode_view[T](data, budget, compatibility).map_err((error) => codec_error("get", key, error))

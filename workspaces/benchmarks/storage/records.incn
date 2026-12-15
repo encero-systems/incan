@@ -1,0 +1,97 @@
+"""Generate and check composed records with distinct source locations and controlled payload reuse."""
+
+pub const WORD_BYTES: int = 8
+pub const HEADER_BYTES: int = 5 * WORD_BYTES
+const PAYLOAD_WORDS: int = 32
+
+
+pub enum Corpus(str):
+    """Control how many records refer to each payload."""
+
+    Repeated = "repeated"
+    Distinct = "distinct"
+
+
+pub model SourceLocation:
+    """A location in one of four input files."""
+
+    pub file: int
+    pub line: int
+    pub column: int
+
+
+pub model Header:
+    """The inline source location, payload coordinate and edit number."""
+
+    pub source: SourceLocation
+    pub body_id: int
+    pub revision: int
+
+
+pub model Body:
+    """A variable-width sequence of application values or compiler operands."""
+
+    pub kind: int
+    pub words: list[int]
+
+    pub def word_bytes(self) -> int:
+        """Return the bytes occupied by the payload words."""
+        return len(self.words) * WORD_BYTES
+
+    pub def logical_bytes(self) -> int:
+        """Include the inline kind in the accounted typed payload size."""
+        return WORD_BYTES + self.word_bytes()
+
+
+pub model Row:
+    """One composed value with its own source location and payload."""
+
+    pub header: Header
+    pub body: Body
+
+    pub def logical_bytes(self) -> int:
+        """Return the accounted bytes of the complete typed row."""
+        return HEADER_BYTES + self.body.logical_bytes()
+
+
+pub def input_row(corpus: Corpus, key: int, revision: int) -> Row:
+    """Build the same input for every layout without retaining a second corpus in memory."""
+    identity = payload_id(corpus, key, revision)
+    kind = key % 2
+    return Row(
+        header=Header(
+            source=SourceLocation(file=key % 4, line=key + 1, column=1 + key % 19),
+            body_id=identity,
+            revision=revision,
+        ),
+        body=Body(kind=kind, words=[payload_word(kind, identity, index) for index in range(PAYLOAD_WORDS)]),
+    )
+
+
+pub def verify(header: Header, body: Body, corpus: Corpus, key: int, revision: int) -> Result[None, str]:
+    """Check all provenance, revision and payload fields without allocating an expected row."""
+    identity = payload_id(corpus, key, revision)
+    if header.source.file != key % 4 or header.source.line != key + 1 or header.source.column != 1 + key % 19:
+        return Err(f"row {key} has the wrong source location")
+    if header.body_id != identity or header.revision != revision:
+        return Err(f"row {key} has the wrong body or revision")
+    if body.kind != key % 2 or len(body.words) != PAYLOAD_WORDS:
+        return Err(f"row {key} has the wrong payload kind or length")
+    for index in range(PAYLOAD_WORDS):
+        if body.words[index] != payload_word(key % 2, identity, index):
+            return Err(f"row {key} revision {revision} has the wrong payload at word {index}")
+    return Ok(None)
+
+
+def payload_id(corpus: Corpus, key: int, revision: int) -> int:
+    """Alternate between two payload versions while keeping corpus sharing stable."""
+    if corpus == Corpus.Repeated:
+        return 2 * (key % 2) + revision % 2
+    return 2 * key + revision % 2
+
+
+def payload_word(kind: int, identity: int, index: int) -> int:
+    """Give each body coordinate an exact application value or instruction operand sequence."""
+    if kind == 0:
+        return 101 + 127 * identity + index
+    return (identity + 1) * (index + 13) - 419

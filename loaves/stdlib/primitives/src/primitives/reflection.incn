@@ -394,6 +394,10 @@ pub trait Walker[E]:
         """Observe an explicitly typed reference without fetching or following its target."""
         return Ok(None)
 
+    def retained_reference(mut self, kind: FrozenStr, identity: ByteView) -> Result[None, E]:
+        """Visit an inert reference whose identity is owned by the walked value."""
+        return Ok(None)
+
 
 pub trait Source[E]:
     """
@@ -491,6 +495,10 @@ pub trait Source[E]:
     def reference(mut self, kind: FrozenStr) -> Result[FrozenBytes, E]:
         """Read the identity of a reference of the requested kind, without dereferencing it."""
         pass
+
+    def retained_reference(mut self, kind: FrozenStr) -> Result[bytes, E]:
+        """Read an inert runtime reference identity without minting permission to follow it."""
+        return Err(self.malformed("source has no retained reference decoder"))
 
     def missing(mut self, info: FieldInfo) -> E:
         """Create and retain one located missing-field failure under this source's policy."""

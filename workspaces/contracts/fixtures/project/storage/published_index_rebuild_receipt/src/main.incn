@@ -1,0 +1,35 @@
+# behavior: A published index rebuild returns a usable receipt from the database module through Writer
+# cli-commands:
+#   run src/main.incn --profile release
+# expect-stdout:
+#   receipt selects rebuilt index
+
+from std import db
+from std.data import BatchLimits
+from std.primitives.crumb.values import IntegerValue, Value
+
+
+@derive(db.Record)
+pub model Reading:
+    pub value: int
+
+
+def main() -> Result[None, str]:
+    database = db.memory()
+    store = database.acquire().map_err(db_error)?
+    family = store.family[Reading]("readings").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    record = writer.insert(family, Reading(value=7)).map_err(db_error)?
+    limits = BatchLimits(records=8, bytes=32768)
+    _ = writer.create_index(family, "values", "value", limits, unique=true).map_err(db_error)?
+    receipt = writer.rebuild_index(family, "values", limits).map_err(db_error)?
+    index = receipt.snapshot().field_index(family, "values").map_err(db_error)?
+    value = Value.Integer(IntegerValue.Signed(7i128))
+    assert index.find_key(value, limits).map_err(db_error)? == [record.identity()]
+    println("receipt selects rebuilt index")
+    return Ok(None)
+
+
+def db_error(error: db.DbError) -> str:
+    return f"{error.kind.value()} {error.operation} {error.object}"

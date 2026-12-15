@@ -1,0 +1,599 @@
+"""Persist ordered typed field indexes in the same selection as their records."""
+
+from rust::std::rc import Rc
+from pub::incan_platform.store import EXPECT_ANY, Lookup, Snapshot as StoreSnapshot, lookup, owned, read_frame
+from pub::incan_platform.store.codec import KIND_REMOVE, KIND_VALUE, Write
+from pub::incan_platform.store.files import decode_text
+from pub::incan_platform.store.index import Entry, IndexCursor
+from std.data import BatchLimits
+from std.primitives.crumb import Budget, operation_budget
+from std.primitives.crumb.cell_read import cell as read_key_cell
+from std.primitives.crumb.cells import cell as encode_key_cell
+from std.primitives.crumb.description_dictionary import Dictionary, admit_dictionary, slot
+from std.primitives.crumb.order_keys import ordered_bytes
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_reader import read_rows
+from std.primitives.crumb.selectors import parse_type
+from std.primitives.crumb.spelling import selector_spelling
+from std.primitives.crumb.typed_cells import as_crumb
+from std.primitives.crumb.typed_schema import describe_field, model_key
+from std.primitives.crumb.types import ScalarKind, TypeNode
+pub from std.primitives.crumb.values import IntegerValue as IndexInteger, Value as IndexKey
+from std.primitives.reflection import ShapeInfo
+from std.primitives.text import copy_frozen_bytes
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from std.encoding.hex import unhexlify
+from std.primitives.views import MappedFile, MappedView
+from loaf.errors import DbError, DbFailure, codec_error, failure, store_error
+from loaf.projections import BinarySelector
+from loaf.row_keys import record_prefix, schema_key
+from loaf.row_reads import view_bytes
+from loaf.schema import field_dictionary
+from loaf.retention import ExpiryHorizon
+
+const BINARY_PROFILE: str = "incan.db.binary-field-index/1"
+const TYPED_PROFILE: str = "incan.db.ordered-field-index/1"
+const MAX_INDEXES: int = 16
+const MAX_KEY_BYTES: int = 1024
+const BUCKET_BYTES: int = 4
+
+
+pub model FieldIndexInfo:
+    """The named projection and value semantics selected by an immutable snapshot."""
+
+    pub name: str
+    pub field: str
+    pub identity: bytes
+    pub key_type: str
+    pub profile: str
+    pub unique: bool
+
+
+pub model IndexDefinition:
+    """A named checked field projection, including its equality and ordering profile."""
+
+    pub family: str
+    pub name: str
+    pub selector: BinarySelector
+    pub unique: bool = false
+    pub key_type: Option[TypeNode] = None
+
+    pub def key(self) -> str:
+        """Locate this definition in an immutable view."""
+        return definitions(self.family) + label(self.name)
+
+    pub def profile(self) -> str:
+        """Name the representation and order selected by this checked definition."""
+        if self.key_type is None:
+            return BINARY_PROFILE
+        return TYPED_PROFILE
+
+    pub def info(self) -> Result[FieldIndexInfo, DbError]:
+        """Publish the complete field declaration without opening member rows."""
+        node = match self.key_type:
+            Some(kind) => kind
+            None => TypeNode.Scalar(ScalarKind.Binary)
+        return Ok(FieldIndexInfo(
+            name=self.name,
+            field=self.selector.name,
+            identity=self.selector.field,
+            key_type=type_spelling(node, self.name)?,
+            profile=self.profile(),
+            unique=self.unique,
+        ))
+
+    pub def encode(self) -> Result[bytes, DbError]:
+        """Persist the exact checked model, field, key type and ordering profile."""
+        mut fields = [
+            self.profile(), label(self.name), label(self.selector.name),
+            hexlify(self.selector.selector), hexlify(self.selector.field), str(self.unique),
+        ]
+        if let Some(node) = self.key_type:
+            fields.append(label(type_spelling(node, self.name)?))
+        return Ok("\n".join(fields).encode("utf-8"))
+
+    @staticmethod
+    pub def checked(
+        family: str, name: str, field: str, shape: ShapeInfo, unique: bool,
+    ) -> Result[IndexDefinition, DbError]:
+        """Resolve the projection and ordering from one exact stored field declaration."""
+        mut budget = operation_budget().map_err((error) => codec_error("index definition", name, error))?
+        for info in shape.fields:
+            if str(info.name) == field:
+                admitted = describe_field(info, budget).map_err(
+                    (error) => codec_error("index definition", name, error),
+                )?
+                target = model_key(shape, budget).map_err((error) => codec_error("index definition", name, error))?
+                selector = BinarySelector(selector=target, field=copy_frozen_bytes(info.identity), name=field)
+                kind = match admitted.storage_type:
+                    TypeNode.Scalar(ScalarKind.Binary) => None
+                    _ => Some(admitted.storage_type)
+                return Ok(IndexDefinition(family=family, name=name, selector=selector, unique=unique, key_type=kind))
+        return Err(failure(DbFailure.Schema, "index field", field))
+
+    pub def members(self, order: str) -> str:
+        """Select one of the two lookup orders for this exact family and name."""
+        return f"index:{self.family}:{label(self.name)}:{order}:"
+
+
+pub class FieldIndex:
+    """A retained, complete field index at one published snapshot."""
+
+    selection: StoreSnapshot
+    definition: IndexDefinition
+    horizon: ExpiryHorizon
+    dictionary: Option[Dictionary]
+
+    @staticmethod
+    pub def open(
+        selection: StoreSnapshot, family: str, name: str, horizon: ExpiryHorizon,
+    ) -> Result[FieldIndex, DbError]:
+        """Open a named index only when its complete definition is published in this selection."""
+        key = definitions(family) + label(name)
+        definition = load_definition(selection, family, key)?
+        mut dictionary: Option[Dictionary] = None
+        if definition.key_type is not None:
+            mut budget = operation_budget().map_err((error) => codec_error("index definition", name, error))?
+            raw = selected_row(selection, schema_key(family), 67108864)?
+            selected = field_dictionary(raw, budget).map_err((error) => codec_error("index definition", name, error))?
+            dictionary = Some(selected)
+        return Ok(FieldIndex(selection=selection, definition=definition, horizon=horizon, dictionary=dictionary))
+
+    pub def profile(self) -> str:
+        """Return the profile that defines the field's persisted equality and order."""
+        return self.definition.profile()
+
+    pub def field_identity(self) -> bytes:
+        """Return the admitted field identity from the named definition."""
+        return self.definition.selector.field
+
+    pub def find(self, value: bytes, limits: BatchLimits) -> Result[list[str], DbError]:
+        """Look up a required binary field using its exact unsigned-byte value."""
+        return self.find_key(IndexKey.Binary(value), limits)
+
+    pub def find_key(self, key: IndexKey, limits: BatchLimits) -> Result[list[str], DbError]:
+        """Select one hash bucket and verify each candidate against the actual typed field."""
+        check_limits(limits)?
+        value = self.query_bytes(key)?
+        prefix = self.definition.members("hash") + bucket(value) + ":"
+        mut cursor = IndexCursor.open(self.selection.root, self.selection.index, prefix)
+        mut result: list[str] = []
+        mut remaining = limits.bytes.clone()
+        for _candidate in range(limits.records):
+            match next_entry(cursor)?:
+                None => return Ok(result)
+                Some(entry) =>
+                    binding = entry.key[len(prefix):]
+                    if self.horizon.due(self.selection, binding)?:
+                        continue
+                    row = selected_row(self.selection, binding, remaining)?
+                    remaining -= row.len()
+                    projected = projected_value(self.definition, row)?
+                    if projected == value:
+                        result.append(identity(self.definition.family, binding)?)
+        if next_entry(cursor)? is not None:
+            return Err(failure(DbFailure.Resource, "index lookup", self.definition.name))
+        return Ok(result)
+
+    pub def between(self, lower: bytes, upper: bytes, limits: BatchLimits) -> Result[list[str], DbError]:
+        """Return a complete half-open range over a required binary field."""
+        return self.between_keys(IndexKey.Binary(lower), IndexKey.Binary(upper), limits)
+
+    pub def between_keys(self, lower: IndexKey, upper: IndexKey, limits: BatchLimits) -> Result[list[str], DbError]:
+        """Bound a half-open range by the exact key profile and declared order."""
+        check_limits(limits)?
+        prefix = self.definition.members("order")
+        start = prefix + hexlify(self.query_bytes(lower)?) + "!"
+        stop = prefix + hexlify(self.query_bytes(upper)?) + "!"
+        mut cursor = IndexCursor.seek(self.selection.root, self.selection.index, prefix, start)
+        mut result: list[str] = []
+        mut remaining = limits.bytes.clone()
+        mut examined = 0
+        while let Some(entry) = next_entry(cursor)?:
+            if entry.key >= stop:
+                break
+            if examined == limits.records or len(entry.key) > remaining:
+                return Err(failure(DbFailure.Resource, "index range", self.definition.name))
+            parts = entry.key[len(prefix):].split("!")
+            if len(parts) != 2:
+                return Err(failure(DbFailure.Corruption, "index range", entry.key))
+            examined += 1
+            remaining -= len(entry.key)
+            if not self.horizon.due(self.selection, parts[1])?:
+                result.append(identity(self.definition.family, parts[1])?)
+        return Ok(result)
+
+    def query_bytes(self, value: IndexKey) -> Result[bytes, DbError]:
+        """Admit a candidate under the stored field type before deriving its canonical order key."""
+        name = self.definition.name
+        match (self.definition.key_type, self.dictionary):
+            (Some(node), Some(dictionary)) =>
+                mut budget = key_budget(name)?
+                encoded = encode_key_cell(node, value, dictionary, budget).map_err(
+                    (error) => codec_error("index key", name, error),
+                )?
+                backing = view_bytes(encoded, "index key", name)?
+                admitted = read_key_cell(node, backing, 0, dictionary, budget).map_err(
+                    (error) => codec_error("index key", name, as_crumb(error)),
+                )?
+                return canonical_key(admitted, name, budget)
+            (None, _) =>
+                match value:
+                    IndexKey.Binary(bytes) =>
+                        check_key_bytes(len(bytes), name)?
+                        return Ok(bytes)
+                    _ => return Err(failure(DbFailure.Schema, "index key", name))
+            _ => return Err(failure(DbFailure.Corruption, "index definition", name))
+
+
+pub def create(
+    selection: StoreSnapshot, definition: IndexDefinition, limits: BatchLimits, horizon: ExpiryHorizon,
+) -> Result[list[Rc[Write]], DbError]:
+    """
+    Prepare an entire definition and all entries without publishing partial coverage.
+
+    1. Admit the family and index name under the declaration limits.
+    2. Bound row examination and detect duplicate keys under the declared equality.
+    """
+    # 1. Existing names stay bound to the exact projection they admitted.
+    check_limits(limits)?
+    if definition.name == "":
+        return Err(failure(DbFailure.Scope, "create index", definition.name))
+    all = family_definitions(selection, definition.family)?
+    if len(all) == MAX_INDEXES:
+        return Err(failure(DbFailure.Resource, "create index", definition.name))
+    for current in all:
+        if current.name == definition.name:
+            return Err(failure(DbFailure.Conflict, "create index", definition.name))
+    # 2. Include the definition only if the bounded scan exhausts the selected family.
+    return populate(selection, definition, limits, horizon)
+
+
+pub def rebuild(
+    selection: StoreSnapshot, family: str, name: str, limits: BatchLimits, horizon: ExpiryHorizon,
+) -> Result[list[Rc[Write]], DbError]:
+    """
+    Rebuild one complete definition within the supplied budget.
+
+    1. Stage removals for the exact published memberships.
+    2. Scan the selected records through the same projection used for initial creation.
+    """
+    check_limits(limits)?
+    definition = load_definition(selection, family, definitions(family) + label(name))?
+    mut writes: list[Rc[Write]] = []
+    mut remaining = limits.bytes.clone()
+    mut examined = 0
+    # 1. The published index remains intact until every removal and replacement can commit together.
+    for order in ["hash", "order"]:
+        mut cursor = IndexCursor.open(selection.root, selection.index, definition.members(order))
+        while let Some(entry) = next_entry(cursor)?:
+            if examined == limits.records or len(entry.key) > remaining:
+                return Err(failure(DbFailure.Resource, "rebuild index", name))
+            examined += 1
+            remaining -= len(entry.key)
+            writes.append(index_write(entry.key, KIND_REMOVE, b""))
+    # 2. Reuse the checked definition and replace its coverage in the same transaction.
+    available = BatchLimits(records=limits.records - examined, bytes=remaining)
+    replacements = populate(selection, definition, available, horizon)?
+    writes.extend(replacements)
+    return Ok(writes)
+
+
+def populate(
+    selection: StoreSnapshot, definition: IndexDefinition, limits: BatchLimits, horizon: ExpiryHorizon,
+) -> Result[list[Rc[Write]], DbError]:
+    """Build complete membership from the selected family using the declared equality and order."""
+    mut writes = [index_write(definition.key(), KIND_VALUE, definition.encode()?)]
+    prefix = record_prefix(definition.family)
+    mut cursor = IndexCursor.open(selection.root, selection.index, prefix)
+    mut remaining = limits.bytes.clone()
+    mut unique: set[str] = set()
+    for _record in range(limits.records):
+        entry = match next_entry(cursor)?:
+            Some(found) => found
+            None => return Ok(writes)
+        if is_deleted(entry) or horizon.due(selection, entry.key)?:
+            continue
+        row = loaded_row(selection, entry, remaining)?
+        remaining -= row.len()
+        value = projected_value(definition, row)?
+        if definition.unique:
+            key = hexlify(value)
+            if key in unique:
+                return Err(failure(DbFailure.Conflict, "unique index", definition.name))
+            unique.add(key)
+        writes.extend(entries_for(definition, entry.key, value, KIND_VALUE))
+    if next_entry(cursor)? is not None:
+        return Err(failure(DbFailure.Resource, "create index", definition.name))
+    return Ok(writes)
+
+
+pub def maintain(
+    selection: StoreSnapshot, pending: Borrowed[dict[str, Rc[Write]]], new_index: Option[IndexDefinition],
+    horizon: ExpiryHorizon,
+) -> Result[list[Rc[Write]], DbError]:
+    """Maintain the typed entries of each changed, deleted or expired row in the same publication."""
+    mut known: dict[str, list[IndexDefinition]] = {}
+    mut additions: dict[str, Rc[Write]] = {}
+    mut removals: list[Rc[Write]] = []
+    mut unique: set[str] = set()
+    for binding in sorted([key for key in pending.keys() if key.startswith("record:")]):
+        family = binding.split(":")[1]
+        if family not in known:
+            mut definitions = family_definitions(selection, family)?
+            if let Some(definition) = new_index:
+                if definition.family == family:
+                    definitions.append(definition)
+            known[family] = definitions
+        configured = known[family]
+        if len(configured) == 0:
+            continue
+        before = indexed_row(selection, binding)?
+        write = pending[binding]
+        after = candidate_row(write.as_ref())?
+        for definition in configured:
+            if let Some(row) = before:
+                removals.extend(entries_for(definition, binding, projected_value(definition, row)?, KIND_REMOVE))
+            if let Some(row) = after:
+                value = projected_value(definition, row)?
+                if definition.unique:
+                    exact = definition.members("order") + hexlify(value)
+                    if exact in unique:
+                        return Err(failure(DbFailure.Conflict, "unique index", definition.name))
+                    verify_unique(selection, definition, value, pending, horizon)?
+                    unique.add(exact)
+                for entry in entries_for(definition, binding, value, KIND_VALUE):
+                    key = entry.as_ref().key.clone()
+                    additions[key] = entry
+    # Keep identical entries in place. Apply insertions after old memberships are removed.
+    mut writes = [entry for entry in removals if entry.as_ref().key not in additions]
+    writes.extend([additions[key].clone() for key in sorted([key for key in additions.keys()])])
+    return Ok(writes)
+
+
+def verify_unique(
+    selection: StoreSnapshot, definition: IndexDefinition, value: bytes, pending: Borrowed[dict[str, Rc[Write]]],
+    horizon: ExpiryHorizon,
+) -> Result[None, DbError]:
+    """Refuse an equal existing key unless this publication replaces or deletes its binding."""
+    prefix = definition.members("order") + hexlify(value) + "!"
+    mut cursor = IndexCursor.open(selection.root, selection.index, prefix)
+    while let Some(entry) = next_entry(cursor)?:
+        binding = entry.key[len(prefix):]
+        if binding not in pending and not horizon.due(selection, binding)?:
+            row = selected_row(selection, binding, 9223372036854775807)?
+            if projected_value(definition, row)? == value:
+                return Err(failure(DbFailure.Conflict, "unique index", definition.name))
+    return Ok(None)
+
+
+pub def family_definitions(selection: StoreSnapshot, family: str) -> Result[list[IndexDefinition], DbError]:
+    """Load at most the maximum number of complete definitions for this one family."""
+    mut result: list[IndexDefinition] = []
+    mut cursor = IndexCursor.open(selection.root, selection.index, definitions(family))
+    while let Some(entry) = next_entry(cursor)?:
+        if len(result) == MAX_INDEXES:
+            return Err(failure(DbFailure.Corruption, "index definition", family))
+        result.append(load_definition(selection, family, entry.key)?)
+    return Ok(result)
+
+
+def load_definition(selection: StoreSnapshot, family: str, key: str) -> Result[IndexDefinition, DbError]:
+    """Authenticate and decode a definition in its persisted field profile."""
+    match lookup(selection, key).map_err((error) => store_error("index definition", error))?:
+        Lookup.Found(value) =>
+            if let Some(text) = decode_text(owned(value)):
+                return decode_definition(family, key, text)
+            return Err(failure(DbFailure.Corruption, "index definition", key))
+        _ => return Err(failure(DbFailure.Unavailable, "index definition", key))
+
+
+def decode_definition(family: str, key: str, value: str) -> Result[IndexDefinition, DbError]:
+    """Verify persisted projection metadata against its exact database key."""
+    parts = value.split("\n")
+    if len(parts) not in [6, 7] or parts[5] not in ["true", "false"]:
+        return Err(failure(DbFailure.Format, "index definition", key))
+    mut kind: Option[TypeNode] = None
+    if len(parts) == 7 and parts[0] == TYPED_PROFILE:
+        mut budget = key_budget(key)?
+        spelling = text(parts[6], key)?
+        kind = Some(parse_type(spelling, budget).map_err((error) => codec_error("index definition", key, error))?)
+    elif len(parts) != 6 or parts[0] != BINARY_PROFILE:
+        return Err(failure(DbFailure.Format, "index definition", key))
+    name = text(parts[1], key)?
+    field = text(parts[2], key)?
+    selector = BinarySelector(selector=binary(parts[3], key)?, field=binary(parts[4], key)?, name=field)
+    definition = IndexDefinition(
+        family=family, name=name, selector=selector, unique=parts[5] == "true", key_type=kind,
+    )
+    if definition.key() != key:
+        return Err(failure(DbFailure.Corruption, "index definition", key))
+    return Ok(definition)
+
+
+def selected_row(selection: StoreSnapshot, key: str, available: int) -> Result[MappedView, DbError]:
+    """Check a candidate's complete encoded length before opening its immutable row."""
+    mut exact = IndexCursor.open(selection.root, selection.index, key)
+    if let Some(entry) = next_entry(exact)?:
+        if entry.key == key:
+            return loaded_row(selection, entry, available)
+    return Err(failure(DbFailure.Corruption, "index candidate", key))
+
+
+def indexed_row(selection: StoreSnapshot, key: str) -> Result[Option[MappedView], DbError]:
+    """Select the immutable row behind a replaced membership, if it was present."""
+    match lookup(selection, key).map_err((error) => store_error("index maintenance", error))?:
+        Lookup.Found(found) => return Ok(Some(found.view))
+        _ => return Ok(None)
+
+
+def loaded_row(selection: StoreSnapshot, entry: Entry, available: int) -> Result[MappedView, DbError]:
+    """Admit one complete encoded value through the selected row's authenticated location."""
+    if let Some(location) = entry.location:
+        mut size = location.length.clone()
+        if not location.is_shared():
+            size -= 8 + len(entry.key)
+        if size > available:
+            return Err(failure(DbFailure.Resource, "index row", entry.key))
+        match read_frame(selection.root, entry.key, location).map_err((error) => store_error("index row", error))?:
+            Lookup.Found(value) => return Ok(value.view)
+            _ => pass
+    return Err(failure(DbFailure.Corruption, "index row", entry.key))
+
+
+def candidate_row(write: Borrowed[Write]) -> Result[Option[MappedView], DbError]:
+    """Retain a staged row's encoded bytes only while deriving its index projection."""
+    if write.kind != KIND_VALUE:
+        return Ok(None)
+    if write.mapped is not None:
+        return Ok(write.mapped)
+    backing = MappedFile.owned(write.value).map_err((_) => failure(DbFailure.Resource, "index row", write.key))?
+    return Ok(backing.view(0, backing.len()))
+
+
+def projected_value(definition: IndexDefinition, row: MappedView) -> Result[bytes, DbError]:
+    """Project and authenticate only the selected typed field of a member row."""
+    mut budget = operation_budget().map_err((error) => codec_error("index field", definition.name, error))?
+    node = match definition.key_type:
+        Some(typed) => typed
+        None => return projected_binary(definition, row, budget)
+    registry = KindRegistry.create([], budget).map_err((error) => codec_error("index field", definition.name, error))?
+    rows = read_rows(row, [], registry, false, budget).map_err(
+        (error) => codec_error("index field", definition.name, as_crumb(error)),
+    )?
+    if rows.len() != 1 or rows.selector(0).map_err(
+        (error) => codec_error("index field", definition.name, as_crumb(error)),
+    )? != definition.selector.selector:
+        return Err(failure(DbFailure.Schema, "index field", definition.name))
+    descriptions = rows.descriptions(budget).map_err(
+        (error) => codec_error("index field", definition.name, as_crumb(error)),
+    )?
+    dictionary = admit_dictionary(descriptions, registry, budget).map_err(
+        (error) => codec_error("index field", definition.name, error),
+    )?
+    check_projection(definition, node, dictionary, budget)?
+    value = rows.read_field(0, definition.selector.field, budget).map_err(
+        (error) => codec_error("index field", definition.name, as_crumb(error)),
+    )?
+    return canonical_key(value, definition.name, key_budget(definition.name)?)
+
+
+def projected_binary(definition: IndexDefinition, row: MappedView, mut budget: Budget) -> Result[bytes, DbError]:
+    """Keep the original unsigned bytewise profile for required binary fields."""
+    value = definition.selector.read_view(row, budget).map_err(
+        (error) => codec_error("index field", definition.name, error),
+    )?
+    check_key_bytes(value.len(), definition.name)?
+    return Ok(value.to_bytes())
+
+
+def check_projection(
+    definition: IndexDefinition, node: TypeNode, dictionary: Dictionary, mut budget: Budget,
+) -> Result[None, DbError]:
+    """Keep membership bound to the exact field type originally admitted by this index."""
+    index = slot(dictionary, definition.selector.selector, budget).map_err(
+        (error) => codec_error("index field", definition.name, error),
+    )?
+    expected = type_spelling(node, definition.name)?
+    for field in dictionary.entries[index].fields:
+        if field.shape.identity == definition.selector.field:
+            if type_spelling(field.shape.storage_type, definition.name)? == expected:
+                return Ok(None)
+            break
+    return Err(failure(DbFailure.Schema, "index field", definition.name))
+
+
+def type_spelling(node: TypeNode, name: str) -> Result[str, DbError]:
+    """Use the same canonical selector text for the definition, inspection and row admission."""
+    mut budget = key_budget(name)?
+    return selector_spelling(node, budget).map_err((error) => codec_error("index definition", name, error))
+
+
+def key_budget(name: str) -> Result[Budget, DbError]:
+    """Allow bounded structural key normalization separately from reconstructing a stored row."""
+    return Budget.create(bytes=1048576, elements=65536, depth=64).map_err(
+        (error) => codec_error("index key", name, error),
+    )
+
+
+def canonical_key(value: IndexKey, name: str, mut budget: Budget) -> Result[bytes, DbError]:
+    """Store the normalized typed comparison key, within the maintained index's field size bound."""
+    bytes = ordered_bytes(value, budget).map_err((error) => codec_error("index key", name, error))?
+    check_key_bytes(len(bytes), name)?
+    return Ok(bytes)
+
+
+def check_key_bytes(length: int, name: str) -> Result[None, DbError]:
+    """Refuse a key beyond the maintained index's 1,024-byte allowance."""
+    if length > MAX_KEY_BYTES:
+        return Err(failure(DbFailure.Resource, "index key", name))
+    return Ok(None)
+
+
+def entries_for(definition: IndexDefinition, binding: str, value: bytes, kind: int) -> list[Rc[Write]]:
+    """Encode the logical identity into an equality bucket and an unsigned lexicographic range key."""
+    return [
+        index_write(definition.members("hash") + bucket(value) + ":" + binding, kind, b""),
+        index_write(definition.members("order") + hexlify(value) + "!" + binding, kind, b""),
+    ]
+
+
+def index_write(key: str, kind: int, value: bytes) -> Rc[Write]:
+    """Prepare an internal write selected atomically with the typed records."""
+    return Rc.new(Write(key=key, kind=kind, value=value, expect=EXPECT_ANY))
+
+
+def next_entry(mut cursor: IndexCursor) -> Result[Option[Entry], DbError]:
+    """Read an authenticated ordered entry and preserve a typed corruption failure."""
+    return cursor.next().map_err((error) => failure(DbFailure.Corruption, "index cursor", error.object))
+
+
+def is_deleted(entry: Entry) -> bool:
+    """Count examined tombstones toward the bounded creation scan."""
+    if let Some(location) = entry.location:
+        return location.tombstone
+    return false
+
+
+def check_limits(limits: BatchLimits) -> Result[None, DbError]:
+    """Require positive record and byte bounds before starting an index operation."""
+    if limits.records <= 0 or limits.bytes <= 0:
+        return Err(failure(DbFailure.Resource, "index limits", "records and bytes must be positive"))
+    return Ok(None)
+
+
+def definitions(family: str) -> str:
+    """Namespace definitions by exact family identity."""
+    return f"index-definition:{family}:"
+
+
+def label(value: str) -> str:
+    """Make names independent of the structural separators used by index keys."""
+    return hexlify(value.encode("utf-8"))
+
+
+def bucket(value: bytes) -> str:
+    """Take a bounded content-hash prefix that confers no equality."""
+    digest = sha256.digest(value)
+    return hexlify(digest[:BUCKET_BYTES])
+
+
+def identity(family: str, binding: str) -> Result[str, DbError]:
+    """Decode a record identity only within the index's selected family."""
+    prefix = f"record:{family}:"
+    if not binding.startswith(prefix):
+        return Err(failure(DbFailure.Corruption, "index binding", binding))
+    return text(binding[len(prefix):], binding)
+
+
+def binary(value: str, key: str) -> Result[bytes, DbError]:
+    """Decode exactly the bytes committed in an index definition."""
+    return unhexlify(value).map_err((_) => failure(DbFailure.Corruption, "index metadata", key))
+
+
+def text(value: str, key: str) -> Result[str, DbError]:
+    """Decode one persisted text component after unpacking its separator-free bytes."""
+    if let Some(found) = decode_text(binary(value, key)?):
+        return Ok(found)
+    return Err(failure(DbFailure.Corruption, "index metadata", key))

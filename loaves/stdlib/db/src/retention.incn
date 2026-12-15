@@ -1,0 +1,267 @@
+"""Schedule record expiry in the selected view and publish expiry tombstones with ordinary writes."""
+
+from rust::std::cell import RefCell
+from rust::std::rc import Rc
+from pub::incan_platform.store import EXPECT_ANY, Lookup, Snapshot as StoreSnapshot, lookup, owned
+from pub::incan_platform.store.codec import KIND_REMOVE, KIND_TOMBSTONE, KIND_VALUE, Write
+from pub::incan_platform.store.files import StoreError, decode_text
+from pub::incan_platform.store.history_state import history_clock
+from pub::incan_platform.store.index import IndexCursor
+from pub::incan_platform.store.path import StorePath
+from std.datetime.runtime import Duration
+from loaf.errors import DbError, DbFailure, failure, store_error
+
+const DEADLINES: str = "expiry2:"
+const LEGACY_DEADLINES: str = "expiry:"
+const DEADLINE_DIGITS: int = 19
+const MAX_STAMP: int = 9223372036854775807
+const MAX_SECONDS: int = 1000000000
+const LEGACY_MAX_AGE: int = MAX_SECONDS * MAX_SECONDS
+pub const EXPIRY_STEPS: int = 32
+
+
+pub model RecordRetention:
+    """The maximum age assigned to new revisions of a family, or unlimited retention."""
+
+    pub expire_after: Option[Duration] = None
+
+
+pub model RetentionWrite:
+    """The family policy and any write-specific age that apply when the row is published."""
+
+    pub family: str
+    pub expire_after: Option[Duration]
+
+
+pub model ExpiryHorizon:
+    """The elapsed age selected along with a read scope and shared by its projections."""
+
+    age: int
+    durable: Rc[RefCell[bool]]
+
+    @staticmethod
+    pub def capture(root: StorePath) -> Result[ExpiryHorizon, DbError]:
+        """Bind one clock reading to every operation on a current selection."""
+        return Ok(ExpiryHorizon.at(retention_age(root)?))
+
+    @staticmethod
+    pub def at(age: int, ordered: bool = false) -> ExpiryHorizon:
+        """Bind a supplied age, including a durable age from a historical publication."""
+        return ExpiryHorizon(age=age, durable=Rc.new(RefCell.new(ordered)))
+
+    pub def cutoff(self) -> int:
+        """Return the exact elapsed age selected by this read."""
+        return self.age
+
+    @staticmethod
+    pub def restore(cutoff: str) -> Result[ExpiryHorizon, DbError]:
+        """Restore the durably captured age carried by an initial stream position."""
+        return Ok(ExpiryHorizon.at(number(cutoff, "stream expiry cutoff")?, ordered=true))
+
+    pub def due(self, selected: StoreSnapshot, binding: str) -> Result[bool, DbError]:
+        """Hide a due value even while its tombstone awaits the bounded publication queue."""
+        if let Some(deadline) = text_at(selected, scheduled_key(binding))?:
+            stamp, recorded = parse_deadline(deadline)?
+            if recorded != binding:
+                return Err(failure(DbFailure.Corruption, "record expiry", binding))
+            if stamp <= self.age:
+                return self.confirm(selected.root)
+        return Ok(false)
+
+    pub def confirm(self, root: StorePath) -> Result[bool, DbError]:
+        """Keep a reported expiry final if the next acquisition follows a host reboot."""
+        if self.durable.replace(true):
+            return Ok(true)
+        match history_clock(root, checkpoint=true):
+            Ok(_) => return Ok(true)
+            Err(error) =>
+                _ = self.durable.replace(false)
+                return Err(store_error("record expiry", error))
+
+
+pub def retention_age(root: StorePath) -> Result[int, DbError]:
+    """Read the database's elapsed clock in the database error channel."""
+    return history_clock(root).map_err((error) => store_error("record retention", error))
+
+
+pub def policy_key(family: str) -> str:
+    """Return a family policy's key within one immutable view."""
+    return "retention:" + family
+
+
+pub def policy_value(policy: RecordRetention) -> Result[bytes, DbError]:
+    """Encode the family age or explicitly restore unlimited retention."""
+    if let Some(duration) = policy.expire_after:
+        return Ok(str(checked_age(duration)?).encode("utf-8"))
+    return Ok(b"-")
+
+
+pub def selected_policy(selected: StoreSnapshot, family: str) -> Result[RecordRetention, DbError]:
+    """Inspect an immutable view's family default."""
+    key = policy_key(family)
+    match text_at(selected, key)?:
+        None => return Ok(RecordRetention())
+        Some(value) => return parse_policy(value, key)
+
+
+pub def expired(selected: StoreSnapshot, binding: str) -> Result[bool, StoreError]:
+    """Whether this selected tombstone was published by the expiry queue."""
+    match lookup(selected, expired_key(binding))?:
+        Lookup.Found(_) => return Ok(true)
+        _ => return Ok(false)
+
+
+pub def maintain(
+    selected: StoreSnapshot, pending: Borrowed[dict[str, Rc[Write]]], ages: Borrowed[dict[str, RetentionWrite]],
+    now: int,
+) -> Result[list[Rc[Write]], DbError]:
+    """
+    Prepare all retention metadata in the same commit as the new row bindings.
+
+    1. Read the bounded oldest-deadline prefix and expire due rows not replaced by this transaction.
+    2. Remove obsolete schedules and install one deadline for each finite new revision.
+    """
+    mut writes: list[Rc[Write]] = []
+    # 1. A direct replacement or deletion wins over its old deadline in the same publication.
+    examined = due_writes(selected, pending, DEADLINES, now, EXPIRY_STEPS, writes)?
+    if now >= LEGACY_MAX_AGE:
+        _ = due_writes(selected, pending, LEGACY_DEADLINES, now, EXPIRY_STEPS - examined, writes)?
+    # 2. Updating a row replaces its schedule, including when its value is byte-identical.
+    for binding in sorted([key for key in ages.keys()]):
+        updated = ages[binding]
+        if let Some(previous) = text_at(selected, scheduled_key(binding))?:
+            _, recorded = parse_deadline(previous)?
+            if recorded != binding:
+                return Err(failure(DbFailure.Corruption, "record expiry", binding))
+            writes.append(change(previous, KIND_REMOVE, b""))
+            writes.append(change(scheduled_key(binding), KIND_REMOVE, b""))
+        if expired(selected, binding).map_err((error) => store_error("record retention", error))?:
+            writes.append(change(expired_key(binding), KIND_REMOVE, b""))
+        if pending[binding].as_ref().kind != KIND_VALUE:
+            continue
+        policy = effective_policy(selected, pending, updated)?
+        if let Some(duration) = policy.expire_after:
+            age = checked_age(duration)?
+            if age > MAX_STAMP - now:
+                return Err(failure(DbFailure.Resource, "record retention", binding))
+            deadline = DEADLINES + padded(now + age) + ":" + binding
+            writes.append(change(deadline, KIND_VALUE, b""))
+            writes.append(change(scheduled_key(binding), KIND_VALUE, deadline.encode("utf-8")))
+    return Ok(writes)
+
+
+def due_writes(
+    selected: StoreSnapshot, pending: Borrowed[dict[str, Rc[Write]]], prefix: str,
+    now: int, limit: int, mut writes: list[Rc[Write]],
+) -> Result[int, DbError]:
+    """Spend one step per examined deadline, stopping as soon as the ordered queue reaches a later one."""
+    mut cursor = IndexCursor.open(selected.root, selected.index, prefix)
+    for step in range(limit):
+        match cursor.next().map_err((error) => failure(DbFailure.Corruption, "record expiry", error.object))?:
+            None => return Ok(step)
+            Some(entry) =>
+                deadline, binding = parse_deadline(entry.key)?
+                if deadline > now:
+                    return Ok(step + 1)
+                if binding not in pending:
+                    writes.append(change(binding, KIND_TOMBSTONE, b""))
+                    writes.append(change(expired_key(binding), KIND_VALUE, b"expiry"))
+                    writes.append(change(entry.key, KIND_REMOVE, b""))
+                    writes.append(change(scheduled_key(binding), KIND_REMOVE, b""))
+    return Ok(limit)
+
+
+def effective_policy(
+    selected: StoreSnapshot, pending: Borrowed[dict[str, Rc[Write]]], updated: RetentionWrite,
+) -> Result[RecordRetention, DbError]:
+    """Resolve the write override, a policy staged in this transaction, or the selected default."""
+    if updated.expire_after is not None:
+        return Ok(RecordRetention(expire_after=updated.expire_after))
+    key = policy_key(updated.family)
+    if key in pending:
+        let write: Borrowed[Write] = pending[key].as_ref()
+        text = match write.mapped:
+            Some(view) => decode_text(view.to_bytes())
+            None => decode_text(write.value)
+        if let Some(value) = text:
+            return parse_policy(value, key)
+        return Err(failure(DbFailure.Corruption, "record retention", key))
+    return selected_policy(selected, updated.family)
+
+
+def text_at(selected: StoreSnapshot, key: str) -> Result[Option[str], DbError]:
+    """Read authenticated internal text, distinguishing missing metadata from invalid metadata."""
+    match lookup(selected, key).map_err((error) => store_error("record retention", error))?:
+        Lookup.Found(value) =>
+            if let Some(text) = decode_text(owned(value)):
+                return Ok(Some(text))
+            return Err(failure(DbFailure.Corruption, "record retention", key))
+        _ => return Ok(None)
+
+
+def change(key: str, kind: int, value: bytes) -> Rc[Write]:
+    """Stage an internal change against the same immutable transaction base."""
+    return Rc.new(Write(key=key, kind=kind, value=value, expect=EXPECT_ANY))
+
+
+def scheduled_key(binding: str) -> str:
+    """Give a row one reverse pointer to its currently scheduled deadline."""
+    return "scheduled:" + binding
+
+
+def expired_key(binding: str) -> str:
+    """Distinguish a tombstone created by expiry from an ordinary deletion."""
+    return "expired:" + binding
+
+
+def checked_age(duration: Duration) -> Result[int, DbError]:
+    """Name an age that fits the supported persisted nanosecond interval."""
+    if duration.whole_seconds() >= MAX_SECONDS:
+        return Err(failure(DbFailure.Resource, "record retention", "age"))
+    return Ok(duration.total_nanoseconds())
+
+
+def parse_policy(value: str, key: str) -> Result[RecordRetention, DbError]:
+    """Decode a stored family policy without accepting malformed ages."""
+    if value == "-":
+        return Ok(RecordRetention())
+    stamp = number(value, key)?
+    if stamp >= MAX_SECONDS * MAX_SECONDS:
+        return Err(failure(DbFailure.Corruption, "record retention", key))
+    return Ok(RecordRetention(expire_after=Some(Duration.nanoseconds(stamp))))
+
+
+def parse_deadline(key: str) -> Result[tuple[int, str], DbError]:
+    """Read the fixed-width sortable timestamp and its exact record binding."""
+    prefix = match key.startswith(LEGACY_DEADLINES):
+        true => LEGACY_DEADLINES
+        false => DEADLINES
+    boundary = len(prefix) + DEADLINE_DIGITS
+    if not key.startswith(prefix) or len(key) <= boundary or not key[boundary:].startswith(":record:"):
+        return Err(failure(DbFailure.Corruption, "record expiry", key))
+    stamp = number(key[len(prefix):boundary], key)?
+    # Legacy rows did not retain the write's age override. Never infer it from an adjustable epoch timestamp.
+    if prefix == LEGACY_DEADLINES:
+        return Ok((LEGACY_MAX_AGE, key[boundary + 1:]))
+    return Ok((stamp, key[boundary + 1:]))
+
+
+def padded(stamp: int) -> str:
+    """Encode a retention-clock timestamp in chronological lexical order."""
+    digits = str(stamp)
+    return "0000000000000000000"[:DEADLINE_DIGITS - len(digits)] + digits
+
+
+def number(value: str, key: str) -> Result[int, DbError]:
+    """Decode nonnegative decimal within the signed nanosecond range."""
+    if len(value) == 0 or len(value) > DEADLINE_DIGITS:
+        return Err(failure(DbFailure.Corruption, "record retention", key))
+    mut stamp = 0
+    for character in value:
+        if character not in "0123456789":
+            return Err(failure(DbFailure.Corruption, "record retention", key))
+        digit = int(character)
+        if stamp > (MAX_STAMP - digit) // 10:
+            return Err(failure(DbFailure.Corruption, "record retention", key))
+        stamp = stamp * 10 + digit
+    return Ok(stamp)

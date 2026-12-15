@@ -1,0 +1,146 @@
+"""Canonical ordered bytes for the same typed comparisons used by Crumb values."""
+
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.encoding_buffer import EncodingBuffer
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.native_numbers import normalize_decimal
+from loaf.primitives.crumb.ordering import absence_depth, fields_in_order, float_order_bytes
+from loaf.primitives.crumb.ordering import order_entries, order_values, selector_key
+from loaf.primitives.crumb.values import IntegerValue, Projection, Value, ValueField
+from loaf.primitives.text import encode_utf8
+
+
+pub def ordered_bytes(value: Value, mut budget: Budget) -> Result[bytes, CrumbError]:
+    """Encode an admitted value so byte order and equality agree with Crumb's object comparison."""
+    budget.enter()?
+    budget.charge_elements(1)?
+    result = ordered(value, budget)
+    budget.leave()?
+    return result
+
+
+def ordered(value: Value, mut budget: Budget) -> Result[bytes, CrumbError]:
+    """Preserve distinct absent depths while collapsing present optional wrappers."""
+    mut output = EncodingBuffer.create()
+    if let Some(depth) = absence_depth(value, budget)?:
+        output.octet(0, budget)?
+        output.append(wide_bytes(depth.saturating_resize[u128](), budget)?, budget)?
+        return output.finish(budget)
+    match value:
+        Value.Some(items) => return ordered_bytes(items[0], budget)
+        _ => pass
+    output.octet(1, budget)?
+    append_present(output, value, budget)?
+    return output.finish(budget)
+
+
+def append_present(mut output: EncodingBuffer, value: Value, mut budget: Budget) -> Result[None, CrumbError]:
+    """Append the typed order components used after the optional presence discriminator."""
+    match value:
+        Value.Boolean(flag) =>
+            if flag:
+                return output.octet(1, budget)
+            return output.octet(0, budget)
+        Value.Integer(integer) => return append_integer(output, integer, budget)
+        Value.Float(width, bits) => return output.append(float_order_bytes(width, bits, budget)?, budget)
+        Value.Decimal(coefficient, scale) => return append_decimal(output, coefficient, scale, budget)
+        Value.Text(text) =>
+            budget.charge_bytes(len(text) * 4)?
+            return output.append(encode_utf8(text), budget)
+        Value.Binary(data) => return output.append(data, budget)
+        Value.List(values) | Value.Tuple(values) =>
+            for member in values:
+                piece(output, ordered_bytes(member, budget)?, budget)?
+        Value.Set(values) =>
+            for index in order_values(values, Projection.Object, budget)?:
+                piece(output, ordered_bytes(values[index], budget)?, budget)?
+        Value.Map(entries) =>
+            for index in order_entries(entries, Projection.Object, budget)?:
+                entry = entries[index]
+                piece(output, ordered_bytes(entry.key, budget)?, budget)?
+                piece(output, ordered_bytes(entry.value, budget)?, budget)?
+        Value.Record(fields) => return append_fields(output, fields, budget)
+        Value.Enum(variant, fields) =>
+            piece(output, variant, budget)?
+            return append_fields(output, fields, budget)
+        Value.Union(member, contents) =>
+            if len(contents) != 1:
+                return Err(CrumbError.invalid_input("indexed union payload arity"))
+            category, selector, tie = selector_key(member, budget)?
+            output.octet(category, budget)?
+            piece(output, encode_utf8(selector), budget)?
+            piece(output, encode_utf8(tie), budget)?
+            return piece(output, ordered_bytes(contents[0], budget)?, budget)
+        Value.Reference(target, identity) =>
+            piece(output, target, budget)?
+            return piece(output, identity, budget)
+        _ => return Err(CrumbError.invalid_input("value cannot be an ordered field key"))
+    return Ok(None)
+
+
+def append_fields(mut output: EncodingBuffer, fields: list[ValueField], mut budget: Budget) -> Result[None, CrumbError]:
+    """Follow the exact identity and contributing-field order of object comparison."""
+    for index in fields_in_order(fields, Projection.Object, budget)?:
+        field = fields[index]
+        piece(output, field.identity, budget)?
+        piece(output, ordered_bytes(field.value, budget)?, budget)?
+    return Ok(None)
+
+
+def piece(mut output: EncodingBuffer, value: bytes, mut budget: Budget) -> Result[None, CrumbError]:
+    """Terminate a component below any continuation while preserving each octet's order."""
+    for byte in value:
+        output.octet(int(byte), budget)?
+        if byte == 0u8:
+            output.octet(255, budget)?
+    output.octet(0, budget)?
+    return output.octet(0, budget)
+
+
+def append_integer(mut output: EncodingBuffer, value: IntegerValue, mut budget: Budget) -> Result[None, CrumbError]:
+    """Order negatives before nonnegative values while comparing either signed or unsigned widths exactly."""
+    match value:
+        IntegerValue.Signed(number) =>
+            if number < 0i128:
+                output.octet(0, budget)?
+            else:
+                output.octet(1, budget)?
+            return output.append(wide_bytes(number.wrapping_resize[u128](), budget)?, budget)
+        IntegerValue.Unsigned(number) =>
+            output.octet(1, budget)?
+            return output.append(wide_bytes(number, budget)?, budget)
+
+
+def append_decimal(
+    mut output: EncodingBuffer, coefficient: i128, scale: int, mut budget: Budget,
+) -> Result[None, CrumbError]:
+    """Order exact decimals by sign, adjusted exponent and normalized significant digits."""
+    normalized = normalize_decimal(coefficient, scale)?
+    if normalized.coefficient == 0i128:
+        return output.octet(1, budget)
+    negative = normalized.coefficient < 0i128
+    text = str(normalized.coefficient)
+    digits = match negative:
+        true => text[1:]
+        false => text
+    exponent = len(digits).saturating_resize[i128]() - normalized.scale.saturating_resize[i128]()
+    mut magnitude = EncodingBuffer.create()
+    append_integer(magnitude, IntegerValue.Signed(exponent), budget)?
+    piece(magnitude, encode_utf8(digits), budget)?
+    bytes = magnitude.finish(budget)?
+    if negative:
+        output.octet(0, budget)?
+        return output.append([(255 - int(byte)).saturating_resize[u8]() for byte in bytes], budget)
+    output.octet(2, budget)?
+    return output.append(bytes, budget)
+
+
+def wide_bytes(value: u128, mut budget: Budget) -> Result[bytes, CrumbError]:
+    """Encode a fixed-width unsigned value in significant-octet order without truncating it."""
+    budget.charge_bytes(32)?
+    mut pending = value.clone()
+    mut little: list[u8] = []
+    for _place in range(16):
+        little.append((pending % 256u128).saturating_resize[u8]())
+        pending = pending // 256u128
+    return Ok([little[15 - index] for index in range(16)])

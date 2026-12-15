@@ -1,0 +1,83 @@
+# behavior: Nested typed database fields retain an exact revision and payload through historical release and collection
+# fresh-project:
+# cli-commands:
+#   run src/main.incn
+# expect-stdout:
+#   retained fields agree
+
+from std import db
+from std.primitives.crumb import operation_budget
+
+@derive(db)
+pub model Asset:
+    pub value: int
+
+@derive(db)
+pub model Collection:
+    pub revisions: list[Option[db.RetainingRevision[Asset]]]
+    pub payloads: dict[str, db.PayloadRef]
+    pub members: set[db.PayloadRef]
+
+def main() -> Result[None, str]:
+    database = db.memory()
+    store = database.acquire().map_err(db_error)?
+    assets = store.family[Asset]("assets").map_err(db_error)?
+    collections = store.family[Collection]("collections").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(assets).map_err(db_error)?
+    _ = writer.declare(collections).map_err(db_error)?
+    asset = writer.insert(assets, Asset(value=7)).map_err(db_error)?
+    owner = store_collection(database, assets, collections, asset)?
+
+    _ = writer.put(assets, asset, Asset(value=8)).map_err(db_error)?
+    _ = store.compact(262144).map_err(db_error)?
+    selected = database.read().acquire().map_err(db_error)?
+    stored = match selected.get(collections, owner).map_err(db_error)?:
+        db.RecordState.Present(row) => row.value
+        _ => return Err("retaining record disappeared")
+    verify_fields(selected, assets, collections, owner, stored)?
+    mut transfer = database.transaction().acquire().map_err(db_error)?
+    inherited = transfer.insert(collections, stored).map_err(db_error)?
+    transfer.delete(collections, owner).map_err(db_error)?
+    _ = transfer.commit().map_err(db_error)?
+    _ = store.compact(262144).map_err(db_error)?
+    next = database.read().acquire().map_err(db_error)?
+    verify_fields(next, assets, collections, inherited, stored)?
+    println("retained fields agree")
+    return Ok(None)
+
+
+def verify_fields(
+    selected: db.Snapshot, assets: db.Family[Asset], owners: db.Family[Collection],
+    owner: db.RecordId[Collection], stored: Collection,
+) -> Result[None, str]:
+    """Resolve both retained identities through their selected owner after history release."""
+    match stored.revisions[0]:
+        Some(reference) =>
+            resolved = selected.follow_retained(owners, owner, assets, reference).map_err(db_error)?
+            assert resolved.value.value == 7
+        None => return Err("retaining revision was lost inside an optional")
+    payload = selected.open_payload(owners, owner, stored.payloads["thumbnail"]).map_err(db_error)?
+    assert payload.to_bytes() == b"first payload"
+    assert len(stored.members) == 1
+    for reference in stored.members:
+        retained = selected.open_payload(owners, owner, reference).map_err(db_error)?
+        assert retained.to_bytes() == b"first payload"
+    return Ok(None)
+
+def store_collection(
+    database: db.Database, assets: db.Family[Asset], collections: db.Family[Collection], asset: db.RecordId[Asset],
+) -> Result[db.RecordId[Collection], str]:
+    selected = database.read().acquire().map_err(db_error)?
+    mut budget = operation_budget().map_err((error) => error.message())?
+    grant = selected.grant(assets, asset, budget).map_err(db_error)?
+    mut transaction = database.transaction().acquire().map_err(db_error)?
+    revision = transaction.retain_revision(grant).map_err(db_error)?
+    payload = transaction.prepare_payload(b"first payload").map_err(db_error)?
+    collection = Collection(revisions=[Some(revision)], payloads={"thumbnail": payload}, members={payload})
+    owner = transaction.insert(collections, collection).map_err(db_error)?
+    _ = transaction.commit().map_err(db_error)?
+    return Ok(owner)
+
+def db_error(error: db.DbError) -> str:
+    return f"{error.kind.value()} {error.operation} {error.object}"

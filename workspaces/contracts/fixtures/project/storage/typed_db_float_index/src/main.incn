@@ -1,0 +1,37 @@
+# behavior: A maintained floating-point index distinguishes signed zero in point and range queries
+# fresh-project:
+# cli-commands:
+#   run src/main.incn
+# expect-stdout:
+#   floating keys agree
+
+from std import db
+from std.data import BatchLimits
+from std.primitives.crumb.values import Value
+
+@derive(db)
+pub model Reading:
+    pub weight: f64
+
+def main() -> Result[None, str]:
+    database = db.memory()
+    store = database.acquire().map_err(db_error)?
+    family = store.family[Reading]("readings").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    below: f64 = -0.0
+    above: f64 = 0.0
+    left = writer.insert(family, Reading(weight=below)).map_err(db_error)?
+    right = writer.insert(family, Reading(weight=above)).map_err(db_error)?
+    limits = BatchLimits(records=8, bytes=32768)
+    receipt = writer.create_index(family, "weights", "weight", limits, unique=true).map_err(db_error)?
+    index = receipt.snapshot().field_index(family, "weights").map_err(db_error)?
+    negative = Value.Float(64, b"\x80\x00\x00\x00\x00\x00\x00\x00")
+    positive = Value.Float(64, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    assert index.between_keys(negative, positive, limits).map_err(db_error)? == [left.identity()]
+    assert index.find_key(positive, limits).map_err(db_error)? == [right.identity()]
+    println("floating keys agree")
+    return Ok(None)
+
+def db_error(error: db.DbError) -> str:
+    return f"{error.kind.value()} {error.operation} {error.object}"

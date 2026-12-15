@@ -1,0 +1,213 @@
+# behavior: Borrowed bytes survive spooling, and typed scalar and optional projections agree across point reads and batches
+# fresh-project:
+# cli-commands:
+#   run src/main.incn
+# expect-stdout:
+#   projected buffers retained
+
+from std import db
+from std.data import BatchLimits, DataError, RecordBatch
+from std.datetime.runtime import Duration
+from std.primitives.crumb import CrumbError, operation_budget
+
+
+pub model Attachment:
+    pub contents: bytes
+    pub title: str
+
+
+pub model ScalarRow:
+    pub count: int
+    pub enabled: bool
+    pub optional: Option[int]
+    pub nested: Option[Option[int]]
+
+
+def main() -> Result[None, str]:
+    """Use a retained batch after its source handles have gone out of scope."""
+    batch = retained_batch()?
+    check_batch(batch)
+    check_scalar_projections()?
+    check_referents()?
+    println("projected buffers retained")
+    return Ok(None)
+
+
+def check_batch(batch: RecordBatch[db.ProjectedBytes]) -> None:
+    """Check the selected payload range while borrowing the batch item."""
+    assert batch.record_count == 1
+    assert batch.decoded_bytes <= 8192
+    field = batch.records[0]
+    value = field.view()
+    assert field.field_name() == "contents"
+    assert len(field.record_identity()) > 0 and len(field.revision_identity()) == 64
+    assert value.len() == 3 and value.read_u8(0) == Some(65u8)
+    assert value.read_u8(3) is None and value.to_bytes() == b"Ada"
+
+
+def retained_batch() -> Result[RecordBatch[db.ProjectedBytes], str]:
+    """Retain a byte projection through a later write and closure of the originating snapshot and store."""
+    database = db.spooled(32768).map_err(db_error)?
+    mut store = database.acquire().map_err(db_error)?
+    family = store.family[Attachment]("attachments").map_err(db_error)?
+    mut writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    record = writer.insert(family, Attachment(contents=b"Ada", title="original")).map_err(db_error)?
+    mut snapshot = database.read().acquire().map_err(db_error)?
+    point = snapshot.project_bytes(family, record, "contents").map_err(db_error)?
+    projected = match point:
+        Some(value) => value
+        None => return Err("point projection is absent")
+    match snapshot.project_bytes(family, record, "title"):
+        Err(error) => assert error.kind == db.DbFailure.Codec
+        Ok(_) => return Err("a text field entered the binary projection")
+    record_set = snapshot.scan_bytes(family, "contents").map_err(db_error)?
+    mut no_space = record_set.batches(BatchLimits(records=1, bytes=1)).map_err(source_error)?
+    match no_space.__next__():
+        Err(DataError.Limit(_)) => pass
+        _ => return Err("the next encoded row exceeded the limit")
+    mut cursor = record_set.batches(BatchLimits(records=1, bytes=8192)).map_err(source_error)?
+    snapshot.close()
+    large = "spill".join(["abcdefgh" for _ in range(4096)])
+    replacement = Attachment(contents=b"new", title=large)
+    check_spool_usage(store, false, 0).map_err(db_error)?
+    write_through_spill(writer, family, record, projected, replacement).map_err(db_error)?
+    check_spool_usage(store, true, len(large)).map_err(db_error)?
+    writer.close()
+    store.close()
+    match cursor.__next__().map_err(source_error)?:
+        Some(batch) => return Ok(batch)
+        None => return Err("the projected row disappeared")
+
+
+def write_through_spill(
+    mut writer: db.Writer, family: db.Family[Attachment], record: db.RecordId[Attachment],
+    projected: db.ProjectedBytes, replacement: Attachment,
+) -> Result[None, db.DbError]:
+    """Keep the original point borrow live across a proven transition to temporary backing."""
+    data = projected.view()
+    assert data.to_bytes() == b"Ada"
+    _ = writer.put(family, record, replacement)?
+    assert data.to_bytes() == b"Ada"
+    return Ok(None)
+
+
+def check_spool_usage(store: db.Store, expected: bool, minimum: int) -> Result[None, db.DbError]:
+    """Verify the declared placement and its actual backing transition."""
+    match store.spool_usage()?:
+        Some(usage) => assert usage.spilled == expected and usage.temporary_bytes >= minimum
+        None => assert false, "both readers and writers belong to the same spool"
+    return Ok(None)
+
+
+def check_scalar_projections() -> Result[None, str]:
+    """Project exact declared scalar and nested optional values without exposing a complete row."""
+    database = db.memory()
+    store = database.acquire().map_err(db_error)?
+    family = store.family[ScalarRow]("scalars").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    missing: Option[int] = None
+    inner_missing: Option[Option[int]] = Some(missing)
+    present = writer.insert(
+        family, ScalarRow(count=-3, enabled=true, optional=Some(7), nested=inner_missing),
+    ).map_err(db_error)?
+    absent = writer.insert(
+        family, ScalarRow(count=4, enabled=false, optional=missing, nested=None),
+    ).map_err(db_error)?
+    mut snapshot = database.read().acquire().map_err(db_error)?
+    match snapshot.project_scalar(family, present, "count", db.scalar_int()).map_err(db_error)?:
+        Some(projected) => assert projected.value == -3 and projected.record == present.identity()
+        None => return Err("the required scalar projection is missing")
+    optional = db.scalar_int().optional()
+    nested = optional.optional()
+    match snapshot.project_scalar(family, absent, "optional", optional).map_err(db_error)?:
+        Some(projected) => assert projected.value is None
+        None => return Err("a present row with an absent option was discarded")
+    match snapshot.project_scalar(family, present, "nested", nested).map_err(db_error)?:
+        Some(projected) => assert projected.value == inner_missing
+        None => return Err("nested optional projection is missing")
+    match snapshot.project_scalar(family, present, "count", db.scalar_str()):
+        Err(error) => assert error.kind == db.DbFailure.Codec
+        Ok(_) => return Err("a scalar field entered a projection of the wrong declared type")
+    values = snapshot.scan_scalar(family, "optional", optional).map_err(db_error)?
+    snapshot.close()
+    mut too_small = values.batches(BatchLimits(records=2, bytes=1)).map_err(source_error)?
+    match too_small.__next__():
+        Err(DataError.Limit(_)) => pass
+        _ => return Err("scalar projection bypassed the encoded-row limit")
+    mut cursor = values.batches(BatchLimits(records=2, bytes=8192)).map_err(source_error)?
+    match cursor.__next__().map_err(source_error)?:
+        Some(batch) =>
+            assert batch.record_count == 2
+            assert Some(7) in [entry.value for entry in batch.records]
+            assert missing in [entry.value for entry in batch.records]
+        None => return Err("the retained scalar scan is empty")
+    return Ok(None)
+
+
+pub model Links:
+    pub references: list[bytes]
+    pub exact: bytes
+
+
+def check_referents() -> Result[None, str]:
+    """Round-trip nested typed coordinates, then resolve current and available historical targets."""
+    database = db.memory()
+    store = database.acquire().map_err(db_error)?
+    view = store.view("home").map_err(db_error)?
+    view.set_history(db.HistoryPolicy(expire_after=None)).map_err(db_error)?
+    rows = store.family[ScalarRow]("scalars").map_err(db_error)?
+    links = store.family[Links]("links").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(rows).map_err(db_error)?
+    _ = writer.declare(links).map_err(db_error)?
+    record = writer.insert(rows, ScalarRow(count=7, enabled=true, optional=None, nested=None)).map_err(db_error)?
+    selected = view.snapshot().map_err(db_error)?
+    target = selected.link(rows, record).map_err(db_error)?
+    observation = match selected.observe_revision(rows, record).map_err(db_error)?:
+        Some(value) => value
+        None => return Err("a live record has no observation")
+    mut budget = operation_budget().map_err(source_codec_error)?
+    logical_frame = target.to_frame(budget).map_err(source_codec_error)?
+    exact_frame = observation.to_frame(budget).map_err(source_codec_error)?
+    stored_link = writer.insert(links, Links(references=[logical_frame], exact=exact_frame)).map_err(db_error)?
+    _ = writer.put(rows, record, ScalarRow(count=9, enabled=false, optional=None, nested=None)).map_err(db_error)?
+    latest = view.snapshot().map_err(db_error)?
+    restored = match latest.get(links, stored_link).map_err(db_error)?:
+        db.RecordState.Present(value) => value.value
+        _ => return Err("nested typed links were lost")
+    local = db.LogicalRef.from_frame(restored.references[0], budget).map_err(source_codec_error)?
+    historical_observation = db.ObservedRevision.from_frame(restored.exact, budget).map_err(source_codec_error)?
+    match latest.follow(rows, local).map_err(db_error)?:
+        db.RecordState.Present(value) => assert value.value.count == 9
+        _ => return Err("logical link lost the current referent")
+    historical = view.follow_observation(rows, historical_observation).map_err(db_error)?
+    assert historical.value.count == 7
+    foreign = db.memory().read().acquire().map_err(db_error)?
+    match foreign.follow(rows, local):
+        Err(error) => assert error.kind == db.DbFailure.Scope
+        Ok(_) => return Err("a stored coordinate escaped its store")
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0)))).map_err(db_error)?
+    match view.follow_observation(rows, historical_observation):
+        Err(error) => assert error.kind == db.DbFailure.Unavailable
+        Ok(_) => return Err("an inert observation retained released history")
+    return Ok(None)
+
+
+def source_codec_error(error: CrumbError) -> str:
+    """Expose the typed coordinate codec refusal."""
+    return error.message()
+
+
+def source_error(error: DataError) -> str:
+    """Expose the record-source refusal."""
+    return error.message()
+
+
+def db_error(error: db.DbError) -> str:
+    """Expose the failing operation and its typed reason."""
+    detail = match error.cause:
+        Some(cause) => cause.message()
+        None => ""
+    return f"{error.operation}: {error.kind.value()} {error.object} {detail}"
