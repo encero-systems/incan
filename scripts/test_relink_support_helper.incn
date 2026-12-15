@@ -10,11 +10,22 @@ from native_build import NativeContext, PROJECT_RESERVATION_BYTES
 from relink import prepare_candidate_support
 from release_helpers import command_text
 
-const SUPPORT_OBSERVER: str = """#!/usr/bin/ruby
-require "fileutils"
-abort "expected a support build" unless ARGV[0] == "build" && ARGV[1].end_with?("/src/toolchain_native.incn")
-FileUtils.mkdir_p("target/incan/release/bin")
-File.binwrite("target/incan/release/bin/oven", File.binread(ARGV[1]) + ENV.fetch("INCAN_HOME"))
+const SUPPORT_OBSERVER: str = """#!/bin/sh
+set -e
+
+refuse() { echo 'expected a support build' >&2; exit 1; }
+
+[ "$1" = build ] || refuse
+case "$2" in
+  */src/toolchain_native.incn) ;;
+  *) refuse ;;
+esac
+
+mkdir -p target/incan/release/bin
+{
+  cat "$2"
+  printf '%s' "${INCAN_HOME:?}"
+} > target/incan/release/bin/oven
 """
 
 
