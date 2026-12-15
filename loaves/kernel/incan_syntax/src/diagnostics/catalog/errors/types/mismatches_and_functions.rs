@@ -14,7 +14,7 @@ pub fn constrained_scalar_value(
     span: Span,
 ) -> (CompileError, String) {
     let error = CompileError::type_error(format!("{value} does not fit `{name}`"), span)
-        .with_stable_code("INCAN-T0149")
+        .with_stable_code(crate::diagnostics::stable::CONSTRAINED_SCALAR_VALUE_CODE)
         .with_primary_label(format!("this value is {value}"))
         .with_hint(format!(
             "Use a value {remedy}, or use `{primitive}` if this value is intended"

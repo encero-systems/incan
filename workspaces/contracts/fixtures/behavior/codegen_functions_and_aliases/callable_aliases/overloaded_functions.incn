@@ -104,6 +104,10 @@ def charge_kind(value: int) -> str:
     return "int charge"
 
 
+def accept_charge(value: Positive) -> int:
+    return value.0
+
+
 def user_id_token(value: Type[UserId]) -> str:
     return "user id"
 
@@ -141,6 +145,7 @@ pub def main() -> None:
     positive: Positive = 5
     println(charge_kind(5))
     println(charge_kind(positive))
+    println(accept_charge(5))
     println(user_id_token(UserId))
     println(source_kind(Renderable))
     traits: list[Type[Renderable]] = [Renderable, return_renderable_token()]
