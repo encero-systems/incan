@@ -1,6 +1,5 @@
 """Collection preserves indexed answers and older readers while reclaiming unselected physical ranges."""
 
-from pub::incan_platform.store.collection import collect_records as platform_collect_records
 from rust::std::env import current_exe
 from rust::std::mem import drop
 from rust::std::process import Command
@@ -50,7 +49,7 @@ pub def test_collection_keeps_no_mostly_dead_index_pack() -> Result[None, str]:
     assert before.mostly_dead > 1, "the aged store has no mostly-dead packs"
     allowance = 524288
     assert before.live * 16 > allowance, "the live pages must exceed the allowance in aggregate"
-    reclaimed = store_result(platform_collect_records(store_path(root), (_key, _value) => Ok([]), false, allowance))?
+    reclaimed = store_result(platform_collect_layouts(store_path(root), allowance))?
     assert reclaimed.mark_peak_bytes <= allowance
     println(f"pack collection mark peak {reclaimed.mark_peak_bytes} bytes of {allowance}")
     after = pack_report(root)?
@@ -134,7 +133,7 @@ pub def test_collection_streams_ended_leases_and_preserves_a_live_reader() -> Re
         old = directory.joinpath(f".{index + 100}-{manifest}-{view}.incan.lock")
         store_io_result(old.store_write_bytes(b""))?
     allowance = 1048576
-    report = store_result(platform_collect_records(root, (_key, _value) => Ok([]), false, allowance))?
+    report = store_result(platform_collect_layouts(root, allowance))?
     assert report.mark_peak_bytes <= allowance
     remaining = store_io_result(directory.store_children())?
     assert len(remaining) == 1 and remaining[0].value == registered.value

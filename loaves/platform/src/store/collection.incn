@@ -97,13 +97,13 @@ pub def inspect_history(
     mut current_roots = Marked(work=work)
     for view in latest.views.as_ref():
         selected = admit_manifest(root, latest.generation, latest.digest, view.view, Some(latest))?
-        mark_snapshot(current_roots, selected, no_payload_references, false)?
+        mark_snapshot(current_roots, selected)?
     mut historical = Marked(work=work)
     mut readable = {history.current}
     for item in history.previous:
         readable.add(item.revision)
         selected, bytes = read_marked_manifest(root, item.generation, item.digest, latest.view, work)?
-        mark_snapshot(historical, selected, no_payload_references, false)?
+        mark_snapshot(historical, selected)?
         work.release(bytes)?
     mut holders: list[HistoryHolder] = []
     for selected in live_snapshots(latest.root, Marked(work=work))?:
@@ -112,7 +112,7 @@ pub def inspect_history(
             if revision not in readable:
                 holders.append(HistoryHolder(view=selected.view, revision=revision, lease=lease_token(selected)))
                 work.reserve(inventory_bytes(selected.view), "history holders")?
-                mark_snapshot(historical, selected, no_payload_references, false)?
+                mark_snapshot(historical, selected)?
     mut bytes = 0
     for name in historical.files:
         if name not in current_roots.files:
@@ -130,10 +130,25 @@ model PayloadPlacement:
     temporary: bool
 
 
+pub model PayloadOwners:
+    """The record families that can retain payloads and the codec that names their digests."""
+
+    pub prefixes: list[str]
+    pub references: Callable[(str, bytes) -> Result[list[str], StoreError]]
+
+    pub def owns(self, key: str) -> bool:
+        """Decide payload ownership from the authenticated index key before opening a decoder."""
+        for prefix in self.prefixes:
+            if key.startswith(prefix):
+                return true
+        return false
+
+
 model Marked:
     """The exact immutable roots and layout files reached by current views and live scoped leases."""
 
     work: WorkBudget
+    owners: Option[PayloadOwners] = None
     roots: set[str] = set()
     discovered_roots: set[str] = set()
     files: set[str] = set()
@@ -143,7 +158,7 @@ model Marked:
     holders: list[HistoryHolder] = []
 
 
-pub def collect_layouts(root: Path) -> Result[Reclaimed, StoreError]:
+pub def collect_layouts(root: Path, working_bytes: int = COLLECTION_WORK_BYTES) -> Result[Reclaimed, StoreError]:
     """
     Reclaim superseded manifests, index pages and segments while preserving every current view and live old reader.
 
@@ -154,13 +169,12 @@ pub def collect_layouts(root: Path) -> Result[Reclaimed, StoreError]:
     Payload eligibility belongs to its owning record codec. This operation conservatively keeps all payloads and all
     staging, including an uncommitted producer's files; it never guesses references from opaque record bytes.
     """
-    return collect_records(root, no_payload_references, false)
+    return collect_scoped(root, WorkBudget.open(working_bytes)?, None)
 
 
 pub def collect_records(
     root: Path,
-    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
-    payloads: bool = true,
+    owners: PayloadOwners,
     working_bytes: int = COLLECTION_WORK_BYTES,
 ) -> Result[Reclaimed, StoreError]:
     """
@@ -170,16 +184,14 @@ pub def collect_records(
     2. Mark newly registered old readers, then expire all unretained historical descriptors atomically.
     3. Remove obsolete layouts and unreferenced payloads whose preparation locks are free.
 
-    `references` must enumerate every payload a record's owning codec names or return an error. Marking errors abort
-    before unlinking. `payloads=false` is layout-only maintenance and does not authorize removing opaque content.
+    `owners` must cover every payload-owning family and enumerate every digest it names. Marking errors abort
+    before unlinking. Other records are authenticated in place.
     The collector never waits on a producer's payload lock while holding publication, which that producer needs.
     """
-    return collect_scoped(root, references, payloads, WorkBudget.open(working_bytes)?)
+    return collect_scoped(root, WorkBudget.open(working_bytes)?, Some(owners))
 
 
-def collect_scoped(
-    root: Path, references: Callable[(str, bytes) -> Result[list[str], StoreError]], payloads: bool, work: WorkBudget,
-) -> Result[Reclaimed, StoreError]:
+def collect_scoped(root: Path, work: WorkBudget, owners: Option[PayloadOwners]) -> Result[Reclaimed, StoreError]:
     """Trace and sweep within one scope shared by all marking passes."""
     # 1. Writers keep computing; canonical publication waits for this explicit maintenance operation.
     ensure_directory(root.joinpath("locks"))?
@@ -193,14 +205,14 @@ def collect_scoped(
         # The replaced generation stays live only for the readers that still hold it, not for this collector.
         latest.pin = None
         latest = compacted
-    mut marked = Marked(work=work)
+    mut marked = Marked(work=work, owners=owners)
     for entry in latest.views.as_ref():
         selected = admit_manifest(root, latest.generation, latest.digest, entry.view, Some(latest))?
-        mark_snapshot(marked, selected, references, payloads)?
+        mark_snapshot(marked, selected)?
     for name in latest.histories.as_ref().keys():
         for revision in latest.histories.as_ref()[name].previous:
             selected, bytes = read_marked_manifest(root, revision.generation, revision.digest, name, work)?
-            mark_snapshot(marked, selected, references, payloads)?
+            mark_snapshot(marked, selected)?
             work.release(bytes)?
     # 2. New pins can register during traversal; readers themselves never take publication's lock.
     for _attempt in range(8):
@@ -210,7 +222,7 @@ def collect_scoped(
             mut result = sweep_layouts(root, marked, len(latest.histories.as_ref()) > 0)?
             publication_boundary("layouts-unlinked")
             result.holders = marked.holders
-            if payloads:
+            if marked.owners is not None:
                 reclaimed = sweep_payloads(root, marked.payloads, work)?
                 result.files += reclaimed.files
                 result.bytes += reclaimed.bytes
@@ -220,7 +232,7 @@ def collect_scoped(
             return Ok(result)
         for selected in pending:
             remember_holder(marked, latest, selected)?
-            mark_snapshot(marked, selected, references, payloads)?
+            mark_snapshot(marked, selected)?
     return Err(failure(StoreFailure.Busy, root.value, "collection deferred because new snapshot leases kept arriving"))
 
 
@@ -375,17 +387,12 @@ def remember_holder(mut marked: Marked, latest: Snapshot, selected: Snapshot) ->
     return Ok(None)
 
 
-def mark_snapshot(
-    mut marked: Marked,
-    view: Snapshot,
-    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
-    payloads: bool = true,
-) -> Result[None, StoreError]:
+def mark_snapshot(mut marked: Marked, view: Snapshot) -> Result[None, StoreError]:
     """Trace local and retained roots iteratively within the shared mark allowance."""
     mut roots = [MarkSelection(view=view)]
     while len(roots) > 0:
         selected = roots.pop()
-        mark_selection(marked, selected.view, references, payloads, roots)?
+        mark_selection(marked, selected.view, roots)?
         marked.work.release(selected.bytes)?
     return Ok(None)
 
@@ -398,8 +405,7 @@ model MarkSelection:
 
 
 def mark_selection(
-    mut marked: Marked, view: Snapshot, references: Callable[(str, bytes) -> Result[list[str], StoreError]],
-    payloads: bool, mut roots: list[MarkSelection],
+    mut marked: Marked, view: Snapshot, mut roots: list[MarkSelection],
 ) -> Result[None, StoreError]:
     """Trace one owning selection and admit its exact view dependencies."""
     token = lease_token(view)
@@ -435,8 +441,8 @@ def mark_selection(
                 match entry.location:
                     None => return Err(failure(StoreFailure.Integrity, name, "leaf without frame location"))
                     Some(location) =>
-                        if payloads:
-                            mark_payloads(marked, view, entry.key, location, references)?
+                        if let Some(owners) = marked.owners:
+                            mark_payloads(marked, view, entry.key, location, owners)?
                         if view.root.managed_layouts and not location.tombstone:
                             if let Some(target) = selected_root(entry.key)?:
                                 if target.token not in marked.roots and target.token not in marked.discovered_roots:
@@ -482,15 +488,15 @@ def retain_name(work: WorkBudget, mut names: set[str], name: str) -> Result[None
 
 def mark_payloads(
     mut marked: Marked, view: Snapshot, key: str, location: Location,
-    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
+    owners: PayloadOwners,
 ) -> Result[None, StoreError]:
-    """Bound one owning record's decode before admitting its authenticated payload references."""
-    if location.tombstone:
+    """Authenticate in place and reserve decoder scratch only for payload-owning values."""
+    if location.tombstone or not owners.owns(key):
         _ = read_frame(view.root, key, location)?
         return Ok(None)
     scratch = reserve_decode(marked.work, location.length, key)?
     if let Lookup.Found(bytes_view) = read_frame(view.root, key, location)?:
-        for digest in references(key, owned(bytes_view))?:
+        for digest in owners.references(key, owned(bytes_view))?:
             if len(digest) != 64:
                 return Err(failure(StoreFailure.Integrity, key, "malformed payload reference"))
             retain_name(marked.work, marked.payloads, digest)?
@@ -617,16 +623,10 @@ def describe_removed_manifest(
     return work.release(bytes)
 
 
-def no_payload_references(key: str, value: bytes) -> Result[list[str], StoreError]:
-    """Layout-only maintenance keeps opaque payload ownership at the caller's codec boundary."""
-    return Ok([])
-
-
 pub def inspect_payloads(
     root: Path,
-    prefixes: list[str],
+    owners: PayloadOwners,
     expiring_home_keys: set[str],
-    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
     working_bytes: int = COLLECTION_WORK_BYTES,
 ) -> Result[list[StoredPayload], StoreError]:
     """
@@ -647,26 +647,25 @@ pub def inspect_payloads(
     for entry in latest.views.as_ref():
         selected = admit_manifest(root, latest.generation, latest.digest, entry.view, Some(latest))?
         retain_name(work, seen.roots, lease_token(selected))?
-        read_payload_references(retained, selected, prefixes, expiring_home_keys, references, false, work)?
+        read_payload_references(retained, selected, owners, expiring_home_keys, false, work)?
     for name in latest.histories.as_ref().keys():
         for revision in latest.histories.as_ref()[name].previous:
             selected, bytes = read_marked_manifest(root, revision.generation, revision.digest, name, work)?
             retain_name(work, seen.roots, lease_token(selected))?
-            read_payload_references(retained, selected, prefixes, expiring_home_keys, references, true, work)?
-            read_historical_parent(retained, selected, prefixes, expiring_home_keys, references, work)?
+            read_payload_references(retained, selected, owners, expiring_home_keys, true, work)?
+            read_historical_parent(retained, selected, owners, expiring_home_keys, work)?
             work.release(bytes)?
     for selected in live_snapshots(root, seen)?:
-        read_payload_references(retained, selected, prefixes, expiring_home_keys, references, true, work)?
-        read_historical_parent(retained, selected, prefixes, expiring_home_keys, references, work)?
+        read_payload_references(retained, selected, owners, expiring_home_keys, true, work)?
+        read_historical_parent(retained, selected, owners, expiring_home_keys, work)?
     return physical_payloads(root, retained, work)
 
 
 def read_historical_parent(
     mut retained: dict[str, str],
     selected: Snapshot,
-    prefixes: list[str],
+    owners: PayloadOwners,
     expiring_home_keys: set[str],
-    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
     work: WorkBudget,
 ) -> Result[None, StoreError]:
     """Keep the original witness when a historical editor inherits an older parent unit."""
@@ -674,20 +673,19 @@ def read_historical_parent(
     if parent == "":
         return Ok(None)
     base = admit_manifest(selected.root, selected.generation, selected.digest, parent, Some(selected))?
-    return read_payload_references(retained, base, prefixes, expiring_home_keys, references, true, work)
+    return read_payload_references(retained, base, owners, expiring_home_keys, true, work)
 
 
 def read_payload_references(
     mut retained: dict[str, str],
     view: Snapshot,
-    prefixes: list[str],
+    owners: PayloadOwners,
     expiring_home_keys: set[str],
-    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
     historical: bool,
     work: WorkBudget,
 ) -> Result[None, StoreError]:
     """Decode only payload-owning families and retain a witness for each digest."""
-    for prefix in prefixes:
+    for prefix in owners.prefixes:
         cursor_bytes = work.remaining() // 2
         work.reserve(cursor_bytes, "payload accounting cursor")?
         mut cursor = IndexCursor.open(view.root, view.index, prefix, allowance=Some(cursor_bytes))
@@ -702,7 +700,7 @@ def read_payload_references(
                     mut reference = f"{view.view}: {entry.key}"
                     if historical:
                         reference = f"snapshot {view.generation} {reference}"
-                    for digest in references(entry.key, owned(value))?:
+                    for digest in owners.references(entry.key, owned(value))?:
                         if digest not in retained:
                             work.reserve(inventory_bytes(reference) + inventory_bytes(digest), "payload accounting")?
                             retained[digest] = reference.clone()

@@ -13,10 +13,10 @@ from observation import trace
 from sealed_set import payload_record_prefixes, payload_references as sealed_payload_references
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.store import PublicationOrder, Snapshot, SnapshotAdmission, begin, delete, get, keys
-from pub::incan_platform.store.collection import StoredPayload, inspect_payloads
+from pub::incan_platform.store.collection import PayloadOwners, StoredPayload, collect_records, inspect_payloads
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure
-from store_path_conversion import collect_records, snapshot, store_path
+from store_path_conversion import snapshot, store_path
 from storage_admission import Collectable, read_reservations, release, tree_bytes
 from bakery_registration import (
     canonical_digest, registration_lock, registered, registered_lines,
@@ -57,7 +57,7 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
     )
     # 2. Live views, snapshots and preparations still protect what they name.
     retire_unowned_editors(store)?
-    collected = collect_records(store, payload_references).map_err(store_failure)?
+    collected = collect_records(store_path(store), payload_owners()).map_err(store_failure)?
     # 3. Staging is cleared only under its producer's free claim.
     current = snapshot(store).map_err(store_failure)?
     kept = len([key for key in keys(current).map_err(store_failure)? if key.startswith("incan.bakery.unit\t")])
@@ -210,9 +210,8 @@ pub def collection_preview(store: Path, installed: list[Path] = []) -> Result[Co
     # 2. A payload remains if any current record, live old snapshot or active preparation owns its digest.
     payloads = inspect_payloads(
         store_path(store),
-        [record_key("")] + payload_record_prefixes(),
+        payload_owners(),
         set([record_key(identity) for identity in expired.keys()]),
-        payload_references,
     ).map_err(store_failure)?
     mut payload_bytes = 0
     for payload in payloads:
@@ -358,9 +357,14 @@ pub def reached_from(roots: list[str], reaches: dict[str, list[str]]) -> dict[st
     return found
 
 
+pub def payload_owners() -> PayloadOwners:
+    """Use one payload ownership boundary for both collection and its preview."""
+    return PayloadOwners(prefixes=[record_key("")] + payload_record_prefixes(), references=payload_references)
+
+
 def payload_references(key: str, value: bytes) -> Result[list[str], StoreError]:
     """Decode payload ownership at its family's boundary; malformed units abort collection before any unlink."""
-    if key.startswith("incan.bakery.unit\t"):
+    if key.startswith(record_key("")):
         mut payloads: list[str] = []
         for fact in checked_facts(key, value)?:
             for file in fact.files:

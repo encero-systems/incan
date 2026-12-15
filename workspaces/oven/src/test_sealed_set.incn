@@ -7,7 +7,7 @@ from std.json import JsonValue
 from std.io import BytesIO, Endian, IoError
 from scratch import scratch_directory
 from pub::incan_platform.store import EXPECT_ABSENT, Snapshot, begin, commit, durable_syncs, get, put, read_counts, segments
-from pub::incan_platform.store.collection import collect_records
+from pub::incan_platform.store.collection import PayloadOwners, collect_records
 from pub::incan_platform.store.failure_kind import StoreFailure
 from store_path_conversion import oven_path, payload_path, put_payload, snapshot, store_path
 from sealed_local_records import local_receipt, read_local_receipt
@@ -23,6 +23,7 @@ from sealed_set import (
     admit,
     export_set,
     mapped_value,
+    payload_record_prefixes,
     payload_references,
     record_key,
     readmit,
@@ -56,12 +57,13 @@ def prove_collection_limits(base: Path, home: Path, retained: str) -> Result[Non
     io_result(orphan.write_bytes(b"unretained native file"))?
     digest = unretained_payload(home, orphan)?
     before = inventory(home.joinpath("payloads"))?
-    match collect_records(store_path(home), payload_references, working_bytes=32768):
+    owners = PayloadOwners(prefixes=payload_record_prefixes(), references=payload_references)
+    match collect_records(store_path(home), owners, working_bytes=32768):
         Ok(_) => return Err("collection crossed its 32,768-byte working limit")
         Err(error) => assert error.kind == StoreFailure.Busy, error.message()
     assert inventory(home.joinpath("payloads"))? == before
 
-    report = store_result(collect_records(store_path(home), payload_references, working_bytes=1048576))?
+    report = store_result(collect_records(store_path(home), owners, working_bytes=1048576))?
     assert report.mark_peak_bytes > 32768
     assert report.mark_peak_bytes <= 1048576
     assert not payload_path(home, digest).exists()
