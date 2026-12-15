@@ -124,6 +124,7 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
             param.surface_type_name.as_deref(),
             actual,
             span,
+            expression,
             self.context.compatibility,
         );
         if lends {
@@ -232,6 +233,7 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
                 expected_display.as_deref(),
                 actual,
                 expr.span,
+                Some(expr),
                 self.context.compatibility,
             );
         } else {
@@ -295,6 +297,7 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
                 expected_display.as_deref(),
                 actual,
                 expr.span,
+                Some(expr),
                 self.context.compatibility,
             );
         } else {
@@ -813,6 +816,7 @@ impl TypeChecker {
     /// Validate a source call argument, retaining metadata-selected dereferences and owned target materialization at
     /// this boundary. An owned value at a shared parameter is borrowed by Body IR's retained parameter contract;
     /// assignment compatibility does not acquire these adjustments. RFC 017 coercions stay scoped to this span.
+    #[allow(clippy::too_many_arguments)] // A shaped unpack can supply a span without a source expression.
     fn emit_arg_type_mismatch_if_needed(
         &mut self,
         callee: &str,
@@ -821,6 +825,7 @@ impl TypeChecker {
         expected_display: Option<&str>,
         actual: &ResolvedType,
         span: Span,
+        expression: Option<&Spanned<Expr>>,
         compatibility: CallArgumentCompatibility,
     ) -> bool {
         // ---- Native argument adjustments ----
@@ -849,7 +854,7 @@ impl TypeChecker {
             && !(compatibility == CallArgumentCompatibility::CheckedCIntegerBridge
                 && Self::checked_c_integer_bridge_compatible(actual, expected))
         {
-            if self.record_validated_newtype_coercion_if_possible(actual, expected, span) {
+            if self.record_validated_newtype_argument_coercion(actual, expected, span, expression) {
                 return false;
             }
             let (expected, actual) = self.diagnostic_argument_types(expected, actual, expected_display);
