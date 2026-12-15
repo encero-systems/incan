@@ -90,7 +90,7 @@ def rust_facts_extraction(record: JsonValue) -> Result[bool, str]:
     return Ok(false)
 
 
-def engine_trace_records(trace: Path) -> Result[list[JsonValue], str]:
+pub def engine_trace_records(trace: Path) -> Result[list[JsonValue], str]:
     """Read the JSON Lines written by the command and its compiler processes into this fixture's trace."""
     mut records: list[JsonValue] = []
     for file in io_result(trace.glob("engine-*.jsonl"))?:
