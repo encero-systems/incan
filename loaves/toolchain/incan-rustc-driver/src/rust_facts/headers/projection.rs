@@ -180,6 +180,7 @@ impl<'tcx> Projection<'tcx> {
             defining_library: tcx.crate_name(def.krate).to_string(),
             alias: None,
             exporting_library: None,
+            signature_digest: None,
             body_digest: None,
             references,
             fields,

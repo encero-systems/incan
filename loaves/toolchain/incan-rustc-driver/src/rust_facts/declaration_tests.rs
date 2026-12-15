@@ -284,6 +284,19 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
     let canonical = incan_driver::inspect::codegraph::codegraph_canonical_identity(&canonical);
     assert_eq!(record["canonical_identity"], serde_json::to_value(canonical)?);
     assert_eq!(record["semantic_digest"], digest);
+    let mut index = LoafIndex::default();
+    index.add_rust_abi_cache(Arc::new(cache));
+    index.capture_rust_lookup_witnesses(&Default::default());
+    let (_, witness) = index
+        .validate_rust_lookups([PATH])
+        .next()
+        .ok_or("missing Rust witness")?;
+    let witness = witness?;
+    assert_eq!(witness.definition_digest.as_deref(), Some(digest.as_str()));
+    assert_eq!(
+        witness.identity.as_deref(),
+        Some(format!("{}::[rust-value:{digest}]", declaration.definition.identity).as_str()),
+    );
     let carrier = records
         .iter()
         .find(|record| record["name"] == "Carrier")
