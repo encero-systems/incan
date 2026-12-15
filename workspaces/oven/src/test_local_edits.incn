@@ -13,10 +13,12 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from files import make_directory, write
+from engine_protocol_fixtures import json_text_is
+from json_fields import required_text
 from local_admission import loaf_entries
 from source_archive_codec import archive_digest
 from lowering_record_fixtures import (
-    attempt_trace, command_proof, metadata_native_starts, proof_count, stop_example_engine,
+    attempt_trace, command_proof, engine_trace_records, metadata_native_starts, proof_count, stop_example_engine,
 )
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
@@ -133,7 +135,8 @@ pub def test_a_consumer_without_a_lock_built_from_its_root_sees_an_edit_only_aft
 
 pub def test_published_function_documentation_refreshes_only_the_signature_reader() -> Result[None, str]:
     """A changed function docstring reaches its signature query while ordinary calls and neighbor edits replay."""
-    return check_documentation_replay(DocumentationForm.Function)
+    check_documentation_replay(DocumentationForm.Function)?
+    return check_documentation_native_reuse()
 
 
 pub def test_published_method_documentation_refreshes_only_the_signature_reader() -> Result[None, str]:
@@ -244,6 +247,93 @@ def check_documentation_replay(form: DocumentationForm) -> Result[None, str]:
         sections = documentation_run(app, store, "src/main.incn")?
         assert sections.value == form.report("The newer text.", "two"), sections.value
     return stop_example_engine(binary(), store)
+
+
+def check_documentation_native_reuse() -> Result[None, str]:
+    """Exercise provider archive selection and ordinary consumer replay through the installed build command."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    app = root.joinpath("ordinary")
+    provider = root.joinpath("doc_provider")
+    make_directory(provider.joinpath("src"))?
+    make_directory(app.joinpath("src"))?
+    write(provider.joinpath("loaf.toml"), "[project]\nname = \"doc_provider\"\nversion = \"0.1.0\"\n")?
+    manifest = "[project]\nname = \"ordinary\"\nversion = \"0.1.0\"\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(app.joinpath("loaf.toml"), manifest + "[dependencies]\ndoc_provider = { path = \"../doc_provider\" }\n")?
+    write(
+        app.joinpath("src/main.incn"),
+        "from pub::doc_provider import first, identity, second\nfrom std.environ import get_or\n\n"
+        + "def main() -> None:\n    if get_or(\"DOCSTRING_POSITION_PROBE\", \"\") != \"\":\n        second(-1)\n"
+        + "    println(second(identity(first())))\n",
+    )?
+    library = provider.joinpath("src/lib.incn")
+    for profile in ["debug", "release"]:
+        write(library, native_documentation_provider("The first text with padding.", 3))?
+        _ = run(oven(), ["update", "doc_provider"], app, store)?
+        arguments = ["run", "src/main.incn", "--profile", profile]
+        assert run(binary(), arguments, app, store)?.printed.strip() == "6"
+        for label, documentation in [
+            ("same-length", "The other text with padding."),
+            ("longer", "A longer docstring on a single line."),
+            ("multiline", "Short text.\n\n    More text. "),
+        ]:
+            write(library, native_documentation_provider(documentation, 3))?
+            trace = attempt_trace(root, f"{profile}-{label}")?
+            _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace))?
+            assert run(binary(), arguments, app, store, Some(trace))?.printed.strip() == "6"
+            operations = native_library_work(trace)?
+            assert len(operations) == 0, f"{profile} {label}: {operations}"
+        failure_trace = attempt_trace(root, f"{profile}-authored-failure")?
+        check_docstring_failure(app, store, arguments, failure_trace)?
+        write(library, native_documentation_provider("Short text.\n\n    More text. ", 4))?
+        trace = attempt_trace(root, f"{profile}-signature")?
+        _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace))?
+        assert run(binary(), arguments, app, store, Some(trace))?.printed.strip() == "7"
+        operations = native_library_work(trace)?
+        assert len(operations) >= 2, f"{profile}: the signature edit must compile both units: {operations}"
+    return stop_example_engine(binary(), store)
+
+
+def native_documentation_provider(documentation: str, default_value: int) -> str:
+    """Retain a generic callable and two closures on opposite sides of the edited source geometry."""
+    return (
+        "from rust::std::panic import panic_any\n\n"
+        + f"pub def first(value: int = {default_value}) -> int:\n"
+        + f"    \"\"\"{documentation}\"\"\"\n"
+        + "    local: Callable[(int) -> int] = (amount) => amount + 1\n"
+        + "    return local(value)\n\n"
+        + "pub def identity[T](value: T) -> T:\n    return value\n\n"
+        + "pub def second(value: int) -> int:\n"
+        + "    if value < 0:\n        panic_any(\"docstring position probe\")\n"
+        + "    local: Callable[(int) -> int] = (amount) => amount + 2\n"
+        + "    return local(value)\n"
+    )
+
+
+def check_docstring_failure(app: Path, store: Path, arguments: list[str], trace: Path) -> Result[None, str]:
+    """The same linked consumer reports the current authored line when the provider panics."""
+    mut command = Command.new(binary())
+    _ = command.args(arguments).current_dir(app.0)
+    _ = command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0).env("DOCSTRING_POSITION_PROBE", "1")
+    outcome = command.output().map_err((error) => str(error))?
+    errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+    assert not outcome.status.success(), "the authored-location probe must fail"
+    assert "docstring position probe" in errors and "src/lib.incn:15:" in errors, errors
+    assert len(native_library_work(trace)?) == 0, "the failure must come from the already linked executable"
+    return Ok(None)
+
+
+def native_library_work(trace: Path) -> Result[list[str], str]:
+    """Count native compilation and linker entries without counting source checking or record publication."""
+    mut work: list[str] = []
+    for record in engine_trace_records(trace)?:
+        if not json_text_is(record, "operation", "invocation") or not json_text_is(record, "kind", "begin"):
+            continue
+        name = required_text(record, "function")?
+        if name.endswith("::native_compile") or name.endswith("::run_linker"):
+            work.append(name)
+    return Ok(work)
 
 
 def write_documentation_projects(

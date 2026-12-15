@@ -391,7 +391,7 @@ def prior_fact(store: Path, identity: str) -> Result[Option[Fact], str]:
             return Ok(Some(largest))
 
 
-def fact_bytes(fact: Fact) -> int:
+pub def fact_bytes(fact: Fact) -> int:
     """The logical bytes of a unit's payload files."""
     mut total = 0
     for file in fact.files:

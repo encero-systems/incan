@@ -6,7 +6,7 @@ from rust::std::rc import Rc
 from rust::std::mem import drop
 from view_lock import project_view_paths, read_view_locks
 from view_directory import replace_view_directory
-from files import make_directory
+from files import json_text, make_directory
 from pub::incan_platform.error_text import io_result
 from std.json import JsonValue
 from std.toml import TomlValue
@@ -15,7 +15,10 @@ from pub::internal_models.namespace_order import LIBRARY_OWNER_OUTPUT_SUFFIX
 from pub::internal_models.executable_body_wire import executable_graph_output_marker
 from bakery import (
     bakery,
+    candidate_facts,
     claim,
+    fact_bytes,
+    fact_member,
     find,
     view_directory,
     lookup,
@@ -27,6 +30,7 @@ from bakery import (
     unit_name,
 )
 from bakery_records import Fact
+from store_path_conversion import payload_path
 from bakery_registration import Registration
 from unit_registration import registration_label
 from compiler_signature_documentation import (
@@ -67,7 +71,7 @@ from provider_call_shapes import (
     stage_provider_call_shapes,
 )
 from scratch import scratch_directory
-from unit_freshness import Key, open_caller_key, published_artifact_files, unit_key
+from unit_freshness import Key, fingerprint, open_caller_key, published_artifact_files, unit_key
 from unit_publication import record_payload
 from compiler_facts import admit_fact, rust_fact_files
 from compiler_refusals import ordinary_compilation, replay_checked_warnings, retain_checked_warnings, warning_identity
@@ -373,7 +377,8 @@ def bake_library(
     """Compile under the caller's claim and seal only the full artifact set for the selected mode."""
     directory = output.parent()
     # 3. A failed compilation publishes nothing.
-    staged = staging(store, identity, prior_size(store, unit_name(library)))?
+    previous, estimate = previous_native_library(store, library, toolchain)?
+    staged = staging(store, identity, estimate)?
     stage_vocabulary(library, staged)?
     # Graph rows and the checker report are private to this invocation; only the admitted member reaches the Fact.
     capture = match library.publication_profile():
@@ -404,6 +409,7 @@ def bake_library(
         library_checked_output=rows,
         provider_counts=provider_counts,
         caller_activation=activation.clone(),
+        native_library_reuse=native_library_request(store, library, toolchain, key, output.name(), previous)?,
     )?
     if compiled.code != 0:
         _ = staged.remove_tree()
@@ -454,6 +460,43 @@ def seal_library(
         provider_body_count=compiled.provider_body_count,
         library_fact=Some(fact),
     ))
+
+
+def previous_native_library(
+    store: Path, library: UnitDescription, toolchain: Toolchain,
+) -> Result[tuple[Option[Fact], int], str]:
+    """Use one prior selection for both the staging estimate and the native reuse candidate."""
+    if not toolchain.supports_native_library_reuse or library.mixed_rust_digest != "":
+        return Ok((None, prior_size(store, unit_name(library))))
+    if let Some(identity) = lookup(store, unit_name(library))?:
+        candidates = candidate_facts(store, identity)?
+        if len(candidates) == 1:
+            return Ok((Some(candidates[0]), fact_bytes(candidates[0])))
+        if len(candidates) > 0:
+            return Ok((None, max([fact_bytes(candidate) for candidate in candidates])))
+    return Ok((None, 0))
+
+
+def native_library_request(
+    store: Path, library: UnitDescription, toolchain: Toolchain, key: Key, archive: str, previous: Option[Fact],
+) -> Result[Option[str], str]:
+    """Bind the normalized compiler request to the same admitted native inputs and profile as the raw unit."""
+    if not toolchain.supports_native_library_reuse or library.mixed_rust_digest != "":
+        return Ok(None)
+    scope = fingerprint([
+        part for part in key.parts if not part.startswith("sources ") and not part.startswith("symbols ")
+    ])?
+    mut fields = {"scope": JsonValue.string(scope)}
+    if let Some(prior) = previous:
+        if let Some(receipt) = fact_member(prior, ".native-library-inputs"):
+            if let Some(native) = fact_member(prior, archive):
+                fields["receipt"] = JsonValue.object({
+                    "key": JsonValue.string(payload_path(store, receipt.digest).0),
+                    "key_digest": JsonValue.string(receipt.digest),
+                    "archive": JsonValue.string(payload_path(store, native.digest).0),
+                    "archive_digest": JsonValue.string(native.digest),
+                })
+    return Ok(Some(json_text(JsonValue.object(fields))?))
 
 
 def retained_library(
