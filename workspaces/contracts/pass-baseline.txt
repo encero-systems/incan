@@ -886,6 +886,7 @@ project/units/rust_hosted_caller_harness
 project/units/rust_hosted_caller_ineligible
 project/units/rust_hosted_caller_inferred
 project/units/rust_hosted_caller_newtype
+project/units/rust_hosted_caller_open
 project/units/rust_hosted_caller_standard
 project/units/rust_hosted_caller_unsupported
 project/units/standard_loaf_tests_use_their_own_std_sources

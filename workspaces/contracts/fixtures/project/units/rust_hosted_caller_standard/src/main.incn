@@ -1,8 +1,9 @@
-# behavior: A Rust host reaches the installed standard facade and configures the stream used by an Incan export (RFC 097)
+# behavior: A Rust host uses OrdinalMap methods from the installed standard facade and configures Incan logging (RFC 097)
 # fresh-project:
 # environment:
 #   INCAN_BAKERY=target/case-bakery
 # cli-commands:
+#   oven test app --profile debug -k installed_standard_caller --fail-on-empty --nocapture
 #   oven test app --profile release -k installed_standard_caller --fail-on-empty --nocapture
 # expect-stdout-contains:
 #   bin-caller_standard-tests::installed_standard_caller PASSED
