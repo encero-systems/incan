@@ -1,15 +1,20 @@
-"""Verify memory-budget option, process-table, tree-walk, budget and report contracts without compiling projects."""
+"""Verify memory-budget process custody, options and report contracts."""
 
+from rust::std::process import Command, Stdio
+from std.environ import get_or
 from pub::incan_platform.probes import ProcessResource, parse_process_table
+from pub::incan_platform.resident_processes import process_rows, worker_home
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from check_support import io_result, json_result, make_directory, read, repository_root, write
+from check_support import git, io_result, json_result, make_directory, read, repository_root, write
 from memory_budget import (
     MIB,
     Measurement,
+    MeasurementCommand,
     budget_outcome,
     commands,
+    measure_once,
     measurements_report,
     measurements_tsv,
     observe_oven,
@@ -17,6 +22,63 @@ from memory_budget import (
     process_tree,
     shipped_native_inputs,
 )
+from release_residents import ReleaseResidents
+
+
+def test_cold_measurement_does_not_use_a_workers_previous_process_tree() -> Result[None, str]:
+    """Prime the compiler before the measured child exists and require a measured worker or a named refusal."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    scratch = io_result(temporary.path().resolve())?
+    installed = Path(get_or("INCAN_HOME", ""))
+    home = scratch.joinpath("home")
+    oven = home.joinpath("bin/incan")
+    bakery = home.joinpath("bakery")
+    make_directory(oven.parent())?
+    io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+    _ = io_result(installed.joinpath("bin/incan").copy(oven, true, true))?
+    residents = ReleaseResidents(oven=oven, home=home, bakery=bakery.0)
+    return residents.finish(check_primed_measurement(residents, scratch))
+
+
+def check_primed_measurement(residents: ReleaseResidents, scratch: Path) -> Result[None, str]:
+    """Use a real compile to prime the home, then build a cold executable through the measurement entry point."""
+    root = repository_root()?
+    source = scratch.joinpath("prime.incn")
+    write(source, "def main() -> None:\n    println(\"prime the memory sampler's compiler\")\n")?
+    command = MeasurementCommand(name="hello", arguments=[
+        "build", "examples/simple/hello.incn", "--profile", "release",
+    ])
+    mut build = Command.new(residents.oven.0)
+    build.args(["build", source.0, "--profile", "release"]).current_dir(scratch.0)
+    build.env("INCAN_HOME", residents.home.0).env("INCAN_BAKERY", residents.bakery)
+    build.env_remove("OVEN_ENGINE_BINARY")
+    build.stdin(Stdio.null())
+    status = build.status().map_err((error) => str(error))?
+    if not status.success():
+        return Err("could not prime the sampler's home")
+    workers = [row.pid for row in process_rows()? if worker_home(row.command) == Some(residents.home.0)]
+    if len(workers) == 0:
+        return Err("the priming build did not leave a resident compiler worker")
+
+    output = scratch.joinpath("measurement")
+    options = parse_options([residents.oven.0, output.0, "--runs", "1"])?
+    commit = git(root, ["rev-parse", "HEAD"])?.strip()
+    match measure_once(options, residents.home, root, commit, command, 1):
+        Err(message) =>
+            named = [pid for pid in workers if f"PID {pid} " in message]
+            if "hello run 1 refused:" not in message or len(named) == 0:
+                return Err(message)
+        Ok(_) =>
+            evidence = read(output.joinpath("memory-hello-1.processes.tsv"))?
+            if "incan-rustc-dri" not in evidence:
+                return Err("the cold measurement omitted its compiler")
+            for worker in workers:
+                if evidence.contains(f"\n{worker}\t"):
+                    return Err("the priming worker entered the sampled tree")
+            left = [row.pid for row in process_rows()? if row.pid in workers]
+            if len(left) != 0:
+                return Err(f"the priming worker survived the cold run: {left}")
+    return Ok(None)
 
 
 def test_options_keep_runs_and_budget_explicit() -> Result[None, str]:
