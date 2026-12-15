@@ -1,6 +1,6 @@
 //! Native and source boundary selectors in independently positioned nominal frames.
 
-use incan_semantics_core::{IncanType, encode_incan_symbol_identity};
+use incan_semantics_core::{IncanType, encode_checked_declaration_identity};
 use internal_models_native::namespace_nominal_records::{
     CheckedFutureSite, CheckedOperandAccess, CheckedPayloadStep, CheckedTextInput, NativeCallFacts, NativeOperandFacts,
     NominalFrameVersion, is_stored_reconstruction,
@@ -11,7 +11,7 @@ use super::{Cell, Project, clone_calls, collections, restore_identity};
 /// Retain all checked inputs that select a metadata-derived native callable without opening its body.
 pub(super) fn project_native_call(call: &NativeCallFacts, version: NominalFrameVersion) -> Cell {
     let mut fields = vec![
-        encode_incan_symbol_identity(&call.target).project(),
+        encode_checked_declaration_identity(&call.target).project(),
         IncanType::project_list(&call.arguments),
         call.result.project(),
         call.start.project(),

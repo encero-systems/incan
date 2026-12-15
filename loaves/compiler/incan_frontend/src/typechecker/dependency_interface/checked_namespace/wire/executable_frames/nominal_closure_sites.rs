@@ -9,12 +9,12 @@ use super::super::read_fields;
 use super::{Cell, Project, collections};
 
 const ORIGINAL_ITEM_FIELD: u64 = 0x6f726967696e;
-use incan_semantics_core::{IncanType, SemanticSourceTargetKind, encode_incan_symbol_identity};
+use incan_semantics_core::{IncanType, SemanticSourceTargetKind, encode_checked_declaration_identity};
 
 /// Publish the checked named read's target and adapter address.
 pub(super) fn project_item(item: &CallableItemFacts, version: NominalFrameVersion) -> Cell {
     let mut fields = vec![
-        encode_incan_symbol_identity(&item.target).project(),
+        encode_checked_declaration_identity(&item.target).project(),
         IncanType::project_list(&item.arguments),
         item.destination.project(),
         item.statement.project(),
@@ -313,7 +313,7 @@ pub(super) fn project_callable_argument(argument: &CallableArgumentFacts, versio
     let mut fields = vec![
         argument.statement.project(),
         argument.start.project(),
-        encode_incan_symbol_identity(&argument.target).project(),
+        encode_checked_declaration_identity(&argument.target).project(),
         argument.slot.project(),
         source,
     ];

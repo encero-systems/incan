@@ -3,7 +3,7 @@
 use incan_lang::lang::conventions::NEWTYPE_TUPLE_FIELD;
 use incan_lang::lang::surface::{dict_methods, list_methods, set_methods};
 use incan_semantics_core::body_ir::FormatStyle;
-use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolNamespace, encode_incan_symbol_identity};
+use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolNamespace, encode_checked_declaration_identity};
 use internal_models_native::namespace_nominal_records::{
     CarrierReadFacts, CarrierWriteVariant, CheckedCollectionMethod, CheckedComparison, CheckedOperandAccess,
     CheckedSequenceBuiltin, CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
@@ -1181,7 +1181,7 @@ pub(super) fn project_fields(fields: &[FrameFieldRead]) -> Cell {
             .map(|field| {
                 Cell::Tuple(vec![
                     field.name.project(),
-                    encode_incan_symbol_identity(&field.identity).project(),
+                    encode_checked_declaration_identity(&field.identity).project(),
                 ])
             })
             .collect(),

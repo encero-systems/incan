@@ -1,6 +1,6 @@
 //! Wire selectors for the checked receiver and identity of explicit Clone calls.
 
-use incan_semantics_core::encode_incan_symbol_identity;
+use incan_semantics_core::encode_checked_declaration_identity;
 use internal_models_native::namespace_nominal_records::{CloneCallFacts, CloneReceiverStep, NominalFrameVersion};
 
 use super::{Cell, Project, collections, restore_identity};
@@ -9,7 +9,10 @@ use super::{Cell, Project, collections, restore_identity};
 pub(super) fn project_clone_call(call: &CloneCallFacts, version: NominalFrameVersion) -> Cell {
     let mut fields = vec![
         call.local.project(),
-        call.trait_slot.as_ref().map(encode_incan_symbol_identity).project(),
+        call.trait_slot
+            .as_ref()
+            .map(encode_checked_declaration_identity)
+            .project(),
         call.checked_slot.project(),
         call.start.project(),
     ];
@@ -62,7 +65,7 @@ pub(super) fn project_place_steps(steps: &[CloneReceiverStep], version: NominalF
                     CloneReceiverStep::Field(field) => (
                         Cell::Some(Box::new(Cell::Tuple(vec![
                             field.name.project(),
-                            encode_incan_symbol_identity(&field.identity).project(),
+                            encode_checked_declaration_identity(&field.identity).project(),
                         ]))),
                         Cell::None,
                         None,

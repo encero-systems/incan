@@ -101,7 +101,7 @@ impl CheckedBodyRole {
         digest.update(b"incan.checked-body-spool-role/1\0");
         digest.update(role);
         digest.update(b"\0");
-        digest.update(crate::encode_incan_symbol_identity(owner));
+        digest.update(crate::encode_checked_declaration_identity(owner));
         let mut address = owner.clone();
         address.declaration_span = address.declaration_span.with_expansion(Some(digest.finalize().into()));
         Cow::Owned(address)

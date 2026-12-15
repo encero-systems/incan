@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolOrigin, encode_incan_symbol_identity};
+use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolOrigin, encode_checked_declaration_identity};
 use internal_models_native::namespace_nominal_records::{
     NominalFrameVersion, StaticAccessFacts, StaticCollectionOperation, StaticCollectionReadFacts,
     StaticFieldWriteFacts, StaticMatchBinding, StaticMethodFacts, StaticReceiverProjection,
@@ -13,9 +13,9 @@ use super::{Cell, Project, closure_sites, collections, native_calls, restore_ide
 /// Write the checked static receiver and its selected method, retaining their independent provenance.
 pub(super) fn project_static_method(call: &StaticMethodFacts, version: NominalFrameVersion) -> Cell {
     let mut fields = vec![
-        encode_incan_symbol_identity(&call.target).project(),
+        encode_checked_declaration_identity(&call.target).project(),
         call.member.project(),
-        encode_incan_symbol_identity(&call.storage).project(),
+        encode_checked_declaration_identity(&call.storage).project(),
         call.storage_type.project(),
         call.mutable.project(),
         call.start.project(),
@@ -118,7 +118,7 @@ fn restore_projection(
 /// Keep one whole-cell access's identity and checked type independently of the executable value it reads.
 pub(super) fn project_static_access(access: &StaticAccessFacts) -> Cell {
     Cell::Tuple(vec![
-        encode_incan_symbol_identity(&access.storage).project(),
+        encode_checked_declaration_identity(&access.storage).project(),
         access.storage_type.project(),
         access.start.project(),
     ])
