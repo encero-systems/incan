@@ -83,7 +83,15 @@ impl TypeChecker {
     pub fn into_type_info(mut self) -> TypeCheckInfo {
         if std::env::var_os("INCAN_BODY_IR_FREE_BASELINE").is_some() {
             self.type_info.body_ir_baseline_inputs = Some(self.body_ir_baseline_inputs());
+        } else {
+            // Frozen native signatures have already consumed the declaration binders and defaults.
+            self.type_info.rust.owner_parameters = Default::default();
         }
+        // The module has settled all symbolic result values into its terminal expression and binding types.
+        self.type_info.expressions.body_ir_open_calls = Vec::new();
+        self.type_info.expressions.body_ir_open_values = Default::default();
+        self.type_info.expressions.body_ir_open_bindings = Default::default();
+        self.type_info.expressions.body_ir_empty_collection_requirements = Default::default();
         self.type_info
     }
 

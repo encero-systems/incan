@@ -923,18 +923,25 @@ fn lower_authored_modules(
     files: &mut Vec<String>,
     receipt: &RefusalReceipt,
     defer_executables: bool,
+    keep_source_facts: bool,
 ) -> Result<incan_driver::body_ir::CompilationNamespacePlan, String> {
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::build_body_ir", modules = modules.len())
             .entered();
     let own = bodies.len();
-    let rebound =
-        incan_driver::body_ir::lower_compilation_modules(modules, analysis, session, bodies, defer_executables)
-            .map_err(|error| match error {
-                incan_driver::body_ir::BodyIrError::CallableInputs(failure)
-                | incan_driver::body_ir::BodyIrError::NamespaceBody(failure) => receipt.diagnostic(*failure),
-                error => error.to_string(),
-            })?;
+    let rebound = incan_driver::body_ir::lower_compilation_modules(
+        modules,
+        analysis,
+        session,
+        bodies,
+        defer_executables,
+        keep_source_facts,
+    )
+    .map_err(|error| match error {
+        incan_driver::body_ir::BodyIrError::CallableInputs(failure)
+        | incan_driver::body_ir::BodyIrError::NamespaceBody(failure) => receipt.diagnostic(*failure),
+        error => error.to_string(),
+    })?;
     for (module, body_ir) in modules.iter().zip(&bodies[own..]) {
         validate_retained_storage(&module.ast, &body_ir)
             .map_err(|error| format!("{}: {error}", module.file_path.display()))?;
