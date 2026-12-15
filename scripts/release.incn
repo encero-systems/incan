@@ -162,6 +162,8 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
     and refused before the proof. Pass `--jobs` and `--timeout` to set the proof's process budgets. The proof writes
     `fixed-point-resume/receipt.json` beside the original release receipt.
 
+    `--candidate-compiler-only` skips the census and stops once the relinked compiler and its build evidence are retained.
+
     While a phase runs, the receipt says so; a refusal makes it that phase's refusal.
     """
     if options.fixed_point_only:
@@ -180,6 +182,11 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
 
     # 1-5. A seed census overlaps the source tool builds; the last seed-home client retires before production continues.
     candidate, reference_log = prepare_and_build(run)?
+    if run.options.candidate_compiler_only:
+        return complete_candidate_compiler(run, candidate)
+    reference = match reference_log:
+        Some(log) => log
+        None => return Err("release qualification requires the seed census")
 
     # 6. The installed verifier prepares and runs its tests with the selected Bakery. A packing invocation leaves it out.
     mut installation: Option[PreparedInstallation] = None
@@ -206,7 +213,7 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
         installed = installed_verification(run, prepared)?
         candidate_report = candidate_census(run, installed)?
         store_installed_census(run, prepared.inputs, installed)?
-        compare_reference(run, reference_log, candidate_report)?
+        compare_reference(run, reference, candidate_report)?
         counts = Some(candidate_report.counts)
         if run.options.retain_verified_home:
             verification_receipt = verified_installation(
@@ -262,18 +269,23 @@ def resume_fixed_point(options: ReleaseOptions) -> Result[Path, str]:
     return Ok(output.joinpath(FIXED_POINT_RESUME).joinpath(RELEASE_RECEIPT))
 
 
-def prepare_and_build(run: ReleaseRun) -> Result[tuple[Candidate, Path], str]:
+def prepare_and_build(run: ReleaseRun) -> Result[tuple[Candidate, Option[Path]], str]:
     """Prepare release inputs, then retire the stage at the handoff from its last client to candidate production."""
     seed = ReleaseResidents.build(run.seed_oven, run.seed_home)
     prepared = prepare_build_inputs(run)
     match prepared:
-        Err(message) => return seed.finish(finish_build_home[tuple[Candidate, Path]](run, run.seed_oven, Err(message)))
+        Err(message) => return seed.finish(finish_build_home[tuple[Candidate, Option[Path]]](
+            run, run.seed_oven, Err(message),
+        ))
         Ok(supply) =>
-            reference = match start_reference_census(run, build_environment(run, run.seed_home, run.seed_oven)):
-                Ok(started) => started
+            if run.options.candidate_compiler_only:
+                return produce_candidate(run, supply, None)
+            match start_reference_census(run, build_environment(run, run.seed_home, run.seed_oven)):
+                Ok(started) => return produce_candidate(run, supply, Some(started))
                 Err(message) =>
-                    return seed.finish(finish_build_home[tuple[Candidate, Path]](run, run.seed_oven, Err(message)))
-            return produce_candidate(run, supply, reference)
+                    return seed.finish(finish_build_home[tuple[Candidate, Option[Path]]](
+                        run, run.seed_oven, Err(message),
+                    ))
 
 
 def prepare_build_inputs(run: ReleaseRun) -> Result[Option[tuple[PreparedRegistrySupply, RegistryPinTransition]], str]:
@@ -292,8 +304,9 @@ def prepare_build_inputs(run: ReleaseRun) -> Result[Option[tuple[PreparedRegistr
 
 
 def produce_candidate(
-    run: ReleaseRun, registry: Option[tuple[PreparedRegistrySupply, RegistryPinTransition]], reference: BackgroundStep,
-) -> Result[tuple[Candidate, Path], str]:
+    run: ReleaseRun, registry: Option[tuple[PreparedRegistrySupply, RegistryPinTransition]],
+    reference: Option[BackgroundStep],
+) -> Result[tuple[Candidate, Option[Path]], str]:
     """Adopt a bundle or produce it through an explicit seed-to-candidate home handoff."""
     match registry:
         None => return finish_seed(run, reference, adopt_candidate(run))
@@ -304,7 +317,7 @@ def produce_candidate(
                 Err(_) => run.seed_oven
             tools, reference_log = match finish_seed(run, reference, opened):
                 Ok(ready) => ready
-                Err(message) => return finish_build_home[tuple[Candidate, Path]](run, launcher, Err(message))
+                Err(message) => return finish_build_home[tuple[Candidate, Option[Path]]](run, launcher, Err(message))
             built = finish_build_home(run, launcher, build_candidate(run, tools, supply, transition))?
             reclaim(run, "seed-conductor-bakery", [seed_conductor_bakery(run)])?
             return Ok((built, reference_log))
@@ -336,6 +349,11 @@ def build_candidate(
     source, index = finish_source_closure(run, tools, supply, transition)?
     phase(run, "candidate-compiler")?
     candidate = build_candidate_compiler(run, source)?
+    if run.options.candidate_compiler_only:
+        return Ok(candidate)
+    # The language server's and Oven's Rust closures import the release providers, so they are published first.
+    helper = run.paths.lane.joinpath("out/native-builds/toolchain-native")
+    build_standard_packages(candidate.context, helper, "candidate-", [StandardProfile.Release])?
     if let Some(plan) = archive_writer_plan(run.paths.source, run.paths.toolchain, run.target)?:
         phase(run, "archive-writer")?
         admit_archive_writer(candidate.context, run.paths.lane.joinpath("out/native-builds/toolchain-native"), plan)?
@@ -416,7 +434,7 @@ def prepare_release(options: ReleaseOptions, retained: Option[ReleasePaths] = No
     if retained is None:
         if not seed_oven.is_file():
             return Err(f"missing seed Oven: {seed_oven.0}")
-        if not seed_lsp.is_file():
+        if not options.candidate_compiler_only and not seed_lsp.is_file():
             return Err(f"missing seed language server: {seed_lsp.0}")
     target = host_target()?
     mut seed_source = ""
@@ -520,8 +538,6 @@ def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Ca
     helper = run.paths.lane.joinpath("out/native-builds/toolchain-native")
     built, retained = retain_candidate_compiler(context, helper, relink, first)?
     evidence = retain_driver_build_evidence(run.paths.toolchain, run.paths.source, run.paths.output, built.executable, built.companion)?
-    # The language server's and Oven's Rust closures import the release providers, so they are published first.
-    build_standard_packages(context, helper, "candidate-", [StandardProfile.Release])?
     return Ok(Candidate(
         context=context, oven=candidate.oven, lsp=Path(""), driver=Some(built.executable),
         driver_evidence=Some(evidence), driver_pair=Some(retained),
@@ -956,6 +972,17 @@ def complete_receipt(
         run, reached, "passed", Some(0), counts, oven_tests, release_tree_bytes_json(retained), verification,
         Some(driver_evidence),
     )
+
+
+def complete_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Path, str]:
+    """Close the compiler-only run with its retained diagnostics and a distinct outcome from release qualification."""
+    evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, None)?
+    run.trace.complete()?
+    write_receipt(
+        run, "candidate-compiler", "retained", Some(0), None, JsonValue.null(), JsonValue.null(),
+        driver_evidence=Some(evidence),
+    )?
+    return Ok(run.paths.output.joinpath(RELEASE_RECEIPT))
 
 
 def measure_release_tree_bytes(run: ReleaseRun) -> Result[ReleaseTreeBytes, str]:
