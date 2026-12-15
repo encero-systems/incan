@@ -895,14 +895,15 @@ pub(crate) fn documentation_record(
     })
 }
 
-/// Encode one file's position record, keyed by its path relative to the owning Loaf.
+/// Encode one file's position record under its ordinal in the Loaf's sorted file paths.
 pub fn source_position_record(
+    index: usize,
     file: &str,
     positions: &incan_semantics_core::native_positions::NativePositionMap,
 ) -> Result<CompilerRecord, LibraryManifestError> {
     record(
         RecordFamily::SourcePosition,
-        0,
+        index,
         file,
         &SourcePositionRecord { file, positions },
     )

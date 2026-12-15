@@ -36,7 +36,7 @@ mod inventory;
 mod runtime_bindings;
 #[cfg(test)]
 mod thread_selection;
-use crate::library_manifest::compiler_records::REACHABLE_DECLARATION_ORDINAL;
+use crate::library_manifest::compiler_records::{REACHABLE_DECLARATION_ORDINAL, RecordFamily};
 use crate::library_manifest::fact_set::PublishedFactSet;
 use declaration_records::NAMED_FAMILIES;
 pub(super) use declaration_records::{names_record, read_declaration, read_scoped};
@@ -141,6 +141,10 @@ enum Projection {
 impl Projection {
     /// Whether records of `family` belong to this projection.
     fn admits(self, family: &str) -> bool {
+        // The launcher owns these rows. Semantic readers have no use for the source position of native code.
+        if family == RecordFamily::SourcePosition.as_str() {
+            return false;
+        }
         let surface = matches!(
             family,
             EXECUTABLE_DESCRIPTOR | PUBLIC_IDENTITIES | RUNTIME_BINDINGS | HEAD | RANGE
