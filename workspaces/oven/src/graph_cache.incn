@@ -13,6 +13,7 @@ from std.json import JsonValue, parse
 from bakery import bakery, claim
 from files import json_text, make_directory, parse_json, read
 from home import home
+from graph_store import ROWS_ENTRY, project_rows
 from driver_command import driver_command
 from toolchain import Toolchain
 from observation import Ledger, file_metadata, load_ledger, note_directory, skipped_directory, trace
@@ -103,13 +104,15 @@ pub model GraphUnit:
             return self.path
         return unchecked_marker(self.path)
 
-    pub def read_graph(self, toolchain: Toolchain, group: str, fields: str = "") -> Result[str, str]:
+    pub def read_graph(self, toolchain: Toolchain, group: str, fields: str = "", identity: str = "") -> Result[str, str]:
         """Decode indexed records with an optional field projection; only storage runs, never checking or codegen."""
         held = hold_graph_views([self])?
-        return self.read_held_graph(toolchain, group, fields)
+        return self.read_held_graph(toolchain, group, fields, identity)
 
-    def read_held_graph(self, toolchain: Toolchain, group: str, fields: str) -> Result[str, str]:
+    def read_held_graph(self, toolchain: Toolchain, group: str, fields: str, identity: str = "") -> Result[str, str]:
         """Decode one graph while its caller holds the view, through the child's exit."""
+        if self.path.name() == ROWS_ENTRY:
+            return project_rows(self.path, self.root, group, fields, toolchain, identity)
         if not self.path.is_file() and is_unchecked(self.path):
             return Ok("")
         mut command = driver_command(toolchain)?
@@ -263,15 +266,26 @@ pub def read_origins_of(units: list[GraphUnit], toolchain: Toolchain) -> Result[
     """The origins of every given graph through one driver process; no process when none of them exists."""
     held = hold_graph_views(units)?
     read = origin_reads(units)
-    if len(read) == 0:
-        return Ok({})
+    mut committed: Dict[str, list[str]] = {}
+    mut artifacts: list[GraphUnit] = []
+    for unit in read:
+        if unit.path.name() == ROWS_ENTRY:
+            lines = project_rows(unit.path, unit.root, "origins", "", toolchain)?.split("\n")
+            committed[unit.path.0] = [line for line in lines if line != ""]
+        else:
+            artifacts.append(unit)
+    if len(artifacts) == 0:
+        return Ok(committed)
     mut command = driver_command(toolchain)?
-    for argument in origins_arguments(read):
+    for argument in origins_arguments(artifacts):
         command.arg(argument)
     result = command.output().map_err((error) => str(error))?
     if not result.status.success():
         return Err(output_text(result.stderr)?)
-    return parse_origins(output_text(result.stdout)?)
+    origins = parse_origins(output_text(result.stdout)?)?
+    for path in origins.keys():
+        committed[path] = origins[path]
+    return Ok(committed)
 
 
 pub def output_text(content: bytes) -> Result[str, str]:
