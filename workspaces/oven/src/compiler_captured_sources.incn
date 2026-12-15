@@ -38,7 +38,7 @@ from jec import begin as begin_work, record as record_work
 from compiler_graph_records import decode_record_key
 from engine_capture import CapturedInput, InputRole
 from project_library import provides_source
-from semantic_text import positioned_documentation_free, source_comments
+from semantic_text import documentation_free, source_comments
 from unit import UnitDescription, dependency_source_roots
 from files import read_bytes
 from git_store import GitStore
@@ -73,8 +73,8 @@ pub model PreparedSourceInputs:
     pub dependency_modules: Dict[str, tuple[str, str]] = {}
     # The (origin, module) pairs whose positioned code differs from the raw source the selected graph holds.
     pub moved: list[Tuple[str, str]] = []
-    # Authored changes confined to a published dependency's documentation geometry.
-    pub documentation_only: set[Tuple[str, str]] = set()
+    # Authored changes confined to a published dependency's documentation or trivia.
+    pub provider_trivia_only: set[Tuple[str, str]] = set()
 
     pub def changes_plan_inputs(self, origin: str) -> Result[bool, str]:
         """
@@ -86,13 +86,13 @@ pub model PreparedSourceInputs:
         (`recheck_provider_callers`) and republishes what they need.
         Project declaration spans witness executable frames before lowering. The native image has resolved those
         locators. The capture still publishes their changes so the next request cannot open a stale frame.
-        A dependency docstring can change raw declaration positions while its projected native code remains the
-        same. The executable's existing key still authenticates the provider's published semantics and archive.
+        Dependency documentation, comments and blank lines can move raw declarations while the projected native
+        code stays the same. The executable's key still authenticates the provider's published semantics and archive.
         """
         for key in self.keys:
             family = source_family(key)?
             module = (key.origin, key.identity)
-            if module in self.documentation_only:
+            if module in self.provider_trivia_only:
                 continue
             match family.plan_reading(key.origin == origin):
                 PlanReading.Read =>
@@ -204,7 +204,7 @@ model SourceStaging:
     projections: Dict[str, SourceProjection] = {}
     dependency_modules: Dict[str, tuple[str, str]] = {}
     moved: list[Tuple[str, str]] = []
-    documentation_only: set[Tuple[str, str]] = set()
+    provider_trivia_only: set[Tuple[str, str]] = set()
 
     def generation(mut self, compiler: str) -> Result[None, str]:
         """Stage the compiler generation every checked record reads."""
@@ -307,7 +307,7 @@ model SourceStaging:
     def place(
         mut self, identity: Tuple[str, str], first: int, code: str, source: str, local: bool,
     ) -> Result[None, str]:
-        """Use the prior authored source to distinguish dependency documentation geometry from moved code."""
+        """Distinguish dependency trivia from moved code using the prior authored source."""
         mut positions = false
         for index in range(first, len(self.changed)):
             if source_family(self.changed[index])?.plan_reading() == PlanReading.Positions:
@@ -321,8 +321,8 @@ model SourceStaging:
             previous = match raw.decode("utf-8", "strict"):
                 Ok(text) => text
                 Err(error) => return Err(f"selected raw source of {identity[1]}: invalid UTF-8: {str(error)}")
-            if not local and positioned_documentation_free(previous) == positioned_documentation_free(source):
-                self.documentation_only.add(identity)
+            if not local and documentation_free(previous) == documentation_free(source):
+                self.provider_trivia_only.add(identity)
                 return Ok(None)
             prior_digest = hexlify(sha256.digest(raw))
             if source_reading(previous, prior_digest).positioned_digest == code:
@@ -431,7 +431,7 @@ model SourceStaging:
             projections=self.projections,
             dependency_modules=self.dependency_modules,
             moved=self.moved,
-            documentation_only=self.documentation_only,
+            provider_trivia_only=self.provider_trivia_only,
         )
 
 
