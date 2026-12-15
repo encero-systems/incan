@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use incan_semantics_core::native_positions::NativePositionMap;
 use internal_models_native::library_metadata::encode_library_metadata;
 use sha2::{Digest, Sha256};
 
@@ -24,7 +25,7 @@ use super::{
 use crate::api_metadata::{
     CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, collect_checked_api_metadata,
 };
-use crate::library_manifest::compiler_records::documentation_record;
+use crate::library_manifest::compiler_records::{documentation_record, source_position_record};
 use crate::library_manifest::executable_surface::{ExecutableSurface, runtime_bindings};
 use crate::library_manifest::install_record::{INSTALL_RECORD_SCHEMA, LoafInstallRecord};
 use crate::library_manifest::{ExecutableRepresentationExport, LibraryContractMetadata, LibraryManifest};
@@ -92,8 +93,8 @@ fn documented_contract() -> Result<LibraryContractMetadata, Box<dyn std::error::
     })
 }
 
-/// The probe Loaf installed with its contract facts and their documentation as separate records, the contract
-/// metadata it was split from, and what reading only the facts reads.
+/// A probe Loaf with separate contract, documentation, and source-position records. Return the original contract
+/// and the reads required for its compile-time projection.
 fn documented_set(
     root: &Path,
 ) -> Result<(RecordSet, LibraryContractMetadata, RecordReads), Box<dyn std::error::Error>> {
@@ -103,6 +104,7 @@ fn documented_set(
     let contract = crate::library_manifest::fact_value::encode(&facts)?;
     let [documentation] = <[_; 1]>::try_from(documentation).map_err(|_| "probe requires one documented declaration")?;
     let documentation = documentation_record(documentation)?.value;
+    let position = source_position_record(0, "src/lib.incn", &NativePositionMap::default())?;
     let facts_read = RecordReads {
         records: 2,
         bytes: metadata.len() + contract.len(),
@@ -114,6 +116,7 @@ fn documented_set(
             ("metadata", metadata),
             ("contract-metadata", contract),
             ("documentation", documentation),
+            (position.family.as_str(), position.value),
         ],
     )?;
     Ok((set, original, facts_read))
@@ -445,7 +448,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
             assert_eq!(
                 set.reads(),
                 facts_read,
-                "compiles open the metadata and contract facts, never the documentation"
+                "the compile opens only the metadata and contract facts"
             );
             Ok(())
         },
