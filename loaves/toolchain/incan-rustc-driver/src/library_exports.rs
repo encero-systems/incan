@@ -12,8 +12,8 @@ use crate::ast_build::ident;
 use crate::error::PlanError;
 use crate::native_declarations::{CallableDeclarations, NativeUnitDeclarations};
 use incan_frontend::library_manifest::{LibraryManifest, TypeRef};
-use incan_semantics_core::body_ir::loaf_symbol_path;
-use incan_semantics_core::stable_identity::StableDeclarationId;
+use incan_frontend::loaf_index::LoafIndex;
+use incan_semantics_core::body_ir::{loaf_crate_name, loaf_item_path};
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, encode_checked_declaration_property};
 
 /// One checked public facade reduced to the native alias the adapter declares at the crate root. It crosses the rustc
@@ -74,19 +74,41 @@ impl<'a> FacadeDeclarations<'a> {
 pub(crate) fn resolve_facades(
     declarations: &FacadeDeclarations<'_>,
     manifest: Option<&LibraryManifest>,
+    loaves: &LoafIndex,
 ) -> Result<Vec<LibraryFacade>, PlanError> {
     let Some(manifest) = manifest else {
         return Ok(Vec::new());
     };
+    let candidates: Vec<_> = public_names(manifest)
+        .into_iter()
+        .filter_map(|name| {
+            manifest
+                .contract_metadata
+                .identity_graph
+                .canonical_for_public_name(name)
+                .map(|identity| (name, identity))
+        })
+        .collect();
+    let imported = candidates
+        .iter()
+        .filter(|(_, identity)| {
+            matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library != &manifest.name)
+                && matches!(
+                    identity.kind,
+                    SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Partial
+                )
+        })
+        .map(|(_, identity)| identity.clone())
+        .collect();
+    let symbols =
+        incan_frontend::executable_resolution::resolve_loaf_native_symbols(loaves, &imported).map_err(|error| {
+            PlanError::Invalid {
+                function: manifest.name.clone(),
+                reason: error.to_string(),
+            }
+        })?;
     let mut facades = Vec::new();
-    for name in public_names(manifest) {
-        let Some(canonical) = manifest
-            .contract_metadata
-            .identity_graph
-            .canonical_for_public_name(name)
-        else {
-            continue;
-        };
+    for (name, canonical) in candidates {
         let path = match &canonical.origin {
             SymbolOrigin::RustCrate(path) => format!("::{}", path.join("::")),
             SymbolOrigin::Package { library, .. } if library == &manifest.name => {
@@ -99,19 +121,14 @@ pub(crate) fn resolve_facades(
                 };
                 export.path.clone()
             }
-            _ => {
-                let signature = manifest
-                    .contract_metadata
-                    .identity_graph
-                    .function_source_signature(&canonical)
-                    .map_err(|()| PlanError::Invalid {
-                        function: name.into(),
-                        reason: "checked public facade has conflicting source signatures".into(),
-                    })?;
-                let Some(stable) = StableDeclarationId::from_canonical(&canonical, signature.cloned(), None) else {
+            SymbolOrigin::Package { library, .. } if imported.contains(&canonical) => {
+                let Some(symbol) = symbols.get(&canonical) else {
                     continue;
                 };
-                let Some(native) = loaf_symbol_path(&stable) else {
+                format!("::{}::{symbol}", loaf_crate_name(library))
+            }
+            _ => {
+                let Some(native) = loaf_item_path(&canonical) else {
                     continue;
                 };
                 format!("::{native}")

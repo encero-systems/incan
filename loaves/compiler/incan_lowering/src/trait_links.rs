@@ -196,10 +196,8 @@ fn module_retains_body(module: &BodyIrModule, identity: &CanonicalSymbolId, modu
         }
         if declaration
             .declaration_frame()
-            .and_then(|frame| frame.stable_callable_identity(None))
-            .and_then(|stable| incan_semantics_core::body_ir::loaf_symbol_path(&stable))
-            .as_deref()
-            == Some(declaration.item.as_str())
+            .and_then(incan_semantics_core::body_ir::LoafCallable::compiled_identity)
+            == Some(identity)
             && identity.namespace == SymbolNamespace::Member
             && identity.scope_discriminant.is_none()
             && (identity.kind == SemanticSourceTargetKind::Method
