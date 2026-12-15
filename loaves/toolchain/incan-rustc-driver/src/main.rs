@@ -213,6 +213,8 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--read-codegraph") => codegraph::read(&args[1..]),
         Some("--read-codegraph-origins") => codegraph::read_origins(&args[1..]),
         Some("--reencode-codegraph") => codegraph::reencode(&args[1..]),
+        Some("--codegraph-store-rows") => codegraph::store_rows(&args[1..]),
+        Some("--read-codegraph-store-rows") => codegraph::read_store_rows(&args[1..]),
         Some("--rust-codegraph") => rust_codegraph::export(&args[1..]),
         Some("--rust-compile-codegraph") => rust_codegraph::compile(&args[1..]),
         Some("--rust-scoped") => rust_codegraph::compile_scoped(&args[1..]),
