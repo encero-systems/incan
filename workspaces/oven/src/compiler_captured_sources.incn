@@ -33,7 +33,7 @@ from compiler_source_projection import (
 from compiler_rust_witnesses import stage_rust_replay
 from compiler_signature_documentation import SignatureDocSelection, stage_current_documentation
 from core_process import executable
-from observation import FileMetadata, Ledger, observe, source_reading
+from observation import FileMetadata, Ledger, observe, source_reading, trace
 from jec import begin as begin_work, record as record_work
 from compiler_graph_records import decode_record_key
 from engine_capture import CapturedInput, InputRole
@@ -73,6 +73,8 @@ pub model PreparedSourceInputs:
     pub dependency_modules: Dict[str, tuple[str, str]] = {}
     # The (origin, module) pairs whose positioned code differs from the raw source the selected graph holds.
     pub moved: list[Tuple[str, str]] = []
+    # Authored changes confined to a published dependency's documentation geometry.
+    pub documentation_only: set[Tuple[str, str]] = set()
 
     pub def changes_plan_inputs(self, origin: str) -> Result[bool, str]:
         """
@@ -84,12 +86,21 @@ pub model PreparedSourceInputs:
         (`recheck_provider_callers`) and republishes what they need.
         Project declaration spans witness executable frames before lowering. The native image has resolved those
         locators. The capture still publishes their changes so the next request cannot open a stale frame.
+        A dependency docstring can change raw declaration positions while its projected native code remains the
+        same. The executable's existing key still authenticates the provider's published semantics and archive.
         """
         for key in self.keys:
-            match source_family(key)?.plan_reading(key.origin == origin):
-                PlanReading.Read => return Ok(true)
+            family = source_family(key)?
+            module = (key.origin, key.identity)
+            if module in self.documentation_only:
+                continue
+            match family.plan_reading(key.origin == origin):
+                PlanReading.Read =>
+                    trace(f"native input changed: {key.family} {key.origin} {key.identity} {key.facet}")
+                    return Ok(true)
                 PlanReading.Positions =>
-                    if (key.origin, key.identity) in self.moved:
+                    if module in self.moved:
+                        trace(f"native position changed: {key.origin} {key.identity} {key.facet}")
                         return Ok(true)
                 PlanReading.RecheckedOnHit => pass
                 PlanReading.Unread => pass
@@ -193,6 +204,7 @@ model SourceStaging:
     projections: Dict[str, SourceProjection] = {}
     dependency_modules: Dict[str, tuple[str, str]] = {}
     moved: list[Tuple[str, str]] = []
+    documentation_only: set[Tuple[str, str]] = set()
 
     def generation(mut self, compiler: str) -> Result[None, str]:
         """Stage the compiler generation every checked record reads."""
@@ -222,7 +234,7 @@ model SourceStaging:
         """The package and logical module of one source file, as its Loaf's source root names them."""
         return captured_source_identity(self.unit, path, project_member, self.roots)
 
-    def stage(mut self, input: CapturedInput, identity: Tuple[str, str], pinned: bool = false) -> Result[None, str]:
+    def stage(mut self, input: CapturedInput, identity: Tuple[str, str]) -> Result[None, str]:
         """
         Stage one module's projection. A module captured with the bytes, features and engine its selected projection
         was made from projects to the same records: its positioned record is carried and nothing is projected again.
@@ -280,8 +292,7 @@ model SourceStaging:
             records.extend([owner, signature_record(owner)])
         for record in records:
             self.staged(record)?
-        if moved_code(self.selected, identity, self.changed[first:], code, source, pinned)?:
-            self.moved.append(identity)
+        self.place(identity, first, code, source, local)?
         if self.retain_projections and local:
             self.projections[identity[1]] = projection
         return Ok(None)
@@ -291,6 +302,32 @@ model SourceStaging:
         slot = encode_record_key(record.key)?
         if stage_changed_projection(self.selected, self.prepared, slot, record, self.positioned)?:
             self.changed.append(record.key)
+        return Ok(None)
+
+    def place(
+        mut self, identity: Tuple[str, str], first: int, code: str, source: str, local: bool,
+    ) -> Result[None, str]:
+        """Use the prior authored source to distinguish dependency documentation geometry from moved code."""
+        mut positions = false
+        for index in range(first, len(self.changed)):
+            if source_family(self.changed[index])?.plan_reading() == PlanReading.Positions:
+                positions = true
+                break
+        if not positions:
+            return Ok(None)
+        key = raw_source_key(identity[0], identity[1])
+        if let Some(stored) = prior_source(self.selected, encode_record_key(key)?, "source-positions")?:
+            raw = source_value(key, stored)?
+            previous = match raw.decode("utf-8", "strict"):
+                Ok(text) => text
+                Err(error) => return Err(f"selected raw source of {identity[1]}: invalid UTF-8: {str(error)}")
+            if not local and positioned_documentation_free(previous) == positioned_documentation_free(source):
+                self.documentation_only.add(identity)
+                return Ok(None)
+            prior_digest = hexlify(sha256.digest(raw))
+            if source_reading(previous, prior_digest).positioned_digest == code:
+                return Ok(None)
+        self.moved.append(identity)
         return Ok(None)
 
     def stage_witnessed_declaration_spans(
@@ -358,7 +395,7 @@ model SourceStaging:
                 module = CapturedInput(
                     path=path, role=InputRole.Member, metadata=unobserved(), digest=digest, settled=false,
                 )
-                self.stage(module, identity, pinned=true)?
+                self.stage(module, identity)?
                 current.add(identity[1])
                 lines.append(f"{path}\t{identity[1]}\n")
         for module in previous:
@@ -394,6 +431,7 @@ model SourceStaging:
             projections=self.projections,
             dependency_modules=self.dependency_modules,
             moved=self.moved,
+            documentation_only=self.documentation_only,
         )
 
 
@@ -424,35 +462,6 @@ def stage_source_input(
     semantic = io_result(_decode_text(path, content, "utf-8", "strict"))?
     stage_source_witnesses(transaction, identity, raw, source_comments(raw))?
     return Ok((semantic, source_reading(raw, digest).positioned_digest))
-
-
-def moved_code(
-    selected: Snapshot, identity: Tuple[str, str], changed: Borrowed[list[RecordKey]], code: str,
-    source: str, pinned: bool,
-) -> Result[bool, str]:
-    """
-    Whether a module whose position records changed moved a line or column of code: `code`, its positioned-code
-    digest, differs from that of the raw source the selected graph holds. Without that source nothing shows the
-    code stayed where the retained plans place it.
-    """
-    mut positions = false
-    for key in changed:
-        if source_family(key)?.plan_reading() == PlanReading.Positions:
-            positions = true
-    if not positions:
-        return Ok(false)
-    key = raw_source_key(identity[0], identity[1])
-    stored = match prior_source(selected, encode_record_key(key)?, "source-positions")?:
-        Some(value) => source_value(key, value)?
-        None => return Ok(true)
-    previous = match stored.decode("utf-8", "strict"):
-        Ok(text) => text
-        Err(error) => return Err(f"selected raw source of {identity[1]}: invalid UTF-8: {str(error)}")
-    if source_reading(previous, hexlify(sha256.digest(stored))).positioned_digest == code:
-        return Ok(false)
-    # A published Loaf's documentation is authenticated through its own checked records. Its positioned source
-    # remains a witness for code placement and for literals that are executable rather than documentation.
-    return Ok(not pinned or positioned_documentation_free(previous) != positioned_documentation_free(source))
 
 
 def stage_source_witnesses(

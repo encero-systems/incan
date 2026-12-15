@@ -15,16 +15,17 @@ from pub::internal_models.namespace_order import LIBRARY_OWNER_OUTPUT_SUFFIX
 from pub::internal_models.executable_body_wire import executable_graph_output_marker
 from bakery import (
     bakery,
-    candidate_facts,
     claim,
     fact_bytes,
     fact_member,
     find,
+    library_fact,
     view_directory,
     lookup,
     reached,
     seal,
     prior_size,
+    selected_view,
     staging,
     unit_identity,
     unit_name,
@@ -291,6 +292,7 @@ def select_cold_caller_library(
     provider_counts: Option[bool], activation: CallerActivation,
 ) -> Result[PreparedUnitCompletion, str]:
     """Serialize cold selection with both existing native publishers, then stage exactly one library."""
+    prior = previous_native_library(store, output.parent(), library, toolchain)?
     held_ordinary = claim(store, unit_identity(key))?
     held_open = claim(store, unit_identity(activation.opened))?
     if let Some(opened) = caller_open_mode(store, library, toolchain, key, activation.names)?:
@@ -310,13 +312,13 @@ def select_cold_caller_library(
         if opened:
             mut projected = library.clone()
             projected.open_native_callables = true
-            return bake_library(store, identity, projected, toolchain, output, selected, provider_counts, warnings)
-        return bake_library(store, identity, library, toolchain, output, selected, provider_counts, warnings)
+            return bake_library(store, identity, projected, toolchain, output, selected, provider_counts, warnings, prior)
+        return bake_library(store, identity, library, toolchain, output, selected, provider_counts, warnings, prior)
     warnings = match ordinary_compilation():
         true => warning_identity(key)?
         false => ""
     return bake_library(
-        store, unit_identity(key), library, toolchain, output, key, provider_counts, warnings, Some(activation),
+        store, unit_identity(key), library, toolchain, output, key, provider_counts, warnings, prior, Some(activation),
     )
 
 
@@ -362,22 +364,25 @@ def select_library(
         if documents.matches_fact(library, store, fact)?:
             trace(f"{label}: reused")
             return retained_library(library, toolchain, store, fact, warnings)
+    directory = output.parent()
+    prior = previous_native_library(store, directory, library, toolchain)?
     held = claim(store, identity)?
     if let Some(fact) = find(store, identity)?:
         if documents.matches_fact(library, store, fact)?:
             trace(f"{label}: reused (built meanwhile by another command)")
             return retained_library(library, toolchain, store, fact, warnings)
-    return bake_library(store, identity, library, toolchain, output, key, provider_counts, warnings)
+    return bake_library(store, identity, library, toolchain, output, key, provider_counts, warnings, prior)
 
 
 def bake_library(
     store: Path, identity: str, library: UnitDescription, toolchain: Toolchain, output: Path,
-    base: Key, provider_counts: Option[bool], warning: str, activation: Option[CallerActivation] = None,
+    base: Key, provider_counts: Option[bool], warning: str, prior: tuple[Option[Fact], int],
+    activation: Option[CallerActivation] = None,
 ) -> Result[PreparedUnitCompletion, str]:
     """Compile under the caller's claim and seal only the full artifact set for the selected mode."""
     directory = output.parent()
     # 3. A failed compilation publishes nothing.
-    previous, estimate = previous_native_library(store, library, toolchain)?
+    previous, estimate = prior
     staged = staging(store, identity, estimate)?
     stage_vocabulary(library, staged)?
     # Graph rows and the checker report are private to this invocation; only the admitted member reaches the Fact.
@@ -409,7 +414,7 @@ def bake_library(
         library_checked_output=rows,
         provider_counts=provider_counts,
         caller_activation=activation.clone(),
-        native_library_reuse=native_library_request(store, library, toolchain, key, output.name(), previous)?,
+        native_library_reuse=native_library_request(store, library, toolchain, base, output.name(), previous)?,
     )?
     if compiled.code != 0:
         _ = staged.remove_tree()
@@ -463,18 +468,14 @@ def seal_library(
 
 
 def previous_native_library(
-    store: Path, library: UnitDescription, toolchain: Toolchain,
+    store: Path, directory: Path, library: UnitDescription, toolchain: Toolchain,
 ) -> Result[tuple[Option[Fact], int], str]:
-    """Use one prior selection for both the staging estimate and the native reuse candidate."""
-    if not toolchain.supports_native_library_reuse or library.mixed_rust_digest != "":
-        return Ok((None, prior_size(store, unit_name(library))))
-    if let Some(identity) = lookup(store, unit_name(library))?:
-        candidates = candidate_facts(store, identity)?
-        if len(candidates) == 1:
-            return Ok((Some(candidates[0]), fact_bytes(candidates[0])))
-        if len(candidates) > 0:
-            return Ok((None, max([fact_bytes(candidate) for candidate in candidates])))
-    return Ok((None, 0))
+    """Reuse this project's prior library selection. Another project may have published the same package name."""
+    if toolchain.supports_native_library_reuse and library.mixed_rust_digest == "":
+        if let Some(selection) = selected_view(directory)?:
+            if let Some(previous) = library_fact(store, selection)?:
+                return Ok((Some(previous), fact_bytes(previous)))
+    return Ok((None, prior_size(store, unit_name(library))))
 
 
 def native_library_request(
