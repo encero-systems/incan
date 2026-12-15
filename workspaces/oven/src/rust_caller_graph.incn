@@ -75,8 +75,12 @@ pub model CallerIntake:
                     return Err(f"Loaf {package}: alias `{alias}` conflicts with the installed standard caller facade")
                 standard = Some(standard_caller(host, target, self.profile)?)
                 continue
-            site = required_text(items, sorted(items.keys())[0])?
-            reason = f"Loaf {package}, Rust facet at {site}: {alias}::caller::incan"
+            first = sorted(items.keys())[0]
+            site = required_text(items, first)?
+            namespace = match "::" in first:
+                true => first.split("::")[0]
+                false => "incan"
+            reason = f"Loaf {package}, Rust facet at {site}: {alias}::caller::{namespace}"
             # 2. An existing alias remains the authority, including a registry dependency's Rust namespace.
             if alias in authored:
                 provider = authored[alias]
@@ -173,7 +177,9 @@ def source_references(path: Path, toolchain: Toolchain) -> Result[JsonValue, str
     receipt.before_read()
     text = read(path)?
     mut output = "{}"
-    if "incan" in text and ("caller" in text or "std" in text):
+    native_caller = "incan" in text and ("caller" in text or "std" in text)
+    blocking_caller = "caller" in text and "blocking" in text
+    if native_caller or blocking_caller:
         output = caller_driver(toolchain, ["--rust-caller-references", path.0])?
     document = parse_json(output)?
     _ = json_result(document.expect_object())?
