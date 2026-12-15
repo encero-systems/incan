@@ -19,7 +19,13 @@ pub model UnitCompilerReads:
 pub def unit_compiler_reads(
     unit: UnitDescription, toolchain: Toolchain, descriptor: Path,
 ) -> Result[UnitCompilerReads, str]:
-    """Grant the authored Incan inputs, bound interfaces, and exact records of this compiler request."""
+    """
+    Grant exact compiler files and the directory listings the prepared unit selects.
+
+    1. Collect the authored inputs, bound interfaces, and compiler records.
+    2. Grant listings of the current native views so rustc can find the artifacts whose payloads are already granted.
+    """
+    # 1. Include the descriptor and the compiler records it names.
     mut ledger = load_ledger(Path(""))
     mut reads = unit_source_files(
         unit.source, unit.source_root, unit.project_root, unit.contract_models + unit.c_headers, ledger,
@@ -40,4 +46,8 @@ pub def unit_compiler_reads(
     if let Some(records) = toolchain.compiler_records:
         if records.directory != "":
             reads.append(records.directory)
-    return Ok(UnitCompilerReads(files=reads, directories=ledger.source_directories()))
+    # 2. A retained native receipt can name the same payload through an older Bakery view.
+    # Listing the descriptor's view carries no permission to read additional artifact files.
+    mut directories = ledger.source_directories()
+    directories.extend([path for path in unit.search if Path(path).is_dir()])
+    return Ok(UnitCompilerReads(files=reads, directories=directories))
