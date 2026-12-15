@@ -3,7 +3,7 @@
 from std.io import BytesIO, Endian, _BytesIO
 from pub::incan_platform.error_text import io_result
 from loaf.mach64_layout import little_u32
-from loaf.dwarf_line_program import LineAnchor, LineTable, relocate_line_table
+from loaf.dwarf_line_program import LineAnchor, LineTable, directory_from_debug_info, relocate_line_table
 
 const MACHO_64: int = 4277009103
 const MH_OBJECT: int = 1
@@ -11,14 +11,17 @@ const LC_SEGMENT_64: int = 25
 const HEADER: int = 32
 const SECTION_HEADER: int = 80
 const RELOCATION: int = 8
+const LINE: int = 0
+const INFO: int = 1
+const ABBREVIATIONS: int = 2
+const STRINGS: int = 3
 
 
-model LineSection:
-    """Locations of the line section and its relocations in a little-endian Mach-O member."""
+model DebugSection:
+    """Locations of a debug section and its relocations in a little-endian Mach-O member."""
 
     segment: int
     command: int
-    address: int
     size: int
     start: int
     relocations: int
@@ -34,23 +37,37 @@ pub def authored_debug_object(image: bytes, positions: Dict[str, list[LineAnchor
     3. Redirect the section header that the debug linker will read.
     """
     # 1. Other archive members have no Mach-O line section.
-    match line_section(image)?:
-        None => return Ok(None)
-        Some(section) =>
-            # 2. The original object's executable data and general symbols stay byte-for-byte identical.
-            line_data = image[section.start:section.start + section.size]
-            line = relocate_line_table(line_data, positions)?
-            if len(line.addresses) == 0:
-                return Ok(None)
-            changed = append_section(image, section, line)?
-            # 3. dsymutil reads the relocated line program through this private object's section header.
-            return Ok(Some(changed))
-
-
-def line_section(image: bytes) -> Result[Option[LineSection], str]:
-    """Inventory the one native line section without touching other object products."""
-    if len(image) < HEADER or little_u32(image, 0)? != MACHO_64 or little_u32(image, 12)? != MH_OBJECT:
+    sections = debug_sections(image)?
+    if LINE not in sections:
         return Ok(None)
+    section = sections[LINE]
+    directory = directory_from_debug_info(
+        section_bytes(image, sections, INFO),
+        section_bytes(image, sections, ABBREVIATIONS),
+        section_bytes(image, sections, STRINGS),
+    )?
+    # 2. The original object's executable data and general symbols stay byte-for-byte identical.
+    line = relocate_line_table(section_bytes(image, sections, LINE), positions, directory)?
+    if len(line.addresses) == 0:
+        return Ok(None)
+    changed = append_section(image, section, line)?
+    # 3. dsymutil reads the relocated line program through this private object's section header.
+    return Ok(Some(changed))
+
+
+def section_bytes(image: bytes, sections: Dict[int, DebugSection], name: int) -> bytes:
+    """Read the exact section data, allowing an omitted auxiliary string section."""
+    if name not in sections:
+        return b""
+    section = sections[name]
+    return image[section.start:section.start + section.size]
+
+
+def debug_sections(image: bytes) -> Result[Dict[int, DebugSection], str]:
+    """Inventory the line table and the sections needed to resolve its relative file paths."""
+    if len(image) < HEADER or little_u32(image, 0)? != MACHO_64 or little_u32(image, 12)? != MH_OBJECT:
+        return Ok({})
+    mut sections: Dict[int, DebugSection] = {}
     mut start = HEADER
     stop = start + little_u32(image, 20)?
     if stop > len(image):
@@ -61,36 +78,48 @@ def line_section(image: bytes) -> Result[Option[LineSection], str]:
         if size < 8 or start + size > stop:
             return Err("Mach-O object has an invalid load command")
         if kind == LC_SEGMENT_64 and size >= 72:
-            found = segment_line_section(image, start, size)?
-            if found is not None:
-                return Ok(found)
+            read_debug_sections(image, start, size, sections)?
         start += size
-    return Ok(None)
+    return Ok(sections)
 
 
-def segment_line_section(image: bytes, segment: int, size: int) -> Result[Option[LineSection], str]:
-    """Read the line range and its relocation inventory within this segment."""
+def read_debug_sections(
+    image: bytes, segment: int, size: int, mut sections: Dict[int, DebugSection],
+) -> Result[None, str]:
+    """Identify the bounded debug sections and their relocation ranges within this segment."""
     count = little_u32(image, segment + 64)?
     if 72 + count * SECTION_HEADER > size:
         return Err("Mach-O segment has an invalid section inventory")
     for index in range(count):
         at = segment + 72 + index * SECTION_HEADER
-        if image[at:at + 16] != b"__debug_line\x00\x00\x00\x00":
-            continue
-        if little_u32(image, at + 36)? != 0 or little_u32(image, at + 44)? != 0:
-            return Err("Mach-O line section exceeds the supported object size")
-        section = LineSection(
-            segment=segment, command=at, address=little_u32(image, at + 32)?,
-            size=little_u32(image, at + 40)?, start=little_u32(image, at + 48)?,
-            relocations=little_u32(image, at + 56)?, count=little_u32(image, at + 60)?,
-        )
-        if section.start + section.size > len(image) or section.relocations + section.count * RELOCATION > len(image):
-            return Err("Mach-O line section data extends beyond its object")
-        return Ok(Some(section))
+        if let Some(name) = debug_section_name(image[at:at + 16]):
+            if little_u32(image, at + 44)? != 0:
+                return Err("Mach-O debug section exceeds the supported object size")
+            section = DebugSection(
+                segment=segment, command=at,
+                size=little_u32(image, at + 40)?, start=little_u32(image, at + 48)?,
+                relocations=little_u32(image, at + 56)?, count=little_u32(image, at + 60)?,
+            )
+            if section.start + section.size > len(image) or section.relocations + section.count * RELOCATION > len(image):
+                return Err("Mach-O debug section data extends beyond its object")
+            sections[name] = section
     return Ok(None)
 
 
-def append_section(image: bytes, section: LineSection, line: LineTable) -> Result[bytes, str]:
+def debug_section_name(field: bytes) -> Option[int]:
+    """Match one padded Mach-O section name from the fixed byte field."""
+    if field == b"__debug_line\x00\x00\x00\x00":
+        return Some(LINE)
+    if field == b"__debug_info\x00\x00\x00\x00":
+        return Some(INFO)
+    if field == b"__debug_abbrev\x00\x00":
+        return Some(ABBREVIATIONS)
+    if field == b"__debug_str\x00\x00\x00\x00\x00":
+        return Some(STRINGS)
+    return None
+
+
+def append_section(image: bytes, section: DebugSection, line: LineTable) -> Result[bytes, str]:
     """Replace the terminal section, preserving alignment and rebasing later file offsets."""
     stop = section.start + section.size
     segment_start = little_u32(image, section.segment + 40)?
