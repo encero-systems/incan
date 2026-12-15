@@ -85,7 +85,7 @@ from rust::incan_authority import (
     HirSourceSpan as RustHirSourceSpan,
     SemanticSourceTargetKind as RustDeclarationKind,
 )
-from rust::incan_semantics_core import encode_incan_symbol_identity
+from rust::incan_semantics_core import encode_checked_declaration_identity
 from pub::incan_platform.error_text import io_result, store_result
 
 
@@ -419,7 +419,7 @@ def check_fallback_lowering(
     )?
     canonical_report = scratch.joinpath("canonical-fallback-plan-report")
     io_result(canonical_report.mkdir(true, true))?
-    fallback_symbol = encode_incan_symbol_identity(
+    fallback_symbol = encode_checked_declaration_identity(
         RustCanonicalSymbolId.module_declaration(
             ["main"],
             "other",
@@ -445,7 +445,7 @@ def check_fallback_lowering(
         CompiledBodyFallback(module="src/main.incn", name="other", identity=fallback_identity, reason="exact producer refusal"),
     ]
     assert namespace_witnessed_event(unit, fallbacks, fallback_symbol)?, "a fallback owner's plan has no namespace witness"
-    checked_symbol = encode_incan_symbol_identity(
+    checked_symbol = encode_checked_declaration_identity(
         RustCanonicalSymbolId.module_declaration(["main"], "main", RustDeclarationKind.Function, RustHirSourceSpan.new(0, 10)),
     )
     assert not namespace_witnessed_event(unit, fallbacks, checked_symbol)?, "a checked owner's plan read its namespace"

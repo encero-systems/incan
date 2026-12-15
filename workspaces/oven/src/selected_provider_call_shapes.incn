@@ -1,7 +1,7 @@
 """Select checked interop witnesses from the same provider Facts the ordinary executable links."""
 
 from rust::incan_authority import SymbolOrigin
-from rust::incan_semantics_core import decode_incan_symbol_identity
+from rust::incan_semantics_core import decode_checked_declaration_identity
 from std.fs import Path
 from pub::incan_platform.store import Snapshot, Transaction, get, keys_with_prefix, stage_delete, stage_put
 from pub::internal_models import CompiledBodyDependencyRead
@@ -156,7 +156,7 @@ pub def namespace_provider_bindings(origin: str, roots: Borrowed[list[str]]) -> 
     """Name the package bindings required by the checked namespace's canonical roots, including nominal layouts."""
     mut packages: set[str] = set()
     for root in roots:
-        if let Some(identity) = decode_incan_symbol_identity(root).map_err((error) => str(error))?:
+        if let Some(identity) = decode_checked_declaration_identity(root).map_err((error) => str(error))?:
             match identity.origin:
                 SymbolOrigin.Package(library=library, module_path=_path) => packages.add(library)
                 _ => pass
