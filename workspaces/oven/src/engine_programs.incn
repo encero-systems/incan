@@ -662,7 +662,9 @@ def index_baked_program(
     # A fact this request baked is still unsealed, so its view waits for the request's commit.
     mut sealed: Option[SealedProgram] = None
     if produced.transaction is not None:
-        sealed = Some(SealedProgram(fact=fact, binary=binary.0, shared=development_link(request.unit, true)))
+        sealed = Some(SealedProgram(
+            fact=fact, binary=binary.0, shared=development_link(request.unit, true), positions=unit.position_sources,
+        ))
     # Content-addressed native results and the finalized-unit index stay where every build finds them.
     mut shared = Some(request_transaction)
     mut view_records: Option[Transaction] = None
@@ -906,7 +908,7 @@ def whole_unit_program(
     )
     mut sealed: Option[SealedProgram] = None
     if produced.transaction is not None:
-        sealed = Some(SealedProgram(fact=fact, binary=binary.0, shared=shared))
+        sealed = Some(SealedProgram(fact=fact, binary=binary.0, shared=shared, positions=unit.position_sources))
     indexed = match transient:
         true => produced.transaction
         false => index_program(
@@ -945,7 +947,9 @@ pub def view_sealed(store: Path, sealed: Option[SealedProgram], for_execution: b
     match sealed:
         None => return Ok(None)
         Some(program) =>
-            _ = place_executable(store, program.fact, Path(program.binary), "program", program.shared, for_execution)?
+            _ = place_executable(
+                store, program.fact, Path(program.binary), "program", program.shared, for_execution, program.positions,
+            )?
             return Ok(None)
 
 
