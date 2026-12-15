@@ -216,6 +216,7 @@ impl<'a> UnitIntake<'a> {
         let mut publication = None;
         let mut native_library = None;
         let mut incan_graph = None;
+        let mut body_count = None;
         let receipt = self.receipt.clone();
         compiler.compile(declarations, |headers| {
             let (checked, lowered) = receipt
@@ -231,6 +232,7 @@ impl<'a> UnitIntake<'a> {
             let prepared = checked
                 .prepare_native(lowered, arguments)
                 .map_err(|error| error.to_string())?;
+            body_count = prepared.body_count;
             let handoff = prepared.handoff;
             publication = handoff.publication;
             native_library = handoff.native_library;
@@ -257,6 +259,7 @@ impl<'a> UnitIntake<'a> {
             let directory = output.parent().ok_or("mixed library output has no directory")?;
             products.publish(directory)?;
         }
+        publish_body_count(body_count, &arguments[0]);
         Ok(UnitCompiled::InProcess)
     }
 
@@ -685,13 +688,17 @@ impl PreparedUnit {
         } else {
             UnitCompiled::InProcess
         };
-        // The caller admits this observation only after the original native work succeeds, including when handed off.
-        if let Some((report, body_evaluations)) = self.body_count
-            && let Err(reason) = crate::checked_body_counts::publish_provider(&report, &arguments[0], body_evaluations)
-        {
-            tracing::warn!(target: "incan::invocation", %reason, "provider body tally unavailable");
-        }
+        publish_body_count(self.body_count, &arguments[0]);
         Ok(completed)
+    }
+}
+
+/// The caller admits provider counts only after the selected native compilation or reuse succeeds.
+fn publish_body_count(count: Option<(PathBuf, usize)>, descriptor: &str) {
+    if let Some((report, body_evaluations)) = count
+        && let Err(reason) = crate::checked_body_counts::publish_provider(&report, descriptor, body_evaluations)
+    {
+        tracing::warn!(target: "incan::invocation", %reason, "provider body tally unavailable");
     }
 }
 

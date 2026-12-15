@@ -281,7 +281,10 @@ pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal
         bodies::body(tcx, def, function)
     };
     match body {
-        Ok(body) => tcx.alloc_steal_mir(body),
+        Ok(mut body) => {
+            body.span = crate::spans::debug_root_span(body.span, tcx.def_span(def));
+            tcx.alloc_steal_mir(body)
+        }
         Err(error) => refuse(tcx, error),
     }
 }

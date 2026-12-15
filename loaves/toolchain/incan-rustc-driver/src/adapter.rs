@@ -289,6 +289,7 @@ pub fn compile(
     if let Some(reach) = callbacks.deferred {
         return Ok(Some(reach));
     }
+    record_native_codegen(crate_name, kind);
 
     // ---- Completed loader witnesses ----
     if let Some(held) = &private {
@@ -303,6 +304,14 @@ pub fn compile(
     }
     callbacks.timing.mark("loader_witness");
     Ok(None)
+}
+
+/// Observe one completed native unit on the request thread that owns the invocation trace.
+fn record_native_codegen(crate_name: &str, kind: UnitKind) {
+    let _completed = tracing::trace_span!(
+        target: "incan::invocation", "incan_rustc_driver::native_codegen_completed", crate_name, ?kind
+    )
+    .entered();
 }
 
 /// Admit the plan and the crate name before acquiring native compilation state.
