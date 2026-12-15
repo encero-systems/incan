@@ -24,6 +24,9 @@ pub struct LibraryContractMetadata {
     /// Checked public API metadata extracted from the producer source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<CheckedApiMetadataPackage>,
+    /// Authored default-argument documentation keyed by the declaring callable's encoded identity.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caller_default_docs: BTreeMap<String, Vec<String>>,
     /// Complete typed-registry facts checked from producer source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<CheckedRegistryMetadataPackage>,

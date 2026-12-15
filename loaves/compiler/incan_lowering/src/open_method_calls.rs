@@ -2,12 +2,12 @@
 
 use incan_mir_plan_native::{CalleeKind, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    ArgumentElement, Body, CallableParam, CallableParamDefault, MethodTarget, Operand as SourceOperand,
+    ArgumentElement, Body, BodyIrModule, CallableParam, CallableParamDefault, MethodTarget, Operand as SourceOperand,
     Place as SourcePlace,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanCallableParamKind, IncanInputAccess, IncanType, generic};
 
-use crate::call_arguments::{SlotPolicy, call_argument_operand, ordered_slot_operands};
+use crate::call_arguments::{SlotPolicy, call_argument_operand, has_defaulted_slots, ordered_slot_operands};
 use crate::callable_calls::{checked_type_arguments, emit_open_checked_call};
 use crate::closures::signature_input;
 use crate::frame::Builder;
@@ -27,6 +27,7 @@ pub(crate) struct Header {
     mutable: bool,
     ordinary: Vec<CallableParam>,
     result: IncanType,
+    default_locals: Vec<IncanType>,
     admitted: bool,
 }
 
@@ -43,10 +44,17 @@ impl Header {
             && !body.is_async
             && !body.is_generator()
             && body.returned_view.is_none()
-            && ordinary.iter().all(|parameter| {
-                parameter.kind == IncanCallableParamKind::Normal
-                    && matches!(parameter.default, CallableParamDefault::Required)
-            });
+            && ordinary
+                .iter()
+                .all(|parameter| parameter.kind == IncanCallableParamKind::Normal);
+        let default_locals = if ordinary
+            .iter()
+            .any(|slot| !matches!(slot.default, CallableParamDefault::Required))
+        {
+            body.locals.iter().map(|local| local.ty.clone()).collect()
+        } else {
+            Vec::new()
+        };
         Self {
             names: declaration
                 .parameters
@@ -57,6 +65,7 @@ impl Header {
             mutable: receiver.unwrap_or_default(),
             ordinary: ordinary.to_vec(),
             result: body.return_type.clone(),
+            default_locals,
             admitted,
         }
     }
@@ -68,7 +77,9 @@ impl Header {
 }
 
 /// Invoke the defining inherent declaration with the receiver's native owner binders before its method binders.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lower_open_method_call(
+    module: &BodyIrModule,
     builder: &mut Builder,
     target: &MethodTarget,
     identity: &CanonicalSymbolId,
@@ -84,7 +95,7 @@ pub(crate) fn lower_open_method_call(
         .cloned()
         .ok_or("open method has no unique checked signature")?;
     if !header.admitted {
-        return Err("open method requires an ordinary checked signature without defaults or returned views".into());
+        return Err("open method requires an ordinary checked signature without returned views".into());
     }
     let reference = argument_type(builder, arguments, 0, span)?;
     let owner = match &reference {
@@ -145,14 +156,22 @@ pub(crate) fn lower_open_method_call(
         accesses: header.ordinary.iter().map(|parameter| parameter.input_access).collect(),
         ..SlotPolicy::default()
     };
-    operands.extend(ordered_slot_operands(
-        builder,
-        &target.binding,
-        arguments,
-        &types,
-        span,
-        &policy,
-    )?);
+    let written = if has_defaulted_slots(&target.binding) {
+        crate::defaults::open_method_arguments(
+            module,
+            builder,
+            &target.binding,
+            &arguments[1..],
+            &types,
+            &header.ordinary,
+            span,
+            &header.default_locals,
+            |builder, ty| native_type(builder, &header.close(&receiver, &semantic, ty)?),
+        )?
+    } else {
+        ordered_slot_operands(builder, &target.binding, arguments, &types, span, &policy)?
+    };
+    operands.extend(written);
     emit_open_checked_call(
         builder,
         CalleeKind::Instantiated(path, type_arguments),

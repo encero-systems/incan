@@ -80,6 +80,7 @@ mod program_entries;
 mod retained_result_loans;
 mod rust_caller;
 mod rust_caller_callback;
+mod rust_caller_defaults;
 mod rust_caller_demand;
 mod rust_caller_open;
 mod rust_caller_result;

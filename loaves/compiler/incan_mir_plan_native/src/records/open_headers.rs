@@ -40,13 +40,17 @@ pub(super) fn wire_open_headers(plan: &Plan) -> Result<Vec<Wire>, String> {
                 ]))
             })?;
             let owner = optional(&function.open_owner, |owner| {
-                Ok(Wire::Tuple(vec![
+                let mut fields = vec![
                     Wire::Text(owner.item.clone()),
                     Wire::Text(owner.method.clone()),
                     Wire::integer(i64::try_from(owner.binders).map_err(|error| error.to_string())?),
                     Wire::Boolean(owner.receiver),
                     Wire::Boolean(owner.public),
-                ]))
+                ];
+                if !owner.default_docs.is_empty() {
+                    fields.push(list(&owner.default_docs, |doc| Ok(Wire::Text(doc.clone())))?);
+                }
+                Ok(Wire::Tuple(fields))
             })?;
             Ok(Wire::Tuple(vec![
                 Wire::integer(i64::try_from(slot).map_err(|error| error.to_string())?),
@@ -96,8 +100,15 @@ fn read_header(wire: &Wire) -> Result<(usize, Vec<OpenParameter>, Option<OpenOwn
         return Err("open header has an invalid native binder table".into());
     }
     let owner = read_optional(owner, |child| {
-        let [item, method, binders, receiver, public] = tuple_items(&child[0], 5)? else {
+        let Wire::Tuple(fields) = &child[0] else {
             return Err("invalid open method owner".into());
+        };
+        let (item, method, binders, receiver, public, default_docs) = match fields.as_slice() {
+            [item, method, binders, receiver, public] => (item, method, binders, receiver, public, Vec::new()),
+            [item, method, binders, receiver, public, docs] => {
+                (item, method, binders, receiver, public, read_list(docs, text)?)
+            }
+            _ => return Err("invalid open method owner".into()),
         };
         let binders = usize::try_from(number(binders)?).map_err(|error| error.to_string())?;
         let item = text(item)?;
@@ -111,6 +122,7 @@ fn read_header(wire: &Wire) -> Result<(usize, Vec<OpenParameter>, Option<OpenOwn
             binders,
             receiver: boolean_value(receiver)?,
             public: boolean_value(public)?,
+            default_docs,
         })
     })?;
     Ok((index, parameters, owner))
