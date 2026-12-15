@@ -1,11 +1,11 @@
 //! Defaulted parameter slots: the representations a call slot may own or borrow.
 
 use incan_mir_plan_native::{Constant, Local, Operand, OperandKind, PlanType, RvalueKind, SourceSpan, assign};
-use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, Body, BodyIrModule, CallableParamDefault, LoafCallable, NominalDeclaration,
-    Operand as SourceOperand,
+    ArgumentBinding, ArgumentElement, Body, BodyIrModule, CallableParam, CallableParamDefault, DefaultComputation,
+    LoafCallable, NominalDeclaration, Operand as SourceOperand,
 };
+use incan_semantics_core::{IncanInputAccess, IncanType};
 
 use crate::call_arguments::call_argument_operand;
 use crate::collections::is_collection;
@@ -19,6 +19,30 @@ use crate::lists::is_list;
 use crate::mutable_parameters::exclusive_referent;
 use crate::plan_indices::plan_index;
 use crate::statements::lower_statement;
+
+/// Render the authored expressions of this declaration's default slots from the source already held by the compiler.
+/// The same slot facts drive omitted Incan calls; Rust documentation uses their source ranges without evaluating them.
+pub fn default_parameter_docs(body: &Body, source: &str) -> Vec<String> {
+    body.params
+        .iter()
+        .filter_map(|parameter| {
+            let span = match &parameter.default {
+                CallableParamDefault::Source(computation) => computation.span,
+                CallableParamDefault::Unsupported { span, .. } => *span,
+                _ => return None,
+            };
+            let expression = source.get(span.start..span.end)?;
+            let name = &parameter.name;
+            let mut doc = format!("Incan default for `{name}`:\n\n");
+            for line in expression.lines() {
+                doc.push_str("    ");
+                doc.push_str(line);
+                doc.push('\n');
+            }
+            Some(doc)
+        })
+        .collect()
+}
 
 /// Evaluate each omitted field in its declaring frame, transporting the result into the owner's exact storage.
 pub fn model_default_arguments(
@@ -116,6 +140,53 @@ pub fn default_arguments(
         operands[index] = evaluate_default(module, builder, call.body, parameter, &types[index], span, call.owned)?;
     }
     Ok(operands)
+}
+
+/// Use the declared open method's existing default computations, with local types closed in the caller's binder scope.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_method_arguments(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    binding: &ArgumentBinding,
+    elements: &[ArgumentElement],
+    types: &[PlanType],
+    parameters: &[CallableParam],
+    span: &SourceSpan,
+    local_types: &[IncanType],
+    native: impl Fn(&Builder, &IncanType) -> Result<PlanType, String>,
+) -> Result<Vec<Operand>, String> {
+    let accesses = parameters
+        .iter()
+        .map(|parameter| parameter.input_access)
+        .collect::<Vec<_>>();
+    let mut operands = written_operands(builder, binding, elements, types, span, false, &accesses)?;
+    for index in omitted_slots(binding, types.len())? {
+        let parameter = &parameters[index];
+        let computation = checked_computation(&parameter.default)?;
+        operands[index] = evaluate_computation(
+            module,
+            builder,
+            computation,
+            local_types,
+            &native,
+            parameter.input_access,
+            &types[index],
+            span,
+            false,
+        )?;
+    }
+    Ok(operands)
+}
+
+/// Read the declaration-owned computation or preserve the precise refusal attached during checking.
+fn checked_computation(default: &CallableParamDefault) -> Result<&DefaultComputation, String> {
+    match default {
+        CallableParamDefault::Source(computation) => Ok(computation),
+        CallableParamDefault::Unsupported { description, .. } => {
+            Err(format!("unsupported Body IR default: {description}"))
+        }
+        _ => Err("unsupported Body IR unavailable defaulted parameter".into()),
+    }
 }
 
 /// Fill a compiled Loaf call's slots from its declaration-owned defaults, evaluating statements in their own frame.
@@ -275,21 +346,52 @@ pub fn evaluate_default(
     span: &SourceSpan,
     owned: bool,
 ) -> Result<Operand, String> {
-    let access = match body.params[index].input_access {
+    let parameter = &body.params[index];
+    let recorded = builder.program.recorded.clone();
+    let computation = recorded.source_default(body, index, checked_computation(&parameter.default)?)?;
+    evaluate_computation(
+        module,
+        builder,
+        &computation,
+        body.locals.iter().map(|local| &local.ty),
+        |builder, ty| {
+            native_source_type(
+                builder.constructors(),
+                builder.nominals(),
+                builder.enums(),
+                &builder.unions,
+                ty,
+                &builder.intrinsics,
+                "",
+            )
+        },
+        parameter.input_access,
+        ty,
+        span,
+        owned,
+    )
+}
+
+/// Evaluate one checked default using fresh caller-local storage and the declaration's slot passing policy.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_computation<'a>(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    computation: &DefaultComputation,
+    local_types: impl IntoIterator<Item = &'a IncanType>,
+    native: impl Fn(&Builder, &IncanType) -> Result<PlanType, String>,
+    access: IncanInputAccess,
+    ty: &PlanType,
+    span: &SourceSpan,
+    owned: bool,
+) -> Result<Operand, String> {
+    let access = match access {
         IncanInputAccess::InferredShared if owned && reference_contract(ty).is_err() => IncanInputAccess::Inferred,
         access => access,
     };
     if matches!(access, IncanInputAccess::Shared | IncanInputAccess::Exclusive) {
         return Err("unsupported Body IR borrowed default requires retained invocation owner".into());
     }
-    let recorded = builder.program.recorded.clone();
-    let computation = match &body.params[index].default {
-        CallableParamDefault::Source(computation) => recorded.source_default(body, index, computation)?,
-        CallableParamDefault::Unsupported { description, .. } => {
-            return Err(format!("unsupported Body IR default: {description}"));
-        }
-        _ => return Err("unsupported Body IR unavailable defaulted parameter".into()),
-    };
     let incoming = builder.owned.clone();
     let saved = builder.local_offset;
     // Body IR owns these local types; reserve a distinct copy of that frame in the caller.
@@ -298,16 +400,8 @@ pub fn evaluate_default(
         ty: PlanType::Unit,
         span: span.clone(),
     });
-    for local in &body.locals {
-        let ty = native_source_type(
-            builder.constructors(),
-            builder.nominals(),
-            builder.enums(),
-            &builder.unions,
-            &local.ty,
-            &builder.intrinsics,
-            "",
-        )?;
+    for local in local_types {
+        let ty = native(builder, local)?;
         builder.locals.push(Local { ty, span: span.clone() });
     }
     builder.local_offset = offset;

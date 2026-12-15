@@ -427,6 +427,7 @@ fn method_owner(
         binders: method.binders,
         receiver: method.receiver,
         public: method.public,
+        default_docs: Vec::new(),
     }))
 }
 
@@ -648,7 +649,12 @@ fn lower(
     }
     let (mut frame, externals, instances, lifted) = lowered.map_err(|reason| reason.to_string())?;
     frame.open_parameters = parameters;
-    frame.open_owner = owner;
+    frame.open_owner = owner.map(|mut method| {
+        if method.public {
+            method.default_docs = crate::default_parameter_docs(body, source);
+        }
+        method
+    });
     infer_predicates(&mut frame, layouts, &externals, native_slots);
     Ok((frame, externals, instances, lifted))
 }
