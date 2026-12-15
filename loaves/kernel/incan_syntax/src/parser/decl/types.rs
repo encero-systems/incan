@@ -101,13 +101,7 @@ impl<'a> Parser<'a> {
             let mut methods = Vec::new();
             self.skip_newlines();
 
-            // Capture optional docstring at the start of the newtype body.
-            if let TokenKind::String(s) = &self.peek().kind {
-                docstring = Some(s.clone());
-                self.advance();
-                self.match_token(&TokenKind::Newline);
-                self.skip_newlines();
-            }
+            docstring = self.optional_leading_block_docstring();
 
             while !self.check(&TokenKind::Dedent) && !self.is_at_end() {
                 if self.peek_ident_text("interop") && self.peek_next().kind.is_punctuation(PunctuationId::Colon) {

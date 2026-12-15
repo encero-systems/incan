@@ -223,6 +223,7 @@ impl CompilationSession<'_> {
         timing.mark("shared_dependencies");
 
         // ---- Fresh rustc session and planned MIR ----
+        let positions = Arc::clone(&captured.documentation);
         let _capture = crate::spans::captured_source_scope(captured, crate::spans::CapturedSourceNames::Files)
             .map_err(DriverError::Invocation)?;
         let reader = prepare_reader()?;
@@ -246,7 +247,7 @@ impl CompilationSession<'_> {
         args.extend_from_slice(rustc_args);
         if kind == UnitKind::Library {
             crate::native_plan_report::library_metadata(&identity.target, &mut args[additional_options..], || {
-                reader.library_digest(project_root)
+                incan_mir_plan_native::with_native_positions(&positions, || reader.library_digest(project_root))
             })
             .map_err(DriverError::Invocation)?;
         }
