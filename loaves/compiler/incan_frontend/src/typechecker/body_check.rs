@@ -98,6 +98,7 @@ impl BodyCheckScope {
     pub(super) fn finish(mut self, checker: &mut TypeChecker) -> BodyLocal {
         debug_assert_eq!(self.visibility, checker.check_environment().visibility_point());
         let mut local = BodyLocal::take(checker);
+        local.rust_record_reads.retain_mutable();
         local.nested = checker
             .symbols
             .nested_declaration_identities_from(self.symbol_start)

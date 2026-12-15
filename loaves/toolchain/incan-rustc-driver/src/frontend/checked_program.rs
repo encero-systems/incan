@@ -384,6 +384,7 @@ pub(super) fn collect_mixed_sources(
             resident,
             receipt,
             graph_body_output: None,
+            rust_lookup_capture: None,
             collect_codegraph: false,
             inspection: false,
             checked_metadata: false,
@@ -405,12 +406,16 @@ pub(super) fn check_collected_modules(
     inspection: bool,
     collected: Option<CollectedAttempt>,
 ) -> Result<CheckedProgram, String> {
+    let rust_lookup_capture =
+        (graph_body_output.is_some() && unit.kind != UnitKind::Library && unit.graph_rust_records.is_some())
+            .then(incan_frontend::loaf_index::RustLookupCapture::default);
     let request = AttemptRequest {
         unit,
         rust,
         resident,
         receipt,
         graph_body_output,
+        rust_lookup_capture,
         collect_codegraph,
         inspection,
         checked_metadata: false,

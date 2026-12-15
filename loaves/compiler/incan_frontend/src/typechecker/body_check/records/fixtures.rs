@@ -94,7 +94,7 @@ fn verify_checked_fixture(
     let mut authority = TypeChecker::new();
     authority.set_loaves(loaves);
     let restored = restore(&authority, &positions, &program, owner, fields)?;
-    compare_checked_body(&expected, &restored.view)?;
+    compare_checked_body(expected, &restored.view)?;
     if restored.ownership != expected_ownership {
         return Err(NodeBindingError::BaselineDifference("ownership contract".into()));
     }
@@ -127,11 +127,12 @@ fn verify_checked_fixture(
         .collect()
 }
 
-/// Compare reusable semantic values after removing invocation-local traversal offsets from both independent views.
-fn compare_checked_body(expected: &CheckedBodyView, restored: &CheckedBodyView) -> Result<(), NodeBindingError> {
-    let mut expected = expected.clone();
+/// Compare reusable semantic values after removing traversal offsets and the cold invocation's frozen observations.
+fn compare_checked_body(mut expected: CheckedBodyView, restored: &CheckedBodyView) -> Result<(), NodeBindingError> {
     let mut restored = restored.clone();
-    Arc::make_mut(&mut expected.local).order = super::super::BodyDiagnosticOrder::default();
+    let expected_local = Arc::make_mut(&mut expected.local);
+    expected_local.order = super::super::BodyDiagnosticOrder::default();
+    expected_local.rust_record_reads.retain_replayable();
     Arc::make_mut(&mut restored.local).order = super::super::BodyDiagnosticOrder::default();
     compare_native(&expected, &restored)
 }

@@ -41,12 +41,14 @@ pub(crate) enum RustSignatureView<'a> {
     Publication,
     /// Share checked implementation payloads across all lookups with this exact projection.
     Checking(&'a CheckedImplementationRows),
+    /// Capture the defining signature while sharing checked implementation projections.
+    Witness(&'a CheckedImplementationRows),
 }
 
 impl RustSignatureView<'_> {
-    /// Only publication needs both the defining and the projected values.
+    /// Publication and graph witnesses retain both the defining and the projected values.
     pub(crate) fn keeps_definition(self) -> bool {
-        matches!(self, Self::Publication)
+        matches!(self, Self::Publication | Self::Witness(_))
     }
 
     /// Reuse an authenticated, projected template by its original key, before resolving a spelling alias.
@@ -55,7 +57,7 @@ impl RustSignatureView<'_> {
         key: &LibraryDeclarationKey,
         read: impl FnOnce() -> Result<RustImplementedTrait, E>,
     ) -> Result<RustImplementedTrait, E> {
-        let Self::Checking(rows) = self else {
+        let (Self::Checking(rows) | Self::Witness(rows)) = self else {
             return read();
         };
         let mut rows = rows.0.borrow_mut();

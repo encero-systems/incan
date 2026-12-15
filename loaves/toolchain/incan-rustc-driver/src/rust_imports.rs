@@ -405,7 +405,8 @@ pub fn export(arguments: &[String], resident: bool) -> Result<(), Box<dyn std::e
                 "complete": collected.is_ok(),
             });
             if let Ok(modules) = collected {
-                report["surfaces"] = serde_json::Value::Array(collected_surfaces(&reads.surfaces, &modules));
+                report["surfaces"] =
+                    serde_json::Value::Array(collected_surfaces(&reads.surfaces, &modules, &unit.project_root));
                 report["imports"] = serde_json::Value::Array(rust_crate_requests(&modules));
                 retain_import_texts(&session, import_texts(modules), resident)?;
             }
@@ -417,7 +418,7 @@ pub fn export(arguments: &[String], resident: bool) -> Result<(), Box<dyn std::e
             for file in files {
                 let (surface, module) =
                     source_file_surface(PathBuf::from(file), &session).map_err(|failure| failure.render_human())?;
-                surfaces.push(surface_entry(&surface, &module));
+                surfaces.push(surface_entry(&surface, &module, &unit.project_root));
                 if resident && captured_sources.is_some() {
                     modules.push((module.file_path, module.source));
                 }
@@ -461,39 +462,66 @@ fn retain_import_texts(
 }
 
 /// Each collected file's surface entry, in reading order.
-fn collected_surfaces(surfaces: &[SourceFileSurface], modules: &[ParsedModule]) -> Vec<serde_json::Value> {
+fn collected_surfaces(
+    surfaces: &[SourceFileSurface],
+    modules: &[ParsedModule],
+    project: &Path,
+) -> Vec<serde_json::Value> {
     let by_path: HashMap<&PathBuf, &ParsedModule> = modules.iter().map(|module| (&module.file_path, module)).collect();
     surfaces
         .iter()
-        .filter_map(|surface| by_path.get(&surface.path).map(|module| surface_entry(surface, module)))
+        .filter_map(|surface| {
+            by_path
+                .get(&surface.path)
+                .map(|module| surface_entry(surface, module, project))
+        })
         .collect()
 }
 
 /// One file's surface entry: its path and [`surface_digest`].
-fn surface_entry(surface: &SourceFileSurface, module: &ParsedModule) -> serde_json::Value {
-    serde_json::json!({"path": surface.path, "surface": surface_digest(surface, module)})
+fn surface_entry(surface: &SourceFileSurface, module: &ParsedModule, project: &Path) -> serde_json::Value {
+    serde_json::json!({"path": surface.path, "surface": surface_digest(surface, module, project)})
 }
 
 /// The digest of what one file contributes to its graph's collection: the module files its imports resolve to, the
 /// absent paths their lookups probed, and its Rust crate requests. A graph whose edited files keep their digests is
-/// collected the same.
-fn surface_digest(surface: &SourceFileSurface, module: &ParsedModule) -> String {
+/// collected the same. Project-local coordinates are stable in an editor mirror. Paths outside the project still
+/// identify their original files.
+fn surface_digest(surface: &SourceFileSurface, module: &ParsedModule, project: &Path) -> String {
+    let modules = surface
+        .modules
+        .iter()
+        .map(|path| surface_coordinate(project, path))
+        .collect::<Vec<_>>();
+    let absent = surface
+        .absent
+        .iter()
+        .map(|path| surface_coordinate(project, path))
+        .collect::<Vec<_>>();
     let document = serde_json::json!({
-        "modules": surface.modules,
-        "absent": surface.absent,
-        "imports": module_crate_requests(module),
+        "modules": modules,
+        "absent": absent,
+        "imports": module_crate_requests(module, surface_coordinate(project, &module.file_path)),
         "rust_items": imported_rust_paths(std::slice::from_ref(module)),
     });
     format!("{:x}", Sha256::digest(document.to_string().as_bytes()))
 }
 
+/// Preserve each path's project-relative coordinate or its external identity.
+fn surface_coordinate<'a>(project: &Path, path: &'a Path) -> &'a Path {
+    path.strip_prefix(project).unwrap_or(path)
+}
+
 /// Each Rust crate request the collected modules import, with its version, features and the module it came from.
 fn rust_crate_requests(modules: &[ParsedModule]) -> Vec<serde_json::Value> {
-    modules.iter().flat_map(module_crate_requests).collect()
+    modules
+        .iter()
+        .flat_map(|module| module_crate_requests(module, &module.file_path))
+        .collect()
 }
 
 /// Each Rust crate request one module imports, in declaration order.
-fn module_crate_requests(module: &ParsedModule) -> Vec<serde_json::Value> {
+fn module_crate_requests(module: &ParsedModule, source: &Path) -> Vec<serde_json::Value> {
     let mut imports = Vec::new();
     for declaration in &module.ast.declarations {
         let Declaration::Import(import) = &declaration.node else {
@@ -518,7 +546,7 @@ fn module_crate_requests(module: &ParsedModule) -> Vec<serde_json::Value> {
             "crate": crate_name,
             "version": version,
             "features": features,
-            "source": module.file_path,
+            "source": source,
         }));
     }
     imports
