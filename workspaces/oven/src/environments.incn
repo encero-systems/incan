@@ -24,6 +24,7 @@ from intake import read_project
 from workspace_inheritance import workspace_envs
 from workspace_shared import toml_json
 from error_text import intake_result, json_result, toml_result
+from exit_status import waited_status
 
 pub const ENV_USAGE: str = "oven env list [--format text|json] [--project PATH] | show [ENV] [--format text|json] [--project PATH] | run ENV SCRIPT [--dry-run] [--project PATH] [-- ARGS...]"
 pub const STANDARD: FrozenList[str] = ["dev", "test", "lint", "docs"]
@@ -482,9 +483,7 @@ def run_script(
         command.env(key, resolved.variables[key])
     command.current_dir(directory.0)
     status = command.status().map_err((error) => f"cannot run script `{script}` ({argv[0]}): {error}")?
-    match status.code():
-        Some(code) => return Ok(code)
-        None => return Ok(1)
+    return Ok(waited_status(status, "env", f"script `{script}`"))
 
 
 def displayed(argv: list[str]) -> str:
