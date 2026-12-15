@@ -21,13 +21,10 @@ from compiler_body_keys import namespace_key
 from compiler_captured_sources import source_origin
 from compiler_executable_metadata import namespace_digests, typed_namespace_reader
 from compiler_graph_records import reusable_evaluation
-from engine_client import service_generation, service_identity
-from engine_endpoint import connect_with
-from engine_messages import Message, Stop
-from engine_wire import Refusal, zero_id
 from features import FeatureRequest
 from files import parse_json, write
 from json_fields import required_int, required_items, required_text
+from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from store_path_conversion import store_path
@@ -55,7 +52,7 @@ pub def test_an_unchanged_namespace_is_admitted_by_its_header_and_a_changed_cont
     store = root.joinpath("store")
     exercised = exercise_admission(binary, root, store, main, callee)
     if store.joinpath("CURRENT").is_file():
-        match stop_engine(store, binary):
+        match stop_example_engine(binary, store):
             Err(cleanup) =>
                 match exercised:
                     Err(error) => return Err(f"{error}; engine cleanup failed: {cleanup}")
@@ -93,7 +90,7 @@ pub def test_a_retained_namespace_reads_a_moved_model_field() -> Result[None, st
     write(provider, '"""A slightly longer note."""\n' + declaration)?
     _ = run(binary, store, main, observations, "field-plan-after-move", profile="release")?
     _ = run(binary, store, main, observations, "field-after-move")?
-    return stop_engine(store, binary)
+    return stop_example_engine(binary, store)
 
 
 pub def test_a_retained_namespace_follows_moved_declarations() -> Result[None, str]:
@@ -219,7 +216,7 @@ def moved_declaration(
         None => return Err(f"{name} repeat did not produce an engine report")
     for field in ["unit_evaluations", "body_evaluations", "body_ir_evaluations", "plan_function_evaluations"]:
         assert integer_field(repeat, field)? == 0, f"{name} repeat evaluated {field}"
-    return stop_engine(store, binary)
+    return stop_example_engine(binary, store)
 
 
 def caller_source(line: str) -> str:
@@ -254,7 +251,7 @@ def exercise_computed_default(binary: str, root: Path) -> Result[None, str]:
     run(binary, store, main, observations, "computed-default-cold", profile="release")?
     write(main, caller + "    println(read() + 0)\n")?
     edited = run(binary, store, main, observations, "computed-default-caller-edit", profile="release")
-    stopped = stop_engine(store, binary)
+    stopped = stop_example_engine(binary, store)
     edited?
     return stopped
 
@@ -670,26 +667,6 @@ def checked_modules(directory: Path, module: str) -> Result[int, str]:
                     count += 1
             None => continue
     return Ok(count)
-
-
-def stop_engine(store: Path, binary: str) -> Result[None, str]:
-    """Stop the records engine serving `store`, and require its acknowledgment."""
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    mut channel = connect_with(store, identity, binary).map_err(detail)?
-    channel.send(zero_id(), Message.Stop(Stop(reason="namespace admission proof completed"))).map_err(detail)?
-    stopped = channel.receive().map_err(detail)?
-    match stopped.message:
-        Message.Event(value) =>
-            assert value.status == "Stopping"
-        _ => return Err("namespace admission proof did not stop its engine")
-    _ = channel.transport.close()
-    return Ok(None)
-
-
-def detail(refusal: Refusal) -> str:
-    """Expose typed test failures through the Oven harness's textual error boundary."""
-    return refusal.detail
 
 
 @test_fixture(autouse=true)

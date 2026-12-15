@@ -33,10 +33,7 @@ from unit_rust import add_extern, compile_library_unit, prepare_linked
 from unit_publication import admit_payload, import_publication, published_facts, published_identity, record_path, record_payload, verified_payload, relocate_payload
 from pub::internal_models_bindings.unit_admission import PayloadAdmission, decode_unit_admission, encode_unit_admission
 from unit_freshness import ArtifactIdentities, artifact_files, record, fingerprint
-from engine_client import service_generation, service_identity
-from engine_endpoint import connect_with
-from engine_messages import Message, Stop
-from engine_wire import zero_id
+from lowering_record_fixtures import stop_example_engine
 from freshness_fixtures import fixture, make_executable, publish_manifest, reconcile, unit_key, write
 from dependency_freshness_archive import verify_archive_members
 from error_text import json_result
@@ -259,7 +256,7 @@ model SemanticEditMatrix:
                 f"warm lowered modules: expected {scenario.expected_lowered_modules}, found {warm.counts.lowered_modules}",
             )
             phase_differences.append("lowering items: " + ", ".join(warm.counts.lowering_items))
-        self.stop_engine(project.joinpath("warm-store"))?
+        stop_example_engine(self.binary, project.joinpath("warm-store"))?
         target = project.joinpath("target")
         if not target.is_dir():
             return Err("warm build produced no target directory")
@@ -267,7 +264,7 @@ model SemanticEditMatrix:
         _ = io_result(target.copy(warm_target, true, false))?
         remove_dir_all(target.0).map_err((error) => str(error))?
         cold = self.build(scenario, project, MatrixBuildKind.Cold)?
-        self.stop_engine(project.joinpath("cold-store"))?
+        stop_example_engine(self.binary, project.joinpath("cold-store"))?
         for path in cold.artifacts.keys():
             if path not in warm.artifacts:
                 return Err(f"cold output {path} is absent from the incremental build")
@@ -345,23 +342,6 @@ model SemanticEditMatrix:
                 wall_ms=wall_ms,
             ),
         )
-
-    def stop_engine(self, store: Path) -> Result[None, str]:
-        """Stop one disposable records service after its final matrix request has completed."""
-        mut identity = service_identity(store)?
-        identity.service_generation = service_generation(self.binary)?
-        mut channel = connect_with(store, identity, self.binary).map_err((error) => error.detail)?
-        channel
-            .send(zero_id(), Message.Stop(Stop(reason="semantic edit matrix row completed")))
-            .map_err((error) => error.detail)?
-        stopped = channel.receive().map_err((error) => error.detail)?
-        match stopped.message:
-            Message.Event(value) =>
-                if value.status != "Stopping":
-                    return Err(f"records service returned stop status {value.status}")
-            _ => return Err("records service did not acknowledge matrix stop")
-        _ = channel.transport.close()
-        return Ok(None)
 
     def artifact_digests(self, target: Path) -> Result[Dict[str, str], str]:
         """Hash compiler records and final artifacts, excluding mutable receipts and observations."""

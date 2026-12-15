@@ -5,11 +5,8 @@ from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
-from engine_client import service_generation, service_identity
-from engine_endpoint import connect_with
-from engine_messages import Message, Stop
-from engine_wire import zero_id
 from files import parse_json, write
+from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from json_fields import required_int
@@ -38,7 +35,7 @@ pub def test_a_baked_executable_is_viewed_after_its_seal_is_flushed() -> Result[
     checked = bake_twice(root, binary)
     store = root.joinpath("store")
     if store.joinpath("CURRENT").is_file():
-        stopped = stop_engine(store, binary)
+        stopped = stop_example_engine(binary, store)
         if checked.is_ok():
             stopped?
     checked?
@@ -66,23 +63,6 @@ def bake_twice(root: Path, binary: str) -> Result[None, str]:
         if not outcome.status.success() or str(printed) != f"{word}\n":
             error = RustString.from_utf8(outcome.stderr).map_err((decode_error) => str(decode_error))?
             return Err(f"run of {word}: status={outcome.status.code()} stderr={error}")
-    return Ok(None)
-
-
-def stop_engine(store: Path, binary: str) -> Result[None, str]:
-    """Stop the records engine serving `store`, and require its acknowledgment, which follows its trace."""
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    mut channel = connect_with(store, identity, binary).map_err((refusal) => refusal.detail)?
-    channel.send(zero_id(), Message.Stop(Stop(reason="seal order proof completed"))).map_err(
-        (refusal) => refusal.detail,
-    )?
-    stopped = channel.receive().map_err((refusal) => refusal.detail)?
-    match stopped.message:
-        Message.Event(value) =>
-            assert value.status == "Stopping"
-        _ => return Err("seal order proof did not stop its engine")
-    _ = channel.transport.close()
     return Ok(None)
 
 

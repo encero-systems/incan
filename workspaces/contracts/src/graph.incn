@@ -604,10 +604,23 @@ def check_published_graph(incan: str, project: Path) -> Result[None, str]:
     A provider admitted by copy is read from the copy, so steps 3 to 5 act on the consumer's view of the copy's graph.
     """
     provider = project.joinpath("deps").joinpath("checked")
-    source = provider.joinpath("src").joinpath("lib.incn")
-    if not source.is_file():
+    if not provider.joinpath("src").joinpath("lib.incn").is_file():
         return Ok(None)
     bakery = project.joinpath("target").joinpath("graph-contract-bakery")
+    published = check_graph_publication(incan, project, provider, bakery)
+    # The contract's commands start this Bakery's engine. `oven owner stop` ends it by the identity it recorded there,
+    # whatever the contract found; a private home keeps the stop off the caller's compiler workers.
+    if bakery.is_dir():
+        stopping = [f"INCAN_BAKERY={bakery.0}", f"INCAN_HOME={bakery.joinpath("stop-home").0}"]
+        stop = invoke(incan, ["owner", "stop"], project, stopping, Some("oven"))?
+        if stop.code != Some(0):
+            return Err(f"cannot retire graph contract Bakery {bakery.0}: {stop.stderr}")
+    return published
+
+
+def check_graph_publication(incan: str, project: Path, provider: Path, bakery: Path) -> Result[None, str]:
+    """Steps 1 to 5 of `check_published_graph`, with every command on the contract's own Bakery."""
+    source = provider.joinpath("src").joinpath("lib.incn")
     environment = [f"INCAN_BAKERY={bakery.0}"]
     selection = ["--query", "defs", "checked_helper", "--format", "json"]
     checked = invoke(incan, ["inspect", "codegraph", provider.0] + selection, project, environment)?
