@@ -60,6 +60,7 @@ from bakery import bakery, bind_library_fact, fact_member, forget_view, rebind_r
 from bakery_records import FactFile
 from provider_call_shapes import PROVIDER_CALL_SHAPES
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
+from preparation_evidence import PreparationCause, record_compiler_refusal
 from rust_registry import selected_registry
 from target_link import cross_link
 from target_selection import baked_selection
@@ -1234,10 +1235,14 @@ def compile_incan_library(
                 request.manifests,
                 request.unattended,
                 provider_counts,
+                request.preparation,
             )?
         None => return Err(f"no Incan unit compiler was supplied for {declared.package}")
     if completed.code != 0:
-        return Err(f"Incan library {declared.package} failed with exit code {completed.code}")
+        message = f"Incan library {declared.package} failed with exit code {completed.code}"
+        return Err(record_compiler_refusal(
+            request.preparation, PreparationCause.DependencyLibrary, message, completed.rejection,
+        ))
     # 3. Rust's extern edge names the same public facade an Incan consumer receives, or the provider's own Rust facet
     #    when the edge names it by that facet's crate name.
     mut stored = directory.clone()

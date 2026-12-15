@@ -27,6 +27,7 @@ from fixture import Fixture, begin_fresh_run, discover_family, materialize
 from run import Outcome, clear_trace, invoke, set_case_jobs, set_timeout, trace_file, unit_notes
 from formatting import compare_format
 from graph import compare_graph
+from graph_native_commands import MIXED_RECEIPT_CASE
 from check_edits import compare_check_edits
 from cli import compare_cli
 from batch import run_batches, run_separate
@@ -35,7 +36,7 @@ from timing import report as report_time
 from files import io_result, make_directory
 from workers import Background, Invocation, finish_background, invoke_many, start_background
 from protocols import ProtocolRunner, forwarded_lines, protocol_case, run_protocols
-from plan_comparison import compare_plans
+from plan_comparison import PlanLocks, compare_plans
 
 # A timeout of this many digits or fewer fits an integer; a job count of this many digits stays under 10,000.
 const TIMEOUT_DIGITS: int = 18
@@ -66,27 +67,28 @@ pub model Tally:
             line = line + f", {self.skipped} skipped"
         return line
 
-    pub def observe_plan(mut self, line: str) -> bool:
-        """Count a local or forwarded Plan row and return whether the comparison failed."""
+    pub def observe_plan(mut self, line: str) -> None:
+        """Count a local or forwarded Plan row."""
         fields = line.split("\t")
         status = match len(fields) >= 3:
             true => fields[2]
             false => ""
         if status == "equal":
             self.plan_equal += 1
-            return false
-        if status == "not comparable":
+        elif status == "not comparable":
             self.plan_excluded += 1
-            return false
-        if status == "different":
+        elif status == "different":
             self.plan_different += 1
         else:
             self.plan_refused += 1
-        return true
+
+    pub def cases_successful(self, refused: int) -> bool:
+        """Whether the case checks and family reports completed successfully."""
+        return self.failed + refused == 0
 
     pub def successful(self, refused: int) -> bool:
         """Require completed case checks and any requested Plan comparisons."""
-        return self.failed + self.plan_different + self.plan_refused + refused == 0
+        return self.cases_successful(refused) and self.plan_different + self.plan_refused == 0
 
     pub def plan_summary(self) -> Option[str]:
         """Summarize the requested comparisons, including exclusions and unavailable operands."""
@@ -95,7 +97,8 @@ pub model Tally:
             return None
         return Some(
             f"Plan comparisons: {compared} compared, {self.plan_equal} equal, {self.plan_different} different, "
-            + f"{self.plan_excluded} not comparable, {self.plan_refused} refused",
+            + f"{self.plan_excluded} not comparable, {self.plan_refused} refused "
+            + "(different or refused comparisons cause exit 1)",
         )
 
 
@@ -114,6 +117,7 @@ pub model CaseResult:
 
     pub verdict: Verdict
     pub notes: list[str]
+    pub locks: PlanLocks = PlanLocks()
 
 
 model Settings:
@@ -161,7 +165,7 @@ def main() -> None:
 
     1. A command line that cannot be read prints why and exits 2.
     2. The cases run in the scratch directory given, or in a temporary one.
-    3. The exit code is 1 when a case failed or a family could not be read.
+    3. The top-level exit code is 1 for a case failure, a family refusal, or a different or refused Plan comparison.
     """
     mut arguments: list[str] = []
     for argument in args():
@@ -188,7 +192,7 @@ def main() -> None:
                     mut scratch = temporary.path()
                     if settings.scratch_dir != "":
                         scratch = Path(settings.scratch_dir)
-                    # 3. A failed case, or a family that could not be read, makes the exit status 1.
+                    # 3. Use the status of the completed report.
                     if not run_all(settings, scratch):
                         exit(1)
 
@@ -315,6 +319,7 @@ def run_all(settings: Settings, scratch: Path) -> bool:
     report_total(total, units, refused)
     if settings.family_worker:
         println("CONTRACT FAMILY COMPLETE")
+        return total.cases_successful(refused)
     return total.successful(refused)
 
 
@@ -378,31 +383,28 @@ def run_in_turn(settings: Settings, scratch: Path, families: list[str], mut tota
                 selected = [fixture for fixture in fixtures if selected_case(fixture.case_name(), settings.selectors)]
                 protocols = protocol_outcomes(settings, scratch, selected)
                 outcomes = family_outcomes(settings, scratch, family, fixtures, selected, units, protocols)
-                report_family(settings.incan, scratch, family, selected, outcomes, total, units, protocols)
-                if let Some(producer) = settings.plan_operands:
-                    report_plans(producer, scratch.joinpath("plan-comparison"), selected, total)
+                report_family(settings, scratch, family, selected, outcomes, total, units, protocols)
         mut detail = f" compiled={units.compiled - compiled} reused={units.reused - reused}"
         detail += f" replayed={units.replayed - replayed}"
         report_time(f"family {family}", clock, detail)
     return refused
 
 
-def report_plans(producer: str, scratch: Path, fixtures: list[Fixture], mut total: Tally) -> None:
+def report_case_plans(producer: str, scratch: Path, fixture: Fixture, locks: PlanLocks, mut total: Tally) -> None:
     """Report unequal and unavailable operands without changing the original case verdict."""
-    for fixture in fixtures:
-        if not runs_on_this_host(fixture):
-            continue
-        name = fixture.case_name()
-        match compare_plans(producer, scratch, fixture):
-            Err(reason) =>
-                line = f"PLAN\t{name}\trefused\t{reason}"
+    if not runs_on_this_host(fixture):
+        return
+    name = fixture.case_name()
+    match compare_plans(producer, scratch, fixture, locks):
+        Err(reason) =>
+            line = f"PLAN\t{name}\trefused\t{reason}"
+            println(line)
+            total.observe_plan(line)
+        Ok(rows) =>
+            for row in rows:
+                line = f"PLAN\t{name}\t{row}"
                 println(line)
-                _ = total.observe_plan(line)
-            Ok(rows) =>
-                for row in rows:
-                    line = f"PLAN\t{name}\t{row}"
-                    println(line)
-                    _ = total.observe_plan(line)
+                total.observe_plan(line)
 
 
 def run_family_workers(settings: Settings, scratch: Path, families: list[str]) -> bool:
@@ -604,8 +606,7 @@ def forward_family(
                 elif line.startswith("REFUSED "):
                     refused += 1
                 elif line.startswith("PLAN\t"):
-                    if total.observe_plan(line):
-                        failed += 1
+                    total.observe_plan(line)
                 elif line.startswith("  oven: unit "):
                     units.observe(line)
             mut expected = Some(0)
@@ -657,7 +658,7 @@ def family_outcomes(
 
 
 def report_family(
-    incan: str,
+    settings: Settings,
     scratch: Path,
     family: str,
     selected: list[Fixture],
@@ -685,10 +686,12 @@ def report_family(
         if fixture.case_name() in outcomes:
             batched = Some(outcomes[fixture.case_name()])
         clock = Instant.now()
-        result = run_case(incan, scratch, fixture, batched)
+        result = run_case(settings, scratch, fixture, batched)
         report_time(f"compare {fixture.case_name()}", clock)
         report_verdict(fixture, result.verdict, tally, total)
         units.count(result.notes)
+        if let Some(producer) = settings.plan_operands:
+            report_case_plans(producer, scratch, fixture, result.locks, total)
     if area != "":
         println(tally.line(f"area {family}/{area}"))
 
@@ -719,6 +722,9 @@ def report_forwarded(
                 elif line.startswith("SKIP "):
                     tally.skipped += 1
                     total.skipped += 1
+                elif line.startswith("PLAN\t"):
+                    total.observe_plan(line)
+                    continue
                 elif line.startswith("  oven: unit "):
                     units.observe(line)
                     continue
@@ -752,7 +758,7 @@ def report_verdict(fixture: Fixture, verdict: Verdict, mut tally: Tally, mut tot
             total.failed += 1
 
 
-def run_case(incan: str, scratch: Path, fixture: Fixture, batched: Option[Result[Outcome, str]]) -> CaseResult:
+def run_case(settings: Settings, scratch: Path, fixture: Fixture, batched: Option[Result[Outcome, str]]) -> CaseResult:
     """
     Synchronize, execute and compare one case, retaining its project for the next invocation. A case restricted to
     other hosts (`# hosts:`) is not run and is reported skipped.
@@ -766,8 +772,9 @@ def run_case(incan: str, scratch: Path, fixture: Fixture, batched: Option[Result
             match prepare_case(fixture, scratch, batched):
                 Err(reason) => return CaseResult(verdict=Verdict.Fail([reason]), notes=[])
                 Ok(project) =>
-                    verdict = run_project(incan, project, fixture, program, batched)
-                    return CaseResult(verdict=verdict, notes=unit_notes(trace_file(project)))
+                    mut locks = PlanLocks(enabled=settings.plan_operands is not None)
+                    verdict = run_project(settings.incan, project, fixture, program, batched, locks)
+                    return CaseResult(verdict=verdict, notes=unit_notes(trace_file(project)), locks=locks)
 
 
 def prepare_case(fixture: Fixture, scratch: Path, batched: Option[Result[Outcome, str]]) -> Result[Path, str]:
@@ -786,6 +793,7 @@ def run_project(
     fixture: Fixture,
     program: AdmittedProgram,
     batched: Option[Result[Outcome, str]],
+    mut locks: BorrowedMut[PlanLocks],
 ) -> Verdict:
     """
     Compare an admitted case and apply its pending policy without discarding Oven's prepared outputs.
@@ -797,7 +805,7 @@ def run_project(
     """
     header = program.header
     # 1. The case's own family compares it, so formatting and graph cases run commands that others do not.
-    failures = case_failures(incan, project, fixture, program, batched)
+    failures = case_failures(incan, project, fixture, program, batched, locks)
     # 2. A pending case that still fails is pending, and one that now holds is stale and fails.
     match header.pending:
         Some(reason) =>
@@ -817,12 +825,13 @@ def case_failures(
     fixture: Fixture,
     program: AdmittedProgram,
     batched: Option[Result[Outcome, str]],
+    mut locks: BorrowedMut[PlanLocks],
 ) -> list[str]:
     """The reasons a case's expectations are not met, or none when they are."""
     header = program.header
     mut failures: list[str] = []
     if fixture.family == "project" and header.declares("cli-commands"):
-        match compare_cli(incan, project, header):
+        match compare_cli(incan, project, header, locks):
             Err(reason) => failures.append(reason)
             Ok(found) => failures = found
     elif fixture.family == "check" and header.declares("check-edits"):
@@ -834,7 +843,7 @@ def case_failures(
             Err(reason) => failures.append(reason)
             Ok(found) => failures = found
     elif fixture.family == "graph":
-        match compare_graph(incan, project, header, mixed_receipt=fixture.case_name() == "graph/rust/mixed_receipt"):
+        match compare_graph(incan, project, header, mixed_receipt=fixture.case_name() == MIXED_RECEIPT_CASE):
             Err(reason) => failures.append(reason)
             Ok(found) => failures = found
     else:

@@ -2,6 +2,7 @@
 
 from rust::std::cell import RefCell
 from bakery_records import Fact
+from preparation_evidence import CompilerRejection
 from rust::std::ops import Deref, DerefMut
 from rust::std::rc import Rc
 
@@ -17,6 +18,7 @@ pub model PreparedUnitCompletion:
     """The compiler status and request-local evidence of one prepared unit."""
 
     pub code: i32
+    pub rejection: Option[CompilerRejection] = None
     pub plan_module_selection_digest: Option[str] = None
     pub provider_body_count: ProviderBodyCount = ProviderBodyCount()
     # The exact library selected by preparation, independent of the project's editable view.
