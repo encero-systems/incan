@@ -1,0 +1,46 @@
+# behavior: Borrowed text and bytes admit the same read-only methods as their owned values (RFC 164).
+# expect-stdout:
+#   CAFÉ
+#   true
+#   4
+#   4
+#   5
+#   café
+#   5
+#   2
+#   4
+# expect-stderr:
+
+model Sample:
+    text: str
+
+
+def print_text(word: Borrowed[str]) -> None:
+    println(word.upper())
+    alias: Borrowed[str] = word
+    println(alias.startswith("ca"))
+    println(alias.len())
+    println(len(alias))
+    println(len(alias.encode()))
+
+
+def print_bytes(data: Borrowed[bytes]) -> None:
+    alias: Borrowed[bytes] = data
+    match alias.decode():
+        Ok(decoded) => println(decoded)
+        Err(_) => println("invalid UTF-8")
+    println(len(alias.as_slice()))
+    println(len(alias[:2]))
+
+
+def print_field(sample: Borrowed[Sample]) -> None:
+    view: Borrowed[str] = sample.text
+    println(len(view.split("a")))
+
+
+def main() -> None:
+    word = "café"
+    print_text(word)
+    data = word.encode()
+    print_bytes(data)
+    print_field(Sample(text="banana"))
