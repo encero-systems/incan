@@ -216,6 +216,7 @@ fn test_exported_symbols_newtype() -> Result<(), Box<dyn std::error::Error>> {
         name: "UserId".to_string(),
         type_params: vec![],
         is_rusttype: false,
+        is_constrained_scalar: false,
         underlying: make_spanned(Type::Simple("i64".to_string())),
         traits: vec![],
         docstring: None,
