@@ -42,6 +42,7 @@ pub def restore_program(
             binary = Path(unit.binary)
             _ = place_executable(
                 store, fact, binary, "program", loader_witness(store, fact, unit) is not None, for_execution,
+                unit.position_sources,
             )?
             preparation = match replay_preparation:
                 true => unit.preparation

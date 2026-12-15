@@ -32,7 +32,7 @@ from json_fields import required_text
 from observation import file_metadata, trace
 from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, begin, commit, fork, get, put, view_snapshot
 from pub::incan_platform.store.failure_kind import StoreFailure
-from store_path_conversion import ClientStoreAdmission, claim, payload_path, snapshot, store_path
+from store_path_conversion import ClientStoreAdmission, claim, snapshot, store_path
 from view_directory import clone as clone_view
 from view_lock import write_view_lock
 from toolchain import load_toolchain, toolchain_directory
@@ -322,15 +322,14 @@ def execute_in(
     binary = Path(unit.binary)
     # 3. Transfer protection before closing the build channel. The engine has no child to cancel on disconnect.
     if command == "run":
-        mut launch = ProgramLaunch.prepare(store, binary, unit.identity, unit.payload)?
-        launch.select_positions(unit.position_sources)?
+        mut launch = ProgramLaunch.prepare(store, binary, unit.identity, unit.payload, unit.position_sources)?
         _ = channel.transport.close()
         return run_selected(launch, source, arguments, argv0, authority)
     # A build's output copy remains inside the reader scope.
     delivering = begin_work()
     mut code: Result[i32, str] = Ok(0)
     if output != "":
-        match deliver_program(output, binary.name(), payload_path(store, unit.payload)):
+        match deliver_program(output, binary.name(), binary):
             Ok(_) => pass
             Err(reason) => code = Err(reason)
     record_work(Operation.EngineChild, source.0, delivering)
@@ -420,8 +419,9 @@ def prepare_local(
                 f"engine local: encodings={captured.encodings} publications={captured.commits} reads={captured.counters.in_reach.reads} hashes={captured.counters.in_reach.hashes}",
             )
             if command == "run":
-                mut launch = ProgramLaunch.prepare(store, Path(unit.binary), unit.identity, unit.payload)?
-                launch.select_positions(unit.position_sources)?
+                launch = ProgramLaunch.prepare(
+                    store, Path(unit.binary), unit.identity, unit.payload, unit.position_sources,
+                )?
                 return Ok(LocalExecution.Run(launch))
             return Ok(LocalExecution.Built)
 

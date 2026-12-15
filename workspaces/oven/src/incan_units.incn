@@ -22,7 +22,9 @@ from rust::std::process import Child, Command, Stdio
 from rust::incan_authority::authority import LaunchAuthority
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile, TemporaryDirectory
-from runtime_source_positions import runtime_position_file
+from loaf.runtime_source_positions import (
+    library_position_sources, positioned_image_key, runtime_positions, view_positioned_image,
+)
 from std.primitives.locking import LockGuard
 from rust::std::rc import Rc
 from pub::incan_platform.process_lease import ProcessLease, held
@@ -51,6 +53,7 @@ from bakery import (
 from bakery_records import Fact
 from bakery_registration import Registration, lease_unit
 from unit_registration import registration_label
+from loaf.unit_publication import verified_payload
 from compiler_body_values import SelectedBodyPage
 from compiler_plan_reads import PlanReads
 from compiler_ranked_build import RankedBuildInputs, ranked_build_pages
@@ -538,7 +541,9 @@ def bake_executable(
             ),
         )
     fact = seal(store, identity, staged, unit.kind, unit_name(unit), reaches, f"incan {unit.kind} {unit.profile}")?
-    mut result = viewed(store, fact, output, unit.kind, shared, for_execution)?
+    mut result = viewed(
+        store, fact, output, unit.kind, shared, for_execution, library_position_sources(unit, toolchain),
+    )?
     result.evaluations = 1
     result.native_bakes = 1
     result.warnings = warnings
@@ -597,16 +602,20 @@ def reuse_executable(
             selected_warnings = warning_identity(key)?
     elif warnings != "":
         prepared = executable_warnings(unit, toolchain, store, key, warnings, defer_publication)?
-    mut result = viewed(store, fact, output, unit.kind, shared, for_execution)?
+    mut result = viewed(
+        store, fact, output, unit.kind, shared, for_execution, library_position_sources(unit, toolchain),
+    )?
     result.warnings = selected_warnings
     result.prepared_warnings = prepared
     result.checked_output = checked_output
     return Ok(result)
 
 
-def viewed(store: Path, fact: Fact, output: Path, kind: str, shared: bool, execution: bool) -> Result[Made, str]:
+def viewed(
+    store: Path, fact: Fact, output: Path, kind: str, shared: bool, execution: bool, positions: list[str],
+) -> Result[Made, str]:
     """Place only the view this request uses and keep its selected fact."""
-    destination = place_executable(store, fact, output, kind, shared, execution)?
+    destination = place_executable(store, fact, output, kind, shared, execution, positions)?
     return Ok(Made(code=0, launch=destination, fact=Some(fact), identity=fact.identity))
 
 
@@ -685,9 +694,10 @@ pub def execution_file(output: Path, identity: str, digest: str) -> Result[Path,
 
 
 pub def place_executable(
-    store: Path, fact: Fact, output: Path, kind: str, shared: bool, execution: bool,
+    store: Path, fact: Fact, output: Path, kind: str, shared: bool, execution: bool, positions: list[str] = [],
 ) -> Result[Path, str]:
     """Place the normal build output or the one payload-specific view this execution can use."""
+    rows = runtime_positions(positions)?
     mut destination = output.clone()
     if execution:
         member = match fact_member(fact, output.name()):
@@ -695,8 +705,9 @@ pub def place_executable(
             None => return Err(f"the selected unit has no executable named {output.name()}")
         if not member.program:
             return Err(f"the selected unit member {output.name()} is not executable")
-        destination = execution_file(output, fact.identity, member.digest)?
-    view_executable(store, fact, destination, kind, shared)?
+        key = positioned_image_key(member.digest, rows)?
+        destination = execution_file(output, fact.identity, key)?
+    view_executable(store, fact, destination, kind, shared, rows)?
     if execution:
         publish_execution_aliases(output, destination, fact, kind, shared)?
     return Ok(destination)
@@ -733,7 +744,9 @@ def publish_execution_alias(output: Path, target: Path, directory: bool) -> Resu
     return place(staged, output)
 
 
-pub def view_executable(store: Path, fact: Fact, output: Path, kind: str, shared: bool = false) -> Result[None, str]:
+pub def view_executable(
+    store: Path, fact: Fact, output: Path, kind: str, shared: bool = false, positions: str = "",
+) -> Result[None, str]:
     """
     Make `output`, and the files that belong beside it, clones of the executable fact that the user may run, edit or
     strip. A development executable with shared linkage finds its libraries through absolute search paths, so its
@@ -742,7 +755,13 @@ pub def view_executable(store: Path, fact: Fact, output: Path, kind: str, shared
     # Publication may be shared by entry points of one Loaf. The lock protects this view, never its execution.
     placement = write_view_lock(output)?
     for path in executable_outputs(kind, output, shared):
-        view(store, fact, path.name(), path)?
+        if path == output and positions != "":
+            if let Some(member) = fact_member(fact, output.name()):
+                view_positioned_image(store, member, output, positions)?
+            else:
+                return Err(f"the selected unit has no executable named {output.name()}")
+        else:
+            view(store, fact, path.name(), path)?
     authority = catalog_path(output)
     if fact_member(fact, authority.name()) is not None:
         view(store, fact, authority.name(), authority)?
@@ -765,9 +784,8 @@ pub class ProgramLaunch:
     lease: Option[ProcessLease]
     scratch: Option[TemporaryDirectory] = None
     temporary: Option[NamedTemporaryFile] = None
-    positions: Option[NamedTemporaryFile] = None
     digest: str = ""
-    baked: Option[tuple[Path, str]] = None
+    baked: Option[tuple[Path, str, str]] = None
     authority: Option[Rc[LaunchAuthority]] = None
     loader_files: list[str] = []
 
@@ -787,22 +805,26 @@ pub class ProgramLaunch:
         return Ok(ProgramLaunch(program=made.launch.0, logical=binary.0, lease=None, scratch=made.scratch))
 
     @staticmethod
-    pub def prepare(store: Path, binary: Path, identity: str, digest: str) -> Result[ProgramLaunch, str]:
+    pub def prepare(
+        store: Path, binary: Path, identity: str, digest: str, positions: list[str] = [],
+    ) -> Result[ProgramLaunch, str]:
         """Publish the execution pin for the baked unit and its dependencies while the selection is still held."""
         preparing = begin_work()
         lease = lease_unit(store, identity)?
-        program = execution_file(binary, identity, digest)?.0
-        record_work(Operation.ProgramPrepare, program, preparing)
-        return Ok(
-            ProgramLaunch(
-                program=program, logical=binary.0, lease=Some(lease), digest=digest, baked=Some((store, identity)),
-            ),
-        )
-
-    pub def select_positions(mut self, sources: list[str]) -> Result[None, str]:
-        """Prepare launch-only positions from the current Loaf selection."""
-        self.positions = runtime_position_file(sources)?
-        return Ok(None)
+        rows = runtime_positions(positions)?
+        key = positioned_image_key(digest, rows)?
+        program = execution_file(binary, identity, key)?
+        mut executable_digest = digest.clone()
+        if key != digest:
+            admitted = verified_payload(program)?
+            if admitted.identity != key:
+                return Err("positioned executable differs from its selected source positions")
+            executable_digest = admitted.payload
+        record_work(Operation.ProgramPrepare, program.0, preparing)
+        return Ok(ProgramLaunch(
+            program=program.0, logical=binary.0, lease=Some(lease), digest=executable_digest,
+            baked=Some((store, identity, digest)),
+        ))
 
     pub def select_authority(mut self, policy: ProgramPolicy, rust_catalog: Option[str] = None) -> Result[None, str]:
         """Resolve launch-only policy against the selected executable's catalog under its retained lease."""
@@ -823,14 +845,14 @@ pub class ProgramLaunch:
 
     def selected_launch_fact(self) -> Result[Option[Fact], str]:
         """Resolve launch companions within the retained fact for the chosen executable payload."""
-        if let Some((store, identity)) = self.baked:
+        if let Some((store, identity, code)) = self.baked:
             name = Path(self.program).name()
-            return find_launch_executable_payload(store, identity, name, self.digest)
+            return find_launch_executable_payload(store, identity, name, code)
         return Ok(None)
 
     def launch_companion(self, path: Path, selected: Borrowed[Option[Fact]]) -> Option[Path]:
         """Select a producer-owned companion, including one in a private uncacheable compilation."""
-        if let Some((store, _)) = self.baked:
+        if let Some((store, _, _)) = self.baked:
             if let Some(fact) = selected:
                 return fact_file(store, fact, path.name())
             return None
@@ -878,10 +900,6 @@ pub class ProgramLaunch:
             None => _ = command.arg0(self.logical)
         for argument in arguments:
             command.arg(argument)
-        if let Some(positions) = self.positions:
-            command.env("INCAN_NATIVE_POSITION_MAP", positions.path().0)
-        else:
-            command.env_remove("INCAN_NATIVE_POSITION_MAP")
         trace_launch(self.program)
         trace_failed = flush_trace()
         match self.authority:
@@ -897,7 +915,7 @@ pub class ProgramLaunch:
                 transport_policy(command, Some(selected.policy))
             None => transport_policy(command, None)
         # 2. A waiting launcher ends its hold only after the child has exited.
-        if wait or trace_failed or self.scratch is not None or self.positions is not None:
+        if wait or trace_failed or self.scratch is not None:
             finished = wait_for_command(command, self.logical)
             self.release_pin()
             return Ok(waited_status(finished?, "run", "the program"))
