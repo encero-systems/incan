@@ -1,8 +1,9 @@
-"""Short physical executable locations owned by one installed-verification run."""
+"""Executable and dependency placements owned by installed verification."""
 
 from std.fs import Path
-from request_environment import TEST_EXECUTION_ROOT, environment_value
+from request_environment import TEST_DEPENDENCY_VIEW_PROJECT, TEST_EXECUTION_ROOT, environment_value
 from unit_freshness import fingerprint
+from view_lock import project_view
 
 const EXECUTABLE_PATH_LIMIT: int = 255
 
@@ -15,6 +16,21 @@ pub def verification_execution_root() -> Result[Option[Path], str]:
                 return Ok(Some(Path(value)))
         None => pass
     return Ok(None)
+
+
+pub def verification_dependency_views(project: str) -> Result[bool, str]:
+    """Use read-only inputs only in the exact project the verifier assigned to this command."""
+    if verification_execution_root()? is None:
+        return Ok(false)
+    return Ok(environment_value(TEST_DEPENDENCY_VIEW_PROJECT)? == Some(project))
+
+
+pub def verification_library_view(directory: Path) -> Result[bool, str]:
+    """Recognize a Loaf view inside the assigned project's target, even when its source belongs to a dependency."""
+    if not project_view(directory):
+        return Ok(false)
+    target = directory.parent().parent().parent().parent()
+    return verification_dependency_views(target.parent().0)
 
 
 pub def selected_test_directory(root: Path, inputs: list[str]) -> Result[Path, str]:

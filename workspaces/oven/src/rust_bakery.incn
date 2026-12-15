@@ -17,7 +17,7 @@ from observation import trace
 from rust_build import BuiltUnit
 from unit_freshness import fingerprint
 from unit_publication import record_payload, record_path
-from view_directory import view_rust_test_dependencies
+from view_directory import view_test_dependencies
 from pub::incan_platform.process_lease import ProcessLease
 
 
@@ -135,7 +135,7 @@ pub def seal_rust(
 def place_rust_view(store: Path, fact: Fact, directory: Path, private_test_view: bool) -> Result[None, str]:
     """Use read-only bindings only inside the executing verifier's owned scratch."""
     if private_test_view:
-        _ = view_rust_test_dependencies(store, fact, directory)?
+        _ = view_test_dependencies(store, fact, directory)?
     else:
         _ = view_directory(store, fact, directory)?
     return Ok(None)
