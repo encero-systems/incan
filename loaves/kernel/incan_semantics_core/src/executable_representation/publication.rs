@@ -369,6 +369,20 @@ fn project_body_at(
             audit.identity(&mut owner, true)?;
         }
     }
+    if let Some(member) = &source.canonical
+        && member.namespace == crate::SymbolNamespace::Member
+        && let Some(owner) = module
+            .nominal_declarations
+            .iter()
+            .map(|owner| &owner.canonical)
+            .chain(module.enum_declarations.iter().map(|owner| &owner.canonical))
+            .chain(module.trait_declarations.iter())
+            .find(|owner| encloses(owner, member))
+    {
+        let mut owner = owner.clone();
+        audit.identity(&mut owner, true)?;
+        audit.used_nominal_types.insert(owner.declaration_name.clone(), owner);
+    }
     let canonical = body.canonical.as_mut().ok_or(CoverageReason::UnresolvedReference)?;
     audit.identity(canonical, false)?;
     if let Some(profile) = &mut body.checked_input_profile {

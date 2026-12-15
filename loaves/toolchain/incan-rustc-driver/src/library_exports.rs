@@ -12,8 +12,9 @@ use crate::ast_build::ident;
 use crate::error::PlanError;
 use crate::plan::Plan;
 use incan_frontend::library_manifest::{LibraryManifest, TypeRef};
-use incan_semantics_core::body_ir::loaf_item_path;
-use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, encode_incan_symbol_identity};
+use incan_semantics_core::body_ir::loaf_symbol_path;
+use incan_semantics_core::stable_identity::StableDeclarationId;
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, encode_checked_declaration_property};
 
 /// One checked public facade reduced to the native alias the adapter declares at the crate root. It crosses the rustc
 /// handoff, so it serializes.
@@ -65,14 +66,28 @@ pub(crate) fn resolve_facades(
         let path = match &canonical.origin {
             SymbolOrigin::RustCrate(path) => format!("::{}", path.join("::")),
             SymbolOrigin::Package { library, .. } if library == &manifest.name => {
-                let encoded = encode_incan_symbol_identity(&canonical);
-                let Some(export) = plan.exports.iter().find(|export| export.name == encoded) else {
+                let Some(export) = plan
+                    .exports
+                    .iter()
+                    .find(|export| export.declaration.as_ref() == Some(&canonical))
+                else {
                     continue;
                 };
                 export.path.clone()
             }
             _ => {
-                let Some(native) = loaf_item_path(&canonical) else {
+                let signature = manifest
+                    .contract_metadata
+                    .identity_graph
+                    .function_source_signature(&canonical)
+                    .map_err(|()| PlanError::Invalid {
+                        function: name.into(),
+                        reason: "checked public facade has conflicting source signatures".into(),
+                    })?;
+                let Some(stable) = StableDeclarationId::from_canonical(&canonical, signature.cloned(), None) else {
+                    continue;
+                };
+                let Some(native) = loaf_symbol_path(&stable) else {
                     continue;
                 };
                 format!("::{native}")
@@ -214,7 +229,7 @@ pub(crate) fn native_open<'a>(manifest: &'a LibraryManifest, name: &str) -> Opti
         .contract_metadata
         .provider
         .open_native_callables
-        .get(&encode_incan_symbol_identity(&identity))
+        .get(&encode_checked_declaration_property(&identity))
         .map(String::as_str)
 }
 

@@ -802,7 +802,7 @@ impl PendingNamespaceValue {
         let mut package_roots = self
             .package_roots
             .iter()
-            .map(incan_semantics_core::encode_incan_symbol_identity)
+            .map(incan_semantics_core::encode_checked_declaration_identity)
             .collect::<Vec<_>>();
         package_roots.sort_unstable();
         let mut published_record = Vec::new();

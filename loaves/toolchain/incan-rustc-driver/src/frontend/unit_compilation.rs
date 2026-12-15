@@ -390,8 +390,9 @@ impl CheckedUnit<'_> {
                 &self.project_root,
             );
             let native_export = |identity: &CanonicalSymbolId| {
-                let name = incan_semantics_core::encode_incan_symbol_identity(identity);
-                plan.exports.iter().any(|export| export.name == name)
+                plan.exports
+                    .iter()
+                    .any(|export| export.declaration.as_ref() == Some(identity))
             };
             let directory = self.output.parent().ok_or("library output has no directory")?;
             let mut stage = LoafPublicationStage::new(directory).map_err(|error| error.to_string())?;

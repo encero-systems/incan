@@ -11,7 +11,7 @@ use incan_frontend::typechecker::executable_frames::{NamespaceDefaultRows, open_
 use incan_lowering::{PlanFrameSource, RecordedLayouts, namespace_plan_frames};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
 use incan_semantics_core::semantic_digest::{DigestError, enum_layout_witness, model_layout_witness};
-use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, encode_incan_symbol_identity};
+use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, encode_checked_declaration_identity};
 use internal_models::NamespaceReference;
 use internal_models_native::namespace_layout_records::{
     LayoutWitness, NamespaceLayoutRecord, NamespacePlanningProjection, NamespacePreparationRecord, PlanFrameWitness,
@@ -343,7 +343,7 @@ fn checked_layout(
     previous: &mut BTreeMap<&str, &LayoutWitness>,
     compute: impl FnOnce() -> Result<(String, String), DigestError>,
 ) -> Option<LayoutWitness> {
-    let identity = encode_incan_symbol_identity(canonical);
+    let identity = encode_checked_declaration_identity(canonical);
     let input_bytes = postcard::to_allocvec(declaration).ok()?;
     let input = format!("sha256:{}", hex::encode(Sha256::digest(input_bytes)));
     if let Some(old) = previous.remove(identity.as_str())
@@ -382,14 +382,15 @@ pub(super) fn admit_layouts(
         .collect();
     for model in &ir.nominal_declarations {
         if model.native_type_arguments.is_empty()
-            && let Some(witness) = witnesses.remove(encode_incan_symbol_identity(&model.canonical).as_str())
+            && let Some(witness) = witnesses.remove(encode_checked_declaration_identity(&model.canonical).as_str())
         {
             recorded.record_model(model.canonical.clone(), witness.clone());
         }
     }
     for enumeration in &ir.enum_declarations {
         if enumeration.native_type_arguments.is_empty()
-            && let Some(witness) = witnesses.remove(encode_incan_symbol_identity(&enumeration.canonical).as_str())
+            && let Some(witness) =
+                witnesses.remove(encode_checked_declaration_identity(&enumeration.canonical).as_str())
         {
             recorded.record_enum(enumeration.canonical.clone(), witness.clone());
         }

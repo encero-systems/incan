@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{OpenBound, OpenTrait, OpenTraitField, OpenTraitMethod, PlanExport};
 use incan_semantics_core::body_ir::{BodyIrModule, TraitTypeArgument};
-use incan_semantics_core::{CanonicalSymbolId, IncanCallableParam, IncanType, encode_incan_symbol_identity};
+use incan_semantics_core::{CanonicalSymbolId, IncanCallableParam, IncanType, encode_emitted_symbol};
 
 use crate::generic_layouts::{generic_callable_input, generic_field_type};
 use crate::native_type_identity::ConstructorIndex;
-use crate::open_callables::{OpenBinder, OpenDeclaration, OpenSelf, item_name};
+use crate::open_callables::{OpenBinder, OpenDeclaration, OpenSelf, OpenTraitBody, SourceBody, item_names};
 use crate::traits::instantiate_type;
 
 /// A source trait whose checked signature defines the native contract.
@@ -94,13 +94,25 @@ pub fn open_native_trait_path(identity: &CanonicalSymbolId) -> String {
 
 /// Name the physical trait independently of the canonical alias used by Loaf dependencies.
 pub(crate) fn open_trait_name(identity: &CanonicalSymbolId) -> String {
-    format!("__incan_source_trait_{}", encode_incan_symbol_identity(identity))
+    use incan_semantics_core::stable_identity::{StableDeclarationId, StableDeclarationLocation};
+    // Source traits are declared in a package module, never inside a callable.
+    let stable = StableDeclarationId {
+        namespace: identity.namespace,
+        origin: identity.origin.clone(),
+        declaration_name: identity.declaration_name.clone(),
+        kind: identity.kind.clone(),
+        location: StableDeclarationLocation::ModuleLevel,
+        signature: None,
+    };
+    format!("__incan_source_trait_{}", encode_emitted_symbol(&stable))
 }
 
 /// Build one native trait alongside the checked bodies that implement its slots.
 pub(crate) struct SourceTraitItems {
     pub(crate) traits: Vec<OpenTrait>,
-    pub(crate) required: BTreeMap<CanonicalSymbolId, OpenDeclaration>,
+    /// Original checked trait bindings for publication alongside the emitted native definitions.
+    pub(crate) exports: Vec<PlanExport>,
+    pub(crate) required: BTreeMap<CanonicalSymbolId, OpenTraitBody>,
     pub(crate) slots: BTreeMap<CanonicalSymbolId, Arc<NativeSourceSlot>>,
     pub(crate) fields: BTreeMap<CanonicalSymbolId, Arc<NativeSourceField>>,
 }
@@ -130,10 +142,11 @@ impl SourceTraitItems {
         declarations: &BTreeMap<CanonicalSymbolId, OpenSourceTrait>,
         constructors: &ConstructorIndex,
         module: &BodyIrModule,
-        bodies: &BTreeMap<&CanonicalSymbolId, Option<crate::open_callables::SourceBody<'_>>>,
+        bodies: &BTreeMap<&CanonicalSymbolId, Option<SourceBody<'_>>>,
     ) -> Result<Self, String> {
         let mut result = Self {
             traits: Vec::new(),
+            exports: Vec::new(),
             required: BTreeMap::new(),
             slots: BTreeMap::new(),
             fields: BTreeMap::new(),
@@ -153,14 +166,9 @@ impl SourceTraitItems {
                 let mut output = slot.output.clone();
                 scope.qualify(&mut output);
                 // A checked value placeholder contributes a slot without an executable default.
-                let has_body = slot.default
-                    && bodies.get(&slot.canonical).is_some_and(|body| {
-                        body.is_some_and(|(body, _, _)| {
-                            body.return_type == IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Unit)
-                                || !body.block.stmts.is_empty()
-                        })
-                    });
-                let method = layout(slot, &inputs, &output, &parameters, constructors, module, has_body)
+                let default = default_names(identity, slot, bodies)?;
+                let helper = default.as_ref().map(|(_, helper)| helper.clone());
+                let method = layout(slot, &inputs, &output, &parameters, constructors, module, helper)
                     .map_err(|error| format!("source trait {}.{}: {error}", identity.declaration_name, slot.name))?;
                 result.slots.insert(
                     slot.canonical.clone(),
@@ -172,7 +180,7 @@ impl SourceTraitItems {
                         output,
                     }),
                 );
-                if has_body {
+                if let Some(names) = default {
                     let mut binders = vec![OpenBinder {
                         name: "__IncanSelf".into(),
                         bounds: vec![OpenSourceBound {
@@ -186,10 +194,13 @@ impl SourceTraitItems {
                     }));
                     result.required.insert(
                         slot.canonical.clone(),
-                        OpenDeclaration {
-                            parameters: binders,
-                            method: None,
-                            source_self: OpenSelf::TraitDefault,
+                        OpenTraitBody {
+                            declaration: OpenDeclaration {
+                                parameters: binders,
+                                method: None,
+                                source_self: OpenSelf::TraitDefault,
+                            },
+                            names,
                         },
                     );
                 }
@@ -215,6 +226,11 @@ impl SourceTraitItems {
                     }),
                 );
             }
+            result.exports.push(PlanExport {
+                name: name.trim_start_matches("__incan_source_trait_").to_owned(),
+                path,
+                declaration: Some(identity.clone()),
+            });
             result.traits.push(OpenTrait {
                 name,
                 parameters: declaration.parameters.clone(),
@@ -230,14 +246,28 @@ impl SourceTraitItems {
         }
         Ok(result)
     }
+}
 
-    /// Supply published Rust names for the exact canonical trait declarations.
-    pub(crate) fn exports(&self) -> impl Iterator<Item = PlanExport> + '_ {
-        self.traits.iter().map(|definition| PlanExport {
-            name: definition.name.trim_start_matches("__incan_source_trait_").to_owned(),
-            path: format!("crate::{}", definition.name),
-        })
+/// Name a default against its declaring trait. A Self receiver alone has no concrete nominal owner.
+fn default_names(
+    owner: &CanonicalSymbolId,
+    slot: &OpenSourceSlot,
+    bodies: &BTreeMap<&CanonicalSymbolId, Option<SourceBody<'_>>>,
+) -> Result<Option<(String, String)>, String> {
+    let Some((body, _, _)) = bodies.get(&slot.canonical).copied().flatten().filter(|_| slot.default) else {
+        return Ok(None);
+    };
+    if body.block.stmts.is_empty()
+        && body.return_type != IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Unit)
+    {
+        return Ok(None);
     }
+    item_names(body, Some(owner)).map(Some).ok_or_else(|| {
+        format!(
+            "source trait {}.{} has no stable checked default identity",
+            owner.declaration_name, slot.name
+        )
+    })
 }
 
 /// Source-local API type spellings resolve in the owning trait's checked module.
@@ -315,7 +345,7 @@ fn layout(
     parameters: &[String],
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
-    has_body: bool,
+    default_body: Option<String>,
 ) -> Result<OpenTraitMethod, String> {
     let receiver = &IncanType::TypeVar("Self".into());
     let inputs = inputs
@@ -333,7 +363,7 @@ fn layout(
         receiver: slot.receiver,
         inputs,
         output,
-        default_body: has_body.then(|| item_name(&slot.canonical)),
+        default_body,
     })
 }
 

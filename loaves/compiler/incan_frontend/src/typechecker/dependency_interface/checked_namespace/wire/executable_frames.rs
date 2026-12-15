@@ -6,7 +6,7 @@ use incan_semantics_core::executable_representation::{
     EXECUTABLE_REPRESENTATION_VERSION, EncodedOwnerRepresentation, MAX_OWNER_COORDINATES, executable_owner_scopes,
     executable_scope_directory,
 };
-use incan_semantics_core::{CompilerNodeId, encode_incan_symbol_identity};
+use incan_semantics_core::{CompilerNodeId, encode_checked_declaration_identity};
 use internal_models::{NamespaceAtom, PreparedWireReader};
 use internal_models_native::namespace_rows::{decode_prepared_checked_projection, encode_prepared_checked_projection};
 use sha2::{Digest, Sha256};
@@ -190,7 +190,7 @@ fn validate_coordinates(physical_inputs: Option<[u8; 32]>, coordinates: &[(u32, 
 fn lowering_identity(body: &Body) -> String {
     body.canonical
         .as_ref()
-        .map(encode_incan_symbol_identity)
+        .map(encode_checked_declaration_identity)
         .unwrap_or_default()
 }
 

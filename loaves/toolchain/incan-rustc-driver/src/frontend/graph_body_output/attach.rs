@@ -184,7 +184,7 @@ fn attach_namespace(
             && let Some(stable) = namespace.member_owners.get(canonical)
         {
             namespace.member_witnesses.push(vec![
-                incan_semantics_core::encode_incan_symbol_identity(canonical),
+                incan_semantics_core::encode_checked_declaration_identity(canonical),
                 stable.clone(),
                 witness.clone(),
             ]);
