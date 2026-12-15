@@ -1,4 +1,4 @@
-//! Translate checked source coordinates across the documentation ranges omitted from native code.
+//! Translate checked source coordinates across documentation and trivia omitted from native code.
 
 use std::ops::Range;
 
@@ -44,7 +44,7 @@ impl SourceCoordinate {
     }
 }
 
-/// One checked documentation range and its fixed one-column stand-in.
+/// One source elision and the anchors on either side of it in both views.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Elision {
     bytes: Range<usize>,
@@ -62,28 +62,30 @@ pub struct NativePositionMap {
 }
 
 impl NativePositionMap {
-    /// Build the map from the checker's ordered UTF-8 byte ranges and the very same source it checked.
-    pub fn from_documentation(source: &str, documentation: Vec<Range<usize>>) -> Result<Self, String> {
-        let mut elisions = Vec::with_capacity(documentation.len());
+    /// Build from checked documentation, ordinary lexer trivia, and the exact source both stages saw.
+    pub fn from_checked_source(
+        source: &str,
+        documentation: impl IntoIterator<Item = Range<usize>>,
+        trivia: impl IntoIterator<Item = Range<usize>>,
+    ) -> Result<Self, String> {
+        let ranges = projection_ranges(documentation, trivia);
+        let mut elisions = Vec::with_capacity(ranges.len());
         let mut previous = 0;
         let mut authored = SourceCoordinate::START;
         let mut native = SourceCoordinate::START;
-        for bytes in documentation {
+        for (bytes, retain_space) in ranges {
             let code = source
                 .get(previous..bytes.start)
-                .ok_or("unordered documentation ranges")?;
-            let document = source
+                .ok_or("unordered source elision ranges")?;
+            let elided = source
                 .get(bytes.clone())
-                .ok_or("documentation is outside the checked source")?;
-            if !document.starts_with(['"', '\'']) {
-                return Err("documentation range does not start at a string literal".into());
-            }
+                .ok_or("elision is outside the checked source")?;
             // Scan retained code once. If it has a newline both coordinates return to the same scalar column.
             let authored_start = authored.after(code);
             let native_start = authored_start.at(authored, native);
-            let authored_end = authored_start.after(document);
+            let authored_end = authored_start.after(elided);
             let native_end = SourceCoordinate {
-                column: native_start.column + 1,
+                column: native_start.column + i64::from(retain_space),
                 ..native_start
             };
             previous = bytes.end;
@@ -100,12 +102,16 @@ impl NativePositionMap {
         Ok(Self { elisions })
     }
 
-    /// Replace checked documentation by one ASCII space, preserving all other byte sequences.
+    /// Project the captured source, allocating only the retained bytes and documentation placeholders.
     pub fn project_text(&self, source: String) -> Result<String, String> {
         if self.elisions.is_empty() {
             return Ok(source);
         }
-        let removed = self.elisions.iter().map(|range| range.bytes.len() - 1).sum::<usize>();
+        let removed = self
+            .elisions
+            .iter()
+            .map(|range| range.bytes.len() - usize::from(range.native_start != range.native_end))
+            .sum::<usize>();
         let mut native = String::with_capacity(source.len().checked_sub(removed).ok_or("native source extent")?);
         self.write_projected(&source, |fragment| native.push_str(fragment))?;
         Ok(native)
@@ -118,19 +124,18 @@ impl NativePositionMap {
             let code = source
                 .get(previous..range.bytes.start)
                 .ok_or("unmatched native source capture")?;
-            let documentation = source.get(range.bytes.clone()).ok_or("unmatched documentation range")?;
-            if !documentation.starts_with(['"', '\'']) {
-                return Err("documentation range differs from checked source".into());
-            }
+            source.get(range.bytes.clone()).ok_or("unmatched source elision")?;
             write(code);
-            write(" ");
+            if range.native_start != range.native_end {
+                write(" ");
+            }
             previous = range.bytes.end;
         }
         write(source.get(previous..).ok_or("truncated native source capture")?);
         Ok(())
     }
 
-    /// Project an authored position to the native source, using the last preceding documentation replacement.
+    /// Project an authored position to the native source, using the last preceding source elision.
     pub fn native(&self, point: SourceCoordinate) -> SourceCoordinate {
         let index = self.elisions.partition_point(|range| range.authored_start <= point);
         if index == 0 {
@@ -171,9 +176,56 @@ impl NativePositionMap {
     }
 }
 
+/// Merge overlapping lexer and parser ranges. A checked docstring gets a single space to preserve its token
+/// boundary. Lexer trivia needs no replacement, so a comment-only or blank line consumes no native line.
+fn projection_ranges(
+    documentation: impl IntoIterator<Item = Range<usize>>,
+    trivia: impl IntoIterator<Item = Range<usize>>,
+) -> Vec<(Range<usize>, bool)> {
+    let mut ranges: Vec<_> = documentation
+        .into_iter()
+        .map(|range| (range, true))
+        .chain(trivia.into_iter().map(|range| (range, false)))
+        .filter(|(range, _)| !range.is_empty())
+        .collect();
+    ranges.sort_unstable_by_key(|(range, _)| range.start);
+    let mut merged: Vec<(Range<usize>, bool)> = Vec::with_capacity(ranges.len());
+    for (range, retain_space) in ranges {
+        if let Some((previous, previous_space)) = merged.last_mut()
+            && range.start < previous.end
+        {
+            previous.end = previous.end.max(range.end);
+            *previous_space |= retain_space;
+        } else {
+            merged.push((range, retain_space));
+        }
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::{NativePositionMap, SourceCoordinate};
+
+    /// Consecutive deleted lines share one native anchor and restore to the retained token after both.
+    #[test]
+    fn native_positions_round_trip_after_trivia_edits() -> Result<(), String> {
+        let source = "    first() # inline\n    # full line\n\n    second()\n";
+        let inline = source.find(" # inline").ok_or("inline comment")?;
+        let comment = source.find("    # full").ok_or("comment line")?;
+        let blank = source.find("\n\n").ok_or("blank line")? + 1;
+        let map = NativePositionMap::from_checked_source(
+            source,
+            [],
+            [inline..comment - 1, comment..blank, blank..blank + 1],
+        )?;
+        assert_eq!(map.project_text(source.into())?, "    first()\n    second()\n");
+        let authored = SourceCoordinate { line: 4, column: 5 };
+        let native = SourceCoordinate { line: 2, column: 5 };
+        assert_eq!(map.native(authored), native);
+        assert_eq!(map.authored(native), authored);
+        Ok(())
+    }
 
     /// Docstrings with matching code retain native bytes and code positions across newlines and Unicode scalars.
     #[test]
@@ -184,7 +236,7 @@ mod tests {
             );
             let start = code.find(documentation).ok_or("missing documentation")?;
             let range = start..start + documentation.len();
-            Ok::<_, String>((NativePositionMap::from_documentation(&code, vec![range])?, code))
+            Ok::<_, String>((NativePositionMap::from_checked_source(&code, [range], [])?, code))
         };
         let (original, one_line) = map("\"\"\"Résumé\"\"\"")?;
         let (edited, three_lines) = map("\"\"\"Résumé\n\n    文𐀀\"\"\"")?;

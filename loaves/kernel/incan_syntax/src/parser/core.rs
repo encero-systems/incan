@@ -310,7 +310,12 @@ impl<'a> Parser<'a> {
     /// ## Errors
     /// Returns a list of [`CompileError`]s if parsing fails. The parser attempts to recover and continue after an error
     /// to report multiple issues in one pass.
-    pub fn parse(mut self) -> Result<Program, Vec<CompileError>> {
+    pub fn parse(self) -> Result<Program, Vec<CompileError>> {
+        self.parse_filtering_trivia(None)
+    }
+
+    /// Keep native trivia only where the ordinary lexer owned the source.
+    fn parse_filtering_trivia(mut self, trivia: Option<&mut Vec<Span>>) -> Result<Program, Vec<CompileError>> {
         let mut declarations = Vec::new();
         let mut seen_test_module = false;
 
@@ -380,6 +385,16 @@ impl<'a> Parser<'a> {
         self.retain_unclaimed_lex_errors();
 
         if self.errors.is_empty() {
+            if let Some(trivia) = trivia
+                && !self.claimed_embedded_fragment_spans.is_empty()
+            {
+                trivia.retain(|span| {
+                    !self
+                        .claimed_embedded_fragment_spans
+                        .iter()
+                        .any(|fragment| span.start < fragment.end && fragment.start < span.end)
+                });
+            }
             Ok(Program {
                 declarations,
                 source_path: self.module_path.clone(),

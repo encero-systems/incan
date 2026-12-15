@@ -131,3 +131,24 @@ pub fn parse_with_source_and_lex_errors(
     .with_pending_lex_errors(lex_errors)
     .parse()
 }
+
+/// Parse a contextual source capture and discard ordinary trivia inside parser-claimed raw fragments.
+pub fn parse_with_source_and_trivia(
+    tokens: &[Token],
+    module_path: Option<&str>,
+    library_imported_vocab: Option<&ImportedLibraryVocab>,
+    library_imported_dsl_surfaces: Option<&ImportedLibraryDslSurfaces>,
+    source: &str,
+    lex_errors: Vec<CompileError>,
+    trivia: &mut Vec<Span>,
+) -> Result<Program, Vec<CompileError>> {
+    Parser::new_with_source(
+        tokens,
+        module_path.map(str::to_owned),
+        library_imported_vocab,
+        library_imported_dsl_surfaces,
+        source,
+    )
+    .with_pending_lex_errors(lex_errors)
+    .parse_filtering_trivia(Some(trivia))
+}
