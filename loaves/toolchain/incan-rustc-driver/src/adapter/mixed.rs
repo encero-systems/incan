@@ -165,6 +165,7 @@ impl MixedCompiler {
             analysis_only: self.analysis_only,
         };
         *super::FAILURE.lock().map_err(|_| DriverError::State)? = None;
+        let _locations = super::native_caller_locations::Scope::begin();
         crate::native_crates::release_extern_crates();
         let result = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&self.args, &mut callback));
         crate::native_crates::release_extern_crates();
@@ -221,7 +222,13 @@ where
             config.opts.unstable_features = rustc_feature::UnstableFeatures::Allow;
         }
         crate::cross_target::configure(config);
-        config.override_queries = Some(|_, providers| {
+        if !self.analysis_only {
+            super::completed_codegen::install(config, None, false, false);
+        }
+        config.override_queries = Some(|session, providers| {
+            if super::native_caller_locations::supported(session) {
+                providers.hooks.const_caller_location = super::native_caller_locations::caller_location;
+            }
             providers.queries.lower_to_hir = late_hir::lower_to_hir;
             providers.queries.hir_crate_items = crate::rust_facts::hir_crate_items;
             providers.queries.typeck_root = crate::rust_facts::typeck_root;
@@ -234,6 +241,9 @@ where
 
     /// Insert the written declarations into the Rust crate before expansion and resolution run.
     fn after_crate_root_parsing(&mut self, compiler: &Compiler, krate: &mut ast::Crate) -> rustc_driver::Compilation {
+        if !self.analysis_only && super::native_caller_locations::supported(&compiler.sess) {
+            super::native_caller_locations::declare(&compiler.sess, krate);
+        }
         let debug = self
             .declarations
             .debug_sources

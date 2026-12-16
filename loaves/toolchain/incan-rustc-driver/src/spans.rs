@@ -229,6 +229,22 @@ struct AuthoredCapture {
     registered: Option<StableSourceFileId>,
 }
 
+/// Select the logical source path rustc supplied from an Incan library span. The source loader remaps Loaf
+/// files into this namespace. Joined Crates also carry rustc's delimiters for custom file names.
+pub(crate) fn caller_artifact_path(file: rustc_span::Symbol) -> Option<rustc_span::Symbol> {
+    let written = file.as_str();
+    let path = written
+        .strip_prefix('<')
+        .and_then(|path| path.strip_suffix('>'))
+        .unwrap_or(written);
+    let qualified = path.strip_prefix("source/loaves/")?;
+    let (loaf, source) = qualified.split_once('/')?;
+    if loaf.is_empty() || !source.ends_with(".incn") || source.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return None;
+    }
+    Some(rustc_span::Symbol::intern(path))
+}
+
 /// Translate a rustc span at the diagnostic boundary without changing the span in the compiled unit.
 pub(crate) fn authored_span(map: &SourceMap, span: Span) -> Span {
     let project = || {

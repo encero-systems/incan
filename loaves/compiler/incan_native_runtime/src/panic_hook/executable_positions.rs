@@ -9,10 +9,14 @@ const MAX_POSITION_BYTES: usize = 64 * 1024 * 1024;
 
 /// Open the executable itself. Oven includes the map inside its signed Mach-O string table or at the end of the
 /// native file on other targets. The stable code image and an executable without projected Loaves have no table.
-pub(super) fn read() -> Option<String> {
+pub(super) fn read(caller: usize) -> Option<String> {
     let path = std::env::current_exe().ok()?;
     let mut image = File::open(path).ok()?;
     let file_length = image.metadata().ok()?.len();
+    if super::native_cells::contains(&mut image, file_length, caller) {
+        return None;
+    }
+    image.rewind().ok()?;
     let end = if cfg!(target_os = "macos") {
         macho_string_table_end(&mut image, file_length)?
     } else {

@@ -32,7 +32,9 @@ mod late_closure;
 mod late_hir;
 mod library_inlining;
 mod library_verification;
+mod location_object;
 mod mixed;
+mod native_caller_locations;
 mod native_object_products;
 mod query_inputs;
 mod query_report;
@@ -361,6 +363,7 @@ fn write_validation_report(plan: &Plan, kind: UnitKind) -> Result<(), DriverErro
 /// Run the ordinary compiler and collect its typed failure while the caller holds the compilation lease.
 fn run_plan_compiler(args: &[String], callbacks: &mut Callbacks) -> Result<(), DriverError> {
     let capture = crate::native_timing::Capture::begin();
+    let _locations = native_caller_locations::Scope::begin();
     crate::native_crates::release_extern_crates();
     let result = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(args, callbacks));
     crate::native_crates::release_extern_crates();
