@@ -6,6 +6,7 @@ from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import NamedTemporaryFile
 from apple_sdk import selected_sdk
+from compiler_facts import SIGNATURE_CELLS
 from compiler_runtime import compiler_executables
 from core_process import CompilerGrant, CompilerOutput, capture_compiler, set_environment
 from macro_policy import MacroMode
@@ -169,8 +170,11 @@ pub def write_macro_receipt(
 pub def selected_reads(
     project: Path, arguments: list[str], externs: list[str], environment: Dict[str, str], toolchain: Toolchain,
 ) -> Result[list[str], str]:
-    """Collect exact source and native input paths plus the selected compiler's host runtime."""
+    """Collect exact source and native inputs, including the selected compiler's shared signature extents."""
     mut reads = [toolchain.sysroot] + externs + macro_source_reach(project, arguments)?
+    cells = Path(toolchain.driver).parent().parent().joinpath("loaves").joinpath(SIGNATURE_CELLS)
+    if cells.is_file():
+        reads.append(cells.0)
     sdk = selected_sdk(toolchain.sysroot)?
     if sdk != "":
         reads.append(sdk)

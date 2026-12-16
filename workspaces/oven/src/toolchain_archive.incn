@@ -22,7 +22,7 @@ from home_paths import qualify_generation
 from pub::incan_platform.toolchain_location import active_generation
 from json_fields import array_value, required_items, required_text, string_value
 from toolchain_types import GRAPH_EXECUTABLE_FIELD
-from compiler_facts import rust_fact_files, rust_fact_members
+from compiler_facts import SIGNATURE_CELLS, rust_fact_files, rust_fact_members
 from toolchain import (
     NativeCrate,
     TOOLCHAIN_SCHEMA,
@@ -260,12 +260,22 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     return contents.write_archive(output, refreshed)
 
 
+model StagedRecordMember:
+    """The original producer observation of a record archive or its facts receipt before packing can share cells."""
+
+    relative: str
+    source: Path
+    observed: FileMetadata
+    digest: str
+
+
 pub class ToolchainStage:
     """The staged closure and the published payloads its native and standard paths can share."""
 
     pub path: Path
     payloads: ArchivePayloads = ArchivePayloads()
     registry_graphs: list[str] = []
+    record_members: list[StagedRecordMember] = []
 
     pub def write_archive(mut self, output: Path, refreshed: Dict[str, RefreshedGraph] = {}) -> Result[None, str]:
         """Publish the complete stage after selecting shareable bytes from its final graph publications."""
@@ -276,6 +286,13 @@ pub class ToolchainStage:
                 None =>
                     observed = observed_metadata(path)?
                     self.payloads.retain(path, observed, relative, file_digest(path)?)?
+        for member in self.record_members:
+            path = self.path.joinpath(member.relative)
+            if path.is_symlink():
+                self.payloads.retain(member.source, member.observed, member.relative, member.digest)?
+            else:
+                verified = required_text(read_json(record_path(path))?, "payload")?
+                self.payloads.retain(path, observed_metadata(path)?, member.relative, verified)?
         return archive(self.path, output, self.payloads)
 
     pub def registry(mut self, toolchain: Toolchain) -> Result[set[str], str]:
@@ -381,7 +398,11 @@ pub class ToolchainStage:
         """
         if not source.is_dir():
             return Err(f"no standard Loaves at {source.0}")
-        for package in sorted([entry.name() for entry in io_result(source.iterdir())?]):
+        cells = source.joinpath(SIGNATURE_CELLS)
+        if cells.is_file():
+            link_file(cells, self.path.joinpath("loaves").joinpath(SIGNATURE_CELLS))?
+        packages = [entry.name() for entry in io_result(source.iterdir())? if entry.name() != SIGNATURE_CELLS]
+        for package in sorted(packages):
             profiles = io_result(source.joinpath(package).iterdir())?
             for profile in profiles:
                 if ".previous." in profile.name():
@@ -407,7 +428,12 @@ pub class ToolchainStage:
                         self.payloads.retain(artifact, observed, relative, digest)?
                     else:
                         link_file(artifact, destination)?
-                        self.payloads.retain(artifact, observed, relative, proof.payload)?
+                        if name.endswith(".incnrecords") or name.endswith(".incnfacts"):
+                            self.record_members.append(StagedRecordMember(
+                                relative=relative, source=artifact, observed=observed, digest=proof.payload,
+                            ))
+                        else:
+                            self.payloads.retain(artifact, observed, relative, proof.payload)?
         return Ok(None)
 
     def native_document(
@@ -645,6 +671,9 @@ pub def shipped_manifests(stage: Path, view: Path) -> Result[None, str]:
     from what the stage ships. Standard Rust crate facts stay under the toolchain's separate admitted selection,
     which already authenticates each record set's files.
     """
+    cells = stage.joinpath("loaves").joinpath(SIGNATURE_CELLS)
+    if cells.is_file():
+        link_file(cells, view.joinpath("loaves").joinpath(SIGNATURE_CELLS))?
     mut pending = [stage]
     mut index = 0
     rust_facts = stage.joinpath(PACKED_RUST_FACTS)
