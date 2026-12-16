@@ -195,6 +195,30 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         decode_nominal_frames(&encoded)?.as_slice(),
         std::slice::from_ref(&frame)
     );
+    let associated = super::NativeCallFacts {
+        target: CanonicalSymbolId {
+            kind: SemanticSourceTargetKind::Method,
+            origin: incan_semantics_core::SymbolOrigin::Module(vec!["helpers".into()]),
+            declaration_name: incan_lang::lang::conventions::NEW_METHOD.into(),
+            ..frame.canonical.clone()
+        },
+        arguments: Vec::new(),
+        receiver: None,
+        trait_arguments: None,
+        future_site: None,
+        result: Some(0),
+        operands: Vec::new(),
+        defaults: Vec::new(),
+        native_constructor: false,
+        start: 22,
+    };
+    let original = std::mem::replace(&mut frame.demands.native_calls, vec![associated]);
+    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert_eq!(
+        decode_nominal_frames(&encoded)?.as_slice(),
+        std::slice::from_ref(&frame)
+    );
+    frame.demands.native_calls = original;
     frame.demands.native_calls[1].receiver = Some(0);
     frame.demands.native_calls[1].target.kind = SemanticSourceTargetKind::Method;
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;

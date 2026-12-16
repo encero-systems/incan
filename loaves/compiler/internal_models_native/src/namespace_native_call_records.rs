@@ -257,21 +257,21 @@ impl NativeCallFacts {
             && !self.operands.is_empty()
     }
 
-    /// Whether a checked named call supplies operands to an associated declaration with no value receiver.
-    pub fn uses_associated_operands(&self) -> bool {
+    /// Whether a checked named call supplies operands or a result from a source associated declaration.
+    pub fn uses_associated_call(&self) -> bool {
         self.target.kind == SemanticSourceTargetKind::Method
             && matches!(
                 self.target.origin,
                 SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
             )
             && self.receiver.is_none()
-            && !self.operands.is_empty()
+            && (!self.operands.is_empty() || self.result.is_some())
             && self.defaults.is_empty()
     }
 
     /// Whether an associated call's arguments include binders from its applied owner or method.
     pub fn uses_associated_application(&self) -> bool {
-        self.uses_associated_operands() && !self.arguments.is_empty()
+        self.uses_associated_call() && !self.arguments.is_empty()
     }
 
     /// Whether a checked call supplies arguments through a function-valued local or parameter.

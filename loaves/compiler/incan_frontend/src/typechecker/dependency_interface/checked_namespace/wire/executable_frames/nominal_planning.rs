@@ -97,7 +97,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             .demands
             .native_calls
             .iter()
-            .any(|call| call.uses_variant_operands() || call.uses_associated_operands())
+            .any(|call| call.uses_variant_operands() || call.uses_associated_call())
             || frame.demands.collection_calls.iter().any(|call| {
                 matches!(
                     call.kind,
