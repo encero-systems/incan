@@ -123,6 +123,31 @@ const NATIVE_OPERANDS: &str = concat!(
     "    assert label(OperandState.Ready) == \"Ready\"\n",
     "    return 0\n",
 );
+const DIRECT_OPERATIONS: &str = concat!(
+    "from std.traits.convert import TryFrom\n\n",
+    "type ItemId = newtype int\n\n",
+    "def parse[T with TryFrom[str]](text: str) -> Option[T]:\n",
+    "    match T.try_from(text):\n",
+    "        Ok(value) => return Some(value)\n",
+    "        Err(_) => return None\n\n",
+    "model CloneState:\n    record: tuple[Option[int], int]\n\n",
+    "def snapshot(value: CloneState) -> tuple[Option[int], int]:\n    return value.record\n\n",
+    "def bad_input() -> bool:\n",
+    "    match b\"\\xff\".decode():\n",
+    "        Ok(_) => return false\n",
+    "        Err(error) => return len(f\"{error:?}\") > 0\n\n",
+    "def parsed_id() -> int:\n",
+    "    match parse[ItemId](\"17\"):\n",
+    "        Some(value) => return value.0\n",
+    "        None => return 0\n\n",
+    "def main() -> int:\n",
+    "    assert parsed_id() == 17\n",
+    "    record = snapshot(CloneState(record=(Some(7), 7)))\n",
+    "    assert record.0.is_some()\n",
+    "    assert record.1 == 7\n",
+    "    assert bad_input()\n",
+    "    return 0\n",
+);
 
 /// Find the stable linker beside this fixture's verified driver generation. The test binary itself cannot serve
 /// linker requests, so its native session explicitly selects the installed linker on Darwin.
@@ -266,42 +291,69 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
     verify_checked_program(super::role_tests::STATIC_OPERATIONS, "static-operations")?;
     verify_typed_sequences()?;
     verify_generator_operations()?;
-    verify_checked_program(NATIVE_OPERANDS, "native-operands")
+    verify_checked_program(NATIVE_OPERANDS, "native-operands")?;
+    verify_declared_calls(
+        DIRECT_OPERATIONS,
+        "direct-operations",
+        &[
+            ("snapshot", &["core::clone::Clone::clone"]),
+            ("__incan_string_try_from_", &["incan_native_runtime::parse_newtype_int"]),
+            ("bad_input", &["incan_native_runtime::invalid_utf8_error"]),
+        ],
+    )
 }
 
 /// Demand checked generator owners and their helper, then execute both sides of their lazy protocol.
 fn verify_generator_operations() -> Result<(), Box<dyn std::error::Error>> {
+    verify_declared_calls(
+        GENERATOR_OPERATIONS,
+        "generator-operations",
+        &[
+            (
+                "typed_count",
+                &[
+                    "incan_native_runtime::take_generator",
+                    "incan_native_runtime::count_generator",
+                ],
+            ),
+            ("text_any", &["incan_native_runtime::any_text_callable_generator"]),
+            ("set_flat_map", &["incan_native_runtime::flat_map_int_set_generator"]),
+            ("map_models", &["incan_native_runtime::item_callable_step_generator"]),
+            ("__incan_map_step_", &["incan_native_runtime::once_generator"]),
+            ("gen_zip", &["incan_native_runtime::zip_generators"]),
+            ("list_zip", &["incan_native_runtime::zip_lists_generator"]),
+        ],
+    )
+}
+
+/// Demand each checked body once and verify the external identities used by the executable.
+fn verify_declared_calls(
+    source: &str,
+    revision: &str,
+    selected: &[(&str, &[&str])],
+) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
-    issue_fixture(directory.path(), GENERATOR_OPERATIONS)?;
+    issue_fixture(directory.path(), source)?;
     let (tables, headers, checked) = prepare_frames(directory.path(), "program", &[])?;
-    for (name, operations) in [
-        ("typed_count", &["take_generator", "count_generator"][..]),
-        ("text_any", &["any_text_callable_generator"][..]),
-        ("set_flat_map", &["flat_map_int_set_generator"][..]),
-        ("map_models", &["item_callable_step_generator"][..]),
-        ("__incan_map_step_", &["once_generator"][..]),
-        ("gen_zip", &["zip_generators"][..]),
-        ("list_zip", &["zip_lists_generator"][..]),
-    ] {
+    for &(name, operations) in selected {
         let position = headers
             .iter()
             .position(|header| header.name.ends_with(name) || header.name.starts_with(name))
-            .ok_or_else(|| format!("no checked generator body for {name}"))?;
+            .ok_or_else(|| format!("no checked fixture body for {name}"))?;
         let body = checked.claim_from(position, &tables)?;
-        for operation in operations {
-            let external = format!("incan_native_runtime::{operation}");
+        for &external in operations {
             assert!(
                 body.blocks.iter().any(|block| {
                     matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
                     if matches!(&callee.kind, CalleeKind::External(path) | CalleeKind::Instantiated(path, ..)
-                        if path == &external))
+                        if path == external))
                 }),
                 "{name} did not select {external}"
             );
             println!("checked-native-body\t{name}\t{external}");
         }
     }
-    verify_checked_program(GENERATOR_OPERATIONS, "generator-operations")
+    verify_checked_program(source, revision)
 }
 
 /// Demand the computed frozen list initializer and execute the same checked sequence cases.
