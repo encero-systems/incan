@@ -317,16 +317,21 @@ pub fn library_declaration_hash(
     canonical: bool,
 ) -> Result<(&'static [u8], Vec<u8>), String> {
     let mut fields = declaration_fields(kind, name, encoded)?;
-    if canonical && kind == LibraryDeclarationKind::TraitImplementation {
-        for field in &mut fields {
-            if field.identity == SIGNATURE
-                && let Value::Binary(bytes) = &mut field.value
-                && bytes.starts_with(b"CRMB\x01")
-            {
-                let signature = crate::library_trait_implementation::read_metadata(std::mem::take(bytes))?;
-                *bytes = crate::library_fact_values::encode_embedded(&signature)?;
-            }
-        }
+    if canonical
+        && matches!(
+            kind,
+            LibraryDeclarationKind::Function | LibraryDeclarationKind::TraitImplementation
+        )
+        && let Some(field) = fields.iter_mut().find(|field| field.identity == SIGNATURE)
+        && let Value::Binary(bytes) = &mut field.value
+        && bytes.starts_with(b"CRMB\x01")
+    {
+        let typed = std::mem::take(bytes);
+        let signature = match kind {
+            LibraryDeclarationKind::Function => crate::library_native_function::read_metadata(typed)?,
+            _ => crate::library_trait_implementation::read_metadata(typed)?,
+        };
+        *bytes = crate::library_fact_values::encode_embedded(&signature)?;
     }
     let projection = if canonical {
         Projection::Canonical

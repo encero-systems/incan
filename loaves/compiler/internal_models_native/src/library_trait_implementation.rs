@@ -55,20 +55,7 @@ static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
 
 /// Store one checked implementation independent of its declaration key or consumers.
 pub fn encode(template: &RustImplTemplate) -> Result<Vec<u8>, String> {
-    let bounds = Value::List(
-        template
-            .bounds
-            .iter()
-            .map(|bound| {
-                Value::Tuple(vec![
-                    text(&bound.self_type),
-                    text(&bound.path),
-                    texts(&bound.type_arguments),
-                    associated(&bound.associated_type_bindings),
-                ])
-            })
-            .collect(),
-    );
+    let bounds = encode_bounds(&template.bounds);
     encode_graph_row(
         ROOT,
         &DESCRIPTION,
@@ -163,8 +150,25 @@ fn predicate(predicate: &RustNativePredicate) -> Value {
     ])
 }
 
+/// Keep ordered Rust trait predicates and associated equalities in their shared signature field model.
+pub(crate) fn encode_bounds(bounds: &[RustTraitBound]) -> Value {
+    Value::List(
+        bounds
+            .iter()
+            .map(|bound| {
+                Value::Tuple(vec![
+                    text(&bound.self_type),
+                    text(&bound.path),
+                    texts(&bound.type_arguments),
+                    associated(&bound.associated_type_bindings),
+                ])
+            })
+            .collect(),
+    )
+}
+
 /// Restore the checked arguments and associated equalities of one implementation bound.
-fn read_bound(value: Value) -> Result<RustTraitBound, String> {
+pub(crate) fn read_bound(value: Value) -> Result<RustTraitBound, String> {
     let [Value::Text(self_type), Value::Text(path), arguments, bindings] = tuple(value)? else {
         return Err("invalid Rust implementation bound".into());
     };
@@ -263,12 +267,12 @@ fn read_associated(value: Value) -> Result<Vec<RustAssociatedTypeBinding>, Strin
 }
 
 /// Preserve explicit omission apart from a present empty value.
-fn option(value: Option<Value>) -> Value {
+pub(crate) fn option(value: Option<Value>) -> Value {
     value.map_or(Value::NoneValue, |value| Value::Some(vec![value]))
 }
 
 /// Read one checked optional value with its own presence.
-fn open_option(value: Value) -> Result<Option<Value>, String> {
+pub(crate) fn open_option(value: Value) -> Result<Option<Value>, String> {
     match value {
         Value::NoneValue => Ok(None),
         Value::Some(values) => match <[Value; 1]>::try_from(values) {
@@ -295,7 +299,7 @@ fn text(value: &str) -> Value {
 }
 
 /// Project the complete ordered spelling list without field names.
-fn texts(values: &[String]) -> Value {
+pub(crate) fn texts(values: &[String]) -> Value {
     Value::List(values.iter().map(|value| text(value)).collect())
 }
 
@@ -308,7 +312,7 @@ fn string(value: Value) -> Result<String, String> {
 }
 
 /// Move one ordered spelling list out of the selected record.
-fn strings(value: Value) -> Result<Vec<String>, String> {
+pub(crate) fn strings(value: Value) -> Result<Vec<String>, String> {
     match value {
         Value::List(values) => values.into_iter().map(string).collect(),
         _ => Err("invalid Rust implementation text list".into()),
