@@ -1,0 +1,91 @@
+"""Exercise source-module imports through project symlinks with the installed compiler."""
+
+from rust::std::process import Command, Output
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.testing import fixture as test_fixture
+from pub::incan_platform.error_text import io_result
+from files import make_directory, write
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+
+
+const ENTRY: str = """from toolchain_location import generation_name
+def main() -> None:
+    println(generation_name(".generation-ready"))
+"""
+const PROVIDER: str = """pub def generation_name(name: str) -> bool:
+    return name.startswith(".generation-")
+"""
+
+
+pub def test_a_named_import_through_a_file_symlink_checks_and_runs() -> Result[None, str]:
+    """The project's file link supplies the same declaration to check and native run in both profiles."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = make_project(root, "linked_source_file")?
+    target = root.joinpath("toolchain_location.incn")
+    write(target, PROVIDER)?
+    io_result(project.joinpath("toolchain_location.incn").symlink_to(target))?
+    return check_and_run(project, root.joinpath("bakery"))
+
+
+pub def test_a_named_import_through_a_directory_symlink_checks_and_runs() -> Result[None, str]:
+    """A linked directory uses its module entry and reports errors at the project's spelling."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = make_project(root, "linked_source_directory")?
+    provider = root.joinpath("external_provider")
+    make_directory(provider)?
+    target = provider.joinpath("mod.incn")
+    write(target, PROVIDER)?
+    io_result(project.joinpath("toolchain_location").symlink_to(provider))?
+    store = root.joinpath("bakery")
+    check_and_run(project, store)?
+    write(target, "pub def generation_name(name: str) -> bool:\n    return 17\n")?
+    refused = invoke(project, store, "check", "debug")?
+    assert not refused.status.success(), "check accepted the changed return type"
+    diagnostic = str(from_utf8(refused.stderr).map_err((error) => str(error))?)
+    assert "toolchain_location/mod.incn:2" in diagnostic, diagnostic
+    assert "external_provider/mod.incn" not in diagnostic, diagnostic
+    return Ok(None)
+
+
+def make_project(root: Path, name: str) -> Result[Path, str]:
+    """Write the same named-import program in a separate Loaf for each kind of symlink."""
+    project = root.joinpath("project")
+    make_directory(project)?
+    manifest = f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n[project.scripts]\nmain = \"main.incn\"\n"
+    write(project.joinpath("loaf.toml"), manifest)?
+    write(project.joinpath("main.incn"), ENTRY)?
+    return Ok(project)
+
+
+def check_and_run(project: Path, store: Path) -> Result[None, str]:
+    """Check and execute the project through the ordinary CLI in both native profiles."""
+    for profile in ["debug", "release"]:
+        for verb in ["check", "run"]:
+            output = invoke(project, store, verb, profile)?
+            if not output.status.success():
+                diagnostic = str(from_utf8(output.stderr).map_err((error) => str(error))?)
+                return Err(f"{verb} ({profile}): {diagnostic}")
+            if verb == "run":
+                assert output.stdout == b"true\n", f"wrong output in {profile}"
+    return Ok(None)
+
+
+def invoke(project: Path, store: Path, verb: str, profile: str) -> Result[Output, str]:
+    """Run one installed CLI operation with a fixture-owned Bakery."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut command = Command.new(binary)
+    command.current_dir(project.0).args([verb, "main.incn", "--profile", profile])
+    command.env("INCAN_BAKERY", store.0)
+    return command.output().map_err((error) => str(error))
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

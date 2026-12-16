@@ -227,11 +227,8 @@ fn is_unselected_package_entrypoint(source_root: &Path, source_file: &Path, sele
 /// Key one source file by identity rather than by the spelling used to reach it.
 ///
 /// Module collection dedupes visited files, records dependency edges, and correlates the topological sort by a
-/// string key. That key has to name the file, not the path a caller happened to spell: the resolver canonicalizes
-/// every local import it locates, so a module reached through an import always arrives under its canonical path,
-/// while a seed arrives under whatever the caller wrote. When the two disagree, as they do for an entry spelled
-/// through a symlink whose import cycle reaches back into it, the entry would be collected twice under one module
-/// identity (#1557).
+/// string key. The resolver already supplies the physical key for each resolved import. Explicit seeds need the
+/// same observation so a cycle that returns to the target of a symlinked entry still reaches the entry once (#1557).
 ///
 /// A path that cannot be canonicalized keeps its spelling, which is the only identity it has; the file is read next
 /// and reports the real failure. A module's [`ParsedModule::file_path`] keeps the spelling it was reached by, so
@@ -299,12 +296,15 @@ fn collect_modules_detailed_from_seeds(
             open_sources,
             reads,
         )?;
-        for (dep_path_str, dep_name, dep_segments) in collected.seeds {
-            let dep_key = observe_source_identity(&dep_path_str, &mut observed_identities);
-            if !id_by_key.contains_key(&dep_key) {
-                to_process.push((dep_path_str, dep_name, dep_segments));
+        for (resolved, dep_segments) in collected.seeds {
+            let dep_path = resolved.file_path.to_string_lossy().into_owned();
+            let dep_key = observed_identities
+                .entry(dep_path.clone())
+                .or_insert_with(|| resolved.physical_path.to_string_lossy().into_owned());
+            if !id_by_key.contains_key(dep_key) {
+                to_process.push((dep_path, dep_segments.join("_"), dep_segments));
             }
-            dependencies.insert(dep_key);
+            dependencies.insert(dep_key.clone());
         }
         reads.surfaces.push(collected.surface);
         modules.push(collected.module);
@@ -317,7 +317,7 @@ fn collect_modules_detailed_from_seeds(
 /// resolve to (in import order) and its surface.
 struct CollectedFile {
     module: ParsedModule,
-    seeds: Vec<(String, String, Vec<String>)>,
+    seeds: Vec<(SourceModuleRef, Vec<String>)>,
     surface: SourceFileSurface,
 }
 
@@ -439,15 +439,13 @@ fn collect_file(
             }
             SourceModuleImportResolution::Stdlib { .. } | SourceModuleImportResolution::External => continue,
         };
-        let dep_path_str = module_ref.file_path.to_string_lossy().to_string();
         let dep_segments = if module_ref.in_source_root {
             canonicalize_source_module_segments(&module_ref.path_segments)
         } else {
             alternate_module_segments(session, &module_ref.file_path, &module_ref.path_segments)
         };
-        let dep_name = dep_segments.join("_");
         surface.modules.push(module_ref.file_path.clone());
-        seeds.push((dep_path_str, dep_name, dep_segments));
+        seeds.push((module_ref, dep_segments));
     }
     drop(import_reads);
     // Every import of a module no file defines is refused here, each once, before checking binds its names.
@@ -525,7 +523,7 @@ fn respell_project_library_imports(ast: &mut Program, base_dir: &Path, session: 
         ) else {
             continue;
         };
-        let file = canonical(&module_ref.file_path);
+        let file = module_ref.physical_path;
         if !file.starts_with(&root)
             || excluded.contains(&file)
             || is_unselected_package_entrypoint(&root, &file, &entry)
@@ -1200,12 +1198,8 @@ mod source_surface_tests {
 
         let (reads, modules) = collect_source_graph_reads(entry.clone(), &session);
         let modules = modules.map_err(|failure| failure.render_human())?;
-        let helper = helper.canonicalize()?;
         assert_eq!(reads.read, [entry.clone(), helper.clone()]);
-        assert_eq!(
-            recorded(&reads.surfaces, "helper.incn")?.modules,
-            [main.canonicalize()?]
-        );
+        assert_eq!(recorded(&reads.surfaces, "helper.incn")?.modules, [main]);
         assert_eq!(modules.len(), 2);
         assert_eq!(modules[0].file_path, helper);
         assert_eq!(modules[1].file_path, entry);
