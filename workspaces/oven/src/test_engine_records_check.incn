@@ -16,7 +16,7 @@ pub def test_records_engine_check_uses_the_build_route_without_codegen() -> Resu
     """
     Records checks produce no native binary and resolve standard imports against the caller's selected sources. A
     successful check keeps the source projections it prepared, so an unchanged check projects and reads no module and
-    an edit projects only the edited module, once (#4572).
+    an edit projects only the edited module, once (#4572), from the one read its capture made (#4575).
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -83,8 +83,9 @@ def exercise_records_check(binary: str, source: Path, store: Path, project: Path
     assert edited.projections.get("main.incn", 0) == 2 and edited.projections.get("helper.incn", 0) == 1, (
         f"the edit check projected {edited.projections}"
     )
-    # Capture reads the edited module itself; how often is capture's own contract, not this one.
-    assert edited.reads.get("main.incn", 0) > cold.reads.get("main.incn", 0), f"the edit check read {edited.reads}"
+    # The capture's one read of the edited module serves the check's source ledger and projection too (#4575).
+    edited_reads = edited.reads.get("main.incn", 0)
+    assert edited_reads == cold.reads.get("main.incn", 0) + 1, f"the edit check read {edited.reads}"
     assert edited.reads.get("helper.incn", 0) == cold.reads.get("helper.incn", 0), f"the edit check read {edited.reads}"
     accepted_check(binary, source, store, project, trace)?
     settled = observed_module_sources(trace)?

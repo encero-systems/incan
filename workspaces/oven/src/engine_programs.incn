@@ -164,10 +164,12 @@ pub def check_program(
     unit_options: str = "",
     record_writer: str = "",
     scheduled_origin: str = "",
+    source_readings: Option[Rc[Dict[str, SourceReading]]] = None,
 ) -> Result[CheckOutcome, str]:
     """
     Describe and check one captured build reach without requesting code generation or a native selection. The check
     restores each unchanged checked body from the request view's records, from pages the view keeps between requests.
+    As a build does, its source ledger and projections use the bytes its capture read instead of reading them again.
     """
     epoch = request_epoch(store, revision, captured, "check")?
     if len(epoch.roots) != 1:
@@ -175,7 +177,8 @@ pub def check_program(
     home = program_home(selected_home)?
     mut toolchain = home.toolchain.clone()
     toolchain.console = console
-    asked = requested_unit(Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard)?
+    mut asked = requested_unit(Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard)?
+    asked.source_readings = source_readings
     verify_scheduled_origin(asked, scheduled_origin)?
     mut ready = prepared_for(view, asked, toolchain)?
     if ready.trust_stop != "":
