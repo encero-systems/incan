@@ -1,15 +1,21 @@
-"""Stable JSON and Crumb metadata encodings for record source progress."""
+"""Stable JSON and typed Crumb encodings for record source progress."""
 
 from loaf.json import JsonError, JsonErrorKind, JsonValue
 from std.primitives.crumb import Budget, CrumbError
+from std.primitives.crumb.descriptions import Description, DescriptionMode
 from std.primitives.crumb.metadata_read import read_metadata
-from std.primitives.crumb.metadata_values import encode, get, text as metadata_text
-from std.primitives.crumb.typed_cells import as_crumb
-from std.primitives.crumb.values import Metadata, MetadataEntry
-from std.primitives.views import MappedFile
+from std.primitives.crumb.metadata_values import get, text as metadata_text
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.typed_cells import TypedCellSource, TypedCellWriter, as_crumb
+from std.primitives.crumb.typed_rows import TypedRowReader, TypedRowWriter
+from std.primitives.crumb.typed_value import describe
+from std.primitives.crumb.values import Metadata
+from std.primitives.reflection import ShapeInfo
+from std.primitives.views import MappedFile, MappedView
 
 
 const POSITION_PROFILE: str = "incan.data.resume/1"
+const LEGACY_POSITION_MAP: int = 6
 
 
 @derive(Eq)
@@ -57,41 +63,64 @@ pub model ResumePosition:
         return Ok(value)
 
     pub def to_crumb(self, mut budget: Budget) -> Result[bytes, CrumbError]:
-        """Write the source-bound coordinates as one complete Crumb metadata tree."""
+        """Write one typed position bound to the four checked coordinate fields."""
         if not self.valid():
             return Err(CrumbError.invalid_input("resume position"))
-        return encode(Metadata.Map([
-            MetadataEntry(key="profile", value=Metadata.Text(POSITION_PROFILE)),
-            MetadataEntry(key="source", value=Metadata.Text(self.source)),
-            MetadataEntry(key="revision", value=Metadata.Integer(self.revision.saturating_resize[i128]())),
-            MetadataEntry(key="base", value=Metadata.Integer(self.base.saturating_resize[i128]())),
-            MetadataEntry(key="event", value=Metadata.Integer(self.event.saturating_resize[i128]())),
-        ]), budget)
+        registry = KindRegistry.create([], budget)?
+        mut writer = TypedRowWriter.create([position_description(budget)?], registry, false, budget)?
+        mut row = writer.root(ShapeInfo.of[ResumePosition]())?
+        self.__walk__[CrumbError, TypedCellWriter](row)?
+        writer.append(row)?
+        return writer.finish()
 
     @staticmethod
     pub def from_crumb(data: bytes, mut budget: Budget) -> Result[Self, CrumbError]:
-        """Read an exact canonical Crumb position within the caller's allowance."""
+        """Read one canonical typed position or its earlier exact metadata representation."""
+        legacy = len(data) > 0 and int(data[0]) == LEGACY_POSITION_MAP
         owner = MappedFile.owned(data).map_err((_) => CrumbError.invalid_input("resume position backing"))?
         view = match owner.view(0, owner.len()):
             Some(found) => found
             None => return Err(CrumbError.invalid_input("resume position range"))
-        document = read_metadata(view, 0, budget).map_err(as_crumb)?
-        match document:
-            Metadata.Map(fields) =>
-                if len(fields) != 5:
-                    return Err(CrumbError.invalid_input("resume position fields"))
-            _ => return Err(CrumbError.invalid_input("resume position map"))
-        if metadata_text(get(document, "profile", budget)?)? != POSITION_PROFILE:
-            return Err(CrumbError.invalid_input("resume position profile"))
-        value = ResumePosition(
-            source=metadata_text(get(document, "source", budget)?)?,
-            revision=read_integer(document, "revision", budget)?,
-            base=read_integer(document, "base", budget)?,
-            event=read_integer(document, "event", budget)?,
-        )
+        value = match legacy:
+            true => read_legacy_position(view, budget)?
+            false => read_typed_position(view, budget)?
         if not value.valid():
             return Err(CrumbError.invalid_input("resume position coordinates"))
         return Ok(value)
+
+
+def position_description(mut budget: Budget) -> Result[Description, CrumbError]:
+    """Keep the checked field description in the codec and store its reference in each position."""
+    shape = describe[ResumePosition](budget)?
+    return Ok(Description(metadata=shape.metadata, mode=DescriptionMode.Reference))
+
+
+def read_typed_position(view: MappedView, mut budget: Budget) -> Result[ResumePosition, CrumbError]:
+    """Reconstruct exactly one row under the retained position description."""
+    registry = KindRegistry.create([], budget)?
+    reader = TypedRowReader.create(view, [position_description(budget)?], registry, false, budget)?
+    if reader.len() != 1:
+        return Err(CrumbError.invalid_input("one resume position is required"))
+    mut row = reader.source(0, ShapeInfo.of[ResumePosition]())?
+    return ResumePosition.__reconstruct__[CrumbError, TypedCellSource](row)
+
+
+def read_legacy_position(view: MappedView, mut budget: Budget) -> Result[ResumePosition, CrumbError]:
+    """Reconstruct an exact earlier metadata map after selecting its disjoint wire tag."""
+    document = read_metadata(view, 0, budget).map_err(as_crumb)?
+    match document:
+        Metadata.Map(fields) =>
+            if len(fields) != 5:
+                return Err(CrumbError.invalid_input("resume position fields"))
+        _ => return Err(CrumbError.invalid_input("resume position map"))
+    if metadata_text(get(document, "profile", budget)?)? != POSITION_PROFILE:
+        return Err(CrumbError.invalid_input("resume position profile"))
+    return Ok(ResumePosition(
+        source=metadata_text(get(document, "source", budget)?)?,
+        revision=read_integer(document, "revision", budget)?,
+        base=read_integer(document, "base", budget)?,
+        event=read_integer(document, "event", budget)?,
+    ))
 
 
 def read_integer(document: Metadata, name: str, mut budget: Budget) -> Result[int, CrumbError]:
