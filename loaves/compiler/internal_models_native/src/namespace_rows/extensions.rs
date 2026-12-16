@@ -10,6 +10,8 @@ use crate::namespace_schema::{CALLABLE_RESULT_DEPENDENCY, METHOD_READ_DECORATORS
 const FUNCTION_ALTERNATIVE: &[u8] = b"\xc8\x03\x71\x03\x02\xd5";
 const ARGUMENT_ZERO: &[u8] = b"\xcc\x1d\x0d\xe5\xa7\x73";
 const PROJECTED_CALLABLE: &[u8] = b"\xc1\x58\x49\xab\x11\xdd";
+const PROJECTED_FUNCTION: &[u8] = b"\x99\x5c\x29\x0c\xb5\x9e";
+const EMITTED_NAME: &[u8] = b"\xd4\x1a\x29\xea\x21\x71";
 const DECORATED_CALLABLE: &[u8] = b"\x80\xb1\x8c\x02\x9f\xb2";
 const API_METHODS: &[u8] = b"\x3f\x38\x67\x31\x3a\x9d";
 const CALLABLE_HEADER_FUNCTION: &[u8] = b"\x78\xf9\xac\x01\x8e\x55";
@@ -69,6 +71,17 @@ fn complete_field(field: &mut ValueField, shape: &NamespaceShape) -> Result<(), 
             (DECORATED_CALLABLE, Value::Some(items)) => {
                 for item in items {
                     supply_empty(item, CALLABLE_RESULT_DEPENDENCY)?;
+                }
+            }
+            (PROJECTED_FUNCTION, Value::Some(items)) => {
+                // Install aliases carry FunctionExport. Checked API aliases carry a source projection without an
+                // emitted name.
+                for item in items {
+                    if let Value::Record(members) = item
+                        && members.iter().any(|member| member.identity == EMITTED_NAME)
+                    {
+                        supply_empty(item, CALLABLE_RESULT_DEPENDENCY)?;
+                    }
                 }
             }
             _ => {}

@@ -50,7 +50,9 @@ const RUNTIME_IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0a";
 const TYPE_SCOPE_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0b";
 const SCOPE_IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0c";
 const VOCABULARY_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0d";
-const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0e";
+const VOCABULARY_IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0e";
+const INSTALL_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0f";
+const INSTALL_IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x10";
 const NAMED_RECORDS_DOMAIN: &[u8] = b"incan.library.named-records/2\0";
 const CRUMB_REFERENCE_ROW: &[u8] = b"CRMB\x01\x01\x00";
 const MAX_PREFIX: usize = 96;
@@ -68,6 +70,8 @@ enum DirectoryProfile {
     SharedScopeImplementations,
     TypedVocabulary,
     SharedVocabularyImplementations,
+    TypedInstall,
+    SharedInstallImplementations,
 }
 
 impl DirectoryProfile {
@@ -86,6 +90,8 @@ impl DirectoryProfile {
                 | Self::SharedScopeImplementations
                 | Self::TypedVocabulary
                 | Self::SharedVocabularyImplementations
+                | Self::TypedInstall
+                | Self::SharedInstallImplementations
         )
     }
 
@@ -96,7 +102,12 @@ impl DirectoryProfile {
 
     /// The successor shares the typed grammar's description closure with its keyed record.
     fn typed_vocabulary(self) -> bool {
-        matches!(self, Self::TypedVocabulary | Self::SharedVocabularyImplementations)
+        matches!(self, Self::TypedVocabulary | Self::SharedVocabularyImplementations) || self.typed_install()
+    }
+
+    /// Keep the exact predecessor install schema for directories published before typed install records.
+    fn typed_install(self) -> bool {
+        matches!(self, Self::TypedInstall | Self::SharedInstallImplementations)
     }
 
     /// Only archives that actually share signatures carry their physical directory table.
@@ -107,6 +118,7 @@ impl DirectoryProfile {
                 | Self::SharedRuntimeImplementations
                 | Self::SharedScopeImplementations
                 | Self::SharedVocabularyImplementations
+                | Self::SharedInstallImplementations
         )
     }
 }
@@ -140,6 +152,13 @@ static VOCABULARY_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = LazyLock::
     roster_digest(
         b"incan.library.surface-schema-roster/4\0",
         DirectoryProfile::TypedVocabulary,
+    )
+});
+
+static INSTALL_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = LazyLock::new(|| {
+    roster_digest(
+        b"incan.library.surface-schema-roster/5\0",
+        DirectoryProfile::TypedInstall,
     )
 });
 
@@ -209,24 +228,30 @@ fn hash_named_record(hash: &mut Sha256, key: &str, digest: &[u8; 32]) {
 
 /// Encode the publisher's exact record bytes followed by a keyed Crumb directory and its length.
 pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String> {
-    let mut records = records
-        .into_iter()
-        .map(|record| (record.key(), record.family, record.value))
-        .collect::<Vec<_>>();
-    records.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    let signatures = shared_signatures(&records)?;
-    let profile = if signatures.is_empty() {
-        DirectoryProfile::TypedVocabulary
-    } else {
-        DirectoryProfile::SharedVocabularyImplementations
+    let mut typed_install = false;
+    let mut ordered = Vec::with_capacity(records.len());
+    for record in records {
+        if record.family == RecordFamily::InstallRecord {
+            let (schema, _) = crate::library_install_record::schema()?;
+            typed_install |= record.value.starts_with(schema);
+        }
+        ordered.push((record.key(), record.family, record.value));
+    }
+    ordered.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let signatures = shared_signatures(&ordered)?;
+    let profile = match (typed_install, signatures.is_empty()) {
+        (true, true) => DirectoryProfile::TypedInstall,
+        (true, false) => DirectoryProfile::SharedInstallImplementations,
+        (false, true) => DirectoryProfile::TypedVocabulary,
+        (false, false) => DirectoryProfile::SharedVocabularyImplementations,
     };
     let mut kinds = Vec::new();
-    let mut ranges: Vec<FactRange> = Vec::with_capacity(records.len());
+    let mut ranges: Vec<FactRange> = Vec::with_capacity(ordered.len());
     let mut output = Vec::new();
     let mut identities = DeclarationIdentities::default();
     let mut previous = None;
     let mut schema = SharedSchema::default();
-    for (key, family, bytes) in &records {
+    for (key, family, bytes) in &ordered {
         if previous == Some(key) {
             return Err(format!("repeated compiler record `{key}`"));
         }
@@ -306,7 +331,9 @@ fn encode_directory(
     profile: DirectoryProfile,
 ) -> Result<Vec<u8>, String> {
     let mut index = match profile {
-        DirectoryProfile::SharedVocabularyImplementations => DIRECTORY_VERSION,
+        DirectoryProfile::SharedInstallImplementations => INSTALL_IMPLEMENTATION_DIRECTORY_VERSION,
+        DirectoryProfile::TypedInstall => INSTALL_DIRECTORY_VERSION,
+        DirectoryProfile::SharedVocabularyImplementations => VOCABULARY_IMPLEMENTATION_DIRECTORY_VERSION,
         _ => VOCABULARY_DIRECTORY_VERSION,
     }
     .to_vec();
@@ -401,7 +428,7 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
 
 /// Supply the current surface-schema binding used for row admission and content receipts.
 pub fn surface_schema(family: RecordFamily) -> Result<Option<(&'static [u8], &'static [u8])>, String> {
-    surface_schema_for(family, DirectoryProfile::TypedVocabulary)
+    surface_schema_for(family, DirectoryProfile::TypedInstall)
 }
 
 /// Fence the added runtime family descriptions behind the successor directory profiles.
@@ -417,6 +444,9 @@ fn surface_schema_for(
     }
     if profile.typed_vocabulary() && family == RecordFamily::Vocabulary {
         return crate::library_vocabulary_facts::vocabulary_schema().map(Some);
+    }
+    if profile.typed_install() && family == RecordFamily::InstallRecord {
+        return crate::library_install_record::schema().map(Some);
     }
     if profile.typed_scope() {
         match family {
@@ -453,7 +483,9 @@ impl SharedSchema {
             return Ok(None);
         }
         if profile.typed_surface() {
-            let roster = if profile.typed_vocabulary() {
+            let roster = if profile.typed_install() {
+                &INSTALL_SCHEMA_ROSTER
+            } else if profile.typed_vocabulary() {
                 &VOCABULARY_SCHEMA_ROSTER
             } else if profile.typed_scope() {
                 &SCOPE_SCHEMA_ROSTER
@@ -778,7 +810,11 @@ impl PublishedEntry {
 
 /// Restore the logical key order and contiguous ranges without touching any record payloads.
 fn decode_directory(bytes: &[u8], end: u64) -> Result<Directory, String> {
-    let (profile, data) = if let Some(data) = bytes.strip_prefix(DIRECTORY_VERSION) {
+    let (profile, data) = if let Some(data) = bytes.strip_prefix(INSTALL_IMPLEMENTATION_DIRECTORY_VERSION) {
+        (DirectoryProfile::SharedInstallImplementations, data)
+    } else if let Some(data) = bytes.strip_prefix(INSTALL_DIRECTORY_VERSION) {
+        (DirectoryProfile::TypedInstall, data)
+    } else if let Some(data) = bytes.strip_prefix(VOCABULARY_IMPLEMENTATION_DIRECTORY_VERSION) {
         (DirectoryProfile::SharedVocabularyImplementations, data)
     } else if let Some(data) = bytes.strip_prefix(VOCABULARY_DIRECTORY_VERSION) {
         (DirectoryProfile::TypedVocabulary, data)

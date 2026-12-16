@@ -42,7 +42,7 @@ use sha2::{Digest, Sha256};
 
 use super::executable_surface::{own_public_identities, runtime_bindings};
 use super::fact_set::named_records_digest;
-use super::install_record::{LOAF_FACTS_SCHEMA, LoafInstallRecord};
+use super::install_record::{LOAF_FACTS_SCHEMA, LoafInstallRecord, project_typed_install_value, write_install_value};
 use super::type_scope::module_type_scopes;
 use super::{LibraryManifest, LibraryManifestError};
 
@@ -244,17 +244,6 @@ impl LibraryManifest {
         install: &LoafInstallRecord,
         indexed_rust_reexports: bool,
     ) -> Result<PreparedInstallRecord, LibraryManifestError> {
-        #[derive(Serialize)]
-        struct InstallValue<'a> {
-            #[serde(flatten)]
-            install: &'a LoafInstallRecord,
-            path_lookup_digest: String,
-            #[serde(skip_serializing_if = "std::ops::Not::not")]
-            indexed_rust_reexports: bool,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            rust_reexport_manifest_format: Option<u32>,
-        }
-
         let named = PreparedNamedRecords {
             api: api_records(self, &self.contract_metadata)?,
             executable: self.executable_records()?,
@@ -265,14 +254,18 @@ impl LibraryManifest {
             .api
             .as_ref()
             .is_some_and(|api| !api.public_namespaces.is_empty());
-        let value = InstallValue {
+        let value = write_install_value(
             install,
-            path_lookup_digest,
+            &path_lookup_digest,
             indexed_rust_reexports,
-            rust_reexport_manifest_format: (indexed_rust_reexports && indexed_namespaces)
-                .then_some(self.publication_format()),
+            (indexed_rust_reexports && indexed_namespaces).then_some(self.publication_format()),
+        )?;
+        let record = CompilerRecord {
+            family: RecordFamily::InstallRecord,
+            index: 0,
+            name: self.name.clone(),
+            value,
         };
-        let record = record(RecordFamily::InstallRecord, 0, &self.name, &value)?;
         self.contract_metadata.install_record_digest = Some(sha256_hex(&record.value));
         Ok(PreparedInstallRecord { record, named })
     }
@@ -1122,7 +1115,15 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
 /// identified by the content of the native library compiled from the same checked bodies, which a consumer's unit
 /// identity folds beside these facts.
 fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Cow<'_, [u8]>, LibraryManifestError> {
-    let mut decoded = read_value(value).map_err(LibraryManifestError::Parse)?;
+    let projection = if family == RecordFamily::InstallRecord {
+        project_typed_install_value(value).map_err(LibraryManifestError::Parse)?
+    } else {
+        None
+    };
+    let mut decoded = match projection {
+        Some(typed) => typed,
+        None => read_value(value).map_err(LibraryManifestError::Parse)?,
+    };
     // Keep semantic digests in their predecessor format while publishing typed name fields.
     let mut changed = !value.starts_with(b"CRMB\x01");
     changed |= super::signature_positions::strip(&mut decoded);

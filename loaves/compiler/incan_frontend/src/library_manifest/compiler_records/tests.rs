@@ -128,6 +128,34 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     assert_eq!(published["record_set_payload"], sha256_hex(&prepared.records));
     let mut baked = PublishedFactSet::open(&path)?;
     assert_eq!(baked.keys().len(), converted.records.len());
+    let (_, named_digest) = baked.named_lookup()?;
+    let mut legacy = serde_json::to_value(&checked)?;
+    legacy["path_lookup_digest"] = named_digest.into();
+    let before = crate::library_manifest::fact_value::encode(&legacy)?;
+    assert_eq!(
+        super::canonical_value(RecordFamily::InstallRecord, &before)?,
+        super::canonical_value(RecordFamily::InstallRecord, &value)?,
+    );
+    assert!(value.len() < before.len());
+    println!("Loaf install record logical bytes {} -> {}", before.len(), value.len());
+    let legacy_records = converted.records.iter().cloned().map(|mut record| {
+        if record.family == RecordFamily::InstallRecord {
+            record.value = before.clone();
+        }
+        record
+    });
+    let legacy_path = root.path().join("legacy.incnlib");
+    let (legacy_archive, _) = crate::library_manifest::fact_set::encode(legacy_records.collect())?;
+    fs::write(legacy_path.with_extension(FACT_SET_EXTENSION), legacy_archive)?;
+    let from_legacy = PublishedFactSet::open(&legacy_path)?
+        .read(&key)?
+        .ok_or("predecessor archive omitted its install record")?;
+    let unpacked: super::super::install_record::LoafInstallRecord = crate::library_manifest::fact_value::decode_named(
+        RecordFamily::InstallRecord.as_str(),
+        "prices",
+        &from_legacy,
+    )?;
+    assert_eq!(unpacked, checked);
     for record in &converted.records {
         assert_eq!(baked.read(&record.key())?.as_deref(), Some(record.value.as_slice()));
     }
