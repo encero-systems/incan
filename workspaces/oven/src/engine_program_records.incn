@@ -1,15 +1,18 @@
 """Bound native descriptors and selected program handles for ordinary and standalone execution."""
 
 from rust::std::str import from_utf8
-from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb import Budget
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.row_reader import RowSet
 from std.primitives.crumb.values import Value
+from std.primitives.views import MappedView
 from rust::std::rc import Rc
 from bakery_registration import Registration
 from std.primitives.locking import LockGuard
 from pub::incan_platform.store import FrameRead, Snapshot, Transaction, get
-from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.crumb_rows import ModelField, admit_rows_view, model_description, required_value
 from pub::internal_models.records import RecordKey
-from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, graph_read_budget, text
 from bakery_records import Fact
 from compiler_graph_records import InputReaders
 from compiler_refusals import PreparedWarnings
@@ -22,9 +25,11 @@ from files import parse_json
 from pub::incan_platform.error_text import store_result
 
 const DESCRIPTOR_ROW: bytes = b"natun4\x00"
+const POSITION_DESCRIPTOR_ROW: bytes = b"natun5\x00"
 const ROOT_WARNINGS_ROW: bytes = b"natun3\x00"
 const OLD_DESCRIPTOR_ROW: bytes = b"natuni\x00"
 const SELECTION_ROW: bytes = b"natsel\x00"
+const MAX_NATIVE_DESCRIPTOR_BYTES: int = 67108864
 pub const SELECTION_KEY: str = "incan.engine.selected-native-unit/2"
 pub const STANDALONE_PROGRAM_PREFIX: str = "incan.engine.standalone-program\t"
 # Where fields of the decoded native descriptor sit. Crumb orders the fields by identity.
@@ -84,19 +89,33 @@ pub model RestoredProgramSelection:
         )
 
 
-def descriptor_description(prepared: bool) -> Description:
-    """The selected native unit and its root warnings, with a preparation stream when one was delivered."""
-    mut fields = [
+def descriptor_fields() -> list[ModelField]:
+    """Fields shared by the descriptors that name an independent warning unit."""
+    return [
         ModelField(identity=b"binary", name="binary", storage="string"),
         ModelField(identity=b"ident_", name="identity", storage="string"),
         ModelField(identity=b"key___", name="key", storage="string"),
         ModelField(identity=b"paylod", name="payload", storage="string"),
         ModelField(identity=b"warn__", name="warnings", storage="string"),
     ]
+
+
+def descriptor_description(prepared: bool) -> Description:
+    """The selected native unit and its root warnings, with a preparation stream when one was delivered."""
+    mut fields = descriptor_fields()
     if prepared:
         fields.append(ModelField(identity=b"prepar", name="preparation", storage="binary"))
         return model_description(DESCRIPTOR_ROW, "incan.engine.native-unit/4", fields)
     return model_description(ROOT_WARNINGS_ROW, "incan.engine.native-unit/3", fields)
+
+
+def positioned_descriptor_description() -> Description:
+    """The retained native descriptor that also records the selected library position sources."""
+    fields = descriptor_fields() + [
+        ModelField(identity=b"prepar", name="preparation", storage="binary"),
+        ModelField(identity=b"zzpos_", name="position_sources", storage="list<string>"),
+    ]
+    return model_description(POSITION_DESCRIPTOR_ROW, "incan.engine.native-unit/5", fields)
 
 
 def old_descriptor_description() -> Description:
@@ -146,6 +165,42 @@ pub def decode_program(key: str, data: bytes) -> Result[NativeUnit, str]:
     if required_text(value, "schema")? != "incan.engine.native-unit/1":
         return Err("unsupported native unit descriptor")
     return Ok(NativeUnit(identity=required_text(value, "unit")?, payload=required_text(value, "payload")?, binary=required_text(value, "binary")?))
+
+
+pub def retained_program_units(key: str, data: MappedView) -> Result[tuple[str, str], str]:
+    """
+    Authenticate the keyed descriptor of a selected program and read its unit and warning-unit roots. Collection
+    understands every persisted descriptor shape that can name these roots, including positioned selections.
+    """
+    mut crumb = false
+    if let Some(header) = data.slice(0, 4):
+        crumb = header.to_bytes() == b"CRMB"
+    if not crumb:
+        unit = decode_program(key, data.to_bytes())?
+        return Ok((unit.identity, unit.warnings))
+    mut budget = graph_read_budget()?
+    supplied = [
+        descriptor_description(true),
+        descriptor_description(false),
+        old_descriptor_description(),
+        positioned_descriptor_description(),
+    ]
+    rows = admit_rows_view(data, supplied, MAX_NATIVE_DESCRIPTOR_BYTES, budget).map_err((error) => f"{key}: {error}")?
+    dictionary = rows.descriptions(budget).map_err((error) => f"{key}: {error.message()}")?
+    if rows.len() != 1 or len(dictionary) != 1 or dictionary[0].mode != DescriptionMode.Reference:
+        return Err(f"{key}: invalid native retention descriptor shape")
+    if retained_field(rows, b"key___", budget)? != key:
+        return Err(f"{key}: native descriptor was stored under a different key")
+    identity = retained_field(rows, b"ident_", budget)?
+    let legacy_selector: bytes = OLD_DESCRIPTOR_ROW
+    if rows.key(0) == legacy_selector:
+        return Ok((identity, ""))
+    return Ok((identity, retained_field(rows, b"warn__", budget)?))
+
+
+def retained_field(rows: RowSet, field: bytes, mut budget: Budget) -> Result[str, str]:
+    """Read one authenticated root field without materializing its siblings."""
+    return text(rows.read_field(0, field, budget).map_err((error) => error.message())?)
 
 
 def selection_description() -> Description:
