@@ -1040,8 +1040,17 @@ fn namespaced(source: &str) -> Result<LibraryManifest, String> {
 #[test]
 fn each_public_namespace_is_a_record_of_its_own() -> Result<(), String> {
     let manifest = namespaced(PRICED)?;
+    use sha2::{Digest, Sha256};
+
+    let authored = super::AuthoredDeclarationSources::from([(
+        vec!["money".into()],
+        super::AuthoredSource {
+            path: "src/money.incn".into(),
+            digest: Sha256::digest(PRICED.as_bytes()).into(),
+        },
+    )]);
     let set = manifest
-        .compiler_records(FIRST_FILE)
+        .compiler_records_with_named_install(FIRST_FILE, None, None, Vec::new(), None, Some(&authored))
         .map_err(|error| error.to_string())?;
     let contract = manifest.contract_metadata.split_documentation().0;
     let api = contract.api.as_ref().ok_or("missing checked declarations")?;
@@ -1074,8 +1083,10 @@ fn each_public_namespace_is_a_record_of_its_own() -> Result<(), String> {
             .as_ref()
             .ok_or("missing source locations")?
             .len();
+        let positions = row.signature_positions.as_deref().ok_or("missing source locations")?;
+        assert!(internal_models_native::library_signature_positions::decode(positions, "other::declaration").is_err());
         let declaration: crate::api_metadata::ApiDeclaration =
-            crate::library_manifest::signature_positions::decode(row.signature, row.signature_positions)?;
+            crate::library_manifest::signature_positions::decode(row.signature, row.signature_positions, &identity)?;
         let expected = api
             .modules
             .iter()

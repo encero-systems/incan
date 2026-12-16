@@ -51,6 +51,10 @@ pub(crate) use internal_models_native::library_fact_families::REACHABLE_DECLARAT
 use internal_models_native::library_fact_families::address;
 pub(super) use internal_models_native::library_fact_families::record_address;
 pub use internal_models_native::library_fact_families::{COMPILER_RECORD_PROFILE, CompilerRecord, RecordFamily};
+pub use internal_models_native::library_signature_positions::AuthoredSource;
+
+/// The exact authored file selected by each checked module owned by a Loaf.
+pub type AuthoredDeclarationSources = std::collections::BTreeMap<Vec<String>, AuthoredSource>;
 
 /// The executable descriptor's field naming the governed bodies by the digest of their bytes, which carry positions.
 const BODIES_DIGEST_FIELD: &str = "content_digest";
@@ -189,7 +193,7 @@ impl LibraryManifest {
     ) -> Result<(), LibraryManifestError> {
         let marker = self.publication_header()?;
         let digest = sha256_hex(&marker);
-        let records = self.compiler_records_with_named_install(&digest, None, None, declarations, None)?;
+        let records = self.compiler_records_with_named_install(&digest, None, None, declarations, None, None)?;
         let facts = seal_loaf_facts(records, digest)?;
         Self::write_prepared_interface(path, &marker, &facts)
     }
@@ -248,8 +252,18 @@ impl LibraryManifest {
         install: &LoafInstallRecord,
         indexed_rust_reexports: bool,
     ) -> Result<PreparedInstallRecord, LibraryManifestError> {
+        self.prepare_install_record_with_sources(install, indexed_rust_reexports, None)
+    }
+
+    /// Prepare the install witness and named rows from the same checked authored file selection.
+    pub fn prepare_install_record_with_sources(
+        &mut self,
+        install: &LoafInstallRecord,
+        indexed_rust_reexports: bool,
+        authored: Option<&AuthoredDeclarationSources>,
+    ) -> Result<PreparedInstallRecord, LibraryManifestError> {
         let named = PreparedNamedRecords {
-            api: api_records(self, &self.contract_metadata)?,
+            api: api_records(self, &self.contract_metadata, authored)?,
             executable: self.executable_records()?,
         };
         let path_lookup_digest = named_records_digest(named.api.iter().chain(&named.executable));
@@ -309,7 +323,25 @@ impl LibraryManifest {
                 incan_semantics_core::executable_representation::ExecutableDeclarationFacts,
             >,
         >,
+        native: Vec<CompilerRecord>,
+    ) -> Result<PreparedLoafFacts, LibraryManifestError> {
+        self.prepare_loaf_publication_facts_with_sources(encoded, install, surface, reached, native, None)
+    }
+
+    /// Prepare one checked publication with its verified authored module evidence.
+    pub fn prepare_loaf_publication_facts_with_sources(
+        &self,
+        encoded: &[u8],
+        install: Option<PreparedInstallRecord>,
+        surface: Option<&[u8]>,
+        reached: Option<
+            &std::collections::BTreeMap<
+                incan_semantics_core::CanonicalSymbolId,
+                incan_semantics_core::executable_representation::ExecutableDeclarationFacts,
+            >,
+        >,
         mut native: Vec<CompilerRecord>,
+        authored: Option<&AuthoredDeclarationSources>,
     ) -> Result<PreparedLoafFacts, LibraryManifestError> {
         let manifest_digest = sha256_hex(encoded);
         let (record, named) = install
@@ -321,7 +353,8 @@ impl LibraryManifest {
             .map_err(|error| LibraryManifestError::Serialize(error.to_string()))?
             .unwrap_or_default();
         native.extend(transport);
-        let set = self.compiler_records_with_named_install(&manifest_digest, record, named, native, reached)?;
+        let set =
+            self.compiler_records_with_named_install(&manifest_digest, record, named, native, reached, authored)?;
         seal_loaf_facts(set, manifest_digest)
     }
 
@@ -336,7 +369,7 @@ impl LibraryManifest {
         manifest_digest: &str,
         install: Option<CompilerRecord>,
     ) -> Result<CompilerRecordSet, LibraryManifestError> {
-        self.compiler_records_with_named_install(manifest_digest, install, None, Vec::new(), None)
+        self.compiler_records_with_named_install(manifest_digest, install, None, Vec::new(), None, None)
     }
 
     /// Reuse the producer's API and executable rows when this publication already projected them.
@@ -352,9 +385,11 @@ impl LibraryManifest {
                 incan_semantics_core::executable_representation::ExecutableDeclarationFacts,
             >,
         >,
+        authored: Option<&AuthoredDeclarationSources>,
     ) -> Result<CompilerRecordSet, LibraryManifestError> {
         let (contract_facts, documentation) = self.contract_metadata.split_documentation();
-        let facts = super::declaration_facts::DeclarationFacts::new(self, contract_facts.api.as_ref(), reached);
+        let facts =
+            super::declaration_facts::DeclarationFacts::new(self, contract_facts.api.as_ref(), reached, authored);
         let mut records = self.declaration_records(&facts)?;
         append_reachable_records(&mut records, &self.name, &facts)?;
         match (self.contract_metadata.install_record_digest.as_deref(), install) {
@@ -383,7 +418,10 @@ impl LibraryManifest {
         // A consumer reads one declaration's signature, layout or defaults by name, never the whole checked API.
         let (api, executable) = match prepared {
             Some(PreparedNamedRecords { api, executable }) => (api, executable),
-            None => (api_records(self, &contract_facts)?, self.executable_records()?),
+            None => (
+                api_records(self, &contract_facts, authored)?,
+                self.executable_records()?,
+            ),
         };
         records.extend(api);
         records.extend(
@@ -643,8 +681,13 @@ fn wrap_declaration<T: Serialize>(
     signature: &T,
     facts: Option<&super::declaration_facts::DeclarationFacts<'_>>,
 ) -> Result<Vec<u8>, LibraryManifestError> {
-    let (canonical, signature_positions) =
-        super::signature_positions::split(signature).map_err(LibraryManifestError::Serialize)?;
+    let source = facts.and_then(|facts| {
+        facts
+            .root(kind, name)
+            .and_then(|identity| facts.identity_source(identity))
+    });
+    let (canonical, members) =
+        super::signature_positions::split(signature, source).map_err(LibraryManifestError::Serialize)?;
     let mut key = LibraryDeclarationKey {
         kind,
         identity: format!("{library}::{name}|{}", sha256_hex(&canonical)),
@@ -669,6 +712,8 @@ fn wrap_declaration<T: Serialize>(
     } else {
         (Vec::new(), None)
     };
+    let signature_positions = super::signature_positions::encode_positions(members, &key.identity, source)
+        .map_err(LibraryManifestError::Serialize)?;
     encode_library_declaration(
         &key,
         LibraryDeclarationRow {
@@ -694,10 +739,19 @@ fn append_reachable_records(
 ) -> Result<(), LibraryManifestError> {
     for (key, identity, exported) in facts.reached() {
         let (references, body_digest) = facts.selected(identity);
+        let declaration = facts.api_declaration(identity);
+        let source = if let (Some(_), incan_semantics_core::SymbolOrigin::Package { module_path, .. }) =
+            (declaration, &identity.origin)
+        {
+            facts.api_source(module_path)?
+        } else {
+            None
+        };
         records.push(authored_record(
             library,
             key,
-            facts.api_declaration(identity),
+            declaration,
+            source,
             exported,
             references,
             body_digest,
@@ -711,6 +765,7 @@ fn authored_record(
     library: &str,
     key: LibraryDeclarationKey,
     declaration: Option<&crate::api_metadata::ApiDeclaration>,
+    source: Option<&AuthoredSource>,
     exported: bool,
     references: Vec<LibraryDeclarationKey>,
     body_digest: Option<Vec<u8>>,
@@ -719,10 +774,14 @@ fn authored_record(
         .into_iter()
         .find(|family| family.as_str() == key.kind.name())
         .ok_or_else(|| LibraryManifestError::Invalid("unregistered authored declaration kind".into()))?;
-    let (signature, signature_positions) = match declaration {
-        Some(declaration) => super::signature_positions::split(declaration).map_err(LibraryManifestError::Serialize)?,
-        None => (Vec::new(), None),
+    let (signature, members) = match declaration {
+        Some(declaration) => {
+            super::signature_positions::split(declaration, source).map_err(LibraryManifestError::Serialize)?
+        }
+        None => (Vec::new(), Vec::new()),
     };
+    let signature_positions = super::signature_positions::encode_positions(members, &key.identity, source)
+        .map_err(LibraryManifestError::Serialize)?;
     let value = encode_library_declaration(
         &key,
         LibraryDeclarationRow {
@@ -776,11 +835,12 @@ fn enum_variant_records(
 fn api_records(
     manifest: &LibraryManifest,
     contract: &super::LibraryContractMetadata,
+    authored: Option<&AuthoredDeclarationSources>,
 ) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
     let Some(api) = &contract.api else {
         return Ok(Vec::new());
     };
-    let mut records = source_records(manifest, api)?;
+    let mut records = source_records(manifest, api, authored)?;
     records.extend(namespace_records(api, &contract.identity_graph, &manifest.name)?);
     records.extend(type_scope_records(api, &contract.identity_graph, &manifest.name)?);
     Ok(records)
@@ -790,8 +850,9 @@ fn api_records(
 fn source_records(
     manifest: &LibraryManifest,
     api: &crate::api_metadata::CheckedApiMetadataPackage,
+    authored: Option<&AuthoredDeclarationSources>,
 ) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
-    let facts = super::declaration_facts::DeclarationFacts::new(manifest, Some(api), None);
+    let facts = super::declaration_facts::DeclarationFacts::new(manifest, Some(api), None, authored);
     let (sources, additional) = facts.sources();
     let mut records = Vec::with_capacity(sources.len() + additional.len());
     for (index, (name, selection)) in sources.into_iter().enumerate() {
@@ -803,11 +864,12 @@ fn source_records(
                 .map_err(LibraryManifestError::Serialize)?,
         });
     }
-    for (key, declaration) in additional {
+    for (key, module, declaration) in additional {
         records.push(authored_record(
             &manifest.name,
             key,
             Some(declaration),
+            facts.api_source(module)?,
             false,
             Vec::new(),
             None,
