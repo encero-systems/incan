@@ -17,6 +17,7 @@ pub enum MagicMethodId {
     Walk,
     Shape,
     Reconstruct,
+    Signature,
 }
 
 /// Metadata entry for a magic method.
@@ -120,6 +121,14 @@ pub const MAGIC_METHODS: &[MagicMethodInfo] = &[
         "RFC 173",
         Since(0, 6),
     ),
+    info(
+        MagicMethodId::Signature,
+        "__signature__",
+        &[],
+        "Return the checked signature of a callable value.",
+        "RFC 128",
+        Since(0, 6),
+    ),
 ];
 
 /// Resolve a magic method name to its stable id.
@@ -159,6 +168,7 @@ pub fn info_for(id: MagicMethodId) -> MagicMethodInfo {
         MagicMethodId::Walk => MAGIC_METHODS[9],
         MagicMethodId::Shape => MAGIC_METHODS[10],
         MagicMethodId::Reconstruct => MAGIC_METHODS[11],
+        MagicMethodId::Signature => MAGIC_METHODS[12],
     }
 }
 
