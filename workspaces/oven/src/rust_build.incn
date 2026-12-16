@@ -17,6 +17,7 @@ from std.encoding.hex import hexlify
 from bakery_records import FactFile
 from codegen import rust_arguments, unit_metadata
 from driver_command import driver_command
+from core_process import CompilerOutput
 from rust_macro_compiler import capture_rust_compiler, links_executable
 from request_directory import compiler_command
 from request_environment import rust_environment
@@ -35,7 +36,7 @@ from rust_target import (
     compiler_sysroot, compiler_version, decoded, deployment_target, host_triple,
   inherited_deployment_selection, run_text,
 )
-from toolchain import NativeCrate, Toolchain, load_toolchain
+from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler
 from toolchain_types import InstalledRuntime
 from unit_freshness import Key, cache_identities, compiler_fingerprint, fingerprint, sdk_content_identity
 from unit_publication import import_payload
@@ -854,13 +855,18 @@ pub def invoke_rust_source(
     receipt_path: Option[Path] = None,
 ) -> Result[None, str]:
     """Use the ordinary invocation, with rustc's source loader bound when a facet declares a root."""
-    if source_root == "":
+    if source_root == "" and rustc != rust_compiler(toolchain):
         return invoke_rustc(rustc, arguments, environment, unstable, unit, receipt_path=receipt_path)
-    mut scoped = ["--rust-scoped", project, source_root] + arguments
+    mut selected = ["--rustc-jobserver"]
+    if source_root != "":
+        selected = ["--rust-scoped", project, source_root]
+    selected.extend(arguments)
     if "--sysroot" not in arguments:
-        scoped.extend(["--sysroot", toolchain.sysroot])
-    return invoke_rustc(toolchain.driver, scoped, environment, unstable, unit, Some(toolchain), receipt_path)
-
+        selected.extend(["--sysroot", toolchain.sysroot])
+    return invoke_rustc(
+        toolchain.driver, selected, environment, unstable, unit,
+        Some(toolchain), receipt_path, embedded_rustc=source_root == "",
+    )
 
 pub def invoke_rustc(
     rustc: str,
@@ -870,6 +876,7 @@ pub def invoke_rustc(
     unit: str,
     driver: Option[Toolchain] = None,
     receipt_path: Option[Path] = None,
+    embedded_rustc: bool = false,
 ) -> Result[None, str]:
     """
     Run the pinned rustc for one unit; a failure carries rustc's diagnostics.
@@ -879,7 +886,7 @@ pub def invoke_rustc(
     """
     held = read_view_locks(project_view_paths(extern_artifacts(arguments)))?
     mut command = compiler_command(rustc)?
-    mut dual = false
+    mut dual = embedded_rustc and cross_target() != "" and "--target" in arguments
     match driver:
         Some(toolchain) => command = driver_command(toolchain, rust_request=true)?
         None =>
@@ -901,7 +908,7 @@ pub def invoke_rustc(
     mut selected_environment = environment.clone()
     if unstable or dual:
         selected_environment["RUSTC_BOOTSTRAP"] = "1"
-    captured = capture_rust_compiler(
+    captured: Result[CompilerOutput, str] = capture_rust_compiler(
         command, rustc, invocation, selected_environment, unit, driver, receipt_path=receipt_path,
     )
     if sdk_link_diagnostic_pending() and links_executable(invocation):

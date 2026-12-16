@@ -2,7 +2,7 @@
 
 from rust::std::process import Command
 from std.fs import Path
-from core_process import CompilerOutput, capture_compiler
+from core_process import CompilerOutput, capture_native_compiler
 from rust_macro_compiler import capture_rust_compiler
 from rust_macro_files import macro_receipt_name
 from rust_macro_inputs import macro_artifacts
@@ -40,7 +40,7 @@ pub def capture_mixed_compiler(
                 receipt_path=Some(output.parent().joinpath(macro_receipt_name())),
                 unit_driver=true, extra_directories=reads.directories,
             )
-    return capture_compiler(command).map_err((error) => str(error))
+    return capture_native_compiler(command)
 
 
 pub def feature_arguments(unit: UnitDescription) -> list[str]:

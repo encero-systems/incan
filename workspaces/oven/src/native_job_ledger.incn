@@ -1,0 +1,57 @@
+"""The typed list of activation and withheld shares that Oven owns across compiler processes."""
+
+from std.fs import Path
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, integer as signed, number, text
+from files import read_bytes
+from publication import publish_binary
+
+const CHARGE: bytes = b"cpulse\x00"
+const ADMISSION: bytes = b"admiss"
+const BUILD: bytes = b"build_"
+const JOBS: bytes = b"jobs__"
+
+
+pub model JobCharge:
+    """One running compiler owns one implicit token and may hold its build's withheld tokens."""
+
+    pub activation: str
+    pub build: str
+    pub jobs: int
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write one complete charge while the pool lock orders all admissions."""
+        return encode_graph_row(CHARGE, charge_description(), [
+            required_value(ADMISSION, Value.Text(self.activation)),
+            required_value(BUILD, Value.Text(self.build)),
+            required_value(JOBS, signed(self.jobs)),
+        ])
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[JobCharge, str]:
+        """Recover exactly the charge that removed the pool's tokens."""
+        fields = decode_graph_row(data, CHARGE, charge_description(), 3)?
+        return Ok(JobCharge(
+            activation=text(fields[0].value)?, build=text(fields[1].value)?, jobs=number(fields[2].value)?,
+        ))
+
+
+def charge_description() -> Description:
+    """Describe the build, activation and withheld share in field-identity order."""
+    return model_description(CHARGE, "incan.oven.native-job-charge/1", [
+        ModelField(identity=ADMISSION, name="activation", storage="string"),
+        ModelField(identity=BUILD, name="build", storage="string"),
+        ModelField(identity=JOBS, name="selected_jobs", storage="i64"),
+    ])
+
+
+pub def read_charge(path: Path) -> Result[JobCharge, str]:
+    """Read the exact lease selected from the pool's current charge directory."""
+    return JobCharge.decode(read_bytes(path)?)
+
+
+pub def write_charge(path: Path, charge: JobCharge) -> Result[None, str]:
+    """Publish the complete charge before the activation may begin."""
+    return publish_binary(path, charge.encode()?)

@@ -1,5 +1,6 @@
 """Dispatch Oven's public commands and report command syntax before accessing projects or the toolchain."""
 
+from native_job_pool import select_job_build
 from compiler_reopened_peers import supply as supply_reopened_peers
 from rust::std::env import args
 from rust::std::io import Write, stderr
@@ -471,6 +472,7 @@ def scheduled_unit_command(arguments: list[str]) -> None:
         return
     facet = arguments[FACET_OPERAND]
     inputs = Path(arguments[INPUTS_OPERAND])
+    select_job_build(inputs.parent().0)
     output = Path(arguments[OUTPUT_OPERAND])
     outcome = parse_options(arguments[FIRST_OPTION_OPERAND:]).and_then(rust_request).and_then(
         (request) => scheduled_unit(request, facet, inputs, output),

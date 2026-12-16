@@ -1,5 +1,6 @@
 """Bake a Rust caller projection from the checked provider selected by the native facet graph."""
 
+from compile_admission import CompilePermit, CompileSources, authorize_compile
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
@@ -20,7 +21,7 @@ from registry_units import is_dynamic_library
 from rust_activation import DependencyDomain, TargetConfiguration
 from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal_rust
 from rust_build import (
-    BuiltUnit, RustBuild, extern_arguments, invoke_rustc, native_compiler_fingerprint, selected_toolchain,
+    BuiltUnit, RustBuild, extern_arguments, invoke_rust_source, native_compiler_fingerprint, selected_toolchain,
 )
 from rust_caller_graph import caller_driver
 from rust_caller_plan import CallerPlan
@@ -251,7 +252,13 @@ pub def compile_caller(
     arguments.extend(rustc_target_arguments(selected.host))
     arguments.extend(remap_arguments(source.parent().0, [], Path(rustc).parent().parent().0)?)
     environment = {"CARGO_MANIFEST_DIR": source.parent().0}
-    return invoke_rustc(rustc, arguments, environment, false, selected.crate_name)
+    # The source just generated for this invocation is its one authored Rust input.
+    permit: CompilePermit = authorize_compile(selected.crate_name, selected.profile, CompileSources(rust_files=1))?
+    compiled = invoke_rust_source(
+        source.parent().0, "", rustc, arguments, environment, false, selected.crate_name, toolchain,
+    )
+    permit.finish()?
+    return compiled
 
 
 def caller_support(toolchain: Toolchain) -> Result[NativeCrate, str]:

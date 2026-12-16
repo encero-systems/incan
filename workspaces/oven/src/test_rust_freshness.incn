@@ -1,9 +1,8 @@
 """Rust unit reuse contracts: a Rust unit key follows its crate manifest, how it is built and what it links."""
 
-from rust::std::process import Command, Output, Stdio
+from rust::std::process import Child, Command, Output, Stdio
 from rust::std::env::consts import OS
-from rust::std::fs import File, FileTimes, OpenOptions
-from rust::std::io import Write
+from rust::std::fs import File, FileTimes
 from rust::std::mem import drop
 from rust::std::time import Duration, Instant, SystemTime
 from bakery import fact_member, find, lookup
@@ -15,6 +14,8 @@ from std.fs import Path
 from files import read, read_bytes, read_json, remove
 from json_fields import required_text
 from native_driver_facts import retain_binary_pair
+from native_job_pool import NativeJobPool
+from pub::incan_platform.job_tokens import JobFifo
 from intake import ManifestReader
 from invocation_identity import invocation_facts
 from observation import file_digest, load_ledger
@@ -162,23 +163,12 @@ pub def test_native_compilation_keeps_jobserver_inputs_out_of_the_archive() -> R
     """The selected driver binds the FIFO at entry. Its authored environment and products stay identical."""
     scratch = scratch_directory()?
     directory = scratch.path()
-    source = directory.joinpath("lib.rs")
-    dependencies = directory.joinpath("library.d")
-    graph = directory.joinpath("library.incngraph")
-    archive = directory.joinpath("libjobserver_environment.rlib")
+    pool = NativeJobPool(root=directory.joinpath("jobs"), jobs=4)
     mut authored = ""
-    for selected in JOBSERVER_INPUTS:
-        name = str(selected)
+    environment_names = [str(name) for name in JOBSERVER_INPUTS]
+    probes = environment_names + ["MallocSpaceEfficient", "MallocAggressiveMadvise", "MallocLargeCache"]
+    for name in probes:
         authored += f"pub fn {name.lower()}() -> Option<&'static str> {{ option_env!(\"{name}\") }}\n"
-    write(source, authored)?
-    fifo = directory.joinpath("jobs")
-    made = Command.new("mkfifo").arg(fifo.0).output().map_err((error) => str(error))?
-    assert made.status.success(), decoded(made.stderr)
-    mut open = OpenOptions.new()
-    open.read(true).write(true)
-    mut pool = open.open(fifo.0).map_err((error) => str(error))?
-    # The parent holds the implicit process token. The remaining three bytes are shared with rustc.
-    pool.write_all([43u8, 43u8, 43u8]).map_err((error) => str(error))?
     toolchain = load_toolchain()?
     entries = [
         EnvironmentEntry(name=str(name).encode(), value=b"inherited by Oven") for name in JOBSERVER_INPUTS
@@ -194,29 +184,119 @@ pub def test_native_compilation_keeps_jobserver_inputs_out_of_the_archive() -> R
     assert "OVEN_JOBSERVER_TEST_INPUT" in names, "compiler child did not receive the selected environment"
     for name in JOBSERVER_INPUTS:
         assert str(name) not in names, f"compiler child inherited {name}"
-    mut unpooled = selected?
+    first = jobserver_products(toolchain, directory.joinpath("first"), "jobs_first", authored)?
+    second = jobserver_products(toolchain, directory.joinpath("second"), "jobs_second", authored)?
+    expected_first = ordinary_job_products(selected?, first)?
+    expected_second = ordinary_job_products(driver_command(toolchain, rust_request=true)?, second)?
+    dependency = read(first.paths[len(first.paths) - 1])?
+    for name in environment_names:
+        assert f"# env-dep:{name}\n" in dependency and f"# env-dep:{name}=" not in dependency, dependency
+
+    # Charge both builds before either compiler can spend a byte on an LLVM worker.
+    mut first_charge = pool.take("first-build", 4)?
+    mut second_charge = pool.take("second-build", 4)?
+    assert pool_balance(pool)? == (2, 0, 2)
+    mut first_command = driver_command(toolchain, rust_request=true)?
+    mut second_command = driver_command(toolchain, rust_request=true)?
+    first_charge.attach(first_command, reclaim_large_allocations=true)?
+    second_charge.attach(second_command, reclaim_large_allocations=true)?
+    first_command.env("CARGO_MAKEFLAGS", "--jobserver-auth=fifo:/missing-cargo-jobserver")
+    first_command.env("MFLAGS", "--jobserver-auth=fifo:/missing-make-jobserver")
+    first_child = jobserver_child(first_command, first)?
+    second_child = jobserver_child(second_command, second)
+    first_result: Result[Output, str] = first_child.wait_with_output().map_err((error) => str(error))
+    first_charge.finish()?
+    match second_child:
+        Err(reason) =>
+            second_charge.finish()?
+            return Err(reason)
+        Ok(child) =>
+            second_result: Result[Output, str] = child.wait_with_output().map_err((error) => str(error))
+            second_charge.finish()?
+            verify_job_products(first, expected_first, first_result?)?
+            verify_job_products(second, expected_second, second_result?)?
+
+    # A two-job build may charge two activations. It withholds two only once, atomically with the first.
+    idle = pool.prepare()?
+    mut limited = pool.take("limited-build", 2)?
+    assert pool_balance(pool)? == (1, 2, 1)
+    assert (pool.try_take("other-build", 2)?).is_none()
+    mut companion = pool.take("limited-build", 2)?
+    assert pool_balance(pool)? == (2, 2, 0)
+    limited.finish()?
+    assert pool_balance(pool)? == (1, 2, 1)
+    companion.finish()?
+    assert pool_balance(pool)? == (0, 0, 4)
+    mut next = pool.take("new-activation", 4)?
+    assert pool_balance(pool)? == (1, 0, 3)
+    next.finish()?
+    assert pool_balance(pool)? == (0, 0, 4)
+    drop(idle)
+    return Ok(None)
+
+
+model JobserverProducts:
+    """One compiler input and the complete ordered products compared across jobserver modes."""
+
+    pub arguments: list[str]
+    pub paths: list[Path]
+
+
+def jobserver_products(
+    toolchain: Toolchain, directory: Path, crate_name: str, authored: str,
+) -> Result[JobserverProducts, str]:
+    """Prepare a separate Rust compile without changing its input or output spellings across modes."""
+    io_result(directory.mkdir(true, true))?
+    source = directory.joinpath("lib.rs")
+    write(source, authored)?
+    dependencies = directory.joinpath("library.d")
+    graph = directory.joinpath("library.incngraph")
     arguments = [
         "--rust-compile-codegraph", graph.0, directory.0, "--sysroot", toolchain.sysroot,
-        "--crate-name", "jobserver_environment", "--crate-type=rlib", "--edition=2024", "--out-dir", directory.0,
+        "--crate-name", crate_name, "--crate-type=rlib", "--edition=2024", "--out-dir", directory.0,
         f"--emit=link,dep-info={dependencies.0}", source.0,
     ] + rust_arguments("release")
-    ordinary = unpooled.args(arguments).output().map_err((error) => str(error))?
-    assert ordinary.status.success(), decoded(ordinary.stderr)
-    products = [archive, graph, Path(graph.0 + ".rustabi"), dependencies]
-    expected = [read_bytes(path)? for path in products]
-    dep_info = read(dependencies)?
-    for name in JOBSERVER_INPUTS:
-        assert f"# env-dep:{name}\n" in dep_info and f"# env-dep:{name}=" not in dep_info, dep_info
-    mut pooled = driver_command(toolchain, rust_request=true)?
-    pooled.env("MAKEFLAGS", f"--jobserver-auth=fifo:{fifo.0}")
-    pooled.env("CARGO_MAKEFLAGS", "--jobserver-auth=fifo:/missing-cargo-jobserver")
-    pooled.env("MFLAGS", "--jobserver-auth=fifo:/missing-make-jobserver")
-    controlled = pooled.args(arguments).output().map_err((error) => str(error))?
-    assert controlled.status.success(), decoded(controlled.stderr)
-    for position in range(len(products)):
-        assert read_bytes(products[position])? == expected[position], f"jobserver changed {products[position].name()}"
-    drop(pool)
+    return Ok(JobserverProducts(
+        arguments=arguments,
+        paths=[directory.joinpath(f"lib{crate_name}.rlib"), graph, Path(graph.0 + ".rustabi"), dependencies],
+    ))
+
+
+def ordinary_job_products(mut command: Command, unit: JobserverProducts) -> Result[list[bytes], str]:
+    """Keep the original graph, ABI, archive and dependency bytes before running the pooled invocation."""
+    output = command.args(unit.arguments).output().map_err((error) => str(error))?
+    assert output.status.success(), decoded(output.stderr)
+    return Ok([read_bytes(path)? for path in unit.paths])
+
+
+def jobserver_child(
+    mut command: BorrowedMut[Command], unit: JobserverProducts,
+) -> Result[Child, str]:
+    """Start the admitted compiler so both builds can occupy the same pool concurrently."""
+    command.args(unit.arguments).stdin(Stdio.null()).stdout(Stdio.piped()).stderr(Stdio.piped())
+    return command.spawn().map_err((error) => str(error))
+
+
+def verify_job_products(unit: JobserverProducts, expected: list[bytes], captured: Output) -> Result[None, str]:
+    """Compare every native product after the exact compiler process settles."""
+    assert captured.status.success(), decoded(captured.stderr)
+    for position in range(len(unit.paths)):
+        path = unit.paths[position]
+        assert read_bytes(path)? == expected[position], f"jobserver changed {path.name()}"
     return Ok(None)
+
+
+def pool_balance(pool: NativeJobPool) -> Result[tuple[int, int, int], str]:
+    """Cross-check Oven's typed active charges with the pipe's independently reported extent."""
+    fifo: JobFifo = pool.prepare()?
+    charges = pool.charges()?
+    mut withheld = 0
+    mut counted: set[str] = set()
+    for charge in charges:
+        if charge.build not in counted:
+            withheld += pool.jobs - charge.jobs
+            counted.add(charge.build)
+    return Ok((len(charges), withheld, fifo.available()?))
 
 
 pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_it_links() -> Result[None, str]:

@@ -1,5 +1,7 @@
 """Settle a native handoff under the exact macro reach the lowering worker selected."""
 
+from native_job_pool import NativeJobPermit, NativeJobPool, charge_compiler, compiler_job_pool
+from pub::incan_platform.job_tokens import JobFifo
 from rust::std::env::consts import OS
 from rust::std::fs import File
 from rust::std::io import Read, Seek, SeekFrom, copy as copy_stream
@@ -148,7 +150,14 @@ model Worker:
             count = stage_link_objects(inputs.joinpath("records"), Path(handoff.objects), inputs.joinpath("objects"))?
             trace(f"native link objects admitted: unit={handoff.unit} count={count}")
         trace(f"native macro handoff serialized for {handoff.unit}, packet {handoff.digest}")
-        status = self.compile()?
+        mut permit: NativeJobPermit = charge_compiler()?
+        compiled = self.compile()
+        if compiled.is_err():
+            # Drop and reap the child before returning the token after a broken exchange.
+            mut held = self.compiler.lock().map_err((_) => "the native compiler pipe lock is poisoned")?
+            drop(held.take())
+        permit.finish()?
+        status = compiled?
         if handoff.diagnostics.trace_directory != "":
             if let Err(reason) = self.export_trace(outputs, Path(handoff.diagnostics.trace_directory)):
                 trace(f"native compiler trace incomplete: {reason}")
@@ -460,9 +469,16 @@ def launch_worker(
         environment["RC_UUID_SALT"] = DARWIN_UUID_SALT
     set_environment(command, environment)
     handoff.diagnostics.configure(outputs, command)?
-    grant = CompilerGrant(read=plan.read + [inputs.0], directories=plan.directories, write=[outputs.0], execute=plan.execute)
+    pool: NativeJobPool = compiler_job_pool()?
+    pipe: JobFifo = pool.prepare()?
+    command.env("MAKEFLAGS", pool.flags()?)
+    fifo = pool.fifo()?.0
+    grant = CompilerGrant(
+        read=plan.read + [inputs.0, fifo], directories=plan.directories, write=[outputs.0, fifo], execute=plan.execute,
+    )
     mode = handoff.artifacts.authority.mode
     pid, compiler = start_pipe(command, grant, mode)?
+    _ = pipe
     trace(f"native macro compiler started: pid={pid} unit={handoff.unit} macros={handoff.artifacts.digests}")
     return Ok((pid, compiler, grant))
 
