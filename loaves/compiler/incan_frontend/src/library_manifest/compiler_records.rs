@@ -34,6 +34,7 @@ use internal_models_native::library_fact_archive::surface_schema;
 use internal_models_native::library_fact_values::{Metadata, encode_value, read_value};
 use internal_models_native::library_metadata::{LibraryMetadata, encode_library_metadata, library_metadata_hash};
 use internal_models_native::library_name_facts;
+use internal_models_native::library_runtime_facts;
 use internal_models_native::source_position_records;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -421,18 +422,31 @@ impl LibraryManifest {
             });
         }
         let identities = own_public_identities(self);
-        records.push(record(RecordFamily::PublicIdentities, 0, &self.name, &identities)?);
+        records.push(CompilerRecord {
+            family: RecordFamily::PublicIdentities,
+            index: 0,
+            name: self.name.clone(),
+            value: library_runtime_facts::encode_public_identities(&identities)
+                .map_err(LibraryManifestError::Serialize)?,
+        });
         let bindings = runtime_bindings(self);
-        records.push(record(RecordFamily::RuntimeBindings, 0, &self.name, &bindings)?);
+        records.push(CompilerRecord {
+            family: RecordFamily::RuntimeBindings,
+            index: 0,
+            name: self.name.clone(),
+            value: library_runtime_facts::encode_runtime_bindings(&bindings)
+                .map_err(LibraryManifestError::Serialize)?,
+        });
         if matches!(self.name.as_str(), "incan_native_runtime" | STDLIB_PRIMITIVES_LOAF) {
-            named(
-                &mut records,
-                &self.name,
-                None,
-                RecordFamily::RuntimeBinding,
-                &bindings,
-                |binding| &binding.path,
-            )?;
+            for (index, binding) in bindings.iter().enumerate() {
+                records.push(CompilerRecord {
+                    family: RecordFamily::RuntimeBinding,
+                    index,
+                    name: binding.path.clone(),
+                    value: library_runtime_facts::encode_runtime_binding(binding)
+                        .map_err(LibraryManifestError::Serialize)?,
+                });
+            }
         }
         Ok(records)
     }

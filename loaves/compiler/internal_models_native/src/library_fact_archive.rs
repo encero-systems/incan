@@ -24,6 +24,7 @@ use crate::library_executable_facts;
 use crate::library_fact_values::library_fact_value_schema;
 use crate::library_metadata::{library_metadata_schema_hash, library_metadata_schema_selector};
 use crate::library_name_facts;
+use crate::library_runtime_facts;
 use crate::source_position_records::{runtime_anchors, source_position_schema};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -43,7 +44,9 @@ const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 const LEGACY_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x05";
 const POSITIONS_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x06";
 const SURFACE_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x07";
-const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x08";
+const IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x08";
+const RUNTIME_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x09";
+const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0a";
 const NAMED_RECORDS_DOMAIN: &[u8] = b"incan.library.named-records/2\0";
 const CRUMB_REFERENCE_ROW: &[u8] = b"CRMB\x01\x01\x00";
 const MAX_PREFIX: usize = 96;
@@ -55,17 +58,40 @@ enum DirectoryProfile {
     Positions,
     TypedSurface,
     SharedImplementations,
+    TypedRuntime,
+    SharedRuntimeImplementations,
 }
 
 impl DirectoryProfile {
     /// Both current directory formats use the same typed surface roster.
     fn typed_surface(self) -> bool {
-        matches!(self, Self::TypedSurface | Self::SharedImplementations)
+        !matches!(self, Self::Legacy | Self::Positions)
+    }
+
+    /// Current roster members also include runtime bindings and individual executable ranges.
+    fn typed_runtime(self) -> bool {
+        matches!(self, Self::TypedRuntime | Self::SharedRuntimeImplementations)
+    }
+
+    /// Only archives that actually share signatures carry their physical directory table.
+    fn shared_implementations(self) -> bool {
+        matches!(self, Self::SharedImplementations | Self::SharedRuntimeImplementations)
     }
 }
 
 static SURFACE_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = LazyLock::new(|| {
     let mut hash = Sha256::new_with_prefix(b"incan.library.surface-schema-roster/1\0");
+    hash.update(library_fact_value_schema()?.0);
+    for family in RecordFamily::ALL {
+        if let Some((schema, _)) = surface_schema_for(family, DirectoryProfile::TypedSurface)? {
+            hash.update(schema);
+        }
+    }
+    Ok(hash.finalize().into())
+});
+
+static RUNTIME_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = LazyLock::new(|| {
+    let mut hash = Sha256::new_with_prefix(b"incan.library.surface-schema-roster/2\0");
     hash.update(library_fact_value_schema()?.0);
     for family in RecordFamily::ALL {
         if let Some((schema, _)) = surface_schema(family)? {
@@ -136,9 +162,9 @@ pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String>
     records.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     let signatures = shared_signatures(&records)?;
     let profile = if signatures.is_empty() {
-        DirectoryProfile::TypedSurface
+        DirectoryProfile::TypedRuntime
     } else {
-        DirectoryProfile::SharedImplementations
+        DirectoryProfile::SharedRuntimeImplementations
     };
     let mut kinds = Vec::new();
     let mut ranges: Vec<FactRange> = Vec::with_capacity(records.len());
@@ -226,8 +252,8 @@ fn encode_directory(
     profile: DirectoryProfile,
 ) -> Result<Vec<u8>, String> {
     let mut index = match profile {
-        DirectoryProfile::SharedImplementations => DIRECTORY_VERSION,
-        _ => SURFACE_DIRECTORY_VERSION,
+        DirectoryProfile::SharedRuntimeImplementations => DIRECTORY_VERSION,
+        _ => RUNTIME_DIRECTORY_VERSION,
     }
     .to_vec();
     append_symbols(
@@ -235,7 +261,7 @@ fn encode_directory(
         kinds.iter().map(|family| family.as_str().to_owned()).collect(),
     )?;
     append_symbols(&mut index, identities)?;
-    if profile == DirectoryProfile::SharedImplementations {
+    if profile.shared_implementations() {
         let cells = signatures.into_keys().map(<[u8]>::to_vec).collect();
         let encoded = encode_library_signature_cells(cells)?;
         index.extend_from_slice(&wire_length(encoded.len())?.to_le_bytes());
@@ -281,7 +307,7 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
         other => {
             let Some(kind) = LibraryDeclarationKind::from_name(other.as_str()) else {
                 if profile.typed_surface()
-                    && let Some((digest, selector)) = surface_schema(other)?
+                    && let Some((digest, selector)) = surface_schema_for(other, profile)?
                 {
                     return Ok(SharedSchema {
                         digest,
@@ -315,22 +341,35 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
         external_hash: true,
         declaration,
         surface_roster: false,
-        shared_implementations: family == RecordFamily::TraitImplementation
-            && profile == DirectoryProfile::SharedImplementations,
+        shared_implementations: family == RecordFamily::TraitImplementation && profile.shared_implementations(),
     })
 }
 
 /// Supply the current surface-schema binding used for row admission and content receipts.
 pub fn surface_schema(family: RecordFamily) -> Result<Option<(&'static [u8], &'static [u8])>, String> {
+    surface_schema_for(family, DirectoryProfile::TypedRuntime)
+}
+
+/// Fence the added runtime family descriptions behind the successor directory profiles.
+fn surface_schema_for(
+    family: RecordFamily,
+    profile: DirectoryProfile,
+) -> Result<Option<(&'static [u8], &'static [u8])>, String> {
     if let Some(schema) = library_name_facts::schema(family)? {
         return Ok(Some(schema));
     }
-    library_executable_facts::schema(family)
+    if let Some(schema) = library_executable_facts::schema(family)? {
+        return Ok(Some(schema));
+    }
+    if profile.typed_runtime() {
+        return library_runtime_facts::schema(family);
+    }
+    Ok(None)
 }
 
 /// Return the exact family roster digest written once to a current archive directory.
 pub fn surface_schema_roster() -> Result<&'static [u8], String> {
-    SURFACE_SCHEMA_ROSTER
+    RUNTIME_SCHEMA_ROSTER
         .as_ref()
         .map(|digest| digest.as_slice())
         .map_err(Clone::clone)
@@ -350,7 +389,14 @@ impl SharedSchema {
             return Ok(None);
         }
         if profile.typed_surface() {
-            return surface_schema_roster().map(Some);
+            return if profile.typed_runtime() {
+                surface_schema_roster().map(Some)
+            } else {
+                SURFACE_SCHEMA_ROSTER
+                    .as_ref()
+                    .map(|digest| Some(digest.as_slice()))
+                    .map_err(Clone::clone)
+            };
         }
         Ok(Some(self.digest))
     }
@@ -664,6 +710,10 @@ impl PublishedEntry {
 /// Restore the logical key order and contiguous ranges without touching any record payloads.
 fn decode_directory(bytes: &[u8], end: u64) -> Result<Directory, String> {
     let (profile, data) = if let Some(data) = bytes.strip_prefix(DIRECTORY_VERSION) {
+        (DirectoryProfile::SharedRuntimeImplementations, data)
+    } else if let Some(data) = bytes.strip_prefix(RUNTIME_DIRECTORY_VERSION) {
+        (DirectoryProfile::TypedRuntime, data)
+    } else if let Some(data) = bytes.strip_prefix(IMPLEMENTATION_DIRECTORY_VERSION) {
         (DirectoryProfile::SharedImplementations, data)
     } else if let Some(data) = bytes.strip_prefix(SURFACE_DIRECTORY_VERSION) {
         (DirectoryProfile::TypedSurface, data)
@@ -679,7 +729,7 @@ fn decode_directory(bytes: &[u8], end: u64) -> Result<Directory, String> {
     };
     let (kinds, data) = read_symbols(data)?;
     let (identities, data) = read_symbols(data)?;
-    let (signatures, schemas_and_ranges) = if profile == DirectoryProfile::SharedImplementations {
+    let (signatures, schemas_and_ranges) = if profile.shared_implementations() {
         let (table, data) = read_directory_table(data)?;
         let signatures = decode_library_signature_cells(table)?;
         if signatures.is_empty()
