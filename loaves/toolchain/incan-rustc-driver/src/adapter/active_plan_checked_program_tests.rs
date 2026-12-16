@@ -171,6 +171,25 @@ const METADATA_OPERATIONS: &str = concat!(
     "    assert lookup(ReflectedCount(count=7), \"missing\").is_none()\n",
     "    return 0\n",
 );
+const ALLOCATION_OPERATIONS: &str = concat!(
+    "from std.traits.callable import Callable\n\n",
+    "class Node:\n    pub value: int\n    pub next: Option[Node]\n\n",
+    "def link() -> Node:\n    return Node(value=1, next=Some(Node(value=2, next=None)))\n\n",
+    "def second(node: Node) -> int:\n",
+    "    match node.next:\n",
+    "        Some(child) => return child.value\n",
+    "        None => return 0\n\n",
+    "model Offset with Callable[(int) -> int]:\n",
+    "    amount: int\n",
+    "    def __call__(self, value: int) -> int:\n        return value + self.amount\n\n",
+    "model CallbackHolder:\n    callback: Callable[(int) -> int]\n\n",
+    "def hold() -> CallbackHolder:\n    return CallbackHolder(callback=Offset(amount=5))\n\n",
+    "def main() -> int:\n",
+    "    assert second(link()) == 2\n",
+    "    callbacks = hold()\n",
+    "    assert callbacks.callback(7) == 12\n",
+    "    return 0\n",
+);
 const DECIMAL_OPERATIONS: &str = concat!(
     "def equal_values() -> bool:\n",
     "    a: decimal[4, 2] = 1.50d\n",
@@ -369,6 +388,11 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
             ),
             ("ordered_values", &["incan_native_runtime::less_decimal"]),
         ],
+    )?;
+    verify_declared_calls(
+        ALLOCATION_OPERATIONS,
+        "allocation-operations",
+        &[("link", &["std::boxed::Box::new"]), ("hold", &["std::boxed::Box::new"])],
     )
 }
 

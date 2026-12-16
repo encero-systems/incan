@@ -279,6 +279,8 @@ pub(crate) fn declare_retained_operand(
                         | PlanType::Tuple(_)
                         | PlanType::Model(..)
                         | PlanType::Enum(..)
+                        | PlanType::Closure(..)
+                        | PlanType::ExclusiveClosure(..)
                 )
             {
                 return Ok(());
@@ -327,6 +329,13 @@ fn declare_direct_operand(
     }
     let payload = boundary_payload_type(&source, expected, intrinsics);
     let expected = payload.as_ref().unwrap_or(expected);
+    if let PlanType::Model(owner, _) = &source
+        && let PlanType::Closure(signature) | PlanType::ExclusiveClosure(signature) = expected
+    {
+        crate::callable_methods::retain_boxed_adopter(frame.program, *owner, signature)?;
+        externals.push(crate::model_construction::box_value_declaration(source, span));
+        return Ok(());
+    }
     if source == PlanType::FrozenStr && *expected == PlanType::StrRef && input.access == CheckedOperandAccess::Direct {
         externals.push(crate::operand_borrows::frozen_string_slice_declaration(span));
         return Ok(());
