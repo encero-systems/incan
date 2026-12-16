@@ -60,7 +60,7 @@ pub def compiler_job_pool() -> Result[NativeJobPool, str]:
 pub def selected_compile_jobs(limit: int) -> int:
     """Clamp this request's positive job selection to the home pool's CPU capacity."""
     configured = get_or("INCAN_JOBS", "")
-    if len(configured) <= 18 and digits_only(configured):
+    if configured != "" and len(configured) <= 18 and digits_only(configured):
         selected = int(configured)
         if selected > 0:
             return min([selected, limit])

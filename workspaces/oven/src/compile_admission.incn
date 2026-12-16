@@ -168,9 +168,12 @@ pub class WorkerCompile:
             self.reply(str(RELEASED).encode())
             return Ok(None)
         size = message.decode("utf-8", "strict").map_err((_) => "compile reservation is not UTF-8")?
-        if len(size) > 18 or not digits_only(size) or int(size) <= 0:
+        if size == "" or len(size) > 18 or not digits_only(size):
             return Err("scheduled worker requested an invalid compile reservation")
-        self.pending = int(size)
+        requested = int(size)
+        if requested <= 0:
+            return Err("scheduled worker requested an invalid compile reservation")
+        self.pending = requested
         return Ok(None)
 
     pub def grant(mut self) -> None:

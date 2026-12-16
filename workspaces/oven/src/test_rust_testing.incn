@@ -25,6 +25,8 @@ from rust_build import RustBuild, facet_slot, ordered, rust_output
 from rust_registry import read_registry_units
 from rust_scheduler import RustUnitSchedule, compile_fits
 from compile_admission import CompileSources
+from native_job_pool import selected_compile_jobs
+from request_environment import EnvironmentEntry, begin_environment, end_environment
 from rust_target import decoded
 from scratch import scratch_directory
 from testing import run_rust_harness, test_sources
@@ -216,6 +218,12 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
 
 def verify_scheduler_policy() -> Result[None, str]:
     """Start ready workers before admission, then budget only the requests that need compilation."""
+    for configured, expected in [("", 4), ("0", 4), ("2", 2), ("40", 4)]:
+        begin_environment(Some([EnvironmentEntry(name=b"INCAN_JOBS", value=configured.encode())]))
+        selected = selected_compile_jobs(4)
+        end_environment()
+        assert selected == expected, f"unexpected job share for {configured}"
+
     left = scheduling_facet("left")
     right = scheduling_facet("right")
     dependent = scheduling_facet("dependent", [LocalEdge(alias="left", project="left", domain=DependencyDomain.Target)])
