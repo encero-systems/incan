@@ -569,12 +569,19 @@ fn check_shared_surface_archive_schema() -> Result<(), Box<dyn std::error::Error
     use internal_models_native::library_fact_archive::{surface_schema, surface_schema_roster};
 
     let set = manifest(PRICES, "0.1.0")?.compiler_records(FIRST_FILE)?;
-    let values = set
+    let generic = set
+        .records
+        .iter()
+        .find(|record| record.family == RecordFamily::ContractMetadata)
+        .ok_or("missing generic contract metadata record")?
+        .clone();
+    let mut values = set
         .records
         .into_iter()
         .filter(|record| matches!(record.family, RecordFamily::DeclarationSource | RecordFamily::TypeScope))
         .collect::<Vec<_>>();
     assert_eq!(values.len(), 3);
+    values.push(generic);
     for record in &values {
         let schema = match surface_schema(record.family)? {
             Some((schema, _)) => schema,
