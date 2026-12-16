@@ -12,6 +12,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from std.fs.locking import FileLock
+from std.testing import feature, skipif
 from bakery import (
     claim,
     fact_file,
@@ -271,6 +272,7 @@ pub def test_a_payload_an_earlier_process_verified_is_not_hashed_again() -> Resu
     return Ok(None)
 
 
+@skipif(feature("running-as-root"), "root can write through the stored payload's read-only mode")
 pub def test_a_killed_baker_leaves_no_claim_and_a_damaged_unit_is_baked_again() -> Result[None, str]:
     """
     A dead baker releases its claim; damage is reported until explicit recomputation or verified re-admission.

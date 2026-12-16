@@ -66,6 +66,7 @@ from check_support import (
     compile_pattern, io_result, make_directory, read, repository_from_working_directory, write, write_stderr,
 )
 from repository_workspace import oven_copy_workspace
+from oven_test_permissions import permission_test_options, tests_run_as_root
 from release_support import (
     ReleaseSpan,
     ReleaseTrace,
@@ -419,10 +420,11 @@ pub def invocations(
         shared["OVEN_TEST_SCRATCH"] = scratch
     residents = shared_places(get_or("INCAN_HOME", ""), builder_bakery, scratch)
     execution = get_or(str(EXECUTION_ROOT), "")
+    root_user = tests_run_as_root()?
     for source in sources:
         if not source.is_file():
             return Err("Oven test sources are absent")
-        unit = ["test", f"src/{source.name()}"]
+        unit = ["test", f"src/{source.name()}"] + permission_test_options(source.name(), root_user)
         alone = source.name() in NEEDS_SETTLED_INSTALLATION
         # The workspace smoke tests compile the actual Contracts and Oven projects from the verification checkout.
         mut directory = ""

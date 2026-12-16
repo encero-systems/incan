@@ -139,14 +139,12 @@ pub def test_a_pack_publishes_its_archive_whole_or_not_at_all() -> Result[None, 
     make_directory(broken)?
     write_file(broken.joinpath("member.txt"), "alpha\n")?
     unreadable = broken.joinpath("unreadable.txt")
-    write_file(unreadable, "beta\n")?
-    mode(unreadable, "000")?
+    # The archive has already streamed member.txt when it tries to open this dangling link.
+    io_result(unreadable.symlink_to(scratch.path().joinpath("missing.txt")))?
     failed = scratch.path().joinpath("failed/toolchain.tar.zst")
-    outcome = archive(broken, failed)
-    mode(unreadable, "644")?
-    match outcome:
+    match archive(broken, failed):
         Ok(_) => return Err("a pack of an unreadable member published an archive")
-        Err(_) => pass
+        Err(reason) => assert unreadable.0 in reason, reason
     assert not failed.exists()
     assert [entry.name() for entry in io_result(failed.parent().iterdir())?] == []
     return Ok(None)
@@ -309,12 +307,4 @@ def check_missing_rust_component(fixture: Path) -> Result[None, str]:
         Err(reason) =>
             assert "missing required component rustc-dev" in reason, reason
             assert "rustup component add --toolchain 1.98.0 rustc-dev" in reason, reason
-    return Ok(None)
-
-
-def mode(path: Path, bits: str) -> Result[None, str]:
-    """Set a file's permission bits."""
-    status = Command.new("/bin/chmod").arg(bits).arg(path.0).status().map_err((error) => str(error))?
-    if not status.success():
-        return Err(f"chmod {bits} {path.0} failed")
     return Ok(None)
