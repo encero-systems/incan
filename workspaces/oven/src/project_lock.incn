@@ -55,6 +55,7 @@ from rust_registry import (
     standard_source_root,
 )
 from store_path_conversion import ClientStoreAdmission
+from target_selection import cross_target
 from rust_target import target_configuration
 from toolchain import load_toolchain, rust_compiler
 from unit import discovered_project
@@ -239,6 +240,9 @@ def settled_question(
     mut parts = [SETTLED_LOCK, TOOLCHAIN, compiler_fingerprint(toolchain)?, toolchain.registry_units_identity]
     parts.append(closure.stamp)
     parts.append(profile)
+    target = cross_target()
+    if target != "":
+        parts.append(f"target={target}")
     parts.append(",".join(request.features))
     parts.append(f"{request.default_features} {request.all_features} {locked}")
     for name in sorted([key for key in substitutes.keys()]):
@@ -625,14 +629,29 @@ def local_entry(
             dependencies=dependencies,
             features=[
                 LockFeatures(
-                    target=target,
+                    target=lock_target(facet, target),
                     domain=facet.domain.value(),
                     requested=facet.requested,
                     enabled=facet.features,
+                    predicates=clove_predicates(facet),
                 ),
             ],
         ),
     )
+
+
+def lock_target(facet: LocalFacet, target: str) -> str:
+    """Keep a Clove's predicates with the target they were evaluated against."""
+    if let Some(clove) = facet.clove:
+        return clove.target
+    return target
+
+
+def clove_predicates(facet: LocalFacet) -> list[str]:
+    """The target predicates whose C compile entries the local graph selected."""
+    if let Some(clove) = facet.clove:
+        return clove.predicates
+    return []
 
 
 def git_entry(local: LockLoaf, source: GitSource) -> LockLoaf:

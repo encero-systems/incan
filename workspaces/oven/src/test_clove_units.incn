@@ -1,16 +1,18 @@
 """Clove units: their archives are part of the identity of every unit that reaches them, and entries select targets."""
 
 from rust::std::env import current_exe
-from rust::std::env::consts import ARCH
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from c_facet import CCompile, CConfiguration, CFacet
 from c_interop import CArtifactKind, CInteropArtifact, CInteropTarget, LinkedArchive, target_triple, linked_archives
-from clove_units import CloveConfigurationUnit, CloveUnit, clove_unit, entry_applies
+from clove_units import CloveConfigurationUnit, CloveUnit, clove_unit, select_clove_compiles
 from files import read, write
+from rust_target import target_configuration, triple_configuration
 from scratch import scratch_directory
+from target_selection import build_host
+from toolchain import load_toolchain, rust_compiler
 from trace_adapter import finish as finish_trace
 from unit import UnitDescription
 from unit_freshness import description_digest
@@ -87,21 +89,41 @@ pub def test_a_rebuilt_clove_or_static_archive_rekeys_the_units_that_reach_it() 
     return Ok(None)
 
 
-pub def test_a_compile_entry_selects_the_host_by_exact_triple_or_cfg() -> Result[None, str]:
+pub def test_a_compile_entry_selects_the_target_by_exact_triple_or_cfg() -> Result[None, str]:
     """
-    A compile entry's `target` selects the host by its exact triple or by a cfg predicate over the host's facts.
+    Exact triples and RFC 119 predicates select the same sources for native and cross target requests (#4582).
 
-    1. No predicate always applies.
-    2. The host's exact triple applies and another triple does not.
-    3. A cfg predicate is evaluated against the host's architecture.
+    1. Declare common, macOS, Linux and inactive sources using both selector forms.
+    2. Select for the native target and for both explicit targets using rustc's facts.
     """
-    # 1. An entry without a target compiles everywhere.
-    assert entry_applies(CCompile(sources=["a.c"]))?
-    # 2. Exact triples compare whole, so `aarch64-apple-darwin` selects a macOS arm64 host.
-    assert entry_applies(CCompile(sources=["a.c"], target=Some(target_triple())))?
-    assert not entry_applies(CCompile(sources=["a.c"], target=Some("riscv64gc-unknown-none-elf")))?
-    # 3. The cfg form reads the host's facts.
-    assert entry_applies(CCompile(sources=["a.c"], target=Some(f"cfg(target_arch = \"{ARCH}\")")))?
+    # 1. Each target has both a triple and an equivalent cfg entry.
+    apple = "aarch64-apple-darwin"
+    linux = "x86_64-unknown-linux-gnu"
+    apple_cfg = 'cfg(all(target_arch = "aarch64", target_os = "macos"))'
+    linux_cfg = 'cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))'
+    facet = CFacet(
+        library="shim",
+        public_headers=["shim.h"],
+        compiles=[
+            CCompile(sources=["common.c"]),
+            CCompile(sources=["apple.S"], target=Some(apple)),
+            CCompile(sources=["apple.S"], target=Some(apple_cfg)),
+            CCompile(sources=["linux.S"], target=Some(linux)),
+            CCompile(sources=["linux.S"], target=Some(linux_cfg)),
+            CCompile(sources=["neither.c"], target=Some("cfg(any())")),
+            CCompile(sources=["neither.c"], target=Some("riscv64gc-unknown-none-elf")),
+        ],
+    )
+    # 2. Neither architecture's entries leak into the other target's source list.
+    rustc = rust_compiler(load_toolchain()?)
+    native = target_configuration(rustc)?
+    for selected in [native, triple_configuration(rustc, apple)?, triple_configuration(rustc, linux)?]:
+        choice = select_clove_compiles(facet, selected, "loaf.toml")?
+        expected = match selected.triple:
+            "aarch64-apple-darwin" => [0, 1, 2]
+            "x86_64-unknown-linux-gnu" => [0, 3, 4]
+            _ => [0]
+        assert choice.entries == expected, selected.triple
     return Ok(None)
 
 
@@ -151,16 +173,31 @@ def edit_one_configuration(root: str) -> Result[None, str]:
     default_source = Path(root).joinpath("csrc/default.c")
     write(default_source, "int proof_value(void) { return 1; }\n")?
     write(Path(root).joinpath("csrc/alternate.c"), "int proof_value(void) { return 2; }\n")?
+    write(Path(root).joinpath("csrc/target.cpp"), "extern \"C\" int target_value(void) { return 4; }\n")?
+    vendor = build_host().split("-")[1]
     facet = CFacet(
         library="proof",
         public_headers=["include/proof.h"],
+        compiles=[
+            CCompile(sources=["csrc/target.cpp"], target=Some(f'cfg(target_vendor = "{vendor}")')),
+            CCompile(sources=["csrc/absent.c"], target=Some("cfg(any())")),
+        ],
         configurations={"alternate": CConfiguration(sources=["csrc/alternate.c"]), "default": CConfiguration(
             sources=["csrc/default.c"],
         )},
     )
-    _ = clove_unit("proof", root, facet, "debug", root)?
+    target = target_configuration(rust_compiler(load_toolchain()?))?
+    manifest = Path(root).joinpath("loaf.toml").0
+    selected = select_clove_compiles(facet, target, manifest)?
+    first = clove_unit("proof", root, facet, selected, "debug", root)?
+    assert first.cplusplus, "the selected target's C++ source was excluded"
     write(default_source, "int proof_value(void) { return 3; }\n")?
-    _ = clove_unit("proof", root, facet, "debug", root)?
+    mut exact = facet.clone()
+    exact.compiles[0].target = Some(build_host())
+    selected_exact = select_clove_compiles(exact, target, manifest)?
+    edited = clove_unit("proof", root, exact, selected_exact, "debug", root)?
+    assert edited.configurations[0].identity == first.configurations[0].identity, "the alternate archive changed"
+    assert edited.configurations[1].identity != first.configurations[1].identity, "the edited archive was reused"
     finish_trace()
     return Ok(None)
 

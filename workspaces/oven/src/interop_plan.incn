@@ -12,6 +12,7 @@ from std.json import JsonValue
 from c_facet import configuration_names, resolve_configuration
 from c_interop import CArtifactKind, CInteropTarget, target_triple, linked_artifacts
 from c_interop_requirements import CCapabilityRequirement, CPlatformKind
+from clove_units import clove_configuration_directory
 from files import json_text, read
 from json_fields import required_items, required_text, string_value
 from intake import LocalProject, intake
@@ -90,7 +91,7 @@ def project_plan(project: LocalProject, target: str) -> Result[JsonValue, str]:
         for name in configuration_names(facet):
             resolved = resolve_configuration(facet, name)?
             definitions = [f"{key}={resolved.defines[key]}" for key in sorted([key for key in resolved.defines.keys()])]
-            stamp = Path(project.root).joinpath(f"target/incan/cloves/{project.intent.name.replace("/", "_")}/{name}")
+            stamp = clove_configuration_directory(project.root, project.intent.name, name, target)
             configurations.append(
                 JsonValue.object(
                     {"name": JsonValue.string(name), "definitions": texts(definitions), "built": texts(

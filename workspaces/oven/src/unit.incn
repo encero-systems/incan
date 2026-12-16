@@ -540,7 +540,10 @@ def project_cloves(
             continue
         project = projects[root]
         if let Some(facet) = project.intent.c_facet:
-            cloves.append(clove_unit(project.intent.name, root, facet, profile, root, preparation)?)
+            match active.clove_at(root):
+                Some(selection) =>
+                    cloves.append(clove_unit(project.intent.name, root, facet, selection, profile, root, preparation)?)
+                None => return Err(f"Clove `{project.intent.name}`: the selected graph has no compile selection")
     return Ok(cloves)
 
 

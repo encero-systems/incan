@@ -37,7 +37,7 @@ pub def target_configuration(rustc: str) -> Result[TargetConfiguration, str]:
     return Ok(TargetConfiguration(triple=selected.triple, cfg=selected.cfg, host_triple=host.triple, host_cfg=host.cfg))
 
 
-def triple_configuration(rustc: str, triple: str) -> Result[TargetConfiguration, str]:
+pub def triple_configuration(rustc: str, triple: str) -> Result[TargetConfiguration, str]:
     """One triple's complete `cfg`, as the pinned rustc prints it for that target."""
     printed = probed(rustc, ["--print", "cfg", "--target", triple])?
     mut flags: list[str] = []
