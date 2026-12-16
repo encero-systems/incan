@@ -68,6 +68,7 @@ pub def test_collection_keeps_no_mostly_dead_index_pack() -> Result[None, str]:
     verify_contents(root, expected)?
     verify_retained_selection(scratch.path().joinpath("retained-store"))?
     verify_base_store(scratch.path().joinpath("base-store"))?
+    verify_dense_segment_selection(scratch.path().joinpath("dense-segment-store"))?
     println(
         f"pack compaction: {before.packs} packs, {before.size} bytes, {before.live} live; kept {after.packs} packs, {after.size} bytes, {after.live} live",
     )
@@ -102,6 +103,39 @@ def verify_base_store(root: Path) -> Result[None, str]:
     assert after["asset"].segment == before["asset"].segment
     assert not root.joinpath("segments").joinpath(f"{original}.seg").exists()
     assert io_result(root.joinpath("FORMAT").read_text("utf-8", "strict"))? == "incan.segment-store/4\n"
+    return Ok(None)
+
+
+def verify_dense_segment_selection(root: Path) -> Result[None, str]:
+    """Relocate selected rows when the per-frame hash inventory alone would make compaction exceed its allowance."""
+    store = store_path(root)
+    count = 4096
+    mut writing = begin(store_result(platform_snapshot(store))?)
+    for index in range(count):
+        writing = put(writing, f"dense/{index}", b"original")
+    first = store_result(commit(writing))?
+    mut replacing = begin(first)
+    for index in range(count):
+        if index % 4 != 0:
+            replacing = put(replacing, f"dense/{index}", b"replacement")
+    latest = store_result(commit(replacing))?
+    original = match store_result(locate_value(latest, "dense/0"))?:
+        Some(found) => found
+        None => return Err("the dense segment has no selected original row")
+    drop(first)
+    drop(latest)
+
+    allowance = 524288
+    report = store_result(platform_collect_layouts(store, allowance))?
+    assert report.mark_peak_bytes <= allowance
+    selected = store_result(platform_snapshot(store))?
+    moved = match store_result(locate_value(selected, "dense/0"))?:
+        Some(found) => found
+        None => return Err("collection lost a dense segment row")
+    assert moved.segment != original.segment and moved.digest == original.digest
+    assert not root.joinpath("segments").joinpath(f"{original.segment}.seg").exists()
+    assert store_result(get(selected, "dense/0"))? == Some(b"original")
+    assert store_result(get(selected, "dense/1"))? == Some(b"replacement")
     return Ok(None)
 
 
