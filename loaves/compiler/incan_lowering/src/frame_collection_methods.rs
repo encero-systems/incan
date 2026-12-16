@@ -59,6 +59,7 @@ pub(crate) fn checked_collection_method(statement: &Statement) -> Option<Collect
         return None;
     };
     if method == CheckedCollectionMethod::List(ListMethodId::Contains)
+        && matches!(callee, Callee::Helper(_))
         && checked_collection_fields_in(&read.place.projection).is_some()
     {
         return None;
