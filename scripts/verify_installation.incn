@@ -1,6 +1,7 @@
 """Verify one installed release toolchain against this checkout's complete contract and native-test surface."""
 
 from rust::std::env import current_exe, temp_dir
+from rust::std::mem import drop
 from rust::std::process import Command, exit
 from rust::std::string import String as RustString
 from rust::std::time import Instant
@@ -55,7 +56,7 @@ from release_support import (
     write_json,
 )
 from shared_residents import shared_places
-from verification_bakery_storage import reclaim_verification_layouts
+from verification_bakery_storage import collect_verification_phase, verification_bakery_barrier
 from verification_options import (
     RECLAIM_VERIFICATION_WORK, TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views, parse_verification_options,
 )
@@ -426,6 +427,10 @@ def run_phase(arguments: list[str]) -> Result[None, str]:
     jobs = phase_positive(arguments[PHASE_JOBS_ARGUMENT], "jobs")?
     timeout_seconds = phase_positive(arguments[PHASE_TIMEOUT_ARGUMENT], "timeout")?
     installation = phase_installation(run, jobs, timeout_seconds)?
+    reclaim = disposable_verification_views()
+    held = match reclaim:
+        true => Some(io_result(verification_bakery_barrier(installation.home).lock_shared())?)
+        false => None
     started = Instant.now()
     trace = verification_release_trace()?
     name = verification_phase_name(phase)
@@ -441,11 +446,29 @@ def run_phase(arguments: list[str]) -> Result[None, str]:
         (Some(selected), Some(opened)) => selected.finish(opened)
         (Some(selected), None) => selected.complete()
         _ => Ok(None)
-    outcome?
-    finished?
-    return record_verification_phase(
-        installation, phase, started.elapsed().as_secs_f64(), get_or(str(RECLAIM_VERIFICATION_WORK), "") == "1",
+    recorded = outcome.and_then((_) => finished).and_then(
+        (_) => record_verification_phase(installation, phase, started.elapsed().as_secs_f64(), reclaim),
     )
+    drop(held)
+    if reclaim and phase != VerificationPhase.Relocation:
+        collected = collect_verification_phase(
+            installation.home, installation.run, name, installation.timeout_seconds,
+            may_retire_phase_residents(run, phase),
+        )
+        if let Err(reason) = collected:
+            if let Err(failure) = recorded:
+                return Err(f"{failure}\n{reason}")
+            return Err(reason)
+    return recorded
+
+
+def may_retire_phase_residents(run: Path, phase: VerificationPhase) -> bool:
+    """Keep the direct-driver workers until the Census that can reuse their work has finished."""
+    match phase:
+        VerificationPhase.DriverIntegration => return false
+        VerificationPhase.Census | VerificationPhase.Memory => return true
+        _ =>
+            return not run.joinpath("driver-integration").is_dir() or phase_timing(run, VerificationPhase.Census).is_file()
 
 
 pub def record_verification_phase(
@@ -461,9 +484,8 @@ pub def record_verification_phase(
     oven_readers = [VerificationPhase.Oven, VerificationPhase.DriverIntegration]
     loaf_readers = oven_readers + [VerificationPhase.RustFacets]
     checkout_targets = reclaim_targets and phase in loaf_readers
-    bakery_layouts = reclaim_targets and (phase in loaf_readers or phase == VerificationPhase.Census)
     execution_scratch = owned_execution_scratch(installation, phase)?
-    if not checkout_targets and not bakery_layouts and execution_scratch is None:
+    if not checkout_targets and execution_scratch is None:
         return write(phase_timing(installation.run, phase), timing)
     # A reader publishes its timing while holding the same lock as the reclaim decision.
     held = io_result(installation.run.joinpath("verification-targets").lock_exclusive())?
@@ -482,8 +504,6 @@ pub def record_verification_phase(
             size = tree_bytes(scratch)?
             remove_resident_scratch(installation.oven, scratch)?
             append_bytes(bytes_log, f"reclaimed/execution/{group}", size)?
-    if bakery_layouts:
-        reclaim_verification_layouts(installation.home, bytes_log, verification_phase_name(phase))?
     return write(phase_timing(installation.run, phase), timing)
 
 
