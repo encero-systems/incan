@@ -2,10 +2,46 @@
 
 from rust::std::env::consts import OS
 from std.fs import Path
+from trace_adapter import reason
 from pub::incan_platform.named_entries import named_entry
 
 pub const MANIFEST_NAME: str = "loaf.toml"
 pub const LOCK_NAME: str = "oven.lock"
+
+
+model ProjectFileChecks:
+    """Share directory listings among the admission steps of one foreground command."""
+
+    active: bool = false
+    missed: Dict[str, str] = {}
+
+    def start(mut self) -> None:
+        """Begin a command's filename admission."""
+        self.active = true
+        self.missed = {}
+
+    def inspect(mut self, file: Path) -> Result[None, str]:
+        """List a missed name once, keeping the refusal as well as an empty result."""
+        if not self.active:
+            return inspect_directory(file)
+        absolute = file.absolute().unwrap_or(file)
+        key = "/".join([part for part in absolute.0.split("/") if part != "." and part != ""])
+        if key not in self.missed:
+            match inspect_directory(file):
+                Ok(_) => self.missed[key] = ""
+                Err(reason) => self.missed[key] = reason
+        refusal = self.missed[key]
+        if refusal != "":
+            return Err(refusal)
+        return Ok(None)
+
+
+static PROJECT_FILE_CHECKS: ProjectFileChecks = ProjectFileChecks()
+
+
+pub def start_project_file_checks() -> None:
+    """Share admissions in a foreground command. Resident and editor requests keep their own discovery."""
+    PROJECT_FILE_CHECKS.start()
 
 
 pub def project_file(file: Path) -> Result[bool, str]:
@@ -24,21 +60,41 @@ pub def project_file(file: Path) -> Result[bool, str]:
         Err(_) => return Ok(file.is_file())
 
 
-pub def refuse_misnamed_files(candidates: list[Path]) -> Result[None, str]:
-    """
-    Before a missing-file failure or standalone fallback, inspect only the directories whose exact lookup missed.
-    An unreadable directory keeps the original lookup's outcome.
-    """
-    for file in candidates:
-        if let Ok(entries) = file.parent().iterdir():
-            refuse_misnamed_entries(entries, file.name())?
+pub def discover_project_file(file: Path) -> Result[bool, str]:
+    """Prefer the canonical file and inspect its one directory only when the exact probe misses."""
+    if project_file(file)?:
+        return Ok(true)
+    PROJECT_FILE_CHECKS.inspect(file)?
+    return Ok(false)
+
+
+pub def project_lock_for_intake(file: Path) -> Result[bool, str]:
+    """Admit a foreground read's lock or check only the exact name after the request reaches its worker."""
+    if PROJECT_FILE_CHECKS.active:
+        return discover_project_file(file)
+    return project_file(file)
+
+
+def inspect_directory(file: Path) -> Result[None, str]:
+    """Inspect one missed path's directory, retaining the probe's outcome when no inventory can be read."""
+    directory = file.parent()
+    reason(f"project filename listing: {file.0}")
+    if let Ok(entries) = directory.iterdir():
+        return refuse_misnamed_entries(entries, file.name())
     return Ok(None)
 
 
 pub def refuse_misnamed_entries(entries: list[Path], expected: str) -> Result[None, str]:
-    """Reuse an existing directory inventory to check the selected filename."""
+    """Reuse an existing inventory, keeping the canonical entry when both spellings exist."""
+    mut wrong: Option[Path] = None
     for entry in entries:
-        require_spelling(entry, expected)?
+        name = entry.name()
+        if name == expected:
+            return Ok(None)
+        if name.lower() == expected:
+            wrong = Some(entry)
+    if let Some(entry) = wrong:
+        return require_spelling(entry, expected)
     return Ok(None)
 
 

@@ -9,7 +9,7 @@ with its diagnostics in document coordinates.
 """
 
 from std.fs import Path
-from project_files import LOCK_NAME, MANIFEST_NAME, project_file, refuse_misnamed_files
+from project_files import LOCK_NAME, MANIFEST_NAME, discover_project_file
 from observation import FileMetadata, ObservationClock, file_metadata, trace
 from publication import publish_binary
 from std.json import JsonValue, parse
@@ -59,15 +59,12 @@ pub def is_editor_view(view: str) -> bool:
 def editor_project(document: Path) -> Result[Option[Path], str]:
     """Resolve the editor's nearest authored Loaf before considering a standalone document."""
     mut directory = document.parent()
-    mut missed: list[Path] = []
     while directory.0.startswith("/") and directory.0 != "/":
         manifest = directory.joinpath(MANIFEST_NAME)
-        if project_file(manifest)?:
-            _ = project_file(directory.joinpath(LOCK_NAME))?
+        if discover_project_file(manifest)?:
+            _ = discover_project_file(directory.joinpath(LOCK_NAME))?
             return Ok(Some(directory))
-        missed.append(manifest)
         directory = directory.parent()
-    refuse_misnamed_files(missed)?
     return Ok(None)
 
 

@@ -9,6 +9,7 @@ from loaf_local_graph import LocalFacet
 from lock_format import LockDependency, LockFeatures, LockLoaf, LockToolchain, OvenLock, graph_identity, lock_path, read_lock, write_lock
 from observation import file_digest
 from project_lock import LockCommand, LockResult, root_project, selected_mode, toolchain_entry
+from project_files import discover_project_file
 from publication import publish
 from rust_activation import DependencyDomain, TargetConfiguration
 
@@ -32,7 +33,7 @@ pub def lock_issued_project(
         Some(value) => value
     path = lock_path(root)
     mut previous: Option[OvenLock] = None
-    if path.is_file():
+    if discover_project_file(path)?:
         previous = Some(read_lock(path)?)
     mode = selected_mode(previous, command.mode)
     selected = activate(root, configuration, mode, manifests)?

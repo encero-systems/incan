@@ -13,8 +13,8 @@ from features import FeatureRequest
 from unit_compiler import crate_name, write_unit
 from intake import intake
 from toolchain import Toolchain, load_toolchain
-from unit import UnitDescription, describe, manifest_candidates
-from project_files import MANIFEST_NAME, project_file, refuse_misnamed_files
+from unit import UnitDescription, command_project, describe
+from project_files import MANIFEST_NAME, project_file
 from unit_rust import prepare_native
 from cli_help import render
 from error_text import intake_result
@@ -151,6 +151,7 @@ def discover(paths: list[str], toolchain: Toolchain) -> Result[list[str], str]:
     """Every source under the given paths, each once, in a deterministic order."""
     mut files: list[str] = []
     for path in paths:
+        _ = command_project(Path(path), report_retired=true)?
         for file in sources(Path(path), toolchain)?:
             if file not in files:
                 files.append(file)
@@ -171,7 +172,6 @@ def needs_vocabulary(unit: UnitDescription) -> Result[bool, str]:
     """Whether an active local dependency declares an entry whose registration supplies parser syntax."""
     manifest = Path(unit.project_root).joinpath(MANIFEST_NAME)
     if not project_file(manifest)?:
-        refuse_misnamed_files(manifest_candidates(Path(unit.source)))?
         return Ok(false)
     graph = intake_result(intake(Path(unit.project_root)))?
     reached = [loaf.name for loaf in unit.loaves if not loaf.standard]

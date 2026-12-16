@@ -36,6 +36,7 @@ from lock_format import (
 )
 from project_lock import LockCommand, LockResult, relative_path, root_project, selected_mode
 from publication import publish
+from project_files import discover_project_file
 from registry_source_lock import IssuedSourceGraph, issued_entry, issued_source_resolution, selected_features
 from registry_release_reuse import ReleaseRegistryReuse, release_registry_reuse
 from rust_registry import read_registry_units
@@ -94,6 +95,8 @@ pub def lock_target_sources(command: LockCommand, plan: TargetSources) -> Result
     root = match root_project(Path(command.path))?:
         None => return Err(f"{command.path}: no root loaf.toml")
         Some(value) => value
+    path = lock_path(root)
+    existing = discover_project_file(path)?
     # 1. The selected target's configuration decides every active edge; host-domain edges see the build host's.
     toolchain = load_toolchain()?
     identity = LockToolchain(version=TOOLCHAIN, identity=compiler_fingerprint(toolchain)?)
@@ -101,9 +104,8 @@ pub def lock_target_sources(command: LockCommand, plan: TargetSources) -> Result
     work = io_result(TemporaryDirectory.try_new())?
     scratch = io_result(work.path().resolve())?
     manifests = stage_issued_manifests(plan.candidates, plan.index, scratch)?
-    path = lock_path(root)
     mut previous: Option[OvenLock] = None
-    if path.is_file():
+    if existing:
         previous = Some(read_lock(path)?)
     mode = selected_mode(previous, command.mode)
     selected = activate_target_sources(root, configuration, mode, manifests)?

@@ -24,7 +24,7 @@ from intake import admission_lines, read_project, source_root_of, entry_selectio
 from files import json_text, read
 from manifest_tolerance import tolerated_warnings
 from unit import command_project, describe, project_root_of, retired_refusal, with_c_abi_target
-from project_files import LOCK_NAME, MANIFEST_NAME, project_file, refuse_misnamed_files
+from project_files import LOCK_NAME, MANIFEST_NAME, discover_project_file, project_file, start_project_file_checks
 from unit_rust import compile_incan_library, describe_native, prepare_native, toolchain_for
 from incan_units import Made, ProgramLaunch, make_unit, program_binary, report_dependencies
 from unit_compiler import crate_name, run_compiler
@@ -208,6 +208,8 @@ def dispatch(command: str, rest: list[str]) -> None:
                     Err(reason) => fail(f"{invoked()} check: {reason}", 1)
                     Ok(_) => pass
         return
+    if not command.startswith("--internal"):
+        start_project_file_checks()
     if command in ["new", "init"] or (command == "version" and len(rest) > 0):
         project_command(command, rest)
         return
@@ -766,12 +768,10 @@ def located(command: str, options: Options) -> Options:
 def enclosing_loaf(directory: Path) -> Result[Path, str]:
     """The nearest directory at or above `directory` that holds a `loaf.toml`."""
     mut current = directory.absolute().map_err((error) => f"cannot {error.message()}")?
-    mut missed: list[Path] = []
     while true:
         manifest = current.joinpath(MANIFEST_NAME)
-        if project_file(manifest)?:
+        if discover_project_file(manifest)?:
             return Ok(current)
-        missed.append(manifest)
         match retired_refusal(current):
             Some(reason) => return Err(reason)
             None => pass
@@ -779,7 +779,6 @@ def enclosing_loaf(directory: Path) -> Result[Path, str]:
         if parent.0 == current.0 or parent.0 == "":
             break
         current = parent
-    refuse_misnamed_files(missed)?
     return Err(f"{directory.0}: no loaf.toml in this directory or above it; name a source file")
 
 
@@ -822,7 +821,7 @@ def checked_project_lock(path: Path) -> None:
     match command_project(path):
         Err(reason) => fail(f"{invoked()} check: {reason}", 1)
         Ok(Some(root)) =>
-            match project_file(root.joinpath(LOCK_NAME)):
+            match discover_project_file(root.joinpath(LOCK_NAME)):
                 Err(reason) => fail(f"{invoked()} check: {reason}", 1)
                 Ok(_) => warn_project_tolerance("check", root)
         Ok(None) => pass
@@ -932,7 +931,6 @@ def tested(options: Options, runner: RunnerOptions) -> Result[i32, str]:
     if project_file(manifest)?:
         collected = project_cases(options, runner)?
     elif path.is_dir():
-        refuse_misnamed_files([manifest])?
         collected = module_cases(options, runner, directory_test_sources(path)?, path)?
     else:
         collected = module_cases(options, runner, [path], path.parent())?
@@ -1150,8 +1148,11 @@ def print_description(options: Options) -> None:
     """
     # 1. Options that only a run or build understands are refused with the usage exit status.
     # 2. A unit that cannot be described against the toolchain ends the command with status 1.
+    source = Path(options.path)
+    if let Err(reason) = command_project(source, report_retired=true):
+        fail(f"oven describe-unit: {reason}", 1)
     consumer_crumb = get_or("INCAN_DESCRIBE_SEARCH_INDEX", "") == "crumb"
-    match describe_native(Path(options.path), options.profile, options.request, options.unattended, consumer_crumb):
+    match describe_native(source, options.profile, options.request, options.unattended, consumer_crumb):
         Err(reason) => fail(f"oven describe-unit: {reason}", 1)
         Ok(unit) =>
             if unit.trust_stop != "":

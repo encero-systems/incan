@@ -77,6 +77,67 @@ pub def test_locked_build_requires_the_lock_spelling() -> Result[None, str]:
     return Ok(None)
 
 
+pub def test_project_commands_refuse_a_misnamed_optional_lock() -> Result[None, str]:
+    """A missing canonical lock must never let a command use or create a sibling with another spelling."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    write_project(root, "loaf.toml")?
+    wrong = root.joinpath("Oven.lock")
+    write(wrong, "")?
+    commands = [
+        ("incan", ["build"]),
+        ("incan", ["run"]),
+        ("incan", ["test"]),
+        ("incan", ["check"]),
+        ("incan", ["fmt", "--check"]),
+        ("oven", ["lock"]),
+        ("oven", ["add", "crates-io/toml", "--version", "0.9"]),
+        ("oven", ["update"]),
+    ]
+    for surface, arguments in commands:
+        code, error = invoke(root, surface, arguments)?
+        assert code == 1, f"{surface} {arguments}: got exit {code}, {error}"
+        assert "found `Oven.lock`; expected `oven.lock`. Rename the file to `oven.lock`." in error, error
+    names = [entry.name() for entry in io_result(root.iterdir())?]
+    assert "Oven.lock" in names
+    assert "oven.lock" not in names
+    return Ok(None)
+
+
+pub def test_project_commands_check_nearer_manifest_spelling() -> Result[None, str]:
+    """A discoverable exact ancestor cannot hide a nearer differently spelled manifest."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    write_project(root, "loaf.toml")?
+    nearer = root.joinpath("nearer")
+    write_project(nearer, "Loaf.toml")?
+    commands = [
+        ("incan", ["build"]),
+        ("incan", ["run"]),
+        ("incan", ["test"]),
+        ("incan", ["check"]),
+        ("incan", ["fmt", "--check"]),
+        ("oven", ["lock"]),
+        ("oven", ["add", "crates-io/toml", "--version", "0.9"]),
+        ("oven", ["update"]),
+    ]
+    for surface, arguments in commands:
+        code, error = invoke(nearer, surface, arguments)?
+        assert code == 1, f"{surface} {arguments}: got exit {code}, {error}"
+        assert "found `Loaf.toml`; expected `loaf.toml`. Rename the file to `loaf.toml`." in error, error
+    match overlay_entry(nearer.joinpath("src/main.incn")):
+        Err(error) => assert "found `Loaf.toml`; expected `loaf.toml`." in error, error
+        Ok(path) => assert false, f"editor selected {path.0} with a nearer wrongly named manifest"
+    # A filesystem that can store both spellings must select the exact entry.
+    exact = nearer.joinpath("loaf.toml")
+    if not exact.exists():
+        write(exact, MANIFEST)?
+        assert overlay_entry(nearer.joinpath("src/main.incn"))? == nearer.joinpath("src/main.incn")
+        code, error = invoke(nearer, "oven", ["lock"])?
+        assert code == 0, error
+    return Ok(None)
+
+
 def write_project(root: Path, manifest: str) -> Result[None, str]:
     """Materialize one independent CLI probe without adding a case-only fixture to Git."""
     io_result(root.joinpath("src").mkdir(true, true))?

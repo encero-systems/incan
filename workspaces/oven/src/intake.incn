@@ -6,7 +6,7 @@ authorizing compilation.
 from std.toml import TomlValue
 from std.encoding.hex import hexlify
 from std.fs import Path
-from project_files import project_file
+from project_files import project_lock_for_intake
 from std.hash import sha256
 from std.graph import Dag, NodeId
 from manifest_errors import IntakeError, IntakeErrorKind
@@ -164,7 +164,7 @@ model ManifestStore:
         path = lock_path(root)
         mut text = self.resolved(path.0)
         if text is None:
-            present = project_file(path).map_err((error) => refusal(path.0, [], IntakeErrorKind.Invalid, error))?
+            present = project_lock_for_intake(path).map_err((error) => refusal(path.0, [], IntakeErrorKind.Invalid, error))?
             if not present:
                 return Ok(None)
             match read(path):

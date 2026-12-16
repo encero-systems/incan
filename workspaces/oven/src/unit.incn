@@ -6,7 +6,7 @@ The compiler reads no manifest; it reads this. Its fields are the compiler's `in
 from request_environment import get_or
 from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
-from project_files import MANIFEST_NAME, project_file, refuse_misnamed_files
+from project_files import MANIFEST_NAME, discover_project_file, project_file
 from std.fs.locking import FileLock
 from std.json import JsonValue
 from bakery_records import FactFile
@@ -302,11 +302,11 @@ pub def project_root_of(source: Path) -> Option[Path]:
     return None
 
 
-pub def command_project(operand: Path) -> Result[Option[Path], str]:
-    """Select the project for a file or directory operand, leaving retired-manifest reporting to the command."""
+pub def command_project(operand: Path, report_retired: bool = false) -> Result[Option[Path], str]:
+    """Select a file or directory operand's project, inspecting each missed manifest before moving up."""
     if operand.is_dir():
-        return owning_project(operand.joinpath(MANIFEST_NAME), report_retired=false, list_misses=true)
-    return owning_project(operand, report_retired=false, list_misses=true)
+        return owning_project(operand.joinpath(MANIFEST_NAME), report_retired, list_misses=true)
+    return owning_project(operand, report_retired, list_misses=true)
 
 
 pub def discovered_project(source: Path) -> Result[Option[Path], str]:
@@ -318,13 +318,18 @@ def owning_project(
     source: Path, report_retired: bool, list_misses: bool,
 ) -> Result[Option[Path], str]:
     """
-    Resolve the nearest project before looking at directory entries. A project may place a file outside all its
-    workspace members. Only after exhaustion may a manifest-free request proceed on its own.
+    Resolve the nearest project. Command operands inspect each missed directory before considering its parent.
+    Internal source selection can use exact probes after command admission.
     """
     candidates = manifest_candidates(source)
     for manifest in candidates:
         directory = manifest.parent()
-        if project_file(manifest)?:
+        mut present = false
+        if list_misses:
+            present = discover_project_file(manifest)?
+        else:
+            present = project_file(manifest)?
+        if present:
             if stands_alone(source, directory):
                 return Ok(None)
             return Ok(Some(directory))
@@ -332,8 +337,6 @@ def owning_project(
             if report_retired:
                 return Err(reason)
             return Ok(None)
-    if list_misses:
-        refuse_misnamed_files(candidates)?
     return Ok(None)
 
 

@@ -11,7 +11,7 @@ removes members from that set.
 
 from std import toml
 from std.fs import Path
-from project_files import MANIFEST_NAME, project_file, refuse_misnamed_files
+from project_files import MANIFEST_NAME, discover_project_file, project_file
 from std.fs.glob import matches
 from std.json import JsonValue
 from std.toml import TomlValue
@@ -148,14 +148,15 @@ pub model Workspace:
                 found.append(path.0)
         return found
 
-    def lock_report(self, lock: Path) -> JsonValue:
+    def lock_report(self, lock: Path) -> Result[JsonValue, str]:
         """
         The canonical lock as 0.5.1 reported it: its path, whether it is a file, the stale member-local locks, and its
         `state`: `missing`, `invalid` with the reader's `error`, or `present` with the lock's graph identity as its
         `fingerprint`.
         """
         mut state: Dict[str, JsonValue] = {"status": JsonValue.string("missing")}
-        if lock.exists():
+        present = discover_project_file(lock)?
+        if present:
             match read_lock(lock):
                 Ok(found) =>
                     state["status"] = JsonValue.string("present")
@@ -165,10 +166,10 @@ pub model Workspace:
                     state["error"] = JsonValue.string(reason)
         mut report: Dict[str, JsonValue] = {}
         report["canonical_path"] = JsonValue.string(lock.0)
-        report["exists"] = JsonValue.bool(lock.is_file())
+        report["exists"] = JsonValue.bool(present)
         report["state"] = JsonValue.object(state)
         report["stale_member_local_locks"] = JsonValue.array([JsonValue.string(path) for path in self.stale_locks()])
-        return JsonValue.object(report)
+        return Ok(JsonValue.object(report))
 
     pub def inspection_document(self, origin: ScopeOrigin, members: list[Member], lock: Path) -> Result[str, str]:
         """The versioned JSON form of `oven workspace inspect`."""
@@ -196,7 +197,7 @@ pub model Workspace:
             "selected_scope": JsonValue.object(
                 {"origin": JsonValue.string(origin.value()), "members": JsonValue.array(scope)},
             ),
-            "lock": self.lock_report(lock),
+            "lock": self.lock_report(lock)?,
         }
         fields["capabilities"] = JsonValue.object(
             {"status": JsonValue.string(CAPABILITY_STATUS), "reason": JsonValue.string(CAPABILITY_REASON)},
@@ -249,21 +250,17 @@ pub def find_workspace(start: Path) -> Result[Workspace, str]:
     mut directory = start.absolute().map_err((error) => f"cannot {error.message()}")?
     if start.0 == ".":
         directory = Path.cwd().map_err((error) => f"cannot read the working directory: {error.message()}")?
-    mut missed: list[Path] = []
     while true:
         manifest = directory.joinpath(MANIFEST_NAME)
-        if project_file(manifest)?:
+        if discover_project_file(manifest)?:
             document = toml.parse(read(manifest)?).map_err((error) => f"{manifest.0}: {error.message()}")?
             declares = "workspace" in document.as_table().map_err((error) => f"{manifest.0}: {error.message()}")?
             if declares:
                 return read_workspace(directory, manifest, document)
-        else:
-            missed.append(manifest)
         parent = directory.parent()
         if parent.0 == directory.0 or parent.0 == "":
             break
         directory = parent
-    refuse_misnamed_files(missed)?
     return Err(f"no loaf.toml with a [workspace] table at or above {start.0}")
 
 
@@ -295,8 +292,7 @@ def read_workspace(root: Path, manifest: Path, document: TomlValue) -> Result[Wo
         if is_excluded(relative, excluded):
             continue
         member_manifest = root.joinpath(relative).joinpath(MANIFEST_NAME)
-        if not project_file(member_manifest)?:
-            refuse_misnamed_files([member_manifest])?
+        if not discover_project_file(member_manifest)?:
             return Err(f"{manifest.0}: workspace member `{relative}` has no loaf.toml")
         member_document = toml
             .parse(read(member_manifest)?)

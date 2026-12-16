@@ -7,7 +7,7 @@ The dependency commands (RFC 118, RFC 125): `oven dependency add|list|remove`, w
 from rust::std::io import IsTerminal, Write, stderr, stdin
 from rust::std::string import String as RustString
 from std.fs import Path
-from project_files import project_file
+from project_files import discover_project_file
 from cli_help import refused_option
 from error_text import intake_result
 from dependency_plans import (
@@ -28,7 +28,7 @@ from lock_format import lock_path, read_lock_text
 from workspace_inheritance import root_members
 from pub::incan_platform.error_text import io_result
 from manifest_intent import parse_document
-from project_lock import LockCommand, lock_project, locked_report, root_project
+from project_lock import LockCommand, lock_project_at, locked_report, root_project
 from rust_registry import read_registry_units
 from toolchain import load_toolchain
 
@@ -120,11 +120,12 @@ pub def dependency_command(request: DependencyRequest) -> Result[list[str], str]
             original = read(manifest)?
             if request.verb == DependencyVerb.List:
                 return listed_dependencies(original, manifest.0)
+            existing = discover_project_file(lock_path(root))?
             # 2. Only a changed text is written.
             mut planned = ManifestChange(text=original, report=[])
             mut moving: list[str] = []
             if request.verb == DependencyVerb.Update:
-                update = update_plan(request.name, original, manifest.0)?
+                update = update_plan(request.name, original, manifest.0, existing)?
                 planned = update[0]
                 moving = update[1]
             else:
@@ -134,14 +135,14 @@ pub def dependency_command(request: DependencyRequest) -> Result[list[str], str]
             # 3. The lock decides; a refused lock leaves the manifest as it was.
             if planned.text != original:
                 write(manifest, planned.text)?
-            match lock_project(LockCommand(path=root.0, moving=moving)):
+            match lock_project_at(root, LockCommand(path=root.0, moving=moving), existing):
                 Ok(locked) => return Ok(planned.report + locked_report(locked))
                 Err(reason) =>
                     write(manifest, original)?
                     return Err(f"{reason}\n{manifest.0} is unchanged")
 
 
-def update_plan(name: str, original: str, manifest: str) -> Result[tuple[ManifestChange, list[str]], str]:
+def update_plan(name: str, original: str, manifest: str, existing: bool) -> Result[tuple[ManifestChange, list[str]], str]:
     """
     `oven update [NAME]`: a NAME that is a Git dependency moves that dependency's revision alone, which resolves again
     instead of keeping its lock pin (RFC 117), and a NAME that is a local Loaf admitted by copy is admitted again from
@@ -153,7 +154,7 @@ def update_plan(name: str, original: str, manifest: str) -> Result[tuple[Manifes
         request = revisions[name]
         change = ManifestChange(text=original, report=[f"{name}: {request.spelled()} resolved again"])
         return Ok((change, [request.key()]))
-    admitted = admitted_locals(original, manifest)?
+    admitted = admitted_locals(original, manifest, existing)?
     if name in admitted:
         change = ManifestChange(text=original, report=[f"{name}: admitted again from {admitted[name]}"])
         return Ok((change, [local_key(name)]))
@@ -169,7 +170,7 @@ def update_plan(name: str, original: str, manifest: str) -> Result[tuple[Manifes
     return Ok((ManifestChange(text=planned.text, report=report), moving))
 
 
-def admitted_locals(original: str, manifest: str) -> Result[Dict[str, str], str]:
+def admitted_locals(original: str, manifest: str, existing: bool) -> Result[Dict[str, str], str]:
     """
     The local Loaves admitted by copy that `oven update NAME` can name, by name, each with its path from the root:
     those the root's lock pins, and the path dependencies that are no workspace members, which a consumer without a
@@ -179,7 +180,7 @@ def admitted_locals(original: str, manifest: str) -> Result[Dict[str, str], str]
     root = Path(manifest).parent()
     mut found: Dict[str, str] = {}
     path = lock_path(root)
-    if project_file(path)?:
+    if existing:
         for entry in read_lock_text(read(path)?, path.0)?.loaves:
             if entry.origin == "path" and entry.checksum != "":
                 found[entry.name] = entry.path
