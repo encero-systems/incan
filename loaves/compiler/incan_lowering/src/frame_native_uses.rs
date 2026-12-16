@@ -764,8 +764,8 @@ impl FrameSelection<'_> {
             dependencies.externals.push(declaration);
             return Ok(());
         }
-        if let Some(selected) = call.frozen_sequence_input() {
-            return crate::frame_sequence_builtins::declare_frozen_sequence(
+        if let Some(selected) = call.nonlocal_sequence_input() {
+            return crate::frame_sequence_builtins::declare_nonlocal_sequence(
                 self,
                 selected,
                 intrinsics,

@@ -1077,7 +1077,7 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
     issue_fixture_module(directory, source, check()?)?;
     let (plan, headers, checked) = prepare_frames(directory, "library", &[])?;
     let eager = eager_fixture_plan_for(directory, source, "library", &[], check()?)?;
-    assert_eq!(plan.exports.len(), 11);
+    assert_eq!(plan.exports.len(), 13);
     assert_eq!(plan.exports, eager.exports);
     assert_eq!(plan.statics, eager.statics);
     assert_eq!(plan.externals, eager.externals);
@@ -1086,7 +1086,7 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
         .enumerate()
         .filter(|(_, header)| header.name.starts_with("__incan_cell_body_"))
         .collect();
-    assert_eq!(accessors.len(), 6);
+    assert_eq!(accessors.len(), 4);
     for (position, header) in accessors.into_iter().rev() {
         assert!(checked.checked_input(position)?.is_some());
         let product = checked.claim_from(position, &plan)?;

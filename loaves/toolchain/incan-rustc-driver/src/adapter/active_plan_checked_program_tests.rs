@@ -189,19 +189,20 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
         compare_fresh_program(path, revision, &current)?;
         previous = current;
     }
-    verify_frozen_program()
+    verify_checked_program(FROZEN_READS, "frozen-reads")?;
+    verify_checked_program(super::role_tests::STATIC_OPERATIONS, "static-operations")
 }
 
-/// Run frozen reads and conversions from independently issued checked program frames.
-fn verify_frozen_program() -> Result<(), Box<dyn std::error::Error>> {
+/// Run a focused probe through two independent checked native program sessions.
+fn verify_checked_program(source: &str, revision: &str) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path();
-    issue_fixture(path, FROZEN_READS)?;
+    issue_fixture(path, source)?;
     let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
     fs::write(path.join("unit.json"), descriptor)?;
     fs::create_dir(path.join("native"))?;
     compile_program(path)?;
     let output = path.join(EXECUTABLE);
     assert!(Command::new(&output).status()?.success());
-    compare_fresh_program(path, "frozen-reads", &fs::read(output)?)
+    compare_fresh_program(path, revision, &fs::read(output)?)
 }
