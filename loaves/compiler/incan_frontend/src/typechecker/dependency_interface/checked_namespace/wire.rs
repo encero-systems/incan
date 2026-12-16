@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use incan_semantics_core::body_ir::SharedIdentities;
+use incan_semantics_core::body_ir::{IdentityScope, SharedIdentities};
 use incan_semantics_core::executable_representation::ExecutableRepresentationError;
+use incan_semantics_core::{CanonicalSymbolId, TraitTokenIdentity};
 
 use crate::numeric_conversions::recorded_length;
 
@@ -302,6 +303,33 @@ impl<K: Project + Ord, T: Project> Project for BTreeMap<K, T> {
             }
         }
         Ok(result)
+    }
+}
+impl Project for IdentityScope {
+    /// Encode checked and native bindings in their common, sorted nominal map form.
+    fn project(&self) -> Cell {
+        Cell::Map(
+            self.iter()
+                .map(|(name, binding)| (name.project(), binding.project()))
+                .collect(),
+        )
+    }
+
+    /// Admit the same flat map and duplicate-key checks used for other checked typed maps.
+    fn restore(value: Cell) -> Result<Self, String> {
+        BTreeMap::<String, CanonicalSymbolId>::restore(value).map(Self::from)
+    }
+}
+
+impl Project for TraitTokenIdentity {
+    /// Project the original canonical identity for a type token in a checked namespace.
+    fn project(&self) -> Cell {
+        (**self).project()
+    }
+
+    /// Restore the canonical identity through the same namespace schema.
+    fn restore(value: Cell) -> Result<Self, String> {
+        CanonicalSymbolId::restore(value).map(Self::from)
     }
 }
 

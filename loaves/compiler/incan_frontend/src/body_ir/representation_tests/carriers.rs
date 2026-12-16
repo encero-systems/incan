@@ -337,7 +337,9 @@ fn assert_conflicting_carrier_owner_is_kept(
         .ok_or("missing conflict provider")?;
     let mut foreign = declaration.canonical.clone();
     foreign.declaration_name = "ForeignValue".to_owned();
-    std::sync::Arc::make_mut(&mut declaration.named_type_identities).insert(key.to_owned(), foreign.clone());
+    std::sync::Arc::make_mut(&mut declaration.named_type_identities)
+        .make_mut()
+        .insert(key.to_owned(), foreign.clone());
     super::nominal_carriers::retain(
         &mut conflict,
         provider_facts,
@@ -357,6 +359,8 @@ fn assert_conflicting_carrier_owner_is_kept(
 /// Prove a module's bodies start from one identity map built once for the module rather than a copy each: the
 /// module-wide checked bindings can outweigh the bodies themselves.
 pub(super) fn assert_module_bodies_share_one_identity_map() -> Result<(), Box<dyn std::error::Error>> {
+    use super::IncanType;
+
     let source = "model Value:\n    number: int\ndef forward(value: Value) -> Value:\n    return value\ndef total(value: Value) -> int:\n    return value.number\n";
     let (_, _, module) = checked_seed(source)?;
     let map = |name: &str| {
@@ -370,6 +374,55 @@ pub(super) fn assert_module_bodies_share_one_identity_map() -> Result<(), Box<dy
     assert!(
         std::sync::Arc::ptr_eq(map("forward")?, map("total")?),
         "each body built its own copy of the module identity map"
+    );
+
+    let owner = module
+        .nominal_declarations
+        .first()
+        .ok_or("missing value model")?
+        .canonical
+        .clone();
+    let method = module
+        .bodies
+        .iter()
+        .find_map(|body| body.canonical.clone())
+        .ok_or("missing callable identity")?;
+    let mut scope = TypeCheckInfo::default();
+    scope
+        .declarations
+        .named_type_identities
+        .insert("Value".to_owned(), owner.clone());
+    let mut arguments = bir::BodyIrModule::declarations_only("arguments".to_owned());
+    arguments.trait_implementations.push(bir::TraitImplementation {
+        owner: owner.clone(),
+        method: method.clone(),
+        implementation: method,
+        slot_arguments: vec![IncanType::Named("Value".to_owned())],
+        type_arguments: vec![bir::TraitTypeArgument {
+            parameter: "T".to_owned(),
+            argument: IncanType::Named("Value".to_owned()),
+        }],
+    });
+    super::nominal_carriers::retain(
+        &mut arguments,
+        &scope,
+        crate::body_ir::ContextModules::default(),
+        &std::collections::HashSet::new(),
+    );
+    let mut extra_maps = 0;
+    scope.body_ir_identity_bases.retained(|| {
+        extra_maps += 1;
+        std::collections::BTreeMap::new()
+    });
+    assert_eq!(extra_maps, 0, "trait arguments bypassed the checked scope memo");
+    let expected = IncanType::Named(bir::nominal_carrier_key(&owner).ok_or("missing model carrier")?);
+    let [implementation] = arguments.trait_implementations.as_slice() else {
+        return Err("missing checked trait arguments".into());
+    };
+    assert_eq!(implementation.slot_arguments, [expected.clone()]);
+    assert_eq!(
+        implementation.type_arguments.first().map(|binding| &binding.argument),
+        Some(&expected)
     );
     Ok(())
 }
@@ -511,7 +564,9 @@ pub model MetadataFacts:
             let key = bir::nominal_carrier_key(&declaration.canonical).ok_or("missing source carrier key")?;
             let mut published = seed.clone();
             for value in &mut published.nominal_declarations {
-                std::sync::Arc::make_mut(&mut value.named_type_identities).remove(&key);
+                std::sync::Arc::make_mut(&mut value.named_type_identities)
+                    .make_mut()
+                    .remove(&key);
             }
             super::nominal_carriers::retain_published_module(&mut published);
             let retained = published

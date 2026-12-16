@@ -11,6 +11,41 @@ use crate::loaf_index::{LoafIdentity, LoafIndex};
 use crate::typechecker::TypeChecker;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
+/// Public declarations that see the same accepted import bindings keep one checked origin table.
+#[test]
+fn public_exports_share_their_checked_nominal_origins() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let tokens = installed(
+        directory.path(),
+        &published_root("tokens", "pub type Token = newtype str\n", LoafIndex::default())?,
+    )?;
+    let program = parse(
+        "from pub::tokens import Token\n\npub def first(value: Token) -> Token:\n    return value\n\npub def second(value: Token) -> Token:\n    return value\n",
+    )?;
+    let mut checker = TypeChecker::new();
+    checker.set_current_package_identity(Some("consumer".to_owned()));
+    checker.set_loaves(Arc::new(LoafIndex::new([tokens])?));
+    checker
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    let exports = crate::library_exports::collect_checked_public_exports(&program, &checker);
+    let [first, second] = exports.as_slice() else {
+        return Err("expected two checked public exports".into());
+    };
+    assert!(
+        first
+            .identity
+            .type_origins
+            .values()
+            .any(|origin| { origin.provider.name == "tokens" && origin.canonical.declaration_name == "Token" })
+    );
+    let first_origins: &std::collections::BTreeMap<_, _> = &first.identity.type_origins;
+    let second_origins: &std::collections::BTreeMap<_, _> = &second.identity.type_origins;
+    assert!(std::ptr::eq(first_origins, second_origins));
+    Ok(())
+}
+
 /// Trait projections retain checked owners but do not require nominal layout reconstruction.
 #[test]
 fn trait_alias_origins_are_not_nominal_layout_requests() -> Result<(), Box<dyn std::error::Error>> {

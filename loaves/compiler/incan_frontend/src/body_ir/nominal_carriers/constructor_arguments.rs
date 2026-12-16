@@ -5,6 +5,7 @@ use super::{
 };
 use crate::body_ir::ContextModules;
 use incan_semantics_core::CompilerNodeId;
+use incan_semantics_core::body_ir::NominalLookup;
 use std::collections::BTreeMap;
 
 /// Immutable declaration facts shared while individual frames retain their use-site argument carriers.
@@ -79,7 +80,7 @@ pub(super) fn retain_comparison(
 fn field_context<'declaration>(
     operand: &bir::Operand,
     locals: &[bir::LocalDecl],
-    identities: &Identities,
+    identities: &dyn NominalLookup,
     declarations: &'declaration ConstructorCarriers,
 ) -> Option<(&'declaration IncanType, &'declaration Identities)> {
     let bir::Operand::Place(read) = operand else {
@@ -99,7 +100,7 @@ fn field_context<'declaration>(
     let IncanType::Named(owner) = &local.ty else {
         return None;
     };
-    let declaration = declarations.get(identities.get(owner)?)?;
+    let declaration = declarations.get(identities.binding(owner)?)?;
     let slot = declaration
         .field_identities
         .iter()

@@ -50,12 +50,15 @@ pub fn model_type(
             represented,
             source_file,
         )?])),
-        IncanType::Trait(identity) => Ok(PlanType::Trait(authored_plan_symbol_id(
-            identity,
-            source_file,
-            &constructors.source_files,
-            &constructors.package_versions,
-        )?)),
+        IncanType::Trait(identity) => Ok(PlanType::Trait(
+            authored_plan_symbol_id(
+                identity,
+                source_file,
+                &constructors.source_files,
+                &constructors.package_versions,
+            )?
+            .into(),
+        )),
         IncanType::Function { params, return_type } => function_pointer_type(params, return_type),
         IncanType::Tuple(_) => retained_model_type(constructors, declarations, ty),
         IncanType::Decimal { .. } => Ok(PlanType::Decimal),

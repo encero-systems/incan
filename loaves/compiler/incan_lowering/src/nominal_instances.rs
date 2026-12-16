@@ -767,7 +767,7 @@ pub fn close_layout(instance: &NominalInstance) -> Result<NominalDeclaration, St
     }
     result.native_type_arguments = instance.arguments.clone();
     if !instance.argument_identities.is_empty() {
-        let identities = std::sync::Arc::make_mut(&mut result.named_type_identities);
+        let identities = std::sync::Arc::make_mut(&mut result.named_type_identities).make_mut();
         for (key, identity) in &instance.argument_identities {
             identities.entry(key.clone()).or_insert_with(|| identity.clone());
         }

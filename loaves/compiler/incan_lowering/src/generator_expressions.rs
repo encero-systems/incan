@@ -95,7 +95,7 @@ pub fn source_generator(builder: &mut Builder, value: Operand, span: &SourceSpan
             return owned_source(builder, "set_generator", element, ty.clone(), result, value, span);
         }
         PlanType::ZipIterator(left, right) => {
-            let result = PlanType::Generator(ListLeaf::Tuple(vec![left.clone(), right.clone()]), 0);
+            let result = PlanType::Generator(ListLeaf::Tuple(vec![(**left).clone(), (**right).clone()]), 0);
             let output = temporary(builder, result.clone(), span);
             let path = "incan_native_runtime::zip_lists_generator";
             let types = vec![tuple_element_type(left), tuple_element_type(right)];

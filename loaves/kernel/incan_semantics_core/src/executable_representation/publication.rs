@@ -227,7 +227,7 @@ pub(super) fn project_compiled_frame(
         checked_input_profile,
         explicit_input_bindings,
         returned_view: source.returned_view.clone(),
-        named_type_identities: std::sync::Arc::new(audit.used_nominal_types),
+        named_type_identities: crate::body_ir::IdentityScope::share(audit.used_nominal_types),
         locals,
         params,
         param_locals: source.param_locals.clone(),
@@ -396,7 +396,7 @@ fn project_body_at(
         .parameters(&mut body.params)
         .and_then(|()| audit.statements(&mut Arc::make_mut(&mut body.block).stmts))
         .inspect_err(|_| *refusal_site = audit.refusal_site)?;
-    body.named_type_identities = std::sync::Arc::new(audit.used_nominal_types);
+    body.named_type_identities = crate::body_ir::IdentityScope::share(audit.used_nominal_types);
     require_module_initialization(module, &mut audit.requirements);
     Ok(ProjectedBody {
         body,
@@ -513,7 +513,7 @@ pub(super) fn project_nominal(
         }
         audit.used_nominal_types.insert(carrier, nominal.canonical.clone());
     }
-    nominal.named_type_identities = audit.used_nominal_types.into();
+    nominal.named_type_identities = crate::body_ir::IdentityScope::share(audit.used_nominal_types);
     // A selection the inventory cannot supply leaves the layout as it was: a consumer that omits such a field still
     // refuses at its own lowering, naming the callee, while every consumer that supplies it keeps the layout.
     let callables = selected_native_calls(&native_calls, native_callables).unwrap_or_default();
@@ -543,7 +543,7 @@ pub(super) fn project_enum(
             audit.ty(ty)?;
         }
     }
-    value.named_type_identities = audit.used_nominal_types.into();
+    value.named_type_identities = crate::body_ir::IdentityScope::share(audit.used_nominal_types);
     Ok((value, audit.requirements))
 }
 
@@ -565,11 +565,12 @@ pub(super) fn project_static(
         return Err(CoverageReason::UnresolvedReference);
     }
     let mut value = source.clone();
-    let checked_types = match &source.initial {
-        crate::body_ir::StaticInitializer::Computed(body) => (*body.named_type_identities).clone(),
-        _ => BTreeMap::new(),
+    let empty = BTreeMap::new();
+    let checked_types: &dyn crate::body_ir::NominalLookup = match &source.initial {
+        crate::body_ir::StaticInitializer::Computed(body) => body.named_type_identities.as_ref(),
+        _ => &empty,
     };
-    let mut audit = PublicationAudit::new(module, library, eligible, &checked_types);
+    let mut audit = PublicationAudit::new(module, library, eligible, checked_types);
     audit.identity(&mut value.canonical, false)?;
     audit.ty(&value.ty)?;
     if let crate::body_ir::StaticInitializer::Computed(body) = &source.initial {
@@ -591,7 +592,7 @@ pub(super) fn project_type_alias(
     let mut audit = PublicationAudit::new(module, library, eligible, &source.named_type_identities);
     audit.identity(&mut value.canonical, false)?;
     audit.ty(&value.ty)?;
-    value.named_type_identities = audit.used_nominal_types.into();
+    value.named_type_identities = crate::body_ir::IdentityScope::share(audit.used_nominal_types);
     Ok((value, audit.requirements))
 }
 
@@ -696,7 +697,7 @@ struct PublicationAudit<'a> {
     library: &'a str,
     eligible: &'a BTreeSet<CanonicalSymbolId>,
     nominal_types: BTreeMap<String, CanonicalSymbolId>,
-    checked_nominal_types: &'a BTreeMap<String, CanonicalSymbolId>,
+    checked_nominal_types: &'a dyn crate::body_ir::NominalLookup,
     nominal_declarations: &'a [crate::body_ir::NominalDeclaration],
     /// Metadata-selected native storage uses the same item inventory as executable layout planning.
     native_types: BTreeMap<String, CanonicalSymbolId>,

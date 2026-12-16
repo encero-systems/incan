@@ -105,9 +105,9 @@ fn signatures(module: &bir::BodyIrModule) -> Vec<Signature> {
 }
 
 /// Only native owners with retained declaration identity participate; source models and open types keep their ABI.
-fn native_owner(ty: &IncanType, identities: &std::collections::BTreeMap<String, CanonicalSymbolId>) -> bool {
+fn native_owner(ty: &IncanType, identities: &dyn incan_semantics_core::body_ir::NominalLookup) -> bool {
     let IncanType::Named(name) = ty else { return false };
-    identities.get(name).is_some_and(|identity| {
+    identities.binding(name).is_some_and(|identity| {
         identity.kind == SemanticSourceTargetKind::RustItem && matches!(identity.origin, SymbolOrigin::RustCrate(_))
     })
 }

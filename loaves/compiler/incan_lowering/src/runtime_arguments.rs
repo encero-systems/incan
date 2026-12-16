@@ -99,7 +99,7 @@ pub fn runtime_argument(types: &RuntimeTypes<'_>, ty: &PlanType) -> Result<Incan
             }
             IncanType::TypeToken(Box::new(runtime_argument(types, &represented[0])?))
         }
-        PlanType::Trait(identity) => IncanType::Trait(native_canonical_symbol_id(identity)?),
+        PlanType::Trait(identity) => IncanType::Trait(native_canonical_symbol_id(identity)?.into()),
         PlanType::Generator(leaf, depth) => generic(
             "Generator".into(),
             vec![nested_lists(runtime_argument(types, &list_leaf_type(leaf))?, *depth)],

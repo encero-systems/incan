@@ -230,7 +230,7 @@ fn read_native_type_at(
             pointee: Box::new(read_native_type_at(positions, fields, depth + 1)?),
         },
         "native-c-char" => IncanType::NativeCChar,
-        "trait" => IncanType::Trait(positions.canonical_type(next(fields)?)?),
+        "trait" => IncanType::Trait(positions.canonical_type(next(fields)?)?.into()),
         _ => return Err(NodeBindingError::MissingNode),
     })
 }

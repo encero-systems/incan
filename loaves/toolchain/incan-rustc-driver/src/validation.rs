@@ -3,6 +3,7 @@
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::surface::constructors::{self, ConstructorId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
+use incan_mir_plan_native::SharedPlanValue;
 use incan_mir_plan_native::record_types::{CanonicalSymbolId, DeclarationKind, SymbolNamespace, SymbolOrigin};
 use std::collections::BTreeSet;
 
@@ -130,7 +131,7 @@ enum Scalar {
     FrozenCollectionRef(String, Vec<Scalar>),
     TypeToken(Vec<Scalar>),
     /// Canonical source trait identity carried only inside a type token.
-    Trait(CanonicalSymbolId),
+    Trait(SharedPlanValue<CanonicalSymbolId>),
     StaticText,
     StaticBytes,
     ValidationError,

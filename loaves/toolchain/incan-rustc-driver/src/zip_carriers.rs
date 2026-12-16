@@ -16,12 +16,12 @@ pub(crate) fn alias_name(left: &TupleElement, right: &TupleElement) -> String {
 }
 
 /// Retain zip shapes occurring inside native callable and reference signatures without deriving new element facts.
-fn retain_shapes(ty: &PlanType, shapes: &mut Vec<(TupleElement, TupleElement)>) {
+fn retain_shapes<'a>(ty: &'a PlanType, shapes: &mut Vec<(&'a TupleElement, &'a TupleElement)>) {
     match ty {
         PlanType::ZipIterator(left, right)
         | PlanType::ZipIteratorRef(left, right)
         | PlanType::ZipIteratorMutRef(left, right) => {
-            let pair = (left.clone(), right.clone());
+            let pair = (&**left, &**right);
             if !shapes.contains(&pair) {
                 shapes.push(pair);
             }
@@ -46,7 +46,7 @@ fn retain_shapes(ty: &PlanType, shapes: &mut Vec<(TupleElement, TupleElement)>) 
 }
 
 /// Collect every required alias, including a zip used only by a runtime frame or native callable parameter.
-fn shapes(plan: &Plan) -> Vec<(TupleElement, TupleElement)> {
+fn shapes(plan: &Plan) -> Vec<(&TupleElement, &TupleElement)> {
     let mut shapes = Vec::new();
     for function in &plan.functions {
         retain_shapes(&function.return_type, &mut shapes);
@@ -61,7 +61,7 @@ fn shapes(plan: &Plan) -> Vec<(TupleElement, TupleElement)> {
         }
     }
     for carrier in &plan.zip_carriers {
-        let pair = (carrier.left.clone(), carrier.right.clone());
+        let pair = (&carrier.left, &carrier.right);
         if !shapes.contains(&pair) {
             shapes.push(pair);
         }
@@ -100,11 +100,11 @@ pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, Plan
             Ok(declarations::item(
                 ast::ItemKind::TyAlias(Box::new(ast::TyAlias {
                     defaultness: ast::Defaultness::Implicit,
-                    ident: Ident::new(Symbol::intern(&alias_name(&left, &right)), span),
+                    ident: Ident::new(Symbol::intern(&alias_name(left, right)), span),
                     generics: ast::Generics::default(),
                     after_where_clause: ast::WhereClause::default(),
                     bounds: Vec::new(),
-                    ty: Some(target(plan, &left, &right, span)?),
+                    ty: Some(target(plan, left, right, span)?),
                 })),
                 span,
             ))

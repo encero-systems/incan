@@ -16,7 +16,7 @@ pub use declaration::{
 };
 
 pub(crate) use declaration::address_implementation;
-pub(crate) use implementation_rows::ImplementationRows;
+pub(crate) use implementation_rows::{CheckedImplementations, ImplementationRows, RustSignatureView};
 pub(crate) use public_names::type_paths;
 pub use public_names::{RustPublicRoot, RustTypeIdentity, RustTypeNames, select_rust_type};
 use std::cell::{Cell, RefCell};
@@ -594,7 +594,7 @@ impl RustAbiCache {
 
     /// Read the selected path and its defining Rust crate from the same authoritative declaration row.
     pub fn get_with_origin(&self, path: &str) -> Result<Option<NativeLookup>, RustAbiCacheError> {
-        self.get_projected(path, None, false)
+        self.get_projected(path, None, RustSignatureView::Metadata)
     }
 
     /// Read the selected declaration through the consumer's native type resolver. Keep the defining signature
@@ -603,18 +603,14 @@ impl RustAbiCache {
         &self,
         path: &str,
         select: impl Fn(&str, RustTypeIdentity) -> Option<String>,
-        keep_signature: bool,
+        view: RustSignatureView<'_>,
     ) -> Result<Option<NativeLookup>, RustAbiCacheError> {
         if !self.contains(path) {
             return Ok(None);
         }
         let names = self.type_names()?.filter(|names| !names.definitions.is_empty());
         let project = |display: &str| names.and_then(|names| public_names::project(display, names, &select));
-        self.get_projected(
-            path,
-            names.map(|_| &project as &strings::PathProjection),
-            keep_signature,
-        )
+        self.get_projected(path, names.map(|_| &project as &strings::PathProjection), view)
     }
 
     /// Read a path's authoritative record and optionally project its metadata strings for the consumer.
@@ -622,11 +618,11 @@ impl RustAbiCache {
         &self,
         path: &str,
         project: Option<&strings::PathProjection>,
-        keep_signature: bool,
+        view: RustSignatureView<'_>,
     ) -> Result<Option<NativeLookup>, RustAbiCacheError> {
         if let Some(reader) = self.published_facts() {
             return reader
-                .get(path, project, keep_signature)
+                .get(path, project, view)
                 .map_err(|error| RustAbiCacheError::Item {
                     path: path.to_owned(),
                     source: Box::new(RustAbiCacheError::Record(error.to_string())),
@@ -638,7 +634,7 @@ impl RustAbiCache {
         if declaration::is_record_address(path) {
             return Ok(None);
         }
-        self.record(path, location, project, keep_signature)
+        self.record(path, location, project, view)
             .map(Some)
             .map_err(|source| RustAbiCacheError::Item {
                 path: path.to_owned(),
@@ -736,7 +732,10 @@ impl RustAbiCache {
         }
         for (path, &location) in &self.index {
             if !declaration::is_record_address(path) {
-                items.insert(path.clone(), self.record(path, location, None, false)?.item);
+                items.insert(
+                    path.clone(),
+                    self.record(path, location, None, RustSignatureView::Metadata)?.item,
+                );
             }
         }
         Ok(items)
@@ -748,7 +747,7 @@ impl RustAbiCache {
         path: &str,
         location: Location,
         project: Option<&strings::PathProjection>,
-        keep_signature: bool,
+        view: RustSignatureView<'_>,
     ) -> Result<NativeLookup, RustAbiCacheError> {
         #[cfg(test)]
         self.full_item_restorations.fetch_add(1, Ordering::Relaxed);
@@ -760,7 +759,7 @@ impl RustAbiCache {
                 .map_err(RustAbiCacheError::Record),
             Some((&1, projection)) => {
                 let selected = strings::decode(projection, &self.strings).map_err(RustAbiCacheError::Record)?;
-                self.declaration_item(path, selected, project, keep_signature)
+                self.declaration_item(path, selected, project, view)
             }
             _ => Err(malformed_cache()),
         }
@@ -773,7 +772,7 @@ impl RustAbiCache {
         path: &str,
         selected: declaration::PathRecord,
         project: Option<&strings::PathProjection>,
-        keep_signature: bool,
+        view: RustSignatureView<'_>,
     ) -> Result<NativeLookup, RustAbiCacheError> {
         let SelectedDefinition {
             key,
@@ -800,25 +799,26 @@ impl RustAbiCache {
                 definition.storage.as_deref().ok_or_else(malformed_cache)?,
                 &self.strings,
                 project,
-                |key| self.implementation(key, project),
+                |key| view.implementation(key, || self.implementation(key, project)),
             )?
         } else {
             (
                 self.definition_signature(
                     &definition.signature,
                     project.map(|project| {
-                        if keep_signature {
+                        if view.keeps_definition() {
                             &observe as &strings::PathProjection
                         } else {
                             project
                         }
                     }),
+                    view,
                 )?,
                 Vec::new(),
             )
         };
-        let defining_kind = if keep_signature && changed.get() {
-            Some(self.definition_signature(&definition.signature, None)?)
+        let defining_kind = if view.keeps_definition() && changed.get() {
+            Some(self.definition_signature(&definition.signature, None, view)?)
         } else {
             None
         };
@@ -855,9 +855,10 @@ impl RustAbiCache {
         &self,
         signature: &[u8],
         project: Option<&strings::PathProjection>,
+        view: RustSignatureView<'_>,
     ) -> Result<RustItemKind, RustAbiCacheError> {
         declaration::restore_signature(signature, &self.strings, project, |key| {
-            self.implementation(key, project)
+            view.implementation(key, || self.implementation(key, project))
         })
     }
 

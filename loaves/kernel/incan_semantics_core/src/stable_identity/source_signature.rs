@@ -1,12 +1,9 @@
 //! Position-independent source signatures, before executable carrier selection.
 
-use std::collections::BTreeMap;
-
 use serde::Serialize;
 
 use super::{DeclarationSignature, StableDeclarationId};
 use crate::body_ir::ImplementedTrait;
-use crate::facts::CanonicalSymbolId;
 use crate::types::{IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanType};
 
 /// Versioned identity profile shared by declaration producers and codegraph consumers.
@@ -54,7 +51,7 @@ struct SourceParameter {
 /// Inputs already resolved by the checker, never a resolver over raw source annotations.
 pub struct SourceSignatureContext<'a> {
     /// The declaration's own checked nominal lookup environment, including aliases and imported owners.
-    pub nominals: &'a BTreeMap<String, CanonicalSymbolId>,
+    pub nominals: &'a dyn crate::body_ir::NominalLookup,
     /// Checked type parameters in lexical order; inner binders shadow outer ones.
     pub binders: &'a [String],
 }
@@ -135,12 +132,12 @@ impl SourceSignatureContext<'_> {
     /// Read a checked nominal's edit-stable identity. Body semantic projections use this same boundary for native
     /// carrier keys; callers must supply checked bindings rather than infer authority from the key's bytes.
     pub(crate) fn nominal_identity(&self, name: &str) -> Option<StableDeclarationId> {
-        StableDeclarationId::from_canonical(self.nominals.get(name)?, None, None)
+        StableDeclarationId::from_canonical(self.nominals.binding(name)?, None, None)
     }
 
     /// Resolve nominal references through checked identities; never infer one by parsing a carrier name.
     fn named(&self, name: &str) -> Option<SourceType> {
-        if self.nominals.contains_key(name) {
+        if self.nominals.binding(name).is_some() {
             return self.nominal_identity(name).map(SourceType::Nominal);
         }
         // Builtin structural constructors have no source declaration. Arbitrary unknown names fail closed.

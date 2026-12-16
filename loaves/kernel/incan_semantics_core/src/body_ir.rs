@@ -60,6 +60,7 @@ mod bodies;
 mod callable_values;
 mod callees;
 mod enum_declarations;
+mod identity_scopes;
 mod locals_and_places;
 mod module_declarations;
 mod nominal_declarations;
@@ -93,6 +94,7 @@ pub use enum_declarations::{
     NewtypeStringConversion, ValueEnumBacking, ValueEnumDeclaration, ValueEnumVariantDeclaration,
     native_enum_declaration, native_enum_variant,
 };
+pub use identity_scopes::{IdentityBindings, IdentityScope, NominalLookup, SharedIdentities};
 pub use locals_and_places::{
     GlobalPlace, GlobalWritePolicy, LocalDecl, LocalId, LocalOrigin, Operand, Place, PlaceElem, PlaceOperand,
     PlaceRoot, ScopeId, ScopeInfo,
@@ -370,9 +372,6 @@ impl BodyIrModule {
 #[cfg(test)]
 mod tests;
 
-/// Checked nominal bindings shared by executable bodies and declaration layouts.
-pub type SharedIdentities = std::sync::Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>;
-
 /// Point bodies whose identity maps are equal at one shared map. A module's bodies are built from the same
 /// module-wide checked bindings, so most of them carry equal maps, and each map can be large; sharing keeps one
 /// allocation per distinct map rather than one per body. Contents, and so every encoded body record, are unchanged.
@@ -380,8 +379,7 @@ pub fn share_equal_identity_maps(bodies: &mut [Body]) {
     use std::hash::{Hash, Hasher};
     let mut distinct: std::collections::HashMap<u64, Vec<SharedIdentities>> = std::collections::HashMap::new();
     // Bodies built from their module's shared map arrive already shared; recognize those without hashing the map.
-    let mut kept: std::collections::HashSet<*const std::collections::BTreeMap<String, CanonicalSymbolId>> =
-        std::collections::HashSet::new();
+    let mut kept = std::collections::HashSet::new();
     for body in bodies {
         if kept.contains(&std::sync::Arc::as_ptr(&body.named_type_identities)) {
             continue;

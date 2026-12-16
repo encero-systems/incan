@@ -105,7 +105,7 @@ pub(crate) fn generic_loan_occurrences(body: &Body) -> Vec<SignatureLoan> {
 /// The source type parameters and nominal owners used to find the native signature paths.
 struct LoanScope<'a> {
     names: &'a [String],
-    source_nominals: &'a BTreeMap<String, CanonicalSymbolId>,
+    source_nominals: &'a incan_semantics_core::body_ir::IdentityScope,
 }
 
 /// Record type-parameter provenance through references, tuples and declaration-ordered generic arguments.

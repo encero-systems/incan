@@ -107,7 +107,9 @@ fn retain_annotation_identities(body: &mut bir::Body, program: &ast::Program, fa
             IncanType::Generic { base, .. } => base,
             _ => continue,
         };
-        std::sync::Arc::make_mut(&mut body.named_type_identities).insert(name.clone(), identity.clone());
+        std::sync::Arc::make_mut(&mut body.named_type_identities)
+            .make_mut()
+            .insert(name.clone(), identity.clone());
     }
 }
 
@@ -138,7 +140,9 @@ fn retain_body_inputs(body: &mut bir::Body) -> TraitInputs {
         }
         annotations.push((parameter.ty.clone(), identity.clone()));
         body.type_parameters.push(hidden.clone());
-        std::sync::Arc::make_mut(&mut body.named_type_identities).insert(hidden.clone(), identity);
+        std::sync::Arc::make_mut(&mut body.named_type_identities)
+            .make_mut()
+            .insert(hidden.clone(), identity);
         parameter.ty = IncanType::TypeVar(hidden);
         body.locals[parameter.local.index()].ty = parameter.ty.clone();
         slots.push(slot);
@@ -158,7 +162,7 @@ fn retain_block_inputs(
     signatures: &HashMap<CanonicalSymbolId, TraitInputs>,
     nominals: &[bir::NominalDeclaration],
     adoptions: &BTreeMap<(CanonicalSymbolId, CanonicalSymbolId), Vec<IncanType>>,
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: &dyn incan_semantics_core::body_ir::NominalLookup,
 ) {
     for statement in &mut block.stmts {
         match &mut statement.kind {
@@ -206,14 +210,14 @@ fn retain_block_inputs(
 }
 
 /// Authorize this projection only for a named type whose checked identity is a trait, including instantiated traits.
-fn is_trait_type(ty: &IncanType, identities: &BTreeMap<String, CanonicalSymbolId>) -> bool {
+fn is_trait_type(ty: &IncanType, identities: &dyn incan_semantics_core::body_ir::NominalLookup) -> bool {
     let name = match ty {
         IncanType::Named(name) => name,
         IncanType::Generic { base, .. } => base,
         _ => return false,
     };
     identities
-        .get(name)
+        .binding(name)
         .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Trait)
 }
 
@@ -225,7 +229,7 @@ fn retain_call_inputs(
     signatures: &HashMap<CanonicalSymbolId, TraitInputs>,
     nominals: &[bir::NominalDeclaration],
     adoptions: &BTreeMap<(CanonicalSymbolId, CanonicalSymbolId), Vec<IncanType>>,
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: &dyn incan_semantics_core::body_ir::NominalLookup,
 ) {
     let Some(inputs) = target.canonical.as_ref().and_then(|identity| signatures.get(identity)) else {
         return;

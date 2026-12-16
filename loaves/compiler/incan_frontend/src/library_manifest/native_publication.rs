@@ -20,8 +20,9 @@ use sha2::{Digest, Sha256};
 use super::compiler_records::{CompilerRecord, REACHABLE_DECLARATION_ORDINAL, RecordFamily, record_address};
 use super::{LibraryManifest, LibraryManifestError, LibraryRustAbi, fact_set::PublishedFactSet, fact_value};
 use crate::rust_abi_cache::{
-    ImplementationRows, Implementations, NativeDeclaration, NativeFacts, NativeLookup, RustPublicRoot, RustTypeAlias,
-    RustTypeAliasLookup, RustTypeIdentity, RustTypeNames, address_implementation, implementation_templates,
+    ImplementationRows, Implementations, NativeDeclaration, NativeFacts, NativeLookup, RustPublicRoot,
+    RustSignatureView, RustTypeAlias, RustTypeAliasLookup, RustTypeIdentity, RustTypeNames, address_implementation,
+    implementation_templates,
 };
 use declaration_projection::{Definition, implementation_row, native_record, restore_native};
 use implementation_spellings::{SpellingAliases, Substitutions};
@@ -586,7 +587,7 @@ impl NativeLibraryReader {
         &self,
         path: &str,
         project: Option<&dyn Fn(&str) -> Option<String>>,
-        keep_signature: bool,
+        view: RustSignatureView<'_>,
     ) -> Result<Option<NativeLookup>, LibraryManifestError> {
         let Some(key) = self.paths.declarations.get(path) else {
             if !self.paths.metadata.contains_key(path) {
@@ -621,10 +622,20 @@ impl NativeLibraryReader {
         };
         let templates = |keys: &[LibraryDeclarationKey], project: &dyn Fn(&str) -> Option<String>| {
             keys.iter()
-                .map(|key| self.read_implementation(key, project))
+                .map(|key| view.implementation(key, || self.read_implementation(key, project)))
                 .collect::<Result<Vec<_>, _>>()
         };
-        restore_native(path, key, row, exported, alias, project, keep_signature, templates).map(Some)
+        restore_native(
+            path,
+            key,
+            row,
+            exported,
+            alias,
+            project,
+            view.keeps_definition(),
+            templates,
+        )
+        .map(Some)
     }
 
     /// Resolve a checked alias's small target payload without restoring the definition's full signature.

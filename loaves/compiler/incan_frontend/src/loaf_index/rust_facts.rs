@@ -2,8 +2,8 @@
 
 use super::{LoafIndex, LoafIndexError, LoafNamespace};
 use crate::rust_abi_cache::{
-    LibraryDeclarationKey, NativeDeclaration, NativeLookup, RustAbiCache, RustPublicRoot, RustTypeIdentity,
-    select_rust_type, type_paths,
+    CheckedImplementations, LibraryDeclarationKey, NativeDeclaration, NativeLookup, RustAbiCache, RustPublicRoot,
+    RustSignatureView, RustTypeIdentity, select_rust_type, type_paths,
 };
 use incan_lang::interop::{RustItemKind, RustItemMetadata, rust_thread_safety_key};
 use std::cell::OnceCell;
@@ -54,6 +54,8 @@ pub(super) struct ResolvedRustFact {
 pub(super) struct ResolvedRustItems {
     /// Direct lookups use the unit's provider order and project names for its native bindings.
     pub(super) projected: HashMap<String, ResolvedRustFact>,
+    /// Implementation rows shared by the direct metadata projections of this unit.
+    implementations: CheckedImplementations,
     /// An explicit re-export keeps its producer's spelling. The selected Loaf key and path jointly name the item.
     reexports: HashMap<String, HashMap<String, Arc<RustItemMetadata>>>,
 }
@@ -209,7 +211,7 @@ impl LoafIndex {
                             observe(path, id);
                             None
                         },
-                        false,
+                        RustSignatureView::Metadata,
                     )
                     .map(|lookup| lookup.map(|_| ()))
             },
@@ -234,7 +236,7 @@ impl LoafIndex {
                             let roots = roots.get_or_init(|| self.rust_public_roots().collect::<Vec<_>>());
                             projected_rust_type(name, id, roots.iter().copied())
                         },
-                        true,
+                        RustSignatureView::Publication,
                     )
                 },
             );
@@ -244,7 +246,7 @@ impl LoafIndex {
 
     /// Name the same selected Rust definition without rehydrating whole checker items after checking releases them.
     pub fn rust_declaration_identity(&self, path: &str) -> Option<(String, LibraryDeclarationKey)> {
-        self.resolve_rust_fact(path, |_| None, RustAbiCache::declaration_identity)?
+        self.resolve_rust_fact(path, |_| None, |cache, path| cache.declaration_identity(path))?
     }
 
     /// Report a checker's read while the winning metadata and declaration share the resolution memo entry.
@@ -273,22 +275,31 @@ impl LoafIndex {
 
     /// Keep a found declaration and metadata together, rather than trying to infer the source of a memo hit.
     fn rust_abi_fact<T>(&self, path: &str, project: impl FnOnce(&ResolvedRustFact) -> T) -> Option<T> {
-        if let Some(resolved) = self.resolved_rust_items.lock().ok()?.projected.get(path) {
+        let mut items = self.resolved_rust_items.lock().ok()?;
+        if let Some(resolved) = items.projected.get(path) {
             return Some(project(resolved));
         }
         let lookup = self.resolve_rust_fact(
             path,
             |item| NativeLookup::from(item.clone()),
-            |cache, path| cache.get_with_type_projection(path, |path, id| self.select_rust_type(path, id), false),
+            |cache, path| {
+                if !cache.contains(path) {
+                    return Ok(None);
+                }
+                let templates = items.implementations.for_reader(cache);
+                cache.get_with_type_projection(
+                    path,
+                    |path, id| self.select_rust_type(path, id),
+                    RustSignatureView::Checking(templates),
+                )
+            },
         )?;
         let resolved = ResolvedRustFact {
             item: Arc::new(lookup.item),
             declaration: lookup.declaration.map(Arc::new),
         };
         let result = project(&resolved);
-        if let Ok(mut items) = self.resolved_rust_items.lock() {
-            items.projected.insert(path.to_owned(), resolved);
-        }
+        items.projected.insert(path.to_owned(), resolved);
         Some(result)
     }
 

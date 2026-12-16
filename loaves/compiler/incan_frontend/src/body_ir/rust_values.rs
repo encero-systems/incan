@@ -10,7 +10,6 @@
 use super::{IncanType, TypeCheckInfo, bir};
 use incan_lang::lang::derives::{self, DeriveId};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 /// Retain selected native layouts using their checked field identities, visibility and type binders. The adapter
 /// verifies the complete instantiated foreign layout; these facts never authorize a guessed partial field projection.
@@ -89,7 +88,7 @@ fn layout_bindings<'a>(fields: impl Iterator<Item = &'a IncanType>, facts: &Type
             }
         });
     }
-    Arc::new(selected)
+    incan_semantics_core::body_ir::IdentityScope::share(selected)
 }
 
 /// Copy the accepting checker's structural storage. Bare native item paths already carry their complete identity;
