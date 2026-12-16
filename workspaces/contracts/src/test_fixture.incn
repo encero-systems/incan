@@ -4,7 +4,7 @@ from rust::std::env::consts import OS
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from files import io_result, make_directory, read, write
-from fixture import Fixture, discover_family, materialize
+from fixture import Fixture, begin_fresh_run, discover_family, materialize
 
 
 def test_discovery_ignores_only_stale_fixture_output() -> Result[None, str]:
@@ -63,6 +63,35 @@ def test_stages_declared_dependencies_beside_an_isolated_case() -> Result[None, 
     assert repeat.0 == first.0
     assert not first_dependency.exists()
     assert read(first.joinpath("target/kept"))? == "prepared output"
+    return Ok(None)
+
+
+def test_fresh_project_path_changes_when_scratch_is_replaced() -> Result[None, str]:
+    """A retained home can still know the first project path after its scratch directory is moved aside (#4566)."""
+    location = io_result(TemporaryDirectory.try_new())?
+    fixtures = location.path().joinpath("fixtures")
+    scratch = location.path().joinpath("scratch")
+    program = fixtures.joinpath("graph/paths/fresh.incn")
+    make_directory(program.parent())?
+    write(program, "# behavior: needs a new project path\n# fresh-project:\n")?
+    write(program.parent().joinpath("stable.incn"), "# behavior: reuses its project path\n")?
+    cases = discover_family(fixtures, "graph")?
+
+    begin_fresh_run(scratch)?
+    first = materialize(cases[0], scratch)?
+    stable = materialize(cases[1], scratch)?
+    _ = io_result(scratch.rename(location.path().joinpath("previous")))?
+
+    begin_fresh_run(scratch)?
+    replaced = materialize(cases[0], scratch)?
+    assert replaced.0 != first.0, "replacement scratch reused the first project path"
+    assert materialize(cases[1], scratch)?.0 == stable.0
+
+    begin_fresh_run(scratch)?
+    retained = materialize(cases[0], scratch)?
+    assert retained.0 != replaced.0 and retained.0 != first.0
+    assert retained.is_dir() and not replaced.exists()
+    assert materialize(cases[1], scratch)?.0 == stable.0
     return Ok(None)
 
 
