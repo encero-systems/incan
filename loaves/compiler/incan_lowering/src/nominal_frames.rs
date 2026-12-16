@@ -299,6 +299,27 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
         &mut false,
         &mut |statement, site| {
             let start = statement.span.start;
+            if let Some(site) = site
+                && let Some(generator) = site.frozen_generator
+            {
+                visit(
+                    DeclaredFrameInput::Collection(CollectionCallFacts {
+                        local: generator.result,
+                        kind: CollectionCallKind::FrozenGenerator(
+                            internal_models_native::namespace_nominal_records::FrozenGeneratorFacts {
+                                source: generator.source.clone(),
+                                item: generator.item,
+                                statement: site.position,
+                                branches: site.branches.to_vec(),
+                            },
+                        ),
+                        text_literal: None,
+                        start,
+                    }),
+                    start,
+                );
+                return;
+            }
             let active_loops = site
                 .filter(|site| !site.inside_unsafe)
                 .map_or(&[] as &[(usize, usize)], |site| site.text_loops);

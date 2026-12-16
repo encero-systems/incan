@@ -303,7 +303,9 @@ impl WalkerView {
                 Ok(Some(crate::operand_borrows::string_slice_declaration(span)))
             }
             (Self::Text, PlanType::StrRef) => Ok(None),
-            (Self::Text, PlanType::FrozenStr) => Ok(Some(frozen_text_view_declaration(span))),
+            (Self::Text, PlanType::FrozenStr) => {
+                Ok(Some(crate::operand_borrows::frozen_string_slice_declaration(span)))
+            }
             (Self::Bytes, PlanType::FrozenBytes) => {
                 Ok(Some(crate::frozen_list_equality::frozen_bytes_view_declaration(span)))
             }
@@ -433,17 +435,6 @@ fn walker_text_slice(
         Ok(read_place(view, false, span))
     } else {
         Ok(crate::operand_borrows::string_reference_slice(builder, reference, span))
-    }
-}
-
-/// Select the immutable native String slice ABI in both declaration and lowering.
-fn frozen_text_view_declaration(span: &SourceSpan) -> ExternalFunction {
-    ExternalFunction {
-        path: "incan_std_primitives::frozen::FrozenStr::as_str".into(),
-        type_arguments: Vec::new(),
-        parameters: vec![PlanType::ScalarRef(vec![PlanType::FrozenStr])],
-        return_type: PlanType::StrRef,
-        span: span.clone(),
     }
 }
 

@@ -10,7 +10,7 @@ use incan_semantics_core::body_ir::{
     Place, PlaceElem, PlaceOperand, Rvalue, Statement, StatementKind,
 };
 use internal_models_native::namespace_nominal_records::{
-    CheckedTextInput, CollectionCallFacts, CollectionCallKind, FrameFieldRead, OwnedCloneKind,
+    CheckedTextInput, CollectionCallFacts, CollectionCallKind, FrameFieldRead, OwnedCloneKind, is_frozen_length_method,
 };
 
 use crate::builtins::{APPEND_LIST, EMPTY_LIST, list_declaration};
@@ -149,11 +149,10 @@ pub(crate) fn checked_collection_call<'a>(
                 None,
             )
         }
-        StatementKind::Call {
-            callee: Callee::Function(CallableTarget::Named(target)),
-            args,
-            ..
-        } if target.builtin == Some(BuiltinFnId::Len) => {
+        StatementKind::Call { callee, args, .. }
+            if matches!(callee, Callee::Function(CallableTarget::Named(target)) if target.builtin == Some(BuiltinFnId::Len))
+                || matches!(callee, Callee::Method(target) if target.builtin_operation().is_some_and(is_frozen_length_method)) =>
+        {
             let [value] = args.as_slice() else {
                 return None;
             };
@@ -254,7 +253,12 @@ pub(crate) fn checked_collection_call<'a>(
             protocol,
         } if crate::lists::is_builtin_iteration(protocol) => {
             let cursor = whole_slot(&read.place)?;
-            if is_text_cursor(body, cursor) || crate::frame_sequence_builtins::is_frozen_cursor(body, cursor) {
+            let generator = matches!(&body.locals.get(cursor)?.ty,
+                incan_semantics_core::IncanType::Generic { base, .. } if base == "Generator");
+            if generator
+                || is_text_cursor(body, cursor)
+                || crate::frame_sequence_builtins::is_frozen_cursor(body, cursor)
+            {
                 (
                     cursor,
                     CollectionCallKind::BorrowedCursor {
@@ -899,6 +903,10 @@ fn declare_borrowed_cursor(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<NativeCallee>,
 ) -> Result<(), String> {
+    if let Some((leaf, depth)) = crate::generators::generator_shape(&storage) {
+        externals.extend(crate::generators::generator_poll_declarations(&leaf, depth, span));
+        return Ok(());
+    }
     if matches!(storage, PlanType::String | PlanType::StringRef) {
         let characters = PlanType::List(incan_mir_plan_native::ListLeaf::Str, 1);
         externals.push(CollectionPoll::Length.declare(&characters, span)?);

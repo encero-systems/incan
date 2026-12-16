@@ -95,6 +95,7 @@ mod frame_comparisons;
 mod frame_cursor_access;
 mod frame_float_methods;
 mod frame_format_uses;
+mod frame_frozen_generators;
 mod frame_generic_arguments;
 mod frame_indexed_fields;
 mod frame_instances;

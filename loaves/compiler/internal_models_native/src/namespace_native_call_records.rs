@@ -1,8 +1,25 @@
 //! Checked callable boundaries and the source storage that selects their native operands.
 
+use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
 use super::{CheckedTextInput, CloneReceiverStep, ClosureBranch, FrameFieldRead};
+
+/// Whether a registered method selects the same immutable length observation as builtin `len`.
+pub fn is_frozen_length_method(method: BuiltinMethodId) -> bool {
+    use incan_lang::lang::surface::{
+        frozen_bytes_methods::FrozenBytesMethodId, frozen_dict_methods::FrozenDictMethodId,
+        frozen_list_methods::FrozenListMethodId, frozen_set_methods::FrozenSetMethodId,
+    };
+
+    matches!(
+        method,
+        BuiltinMethodId::FrozenBytes(FrozenBytesMethodId::Len)
+            | BuiltinMethodId::FrozenDict(FrozenDictMethodId::Len)
+            | BuiltinMethodId::FrozenList(FrozenListMethodId::Len)
+            | BuiltinMethodId::FrozenSet(FrozenSetMethodId::Len)
+    )
+}
 
 /// A checked native call's declaration selector, with its source site and plain result slot.
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -123,23 +140,35 @@ impl NativeCallFacts {
         use incan_lang::lang::builtins::{BuiltinFnId, as_str, from_str};
         use incan_semantics_core::{HirSourceSpan, SymbolNamespace};
 
-        let builtin = from_str(&self.target.declaration_name)?;
-        (self.target.origin == SymbolOrigin::Builtin
-            && self.target.namespace == SymbolNamespace::OrdinaryLexical
-            && self.target.kind == SemanticSourceTargetKind::Builtin
-            && self.target.scope_discriminant.is_none()
-            && self.target.declaration_span == HirSourceSpan::new(0, 0)
-            && self.target.declaration_name == as_str(builtin)
-            && matches!(
-                builtin,
-                BuiltinFnId::Len | BuiltinFnId::Sorted | BuiltinFnId::Sum | BuiltinFnId::Min | BuiltinFnId::Max
-            )
-            && self.receiver.is_none()
-            && self.trait_arguments.is_none()
-            && self.future_site.is_none()
-            && self.defaults.is_empty()
-            && !self.native_constructor)
-            .then_some(builtin)
+        if self.target.origin != SymbolOrigin::Builtin
+            || self.target.scope_discriminant.is_some()
+            || self.target.declaration_span != HirSourceSpan::new(0, 0)
+            || self.receiver.is_some()
+            || self.trait_arguments.is_some()
+            || self.future_site.is_some()
+            || !self.defaults.is_empty()
+            || self.native_constructor
+        {
+            return None;
+        }
+        match (&self.target.namespace, &self.target.kind) {
+            (SymbolNamespace::OrdinaryLexical, SemanticSourceTargetKind::Builtin) => {
+                let builtin = from_str(&self.target.declaration_name)?;
+                (self.target.declaration_name == as_str(builtin)
+                    && matches!(
+                        builtin,
+                        BuiltinFnId::Len | BuiltinFnId::Sorted | BuiltinFnId::Sum | BuiltinFnId::Min | BuiltinFnId::Max
+                    ))
+                .then_some(builtin)
+            }
+            (SymbolNamespace::Member, SemanticSourceTargetKind::Method) => {
+                let (owner, member) = self.target.declaration_name.split_once('.')?;
+                let method = incan_lang::lang::builtins::method_from_parts(owner, member)?;
+                (owner == method.owner() && member == method.member() && is_frozen_length_method(method))
+                    .then_some(BuiltinFnId::Len)
+            }
+            _ => None,
+        }
     }
 
     /// Whether the call selects omissions on a bound model or class constructor.

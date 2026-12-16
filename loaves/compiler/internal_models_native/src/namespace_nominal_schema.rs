@@ -111,8 +111,13 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         String::new()
     };
     if selected.has_aggregate_spread() {
+        let source = if selected.has_frozen_observations() {
+            ",option<enum@b0e0f36c4c22>"
+        } else {
+            ""
+        };
         method_tail.push_str(&format!(
-            ",list<tuple<u64,option<{projected_operand}>,option<{projected_operand}>>>"
+            ",list<tuple<u64,option<{projected_operand}>,option<{projected_operand}>{source}>>"
         ));
     }
     if selected.has_projected_comparisons() {
@@ -121,6 +126,9 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     if selected.has_collection_operands() {
         method_tail.push_str(&format!(",list<{projected_operand}>"));
     }
+    if selected.has_frozen_observations() {
+        method_tail.push_str(",option<tuple<enum@b0e0f36c4c22,u64,u64,list<tuple<u64,u64,option<u64>>>>>");
+    }
     let method_access = format!(
         concat!(
             "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>,option<u64>,",
@@ -128,7 +136,12 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         ),
         method_tail,
     );
-    let format_uses = "list<tuple<u64,u64,u64,list<tuple<string,string>>>>";
+    let indexed_format = if selected.has_frozen_observations() {
+        format!(",{place_steps}")
+    } else {
+        String::new()
+    };
+    let format_uses = format!("list<tuple<u64,u64,u64,list<tuple<string,string>>{indexed_format}>>");
     let static_access = "tuple<string,enum@b0e0f36c4c22,u64>";
     let static_projection = "tuple<list<tuple<string,string>>,u64,list<tuple<u64,u64,option<u64>>>>";
     let static_methods = if selected.has_static_projection() {
@@ -286,7 +299,8 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::CallableDefaults
         | NominalFrameVersion::OrdinaryDefaults
         | NominalFrameVersion::StaticMatches
-        | NominalFrameVersion::StaticSnapshotsAndConversions => (
+        | NominalFrameVersion::StaticSnapshotsAndConversions
+        | NominalFrameVersion::FrozenObservations => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
@@ -325,6 +339,7 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 NominalFrameVersion::OrdinaryDefaults => "incan.compiler.namespace-nominal-frames/71",
                 NominalFrameVersion::StaticMatches => "incan.compiler.namespace-nominal-frames/72",
                 NominalFrameVersion::StaticSnapshotsAndConversions => "incan.compiler.namespace-nominal-frames/73",
+                NominalFrameVersion::FrozenObservations => "incan.compiler.namespace-nominal-frames/74",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",

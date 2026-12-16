@@ -26,6 +26,80 @@ const OVEN_OPERATIONS: &str = concat!(
     "    return Some(\"; \".join(source.values))\n",
     "\n\npub def debug_retained_slice(values: list[int]) -> str:\n",
     "    return f\"{values:?}\"\n",
+    "\n\npub def indexed_frozen_byte_length(values: FrozenList[FrozenBytes], index: int) -> int:\n",
+    "    return len(values[index])\n",
+    "\n\nconst BYTE_CHUNKS: FrozenList[FrozenBytes] = [b\"one\", b\"two\"]\n",
+    "\n\npub def const_frozen_lengths() -> int:\n",
+    "    return BYTE_CHUNKS.len() + BYTE_CHUNKS[0].len()\n",
+    "\n\npub def frozen_set_length(values: FrozenSet[int]) -> int:\n",
+    "    return values.len()\n",
+    "\n\npub def frozen_dictionary_length(values: FrozenDict[str, int]) -> int:\n",
+    "    return values.len()\n",
+    "\n\nconst FROZEN_VALUES: FrozenDict[str, int] = {\"one\": 1}\n",
+    "\n\npub def lookup_by_frozen_str(key: FrozenStr) -> int:\n",
+    "    return FROZEN_VALUES[key]\n",
+    "\n\nconst INT_SET: FrozenSet[int] = {1, 2}\n",
+    "const TEXT_SET: FrozenSet[str] = {\"one\", \"two\"}\n",
+    "const BYTE_SET: FrozenSet[bytes] = {b\"one\", b\"two\"}\n",
+    "\n\npub def set_from_frozen_ints() -> set[int]:\n",
+    "    return set(INT_SET)\n",
+    "\n\npub def set_from_frozen_text() -> set[str]:\n",
+    "    return set(TEXT_SET)\n",
+    "\n\npub def set_from_frozen_bytes() -> set[bytes]:\n",
+    "    return set(BYTE_SET)\n",
+    "\n\npub def indexed_frozen_list_display(values: FrozenList[FrozenList[int]], index: int) -> str:\n",
+    "    return f\"{values[index]}\"\n",
+    "\n\npub def indexed_frozen_dictionary_display(values: FrozenDict[str, FrozenList[int]], key: str) -> str:\n",
+    "    return f\"{values[key]}\"\n",
+    "\n\nconst UNIT_KEYS = {(): [1, 2]}\n",
+    "\n\npub def unindexed_frozen_dictionary_display() -> str:\n",
+    "    values = UNIT_KEYS\n",
+    "    return f\"{values[()]}\"\n",
+    "\n\nconst FROZEN_POINTS: FrozenDict[tuple[str, int], int] = {(\"a\", 1): 2}\n",
+    "\n\npub def lookup_frozen_tuple_key(key: tuple[str, int]) -> int:\n",
+    "    if key in FROZEN_POINTS:\n",
+    "        return FROZEN_POINTS[key]\n",
+    "    return 0\n",
+    "\n\nconst NUMBERS: FrozenList[int] = [3, 1, 2]\n",
+    "const NAMES: FrozenList[str] = [\"three\", \"one\"]\n",
+    "const BUFFERS: FrozenList[bytes] = [b\"three\", b\"one\"]\n",
+    "\n\npub def sort_frozen_numbers() -> list[int]:\n",
+    "    return sorted(NUMBERS)\n",
+    "\n\npub def sort_frozen_names() -> list[str]:\n",
+    "    return sorted(NAMES)\n",
+    "\n\npub def sort_frozen_buffers() -> list[bytes]:\n",
+    "    return sorted(BUFFERS)\n",
+    "\n\npub def tally_frozen_list(values: FrozenList[int]) -> int:\n",
+    "    mut tally = 0\n",
+    "    for item in values:\n",
+    "        tally += item\n",
+    "    return tally\n",
+    "\n\npub def tally_frozen_set(values: FrozenSet[int]) -> int:\n",
+    "    mut tally = 0\n",
+    "    for item in values:\n",
+    "        tally += item\n",
+    "    return tally\n",
+    "\n\npub def tally_frozen_dict(values: FrozenDict[int, str]) -> int:\n",
+    "    mut tally = 0\n",
+    "    for key in values:\n",
+    "        tally += key\n",
+    "    return tally\n",
+    "\n\nconst INT_KEYS: FrozenDict[int, bool] = {1: true}\n",
+    "const TEXT_KEYS: FrozenDict[str, bool] = {\"one\": true}\n",
+    "const BYTE_KEYS: FrozenDict[bytes, bool] = {b\"one\": true}\n",
+    "\n\npub def iterate_frozen_int_keys() -> list[int]:\n",
+    "    items = (key for key in INT_KEYS)\n",
+    "    return list(items)\n",
+    "\n\npub def iterate_frozen_text_keys() -> list[str]:\n",
+    "    items = (key for key in TEXT_KEYS)\n",
+    "    return list(items)\n",
+    "\n\npub def iterate_frozen_byte_keys() -> list[bytes]:\n",
+    "    items = (key for key in BYTE_KEYS)\n",
+    "    return list(items)\n",
+    "\n\nmodel BakedField:\n",
+    "    text: FrozenStr\n",
+    "\n\npub def format_baked_field(value: BakedField) -> str:\n",
+    "    return f\"{value.text}\"\n",
 );
 
 /// Compare the exact roster and requested effects of the stored protocol's normal library operations.
@@ -65,6 +139,7 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
     verify_body_externals(&native, "rejects_registry", &["incan_std_primitives::strings::str_eq"])?;
     verify_body_externals(&native, "join_retained_field", &["incan_native_runtime::join_text"])?;
     verify_body_externals(&native, "debug_retained_slice", &[])?;
+    verify_frozen_operations(&native)?;
     verify_body_externals(
         &native,
         "add_indexed_set",
@@ -161,6 +236,96 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
     )
 }
 
+/// Compare frozen conversions, observations and length reads with their checked native declarations.
+fn verify_frozen_operations(native: &CheckedNativeCompilation) -> Result<(), Box<dyn std::error::Error>> {
+    verify_body_externals(
+        native,
+        "indexed_frozen_byte_length",
+        &[
+            "incan_native_runtime::frozen_list_items",
+            "incan_native_runtime::length_frozen_bytes",
+        ],
+    )?;
+    verify_body_externals(
+        native,
+        "const_frozen_lengths",
+        &[
+            "incan_native_runtime::frozen_list_length_ref",
+            "incan_native_runtime::frozen_list_items",
+            "incan_native_runtime::length_frozen_bytes",
+        ],
+    )?;
+    verify_body_externals(
+        native,
+        "frozen_set_length",
+        &["incan_native_runtime::frozen_set_length_ref"],
+    )?;
+    verify_body_externals(
+        native,
+        "frozen_dictionary_length",
+        &["incan_native_runtime::frozen_dict_length_ref"],
+    )?;
+    verify_body_externals(
+        native,
+        "lookup_by_frozen_str",
+        &[
+            "incan_std_primitives::frozen::FrozenStr::as_str",
+            "incan_native_runtime::frozen_dict_str_get",
+        ],
+    )?;
+    for (body, snapshot) in [
+        ("set_from_frozen_ints", "incan_native_runtime::frozen_set_items"),
+        ("set_from_frozen_text", "incan_native_runtime::frozen_set_text_items"),
+        ("set_from_frozen_bytes", "incan_native_runtime::frozen_set_byte_items"),
+    ] {
+        verify_body_externals(native, body, &[snapshot, "incan_native_runtime::extend_list_set"])?;
+    }
+    verify_body_externals(
+        native,
+        "indexed_frozen_list_display",
+        &["incan_native_runtime::borrow_frozen_list"],
+    )?;
+    verify_body_externals(
+        native,
+        "indexed_frozen_dictionary_display",
+        &["incan_native_runtime::borrow_indexed_frozen_dict"],
+    )?;
+    verify_body_externals(
+        native,
+        "unindexed_frozen_dictionary_display",
+        &["incan_native_runtime::borrow_frozen_dict"],
+    )?;
+    verify_body_externals(
+        native,
+        "lookup_frozen_tuple_key",
+        &[
+            "incan_native_runtime::frozen_dict_indexed_contains_by",
+            "incan_native_runtime::borrow_indexed_frozen_dict_by",
+        ],
+    )?;
+    for (body, accessor) in [
+        ("sort_frozen_numbers", "incan_native_runtime::frozen_list_items"),
+        ("sort_frozen_names", "incan_native_runtime::frozen_list_text_items"),
+        ("sort_frozen_buffers", "incan_native_runtime::frozen_list_byte_items"),
+        ("tally_frozen_list", "incan_native_runtime::frozen_list_item"),
+        ("tally_frozen_set", "incan_native_runtime::frozen_set_item"),
+        ("tally_frozen_dict", "incan_native_runtime::frozen_dict_key"),
+        ("iterate_frozen_int_keys", "incan_native_runtime::frozen_dict_keys"),
+        (
+            "iterate_frozen_text_keys",
+            "incan_native_runtime::frozen_dict_text_keys",
+        ),
+        (
+            "iterate_frozen_byte_keys",
+            "incan_native_runtime::frozen_dict_byte_keys",
+        ),
+        ("format_baked_field", "incan_native_runtime::format_frozen"),
+    ] {
+        verify_body_externals(native, body, &[accessor])?;
+    }
+    Ok(())
+}
+
 /// Demand one checked function and verify the exact native call paths it requested.
 fn verify_body_externals(
     native: &CheckedNativeCompilation,
@@ -184,6 +349,7 @@ fn verify_body_externals(
             }),
             "{name} did not request {accessor}"
         );
+        println!("checked-native-body\t{name}\t{accessor}");
     }
     Ok(())
 }
@@ -307,6 +473,7 @@ fn verify_stored_operations(native: &CheckedNativeCompilation) -> Result<(), Box
             (root, body)
         };
         let mut selected = false;
+        let mut borrowed_metadata = false;
         let mut targets = Vec::new();
         for block in &body.blocks {
             let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
@@ -334,11 +501,21 @@ fn verify_stored_operations(native: &CheckedNativeCompilation) -> Result<(), Box
                     );
                     selected |= first_callback.is_empty() && matches!(callee.kind, CalleeKind::ShapeMetadata(..));
                 }
-                CalleeKind::External(_) | CalleeKind::Instantiated(..) => selected_calls.push(callee.clone()),
+                CalleeKind::External(path) | CalleeKind::Instantiated(path, ..) => {
+                    borrowed_metadata |= path == "incan_native_runtime::borrow_frozen_list";
+                    selected_calls.push(callee.clone());
+                }
                 _ => {}
             }
         }
         assert!(selected, "{name} did not lower {first_callback:?} through {targets:?}");
+        if name == "walk_model" {
+            assert!(
+                borrowed_metadata,
+                "stored model traversal did not borrow its frozen field metadata"
+            );
+            println!("checked-native-body\twalk_model\tincan_native_runtime::borrow_frozen_list");
+        }
     }
     verify_declared_externals(plan, &selected_calls, &anchors)
 }

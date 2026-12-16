@@ -258,7 +258,7 @@ pub fn frozen_dictionary_contains(
         };
         let receiver = borrow_frozen_receiver(builder, receiver, span)?;
         let output = call_destination(builder, destination, PlanType::Bool, span)?;
-        contains_dictionary_key(builder, receiver, elements, key, output.clone(), span)?;
+        contains_dictionary_key(builder, receiver, key, output.clone(), span)?;
         if negated {
             negate(builder, output, span);
         }

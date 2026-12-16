@@ -18,8 +18,7 @@ use crate::element_borrows::shared_element_place;
 use crate::element_places::is_element_place;
 use crate::formatting::{display_operand, display_plan_operand};
 use crate::frame::{
-    Builder, drop_owned, external_call, forget_owned, place_type, read_place, temporary, terminate_call, text_literal,
-    value_type,
+    Builder, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call, text_literal, value_type,
 };
 use crate::frame_runtime::{FrameRuntimeCall, ScalarFormatter};
 use crate::layout_types::{mutable_receiver_type, shared_receiver_type};
@@ -67,11 +66,9 @@ pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &S
                 PlanType::FrozenStr => {
                     let reference = crate::static_observations::borrow_observed_place(builder, place, span)?;
                     let output = temporary(builder, PlanType::StrRef, span);
-                    external_call(
+                    crate::frame::emit_declared_external(
                         builder,
-                        "incan_std_primitives::frozen::FrozenStr::as_str",
-                        vec![PlanType::ScalarRef(vec![PlanType::FrozenStr])],
-                        PlanType::StrRef,
+                        frozen_string_slice_declaration(span),
                         vec![reference],
                         output.clone(),
                         span,
@@ -106,6 +103,17 @@ pub(crate) fn string_slice_declaration(span: &SourceSpan) -> ExternalFunction {
         path: "alloc::string::String::as_str".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::StringRef],
+        return_type: PlanType::StrRef,
+        span: span.clone(),
+    }
+}
+
+/// Declare the native slice that borrows a frozen text wrapper in place.
+pub(crate) fn frozen_string_slice_declaration(span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "incan_std_primitives::frozen::FrozenStr::as_str".into(),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::ScalarRef(vec![PlanType::FrozenStr])],
         return_type: PlanType::StrRef,
         span: span.clone(),
     }

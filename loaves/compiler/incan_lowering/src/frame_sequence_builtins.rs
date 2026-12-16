@@ -1,6 +1,6 @@
 //! Declare the native operations of checked sequence builtins and frozen iteration.
 
-use incan_lang::lang::types::collections::CollectionTypeId;
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{Callee as NativeCallee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{
@@ -9,7 +9,7 @@ use incan_semantics_core::body_ir::{
 };
 use internal_models_native::namespace_nominal_records::{
     CheckedOperandAccess, CheckedSequenceBuiltin, CheckedSequenceRead, CheckedTextInput, CollectionCallFacts,
-    CollectionCallKind, FrameFieldRead, NativeCallFacts, NativeOperandFacts,
+    CollectionCallKind, FrameFieldRead, NativeCallFacts, NativeOperandFacts, is_frozen_length_method,
 };
 
 use crate::enumeration::Enumeration;
@@ -30,10 +30,14 @@ pub(crate) fn checked_sequence_call(
     destination: Option<&Place>,
     start: usize,
 ) -> Option<NativeCallFacts> {
-    let (Callee::Function(CallableTarget::Named(target)), [argument]) = (callee, arguments) else {
-        return None;
+    let [argument] = arguments else { return None };
+    let (builtin, target) = match callee {
+        Callee::Function(CallableTarget::Named(target)) => (target.builtin?, target.canonical.as_ref()?),
+        Callee::Method(target) if target.builtin_operation().is_some_and(is_frozen_length_method) => {
+            (BuiltinFnId::Len, target.canonical.as_ref()?)
+        }
+        _ => return None,
     };
-    let builtin = target.builtin?;
     if builtin != BuiltinFnId::Len && sequence_builtin(builtin).is_none() {
         return None;
     }
@@ -49,16 +53,25 @@ pub(crate) fn checked_sequence_call(
                 IncanType::Ref(inner) | IncanType::RefMut(inner) => inner.as_ref(),
                 ty => ty,
             };
-            let [element] = ty.collection_arguments(CollectionTypeId::List)? else {
+            let nested_list = ty.collection_arguments(CollectionTypeId::List)
+                .is_some_and(|elements| matches!(elements, [element] if element.collection_arguments(CollectionTypeId::List).is_some()));
+            let frozen_bytes = ty
+                .collection_arguments(CollectionTypeId::FrozenList)
+                .is_some_and(|elements| {
+                    elements
+                        == [IncanType::Primitive(
+                            incan_semantics_core::IncanPrimitiveType::FrozenBytes,
+                        )]
+                });
+            if !nested_list && !frozen_bytes {
                 return None;
-            };
-            element.collection_arguments(CollectionTypeId::List)?;
+            }
             (Vec::new(), vec![checked_operand(0, input)?])
         }
         _ => return None,
     };
     let facts = NativeCallFacts {
-        target: target.canonical.as_ref()?.clone(),
+        target: target.clone(),
         arguments,
         receiver: None,
         trait_arguments: None,
@@ -72,7 +85,7 @@ pub(crate) fn checked_sequence_call(
     (facts.frozen_sequence_input().is_some() || facts.indexed_list_length().is_some()).then_some(facts)
 }
 
-/// Declare the same owned index read and inner-list length used by the builtin's shared argument lowering.
+/// Declare the selected owned index read and the length of the resulting sequence.
 pub(crate) fn declare_indexed_list_length(
     frame: &FrameSelection<'_>,
     (slot, key): (usize, CheckedTextInput),
@@ -82,6 +95,15 @@ pub(crate) fn declare_indexed_list_length(
     effects: &mut Vec<NativeCallee>,
 ) -> Result<(), String> {
     let storage = selected_field_type(frame, slot, &[], intrinsics)?;
+    if matches!(&storage, PlanType::FrozenCollection(name, _) | PlanType::FrozenCollectionRef(name, _)
+        if collections::from_str(name) == Some(CollectionTypeId::FrozenList))
+    {
+        let element = crate::frame_sequence_reads::declare_frozen_list_index(storage, span, externals, effects)?;
+        let length = crate::list_methods::frozen_length_declaration(&element, span)?
+            .ok_or("checked indexed length lost its frozen element storage")?;
+        externals.push(length);
+        return Ok(());
+    }
     let (leaf, depth) = viewed_list_shape(&storage)
         .filter(|(_, depth)| *depth > 1)
         .ok_or("checked indexed length lost its nested-list storage")?;
