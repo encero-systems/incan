@@ -38,6 +38,16 @@ pub(crate) enum CheckedCallTarget<'a> {
 }
 
 impl TypeCheckInfo {
+    /// Release facts consumed by this module's Body IR construction. Cross-module settlement reads its loans
+    /// and overlapping call targets. Dependency refusals can still point at an exact checked source reference.
+    pub fn release_body_ir_facts(&mut self) {
+        let facts = std::mem::take(self);
+        self.protocols.explicit_input_flow = facts.protocols.explicit_input_flow;
+        self.protocols.call_input_overlaps = facts.protocols.call_input_overlaps;
+        self.references.resolved_identities = facts.references.resolved_identities;
+        self.calls.body_ir_call_result_types = facts.calls.body_ir_call_result_types;
+    }
+
     /// Expose the checked call shape independently of whether the source wrote brackets.
     pub(crate) fn checked_expr_call_target<'a>(&self, expression: &'a Expr) -> Option<CheckedCallTarget<'a>> {
         match expression {

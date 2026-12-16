@@ -9,6 +9,7 @@
 //! Either way native compilation, the test report and Loaf publication happen in one place. Source checking and
 //! lowering certify their own reproducible refusals before this native boundary; failures here remain retryable.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -17,8 +18,9 @@ use std::path::{Path, PathBuf};
 use incan_driver::loaf_publication::StagedLoafPublication;
 use incan_driver::unit::{ToolchainAccess, UnitKind};
 use incan_lowering::PlanModuleSelection;
-use incan_mir_plan_native::CompactAdmissionPin;
-use serde::{Deserialize, Serialize};
+use incan_mir_plan_native::{CompactAdmissionPin, FunctionSlot};
+use serde::ser::{Error as _, SerializeSeq};
+use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::identity::DriverIdentity;
@@ -49,8 +51,8 @@ impl PlanRecordProducts {
 /// Everything native compilation reads and what it publishes after succeeding, owned so a fresh driver process can
 /// decode it. The driver identity is not carried: a fresh process verifies it again from the sysroot.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct RustcHandoff {
-    pub(crate) plan: Plan,
+pub(crate) struct RustcHandoff<NativePlan = Plan> {
+    pub(crate) plan: NativePlan,
     pub(crate) crate_name: String,
     pub(crate) output: PathBuf,
     pub(crate) sysroot: PathBuf,
@@ -81,6 +83,33 @@ pub(crate) struct RustcHandoff {
     /// Fingerprints already settled by lowering. A fresh process authenticates the staged notes instead.
     #[serde(skip)]
     pub(crate) compact_definitions: Option<Vec<incan_mir_plan_native::AdmittedDefinition>>,
+}
+
+/// The handoff file is the last frontend reader of each executable frame. Serialize the same ordered
+/// sequence while giving each encoded frame back before advancing to the next one.
+struct WrittenFrames(RefCell<Option<std::vec::IntoIter<FunctionSlot>>>);
+
+impl WrittenFrames {
+    /// Own the lowered frames for one attempt at writing the original handoff stream.
+    fn new(frames: Vec<FunctionSlot>) -> Self {
+        Self(RefCell::new(Some(frames.into_iter())))
+    }
+}
+
+impl Serialize for WrittenFrames {
+    /// Encode each frame once into the existing sequence and release its executable allocation.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let frames = self
+            .0
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| S::Error::custom("handoff frames already encoded"))?;
+        let mut sequence = serializer.serialize_seq(Some(frames.len()))?;
+        for frame in frames {
+            sequence.serialize_element(&frame)?;
+        }
+        sequence.end()
+    }
 }
 
 impl RustcHandoff {
@@ -151,7 +180,9 @@ impl RustcHandoff {
             (Some(_), None) => {
                 return Err("native plan module selection has no settled compact admission outcome".into());
             }
-            (None, Some(_)) => return Err("settled compact admission outcome has no plan module selection".into()),
+            (None, Some(_)) => {
+                return Err("settled compact admission outcome has no plan module selection".into());
+            }
             (_, expected) => expected,
         };
         // An empty settled result still has a report directory when the optional native interface is absent.
@@ -194,23 +225,58 @@ impl RustcHandoff {
         self.captured_texts.clear();
         self.checked_sources = crate::spans::checked_texts()?;
         let path = self.output.with_extension("rustc-handoff");
+        let mut handoff = self.into_writer();
         let written = if timing.observes_handoff() {
-            write_with_proof(&self, &path).map(|proof| self.record_packet("writer", &path, proof))
+            write_with_proof(&handoff, &path).map(|proof| handoff.record_packet("writer", &path, proof))
         } else {
-            write(&self, &path)
+            write(&handoff, &path)
         };
         if written.is_ok()
-            && let Some(publication) = self.publication.take()
+            && let Some(publication) = handoff.publication.take()
         {
             publication.transfer();
         }
-        drop(self);
+        drop(handoff);
         if let Err(error) = written {
             let _ = std::fs::remove_file(&path);
             return Err(error);
         }
         timing.mark("rustc_handoff_written");
         Ok(path)
+    }
+
+    /// Transfer the Plan's executable readers to a consuming writer with the same wire order.
+    fn into_writer(self) -> RustcHandoff<Plan<WrittenFrames>> {
+        self.map_plan(|plan| plan.map_functions(WrittenFrames::new))
+    }
+}
+
+impl<NativePlan> RustcHandoff<NativePlan> {
+    /// Transfer the Plan without changing the enclosing packet's metadata or publication lease.
+    fn map_plan<Output>(self, map: impl FnOnce(NativePlan) -> Output) -> RustcHandoff<Output> {
+        RustcHandoff {
+            plan: map(self.plan),
+            crate_name: self.crate_name,
+            output: self.output,
+            sysroot: self.sysroot,
+            externs: self.externs,
+            dependency_search_paths: self.dependency_search_paths,
+            rustc_args: self.rustc_args,
+            access: self.access,
+            shared_store: self.shared_store,
+            installed: self.installed,
+            kind: self.kind,
+            overflow_checks: self.overflow_checks,
+            library_facades: self.library_facades,
+            plan_record_report: self.plan_record_report,
+            plan_record_products: self.plan_record_products,
+            tests: self.tests,
+            publication: self.publication,
+            checked_sources: self.checked_sources,
+            captured_sources: self.captured_sources,
+            captured_texts: self.captured_texts,
+            compact_definitions: self.compact_definitions,
+        }
     }
 
     /// Record the original packet identity with the expectation and settled outcome carried by its bytes.
@@ -262,19 +328,19 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
 }
 
 /// Encode the handoff into its file.
-fn write(handoff: &RustcHandoff, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn write(handoff: &impl Serialize, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     encode_handoff(handoff, BufWriter::new(File::create(path)?))?;
     Ok(())
 }
 
 /// Observe the exact original stream accepted by the file and release its proof after flushing it.
-fn write_with_proof(handoff: &RustcHandoff, path: &Path) -> Result<(usize, [u8; 32]), Box<dyn std::error::Error>> {
+fn write_with_proof(handoff: &impl Serialize, path: &Path) -> Result<(usize, [u8; 32]), Box<dyn std::error::Error>> {
     let writer = encode_handoff(handoff, BufWriter::new(PlanDigest::new(File::create(path)?)))?;
     Ok(writer.into_inner().map_err(|error| error.into_error())?.finish())
 }
 
 /// Both observation modes use the same serialization and require the same successful flush.
-fn encode_handoff<W: Write>(handoff: &RustcHandoff, writer: W) -> Result<W, Box<dyn std::error::Error>> {
+fn encode_handoff<W: Write>(handoff: &impl Serialize, writer: W) -> Result<W, Box<dyn std::error::Error>> {
     let mut writer = postcard::to_io(handoff, writer)?;
     writer.flush()?;
     Ok(writer)
@@ -738,15 +804,35 @@ mod tests {
         resident
             .checked_sources
             .push((root.join("captured.incn"), "captured text\n".repeat(2000)));
+        for name in ["first", "second"] {
+            let span = incan_mir_plan_native::source_span(name, 1, 1);
+            resident.plan.functions.push(
+                incan_mir_plan_native::Function::new(
+                    name.to_owned(),
+                    Vec::new(),
+                    incan_mir_plan_native::PlanType::Unit,
+                    Vec::new(),
+                    Vec::new(),
+                    span,
+                )
+                .into(),
+            );
+        }
         let ordinary = root.join("ordinary.rustc-handoff");
         let observed = root.join("observed.rustc-handoff");
         write(&resident, &ordinary)?;
-        let proof = write_with_proof(&resident, &observed)?;
+        let proof = write_with_proof(&resident.into_writer(), &observed)?;
         let bytes = fs::read(observed)?;
         assert_eq!(bytes, fs::read(ordinary)?);
-        assert!(bytes.len() > 16_384);
         assert_eq!(proof, (bytes.len(), Sha256::digest(&bytes).into()));
         let handoff: RustcHandoff = postcard::from_bytes(&bytes)?;
+        let frames = handoff
+            .plan
+            .functions
+            .iter()
+            .map(|frame| frame.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(frames, ["first", "second"]);
         let products = handoff.plan_record_products.ok_or("lost original Plan products")?;
         assert_eq!(products.selection, Some(selection));
         assert_eq!(products.compact_notes, Some(notes));

@@ -1,6 +1,7 @@
 //! Relocate straight-line frames of primitive values only when their full historical physical-input digest matches.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{BodyLocal, CanonicalSymbolId, Fields, Positions, Span};
 use incan_lang::lang::types::collections::CollectionTypeId;
@@ -363,7 +364,7 @@ pub(super) fn relocate(
         layout.span(&mut decl.span)?;
     }
     let sites = positions.nodes.direct_call_sites().collect::<BTreeMap<_, _>>();
-    for statement in &mut body.block.stmts {
+    for statement in &mut Arc::make_mut(&mut body.block).stmts {
         layout.span(&mut statement.span)?;
         let ir::StatementKind::Call {
             callee: ir::Callee::Function(ir::CallableTarget::Named(call)),

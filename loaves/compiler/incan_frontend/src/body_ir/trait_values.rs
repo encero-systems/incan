@@ -6,6 +6,7 @@
 use super::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir};
 use crate::body_ir::ContextModules;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 mod inference;
 
@@ -96,7 +97,7 @@ pub(super) fn retain_body_arguments(
     adoptions: &BTreeMap<(CanonicalSymbolId, CanonicalSymbolId), Vec<IncanType>>,
 ) {
     retain_block_inputs(
-        &mut body.block,
+        Arc::make_mut(&mut body.block),
         &mut body.locals,
         signatures,
         nominals,

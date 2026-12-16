@@ -1,6 +1,7 @@
 //! Settle inferred input modes of function-valued storage from checked invocation liveness.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use incan_lang::lang::surface::constructors::ConstructorId;
 use incan_lang::lang::types::collections::CollectionTypeId;
@@ -334,7 +335,7 @@ pub(super) fn retain(
                 continue;
             }
             let frame = Frame::Body(module_index, body_index);
-            walk_calls_mut(&mut body.block.stmts, &mut |statement| {
+            walk_calls_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
                 collect(&mut slots, frame, statement, &constructors, &signatures);
             });
         }
@@ -470,7 +471,7 @@ fn publish_body(slots: &Slots, frame: Frame, body: &mut bir::Body) {
     for parameter in &mut body.params {
         slots.publish(&Storage::Local(frame, parameter.local), &mut parameter.ty);
     }
-    publish_invocations(slots, frame, &mut body.block.stmts);
+    publish_invocations(slots, frame, &mut Arc::make_mut(&mut body.block).stmts);
 }
 
 /// Apply the settled input modes at calls inside an ordinary frame or a deferred default computation.

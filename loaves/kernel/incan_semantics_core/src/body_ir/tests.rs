@@ -122,7 +122,8 @@ fn sample_body() -> Body {
                     span: HirSourceSpan::new(20, 30),
                 },
             ],
-        },
+        }
+        .into(),
         runtime_requirements: Vec::new(),
         panic_facts: Vec::new(),
         is_async: false,

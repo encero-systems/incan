@@ -2,6 +2,7 @@
 //! retain their value-capture contract; lexical adjacency excludes intervening mutation or argument evaluation.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use super::{
     Candidate, FieldTypes, IncanType, ReadContext, Signatures, bir, call_parameter, operand_type, readonly,
@@ -253,7 +254,7 @@ pub(super) fn retain(
     });
 
     // ---- Publish only the individually proved capture facts ----
-    walk_mut(&mut body.block.stmts, &mut |statement| {
+    walk_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
         if let bir::StatementKind::Assign {
             place,
             rvalue: bir::Rvalue::Closure { captured_operands, .. },

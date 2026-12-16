@@ -31,7 +31,8 @@ pub fn empty_body(name: &str) -> Body {
         block: Block {
             scope: ScopeId(0),
             stmts: Vec::new(),
-        },
+        }
+        .into(),
         runtime_requirements: Vec::new(),
         panic_facts: Vec::new(),
         is_async: false,

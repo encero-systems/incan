@@ -113,6 +113,31 @@ impl FunctionSlot {
         self.placement_independent
     }
 
+    /// Give back executable storage while keeping the signature and source span available to later queries.
+    /// A frame shared with a reusable plan product keeps that product intact.
+    pub fn release_executable(&mut self) {
+        if let Some(function) = Arc::get_mut(&mut self.function) {
+            function.locals = Vec::new();
+            function.blocks = Vec::new();
+            return;
+        }
+        let source = &self.function;
+        self.function = Arc::new(Function {
+            name: source.name.clone(),
+            parameters: source.parameters.clone(),
+            return_type: source.return_type.clone(),
+            locals: Vec::new(),
+            blocks: Vec::new(),
+            span: source.span.clone(),
+            is_async: source.is_async,
+            future_callee: source.future_callee.clone(),
+            attributes: source.attributes.clone(),
+            signature_lifetimes: source.signature_lifetimes.clone(),
+            generic_loans: source.generic_loans.clone(),
+            retained_result_source: source.retained_result_source,
+        });
+    }
+
     /// Change this request's function without changing a previously retained value.
     pub fn make_mut(&mut self) -> &mut Function {
         self.placement_independent = false;
@@ -168,10 +193,10 @@ impl<'de> Deserialize<'de> for FunctionSlot {
 /// External declarations give validation a signature and explicit type arguments before rustc runs. The adapter
 /// verifies those signatures against the loaded dependency metadata.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct Plan {
+pub struct Plan<Frames = Vec<FunctionSlot>> {
     pub enums: Vec<EnumDeclaration>,
     pub models: Vec<ModelDeclaration>,
-    pub functions: Vec<FunctionSlot>,
+    pub functions: Frames,
     pub externals: Vec<ExternalFunction>,
     pub span: SourceSpan,
     /// Computed static storage the adapter declares, each initialized by its planned initializer function.
@@ -187,6 +212,26 @@ pub struct Plan {
     /// A library publishes each generic ADT once; concrete layouts alias its instantiations.
     pub generic_models: Vec<GenericModelDeclaration>,
     pub generic_enums: Vec<GenericEnumDeclaration>,
+}
+
+impl<Frames> Plan<Frames> {
+    /// Transfer the frame sequence to a reader or writer while preserving the ordered Plan fields.
+    pub fn map_functions<Output>(self, map: impl FnOnce(Frames) -> Output) -> Plan<Output> {
+        Plan {
+            enums: self.enums,
+            models: self.models,
+            functions: map(self.functions),
+            externals: self.externals,
+            span: self.span,
+            statics: self.statics,
+            exports: self.exports,
+            tests: self.tests,
+            zip_carriers: self.zip_carriers,
+            programs: self.programs,
+            generic_models: self.generic_models,
+            generic_enums: self.generic_enums,
+        }
+    }
 }
 
 impl Plan {

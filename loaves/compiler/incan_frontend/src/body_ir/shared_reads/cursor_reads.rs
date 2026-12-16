@@ -1,5 +1,7 @@
 //! Shared views of native owners: a field binding or traversal cursor that every use only reads.
 
+use std::sync::Arc;
+
 use super::{
     Candidate, CanonicalSymbolId, FieldTypes, HashSet, IncanType, ReadContext, Signatures, bir, readonly, walk,
     walk_mut, whole_type,
@@ -95,7 +97,7 @@ pub(super) fn retain_cursors(
             continue;
         }
         body.locals[index].ty = reference;
-        walk_mut(&mut body.block.stmts, &mut |statement| {
+        walk_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
             if let bir::StatementKind::Assign {
                 place,
                 rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),

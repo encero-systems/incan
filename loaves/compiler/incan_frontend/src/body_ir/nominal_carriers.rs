@@ -6,6 +6,7 @@
 use crate::body_ir::ContextModules;
 use constructor_arguments::ConstructorCarriers;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use super::{CanonicalSymbolId, IncanType, TypeCheckInfo, ast, bir, semantic_type_from_resolved};
 use incan_lang::lang::surface::constructors::ConstructorId;
@@ -426,7 +427,7 @@ fn retain_body_types(body: &mut bir::Body, facts: Option<&TypeCheckInfo>) {
         }
         retain_default(&mut parameter.default, identities);
     }
-    retain_statements(&mut body.block.stmts, identities);
+    retain_statements(&mut Arc::make_mut(&mut body.block).stmts, identities);
 }
 
 /// A checked construction selects its destination carrier directly, even when another import has the same name.

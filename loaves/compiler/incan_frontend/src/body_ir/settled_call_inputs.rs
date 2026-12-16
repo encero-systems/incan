@@ -6,6 +6,7 @@ use incan_semantics_core::{
     stable_identity::StableDeclarationId,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// A consumer reads the positional access contract of the declaration selected by the checker.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -190,7 +191,7 @@ impl SettledCallInputs {
                 .map(|binding| &mut binding.original_body),
         ) {
             let reader = body.direct_call_id.path();
-            shared_reads::walk_calls_mut(&mut body.block.stmts, &mut |statement| {
+            shared_reads::walk_calls_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
                 let bir::StatementKind::Call { callee, .. } = &statement.kind else {
                     return;
                 };
@@ -225,7 +226,7 @@ fn contract_key(id: &CanonicalSymbolId) -> String {
 /// without project callsites. The source checker and its settled semantic fields remain admissible otherwise.
 pub fn needs_call_witness(body: &mut bir::Body) -> bool {
     let mut needed = false;
-    shared_reads::walk_calls_mut(&mut body.block.stmts, &mut |statement| {
+    shared_reads::walk_calls_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
         let bir::StatementKind::Call { callee, .. } = &statement.kind else {
             return;
         };

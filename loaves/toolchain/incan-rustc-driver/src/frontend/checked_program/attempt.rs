@@ -69,6 +69,7 @@ pub(super) fn checked_attempt(
         &session,
         request,
         graph_body_records.publishes_namespace_planning(),
+        collects_codegraph,
     )?;
     program.reach_retained_calls(
         &modules,
@@ -570,9 +571,11 @@ impl AttemptObservers {
         observes_graph: bool,
         collects_codegraph: bool,
     ) -> Result<CheckedPublication, String> {
-        if observes_graph && !collects_codegraph {
+        if !collects_codegraph {
             analysis.release_source_check_facts();
-            incan_platform_clock::release_free_heap();
+            if observes_graph {
+                incan_platform_clock::release_free_heap();
+            }
         }
         let cacheable_bodies =
             lowering_inputs(self.callable_products, modules, own_bodies, &analysis, &reads_by_module)?;
@@ -631,6 +634,7 @@ impl ProgramBodies {
         session: &CompilationSession,
         request: &AttemptRequest<'_>,
         publishes_planning: bool,
+        collects_codegraph: bool,
     ) -> Result<incan_driver::body_ir::CompilationNamespacePlan, String> {
         self.namespace_planning = modules
             .iter()
@@ -652,6 +656,7 @@ impl ProgramBodies {
             &mut self.files,
             request.receipt,
             defer_executables,
+            collects_codegraph,
         )
     }
 

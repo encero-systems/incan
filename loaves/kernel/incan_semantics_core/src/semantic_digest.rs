@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::stable_identity::source_signature::SourceSignatureContext;
 use std::fmt::Display;
+use std::sync::Arc;
 
 /// Length-delimit a semantic value so adjoining values cannot forge the same hash input by shifting a boundary.
 fn update_delimited(hasher: &mut Sha256, value: &[u8]) {
@@ -599,9 +600,9 @@ pub fn body_semantic_digest(body: &mut crate::body_ir::Body) -> Result<String, D
     if body_docstring(body).is_none() {
         return projected_body_digest(body);
     }
-    let docstring = body.block.stmts.remove(0);
+    let docstring = Arc::make_mut(&mut body.block).stmts.remove(0);
     let digest = projected_body_digest(body);
-    body.block.stmts.insert(0, docstring);
+    Arc::make_mut(&mut body.block).stmts.insert(0, docstring);
     digest
 }
 

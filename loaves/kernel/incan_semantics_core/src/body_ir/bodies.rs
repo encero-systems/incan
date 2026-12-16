@@ -4,9 +4,10 @@ use super::{
     AbiV0RuntimeRequirement, Block, CallableParam, CallableParamDefault, CallableRepresentation, CanonicalSymbolId,
     CollectionTypeId, CompilerNodeId, Deserialize, HirSourceSpan, ImplementedTrait, IncanType, LocalDecl, LocalId,
     LocalOrigin, PanicFact, Rvalue, ScopeInfo, Serialize, SharedIdentities, Statement, StatementKind,
-    TraitTypeArgument, render_block, shared_identities,
+    TraitTypeArgument, render_block, shared_value,
 };
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 /// Body IR v0 for a single function or method.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,7 +65,7 @@ pub struct Body {
     /// rebases source-local identities, and records their public requirements; consumers never resolve the keys.
     ///
     /// Shared, not copied: a cloned body shares the map, and a writer copies it once through `Arc::make_mut`.
-    #[serde(with = "shared_identities")]
+    #[serde(with = "shared_value")]
     pub named_type_identities: SharedIdentities,
     /// Every local (parameter, user binding, or compiler-introduced temporary) declared in this body, in
     /// declaration order. Referenced elsewhere by [`LocalId`] index.
@@ -83,8 +84,11 @@ pub struct Body {
     pub param_locals: Vec<LocalId>,
     /// Source scope tree for this body, used to map statements/locals back to lexical scopes for diagnostics.
     pub scopes: Vec<ScopeInfo>,
-    /// Normalized statement sequence for the body, rooted at the function's top-level block.
-    pub block: Block,
+    /// Share the checked statement tree when planning copies a body's headers or specializes its signature.
+    /// A pass that rewrites statements takes its own block using `Arc::make_mut`. Both placements encode the same
+    /// block.
+    #[serde(with = "shared_value")]
+    pub block: Arc<Block>,
     /// Runtime/helper requirements this body imposes, deduplicated and kept in first-seen (source-order) sequence
     /// for deterministic snapshots — [`crate::types::AbiV0RuntimeRequirement`] does not derive `Ord`, so lowering
     /// relies on deterministic traversal order rather than sorting. Lets a later target profile decide
@@ -121,6 +125,16 @@ pub struct Body {
 }
 
 impl Body {
+    /// Move the statement block out without copying shared statements. A declaration-only projection retains its
+    /// root scope and can restore the same block afterward.
+    pub fn take_statement_block(&mut self) -> Arc<Block> {
+        let empty = Block {
+            scope: self.block.scope,
+            stmts: Vec::new(),
+        };
+        std::mem::replace(&mut self.block, empty.into())
+    }
+
     /// Borrow the declaring nominal receiver that closes an instance signature.
     pub fn declaring_receiver_type(&self) -> Option<&IncanType> {
         declaring_receiver_type(&self.locals)
