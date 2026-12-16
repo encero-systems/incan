@@ -3,9 +3,11 @@
 from rust::incan_loaf_names import native_crate_name
 from std.environ import get_or
 from std.fs import Path
-from codegen import compiled_arguments
+from std.json import JsonValue
+from authored_source_receipt import publish_authored_inputs
+from codegen import SOURCE_PREFIX, compiled_arguments
 from compiler_worker import macro_handoff_status
-from files import read
+from files import json_text, read
 from graph_bindings import read_graph_bindings
 from graph_incan import inspect_prepared, publish_prepared_graph
 from native_macro_handoff import retire_native_macro_worker
@@ -51,12 +53,25 @@ pub def publish_prepared(arguments: list[str], open_callables: bool = false) -> 
     identity = Path(f"{path.0}.identity")
     if mode == "identify":
         publish(identity, key.digest)?
+        authored_library = unit.kind == "library" and toolchain.supports_native_library_reuse
+        prefix = match authored_library:
+            true => f"{SOURCE_PREFIX}/loaves/{native_crate_name(unit.package)}"
+            false => SOURCE_PREFIX
         mut native = compiled_arguments(
             unit.profile, key.codegen, unit.project_root, unit.kind in ["program", "test"],
-            dependency_source_roots(unit), toolchain.sysroot,
+            dependency_source_roots(unit), toolchain.sysroot, source_prefix=prefix,
         )?
         if unit.open_native_callables:
             native.append("--open-native-callables")
+        if authored_library:
+            authored_path = Path(f"{path.0}.authored-inputs")
+            authored = publish_authored_inputs(authored_path, Path(unit.project_root), key.authored_sources)?
+            request = JsonValue.object({
+                "scope": JsonValue.string(key.codegen),
+                "authored": authored,
+                "authored_only": JsonValue.bool(true),
+            })
+            native += ["--native-library-reuse", json_text(request)?]
         return publish(Path(f"{path.0}.arguments"), "\n".join(native))
     if read(identity)? != key.digest:
         return Err("prepared unit inputs changed while compiling")

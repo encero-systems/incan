@@ -61,6 +61,7 @@ from loaf.observation import reasoning_traced, trace
 from intake import ManifestReader
 from native_closure_input import NativeClosureInput
 from native_references import closure_reference, native_anchors
+from authored_source_receipt import publish_authored_inputs
 from loaf.unit_compiler import NativeLibraryReuse, PreparedUnitCompletion, compile_prepared_unit_completion
 from provider_body_work import ProviderBodyWork
 from callable_products import retain_callable_products
@@ -504,7 +505,8 @@ def previous_native_library(
 
 
 def native_library_request(
-    store: Path, library: UnitDescription, toolchain: Toolchain, key: Key, archive: str, previous: Option[Fact],
+    store: Path, library: UnitDescription, toolchain: Toolchain, key: Key, archive: str,
+    previous: Option[Fact],
 ) -> Result[Option[NativeLibraryReuse], str]:
     """Bind the normalized compiler request to the same admitted native inputs and profile as the raw unit."""
     if not toolchain.supports_native_library_reuse:
@@ -513,14 +515,17 @@ def native_library_request(
         part for part in key.parts if not part.startswith("sources ") and not part.startswith("symbols ")
     ])?
     mut fields = {"scope": JsonValue.string(scope)}
-    mut files: list[str] = []
+    private_inputs = scratch_directory()?
+    authored = private_inputs.path().joinpath("authored-source-inputs")
+    fields["authored"] = publish_authored_inputs(authored, Path(library.project_root), key.authored_sources)?
+    mut files: list[str] = [authored.0]
     mut prior_key_digest = ""
     if let Some(prior) = previous:
         if let Some(receipt) = fact_member(prior, NATIVE_LIBRARY_INPUTS):
             if let Some(native) = fact_member(prior, archive):
                 key_path = payload_path(store, receipt.digest).0
                 archive_path = payload_path(store, native.digest).0
-                files = [key_path, archive_path]
+                files += [key_path, archive_path]
                 prior_key_digest = receipt.digest
                 fields["receipt"] = JsonValue.object({
                     "key": JsonValue.string(key_path),
@@ -530,6 +535,7 @@ def native_library_request(
                 })
     return Ok(Some(NativeLibraryReuse(
         argument=json_text(JsonValue.object(fields))?, files=files, prior_key_digest=prior_key_digest,
+        private_inputs=Some(private_inputs),
     )))
 
 
@@ -560,6 +566,7 @@ def compile_unbaked(
     scratch = io_result(TemporaryDirectory.try_new_with(".library-", "", Some(directory.parent())))?
     staged = scratch.path()
     stage_vocabulary(library, staged)?
+    native_reuse = native_library_request(staged, library, toolchain, key, output.name(), None)?
     compiled = compile_prepared_unit_completion(
         library,
         toolchain,
@@ -568,6 +575,7 @@ def compile_unbaked(
         key.refusal,
         provider_counts=provider_counts,
         caller_activation=activation,
+        native_library_reuse=native_reuse,
     )?
     if compiled.code != 0:
         return Ok(compiled)
