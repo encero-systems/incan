@@ -1,0 +1,147 @@
+"""Compare explicit decision records with the declaration meaning proved by the compiler graph."""
+
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from std.primitives import decode_utf8
+from std.serde.json import Deserialize
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.native_source_evidence import fingerprint
+from graph_queries import nested, text
+
+const SCHEMA: str = "incan.decision-report/1"
+const LIMIT: int = 1_048_576
+
+
+@derive(Deserialize)
+pub model Decision:
+    """The evidence and outcome an explicit review of a declaration recorded."""
+
+    pub id: str
+    pub stable_key: str
+    pub semantic_digest: str
+    pub snapshot_id: str
+    pub outcome: str
+
+
+@derive(Deserialize)
+pub model DecisionReport:
+    """An authored collection with a versioned shape and unique decision identities."""
+
+    pub schema: str
+    pub decisions: list[Decision]
+
+
+pub def decision_facts(records: list[JsonValue], snapshot: str, path: Path) -> Result[list[JsonValue], str]:
+    """
+    Resolve current decision evidence.
+
+    1. Read the explicitly selected report with a size bound.
+    2. Compare its checked declaration identities and semantic digests.
+    """
+    # 1. Read the bytes used to identify the report.
+    file = io_result(path.open("rb"))?
+    data = io_result(file.read_bytes(LIMIT + 1))?
+    if len(data) > LIMIT:
+        return Err("decision report exceeds the byte limit")
+    valid, document = decode_utf8(data, false)
+    if not valid:
+        return Err("decision report must be UTF-8")
+    report = DecisionReport.from_json(document)?
+    # 2. Preserve report provenance on each independently supported observation.
+    return project_decisions(report, records, snapshot, f"sha256:{hexlify(sha256.digest(data))}")
+
+
+pub def project_decisions(
+    report: DecisionReport, records: list[JsonValue], snapshot: str, digest: str,
+) -> Result[list[JsonValue], str]:
+    """
+    Return stale decisions and conflicts with exact compiler evidence.
+
+    1. Validate unique decision rows and index checked declarations.
+    2. Compare decisions at each represented declaration.
+    """
+    # 1. Refuse an ambiguous external report before producing any facts.
+    grouped = group_decisions(report)?
+    # 2. A missing or unresolved declaration supplies no observation.
+    mut result: list[JsonValue] = []
+    for record in records:
+        key = text(record, "stable_key")
+        if key in grouped and comparable(record):
+            result.extend(observations(record, grouped[key], snapshot, digest)?)
+    return Ok(result)
+
+
+def group_decisions(report: DecisionReport) -> Result[Dict[str, list[Decision]], str]:
+    """Group validated report rows by exact declaration identity."""
+    if report.schema != SCHEMA:
+        return Err("unsupported decision report schema")
+    mut identifiers: set[str] = set()
+    mut groups: Dict[str, list[Decision]] = {}
+    for decision in report.decisions:
+        if (
+            decision.id.strip() == "" or decision.id in identifiers
+            or decision.stable_key == "" or decision.semantic_digest == ""
+            or not decision.snapshot_id.startswith("snapshot:")
+            or decision.outcome not in ["accept", "reject"]
+        ):
+            return Err("invalid or duplicate decision report entry")
+        identifiers.add(decision.id)
+        mut existing = groups.get(decision.stable_key).unwrap_or([])
+        existing.append(decision)
+        groups[decision.stable_key] = existing
+    return Ok(groups)
+
+
+def comparable(record: JsonValue) -> bool:
+    """Use only the current meaning of a checked declaration with a proved digest."""
+    return (
+        text(record, "record") == "declaration"
+        and text(record, "provenance") in ["checked", "rust_inspection"]
+        and nested(record, "degraded").as_bool() == Some(false)
+        and text(record, "semantic_digest") != ""
+    )
+
+
+def observations(
+    declaration: JsonValue, decisions: list[Decision], snapshot: str, digest: str,
+) -> Result[list[JsonValue], str]:
+    """Report changed meaning and contradictory current decisions as independent source-backed observations."""
+    current = text(declaration, "semantic_digest")
+    mut result: list[JsonValue] = []
+    mut current_decisions: list[Decision] = []
+    mut choices: set[str] = set()
+    for decision in decisions:
+        if decision.semantic_digest != current:
+            result.append(observation("stale_decision", declaration, [decision], snapshot, digest)?)
+        else:
+            choices.add(decision.outcome)
+            current_decisions.append(decision)
+    if len(choices) > 1:
+        result.append(observation("conflicting_decisions", declaration, current_decisions, snapshot, digest)?)
+    return Ok(result)
+
+
+def observation(
+    kind: str, declaration: JsonValue, decisions: list[Decision], snapshot: str, digest: str,
+) -> Result[JsonValue, str]:
+    """Retain the reported snapshot and digest, current meaning, and the original source anchor."""
+    ids = sorted([decision.id for decision in decisions])
+    key = fingerprint([SCHEMA, kind, text(declaration, "stable_key"), snapshot, digest] + ids)?
+    evidence = [JsonValue.object({
+        "id": JsonValue.string(decision.id), "outcome": JsonValue.string(decision.outcome),
+        "snapshot_id": JsonValue.string(decision.snapshot_id),
+        "semantic_digest": JsonValue.string(decision.semantic_digest),
+    }) for decision in decisions]
+    return Ok(JsonValue.object({
+        "record": JsonValue.string("risk_signal"), "schema": JsonValue.string("incan.process-risk/1"),
+        "id": JsonValue.string(f"risk:{key}"), "kind": JsonValue.string(kind), "name": nested(declaration, "name"),
+        "source": JsonValue.string("decision_report"), "report_digest": JsonValue.string(digest),
+        "provenance": JsonValue.string("process_observed"), "degraded": JsonValue.bool(false),
+        "language": nested(declaration, "language"), "target_id": nested(declaration, "id"),
+        "stable_key": nested(declaration, "stable_key"), "span": nested(declaration, "span"),
+        "snapshot_id": JsonValue.string(snapshot), "current_semantic_digest": nested(declaration, "semantic_digest"),
+        "evidence": JsonValue.array(evidence),
+        "controls": JsonValue.string("Compared with the exact current checked declaration identity and digest."),
+    }))

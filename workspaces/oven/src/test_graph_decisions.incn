@@ -1,0 +1,47 @@
+"""Stale and contradictory reviews cite exact declaration meaning and explicit decisions."""
+
+from std.json import JsonValue
+from error_text import json_result
+from files import parse_json
+from graph_decisions import Decision, DecisionReport, project_decisions
+from graph_queries import nested, text
+
+
+pub def test_risk_reports_stale_and_conflicting_decisions_from_checked_evidence() -> Result[None, str]:
+    """Keep authored evidence and current graph anchors, with no conclusion from an unavailable declaration."""
+    checked = parse_json("""{"record":"declaration","id":"decl","stable_key":"convert",
+        "semantic_digest":"new","provenance":"checked","degraded":false,"language":"incan",
+        "name":"convert","span":{"file":"src/lib.incn","start_line":7}}""")?
+    unchecked = parse_json("""{"record":"declaration","id":"unchecked","stable_key":"missing",
+        "semantic_digest":"new","provenance":"syntax","degraded":true}""")?
+    report = DecisionReport(schema="incan.decision-report/1", decisions=[
+        decision("before", "convert", "old", "accept"),
+        decision("current-accept", "convert", "new", "accept"),
+        decision("current-reject", "convert", "new", "reject"),
+        decision("unproved", "missing", "old", "accept"),
+        decision("absent", "absent", "old", "accept"),
+    ])
+    findings = project_decisions(report, [checked, unchecked], "snapshot:current", "sha256:report")?
+    assert [text(item, "kind") for item in findings] == ["stale_decision", "conflicting_decisions"]
+    for item in findings:
+        assert text(item, "target_id") == "decl"
+        assert text(item, "source") == "decision_report"
+        assert text(item, "current_semantic_digest") == "new"
+        assert text(item, "report_digest") == "sha256:report"
+        assert text(nested(item, "span"), "file") == "src/lib.incn"
+    prior = json_result(nested(findings[0], "evidence").expect_array())?
+    assert text(prior[0], "id") == "before"
+    assert text(prior[0], "semantic_digest") == "old"
+    conflicting = json_result(nested(findings[1], "evidence").expect_array())?
+    assert [text(item, "outcome") for item in conflicting] == ["accept", "reject"]
+    duplicate = DecisionReport(schema=report.schema, decisions=report.decisions + [report.decisions[0]])
+    assert project_decisions(duplicate, [checked], "snapshot:current", "sha256:report").is_err()
+    return Ok(None)
+
+
+def decision(identifier: str, declaration: str, meaning: str, outcome: str) -> Decision:
+    """One hand-labeled review whose digest may describe an earlier graph."""
+    return Decision(
+        id=identifier, stable_key=declaration, semantic_digest=meaning,
+        snapshot_id="snapshot:reviewed", outcome=outcome,
+    )

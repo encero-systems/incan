@@ -54,7 +54,7 @@ pub def check_process(incan: str, project: Path, coverage: Option[CoverageFixtur
         return Err("process observations are not deterministic for unchanged inputs")
     if len(risks(observed.records)) == 0:
         return Err("available git history produced no process observations")
-    for record in risks(observed.records):
+    for record in [item for item in risks(observed.records) if text(item, "source") != "git_history_trend"]:
         if not git_provenance(record):
             return Err("a process observation lacks git provenance")
         present = [populated(record, key) for key in ["evidence", "ownership", "co_changes"]]
@@ -62,9 +62,41 @@ pub def check_process(incan: str, project: Path, coverage: Option[CoverageFixtur
             return Err("a process observation omitted raw churn, ownership or co-change evidence")
     if len(risks(graph(incan, project, false)?.records)) != 0:
         return Err("process observations escaped the explicit opt-in")
+    git(project, ["commit", "--allow-empty", "--no-gpg-sign", "-m", "graph process trend control"])?
+    check_git_trend(graph(incan, project, true)?.records)?
     # 3. Verify key separation and session-only feedback expiry.
     foreign = check_package_keys(incan, project)?
     return check_memory(incan, project, foreign)
+
+
+def check_git_trend(records: list[JsonValue]) -> Result[None, str]:
+    """Verify both count denominators and the rate comparison against the raw contributing commits."""
+    trends = [item for item in risks(records) if text(item, "source") == "git_history_trend"]
+    if len(trends) == 0:
+        return Err("two observable commit windows produced no trend")
+    for trend in trends:
+        recent = required(trend, "recent")?
+        earlier = required(trend, "earlier")?
+        recent_commits = json_result(required(recent, "commits")?.expect_int())?
+        earlier_commits = json_result(required(earlier, "commits")?.expect_int())?
+        recent_touches = json_result(required(recent, "touches")?.expect_int())?
+        earlier_touches = json_result(required(earlier, "touches")?.expect_int())?
+        if recent_commits <= 0 or earlier_commits <= 0:
+            return Err("a trend omitted a comparison denominator")
+        if len(items(required(recent, "evidence")?)?) != recent_touches:
+            return Err("recent trend counts and evidence disagree")
+        if len(items(required(earlier, "evidence")?)?) != earlier_touches:
+            return Err("earlier trend counts and evidence disagree")
+        recent_rate = recent_touches * earlier_commits
+        earlier_rate = earlier_touches * recent_commits
+        mut direction = "flat"
+        if recent_rate > earlier_rate:
+            direction = "rising"
+        elif recent_rate < earlier_rate:
+            direction = "falling"
+        if text(trend, "touch_rate_direction") != direction:
+            return Err("a trend's direction disagrees with its raw rates")
+    return Ok(None)
 
 
 def check_without_git(incan: str, project: Path, coverage: Option[CoverageFixture]) -> Result[GraphDocument, str]:

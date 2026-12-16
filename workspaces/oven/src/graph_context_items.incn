@@ -176,8 +176,15 @@ def node_details(record: JsonValue) -> JsonValue:
         keys = ["kind", "message", "disposition", "evidence"]
         return JsonValue.object({key: nested(record, key) for key in keys})
     if kind == "risk_signal":
-        if text(record, "source") == "coverage_report":
+        source = text(record, "source")
+        if source == "coverage_report":
             keys = ["source", "covered_lines", "instrumented_lines", "report_digest", "evidence", "controls"]
+            return JsonValue.object({key: nested(record, key) for key in keys})
+        if source == "git_history_trend":
+            keys = ["source", "head", "recent", "earlier", "touch_rate_direction", "history_truncated", "controls"]
+            return JsonValue.object({key: nested(record, key) for key in keys})
+        if source == "decision_report":
+            keys = ["source", "kind", "report_digest", "current_semantic_digest", "evidence", "controls"]
             return JsonValue.object({key: nested(record, key) for key in keys})
         keys = ["source", "head", "churn", "ownership", "co_changes", "evidence", "controls"]
         return JsonValue.object({key: nested(record, key) for key in keys})

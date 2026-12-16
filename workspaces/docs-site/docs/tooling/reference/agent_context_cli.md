@@ -29,6 +29,7 @@ incan mcp PATH [--profile NAME] [--coverage-report PATH]
 | `--allow-errors` | Boolean flag | Selects a tolerant raw export that keeps available facts and warns about unchecked units on stderr. Combined with `--strict` it exits `1` with `--allow-errors cannot be combined with --strict`. |
 | `--risk` | Boolean, default `false` | Adds optional local Git and coverage observations when their inputs are available. |
 | `--coverage-report PATH` | Optional file path | Selects one coverage report relative to the invocation directory. With `incan inspect`, requires `--risk`. With `incan mcp`, fixes the report path for `process_risk` requests. |
+| `--decision-report PATH` | Optional file path | Selects one authored decision report relative to the invocation directory. Requires `--risk` and compares its targets with checked declaration digests. |
 | `--substitute NAME=DIR` | Repeatable dependency mapping | Replaces the local dependency of package `NAME` with the project at `DIR` wherever the dependency graph reaches it. |
 | `--features A,B`, `--no-default-features`, `--all-features` | Root-package feature selection, as for [unit commands](cli_reference.md#unit-options); default features | The inspected unit and its dependencies are checked with this selection. A source outside any project refuses it. Each selection has its own export. |
 
@@ -99,6 +100,12 @@ JSON is an array whose first element is the header, followed by nodes and then e
 ## Optional process observations
 
 `--risk` and the MCP `process_risk` tool expose `risk_signal` records with schema `incan.process-risk/1` and provenance `process_observed`. The Git source observes at most the latest 100 non-merge commits. Fields include the represented `target_id`, repository-relative `path`, `head`, `sample_commits`, `history_truncated`, `churn`, `ownership`, `co_changes`, `evidence`, `co_change_excluded_commits` and `controls`.
+
+A `git_history_trend` record identifies the same file and Git HEAD. It divides the sample into contiguous recent and earlier windows. The recent window contains the smaller half when the sample is odd. Each window includes its commit denominator, file touches, added and removed lines, binary changes, and contributing commit IDs. `touch_rate_direction` is `rising`, `falling`, or `flat` based on touches per sampled commit. An export needs two nonempty windows to supply a trend.
+
+A `--decision-report` input is a UTF-8 JSON object of at most 1 MiB with `schema: "incan.decision-report/1"` and a `decisions` array. Each entry supplies a unique `id`, a graph declaration `stable_key`, the reviewed `semantic_digest` and `snapshot_id`, and an `outcome` of `accept` or `reject`. `stale_decision` cites a decision whose declaration has a different current digest. `conflicting_decisions` cites both outcomes against the same current checked declaration and digest. An unmatched or unchecked declaration supplies no observation. A missing, malformed, or oversized explicit report fails the request.
+
+The `decision_report` records include the `report_digest` of the input bytes, the original decisions in `evidence`, the current declaration range, and `current_semantic_digest`. The record's `snapshot_id` identifies the checked graph that supplied that digest. The risk-enabled response header also accounts for the process observations.
 
 `churn` reports commit touches, added/removed lines and binary changes. `ownership` counts touches per git author identity. `co_changes` counts paths changed in the same commits; commits touching more than 256 paths are excluded from this measure and cited separately. Binary changes have no line totals; quoted paths are omitted. Evidence lists the contributing commit IDs. Missing inputs or no observed touches produce no corresponding record.
 

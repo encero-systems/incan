@@ -59,7 +59,7 @@ from graph_snapshot import (
 from graph_context import pack
 from graph_context_index import ContextIndex, with_author
 from graph_context_items import anchor_root, observe_anchor_root, observed_anchor_root, written_by
-from graph_process import process_facts
+from graph_process import process_facts, process_graph_group
 from graph_rust import inspect_mixed_source, inspect_rust, published_rust_graphs
 from json_fields import array_value, required_items, required_text
 from publication import publish
@@ -85,6 +85,7 @@ pub const VALUE_OPTIONS: FrozenList[str] = [
     "--task",
     "--budget",
     "--coverage-report",
+    "--decision-report",
     "--architecture",
     "--language",
     "--provenance",
@@ -120,6 +121,7 @@ pub model GraphOptions:
     pub risk: bool = false
     pub architecture: Option[str] = None
     pub coverage_report: Option[str] = None
+    pub decision_report: Option[str] = None
     # 0.5.1's feature options: the root package's features the inspected unit is checked with.
     pub request: FeatureRequest = FeatureRequest()
 
@@ -253,6 +255,8 @@ pub def options(arguments: list[str]) -> Result[GraphOptions, str]:
         return Err("a PATH is required")
     if result.coverage_report is not None and not result.risk:
         return Err("--coverage-report requires --risk")
+    if result.decision_report is not None and not result.risk:
+        return Err("--decision-report requires --risk")
     if result.architecture is not None and (result.query != "" or result.stale != ""):
         return Err("--architecture cannot be combined with --query or --stale")
     if result.strict and result.allow_errors:
@@ -290,6 +294,7 @@ pub def help_text() -> str:
             "  --risk                      Include optional Git and coverage evidence.",
             "  --architecture POLICY       Include advisory findings; use - for the built-in policy.",
             "  --coverage-report PATH      Read one coverage report with --risk.",
+            "  --decision-report PATH      Compare recorded decisions with the current graph with --risk.",
             "  --substitute NAME=DIR       Select a local dependency source; repeatable.",
             "  --features A,B              Add public root-package features.",
             "  --no-default-features       Disable the root package's default feature.",
@@ -330,6 +335,10 @@ def apply_flag(mut result: GraphOptions, flag: str, item: str) -> Result[None, s
         if result.coverage_report is not None:
             return Err("--coverage-report can be given only once")
         result.coverage_report = Some(item)
+    elif flag == "--decision-report":
+        if result.decision_report is not None or item.strip() == "" or item.startswith("--"):
+            return Err("--decision-report needs one path")
+        result.decision_report = Some(item)
     elif flag == "--stale":
         if not item.startswith("snapshot:"):
             return Err("--stale needs an exported snapshot: identity")
@@ -344,15 +353,11 @@ def apply_flag(mut result: GraphOptions, flag: str, item: str) -> Result[None, s
 
 def limit_of(item: str) -> Result[int, str]:
     """A nonnegative whole number given as a `--limit`."""
-    limit = parse(item).map_err((_) => limit_refusal())?.expect_int().map_err((_) => limit_refusal())?
+    refusal = "--limit needs a nonnegative integer"
+    limit = parse(item).map_err((_) => refusal)?.expect_int().map_err((_) => refusal)?
     if limit < 0:
-        return Err(limit_refusal())
+        return Err(refusal)
     return Ok(limit)
-
-
-def limit_refusal() -> str:
-    """What a `--limit` that is not a nonnegative whole number is refused with."""
-    return "--limit needs a nonnegative integer"
 
 
 def budget_of(item: str) -> Result[int, str]:
@@ -651,8 +656,11 @@ def response(
     lookup = Instant.now()
     mut process: list[JsonValue] = []
     if selected.risk:
-        files = read_records(paths, root, toolchain, "file", selected.strict, len(notes) > 0, snapshot)?
-        process = process_facts(anchor_root(Path(root)), files, snapshot, selected.coverage_report)?
+        group = process_graph_group(selected.decision_report)
+        risk_inputs = read_records(paths, root, toolchain, group, selected.strict, degraded, snapshot)?
+        process = process_facts(
+            anchor_root(Path(root)), risk_inputs, snapshot, selected.coverage_report, selected.decision_report,
+        )?
         if len(process) > 0:
             observed = json_text(JsonValue.array(process))?
             snapshot = f"snapshot:{fingerprint([snapshot, observed])?}"

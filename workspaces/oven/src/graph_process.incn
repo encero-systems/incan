@@ -5,6 +5,7 @@ from std.fs import Path
 from std.json import JsonValue
 from graph_cache import output_text
 from graph_coverage import coverage_facts
+from graph_decisions import decision_facts
 from graph_queries import nested, text
 from unit_freshness import fingerprint
 from error_text import json_result
@@ -14,6 +15,13 @@ from files import parse_json
 const ADDED_COLUMN: int = 0
 const REMOVED_COLUMN: int = 1
 const PATH_COLUMN: int = 2
+
+
+pub def process_graph_group(decisions: Option[str]) -> str:
+    """Read declarations only when a decision report needs checked semantic digests."""
+    if decisions is not None:
+        return "file,declaration"
+    return "file"
 
 
 model Commit:
@@ -66,11 +74,14 @@ def history(document: str) -> Result[list[Commit], str]:
 
 pub def process_facts(
     root: Path, records: list[JsonValue], snapshot: str, coverage_report: Option[str],
+    decision_report: Option[str] = None,
 ) -> Result[list[JsonValue], str]:
     """Combine available local evidence; each contributor keeps its own absence and provenance rules."""
-    facts = git_facts(root, records)?
+    mut facts = git_facts(root, records)?
     if let Some(report) = coverage_report:
-        return Ok(facts + coverage_facts(root, records, snapshot, Path(report))?)
+        facts.extend(coverage_facts(root, records, snapshot, Path(report))?)
+    if let Some(report) = decision_report:
+        facts.extend(decision_facts(records, snapshot, Path(report))?)
     return Ok(facts)
 
 
@@ -85,11 +96,13 @@ def git_facts(root: Path, records: list[JsonValue]) -> Result[list[JsonValue], s
     repository = git(root, ["rev-parse", "--show-toplevel"]).strip()
     if repository == "":
         return Ok([])
-    arguments = ["log", "-101", "--no-merges", "--no-renames", "--format=@%H%x09%an <%ae>", "--numstat"]
+    head = git(Path(repository), ["rev-parse", "HEAD"]).strip()
+    if head == "":
+        return Ok([])
+    arguments = ["log", "-101", "--no-merges", "--no-renames", "--format=@%H%x09%an <%ae>", "--numstat", head]
     commits = history(git(Path(repository), arguments))?
     if len(commits) == 0:
         return Ok([])
-    head = git(Path(repository), ["rev-parse", "HEAD"]).strip()
     # 2. Select represented repository files.
     mut files: Dict[str, JsonValue] = {}
     for record in records:
@@ -98,16 +111,15 @@ def git_facts(root: Path, records: list[JsonValue]) -> Result[list[JsonValue], s
             files[path[len(repository) + 1:]] = record
     mut facts: list[JsonValue] = []
     # 3. Attach raw, reproducible evidence.
+    sample = commits[:100]
     for path in sorted([key for key in files.keys()]):
-        fact = file_observation(path, files[path], commits[:100], len(commits) > 100, head)?
-        if not fact.is_null():
-            facts.append(fact)
+        facts.extend(file_observations(path, files[path], sample, len(commits) > 100, head)?)
     return Ok(facts)
 
 
-def file_observation(
+def file_observations(
     path: str, file: JsonValue, commits: list[Commit], truncated: bool, head: str
-) -> Result[JsonValue, str]:
+) -> Result[list[JsonValue], str]:
     """Attach reproducible measures to a file record, citing every contributing commit and excluded bulk commit."""
     mut authors: Dict[str, int] = {}
     mut neighbors: Dict[str, int] = {}
@@ -116,7 +128,9 @@ def file_observation(
     mut added = 0
     mut removed = 0
     mut binary = 0
-    for commit in commits:
+    mut latest = TrendWindow(commits=len(commits) // 2)
+    mut earlier = TrendWindow(commits=len(commits) - latest.commits)
+    for index, commit in enumerate(commits):
         if path not in commit.changes:
             continue
         evidence.append(commit.oid)
@@ -127,6 +141,10 @@ def file_observation(
         else:
             added += delta[0]
             removed += delta[1]
+        if index < latest.commits:
+            latest.observe(commit.oid, delta)
+        else:
+            earlier.observe(commit.oid, delta)
         if len(commit.changes) > 256:
             excluded.append(commit.oid)
             continue
@@ -134,9 +152,9 @@ def file_observation(
             if other != path:
                 neighbors[other] = neighbors.get(other).unwrap_or(0) + 1
     if len(evidence) == 0:
-        return Ok(JsonValue.null())
+        return Ok([])
     identifier = f"risk:{fingerprint([path, head] + evidence)?}"
-    return Ok(JsonValue.object({
+    churn = JsonValue.object({
         "record": JsonValue.string("risk_signal"), "schema": JsonValue.string("incan.process-risk/1"),
         "id": JsonValue.string(identifier),
         "language": nested(file, "language"),
@@ -161,6 +179,62 @@ def file_observation(
             + "binary changes have no line totals; quoted paths omitted; no predictive score"
         )),
         "span": JsonValue.object({"file": JsonValue.string(text(file, "path")), "start_line": JsonValue.int(1)})
+    })
+    if latest.commits == 0:
+        return Ok([churn])
+    return Ok([churn, trend_observation(file, path, head, truncated, latest, earlier)?])
+
+
+model TrendWindow:
+    """Raw file changes in one contiguous non-merge commit window, including untouched commits in the denominator."""
+
+    commits: int
+    touches: list[str] = []
+    added: int = 0
+    removed: int = 0
+    binary: int = 0
+
+    def observe(mut self, commit: str, delta: list[int]) -> None:
+        """Retain the contributing commit and count only lines Git measured."""
+        self.touches.append(commit)
+        if delta[0] < 0:
+            self.binary += 1
+        else:
+            self.added += delta[0]
+            self.removed += delta[1]
+
+    def value(self) -> JsonValue:
+        """Expose the complete raw counts and their denominator as one window."""
+        return JsonValue.object({
+            "commits": JsonValue.int(self.commits), "touches": JsonValue.int(len(self.touches)),
+            "lines_added": JsonValue.int(self.added), "lines_removed": JsonValue.int(self.removed),
+            "binary_changes": JsonValue.int(self.binary),
+            "evidence": JsonValue.array([JsonValue.string(oid) for oid in self.touches]),
+        })
+
+
+def trend_observation(
+    file: JsonValue, path: str, head: str, truncated: bool, latest: TrendWindow, earlier: TrendWindow,
+) -> Result[JsonValue, str]:
+    """Expose two comparable count windows under the exact Git HEAD and represented file."""
+    identifier = fingerprint(["incan.process-trend/1", text(file, "id"), head])?
+    current = len(latest.touches) * earlier.commits
+    previous = len(earlier.touches) * latest.commits
+    mut direction = "flat"
+    if current > previous:
+        direction = "rising"
+    elif current < previous:
+        direction = "falling"
+    return Ok(JsonValue.object({
+        "record": JsonValue.string("risk_signal"), "schema": JsonValue.string("incan.process-risk/1"),
+        "id": JsonValue.string(f"risk:{identifier}"), "source": JsonValue.string("git_history_trend"),
+        "name": JsonValue.string(path), "path": JsonValue.string(path), "language": nested(file, "language"),
+        "target_id": nested(file, "id"), "provenance": JsonValue.string("process_observed"),
+        "degraded": nested(file, "degraded"), "head": JsonValue.string(head),
+        "recent": latest.value(), "earlier": earlier.value(), "touch_rate_direction": JsonValue.string(direction),
+        "history_truncated": JsonValue.bool(truncated),
+        "controls": JsonValue.string("Touches per non-merge commit. Windows divide the sampled history by order."),
+        "span": JsonValue.object({"file": nested(file, "path"), "start_line": JsonValue.int(1)}),
     }))
 
 

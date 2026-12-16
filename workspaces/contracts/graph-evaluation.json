@@ -1,0 +1,53 @@
+{
+  "schema": "incan.graph-evaluation/1",
+  "context": [
+    {
+      "id": "stdlib-utf8-input",
+      "project": "../../loaves/stdlib/primitives",
+      "profile": "release",
+      "task": "decode_utf8",
+      "budget": 4096,
+      "relevant": ["primitives::text::decode_utf8"],
+      "exploration_files": ["src/lib.incn", "src/primitives.incn", "src/primitives/text.incn"]
+    },
+    {
+      "id": "workspace-graph-preparation",
+      "project": "../oven",
+      "profile": "release",
+      "task": "prepare_inspection",
+      "budget": 16384,
+      "relevant": [
+        "graph_inspection::prepare_inspection",
+        "graph_inspection::prepare_cold",
+        "graph_inspection::GraphOptions",
+        "graph_pages::warm_page"
+      ],
+      "exploration_files": [
+        "src/main.incn",
+        "src/graph_inspection.incn",
+        "src/graph_pages.incn",
+        "src/graph_context_index.incn"
+      ]
+    },
+    {
+      "id": "broken-helper-binding",
+      "project": "fixtures/project/cli/codegraph_allow_errors",
+      "task": "helper",
+      "budget": 4096,
+      "relevant": ["helper"],
+      "exploration_files": ["src/main.incn"],
+      "degraded": true
+    }
+  ],
+  "risk": [
+    {
+      "id": "checked-decision-review",
+      "project": "../oven",
+      "profile": "release",
+      "useful": "src/graph_decisions.incn",
+      "comparison": "src/graph_coverage.incn",
+      "useful_module": "graph_decisions",
+      "comparison_module": "graph_coverage"
+    }
+  ]
+}

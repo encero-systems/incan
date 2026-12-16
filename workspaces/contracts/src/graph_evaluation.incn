@@ -1,0 +1,216 @@
+"""Reproduce context and risk evaluations from explicit hand labels."""
+
+from rust::std::env import args
+from std.fs import Path
+from std.json import JsonValue
+from std.serde.json import Deserialize
+from files import io_result, items, json_result, json_text, parse_json, read, required, write
+from files import optional_text as text
+from run import invoke
+
+
+@derive(Deserialize)
+pub model ContextTask:
+    """A fixed budget, relevant declarations, and the source files a manual exploration would open."""
+
+    pub id: str
+    pub project: str
+    pub task: str
+    pub budget: int
+    pub relevant: list[str]
+    pub exploration_files: list[str]
+    pub degraded: Option[bool] = None
+    pub profile: Option[str] = None
+
+
+@derive(Deserialize)
+pub model ReviewPair:
+    """Two hand-labeled review candidates and their module and size controls."""
+
+    pub id: str
+    pub project: str
+    pub useful: str
+    pub comparison: str
+    pub useful_module: str
+    pub comparison_module: str
+    pub profile: Option[str] = None
+
+
+@derive(Deserialize)
+pub model Evaluation:
+    """A fixed set of hand-labeled context and architecture review tasks."""
+
+    pub schema: str
+    pub context: list[ContextTask]
+    pub risk: list[ReviewPair]
+
+
+def main() -> Result[None, str]:
+    """Evaluate the selected compiler against one manifest and write machine-readable evidence."""
+    arguments = [str(argument) for argument in args()]
+    if len(arguments) != 4:
+        return Err("usage: graph_evaluation INCAN EVALUATION.json OUTPUT.json")
+    compiler = io_result(Path(arguments[1]).absolute())?
+    manifest = io_result(Path(arguments[2]).absolute())?
+    labels = Evaluation.from_json(read(manifest)?)?
+    report = evaluate(compiler.0, manifest.parent(), labels)?
+    write(Path(arguments[3]), json_text(report)?)?
+    if json_result(required(report, "complete")?.expect_bool())? == false:
+        return Err("graph evaluation has unavailable cases")
+    return Ok(None)
+
+
+pub def evaluate(incan: str, root: Path, labels: Evaluation) -> Result[JsonValue, str]:
+    """
+    Evaluate independent context labels and controlled risk comparisons.
+
+    1. Run each context task twice at its declared budget, then verify its source snapshot.
+    2. Compare raw risk evidence only for review pairs with a size or module control.
+    """
+    if labels.schema != "incan.graph-evaluation/1":
+        return Err("unsupported graph evaluation schema")
+    # 1. Keep measured retrieval counts and the hand-labeled denominator for each task.
+    mut contexts: list[JsonValue] = []
+    mut complete = true
+    for task in labels.context:
+        match evaluate_context(incan, root.joinpath(task.project), task):
+            Ok(result) => contexts.append(result)
+            Err(reason) =>
+                contexts.append(unavailable(task.id, reason))
+                complete = false
+    # 2. Keep the two controls and raw contributing observations for each review decision.
+    mut risk: list[JsonValue] = []
+    for pair in labels.risk:
+        match evaluate_risk(incan, root.joinpath(pair.project), pair):
+            Ok(result) => risk.append(result)
+            Err(reason) =>
+                risk.append(unavailable(pair.id, reason))
+                complete = false
+    return Ok(JsonValue.object({
+        "schema": JsonValue.string("incan.graph-evaluation-result/1"),
+        "complete": JsonValue.bool(complete),
+        "context": JsonValue.array(contexts),
+        "risk": JsonValue.array(risk),
+        "limitations": JsonValue.array([
+            JsonValue.string("Token use is bounded by UTF-8 bytes."),
+            JsonValue.string("Exploration cost is the sum of the hand-labeled source file bytes."),
+            JsonValue.string("Risk usefulness describes these review pairs and supports no defect prediction."),
+            JsonValue.string("This evaluation records no query latency."),
+        ]),
+    }))
+
+
+def evaluate_context(incan: str, project: Path, task: ContextTask) -> Result[JsonValue, str]:
+    """Record precision and recall denominators alongside budget, determinism, source freshness and provenance."""
+    expected: set[str] = set(task.relevant)
+    if len(expected) == 0:
+        return Err(f"context evaluation task {task.id} has no hand labels")
+    profile = ["--profile", task.profile.unwrap_or("debug")]
+    command = ["inspect", "context", "--task", task.task, "--format", "json", "--budget", str(task.budget)] + profile
+    first = output(incan, project, command)?
+    repeated = output(incan, project, command)?
+    records = items(parse_json(first)?)?
+    if len(records) == 0 or text(records[0], "record") != "context":
+        return Err(f"context evaluation task {task.id} has no context header")
+    header = records[0]
+    snapshot = text(header, "snapshot_id")
+    stale = ["inspect", "codegraph", ".", "--stale", snapshot] + profile
+    status = parse_json(output(incan, project, stale)?)?
+    declarations = [
+        item for item in records
+        if text(item, "record") == "node" and text(item, "kind") == "declaration"
+    ]
+    named: set[str] = set([text(item, "label") for item in declarations])
+    found = len([label for label in named if label in expected])
+    mut baseline = 0
+    for source in set(task.exploration_files):
+        baseline += file_bytes(project, source)?
+    bytes = len(first.encode("utf-8"))
+    degraded = json_result(required(header, "degraded")?.expect_bool())?
+    return Ok(JsonValue.object({
+        "id": JsonValue.string(task.id), "snapshot_id": JsonValue.string(snapshot),
+        "budget": JsonValue.int(task.budget), "bytes": JsonValue.int(bytes),
+        "within_budget": JsonValue.bool(bytes <= task.budget),
+        "exploration_bytes": JsonValue.int(baseline),
+        "precision": fraction(found, len(named)),
+        "recall": fraction(found, len(expected)),
+        "deterministic": JsonValue.bool(first == repeated),
+        "fresh": JsonValue.bool(json_result(required(status, "stale")?.expect_bool())? == false),
+        "degraded_as_labeled": JsonValue.bool(degraded == task.degraded.unwrap_or(false)),
+        "provenance_complete": JsonValue.bool(
+            len([item for item in records[1:] if text(item, "provenance") == ""]) == 0,
+        ),
+    }))
+
+
+def evaluate_risk(incan: str, project: Path, pair: ReviewPair) -> Result[JsonValue, str]:
+    """Compare raw Git touch rates for one labeled pair, conditioning on size or module."""
+    useful_bytes = file_bytes(project, pair.useful)?
+    comparison_bytes = file_bytes(project, pair.comparison)?
+    size_control = max([useful_bytes, comparison_bytes]) <= 2 * min([useful_bytes, comparison_bytes])
+    module_control = pair.useful_module != "" and pair.useful_module == pair.comparison_module
+    command = ["inspect", "codegraph", ".", "--risk", "--format", "json", "--profile", pair.profile.unwrap_or("debug")]
+    records = items(parse_json(output(incan, project, command)?)?)?
+    source_root = io_result(project.resolve())?
+    useful = touches(records, source_root.joinpath(pair.useful).0)?
+    comparison = touches(records, source_root.joinpath(pair.comparison).0)?
+    mut order = "unavailable"
+    if size_control or module_control:
+        if let Some(first) = useful:
+            if let Some(second) = comparison:
+                order = "tie"
+                if first > second:
+                    order = "useful_first"
+                elif second > first:
+                    order = "comparison_first"
+    return Ok(JsonValue.object({
+        "id": JsonValue.string(pair.id), "useful_bytes": JsonValue.int(useful_bytes),
+        "comparison_bytes": JsonValue.int(comparison_bytes),
+        "size_within_factor_of_two": JsonValue.bool(size_control),
+        "same_module_label": JsonValue.bool(module_control),
+        "useful_touches": count_or_null(useful), "comparison_touches": count_or_null(comparison),
+        "order": JsonValue.string(order),
+    }))
+
+
+def output(incan: str, project: Path, command: list[str]) -> Result[str, str]:
+    """Require the ordinary tool entry point to complete and preserve its refusal otherwise."""
+    result = invoke(incan, command, project)?
+    if result.code != Some(0):
+        return Err(result.stderr)
+    return Ok(result.stdout)
+
+
+def file_bytes(project: Path, file: str) -> Result[int, str]:
+    """Count the source bytes named in a manual comparison."""
+    return Ok(len(io_result(project.joinpath(file).read_bytes())?))
+
+
+def fraction(numerator: int, denominator: int) -> JsonValue:
+    """Report unrounded metric counts, including an empty selection as a zero denominator."""
+    return JsonValue.object({"numerator": JsonValue.int(numerator), "denominator": JsonValue.int(denominator)})
+
+
+def unavailable(identifier: str, reason: str) -> JsonValue:
+    """Keep the original refusal with the labeled case that could not run."""
+    return JsonValue.object({
+        "id": JsonValue.string(identifier), "available": JsonValue.bool(false), "reason": JsonValue.string(reason),
+    })
+
+
+def touches(records: list[JsonValue], path: str) -> Result[Option[int], str]:
+    """Use only the Git file observation from the common sample; unavailable history has no score."""
+    for item in records:
+        if text(item, "source") != "git":
+            continue
+        if text(required(item, "span")?, "file") == path:
+            value = required(required(item, "churn")?, "commit_touches")?
+            return Ok(Some(json_result(value.expect_int())?))
+    return Ok(None)
+
+
+def count_or_null(value: Option[int]) -> JsonValue:
+    """Retain the distinction between absent measures and a measured zero."""
+    match value:
+        Some(count) => return JsonValue.int(count)
+        None => return JsonValue.null()

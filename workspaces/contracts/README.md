@@ -111,6 +111,8 @@ incan run workspaces/contracts/src/main.incn -- INCAN workspaces/contracts/fixtu
 
 Graph exports are captured to scratch files and decoded one record at a time. The runner retains the declaration identities, generated helper sites, Rust call links, files and optional process observations that its assertions use. A streaming canonical digest covers every record, including discarded payloads, so JSON/JSONL parity and source-edit checks still compare complete exports. The graph cases also reject copied dependency records and exercise chunk boundaries, split UTF-8, escaped delimiters and malformed framing.
 
+Run the hand-labeled graph evaluation with `incan run workspaces/contracts/src/graph_evaluation.incn --profile release -- INCAN workspaces/contracts/graph-evaluation.json OUTPUT.json`. The output gives the unrounded precision and recall counts, context and exploration byte counts, ordering stability, source freshness and provenance. Risk comparisons report file size and module controls with the raw Git touches. An unavailable observation leaves the comparison unavailable.
+
 For installed verification, pinned release bundles, and the committed PASS-key regression gate, see [Verify an installed release toolchain](release-ci.md).
 
 Use `--plan-operands PRODUCER` to compare the whole and keyed native-interface records for the selected executable cases. Build `src/contract_plan_operands.incn` from the Oven workspace with the installed compiler and supply that executable as `PRODUCER`. Each `PLAN` row records equality, the first differing byte and both digests, or the reason the case cannot be compared. With an explicit `--scratch` directory, both compiler reports remain available for inspection.
