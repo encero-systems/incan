@@ -1,0 +1,188 @@
+"""Produce a test-only GitHub-format bundle from a private certificate authority and transparency log."""
+
+from rust::std::io import Write
+from rust::std::time import SystemTime, UNIX_EPOCH
+from std.encoding.base64 import b64encode
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from files import json_text, make_directory, open_stream, read_bytes, write
+from publication import publish_binary
+from registry_publisher import PublisherRun
+from test_registry_audit_wire import openssl
+
+const MEDIA_TYPE: str = "application/vnd.in-toto+json"
+
+
+pub model PrivateProvenance:
+    """The test authority's scratch files and the operator pin made from its public material."""
+
+    pub directory: Path
+    pub root: str
+    pub now: int
+    certificate: str
+    pem: str
+    log_id: bytes
+
+    pub def create(directory: Path, run: PublisherRun) -> Result[PrivateProvenance, str]:
+        """Mint one code-signing certificate with the exact source claims and a separate log key."""
+        make_directory(directory)?
+        ca = directory.joinpath("ca.pem")
+        leaf = directory.joinpath("leaf.pem")
+        request = directory.joinpath("leaf.csr")
+        extensions = directory.joinpath("leaf.cnf")
+        leaf_key = directory.joinpath("leaf.key")
+        ca_key = directory.joinpath("ca.key")
+        openssl([
+            "req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "-subj", "/CN=Oven test provenance CA", "-keyout", ca_key.0, "-out", ca.0, "-days", "1",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+        ])?
+        openssl([
+            "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "-subj", "/CN=Oven test publisher", "-keyout", leaf_key.0, "-out", request.0,
+        ])?
+        write(
+            extensions,
+            "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=codeSigning\n"
+            + f"subjectAltName=critical,URI:{run.identity()}\n"
+            + f"1.3.6.1.4.1.57264.1.8=ASN1:UTF8String:{run.issuer}\n"
+            + f"1.3.6.1.4.1.57264.1.12=ASN1:UTF8String:https://github.com/{run.repository}\n"
+            + f"1.3.6.1.4.1.57264.1.13=ASN1:UTF8String:{run.commit}\n"
+            + f"1.3.6.1.4.1.57264.1.14=ASN1:UTF8String:{run.git_ref}\n",
+        )?
+        openssl([
+            "x509", "-req", "-in", request.0, "-CA", ca.0, "-CAkey", ca_key.0, "-set_serial", "2",
+            "-out", leaf.0, "-days", "1", "-extfile", extensions.0,
+        ])?
+        log_key = directory.joinpath("log.key")
+        log_public = directory.joinpath("log.der")
+        openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", log_key.0])?
+        openssl(["pkey", "-in", log_key.0, "-pubout", "-outform", "DER", "-out", log_public.0])?
+        public = read_bytes(log_public)?
+        log_id = sha256.digest(public)
+        authority = JsonValue.object({"certChain": JsonValue.object({
+            "certificates": JsonValue.array([certificate(der_certificate(directory, ca)?)]),
+        })})
+        log = JsonValue.object({
+            "logId": JsonValue.object({"keyId": JsonValue.string(b64encode(log_id))}),
+            "publicKey": JsonValue.object({
+                "rawBytes": JsonValue.string(b64encode(public)),
+                "keyDetails": JsonValue.string("PKIX_ECDSA_P256_SHA_256"),
+            }),
+        })
+        root = json_text(JsonValue.object({
+            "mediaType": JsonValue.string("application/vnd.dev.sigstore.trustedroot+json;version=0.1"),
+            "certificateAuthorities": JsonValue.array([authority]), "tlogs": JsonValue.array([log]),
+        }))?
+        return Ok(PrivateProvenance(
+            directory=directory, root=root, now=fixture_time()?, certificate=der_certificate(directory, leaf)?,
+            pem=b64encode(read_bytes(leaf)?), log_id=log_id,
+        ))
+
+    pub def bundle(self, archives: list[str], logged: bool = true) -> Result[str, str]:
+        """Sign a statement for the release subjects and optionally put it in a one-leaf Rekor log."""
+        statement_text = json_text(JsonValue.object({
+            "_type": JsonValue.string("https://in-toto.io/Statement/v1"),
+            "predicateType": JsonValue.string("https://slsa.dev/provenance/v1"),
+            "predicate": JsonValue.object({}),
+            "subject": JsonValue.array([JsonValue.object({
+                "name": JsonValue.string(archive),
+                "digest": JsonValue.object({"sha256": JsonValue.string(archive[7:])}),
+            }) for archive in archives]),
+        }))?
+        statement = statement_text.encode("utf-8")
+        header = f"DSSEv1 {len(MEDIA_TYPE)} {MEDIA_TYPE} {len(statement)} "
+        signature = self.sign("leaf", (header + statement_text).encode("utf-8"))?
+        body = json_text(JsonValue.object({
+            "apiVersion": JsonValue.string("0.0.1"), "kind": JsonValue.string("dsse"),
+            "spec": JsonValue.object({
+                "payloadHash": JsonValue.object({
+                    "algorithm": JsonValue.string("sha256"),
+                    "value": JsonValue.string(hexlify(sha256.digest(statement))),
+                }),
+                "signatures": JsonValue.array([JsonValue.object({
+                    "signature": JsonValue.string(signature), "verifier": JsonValue.string(self.pem),
+                })]),
+            }),
+        }))?.encode("utf-8")
+        mut entries: list[JsonValue] = []
+        if logged:
+            entries.append(self.log_entry(body)?)
+        return json_text(JsonValue.object({
+            "mediaType": JsonValue.string("application/vnd.dev.sigstore.bundle.v0.3+json"),
+            "verificationMaterial": JsonValue.object({
+                "certificate": certificate(self.certificate),
+                "tlogEntries": JsonValue.array(entries),
+            }),
+            "dsseEnvelope": JsonValue.object({
+                "payloadType": JsonValue.string(MEDIA_TYPE), "payload": JsonValue.string(b64encode(statement)),
+                "signatures": JsonValue.array([JsonValue.object({"sig": JsonValue.string(signature)})]),
+            }),
+        }))
+
+    def log_entry(self, body: bytes) -> Result[JsonValue, str]:
+        """Record the body with an independently signed timestamp and checkpoint."""
+        encoded = b64encode(body)
+        promise = '{"body":"' + encoded + '","integratedTime":' + str(self.now) + ',"logID":"' + (
+            hexlify(self.log_id) + '","logIndex":0}'
+        )
+        mut leaf = sha256.new()
+        leaf.update(b"\x00")
+        leaf.update(body)
+        root = b64encode(leaf.finalize_bytes())
+        note = f"test.oven\n1\n{root}\n"
+        signed = sign_bytes(self.directory, "log", note.encode("utf-8"))?
+        hinted = self.directory.joinpath("checkpoint-signature")
+        publish_binary(hinted, self.log_id[:4])?
+        mut stream = open_stream(hinted.0)?
+        stream.write_all(signed).map_err((error) => f"cannot encode checkpoint signature: {error}")?
+        checkpoint = note + "\n— test.oven " + b64encode(read_bytes(hinted)?) + "\n"
+        return Ok(JsonValue.object({
+            "canonicalizedBody": JsonValue.string(encoded),
+            "kindVersion": JsonValue.object({
+                "kind": JsonValue.string("dsse"), "version": JsonValue.string("0.0.1"),
+            }),
+            "logId": JsonValue.object({"keyId": JsonValue.string(b64encode(self.log_id))}),
+            "integratedTime": JsonValue.string(str(self.now)), "logIndex": JsonValue.string("0"),
+            "inclusionPromise": JsonValue.object({
+                "signedEntryTimestamp": JsonValue.string(self.sign("log", promise.encode("utf-8"))?),
+            }),
+            "inclusionProof": JsonValue.object({
+                "treeSize": JsonValue.string("1"), "logIndex": JsonValue.string("0"),
+                "rootHash": JsonValue.string(root), "hashes": JsonValue.array([]),
+                "checkpoint": JsonValue.object({"envelope": JsonValue.string(checkpoint)}),
+            }),
+        }))
+
+    def sign(self, key: str, message: bytes) -> Result[str, str]:
+        """Return the test signature in the bundle's Base64 encoding."""
+        return Ok(b64encode(sign_bytes(self.directory, key, message)?))
+
+
+pub def fixture_time() -> Result[int, str]:
+    """Date the log and mirror checkpoint within the fixture certificate's validity."""
+    now = SystemTime.now().duration_since(UNIX_EPOCH).map_err((error) => f"cannot date fixture: {error}")?
+    return Ok(int(now.as_secs()))
+
+
+def certificate(encoded: str) -> JsonValue:
+    """Describe a DER certificate in the Sigstore wire shape."""
+    return JsonValue.object({"rawBytes": JsonValue.string(encoded)})
+
+
+def der_certificate(directory: Path, pem: Path) -> Result[str, str]:
+    """Read OpenSSL's exact certificate bytes."""
+    output = directory.joinpath("certificate.der")
+    openssl(["x509", "-in", pem.0, "-outform", "DER", "-out", output.0])?
+    return Ok(b64encode(read_bytes(output)?))
+
+
+def sign_bytes(directory: Path, key: str, message: bytes) -> Result[bytes, str]:
+    """Sign explicit bytes with the fixture's short-lived key."""
+    input_file = directory.joinpath("signing-input")
+    output = directory.joinpath("signature")
+    publish_binary(input_file, message)?
+    openssl(["dgst", "-sha256", "-sign", directory.joinpath(key + ".key").0, "-out", output.0, input_file.0])?
+    return read_bytes(output)

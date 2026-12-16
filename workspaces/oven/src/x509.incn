@@ -34,6 +34,9 @@ const CODE_SIGNING: str = "2b06010505070303"
 # Fulcio's issuer extensions: the first holds the text itself, the second a DER UTF8String.
 const SIGSTORE_ISSUER: str = "2b0601040183bf300101"
 const SIGSTORE_ISSUER_V2: str = "2b0601040183bf300108"
+const SIGSTORE_REPOSITORY: str = "2b0601040183bf30010c"
+const SIGSTORE_COMMIT: str = "2b0601040183bf30010d"
+const SIGSTORE_REF: str = "2b0601040183bf30010e"
 # Where the signed part and the signature sit in a certificate's outer sequence.
 const SIGNED_PART: int = 0
 const SIGNATURE_ALGORITHM_PART: int = 1
@@ -94,6 +97,9 @@ pub model Certificate:
     # Every URI among the subject alternative names, and the token issuer Fulcio recorded; empty when absent.
     pub uris: list[str]
     pub token_issuer: str
+    pub source_repository: str = ""
+    pub source_commit: str = ""
+    pub source_ref: str = ""
 
 
 pub def element(data: bytes, at: int, limit: int) -> Result[Element, str]:
@@ -241,11 +247,24 @@ pub def certificate(data: bytes) -> Result[Certificate, str]:
         elif name == SUBJECT_ALTERNATIVE_NAME:
             found.uris = uri_names(data, value)?
         elif name == SIGSTORE_ISSUER_V2:
-            text = expect(data, value.content, value.end, UTF8_STRING)?
-            found.token_issuer = decoded(data[text.content:text.end])?
+            found.token_issuer = extension_text(data, value)?
         elif name == SIGSTORE_ISSUER and found.token_issuer == "":
             found.token_issuer = decoded(data[value.content:value.end])?
+        elif name == SIGSTORE_REPOSITORY:
+            found.source_repository = extension_text(data, value)?
+        elif name == SIGSTORE_COMMIT:
+            found.source_commit = extension_text(data, value)?
+        elif name == SIGSTORE_REF:
+            found.source_ref = extension_text(data, value)?
     return Ok(found)
+
+
+def extension_text(data: bytes, value: Element) -> Result[str, str]:
+    """Read the exact DER UTF8String carried by a Fulcio extension."""
+    text = expect(data, value.content, value.end, UTF8_STRING)?
+    if text.end != value.end:
+        return Err("bytes follow the Fulcio certificate extension")
+    return decoded(data[text.content:text.end])
 
 
 def signature_value(data: bytes, bits: Element) -> Result[Signature, str]:

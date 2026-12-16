@@ -1,16 +1,35 @@
 """Verify detached signatures on the files projected from a registry's signed log."""
 
 from files import parse_json
+from registry_transport import RegistryTransport, utf8
 from json_fields import required_text
 from registry_audit_wire import VerifiedAudit, integer_field, require_fields, signature_field
 from registry_trust import StatementKind, verify_statement
+
+
+pub model ServedProjection:
+    """The exact served content and its path-bound detached statement."""
+
+    pub content: bytes
+    pub statement: str
+
+    pub def read(provider: RegistryTransport, path: str) -> Result[Option[ServedProjection], str]:
+        """Distinguish a missing projection from an incomplete pair."""
+        raw = provider.object(path)?
+        statement = provider.object(path + ".statement")?
+        if raw is None and statement is None:
+            return Ok(None)
+        match (raw, statement):
+            (Some(content), Some(proof)) =>
+                return Ok(Some(ServedProjection(content=content, statement=utf8(path + ".statement", proof)?)))
+            _ => return Err(f"{path}: registry needs the served file and its detached statement")
 
 
 pub def verify_projection(
     audit: VerifiedAudit, kind: StatementKind, path: str, content: bytes, statement: str, changed_at: int,
 ) -> Result[int, str]:
     """
-    Verify one index or manifest at its served path and return the checkpoint length at which it was signed.
+    Verify one signed projection at its served path and return the checkpoint length at which it was signed.
 
     1. Check the statement's context and its position against the observed log.
     2. Verify the exact bytes under the signer authorized at that position.

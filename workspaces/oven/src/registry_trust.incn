@@ -20,6 +20,7 @@ pub enum StatementKind(str):
     Event = "event"
     Index = "index"
     Manifest = "manifest"
+    Policy = "policy"
     Checkpoint = "checkpoint"
 
 
@@ -91,7 +92,7 @@ pub def verify_statement(
     signature: Signature,
     path: str = "",
 ) -> Result[VerifiedStatement, str]:
-    """Verify an event, index, manifest or checkpoint under a root-delegated registry key."""
+    """Verify an event, index, manifest, policy or checkpoint under a root-delegated registry key."""
     if sequence < 0:
         return Err("a registry statement has a negative sequence")
     digest = hexlify(sha256.digest(payload))

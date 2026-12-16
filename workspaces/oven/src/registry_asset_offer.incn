@@ -1,16 +1,17 @@
 """Select the signed registry offer for the exact compiled unit a consumer plans to build."""
 
-from std.fs import Path
 from std.json import JsonValue
 from error_text import json_result
-from files import parse_json, read, read_bytes
+from files import parse_json
 from git_sources import commit_id
 from json_fields import required_items, required_text, string_value
 from loaf_identity import validate_loaf_identity
 from registry_audit_wire import VerifiedAudit
-from registry_projection import verify_projection
-from registry_publisher import PublisherRun, TAG_PREFIX, publisher_in_force
+from registry_builder import RegistryBuilder, require_registry_builder
+from registry_projection import ServedProjection, verify_projection
+from registry_publisher import PublisherRun, publisher_run
 from registry_revocation import RevocationKind, require_not_revoked
+from registry_transport import ArchiveLocation, RegistryTransport
 from registry_trust import StatementKind
 from rust_fact_values import fact_digest
 from semver_req import parse_version
@@ -48,8 +49,8 @@ pub model AssetBinding:
         ))
 
 
-pub model PublisherAssetOffer:
-    """An authenticated offer whose recorded workflow meets the consumer's publisher policy."""
+pub model AssetOffer:
+    """An exact, authenticated offer and the workflow run its builder recorded."""
 
     pub demand: AssetDemand
     pub archive: str
@@ -58,33 +59,39 @@ pub model PublisherAssetOffer:
     pub binding: AssetBinding
     pub attestation: str
     pub bundle: str
-    pub publisher: PublisherRun
+    pub run: PublisherRun
+    pub builder: str
+    pub location: Option[ArchiveLocation]
 
 
-pub def read_mirror_asset_offer(
-    mirror: Path, audit: VerifiedAudit, demand: AssetDemand, trusted_scopes: list[str],
-) -> Result[Option[PublisherAssetOffer], str]:
-    """Read the authored manifest and its detached signature from one registered mirror."""
-    manifest = mirror.joinpath(demand.manifest_path()?)
-    statement = Path(manifest.0 + ".statement")
-    if not manifest.exists() and not statement.exists():
-        if f"{demand.loaf}@{demand.version}" in audit.asset_changes:
-            return Err(f"{manifest.0}: mirror omitted an asset manifest covered by the signed log")
-        return Ok(None)
-    if not manifest.is_file() or manifest.is_symlink() or not statement.is_file() or statement.is_symlink():
-        return Err(f"{manifest.0}: expected a regular asset manifest and its detached statement")
-    return select_publisher_asset(audit, demand, read_bytes(manifest)?, read(statement)?, trusted_scopes)
+pub def read_asset_offer(
+    provider: RegistryTransport, audit: VerifiedAudit, demand: AssetDemand, trusted_scopes: list[str],
+    builder_pin: Option[RegistryBuilder],
+) -> Result[Option[AssetOffer], str]:
+    """Read a signed asset manifest and enforce the builder pin for an exact registry-built offer."""
+    path = demand.manifest_path()?
+    projection = match ServedProjection.read(provider, path)?:
+        Some(pair) => pair
+        None =>
+            if f"{demand.loaf}@{demand.version}" in audit.asset_changes:
+                return Err(f"{path}: registry omitted an asset manifest covered by the signed log")
+            return Ok(None)
+    selected = select_asset(audit, demand, projection.content, projection.statement, trusted_scopes)?
+    if let Some(offer) = selected:
+        if offer.builder == "registry":
+            require_registry_builder(provider, audit, builder_pin, offer.run)?
+    return Ok(selected)
 
 
-def select_publisher_asset(
+def select_asset(
     audit: VerifiedAudit, demand: AssetDemand, manifest: bytes, statement: str, trusted_scopes: list[str],
-) -> Result[Option[PublisherAssetOffer], str]:
+) -> Result[Option[AssetOffer], str]:
     """
-    Select a publisher-built offer before reading any archive or provenance bundle.
+    Select an exact compiled asset before reading any archive or provenance bundle.
 
     1. Authenticate the manifest at this source version's path.
     2. Compare the consumer's exact unit identity with the offered entries.
-    3. Require a matching signed event whose publisher workflow and tag the consumer accepts.
+    3. Read the selected builder run from the signed manifest and apply local policy.
     """
     # 1. Neither a detached statement nor an asset event can change the consumer's selected source.
     path = demand.manifest_path()?
@@ -94,7 +101,7 @@ def select_publisher_asset(
     source = match audit.versions.get(key):
         None => return Err(f"{key}: no signed source publication covers the requested unit")
         Some(value) => value
-    if source.checksum != demand.source or source.yanked:
+    if source.checksum != demand.source:
         return Err(f"{key}: signed source is unavailable or differs from the consumer's source")
     changed_at = audit.asset_changes.get(key).unwrap_or(0)
     signed_at = verify_projection(audit, StatementKind.Manifest, path, manifest, statement, changed_at).map_err(
@@ -120,44 +127,42 @@ def select_publisher_asset(
 
 def authenticate_offer(
     audit: VerifiedAudit, demand: AssetDemand, candidate: JsonValue, signed_at: int, trusted_scopes: list[str],
-) -> Result[PublisherAssetOffer, str]:
-    """Join the manifest's matching entry to the registry event and apply the consumer's policy."""
+) -> Result[AssetOffer, str]:
+    """Check the signed coordinates, keeping the recorded builder run as the provenance authority."""
     label = f"{demand.loaf} {demand.version}"
-    if required_text(candidate, "builder")? != "publisher":
-        return Err(f"{label}: the selected asset has no publisher-built attestation")
     archive = required_text(candidate, "archive")?
-    recorded = match audit.assets.get(archive):
-        None => return Err(f"{label}: no signed asset event covers {archive}")
-        Some(value) => value
-    publisher = match recorded.publisher:
-        None => return Err(f"{label}: signed asset event has no publisher attestation")
-        Some(value) => value
     payload = required_text(candidate, "payload")?
     toolchain = required_text(candidate, "toolchain")?
     attestation = required_text(candidate, "attestation")?
-    if (
-        recorded.sequence > signed_at or recorded.unit != demand.identity or "sha256:" + recorded.payload != payload or
-        publisher.loaf != demand.loaf or publisher.version != demand.version or publisher.entry != demand.identity or
-        publisher.entry != required_text(candidate, "entry")? or publisher.toolchain != toolchain or
-        publisher.attestation != attestation
-    ):
-        return Err(f"{label}: manifest entry differs from its signed asset event")
+    if not fact_digest(archive) or not fact_digest(payload):
+        return Err(f"{label}: asset manifest needs canonical archive and payload digests")
+    if required_text(candidate, "entry")? != demand.identity:
+        return Err(f"{label}: asset manifest entry differs from its unit identity")
+    if let Some(recorded) = audit.assets.get(archive):
+        if recorded.sequence > signed_at or recorded.unit != demand.identity or "sha256:" + recorded.payload != payload:
+            return Err(f"{label}: manifest entry differs from its signed asset event")
     if not toolchain.startswith("incan@") or len(toolchain) != len("incan@") + 40:
         return Err(f"{label}: recorded asset needs its producing Incan toolchain")
     _ = commit_id(toolchain[len("incan@"):])?
+    builder = required_text(candidate, "builder")?
+    evidence_field = match builder:
+        "publisher" => "publisher"
+        "registry" => "run"
+        _ => return Err(f"{label}: provenance policy: unsupported builder {builder}")
+    evidence = json_result(candidate.require(evidence_field)).map_err(
+        (reason) => f"{label}: provenance policy: {reason}",
+    )?
+    run = publisher_run(evidence).map_err((reason) => f"{label}: workflow identity: {reason}")?
+    bundle = required_text(evidence, "bundle").map_err((reason) => f"{label}: provenance policy: {reason}")?
     scope = demand.loaf.split("/")[0]
-    run = publisher.run
-    if scope not in trusted_scopes:
-        return Err(f"{label}: publisher scope {scope} is not trusted")
-    if not run.git_ref.startswith(TAG_PREFIX) or not publisher_in_force(
-        audit.publishers, scope, run, recorded.sequence,
-    ):
-        return Err(f"{label}: publisher workflow or tag is not trusted: {run.identity()}")
-    require_not_revoked(RevocationKind.Publisher, scope, audit.revocations)?
+    if builder == "publisher":
+        if scope not in trusted_scopes:
+            return Err(f"{label}: provenance policy: publisher scope {scope} is not trusted")
+        require_not_revoked(RevocationKind.Publisher, scope, audit.revocations)?
     require_not_revoked(RevocationKind.Publisher, run.identity(), audit.revocations)?
     require_not_revoked(RevocationKind.Artifact, archive, audit.revocations)?
     binding = AssetBinding.read(json_result(candidate.require("binding"))?)?
-    return Ok(PublisherAssetOffer(
+    return Ok(AssetOffer(
         demand=demand, archive=archive, payload=payload, toolchain=toolchain, binding=binding,
-        attestation=attestation, bundle=publisher.bundle, publisher=run,
+        attestation=attestation, bundle=bundle, run=run, builder=builder, location=ArchiveLocation.optional(candidate)?,
     ))

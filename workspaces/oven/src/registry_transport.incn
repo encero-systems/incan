@@ -1,0 +1,167 @@
+"""Read served registry objects and digest-addressed archives through the same provider."""
+
+from rust::std::process import Command, Stdio
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from error_text import json_result
+from files import parse_json, read_bytes
+from json_fields import required_text
+from rust_fact_values import fact_digest
+
+
+pub enum ArchiveKind(str):
+    """The two archive kinds and their file suffixes in a local mirror."""
+
+    Source = ".tar"
+    Unit = ".loaf"
+
+
+pub model ArchiveLocation:
+    """The OCI registry and repository a signed entry names for an archive digest."""
+
+    pub registry: str
+    pub repository: str
+
+    pub def read(value: JsonValue) -> Result[ArchiveLocation, str]:
+        """Read a signed OCI location. The tag is descriptive and never selects bytes."""
+        return Ok(ArchiveLocation(
+            registry=required_text(value, "registry")?, repository=required_text(value, "repository")?,
+        ))
+
+    pub def optional(entry: JsonValue) -> Result[Option[ArchiveLocation], str]:
+        """Read a location when recorded, leaving older local fixtures readable."""
+        match entry.get("location"):
+            Some(value) => return Ok(Some(ArchiveLocation.read(value)?))
+            None => return Ok(None)
+
+    pub def pull(self, digest: str) -> Result[Option[bytes], str]:
+        """Fetch the exact digest from the named GHCR repository using an anonymous pull-only token."""
+        if self.registry != "ghcr.io" or not valid_repository(self.repository):
+            return Err("registry archive location needs a valid GHCR repository")
+        base = f"https://{self.registry}"
+        scope = f"repository:{self.repository}:pull"
+        token_url = f"{base}/token?service={self.registry}&scope={scope}"
+        token_bytes = match https_get(token_url):
+            Ok(Some(raw)) => raw
+            Ok(None) => return Err("registry archive location has no anonymous token endpoint")
+            Err(reason) => return Err(reason)
+        token = required_text(parse_json(utf8("anonymous pull token", token_bytes)?)?, "token")?
+        if not spelling(token, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/="):
+            return Err("registry returned a malformed anonymous pull token")
+        return https_get(f"{base}/v2/{self.repository}/blobs/{digest}", token)
+
+
+pub model RegistryTransport:
+    """One served HTTPS base or one operator-selected directory with the same signed objects."""
+
+    pub base: str = ""
+    pub mirror: Option[Path] = None
+
+    pub def object(self, relative: str) -> Result[Option[bytes], str]:
+        """Read exact served bytes, preserving a missing object as a distinct result."""
+        match self.mirror:
+            Some(root) => return local_bytes(root.joinpath(relative))
+            None => return https_get(f"{self.base}/{relative}")
+
+    pub def required(self, relative: str) -> Result[bytes, str]:
+        """Read an object required by the authenticated projection."""
+        match self.object(relative)?:
+            Some(raw) => return Ok(raw)
+            None => return Err(f"registry is missing {relative}")
+
+    pub def archive(
+        self, kind: ArchiveKind, digest: str, location: Option[ArchiveLocation],
+    ) -> Result[Option[bytes], str]:
+        """
+        Read an archive and verify its signed digest before releasing bytes to either archive reader.
+
+        1. Fetch by location on the hosted provider or by digest from the local mirror.
+        2. Compare the exact bytes with the signed digest.
+        """
+        # 1. Both providers receive the selected digest. A tag never participates in the read.
+        if not fact_digest(digest):
+            return Err("registry archive needs a canonical SHA-256 digest")
+        raw = match self.mirror:
+            Some(root) => local_bytes(root.joinpath(f"blobs/sha256/{digest[7:]}{kind.value()}"))?
+            None => hosted_archive(digest, location)?
+
+        # 2. The caller only receives bytes covered by the signed archive digest.
+        if let Some(content) = raw:
+            actual = "sha256:" + hexlify(sha256.digest(content))
+            if actual != digest:
+                return Err(f"registry archive digest {actual} differs from {digest}")
+            return Ok(Some(content))
+        return Ok(None)
+
+    pub def origin(self, relative: str) -> str:
+        """Name the source for the ordinary store without changing its digest identity."""
+        match self.mirror:
+            Some(root) => return root.joinpath(relative).0
+            None => return f"{self.base}/{relative}"
+
+
+def hosted_archive(digest: str, location: Option[ArchiveLocation]) -> Result[Option[bytes], str]:
+    """Require the signed OCI coordinates before making any archive request."""
+    match location:
+        Some(oci) => return oci.pull(digest)
+        None => return Err(f"registry archive {digest} has no signed location")
+
+
+def valid_repository(repository: str) -> bool:
+    """Keep the signed repository in the URL path and anonymous pull scope."""
+    parts = repository.split("/")
+    if len(parts) < 2:
+        return false
+    for part in parts:
+        if part in [".", ".."] or not spelling(part, "abcdefghijklmnopqrstuvwxyz0123456789._-"):
+            return false
+    return true
+
+
+def spelling(text: str, alphabet: str) -> bool:
+    """Require nonempty text made only of characters allowed by the transport field."""
+    for char in text:
+        if char not in alphabet:
+            return false
+    return text != ""
+
+
+def local_bytes(path: Path) -> Result[Option[bytes], str]:
+    """Apply the mirror's regular-file rule before reading an object."""
+    if path.is_symlink():
+        return Err(f"{path.0}: registry object must be a regular file")
+    if not path.exists():
+        return Ok(None)
+    if not path.is_file():
+        return Err(f"{path.0}: registry object must be a regular file")
+    return Ok(Some(read_bytes(path)?))
+
+
+def https_get(url: str, token: str = "") -> Result[Option[bytes], str]:
+    """Use the host TLS client with explicit HTTPS, redirect, credential and status handling."""
+    mut command = Command.new("curl")
+    command.stdin(Stdio.null())
+    for argument in [
+        "--disable", "--silent", "--globoff", "--proto", "=https", "--proto-redir", "=https",
+        "--location", "--max-redirs", "5", "--connect-timeout", "15", "--max-time", "180",
+        "--write-out", "%{stderr}%{http_code}",
+    ]:
+        command.arg(argument)
+    if token != "":
+        command.arg("--header").arg(f"Authorization: Bearer {token}")
+    command.arg("--").arg(url)
+    output = command.output().map_err((error) => f"registry HTTPS request could not start curl: {error}")?
+    if not output.status.success():
+        return Err(f"registry HTTPS request for {url} failed with {output.status}")
+    status = utf8("HTTP response status", output.stderr)?
+    match status:
+        "200" => return Ok(Some(output.stdout))
+        "404" => return Ok(None)
+        _ => return Err(f"registry HTTPS request for {url} returned HTTP {status}")
+
+
+pub def utf8(label: str, content: bytes) -> Result[str, str]:
+    """Require text only where the registry contract serves text."""
+    return content.decode("utf-8", "strict").map_err((_) => f"{label} is not UTF-8")

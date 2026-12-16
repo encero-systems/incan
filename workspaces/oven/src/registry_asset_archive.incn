@@ -4,9 +4,13 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
-from files import parse_json, read_bytes
+from compiler_signature_documentation import SIGNATURE_DOCUMENTATION_FILE
+from files import parse_json
 from json_fields import required_text
-from registry_asset_offer import AssetBinding, PublisherAssetOffer
+from registry_asset_offer import AssetBinding, AssetOffer
+from registry_asset_provenance import verify_provenance
+from registry_configuration import RegistryConfiguration
+from registry_transport import ArchiveKind, RegistryTransport
 from registry_units import is_rust_library
 from source_archive_codec import TarEntry, path_problem, read_archive
 from source_archive_stage import stage_archive_entries
@@ -28,27 +32,25 @@ pub model AssetArchive:
         return Ok(directory.joinpath(self.library))
 
 
-pub def read_mirrored_archive(offer: PublisherAssetOffer, mirror: Path) -> Result[AssetArchive, str]:
-    """Read the archive named by the signed offer from a registered mirror's content-addressed blobs."""
-    relative = f"blobs/sha256/{offer.archive[7:]}.loaf"
-    archive = mirror.joinpath(relative)
-    if not archive.is_file() or archive.is_symlink():
-        return Err(f"registry mirror is missing the asset {offer.archive}")
-    return read_asset_archive(offer, read_bytes(archive)?)
+pub def read_asset_archive(
+    offer: AssetOffer, provider: RegistryTransport, registry: RegistryConfiguration,
+) -> Result[Option[AssetArchive], str]:
+    """Verify provenance and decode only archive bytes checked by the selected provider."""
+    verify_provenance(offer, provider, registry)?
+    match provider.archive(ArchiveKind.Unit, offer.archive, offer.location)?:
+        Some(raw) => return Ok(Some(decode_asset_archive(offer, raw)?))
+        None => return Ok(None)
 
 
-pub def read_asset_archive(offer: PublisherAssetOffer, raw: bytes) -> Result[AssetArchive, str]:
+def decode_asset_archive(offer: AssetOffer, raw: bytes) -> Result[AssetArchive, str]:
     """
     Verify the transport of the requested unit without admitting any files.
 
-    1. Check the archive digest before reading any member.
+    1. Read the members of the provider's digest-checked archive.
     2. Require the exact unit, source and binding in its artifact receipt.
     3. Check the native payload and place it at the receipt's address in the decoded inventory.
     """
-    # 1. The signed digest covers every byte, including the compiler records.
-    archive_digest = digest(raw)
-    if archive_digest != offer.archive:
-        return Err(f"registry archive digest {archive_digest} differs from {offer.archive}")
+    # 1. The provider has already checked the digest of every byte.
     entries = read_archive(raw)?
     mut receipt: Option[JsonValue] = None
     mut payload: Option[TarEntry] = None
@@ -60,8 +62,14 @@ pub def read_asset_archive(offer: PublisherAssetOffer, raw: bytes) -> Result[Ass
             _ =>
                 if not member.path.startswith(ARTIFACTS):
                     return Err(f"registry archive has unexpected member {member.path}")
+                relative = member.path[len(ARTIFACTS):]
+                if (
+                    (relative.startswith(".") and relative != SIGNATURE_DOCUMENTATION_FILE)
+                    or relative.endswith(".oven-unit")
+                ):
+                    return Err(f"registry archive carries store-owned evidence {relative}")
                 members.append(TarEntry(
-                    path=member.path[len(ARTIFACTS):], data=member.data, executable=member.executable,
+                    path=relative, data=member.data, executable=member.executable,
                 ))
 
     # 2. The receipt must name the same bytes and compilation identity selected by the consumer.
@@ -85,6 +93,8 @@ pub def read_asset_archive(offer: PublisherAssetOffer, raw: bytes) -> Result[Ass
     actual = digest(primary.data)
     if actual != offer.payload:
         return Err(f"registry payload digest {actual} differs from {offer.payload}")
+    if library in [member.path for member in members]:
+        return Err("registry archive includes the native library twice")
     members.append(TarEntry(path=library, data=primary.data, executable=false))
     return Ok(AssetArchive(library=library, members=members))
 
@@ -94,7 +104,7 @@ def read_receipt(data: bytes) -> Result[JsonValue, str]:
     return parse_json(data.decode("utf-8", "strict").map_err((_) => "registry artifact receipt is not UTF-8")?)
 
 
-def validate_receipt(offer: PublisherAssetOffer, document: JsonValue) -> Result[None, str]:
+def validate_receipt(offer: AssetOffer, document: JsonValue) -> Result[None, str]:
     """Check all manifest and selected source identities against the archive receipt."""
     expected = offer.demand
     if (

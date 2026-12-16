@@ -1,0 +1,86 @@
+"""Verify the independently signed builder evidence for a compiled registry asset."""
+
+from std.encoding.base64 import b64decode
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from std.json import JsonValue
+from error_text import encoding_result, json_result
+from json_fields import required_items, required_text
+from registry_asset_offer import AssetOffer
+from registry_configuration import RegistryConfiguration
+from registry_publisher import PublisherRun
+from registry_transport import RegistryTransport
+from release_signature import trust_root, verify_envelope
+from rust_fact_values import fact_digest
+from sigstore_public_root import sigstore_trusted_root
+from x509 import Certificate
+
+const IN_TOTO_STATEMENT: str = "https://in-toto.io/Statement/v1"
+const SLSA_PROVENANCE: str = "https://slsa.dev/provenance/v1"
+
+
+pub def verify_provenance(
+    offer: AssetOffer, provider: RegistryTransport, registry: RegistryConfiguration,
+) -> Result[None, str]:
+    """
+    Refuse unless the builder's bundle proves the exact selected archive and workflow run.
+
+    1. Read the bundle by its signed content digest.
+    2. Verify it against the separately pinned provenance root.
+    3. Match the signed statement subject and the certificate's workflow and source to the signed offer.
+    """
+    # 1. An attestation URL is descriptive. Its contents cannot repin the bundle.
+    if not fact_digest(offer.bundle):
+        return Err("provenance policy: the signed offer has no canonical bundle digest")
+    raw = match provider.object(f"content/sha256/{offer.bundle[7:]}")?:
+        Some(content) => content
+        None => return Err(f"provenance policy: registry is missing bundle {offer.bundle}")
+    if "sha256:" + hexlify(sha256.digest(raw)) != offer.bundle:
+        return Err("provenance policy: the bundle digest differs from the signed offer")
+
+    # 2. The operator registration is the only override of the shipped root.
+    configured = match registry.provenance_root:
+        Some(text) => text
+        None => decode_root(encoding_result(b64decode(sigstore_trusted_root()))?)?
+    pinned = trust_root(configured).map_err((reason) => f"provenance policy: {reason}")?
+    text = raw.decode("utf-8", "strict").map_err((_) => "provenance policy: bundle is not UTF-8")?
+    proof = verify_envelope(text, pinned)?
+
+    # 3. The covered archive receipt binds its source publication and producing toolchain.
+    require_subject(proof.payload, offer.archive).map_err((reason) => f"statement subject: {reason}")?
+    return require_workflow(proof.signer, offer.run)
+
+
+def decode_root(raw: bytes) -> Result[str, str]:
+    """Read the shipped trust document."""
+    return raw.decode("utf-8", "strict").map_err((_) => "provenance policy: shipped trust root is not UTF-8")
+
+
+def require_subject(payload: bytes, archive: str) -> Result[None, str]:
+    """Require a SLSA v1 in-toto statement to name the exact archive SHA-256."""
+    text = payload.decode("utf-8", "strict").map_err((_) => "the in-toto statement is not UTF-8")?
+    statement = json_result(JsonValue.parse(text))?
+    if required_text(statement, "_type")? != IN_TOTO_STATEMENT:
+        return Err("expected an in-toto v1 statement")
+    if required_text(statement, "predicateType")? != SLSA_PROVENANCE:
+        return Err("expected SLSA provenance v1")
+    _ = json_result(json_result(statement.require("predicate"))?.expect_object())?
+    for subject in required_items(statement, "subject")?:
+        digest = json_result(subject.require("digest"))?
+        if let Some(value) = digest.get("sha256"):
+            if "sha256:" + json_result(value.expect_str())? == archive:
+                return Ok(None)
+    return Err(f"the SLSA provenance does not name archive {archive}")
+
+
+def require_workflow(leaf: Certificate, run: PublisherRun) -> Result[None, str]:
+    """Require the certificate to bind the workflow, issuer, source repository, ref and commit in the signed event."""
+    if run.identity() not in leaf.uris or leaf.token_issuer != run.issuer:
+        return Err(f"workflow identity: certificate does not name {run.identity()} and issuer {run.issuer}")
+    if leaf.source_repository != f"https://github.com/{run.repository}":
+        return Err("workflow identity: certificate names another source repository")
+    if leaf.source_ref != run.git_ref:
+        return Err("workflow identity: certificate names another source ref")
+    if leaf.source_commit != run.commit:
+        return Err("workflow identity: certificate names another source commit")
+    return Ok(None)

@@ -6,6 +6,8 @@ from std.fs import Path
 from std.toml import TomlValue
 from ecdsa import Curve
 from files import read
+from loaf_identity import LOAVES_PUB_REGISTRY_ID
+from registry_builder import REGISTRY_BUILDER_KEY, RegistryBuilder, default_registry_builder
 from registry_checkpoint import DEFAULT_MAX_AGE_SECONDS
 from registry_trust import Key, KeyKind, Root, pin
 from storage_policy import parse_duration
@@ -17,15 +19,30 @@ from error_text import encoding_result
 const ED25519_SPKI_HEADER: str = "302a300506032b6570032100"
 
 
+const DEFAULT_REGISTRY_KEY: str = "ed25519:MCowBQYDK2VwAyEAqwuM7MDDDRLukcT6NjF4ThylFbz6+Z5oWZhWbcD33Yo="
+pub const DEFAULT_REGISTRY_BASE: str = "https://encero-systems.github.io/loaves.pub"
+
+
 pub model RegistryConfiguration:
     """The operator-authorized root and transport for one registry alias."""
 
     pub alias: str
     pub root: Root
-    pub audit_urls: list[str]
+    pub served_bases: list[str]
     pub max_age_seconds: int
     pub source: str
     pub mirror: Option[Path] = None
+    pub provenance_root: Option[str] = None
+    pub builder: Option[RegistryBuilder] = None
+
+
+pub def default_registry() -> Result[RegistryConfiguration, str]:
+    """Pair the shipped index key and builder pin with the registry's served base."""
+    return Ok(RegistryConfiguration(
+        alias="loaves.pub", root=configured_root(LOAVES_PUB_REGISTRY_ID, DEFAULT_REGISTRY_KEY)?,
+        served_bases=[DEFAULT_REGISTRY_BASE], max_age_seconds=DEFAULT_MAX_AGE_SECONDS,
+        source="toolchain", builder=Some(default_registry_builder()),
+    ))
 
 
 pub def configured_registries(project_root: Path) -> Result[list[RegistryConfiguration], str]:
@@ -58,10 +75,14 @@ pub def read_registries(
                     return Err(
                         f"{entry.source}: registry {entry.alias} conflicts with the root pinned by {previous.source}",
                     )
+                if entry.provenance_root is not None and entry.provenance_root != previous.provenance_root:
+                    return Err(f"{entry.source}: registry {entry.alias} conflicts with the configured provenance root")
+                if entry.builder is not None and entry.builder != previous.builder:
+                    return Err(f"{entry.source}: registry {entry.alias} conflicts with the configured registry-builder")
                 mut merged = previous.clone()
-                for url in entry.audit_urls:
-                    if url not in merged.audit_urls:
-                        merged.audit_urls.append(url)
+                for url in entry.served_bases:
+                    if url not in merged.served_bases:
+                        merged.served_bases.append(url)
                 if let Some(local) = entry.mirror:
                     if previous.mirror is not None and previous.mirror != entry.mirror:
                         return Err(f"{entry.source}: registry {entry.alias} conflicts with the configured mirror")
@@ -110,7 +131,7 @@ def read_registration(
         return Err("a registry needs an HTTPS endpoint")
     mut urls: list[str] = []
     for endpoint in endpoints:
-        url = audit_url(endpoint)?
+        url = served_base(endpoint)?
         if url not in urls:
             urls.append(url)
     mut mirror: Option[Path] = None
@@ -124,9 +145,31 @@ def read_registration(
         selected = authority_location(path)?
         refuse_project_config(selected, Some(project_root))?
         mirror = Some(selected)
+    provenance_root = match "provenance-trusted-root" in table:
+        true => Some(text_field(table, "provenance-trusted-root")?)
+        false => None
     return Ok(Some(RegistryConfiguration(
-        alias=alias, root=root, audit_urls=urls, max_age_seconds=max_age(table)?, source=file.0, mirror=mirror,
+        alias=alias, root=root, served_bases=urls, max_age_seconds=max_age(table)?, source=file.0, mirror=mirror,
+        provenance_root=provenance_root, builder=registry_builder_pin(identifier, table)?,
     )))
+
+
+def registry_builder_pin(identifier: str, table: Dict[str, TomlValue]) -> Result[Option[RegistryBuilder], str]:
+    """Select the shipped pin by root digest or read the other registry's exact operator pin."""
+    if identifier == LOAVES_PUB_REGISTRY_ID:
+        if REGISTRY_BUILDER_KEY in table:
+            return Err("the default registry's registry-builder is pinned with its root key")
+        return Ok(Some(default_registry_builder()))
+    if REGISTRY_BUILDER_KEY not in table:
+        return Ok(None)
+    fields = table[REGISTRY_BUILDER_KEY].as_table().map_err((_) => "registry-builder must be a table")?
+    builder = RegistryBuilder(
+        repository=text_field(fields, "repository")?, workflow=text_field(fields, "workflow")?,
+        git_ref=text_field(fields, "ref")?,
+    )
+    if not builder.valid():
+        return Err("registry-builder must identify a GitHub Actions workflow at an exact ref")
+    return Ok(Some(builder))
 
 
 pub def configured_root(identifier: str, encoded: str) -> Result[Root, str]:
@@ -161,8 +204,8 @@ def spki_key(kind: str, der: bytes) -> Result[Key, str]:
     return Err("the registry root public key does not match its declared curve")
 
 
-def audit_url(base: str) -> Result[str, str]:
-    """Name the signed feed below an operator-configured HTTPS base without userinfo, query or fragment."""
+def served_base(base: str) -> Result[str, str]:
+    """Normalize a served HTTPS base without userinfo, query or fragment."""
     if not base.startswith("https://") or "#" in base or "?" in base or "\\" in base:
         return Err("registry endpoints must be HTTPS base URLs without a query or fragment")
     authority = base[8:].split("/")[0]
@@ -171,7 +214,7 @@ def audit_url(base: str) -> Result[str, str]:
     mut trimmed: str = base.clone()
     while trimmed.endswith("/"):
         trimmed = trimmed[:len(trimmed) - 1]
-    return Ok(trimmed + "/audit/v1.json")
+    return Ok(trimmed)
 
 
 def max_age(table: Dict[str, TomlValue]) -> Result[int, str]:

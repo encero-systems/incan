@@ -172,7 +172,7 @@ pub def test_root_configuration_uses_the_operator_boundary_and_pinned_digest() -
     assert first.root.registry == REGISTRY
     assert first.source == organization.0
     assert first.max_age_seconds == 345600
-    assert first.audit_urls == [BASE + "/audit/v1.json", "https://mirror.invalid/catalog/audit/v1.json"]
+    assert first.served_bases == [BASE, "https://mirror.invalid/catalog"]
     assert verify_audit_document(first.root, fixture("published")?, None, FIXTURE_NOW).is_ok()
     trust = read_policy(user, Some(organization), [], Some(project))?
     assert trust.values(PUBLISHER) == ["organization", "receiver-user"]
@@ -345,7 +345,7 @@ pub def test_lock_projection_uses_the_recorded_registry_and_discloses_uncovered_
 
     store = directory.joinpath("bakery")
     registrations = [
-        RegistryConfiguration(alias="fixture", root=root, audit_urls=[], max_age_seconds=0, source="fixture"),
+        RegistryConfiguration(alias="fixture", root=root, served_bases=[], max_age_seconds=0, source="fixture"),
     ]
     one_registry = fixture_lock(include_other_registry=false)?
     assert audit_observed_lock(store, one_registry, registrations, STALE_NOW).is_err()

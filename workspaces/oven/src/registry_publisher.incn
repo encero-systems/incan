@@ -7,7 +7,7 @@ from json_fields import required_text
 from loaf_identity import validate_loaf_identity
 
 const GITHUB_ACTIONS: str = "github-actions"
-const GITHUB_ISSUER: str = "https://token.actions.githubusercontent.com"
+pub const GITHUB_ISSUER: str = "https://token.actions.githubusercontent.com"
 pub const TAG_PREFIX: str = "refs/tags/"
 
 
@@ -95,7 +95,7 @@ pub def publisher_in_force(rules: list[PublisherRule], scope: str, run: Publishe
     return true in active.values()
 
 
-def valid_workflow(repository: str, workflow: str, git_ref: str, issuer: str) -> bool:
+pub def valid_workflow(repository: str, workflow: str, git_ref: str, issuer: str) -> bool:
     """Recognize the registry's GitHub issuer, repository, workflow path and ref domain."""
     parts = repository.split("/")
     return (

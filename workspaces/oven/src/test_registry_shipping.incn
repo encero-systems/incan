@@ -8,7 +8,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from std.testing import fixture as test_fixture
-from closure_fixture import LOAVES_PUB, installed_oven, items, text
+from closure_fixture import LOAVES_PUB, installed_oven, items, rooted, text
 from closure_sources import LockedSource, SourceIndex, archive_digest, stage_sources
 from compiler_record_admission import (
     CompilerRecordPin, SHIPPED_RECORDS, compiler_record_profile, convert, installed_records, shipped_pin,
@@ -27,14 +27,91 @@ from toolchain import load_toolchain, toolchain_file
 from toolchain_archive import archive as pack_archive, run_command
 from unix_source_mode import set_unix_source_mode
 from pub::incan_platform.error_text import io_result, store_result
-from registry_asset_fixture import prove_signed_offer
+from registry_asset_fixture import prove_signed_offer, write_builder_policy
 from registry_asset_offer import AssetDemand
+from registry_audit_wire import verify_audit_document
+from registry_builder import REGISTRY_BUILDER_KEY, REGISTRY_POLICY_PATH, require_registry_builder
+from registry_configuration import DEFAULT_REGISTRY_BASE, default_registry, read_registries
+from registry_publisher import GITHUB_ISSUER, PublisherRun
 from registry_shipping import enclosing_checkout, ships, ships_search, shipped_entries
+from registry_transport import RegistryTransport
+from registry_trust import StatementKind
 from registry_units import RegistryUnit
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from test_registry_audit_wire import signed_audit
 from unit import describe
 from unit_freshness import unit_key
 from unit_rust import prepare_native, with_callable_products
+
+
+pub def test_signed_registry_builder_policy_must_match_the_pin() -> Result[None, str]:
+    """
+    1. Load the default builder pin using only the registry's root registration.
+    2. Require the signed policy and recorded run to match that pin, including the exact ref.
+    """
+    scratch = scratch_directory()?
+    directory = scratch.path()
+
+    # 1. The root digest selects the shipped pin, even under a different alias.
+    rooted(directory)?
+    root = read_json(directory.joinpath("keys/root.json"))?
+    key = text(root, "root")?
+    config = directory.joinpath("config.toml")
+    consumer = directory.joinpath("consumer")
+    make_directory(consumer)?
+    settings = (
+        '[registries.renamed]\nkind = "loaf"\ntrust = "require-signature"\n' +
+        f'id = "{LOAVES_PUB}"\nroot-keys = ["{key}"]\nendpoints = ["https://registry-fixture.invalid"]\n'
+    )
+    write(config, settings)?
+    builder = match read_registries(config, None, consumer)?[0].builder:
+        Some(pin) => pin
+        None => return Err("the default registry did not receive its shipped builder pin")
+    shipped = default_registry()?
+    assert shipped.builder == Some(builder) and shipped.served_bases == [DEFAULT_REGISTRY_BASE]
+    assert f"sha256:{shipped.root.registry}" == LOAVES_PUB
+    assert builder.repository == "encero-systems/loaves.pub"
+    assert builder.workflow == ".github/workflows/bake.yml" and builder.git_ref == "refs/heads/main"
+    write(config, settings + f'{REGISTRY_BUILDER_KEY} = {{ repository = "other/registry" }}\n')?
+    assert read_registries(config, None, consumer).is_err(), "operator configuration replaced the shipped builder pin"
+
+    # 2. Use a private index signer to test matching, unsigned and conflicting policy bytes.
+    now = 1795392150
+    feed = signed_audit(directory, [], now)?
+    audit = verify_audit_document(feed[0], feed[1], None, now)?
+    run = PublisherRun(
+        repository=builder.repository, workflow=builder.workflow, git_ref=builder.git_ref, issuer=GITHUB_ISSUER,
+        commit="1234567890123456789012345678901234567890",
+    )
+    assert run.identity() == "https://github.com/" + builder.repository + "/" + builder.workflow + "@refs/heads/main"
+    provider = RegistryTransport(mirror=Some(directory))
+    assert require_registry_builder(provider, audit, Some(builder), run).is_err(), "accepted an absent policy"
+    write_builder_policy(directory, audit, builder, kind=None)?
+    match require_registry_builder(provider, audit, Some(builder), run):
+        Err(reason) => assert "detached statement" in reason, reason
+        Ok(_) => return Err("accepted an unsigned builder policy")
+    write_builder_policy(directory, audit, builder, kind=Some(StatementKind.Manifest))?
+    match require_registry_builder(provider, audit, Some(builder), run):
+        Err(reason) => assert "schema, kind or registry" in reason, reason
+        Ok(_) => return Err("accepted a manifest statement for the builder policy")
+    write_builder_policy(directory, audit, builder)?
+    require_registry_builder(provider, audit, Some(builder), run)?
+    policy = directory.joinpath(REGISTRY_POLICY_PATH)
+    write(policy, read(policy)? + "\n")?
+    assert require_registry_builder(provider, audit, Some(builder), run).is_err(), "accepted altered policy bytes"
+    mut other = builder.clone()
+    other.git_ref = "refs/heads/another-ref"
+    write_builder_policy(directory, audit, other)?
+    match require_registry_builder(provider, audit, Some(builder), run):
+        Err(reason) => assert "signed registry-builder differs from the pinned identity" in reason, reason
+        Ok(_) => return Err("a valid registry signature replaced the pinned builder ref")
+    write_builder_policy(directory, audit, builder)?
+    mut other_run = run.clone()
+    other_run.git_ref = other.git_ref
+    match require_registry_builder(provider, audit, Some(builder), other_run):
+        Err(reason) => assert "recorded registry builder run differs from the pinned identity" in reason, reason
+        Ok(_) => return Err("a registry-built asset used another ref under the pinned workflow")
+    return Ok(None)
 
 
 pub def test_standard_packages_outside_a_checkout_have_none() -> Result[None, str]:

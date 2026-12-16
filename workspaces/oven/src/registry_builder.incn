@@ -1,0 +1,83 @@
+"""Check a registry-built unit against the builder pinned with the registry root."""
+
+from error_text import json_result
+from files import parse_json
+from json_fields import required_text
+from registry_audit_wire import VerifiedAudit
+from registry_projection import ServedProjection, verify_projection
+from registry_publisher import GITHUB_ISSUER, PublisherRun, valid_workflow
+from registry_transport import RegistryTransport, utf8
+from registry_trust import StatementKind
+
+pub const REGISTRY_POLICY_PATH: str = "catalog/policy.json"
+pub const REGISTRY_POLICY_SCHEMA: str = "loaves.pub/policy/1"
+pub const REGISTRY_BUILDER_KEY: str = "registry-builder"
+
+
+@derive(Clone, Eq)
+pub model RegistryBuilder:
+    """The exact repository, workflow and ref authorized to build units for a registry."""
+
+    pub repository: str
+    pub workflow: str
+    pub git_ref: str
+
+    pub def valid(self) -> bool:
+        """Recognize an exact GitHub Actions workflow and ref in a registration."""
+        return "*" not in self.git_ref and valid_workflow(self.repository, self.workflow, self.git_ref, GITHUB_ISSUER)
+
+    pub def permits(self, run: PublisherRun) -> bool:
+        """Require the run to use this builder's coordinates and GitHub's issuer."""
+        return (
+            run.repository == self.repository and run.workflow == self.workflow and run.git_ref == self.git_ref
+            and run.issuer == GITHUB_ISSUER
+        )
+
+
+pub def default_registry_builder() -> RegistryBuilder:
+    """The builder shipped with the default registry's root key digest."""
+    return RegistryBuilder(
+        repository="encero-systems/loaves.pub", workflow=".github/workflows/bake.yml", git_ref="refs/heads/main",
+    )
+
+
+pub def require_registry_builder(
+    provider: RegistryTransport, audit: VerifiedAudit, pin: Option[RegistryBuilder], run: PublisherRun,
+) -> Result[None, str]:
+    """
+    Verify the builder of an exact registry-built offer before reading its bundle.
+
+    1. Authenticate the served policy at its canonical path using the observed registry log.
+    2. Require the policy and the recorded run to agree with the consumer's independent pin.
+    """
+    pinned = match pin:
+        Some(builder) => builder
+        None => return Err("provenance policy: registry-built units require a registry-builder pin")
+
+    # 1. The detached statement binds the policy bytes to this registry and path.
+    published = read_builder_policy(provider, audit).map_err((reason) => f"provenance policy: {reason}")?
+
+    # 2. Even a registry signer cannot repin the workflow.
+    if published != pinned:
+        return Err("provenance policy: signed registry-builder differs from the pinned identity")
+    if not pinned.permits(run):
+        return Err("provenance policy: recorded registry builder run differs from the pinned identity")
+    return Ok(None)
+
+
+def read_builder_policy(provider: RegistryTransport, audit: VerifiedAudit) -> Result[RegistryBuilder, str]:
+    """Read the builder only from an authenticated policy projection."""
+    projection = match ServedProjection.read(provider, REGISTRY_POLICY_PATH)?:
+        Some(pair) => pair
+        None => return Err(f"registry is missing {REGISTRY_POLICY_PATH} and its detached statement")
+    _ = verify_projection(
+        audit, StatementKind.Policy, REGISTRY_POLICY_PATH, projection.content, projection.statement, 0,
+    )?
+    document = parse_json(utf8("registry policy", projection.content)?)?
+    if required_text(document, "schema")? != REGISTRY_POLICY_SCHEMA:
+        return Err("unsupported registry policy schema")
+    builder = json_result(document.require(REGISTRY_BUILDER_KEY))?
+    return Ok(RegistryBuilder(
+        repository=required_text(builder, "repository")?, workflow=required_text(builder, "workflow")?,
+        git_ref=required_text(builder, "ref")?,
+    ))
