@@ -1,6 +1,6 @@
 """Discover one locked engine per physical store and authenticate startup through incan.engine/1."""
 
-from rust::std::env::consts import OS
+from compiler_allocator import economical_allocator
 from rust::std::fs import metadata
 from rust::std::io import Error
 from rust::std::os::unix::fs import MetadataExt
@@ -330,20 +330,13 @@ pub def engine_environment(root: Path) -> Result[dict[str, str], str]:
     """
     Give the coordinator and settlement their canonical home and Bakery, plus the settings they bind at launch.
     """
-    mut environment = idle_memory_environment()
+    mut environment = economical_allocator()
     settings = service_inputs()?
     for name in settings.keys():
         environment[name] = settings[name]
     environment[BAKERY_OVERRIDE] = root.0
     environment["INCAN_HOME"] = home()?.0
     return Ok(environment)
-
-
-def idle_memory_environment() -> dict[str, str]:
-    """Ask Apple's allocator to return freed pages and disable its large cache in the resident service only."""
-    if OS == "macos":
-        return {"MallocSpaceEfficient": "1", "MallocAggressiveMadvise": "1", "MallocLargeCache": "0"}
-    return {}
 
 
 pub def handshake(initial: Channel, identity: Identity, lifetime: str = "") -> Result[Channel, Refusal]:

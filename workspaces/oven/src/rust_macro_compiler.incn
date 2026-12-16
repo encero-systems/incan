@@ -34,15 +34,16 @@ pub def capture_rust_compiler(
     3. Preserve the compiler terminal, augment a reported OS refusal and trace the child-bound evidence.
     """
     pooled = embedded_driver(program, selected)
+    reclaim = observes_rust_graph(arguments)
     externs = extern_paths(arguments)
     if len(externs) == 0:
-        return capture_native_compiler(command, pooled=pooled)
+        return capture_native_compiler(command, pooled=pooled, reclaim_large_allocations=reclaim)
     project = Path(environment.get("CARGO_MANIFEST_DIR", ""))
     toolchain = match selected:
         Some(value) => value
         None => load_toolchain()?
     selection = match macro_artifacts(project, externs, toolchain)?:
-        None => return capture_native_compiler(command, pooled=pooled)
+        None => return capture_native_compiler(command, pooled=pooled, reclaim_large_allocations=reclaim)
         Some(value) => value
     return capture_selected_macro_compiler(
         command, program, arguments, environment, project, unit, toolchain, selection, extra_reads, receipt_path,
@@ -70,7 +71,9 @@ pub def capture_selected_macro_compiler(
     selection_note = f"macro mode {authority.mode.value()} for {unit}, artifacts {artifacts}"
     trace(f"{selection_note}, policy {authority.sources}")
     if authority.mode != MacroMode.Governed:
-        result = capture_native_compiler(command, pooled=program == toolchain.driver)?
+        result = capture_native_compiler(
+            command, pooled=program == toolchain.driver, reclaim_large_allocations=observes_rust_graph(arguments),
+        )?
         write_macro_receipt(receipt_path, selection, unit, program, arguments, result)?
         return Ok(result)
     temporary = scratch_directory()?
@@ -119,9 +122,10 @@ pub def capture_selected_macro_compiler(
         inputs.append(fifo)
         writes.append(fifo)
     grant = CompilerGrant(read=inputs, directories=directories, write=writes, execute=allowed)
-    result = capture_native_compiler(command, Some(grant), pooled=pooled).map_err(
-        (error) => f"{unit}: cannot start a governed procedural macro compiler: {error}",
-    )?
+    result = capture_native_compiler(
+        command, Some(grant), pooled=pooled,
+        reclaim_large_allocations=observes_rust_graph(arguments),
+    ).map_err((error) => f"{unit}: cannot start a governed procedural macro compiler: {error}")?
     if let Some(receipt) = result.containment:
         trace(f"procedural macro compiler {receipt.pid} for {unit}, mechanism {receipt.mechanism}, artifacts {artifacts}")
         if not result.terminal.succeeded() and len(receipt.denied_reads) > 0:
@@ -144,6 +148,11 @@ pub def capture_selected_macro_compiler(
             )
     write_macro_receipt(receipt_path, selection, unit, program, arguments, result)?
     return Ok(result)
+
+
+def observes_rust_graph(arguments: list[str]) -> bool:
+    """Whether this driver starts code generation after staging the Rust codegraph."""
+    return len(arguments) > 0 and arguments[0] == "--rust-compile-codegraph"
 
 
 pub def write_macro_receipt(

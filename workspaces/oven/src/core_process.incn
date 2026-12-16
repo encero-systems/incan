@@ -67,13 +67,14 @@ pub def capture_compiler(
 
 pub def capture_native_compiler(
     mut command: BorrowedMut[Command], grant: Option[CompilerGrant] = None, pooled: bool = true,
+    reclaim_large_allocations: bool = false,
 ) -> Result[CompilerOutput, str]:
     """Charge an embedded native invocation and return its token after the process is reaped."""
     if not pooled:
         return capture_compiler(command, grant).map_err((error) => str(error))
     remove_jobserver_environment(command)
     mut permit: NativeJobPermit = charge_compiler()?
-    permit.attach(command)?
+    permit.attach(command, reclaim_large_allocations)?
     captured = capture_started_compiler(command, grant).map_err((error) => str(error))
     permit.finish()?
     return captured
