@@ -7,7 +7,7 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from pub::incan_platform.error_text import io_result
-from loaf.dwarf_line_program import LineAnchor, line_positions
+from loaf.dwarf_line_program import LineAnchor
 from loaf.files import make_directory, write
 from loaf.macho_debug_object import authored_debug_object
 
@@ -52,7 +52,7 @@ class DebugArchive:
 
 
 pub def write_authored_debug_bundle(
-    store: Path, image: Path, rows: str, scratch: Path, bundle: Path,
+    store: Path, image: Path, positions: Dict[str, list[LineAnchor]], scratch: Path, bundle: Path,
 ) -> Result[bool, str]:
     """
     Prepare a dSYM with authored line rows that still match the executable's native addresses and UUID.
@@ -63,7 +63,6 @@ pub def write_authored_debug_bundle(
     """
     # 1. Keep the platform's symbol addresses and executable UUID exactly as it recorded them.
     dump = debug_tool(["--dump-debug-map", image.0])?
-    positions = line_positions(rows)?
     # 2. Translate only archive members that contain selected Incan source files.
     rewritten, changed = remap_inventory(store, dump, scratch, positions)?
     if not changed:
