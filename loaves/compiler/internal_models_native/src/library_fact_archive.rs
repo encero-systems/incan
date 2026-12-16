@@ -9,12 +9,15 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::LazyLock;
 
+use crate::library_declaration_cells::read_frame;
 use crate::library_declaration_index::{
-    FactRange, decode_fact_ranges, decode_library_symbols, encode_fact_ranges, encode_library_symbols,
+    FactRange, decode_fact_ranges, decode_library_signature_cells, decode_library_symbols, encode_fact_ranges,
+    encode_library_signature_cells, encode_library_symbols,
 };
 use crate::library_declaration_rows::archive::{ArchivedDeclaration, DeclarationIdentities};
 use crate::library_declaration_rows::{
-    LibraryDeclarationKind, library_declaration_schema_hash, library_declaration_schema_selector,
+    LibraryDeclarationKind, emitted_signature_cell, library_declaration_schema_hash,
+    library_declaration_schema_selector,
 };
 use crate::library_documentation::{library_documentation_schema_hash, library_documentation_schema_selector};
 use crate::library_executable_facts;
@@ -39,7 +42,8 @@ const INDEX_LENGTH_BYTES: u64 = 8;
 const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 const LEGACY_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x05";
 const POSITIONS_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x06";
-const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x07";
+const SURFACE_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x07";
+const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x08";
 const NAMED_RECORDS_DOMAIN: &[u8] = b"incan.library.named-records/2\0";
 const CRUMB_REFERENCE_ROW: &[u8] = b"CRMB\x01\x01\x00";
 const MAX_PREFIX: usize = 96;
@@ -50,6 +54,14 @@ enum DirectoryProfile {
     Legacy,
     Positions,
     TypedSurface,
+    SharedImplementations,
+}
+
+impl DirectoryProfile {
+    /// Both current directory formats use the same typed surface roster.
+    fn typed_surface(self) -> bool {
+        matches!(self, Self::TypedSurface | Self::SharedImplementations)
+    }
 }
 
 static SURFACE_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = LazyLock::new(|| {
@@ -71,6 +83,7 @@ struct SharedSchema {
     external_hash: bool,
     declaration: bool,
     surface_roster: bool,
+    shared_implementations: bool,
 }
 
 /// Selected archive slots grouped by family and source spelling digest.
@@ -121,29 +134,39 @@ pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String>
         .map(|record| (record.key(), record.family, record.value))
         .collect::<Vec<_>>();
     records.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let signatures = shared_signatures(&records)?;
+    let profile = if signatures.is_empty() {
+        DirectoryProfile::TypedSurface
+    } else {
+        DirectoryProfile::SharedImplementations
+    };
     let mut kinds = Vec::new();
     let mut ranges: Vec<FactRange> = Vec::with_capacity(records.len());
     let mut output = Vec::new();
     let mut identities = DeclarationIdentities::default();
     let mut previous = None;
     let mut schema = SharedSchema::default();
-    for (key, family, bytes) in records {
-        if previous.as_ref() == Some(&key) {
+    for (key, family, bytes) in &records {
+        if previous == Some(key) {
             return Err(format!("repeated compiler record `{key}`"));
         }
-        let (_, index, name) = split_address(&key)?;
-        if kinds.last() != Some(&family) {
-            kinds.push(family);
-            schema = shared_schema(family, DirectoryProfile::TypedSurface)?;
+        let (_, index, name) = split_address(key)?;
+        if kinds.last() != Some(family) {
+            kinds.push(*family);
+            schema = shared_schema(*family, profile)?;
         }
         let slot = u32::try_from(kinds.len() - 1).map_err(|error| error.to_string())?;
         let payload = schema
-            .payload(&bytes)
+            .payload(bytes)
             .filter(|payload| !payload.is_empty())
             .ok_or_else(|| format!("empty or invalid schema for compiler record `{key}`"))?;
         // Keep the logical revision shared with the Bakery. Only the transport uses archive-local identity slots.
         let start = output.len();
-        if schema.declaration {
+        if schema.shared_implementations {
+            let cell = emitted_signature_cell(payload)?;
+            let slot = signatures.get(&payload[cell.clone()]).copied();
+            identities.write_implementation(payload, cell, slot, &mut output)?;
+        } else if schema.declaration {
             identities.write_row(payload, &mut output)?;
         } else {
             output.extend_from_slice(payload);
@@ -152,12 +175,12 @@ pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String>
             slot,
             index,
             name,
-            Sha256::digest(&bytes).into(),
+            Sha256::digest(bytes).into(),
             wire_length(output.len() - start)?,
         ));
         previous = Some(key);
     }
-    let index = encode_directory(kinds, ranges, identities.into_symbols())?;
+    let index = encode_directory(kinds, ranges, identities.into_symbols(), signatures, profile)?;
     let length = wire_length(index.len())?;
     if length > MAX_INDEX_BYTES {
         return Err("library record set index exceeds its byte limit".into());
@@ -168,22 +191,60 @@ pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String>
     Ok((output, directory_digest))
 }
 
+/// Assign one deterministic slot per byte-equal typed Rust implementation cell with multiple readers.
+fn shared_signatures(records: &[(String, RecordFamily, Vec<u8>)]) -> Result<BTreeMap<&[u8], usize>, String> {
+    let schema = shared_schema(RecordFamily::TraitImplementation, DirectoryProfile::TypedSurface)?;
+    let mut duplicates = BTreeMap::new();
+    for (key, family, bytes) in records {
+        if *family != RecordFamily::TraitImplementation {
+            continue;
+        }
+        let payload = schema
+            .payload(bytes)
+            .ok_or_else(|| format!("invalid implementation row {key}"))?;
+        let cell = &payload[emitted_signature_cell(payload)?];
+        let mut framed = cell;
+        let value = read_frame(&mut framed)?;
+        if framed.is_empty() && value.starts_with(CRUMB_REFERENCE_ROW) {
+            duplicates.entry(cell).and_modify(|seen| *seen = true).or_insert(false);
+        }
+    }
+    Ok(duplicates
+        .into_iter()
+        .filter_map(|(cell, duplicate)| duplicate.then_some(cell))
+        .enumerate()
+        .map(|(slot, cell)| (cell, slot))
+        .collect())
+}
+
 /// Store kind names, schema hashes and declaration identities once, then encode the ranges using their kind slots.
 fn encode_directory(
     kinds: Vec<RecordFamily>,
     ranges: Vec<FactRange>,
     identities: Vec<String>,
+    signatures: BTreeMap<&[u8], usize>,
+    profile: DirectoryProfile,
 ) -> Result<Vec<u8>, String> {
-    let mut index = DIRECTORY_VERSION.to_vec();
+    let mut index = match profile {
+        DirectoryProfile::SharedImplementations => DIRECTORY_VERSION,
+        _ => SURFACE_DIRECTORY_VERSION,
+    }
+    .to_vec();
     append_symbols(
         &mut index,
         kinds.iter().map(|family| family.as_str().to_owned()).collect(),
     )?;
     append_symbols(&mut index, identities)?;
+    if profile == DirectoryProfile::SharedImplementations {
+        let cells = signatures.into_keys().map(<[u8]>::to_vec).collect();
+        let encoded = encode_library_signature_cells(cells)?;
+        index.extend_from_slice(&wire_length(encoded.len())?.to_le_bytes());
+        index.extend(encoded);
+    }
     let mut generic_seen = false;
     for family in kinds {
-        let schema = shared_schema(family, DirectoryProfile::TypedSurface)?;
-        if let Some(digest) = schema.directory_hash(DirectoryProfile::TypedSurface, &mut generic_seen)? {
+        let schema = shared_schema(family, profile)?;
+        if let Some(digest) = schema.directory_hash(profile, &mut generic_seen)? {
             index.extend_from_slice(digest);
         }
     }
@@ -219,7 +280,7 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
         }
         other => {
             let Some(kind) = LibraryDeclarationKind::from_name(other.as_str()) else {
-                if profile == DirectoryProfile::TypedSurface
+                if profile.typed_surface()
                     && let Some((digest, selector)) = surface_schema(other)?
                 {
                     return Ok(SharedSchema {
@@ -228,6 +289,7 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
                         external_hash: true,
                         declaration: false,
                         surface_roster: true,
+                        shared_implementations: false,
                     });
                 }
                 let (digest, selector) = library_fact_value_schema()?;
@@ -237,6 +299,7 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
                     external_hash: false,
                     declaration: false,
                     surface_roster: true,
+                    shared_implementations: false,
                 });
             };
             (
@@ -252,6 +315,8 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
         external_hash: true,
         declaration,
         surface_roster: false,
+        shared_implementations: family == RecordFamily::TraitImplementation
+            && profile == DirectoryProfile::SharedImplementations,
     })
 }
 
@@ -284,7 +349,7 @@ impl SharedSchema {
         if std::mem::replace(roster_seen, true) {
             return Ok(None);
         }
-        if profile == DirectoryProfile::TypedSurface {
+        if profile.typed_surface() {
             return surface_schema_roster().map(Some);
         }
         Ok(Some(self.digest))
@@ -363,8 +428,16 @@ pub struct PublishedFactSet {
     file: File,
     entries: Vec<PublishedEntry>,
     identities: Vec<String>,
+    signatures: Vec<Vec<u8>>,
     directory_digest: String,
     directory_bytes: u64,
+}
+
+/// Directory cells authenticated together before any caller selects a record address.
+struct Directory {
+    entries: Vec<PublishedEntry>,
+    identities: Vec<String>,
+    signatures: Vec<Vec<u8>>,
 }
 
 /// A checked row extent and its independently verifiable byte identity.
@@ -410,11 +483,16 @@ impl PublishedFactSet {
             .ok_or_else(|| invalid(&path, "invalid index extent"))?;
         let bytes = read_range(&mut file, start, length, &[]).map_err(read)?;
         let directory_digest = format!("{:x}", Sha256::digest(&bytes));
-        let (entries, identities) = decode_directory(&bytes, start).map_err(|error| invalid(&path, &error))?;
+        let Directory {
+            entries,
+            identities,
+            signatures,
+        } = decode_directory(&bytes, start).map_err(|error| invalid(&path, &error))?;
         Ok(Self {
             file,
             entries,
             identities,
+            signatures,
             directory_digest,
             directory_bytes: length,
         })
@@ -499,7 +577,7 @@ impl PublishedFactSet {
             .entries
             .get(slot)
             .ok_or_else(|| io::Error::other("missing selected compiler record"))?;
-        entry.read(&mut self.file, &self.identities)
+        entry.read(&mut self.file, &self.identities, &self.signatures)
     }
 
     /// Read the exact encoded record selected by `key`, leaving unrelated values unread.
@@ -539,7 +617,7 @@ impl PublishedFactSet {
     pub fn into_records(mut self) -> impl Iterator<Item = io::Result<(String, Vec<u8>)>> {
         self.entries.into_iter().map(move |entry| {
             entry
-                .read(&mut self.file, &self.identities)
+                .read(&mut self.file, &self.identities, &self.signatures)
                 .map(|value| (entry.key, value))
         })
     }
@@ -547,11 +625,16 @@ impl PublishedFactSet {
 
 impl PublishedEntry {
     /// Match the exact fetched bytes against the admitted directory before any reader interprets the value.
-    fn read(&self, file: &mut File, identities: &[String]) -> io::Result<Vec<u8>> {
+    fn read(&self, file: &mut File, identities: &[String], signatures: &[Vec<u8>]) -> io::Result<Vec<u8>> {
         let mut header = [0; MAX_PREFIX];
         let bytes = if self.schema.declaration {
             let physical = read_range(file, self.start, self.length, &[])?;
-            let row = ArchivedDeclaration::read(&physical, identities).map_err(io::Error::other)?;
+            let row = if self.schema.shared_implementations {
+                ArchivedDeclaration::read_implementation(&physical, identities, signatures)
+            } else {
+                ArchivedDeclaration::read(&physical, identities)
+            }
+            .map_err(io::Error::other)?;
             let prefix = self.prefix(u64::try_from(row.payload_len()).map_err(io::Error::other)?, &mut header)?;
             let mut logical = Vec::with_capacity(prefix.len() + row.payload_len());
             logical.extend_from_slice(prefix);
@@ -579,8 +662,10 @@ impl PublishedEntry {
 }
 
 /// Restore the logical key order and contiguous ranges without touching any record payloads.
-fn decode_directory(bytes: &[u8], end: u64) -> Result<(Vec<PublishedEntry>, Vec<String>), String> {
+fn decode_directory(bytes: &[u8], end: u64) -> Result<Directory, String> {
     let (profile, data) = if let Some(data) = bytes.strip_prefix(DIRECTORY_VERSION) {
+        (DirectoryProfile::SharedImplementations, data)
+    } else if let Some(data) = bytes.strip_prefix(SURFACE_DIRECTORY_VERSION) {
         (DirectoryProfile::TypedSurface, data)
     } else if let Some(data) = bytes.strip_prefix(POSITIONS_DIRECTORY_VERSION) {
         (DirectoryProfile::Positions, data)
@@ -593,7 +678,22 @@ fn decode_directory(bytes: &[u8], end: u64) -> Result<(Vec<PublishedEntry>, Vec<
         )
     };
     let (kinds, data) = read_symbols(data)?;
-    let (identities, schemas_and_ranges) = read_symbols(data)?;
+    let (identities, data) = read_symbols(data)?;
+    let (signatures, schemas_and_ranges) = if profile == DirectoryProfile::SharedImplementations {
+        let (table, data) = read_directory_table(data)?;
+        let signatures = decode_library_signature_cells(table)?;
+        if signatures.is_empty()
+            || signatures.windows(2).any(|pair| pair[0] >= pair[1])
+            || !kinds
+                .iter()
+                .any(|kind| kind == RecordFamily::TraitImplementation.as_str())
+        {
+            return Err("invalid library signature dictionary".into());
+        }
+        (signatures, data)
+    } else {
+        (Vec::new(), data)
+    };
     let mut unique = BTreeSet::new();
     if identities.iter().any(|name| name.is_empty() || !unique.insert(name)) {
         return Err("invalid library declaration identity table".into());
@@ -636,16 +736,26 @@ fn decode_directory(bytes: &[u8], end: u64) -> Result<(Vec<PublishedEntry>, Vec<
     if used.contains(&false) {
         return Err("unaddressed kind in the compiler record set".into());
     }
-    Ok((checked, identities))
+    Ok(Directory {
+        entries: checked,
+        identities,
+        signatures,
+    })
 }
 
 /// Admit the bytes of a single symbol table before looking at any subsequent directory field.
 fn read_symbols(data: &[u8]) -> Result<(Vec<String>, &[u8]), String> {
+    let (table, data) = read_directory_table(data)?;
+    Ok((decode_library_symbols(table)?, data))
+}
+
+/// Bound the typed table within the complete admitted directory.
+fn read_directory_table(data: &[u8]) -> Result<(&[u8], &[u8]), String> {
     let (length, data) = data.split_at_checked(8).ok_or("missing library symbol table extent")?;
     let length = u64::from_le_bytes(length.try_into().map_err(|_| "invalid library symbol table extent")?);
     let length = usize::try_from(length).map_err(|error| error.to_string())?;
     let (table, data) = data.split_at_checked(length).ok_or("incomplete library symbol table")?;
-    Ok((decode_library_symbols(table)?, data))
+    Ok((table, data))
 }
 
 /// Authenticate the stored typed and generic schemas against their registered hashes before admitting any ranges.

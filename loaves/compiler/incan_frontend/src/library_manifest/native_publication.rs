@@ -750,7 +750,10 @@ impl NativeLibraryReader {
             || {
                 let signature = self.read_definition(defining_library(key)?, key)?.signature;
                 let source_bytes = signature.len();
-                Ok((read_embedded(signature).map_err(invalid)?, source_bytes))
+                Ok((
+                    internal_models_native::library_trait_implementation::read_metadata(signature).map_err(invalid)?,
+                    source_bytes,
+                ))
             },
         )?;
         // The name projection owns its copy. The memo retains the authenticated names for other consumers.

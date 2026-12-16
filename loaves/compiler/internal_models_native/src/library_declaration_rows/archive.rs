@@ -1,6 +1,7 @@
 //! A library archive's declaration identity slots. The physical storage restores the original logical Crumb row.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use crate::graph_crumb_fields::MAX_GRAPH_RECORD_BYTES;
 use crate::library_declaration_cells::{read_length, write_length};
@@ -14,7 +15,41 @@ pub struct DeclarationIdentities {
 impl DeclarationIdentities {
     /// Store the identity slots and compact payload while leaving the logical Crumb framing intact.
     pub fn write_row(&mut self, payload: &[u8], output: &mut Vec<u8>) -> Result<(), String> {
+        self.write(payload, output, None)
+    }
+
+    /// Omit a byte-equal typed signature already selected by the directory's signature table.
+    pub fn write_implementation(
+        &mut self,
+        payload: &[u8],
+        cell: Range<usize>,
+        slot: Option<usize>,
+        output: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let reference = slot.map(|slot| (cell, slot));
+        if reference.is_none() {
+            write_length(output, 0);
+        }
+        self.write(payload, output, reference)
+    }
+
+    /// Apply the identity patches and the optional terminal signature reference in physical order.
+    fn write(
+        &mut self,
+        payload: &[u8],
+        output: &mut Vec<u8>,
+        signature: Option<(Range<usize>, usize)>,
+    ) -> Result<(), String> {
         let ranges = super::emitted_declaration_identities(payload)?;
+        if let Some((cell, slot)) = &signature {
+            let last = ranges.last().ok_or("missing archived declaration identity")?.end;
+            let gap = cell
+                .start
+                .checked_sub(last)
+                .ok_or("archived signature overlaps a declaration identity")?;
+            write_length(output, slot.checked_add(1).ok_or("archived signature slot overflow")?);
+            write_length(output, gap);
+        }
         write_length(output, ranges.len());
         let mut previous = 0;
         for range in &ranges {
@@ -35,7 +70,12 @@ impl DeclarationIdentities {
             output.extend_from_slice(&payload[previous..range.start]);
             previous = range.end;
         }
-        output.extend_from_slice(&payload[previous..]);
+        if let Some((cell, _)) = signature {
+            output.extend_from_slice(&payload[previous..cell.start]);
+            output.extend_from_slice(&payload[cell.end..]);
+        } else {
+            output.extend_from_slice(&payload[previous..]);
+        }
         Ok(())
     }
 
@@ -54,12 +94,38 @@ pub struct ArchivedDeclaration<'a> {
     patches: Vec<(usize, &'a str)>,
     payload: &'a [u8],
     length: usize,
+    signature: Option<(usize, &'a [u8])>,
 }
 
 impl<'a> ArchivedDeclaration<'a> {
     /// Read and bound the slot patches before allocating the logical row. Each gap is relative to the prior slot.
     pub fn read(mut physical: &'a [u8], symbols: &'a [String]) -> Result<Self, String> {
-        let count = read_length(&mut physical)?;
+        Self::read_patches(&mut physical, symbols, None)
+    }
+
+    /// Resolve a typed signature slot against the directory already admitted with this declaration's range.
+    pub fn read_implementation(
+        mut physical: &'a [u8],
+        symbols: &'a [String],
+        signatures: &'a [Vec<u8>],
+    ) -> Result<Self, String> {
+        let slot = read_length(&mut physical)?;
+        let signature = if let Some(slot) = slot.checked_sub(1) {
+            let cell = signatures.get(slot).ok_or("unknown archived signature slot")?;
+            Some((read_length(&mut physical)?, cell.as_slice()))
+        } else {
+            None
+        };
+        Self::read_patches(&mut physical, symbols, signature)
+    }
+
+    /// Bind identity and signature patches before allocating the logical row.
+    fn read_patches(
+        physical: &mut &'a [u8],
+        symbols: &'a [String],
+        signature: Option<(usize, &'a [u8])>,
+    ) -> Result<Self, String> {
+        let count = read_length(physical)?;
         if count == 0 || count > physical.len() / 2 {
             return Err("invalid archived declaration identity count".into());
         }
@@ -67,8 +133,8 @@ impl<'a> ArchivedDeclaration<'a> {
         let mut retained = 0usize;
         let mut omitted = 0usize;
         for _ in 0..count {
-            let gap = read_length(&mut physical)?;
-            let slot = read_length(&mut physical)?;
+            let gap = read_length(physical)?;
+            let slot = read_length(physical)?;
             let symbol = symbols.get(slot).ok_or("unknown archived declaration identity slot")?;
             retained = retained
                 .checked_add(gap)
@@ -77,6 +143,12 @@ impl<'a> ArchivedDeclaration<'a> {
                 .checked_add(symbol.len())
                 .ok_or("archived declaration size overflow")?;
             patches.push((gap, symbol.as_str()));
+        }
+        if let Some((gap, cell)) = signature {
+            retained = retained.checked_add(gap).ok_or("archived signature offset overflow")?;
+            omitted = omitted
+                .checked_add(cell.len())
+                .ok_or("archived signature size overflow")?;
         }
         let length = physical
             .len()
@@ -88,8 +160,9 @@ impl<'a> ArchivedDeclaration<'a> {
         }
         Ok(Self {
             patches,
-            payload: physical,
+            payload: *physical,
             length,
+            signature,
         })
     }
 
@@ -105,6 +178,12 @@ impl<'a> ArchivedDeclaration<'a> {
             let (before, after) = payload.split_at(length);
             output.extend_from_slice(before);
             output.extend_from_slice(symbol.as_bytes());
+            payload = after;
+        }
+        if let Some((length, signature)) = self.signature {
+            let (before, after) = payload.split_at(length);
+            output.extend_from_slice(before);
+            output.extend_from_slice(signature);
             payload = after;
         }
         output.extend_from_slice(payload);
