@@ -191,7 +191,7 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
     if version.has_scalar_selections() && call.numeric_resize().is_some() {
         return Ok(call);
     }
-    if version.has_sequence_observations() && call.frozen_sequence_input().is_some() {
+    if version.has_sequence_observations() && call.nonlocal_sequence_input().is_some() {
         return Ok(call);
     }
     if version.has_indexed_list_lengths() && call.indexed_list_length().is_some() {

@@ -206,12 +206,9 @@ pub fn enters_module_initialization(body: &Body) -> bool {
 
 /// Keep computed values and literal collections in guarded cells without making literals effectful.
 pub fn has_native_static_cell(declaration: &StaticDeclaration) -> bool {
-    match declaration.initial {
-        StaticInitializer::List(_) | StaticInitializer::Dict(_) | StaticInitializer::Set(_) => true,
-        StaticInitializer::Linked(ref accessors) => accessors.guarded.is_some(),
-        StaticInitializer::Computed(_) => true,
-        _ => false,
-    }
+    declaration.initial.is_literal_collection()
+        || matches!(declaration.initial, StaticInitializer::Computed(_))
+        || linked_static(declaration).is_some_and(|accessors| accessors.guarded.is_some())
 }
 
 /// Identify a checked static binding without a source offset or a position in the joined storage table.

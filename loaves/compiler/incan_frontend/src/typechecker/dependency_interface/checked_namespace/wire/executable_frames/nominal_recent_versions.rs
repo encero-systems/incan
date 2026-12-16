@@ -167,7 +167,7 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
                 .demands
                 .native_calls
                 .iter()
-                .any(|call| call.frozen_sequence_input().is_some())
+                .any(|call| call.nonlocal_sequence_input().is_some())
     }) {
         return Some(NominalFrameVersion::SequenceObservations);
     }

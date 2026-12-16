@@ -13,7 +13,7 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
-use crate::collections::{collection_declaration, collection_reference, is_owned_collection};
+use crate::collections::is_owned_collection;
 use crate::computed_statics::{module_initializer_name, static_owner};
 use crate::decls::ScalarCellOperation;
 use crate::frame::literal;
@@ -191,24 +191,6 @@ impl ScalarAccessor {
             match &storage.initial {
                 StaticInitializer::Literal(CheckedConstant::Str(_)) => {
                     externals.push(FrameRuntimeCall::ConcatText.declare(&self.span));
-                }
-                StaticInitializer::Set(members) => {
-                    externals.push(collection_declaration(
-                        &self.ty,
-                        "empty",
-                        Vec::new(),
-                        self.ty.clone(),
-                        &self.span,
-                    )?);
-                    if !members.is_empty() {
-                        externals.push(collection_declaration(
-                            &self.ty,
-                            "insert",
-                            vec![collection_reference(&self.ty, true), PlanType::Int],
-                            PlanType::Unit,
-                            &self.span,
-                        )?);
-                    }
                 }
                 _ => {}
             }

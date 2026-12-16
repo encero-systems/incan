@@ -910,7 +910,7 @@ impl PreparedOrdinaryFrames {
         let mut cells = Vec::new();
         let originals = module_original_positions(&self.context);
         for (slot, storage) in self.context.static_declarations.iter().enumerate() {
-            if matches!(storage.initial, StaticInitializer::List(_) | StaticInitializer::Dict(_)) {
+            if storage.initial.is_literal_collection() {
                 let source = static_source_position(
                     owners,
                     &static_owner(storage),

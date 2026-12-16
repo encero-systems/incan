@@ -134,7 +134,7 @@ pub fn lower_computed_statics(
                 )?;
                 cells.push(cell);
             }
-            StaticInitializer::List(_) | StaticInitializer::Dict(_) | StaticInitializer::Set(_) => {
+            initial if initial.is_literal_collection() => {
                 let owner = static_owner(declaration);
                 let mut file = "";
                 for (index, candidate) in owners.iter().enumerate() {

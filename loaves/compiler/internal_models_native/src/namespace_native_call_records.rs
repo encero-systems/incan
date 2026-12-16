@@ -88,8 +88,8 @@ impl NativeCallFacts {
         self.arguments.as_slice().try_into().ok()
     }
 
-    /// Validate the exact immutable input of a sequence builtin with no local storage slot.
-    pub fn frozen_sequence_input(&self) -> Option<(incan_lang::lang::builtins::BuiltinFnId, &IncanType)> {
+    /// Validate the checked global or baked input of a sequence builtin with no local storage slot.
+    pub fn nonlocal_sequence_input(&self) -> Option<(incan_lang::lang::builtins::BuiltinFnId, &IncanType)> {
         use incan_lang::lang::builtins::BuiltinFnId;
         use incan_lang::lang::types::collections::CollectionTypeId;
         use incan_semantics_core::IncanPrimitiveType;
@@ -101,7 +101,12 @@ impl NativeCallFacts {
         let [source] = self.arguments.as_slice() else {
             return None;
         };
-        ((builtin == BuiltinFnId::Len && matches!(source, IncanType::Primitive(IncanPrimitiveType::FrozenBytes)))
+        let length = builtin == BuiltinFnId::Len
+            && (matches!(source, IncanType::Primitive(IncanPrimitiveType::FrozenBytes))
+                || [CollectionTypeId::List, CollectionTypeId::Dict, CollectionTypeId::Set]
+                    .into_iter()
+                    .any(|collection| source.collection_arguments(collection).is_some()));
+        (length
             || [
                 CollectionTypeId::FrozenList,
                 CollectionTypeId::FrozenDict,
