@@ -1,7 +1,9 @@
 """Compiler input selection for governed test units."""
 
+from compiler_facts import SIGNATURE_CELLS
 from files import make_directory, write
 from pub::incan_platform.error_text import io_result
+from rust_macro_compiler import selected_reads
 from scratch import scratch_directory
 from toolchain import load_toolchain
 from unit import UnitDescription
@@ -9,16 +11,20 @@ from unit_compiler_reads import unit_compiler_reads
 
 
 pub def test_a_test_unit_selects_its_parent_conftest_inputs() -> Result[None, str]:
-    """Include the fixtures collected for the entry and batch modules below their nearest tests directories."""
+    """Include the nearest test fixtures and the installed compiler's exact shared signature input."""
     scratch = scratch_directory()?
     project = io_result(scratch.path().resolve())?
-    for directory in ["src", "tests/sub", "tests/other/tests/deep"]:
+    for directory in ["src", "tests/sub", "tests/other/tests/deep", "installed/loaves"]:
         make_directory(project.joinpath(directory))?
     entry = project.joinpath("tests/sub/test_entry.incn")
     member = project.joinpath("tests/other/tests/deep/test_member.incn")
     shared = project.joinpath("tests/conftest.incn")
     nested = project.joinpath("tests/other/tests/conftest.incn")
     unrelated = project.joinpath("tests/other/conftest.incn")
+    cells = project.joinpath("installed/loaves").joinpath(SIGNATURE_CELLS)
+    sibling = project.joinpath("installed/loaves/unselected.crumb")
+    write(cells, "selected signature extents")?
+    write(sibling, "unselected file")?
     for source in [entry, member, shared, nested, unrelated]:
         write(source, "# fixture input\n")?
     unit = UnitDescription(
@@ -38,9 +44,14 @@ pub def test_a_test_unit_selects_its_parent_conftest_inputs() -> Result[None, st
         test_batch=[member.0],
     )
     descriptor = project.joinpath("unit.json")
-    reads = unit_compiler_reads(unit, load_toolchain()?, descriptor)?
+    mut toolchain = load_toolchain()?
+    toolchain.driver = project.joinpath("installed/bin/incan-rustc-driver").0
+    reads = unit_compiler_reads(unit, toolchain, descriptor)?
     assert shared.0 in reads.files
     assert nested.0 in reads.files
     assert member.0 in reads.files
     assert unrelated.0 not in reads.files
+    macro_reads = selected_reads(project, [], [], {}, toolchain)?
+    assert cells.0 in macro_reads
+    assert sibling.0 not in macro_reads
     return Ok(None)
