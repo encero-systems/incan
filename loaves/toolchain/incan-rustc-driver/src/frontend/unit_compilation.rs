@@ -179,15 +179,14 @@ impl<'a> UnitIntake<'a> {
             &self.receipt,
             &self.dependencies.graph_body_records,
         )?;
-        let declarations = MixedDeclarations {
-            written: crate::rust_imports::mixed_declarations(
-                sources.modules(),
-                sources.loaves(),
-                &native_name,
-                (self.unit.kind == UnitKind::Library).then_some(self.unit.package.as_str()),
-            )?,
-            requests: incan_driver::session::imported_rust_paths(sources.modules()),
-        };
+        let written = crate::rust_imports::mixed_declarations(
+            sources.modules(),
+            sources.loaves(),
+            &native_name,
+            (self.unit.kind == UnitKind::Library).then_some(self.unit.package.as_str()),
+        )?;
+        let debug = !analysis_only && self.unit.kind == UnitKind::Library && self.unit.profile == "debug";
+        let mut debug_texts = BTreeMap::new();
         if let Some(reuse) = &mut self.dependencies.native_library_reuse
             && let Some(metadata) = self
                 .dependencies
@@ -199,8 +198,24 @@ impl<'a> UnitIntake<'a> {
                 &self.unit.project_root,
                 sources.modules(),
                 sources.native_documentation(),
+                debug.then_some(&mut debug_texts),
             )?;
         }
+        let debug_sources = debug
+            .then(|| {
+                crate::spans::MixedDebugSources::new(
+                    debug_texts,
+                    sources.modules(),
+                    sources.native_documentation(),
+                    &written.plan,
+                )
+            })
+            .transpose()?;
+        let declarations = MixedDeclarations {
+            written,
+            requests: incan_driver::session::imported_rust_paths(sources.modules()),
+            debug_sources,
+        };
         let compiler = MixedCompiler::prepare(MixedInputs {
             source,
             project: &self.unit.project_root,

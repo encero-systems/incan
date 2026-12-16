@@ -77,13 +77,14 @@ impl Bindings {
 
     /// Admit stable definitions under the reserved module. The function name comes from checked lowering, and
     /// the companion for an early declaration changes its tracked HIR input without changing its signature.
-    pub(super) fn complete(mut self, tcx: TyCtxt<'_>, plan: &super::PlanReader) -> Result<(), String> {
+    pub(super) fn complete(mut self, tcx: TyCtxt<'_>, plan: &super::PlanReader, debug: bool) -> Result<(), String> {
         let mut disambiguator = PerParentDisambiguatorState::new(self.module);
         self.adoptions = Adoptions::declare(tcx, self.module, &mut disambiguator, plan, &self.models)?;
         for (trait_id, implementation) in self.adoptions.trait_impls() {
             self.late_impls.entry(trait_id).or_default().push(implementation);
         }
         self.index_native_layouts(plan);
+        let sources = debug.then(|| crate::spans::Sources::new(tcx.sess.source_map()));
         for function in &plan.functions {
             if let Some(method) = self.adoptions.function(&function.name) {
                 self.inputs.insert(method, method);
@@ -100,7 +101,10 @@ impl Bindings {
                     function.name
                 ));
             }
-            let span = tcx.def_span(self.module);
+            let span = match &sources {
+                Some(sources) if early.is_none() => sources.span(&function.span).map_err(|error| error.to_string())?,
+                _ => tcx.def_span(self.module),
+            };
             let feed = tcx.at(span).create_def(
                 self.module,
                 Some(Symbol::intern(&name)),

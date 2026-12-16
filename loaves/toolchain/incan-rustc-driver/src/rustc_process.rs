@@ -170,6 +170,7 @@ impl RustcHandoff {
                 directory: self.captured_sources.clone(),
                 texts: std::mem::take(&mut self.captured_texts),
                 documentation: Arc::clone(&self.native_documentation),
+                ..Default::default()
             },
             contained,
             self.admitted_carriers.take(),
