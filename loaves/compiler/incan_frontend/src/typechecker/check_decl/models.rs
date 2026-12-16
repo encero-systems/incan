@@ -2,9 +2,9 @@
 
 use super::{
     CallableMarkerOwner, CollectionTypeId, CompileError, DeriveId, DerivedKind, DerivedMember, FieldDecl, HashSet,
-    ModelDecl, Program, Receiver, ResolvedTraitAdoption, ResolvedType, ScopeKind, SemanticSourceTargetKind, Span,
-    Spanned, Symbol, SymbolKind, TraitInfo, TypeChecker, TypeInfo, UNION_TYPE_NAME, Visibility, collection_type_id,
-    derives, errors, substitute_resolved_type, type_param_subst_map,
+    ModelDecl, Program, Receiver, ResolvedTraitAdoption, ResolvedType, ScopeKind, Span, Spanned, SymbolKind, TraitInfo,
+    TypeChecker, TypeInfo, UNION_TYPE_NAME, Visibility, collection_type_id, derives, errors, substitute_resolved_type,
+    type_param_subst_map,
 };
 
 impl TypeChecker {
@@ -44,17 +44,7 @@ impl TypeChecker {
             .any(|d| derives::from_str(d.as_str()) == Some(DeriveId::Validate));
 
         // ---- Generic binders and trait adoptions ----
-        for param in &model.type_params {
-            self.symbols.define_with_target_kind(
-                Symbol {
-                    name: param.name.clone(),
-                    kind: SymbolKind::Type(TypeInfo::Builtin), // Type-var placeholder
-                    span: param.span,
-                    scope: 0,
-                },
-                SemanticSourceTargetKind::GenericBinder,
-            );
-        }
+        self.define_type_parameter_bindings(&model.type_params);
         self.check_declaration_type_param_bounds(&model.type_params);
         self.enter_owner_bound_scope(&model.type_params);
         self.refuse_unsupported_callable_markers(

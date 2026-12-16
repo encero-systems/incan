@@ -2,12 +2,45 @@
 
 use super::{
     CanonicalSymbolId, Declaration, HashSet, HirSourceSpan, ImportPath, Program, QualifiedTypeReferenceInfo,
-    ResolvedType, RustImportBindingKind, SemanticSourceTargetKind, Span, Spanned, SymbolKind, SymbolNamespace,
-    SymbolOrigin, Type, TypeChecker, TypeInfo, canonical_public_library_type_name, errors, surface_types,
+    ResolvedType, RustImportBindingKind, SemanticSourceTargetKind, Span, Spanned, Symbol, SymbolKind, SymbolNamespace,
+    SymbolOrigin, Type, TypeChecker, TypeInfo, TypeParam, canonical_public_library_type_name, errors, surface_types,
 };
-use crate::typechecker::ResolvedNamespaceMemberKind;
+use crate::{symbols::ScopeKind, typechecker::ResolvedNamespaceMemberKind};
 
 impl TypeChecker {
+    /// Bind declared type parameters in the current lexical scope using their declaration identities.
+    pub(super) fn define_type_parameter_bindings(&mut self, params: &[TypeParam]) {
+        for param in params {
+            self.symbols.define_with_target_kind(
+                Symbol {
+                    name: param.name.clone(),
+                    kind: SymbolKind::Type(TypeInfo::Builtin),
+                    span: param.span,
+                    scope: 0,
+                },
+                SemanticSourceTargetKind::GenericBinder,
+            );
+        }
+    }
+
+    /// Collect annotations with the same lexical binder precedence as declaration checking.
+    /// The callback returns signature metadata; the declaration itself is registered in the enclosing scope.
+    pub(super) fn with_signature_binders<T>(
+        &mut self,
+        scope: ScopeKind,
+        params: &[TypeParam],
+        collect: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if params.is_empty() {
+            return collect(self);
+        }
+        self.symbols.enter_signature_scope(scope);
+        self.define_type_parameter_bindings(params);
+        let result = collect(self);
+        self.symbols.exit_scope();
+        result
+    }
+
     /// Validate the stdlib-owned type names anywhere inside one written annotation, reporting each that no binding in
     /// scope provides.
     pub(super) fn validate_stdlib_type_usage(&mut self, ty: &Spanned<Type>) {
@@ -346,5 +379,72 @@ impl TypeChecker {
             }
             self.symbols.identity_of(symbol_id).cloned()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ResolvedType, TypeChecker, TypeInfo};
+    use crate::{ast::Program, lexer, parser};
+    use incan_lang::lang::types::collections::CollectionTypeId;
+
+    /// Parse a source fixture while preserving lexer and parser errors.
+    fn parse(source: &str) -> Result<Program, Box<dyn std::error::Error>> {
+        let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        Ok(parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?)
+    }
+
+    #[test]
+    fn stdlib_spellings_are_generic_binders_in_collected_annotations() -> Result<(), Box<dyn std::error::Error>> {
+        let program = parse(
+            "pub model Input[Request]:\n    pub value: Request\n\n\
+             pub class Output[Response]:\n    pub values: list[Response]\n\n\
+             pub def identity[Request](value: Request) -> Request:\n    return value\n",
+        )?;
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let Some(TypeInfo::Model(model)) = checker.lookup_type_info("Input") else {
+            return Err("missing Input model".into());
+        };
+        let Some(TypeInfo::Class(class)) = checker.lookup_type_info("Output") else {
+            return Err("missing Output class".into());
+        };
+        let request = ResolvedType::TypeVar("Request".into());
+        let response = ResolvedType::TypeVar("Response".into());
+        assert_eq!(model.fields.get("value").ok_or("missing value field")?.ty, request);
+        assert_eq!(
+            class.fields.get("values").ok_or("missing values field")?.ty,
+            ResolvedType::builtin_generic(CollectionTypeId::List, vec![response])
+        );
+        let identity = checker
+            .type_info
+            .declarations
+            .function_bindings
+            .get("identity")
+            .ok_or("missing function")?;
+        assert_eq!(identity.params[0].ty, request);
+        assert_eq!(identity.return_type, request);
+        Ok(())
+    }
+
+    #[test]
+    fn stdlib_spelling_still_requires_an_import_outside_its_binder() -> Result<(), Box<dyn std::error::Error>> {
+        let source = "model Input[Request]:\n    value: Request\n\n\
+                      model Unbound:\n    value: Request\n";
+        let program = parse(source)?;
+        let errors = TypeChecker::new()
+            .check_test_program(&program)
+            .err()
+            .ok_or("expected an unknown symbol")?;
+        let unbound = source.rfind("Request").ok_or("missing annotation")?;
+        assert!(!errors.is_empty());
+        for error in errors {
+            assert_eq!(error.message, "Unknown symbol 'Request'");
+            assert_eq!(error.span.start, unbound);
+            assert_eq!(error.hints(), ["Did you forget to import it or define it?"]);
+        }
+        Ok(())
     }
 }

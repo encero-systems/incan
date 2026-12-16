@@ -1,0 +1,28 @@
+# behavior: Generic binders shadow standard library type names only in their declarations (#4581)
+# expect-accepted:
+
+from std.web.response import Response
+import std.web.response as web
+
+
+pub model ModuleInput[Request]:
+    pub request: Request
+
+
+pub class ModuleOutput[Response]:
+    pub response: Response
+
+
+pub def identity[Response](value: Response) -> Response:
+    return value
+
+
+pub def response_for_http(value: Response) -> web.Response:
+    return value
+
+
+def main() -> None:
+    request: ModuleInput[int] = ModuleInput(request=5)
+    number: int = identity[int](request.request)
+    response: Response = response_for_http(Response.ok())
+    assert number == 5
