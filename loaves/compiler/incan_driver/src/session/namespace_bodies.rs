@@ -1,6 +1,6 @@
 //! Request-owned executable payloads of already admitted editable namespaces.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -88,7 +88,7 @@ impl NamespaceBody {
     fn into_planning(
         self,
         records: &Arc<GraphBodyRecords>,
-        source_import: bool,
+        selected: &HashSet<&CanonicalSymbolId>,
     ) -> Result<RetainedNamespace, CliDiagnosticFailure> {
         let Self::Selected {
             source,
@@ -102,21 +102,16 @@ impl NamespaceBody {
         let call_targets = planning
             .read_targets()
             .map_err(|why| preparation_refusal(&source, &why))?;
-        let mut body = if source_import || declarations.get().is_some() {
-            match Arc::try_unwrap(declarations) {
-                Ok(declarations) => declarations.into_inner().unwrap_or_else(|| {
-                    read_declarations(planning.as_ref(), &source, NamespaceDeclarationUse::SourceImports)
-                }),
-                Err(declarations) => declarations
-                    .get_or_init(|| {
-                        read_declarations(planning.as_ref(), &source, NamespaceDeclarationUse::SourceImports)
-                    })
-                    .clone(),
-            }
-        } else {
-            planning
-                .read_plan_roster()
-                .map_err(|why| preparation_refusal(&source, &why))
+        let read = || {
+            read_declarations(
+                planning.as_ref(),
+                &source,
+                NamespaceDeclarationUse::NativePreparation(selected),
+            )
+        };
+        let mut body = match Arc::try_unwrap(declarations) {
+            Ok(declarations) => declarations.into_inner().unwrap_or_else(read),
+            Err(declarations) => declarations.get_or_init(read).clone(),
         }?;
         // Native dependency preparation moves Rust layouts out of the authored module.
         let scope_count = incan_semantics_core::executable_representation::executable_owner_scopes(&mut body).count();
@@ -132,7 +127,7 @@ impl NamespaceBody {
 fn read_declarations(
     planning: &dyn NamespacePlanningSource,
     source: &str,
-    demand: NamespaceDeclarationUse,
+    demand: NamespaceDeclarationUse<'_>,
 ) -> Result<BodyIrModule, CliDiagnosticFailure> {
     planning
         .read_declarations(demand)
@@ -183,6 +178,13 @@ pub(super) struct NamespaceBodies {
 }
 
 impl NamespaceBodies {
+    /// Whether native preparation can observe a selected declaration companion.
+    pub(super) fn has_planning(&self) -> bool {
+        self.entries
+            .values()
+            .any(|entry| matches!(entry, NamespaceBody::Selected { targets: Some(_), .. }))
+    }
+
     /// Whether checking admitted this source from the pinned graph selection.
     pub(super) fn contains(&self, path: &Path) -> bool {
         self.entries.contains_key(path)
@@ -219,17 +221,14 @@ impl NamespaceBodies {
     pub(super) fn take_planning_modules(
         &mut self,
         modules: &[ParsedModule],
-        imports: &crate::modules::SourceModuleImports,
+        selected: &HashSet<&CanonicalSymbolId>,
     ) -> Result<Vec<Option<RetainedNamespace>>, CliDiagnosticFailure> {
-        let restored: Vec<_> = modules.iter().map(|module| self.contains(&module.file_path)).collect();
-        let (_, source_imports) = imports.checker_dependencies(&restored);
         modules
             .iter()
-            .zip(source_imports)
-            .map(|(module, source_import)| {
+            .map(|module| {
                 self.entries
                     .remove(&module.file_path)
-                    .map(|entry| entry.into_planning(&self.records, source_import.is_some()))
+                    .map(|entry| entry.into_planning(&self.records, selected))
                     .transpose()
             })
             .collect()
@@ -272,7 +271,7 @@ mod tests {
         body_ir::{BodyIrModule, native_enum_declaration},
     };
 
-    use super::{Arc, GraphBodyRecords, NamespaceBodies, NamespaceBody};
+    use super::{Arc, GraphBodyRecords, HashSet, NamespaceBodies, NamespaceBody};
 
     /// Count executable address lookups without supplying either selected body.
     #[derive(Debug, Default)]
@@ -289,13 +288,8 @@ mod tests {
         }
 
         /// Count the declaration reads independently of executable address lookups.
-        fn read_declarations(&self, _demand: NamespaceDeclarationUse) -> Result<BodyIrModule, String> {
+        fn read_declarations(&self, _demand: NamespaceDeclarationUse<'_>) -> Result<BodyIrModule, String> {
             self.0.fetch_add(1, Ordering::Relaxed);
-            self.read_plan_roster()
-        }
-
-        /// Supply an authored namespace with a Rust layout that native preparation can move out.
-        fn read_plan_roster(&self) -> Result<BodyIrModule, String> {
             let mut module = BodyIrModule::declarations_only("main".into());
             let layout = native_enum_declaration("fixture::Choice", Vec::new(), vec![("A".into(), Vec::new())])
                 .ok_or("missing fixture Rust enum identity")?;
@@ -354,7 +348,7 @@ mod tests {
             .ok_or("namespace declarations are absent")?;
         assert_eq!(module.module_id.path(), "main");
         let mut prepared = namespace
-            .into_planning(&records, true)
+            .into_planning(&records, &HashSet::new())
             .map_err(|error| error.render_human())?;
         assert_eq!(declarations.0.load(Ordering::Relaxed), 1);
         assert_eq!(reader.0.load(Ordering::Relaxed), 0);

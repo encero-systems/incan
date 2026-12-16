@@ -13,6 +13,7 @@ use internal_models::MappedView;
 use internal_models_native::namespace_nominal_records::{FrameCarrierRead, FrameMemberReceiver, NominalFrameFacts};
 
 use crate::body_ir::{CallRebindings, apply_default_call_rebindings};
+use crate::checker_records::NamespaceDeclarationUse;
 
 use super::{ExecutableScopeRecords, validate_scope_slots};
 
@@ -512,7 +513,7 @@ impl NamespacePlanRoster {
     /// Restore the selected declarations and resolve only the scopes required by this consumer.
     pub fn declarations(
         &self,
-        demand: Option<&str>,
+        demand: NamespaceDeclarationUse<'_>,
         resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, String>,
     ) -> Result<BodyIrModule, String> {
         let directory = self.directory()?;
@@ -547,24 +548,18 @@ fn legacy_directory<'a>(bytes: &'a [u8], expected_source: &str) -> Result<(Scope
 pub fn open_namespace_plan_roster(
     bytes: &[u8],
     expected_source: &str,
-    declaration_use: Option<&str>,
+    demand: NamespaceDeclarationUse<'_>,
     resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, String>,
 ) -> Result<BodyIrModule, String> {
     if TypedRoster::is_typed(bytes) {
         let typed = TypedRoster::open_bytes(bytes)?;
         let directory = typed.scope_directory(expected_source)?;
-        return restore_roster(
-            typed.module()?,
-            TYPED_ROSTER_VERSION,
-            &directory,
-            declaration_use,
-            resolve,
-        );
+        return restore_roster(typed.module()?, TYPED_ROSTER_VERSION, &directory, demand, resolve);
     }
     let (version, bytes, _) = plan_roster_payload(bytes)?;
     let (directory, module) = legacy_directory(bytes, expected_source)?;
     let module = decode_module(module).map_err(|error| error.to_string())?;
-    restore_roster(module, version, &directory, declaration_use, resolve)
+    restore_roster(module, version, &directory, demand, resolve)
 }
 
 /// Bind the independently admitted nominal scopes to the exact owners of the checked declaration projection.
@@ -572,7 +567,7 @@ fn restore_roster(
     mut module: BodyIrModule,
     version: u32,
     (scopes, slots): &ScopeDirectory,
-    declaration_use: Option<&str>,
+    demand: NamespaceDeclarationUse<'_>,
     mut resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, String>,
 ) -> Result<BodyIrModule, String> {
     let separate_scopes = match version {
@@ -609,24 +604,70 @@ fn restore_roster(
     };
     let (body_slots, layout_slots) = slots.split_at(module.bodies.len());
     for (body, &slot) in module.bodies.iter_mut().zip(body_slots) {
-        if declaration_use.is_some() || (version < COMPACT_SCOPE_VERSION && !has_deferred_declaration(body)) {
-            let reason = declaration_use.unwrap_or("generic or member planning");
+        let reason = match demand {
+            NamespaceDeclarationUse::ReceiverInheritance => Some("receiver inheritance"),
+            NamespaceDeclarationUse::NativePreparation(selected)
+                if body.canonical.as_ref().is_some_and(|id| selected.contains(id)) =>
+            {
+                Some("checked source member")
+            }
+            _ if version < COMPACT_SCOPE_VERSION && !has_deferred_declaration(body) => {
+                Some("generic or member planning")
+            }
+            _ => None,
+        };
+        if let Some(reason) = reason {
             body.named_type_identities = scope(slot, reason, body.direct_call_id.path())?;
         }
     }
-    if declaration_use.is_some() || version == SCOPE_DIRECTORY_VERSION {
-        let owner = module.module_id.path().to_owned();
-        let layout_count =
-            module.nominal_declarations.len() + module.enum_declarations.len() + module.type_alias_declarations.len();
-        for (bindings, &slot) in executable_owner_scopes(&mut module)
-            .skip(body_slots.len())
-            .take(layout_count)
-            .zip(layout_slots)
-        {
-            *bindings = scope(slot, "joined layout declarations", &owner)?;
+    restore_layout_scopes(&mut module, layout_slots, version, demand, scope)?;
+    Ok(module)
+}
+
+/// Join a selected layout's full bindings in published scope-directory order, including field and variant owners.
+/// The first legacy format keeps layout bindings only in the directory.
+fn restore_layout_scopes(
+    module: &mut BodyIrModule,
+    slots: &[usize],
+    version: u32,
+    demand: NamespaceDeclarationUse<'_>,
+    mut scope: impl FnMut(usize, &str, &str) -> Result<SharedIdentities, String>,
+) -> Result<(), String> {
+    let selected = match demand {
+        NamespaceDeclarationUse::NativePreparation(selected) if version != SCOPE_DIRECTORY_VERSION => Some(selected),
+        _ => None,
+    };
+    if selected.is_some_and(|selection| selection.is_empty()) {
+        return Ok(());
+    }
+    let models = module.nominal_declarations.iter_mut().map(|layout| {
+        let required = selected.is_none_or(|selection| {
+            selection.contains(&layout.canonical) || layout.field_identities.iter().any(|id| selection.contains(id))
+        });
+        (required, &mut layout.named_type_identities)
+    });
+    let enums = module.enum_declarations.iter_mut().map(|layout| {
+        let required = selected.is_none_or(|selection| {
+            selection.contains(&layout.canonical)
+                || layout
+                    .variants
+                    .iter()
+                    .any(|variant| selection.contains(&variant.canonical))
+        });
+        (required, &mut layout.named_type_identities)
+    });
+    let aliases = module.type_alias_declarations.iter_mut().map(|alias| {
+        (
+            selected.is_none_or(|selection| selection.contains(&alias.canonical)),
+            &mut alias.named_type_identities,
+        )
+    });
+    for ((required, bindings), &slot) in models.chain(enums).chain(aliases).zip(slots) {
+        if required {
+            *bindings = scope(slot, "joined layout declarations", module.module_id.path())?;
         }
     }
-    Ok(module)
+    Ok(())
 }
 
 /// Free functions carry a placement and calling contract. Model field defaults stay with their owning layout.

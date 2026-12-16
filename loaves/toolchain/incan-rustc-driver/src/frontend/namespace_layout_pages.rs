@@ -103,10 +103,13 @@ impl SelectedPlanning {
     }
 
     /// Decode the compact roster, with graph binding reads attributed to each exact consumer.
-    fn plan_roster(&self, demand: Option<&str>) -> Result<BodyIrModule, String> {
+    fn plan_roster(&self, demand: NamespaceDeclarationUse<'_>) -> Result<BodyIrModule, String> {
         let roster = self.roster()?;
         let source = &self.reference.key.identity;
-        let reason = demand.unwrap_or("native Plan roster");
+        let reason = match demand {
+            NamespaceDeclarationUse::ReceiverInheritance => "receiver inheritance",
+            NamespaceDeclarationUse::NativePreparation(_) => "native Plan roster",
+        };
         let _span = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::decode_namespace_plan_roster",
             module = source.as_str(), revision = self.reference.value_digest.as_str(), reason, bytes = roster.bytes().len(),
@@ -209,18 +212,9 @@ impl NamespacePlanningSource for SelectedPlanning {
         self.read()?.call_targets()
     }
 
-    /// Recover the checked declarations on the source or receiver path.
-    fn read_declarations(&self, demand: NamespaceDeclarationUse) -> Result<BodyIrModule, String> {
-        let reason = match demand {
-            NamespaceDeclarationUse::ReceiverInheritance => "receiver inheritance",
-            NamespaceDeclarationUse::SourceImports => "checked source imports",
-        };
-        self.plan_roster(Some(reason))
-    }
-
-    /// Inventory independently placed frames and required layout declarations.
-    fn read_plan_roster(&self) -> Result<BodyIrModule, String> {
-        self.plan_roster(None)
+    /// Inventory positioned native frames and join the full scopes selected by the checked consumer.
+    fn read_declarations(&self, demand: NamespaceDeclarationUse<'_>) -> Result<BodyIrModule, String> {
+        self.plan_roster(demand)
     }
 
     /// Borrow the call and construction facts from the same verified companion.
