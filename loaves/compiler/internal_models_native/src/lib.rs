@@ -36,6 +36,8 @@ pub mod library_executable_facts;
 pub mod library_fact_archive;
 pub mod library_fact_families;
 pub mod library_fact_values;
+/// Typed install authority and checked declarations for a Loaf.
+pub mod library_install_record;
 pub mod library_metadata;
 pub mod library_name_facts;
 /// Typed storage for independently selected public Loaf namespaces.
@@ -48,6 +50,7 @@ pub mod library_runtime_facts;
 pub mod library_trait_implementation;
 /// Typed storage for independently selected Loaf module type scopes.
 pub mod library_type_scope;
+mod library_typed_row;
 /// Typed vocabulary registration and provider grammar records.
 pub mod library_vocabulary_facts;
 pub use internal_models_bindings::render_compiler_facts;

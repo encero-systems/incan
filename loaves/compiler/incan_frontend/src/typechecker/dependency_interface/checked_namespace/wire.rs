@@ -456,6 +456,7 @@ pub(crate) mod callable_fields;
 mod declarations;
 mod executable;
 pub mod executable_frames;
+pub(crate) mod install_projection;
 pub use atoms::{to_atom, to_cell};
 #[cfg(test)]
 pub(super) use executable::verify_executable_codec;
