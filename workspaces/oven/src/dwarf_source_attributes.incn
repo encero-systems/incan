@@ -2,6 +2,7 @@
 
 from std.io import BytesIO, Endian, _BytesIO
 from pub::incan_platform.error_text import io_result
+from loaf.dwarf_debug_units import skip_root_attribute
 from loaf.dwarf_line_program import LineAnchor, LineCoordinate, Reader, authored_at, skip_attribute, write_leb
 
 const DECLARATION: tuple[int, int, int] = (58, 59, 57)
@@ -34,6 +35,14 @@ model Reference:
     target: int
 
 
+pub model DebugReference:
+    """A section-relative DIE reference that can be bound once all units have their final layout."""
+
+    pub field: int
+    pub target: int
+    pub width: int
+
+
 pub model DebugAttributes:
     """Authored debug bytes and the new offset of each original relocation operand."""
 
@@ -41,6 +50,7 @@ pub model DebugAttributes:
     pub abbreviations: bytes
     pub operands: list[DebugOperand]
     pub dies: Dict[int, int]
+    pub absolute: list[DebugReference]
 
 
 pub model DebugOperand:
@@ -57,9 +67,11 @@ class AttributeWriter:
     pub input: Reader
     pub output: _BytesIO
     pub address_size: int
+    pub section_relative: bool
     pub dies: Dict[int, int] = {}
     pub operands: list[DebugOperand] = []
     pub references: list[Reference] = []
+    pub absolute: list[DebugReference] = []
     pub changed: bool = false
 
     pub def entry(
@@ -87,7 +99,14 @@ class AttributeWriter:
         for index in range(len(attributes)):
             attribute = attributes[index]
             start = starts[index]
-            if reference_form(attribute.form):
+            if attribute.form == 16 and self.section_relative:
+                target = values[attribute.name]
+                self.absolute.append(DebugReference(field=self.output.tell(), target=target, width=4))
+                self.operands.append(DebugOperand(
+                    native_start=start, native_end=start + 4, authored_start=self.output.tell(),
+                ))
+                write_word(self.output, target)?
+            elif reference_form(attribute.form):
                 self.references.append(Reference(field=self.output.tell(), target=values[attribute.name]))
                 write_word(self.output, 0)?
             elif coordinate_attribute(attribute.name):
@@ -116,6 +135,7 @@ class AttributeWriter:
 
 pub def authored_debug_attributes(
     info: bytes, abbreviations: bytes, files: list[str], positions: Dict[str, list[LineAnchor]],
+    section_relative: bool = false,
 ) -> Result[Option[DebugAttributes], str]:
     """
     Rewrite a DWARF 4 object's source attributes against its selected line file inventory.
@@ -140,7 +160,7 @@ pub def authored_debug_attributes(
     output = BytesIO(info[:reader.offset])
     _ = io_result(output.seek(0, 2))?
     mut writer = AttributeWriter(
-        input=reader, output=output, address_size=address_size,
+        input=reader, output=output, address_size=address_size, section_relative=section_relative,
         operands=[DebugOperand(native_start=0, native_end=reader.offset, authored_start=0)],
     )
     while writer.input.offset < len(info):
@@ -156,8 +176,48 @@ pub def authored_debug_attributes(
     write_word(output, 0)?
     return Ok(Some(DebugAttributes(
         info=output.getvalue(), abbreviations=write_abbreviations(table, codes)?, operands=writer.operands,
-        dies=writer.dies,
+        dies=writer.dies, absolute=writer.absolute,
     )))
+
+
+pub def absolute_debug_references(info: bytes, abbreviations: bytes) -> Result[list[DebugReference], str]:
+    """Inventory section-relative DIE references without rewriting the retained compilation unit."""
+    mut reader = Reader(data=info)
+    if reader.word(4)? != len(info) - 4:
+        return Err("invalid ELF debug unit extent while selecting references")
+    version = reader.word(2)?
+    mut address_size = 0
+    mut offset = 0
+    if version == 5:
+        unit = reader.byte()?
+        if unit not in [1, 3]:
+            return Err("unsupported ELF unit kind while selecting debug references")
+        address_size = reader.byte()?
+        offset = reader.word(4)?
+    else:
+        offset = reader.word(4)?
+        address_size = reader.byte()?
+    table, _codes = read_abbreviations(abbreviations, offset, true)?
+    mut references: list[DebugReference] = []
+    while reader.offset < len(info):
+        code = reader.leb()?
+        if code == 0:
+            continue
+        if code not in table:
+            return Err("ELF debug reference belongs to an absent abbreviation")
+        for field in table[code].attributes:
+            mut form = field.form.clone()
+            while form == 22:
+                form = reader.leb()?
+            if form == 16:
+                width = match version:
+                    2 => address_size
+                    _ => 4
+                start = reader.offset.clone()
+                references.append(DebugReference(field=start, target=reader.word(width)?, width=width))
+            elif form != 33:
+                skip_root_attribute(reader, form, address_size)?
+    return Ok(references)
 
 
 pub def relocated_debug_operand(operands: list[DebugOperand], original: int) -> Option[int]:
@@ -177,7 +237,9 @@ pub def relocated_debug_operand(operands: list[DebugOperand], original: int) -> 
     return None
 
 
-def read_abbreviations(data: bytes, offset: int) -> Result[tuple[Dict[int, Abbreviation], list[int]], str]:
+def read_abbreviations(
+    data: bytes, offset: int, read_only: bool = false,
+) -> Result[tuple[Dict[int, Abbreviation], list[int]], str]:
     """Read each unique abbreviation in its encoded order."""
     mut reader = Reader(data=data, offset=offset)
     mut table: Dict[int, Abbreviation] = {}
@@ -190,11 +252,11 @@ def read_abbreviations(data: bytes, offset: int) -> Result[tuple[Dict[int, Abbre
             return Err("DWARF object repeats an abbreviation code")
         tag = reader.leb()?
         children = reader.byte()?
-        table[code] = Abbreviation(tag=tag, children=children, attributes=read_attributes(reader)?)
+        table[code] = Abbreviation(tag=tag, children=children, attributes=read_attributes(reader, read_only)?)
         codes.append(code)
 
 
-def read_attributes(mut reader: Reader) -> Result[list[Attribute], str]:
+def read_attributes(mut reader: Reader, read_only: bool) -> Result[list[Attribute], str]:
     """Require forms whose extent and possible DIE reference are known."""
     mut attributes: list[Attribute] = []
     while true:
@@ -202,8 +264,10 @@ def read_attributes(mut reader: Reader) -> Result[list[Attribute], str]:
         form = reader.leb()?
         if name == 0 and form == 0:
             return Ok(attributes)
-        if name == 0 or form in [0, 22, 33]:
+        if name == 0 or form == 0 or (not read_only and form in [22, 33]):
             return Err("DWARF object abbreviation has an unsupported attribute form")
+        if form == 33:
+            _ = reader.leb(true)?
         mut authored_form = form.clone()
         if coordinate_attribute(name):
             authored_form = DATA4

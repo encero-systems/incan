@@ -89,10 +89,8 @@ pub class Reader:
         """Read a little-endian DWARF word."""
         data = self.take(width)?
         mut value = 0
-        mut scale = 1
-        for byte in data:
-            value += int(byte) * scale
-            scale *= 256
+        for index in range(width):
+            value = (value << 8) | int(data[width - index - 1])
         return Ok(value)
 
     pub def leb(mut self, signed: bool = false) -> Result[int, str]:

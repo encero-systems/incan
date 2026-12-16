@@ -37,13 +37,15 @@ model Extent:
         return Ok(None)
 
 
-pub def bind_caller_positions(path: Path, positions: Dict[str, list[LineAnchor]]) -> Result[None, str]:
+pub def bind_caller_positions(
+    path: Path, positions: Dict[str, list[LineAnchor]], object: bool = false,
+) -> Result[None, str]:
     """Update only cells in a recognized section of a private image selected by the native payload receipt."""
     file = io_result(path.open("r+b"))?
     length = io_result(file.seek(0, 2))?
     header = read(file, 0, ELF_HEADER)?
     selected = match little_u32(header, 0)? == MACHO_MAGIC:
-        true => macho_locations(file, header, length)?
+        true => macho_locations(file, header, length, object)?
         false => elf_locations(file, header, length)?
     if let Some(extent) = selected:
         extent.validate(length)?
@@ -110,7 +112,7 @@ def coordinate_word(value: int) -> Result[u32, str]:
         Some(word) => return Ok(word)
 
 
-def macho_locations(file: File, header: bytes, length: int) -> Result[Option[Extent], str]:
+def macho_locations(file: File, header: bytes, length: int, object: bool) -> Result[Option[Extent], str]:
     """Select only the compiler-named section of an allocated Mach-O data segment."""
     size = little_u32(header, 20)?
     if size > MACHO_COMMAND_BYTES or size > length - MACHO_HEADER:
@@ -126,7 +128,8 @@ def macho_locations(file: File, header: bytes, length: int) -> Result[Option[Ext
         if kind == MACHO_SEGMENT:
             if width < 72:
                 return Err("caller-location Mach-O segment header is truncated")
-            if commands[cursor + 8:cursor + 24] == b"__DATA\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00":
+            object_segment = object and little_u32(header, 12)? == 1
+            if object_segment or commands[cursor + 8:cursor + 24] == b"__DATA\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00":
                 if let Some(selected) = macho_section(commands, cursor, width)?:
                     if found is not None:
                         return Err("Mach-O repeats its native caller-location section")
@@ -149,6 +152,8 @@ def macho_section(commands: bytes, segment: int, size: int) -> Result[Option[Ext
         section = segment + 72 + ordinal * MACHO_SECTION
         if commands[section:section + 16] != b"__incan_loc\x00\x00\x00\x00\x00":
             continue
+        if commands[section + 16:section + 32] != b"__DATA\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00":
+            return Err("caller-location section has an unexpected Mach-O section segment")
         extent = Extent(start=little_u32(commands, section + 48)?, size=word64(commands, section + 40)?)
         if found is not None or extent.start < start or extent.start - start > length:
             return Err("caller-location section is outside its Mach-O data segment or is repeated")

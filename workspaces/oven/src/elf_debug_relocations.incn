@@ -1,0 +1,87 @@
+"""Retarget the exact ELF64 relocation operands selected by a rewritten debug section."""
+
+from std.io import BytesIO, Endian
+from pub::incan_platform.error_text import io_result
+from loaf.dwarf_line_program import Reader
+from loaf.dwarf_source_attributes import relocated_debug_operand
+from loaf.elf_dwarf_attributes import ElfDebugUnit, translated_die, write_offset
+
+
+const RELA_BYTES: int = 24
+const SYMBOL_BYTES: int = 24
+
+
+pub model ElfDebugRelocations:
+    """The object relocation table, its selected symbol roster and the related section names."""
+
+    pub data: bytes = b""
+    pub symbols: bytes = b""
+    pub sections: Dict[int, str] = {}
+    pub machine: int = 0
+
+    pub def read_info(self, info: bytes) -> Result[bytes, str]:
+        """Resolve only debug section-relative addresses before reading the object's file and DIE bindings."""
+        if len(self.data) == 0:
+            return Ok(info)
+        output = BytesIO(info)
+        for index in range(len(self.data) // RELA_BYTES):
+            relocation = self.at(index)?
+            if relocation.section in [".debug_abbrev", ".debug_info", ".debug_line", ".debug_line_str", ".debug_str"]:
+                write_offset(output, relocation.offset, relocation.target, relocation.width)?
+        return Ok(output.getvalue())
+
+    pub def rebase_info(self, unit: ElfDebugUnit) -> Result[bytes, str]:
+        """Move relocation operands with their attributes and adjust addends only for selected DWARF references."""
+        if len(self.data) == 0 or not unit.rewritten:
+            return Ok(self.data)
+        output = BytesIO(self.data)
+        for index in range(len(self.data) // RELA_BYTES):
+            relocation = self.at(index)?
+            offset = match relocated_debug_operand(unit.operands, relocation.offset):
+                Some(offset) => offset
+                None => return Err("ELF debug relocation does not name a retained DIE attribute")
+            at = index * RELA_BYTES
+            write_offset(output, at, offset, 8)?
+            if relocation.section == ".debug_abbrev" and relocation.offset == 6:
+                write_offset(output, at + 16, unit.abbreviation - relocation.symbol_value, 8)?
+            if relocation.section == ".debug_info":
+                for reference in unit.absolute:
+                    if reference.field == offset:
+                        target = translated_die([unit], relocation.target)?
+                        write_offset(output, at + 16, target - relocation.symbol_value, 8)?
+                        break
+        return Ok(output.getvalue())
+
+    def at(self, index: int) -> Result[DebugRelocation, str]:
+        """Bind one bounded relocation to the section selected by its exact symbol index."""
+        mut input = Reader(data=self.data, offset=index * RELA_BYTES)
+        offset = input.word(8)?
+        kind = input.word(4)?
+        symbol = input.word(4)?
+        if symbol >= len(self.symbols) // SYMBOL_BYTES:
+            return Err("ELF debug relocation has an invalid symbol index")
+        mut selected = Reader(data=self.symbols, offset=symbol * SYMBOL_BYTES + 6)
+        section = self.sections.get(selected.word(2)?, "")
+        value = selected.word(8)?
+        width = match (self.machine, kind):
+            (62, 1) | (183, 257) => 8
+            (62, 10) | (62, 11) | (183, 258) => 4
+            _ => 0
+        mut target = 0
+        if section in [".debug_abbrev", ".debug_info", ".debug_line", ".debug_line_str", ".debug_str"]:
+            if width == 0:
+                return Err("ELF debug section reference uses an unsupported native relocation")
+            target = input.word(8)? + value
+        return Ok(DebugRelocation(
+            offset=offset, section=section, target=target, width=width, symbol_value=value,
+        ))
+
+
+model DebugRelocation:
+    """One exact debug relocation and the symbol address used under its explicit addend."""
+
+    offset: int
+    section: str
+    target: int
+    width: int
+    symbol_value: int
