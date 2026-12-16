@@ -270,7 +270,9 @@ impl VocabExports {
 
     /// Encode one vocabulary record through the private wire shape shared with complete library manifests.
     pub fn encode_fact_value(&self) -> Result<Vec<u8>, LibraryManifestError> {
-        crate::library_manifest::fact_value::encode(&RawVocabExports::from_semantic(self))
+        use internal_models_native::{library_fact_values::project, library_vocabulary_facts};
+        let checked = project(&RawVocabExports::from_semantic(self)).map_err(LibraryManifestError::Serialize)?;
+        library_vocabulary_facts::encode(checked).map_err(LibraryManifestError::Serialize)
     }
 
     /// Decode one authenticated vocabulary record without exposing the private manifest wire type.

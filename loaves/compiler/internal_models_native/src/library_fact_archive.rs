@@ -48,7 +48,9 @@ const IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x08";
 const RUNTIME_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x09";
 const RUNTIME_IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0a";
 const TYPE_SCOPE_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0b";
-const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0c";
+const SCOPE_IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0c";
+const VOCABULARY_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0d";
+const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0e";
 const NAMED_RECORDS_DOMAIN: &[u8] = b"incan.library.named-records/2\0";
 const CRUMB_REFERENCE_ROW: &[u8] = b"CRMB\x01\x01\x00";
 const MAX_PREFIX: usize = 96;
@@ -64,6 +66,8 @@ enum DirectoryProfile {
     SharedRuntimeImplementations,
     TypedScopes,
     SharedScopeImplementations,
+    TypedVocabulary,
+    SharedVocabularyImplementations,
 }
 
 impl DirectoryProfile {
@@ -80,19 +84,29 @@ impl DirectoryProfile {
                 | Self::SharedRuntimeImplementations
                 | Self::TypedScopes
                 | Self::SharedScopeImplementations
+                | Self::TypedVocabulary
+                | Self::SharedVocabularyImplementations
         )
     }
 
     /// The successor admits the independently selected typed type scopes.
     fn typed_scope(self) -> bool {
-        matches!(self, Self::TypedScopes | Self::SharedScopeImplementations)
+        matches!(self, Self::TypedScopes | Self::SharedScopeImplementations) || self.typed_vocabulary()
+    }
+
+    /// The successor shares the typed grammar's description closure with its keyed record.
+    fn typed_vocabulary(self) -> bool {
+        matches!(self, Self::TypedVocabulary | Self::SharedVocabularyImplementations)
     }
 
     /// Only archives that actually share signatures carry their physical directory table.
     fn shared_implementations(self) -> bool {
         matches!(
             self,
-            Self::SharedImplementations | Self::SharedRuntimeImplementations | Self::SharedScopeImplementations
+            Self::SharedImplementations
+                | Self::SharedRuntimeImplementations
+                | Self::SharedScopeImplementations
+                | Self::SharedVocabularyImplementations
         )
     }
 }
@@ -119,6 +133,13 @@ static SCOPE_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = LazyLock::new(|
     roster_digest(
         b"incan.library.surface-schema-roster/3\0",
         DirectoryProfile::TypedScopes,
+    )
+});
+
+static VOCABULARY_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = LazyLock::new(|| {
+    roster_digest(
+        b"incan.library.surface-schema-roster/4\0",
+        DirectoryProfile::TypedVocabulary,
     )
 });
 
@@ -195,9 +216,9 @@ pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String>
     records.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     let signatures = shared_signatures(&records)?;
     let profile = if signatures.is_empty() {
-        DirectoryProfile::TypedScopes
+        DirectoryProfile::TypedVocabulary
     } else {
-        DirectoryProfile::SharedScopeImplementations
+        DirectoryProfile::SharedVocabularyImplementations
     };
     let mut kinds = Vec::new();
     let mut ranges: Vec<FactRange> = Vec::with_capacity(records.len());
@@ -285,8 +306,8 @@ fn encode_directory(
     profile: DirectoryProfile,
 ) -> Result<Vec<u8>, String> {
     let mut index = match profile {
-        DirectoryProfile::SharedScopeImplementations => DIRECTORY_VERSION,
-        _ => TYPE_SCOPE_DIRECTORY_VERSION,
+        DirectoryProfile::SharedVocabularyImplementations => DIRECTORY_VERSION,
+        _ => VOCABULARY_DIRECTORY_VERSION,
     }
     .to_vec();
     append_symbols(
@@ -380,7 +401,7 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
 
 /// Supply the current surface-schema binding used for row admission and content receipts.
 pub fn surface_schema(family: RecordFamily) -> Result<Option<(&'static [u8], &'static [u8])>, String> {
-    surface_schema_for(family, DirectoryProfile::TypedScopes)
+    surface_schema_for(family, DirectoryProfile::TypedVocabulary)
 }
 
 /// Fence the added runtime family descriptions behind the successor directory profiles.
@@ -393,6 +414,9 @@ fn surface_schema_for(
     }
     if let Some(schema) = library_executable_facts::schema(family)? {
         return Ok(Some(schema));
+    }
+    if profile.typed_vocabulary() && family == RecordFamily::Vocabulary {
+        return crate::library_vocabulary_facts::vocabulary_schema().map(Some);
     }
     if profile.typed_scope() {
         match family {
@@ -409,7 +433,7 @@ fn surface_schema_for(
 
 /// Return the exact family roster digest written once to a current archive directory.
 pub fn surface_schema_roster() -> Result<&'static [u8], String> {
-    SCOPE_SCHEMA_ROSTER
+    VOCABULARY_SCHEMA_ROSTER
         .as_ref()
         .map(|digest| digest.as_slice())
         .map_err(Clone::clone)
@@ -429,7 +453,9 @@ impl SharedSchema {
             return Ok(None);
         }
         if profile.typed_surface() {
-            let roster = if profile.typed_scope() {
+            let roster = if profile.typed_vocabulary() {
+                &VOCABULARY_SCHEMA_ROSTER
+            } else if profile.typed_scope() {
                 &SCOPE_SCHEMA_ROSTER
             } else if profile.typed_runtime() {
                 &RUNTIME_SCHEMA_ROSTER
@@ -753,6 +779,10 @@ impl PublishedEntry {
 /// Restore the logical key order and contiguous ranges without touching any record payloads.
 fn decode_directory(bytes: &[u8], end: u64) -> Result<Directory, String> {
     let (profile, data) = if let Some(data) = bytes.strip_prefix(DIRECTORY_VERSION) {
+        (DirectoryProfile::SharedVocabularyImplementations, data)
+    } else if let Some(data) = bytes.strip_prefix(VOCABULARY_DIRECTORY_VERSION) {
+        (DirectoryProfile::TypedVocabulary, data)
+    } else if let Some(data) = bytes.strip_prefix(SCOPE_IMPLEMENTATION_DIRECTORY_VERSION) {
         (DirectoryProfile::SharedScopeImplementations, data)
     } else if let Some(data) = bytes.strip_prefix(TYPE_SCOPE_DIRECTORY_VERSION) {
         (DirectoryProfile::TypedScopes, data)
