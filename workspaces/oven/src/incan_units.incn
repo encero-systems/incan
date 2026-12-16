@@ -101,7 +101,7 @@ from shared_link import carrier_paths, carriers_present, development_link, libra
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.error_text import io_result
-from target_selection import cross_target, output_profile, targets_linux
+from target_selection import cross_target, output_profile
 from program_authority import ProgramPolicy, catalog_path, start_governed, transport_policy
 from pub::incan_platform.children import spawn_unmasked
 
@@ -739,7 +739,7 @@ pub def place_executable(
             None => return Err(f"the selected unit has no executable named {output.name()}")
         if not member.program:
             return Err(f"the selected unit member {output.name()} is not executable")
-        key = positioned_image_key(member.digest, rows, debug and targets_linux())?
+        key = positioned_image_key(member.digest, rows, debug)?
         destination = execution_file(output, fact.identity, key)?
     view_executable(store, fact, destination, kind, shared, rows, debug)?
     if selected_view:
@@ -842,7 +842,7 @@ pub class ProgramLaunch:
         """Resolve the image selected by the native descriptor while the build's lease still holds."""
         rows = runtime_positions(positions)?
         debug = binary.parent().parent().name() == "debug"
-        key = positioned_image_key(digest, rows, debug and targets_linux())?
+        key = positioned_image_key(digest, rows, debug)?
         program = execution_file(binary, identity, key)?
         return ProgramLaunch.retain_view(store, binary, identity, digest, program)
 
