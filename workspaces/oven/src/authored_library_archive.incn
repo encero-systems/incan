@@ -1,0 +1,114 @@
+"""Publish the archive a debugger opens from the Loaf view's selected authored source map."""
+
+from rust::ar_archive_writer @ "0.5.3" import (
+    ArchiveKind,
+    DEFAULT_OBJECT_READER,
+    NewArchiveMember,
+    write_archive_to_stream,
+)
+from rust::incan_loaf_names import artifact_stem, native_crate_name
+from rust::object::read::archive import ArchiveFile
+from rust::std::fs import OpenOptions
+from rust::std::str import from_utf8
+from rust::std::string import String as RustString
+from rust::std::vec import Vec
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from pub::incan_platform.error_text import io_result
+from pub::internal_models.library_fact_archive import published_runtime_positions
+from loaf.bakery import fact_member
+from loaf.bakery_records import Fact, FactFile
+from loaf.codegen import SOURCE_PREFIX
+from loaf.dwarf_line_program import line_positions
+from loaf.macho_debug_object import authored_debug_object
+from loaf.target_selection import targets_apple
+from loaf.unit_freshness import fingerprint
+from loaf.unit_publication import record_path, record_payload, verified_payload
+
+const DEBUG_ARCHIVE_DOMAIN: str = "incan.authored-debug-archive.darwin/1"
+
+
+pub model AuthoredLibraryArchive:
+    """Canonical native input, authenticated source records, and the independent archive view identity."""
+
+    pub archive: FactFile
+    pub manifest: FactFile
+    pub identity: str
+    pub source_prefix: str
+
+    pub def replaces(self, member: FactFile) -> bool:
+        """The derived archive owns its own publication receipt."""
+        return member.path == self.archive.path or member.path == record_path(Path(self.archive.path)).name()
+
+    pub def current(self, directory: Path) -> bool:
+        """Reuse only a verified authored archive of the current native input and map."""
+        match verified_payload(directory.joinpath(self.archive.path)):
+            Ok(found) => return found.identity == self.identity
+            Err(_) => return false
+
+    pub def publish(self, native: Path, source: Path, destination: Path) -> Result[None, str]:
+        """
+        Write the debugger-facing archive from the selected input and position records.
+
+        1. Authenticate the native bytes and declaration publication under the held Loaf view.
+        2. Rewrite the selected objects without changing the original link input.
+        3. Record the derived artifact's own payload and identity.
+        """
+        # 1. The source manifest and its compiler records have been materialized from this exact fact.
+        raw = io_result(native.read_bytes())?
+        if hexlify(sha256.digest(raw)) != self.archive.digest:
+            return Err("native archive differs from its selected payload digest")
+        manifest_path = source.joinpath(self.manifest.path)
+        rows = published_runtime_positions(manifest_path.0, self.manifest.digest, self.source_prefix)?
+        # 2. The archive index is generated from the same native symbols as the input.
+        archive = ArchiveFile.parse(raw.as_slice()).map_err((error) => error.to_string())?
+        if archive.is_thin():
+            return Err("authored archive requires a bounded non-thin native archive")
+        positions = line_positions(rows)?
+        mut members = Vec.new()
+        mut inputs = archive.members()
+        while let Some(input) = inputs.next():
+            member = input.map_err((error) => error.to_string())?
+            name = from_utf8(member.name()).map_err((error) => str(error))?
+            offset, length = member.file_range()
+            start = int(offset)
+            stop = start + int(length)
+            if start < 0 or stop < start or stop > len(raw):
+                return Err("authored archive member extends outside its native input")
+            mut bytes = raw[start:stop]
+            if let Some(authored) = authored_debug_object(bytes, positions)?:
+                bytes = authored
+            members.push(NewArchiveMember.new(bytes, DEFAULT_OBJECT_READER, RustString.from(name)))
+        # 3. The caller publishes this private directory under the same view hold as the manifest.
+        target = destination.joinpath(self.archive.path)
+        mut options = OpenOptions.new()
+        options.write(true).create_new(true)
+        mut output = options.open(target.0).map_err((error) => error.to_string())?
+        write_archive_to_stream(output, members.as_slice(), ArchiveKind.Darwin, false, None).map_err(
+            (error) => error.to_string(),
+        )?
+        return record_payload(target, self.identity, [self.archive.digest, self.manifest.digest])
+
+
+pub def authored_library_archive(fact: Fact) -> Result[Option[AuthoredLibraryArchive], str]:
+    """Select an authored project archive only from a complete debug Loaf fact."""
+    if fact.kind != "library" or not targets_apple():
+        return Ok(None)
+    name = fact.name.split("\t")
+    if len(name) != 5 or name[2] != "library" or name[3] != "debug":
+        return Ok(None)
+    package = name[0]
+    archive_path = f"lib{native_crate_name(package)}.rlib"
+    stem = artifact_stem(package)
+    members = (
+        fact_member(fact, archive_path), fact_member(fact, f"{stem}.incnlib"), fact_member(fact, f"{stem}.incnrecords"),
+    )
+    match members:
+        (Some(archive), Some(manifest), Some(records)) =>
+            identity = fingerprint([DEBUG_ARCHIVE_DOMAIN, archive.digest, manifest.digest, records.digest])?
+            return Ok(Some(AuthoredLibraryArchive(
+                archive=archive, manifest=manifest, identity=identity,
+                source_prefix=f"{SOURCE_PREFIX}/loaves/{native_crate_name(package)}",
+            )))
+        _ => return Err(f"{package}: debug Loaf is missing its native archive or source publication")

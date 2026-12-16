@@ -11,7 +11,7 @@ from loaf.bakery import payload_current
 from loaf.bakery_records import FactFile
 from loaf.store_path_conversion import payload_path
 from loaf.darwin_executable import append_image_positions
-from loaf.darwin_debug_positions import write_authored_debug_bundle
+from loaf.darwin_debug_positions import retire_link_debug_map, write_authored_debug_bundle
 from loaf.dwarf_line_program import line_positions
 from loaf.elf_debug_positions import write_authored_elf_positions
 from loaf.files import make_directory
@@ -52,12 +52,14 @@ pub def runtime_positions(sources: list[str]) -> Result[str, str]:
     return Ok("".join(maps))
 
 
-pub def positioned_image_key(code: str, rows: str, elf_debug: bool) -> Result[str, str]:
+pub def positioned_image_key(code: str, rows: str, debug: bool) -> Result[str, str]:
     """Identify the executable and the exact positions it carries, independently of native selection."""
     if rows == "":
         return Ok(code)
-    if elf_debug:
+    if debug and targets_linux():
         return fingerprint(["incan.positioned-executable.elf-debug/1", code, rows])
+    if debug and targets_apple():
+        return fingerprint(["incan.positioned-executable.darwin-debug/2", code, rows])
     return fingerprint(["incan.positioned-executable/1", code, rows])
 
 
@@ -72,7 +74,7 @@ pub def view_positioned_image(
     """
     # 1. The view and the baked code have separate receipts.
     elf_debug = debug and targets_linux()
-    key = positioned_image_key(code.digest, rows, elf_debug)?
+    key = positioned_image_key(code.digest, rows, debug)?
     if let Some(debug_ready) = current_positioned_view(destination, key)?:
         return Ok(debug_ready)
     if not payload_current(store, code):
@@ -83,6 +85,14 @@ pub def view_positioned_image(
     staged = scratch.path().joinpath(destination.name())
     clone(payload_path(store, code.digest), staged, true)?
     footer = position_payload(rows)?
+    staged_debug = bundle_path(staged)
+    target_debug = bundle_path(destination)
+    mut members: list[str] = []
+    mut authored = false
+    if debug and targets_apple():
+        authored = write_authored_debug_bundle(store, staged, rows, scratch.path(), staged_debug)?
+        if authored:
+            retire_link_debug_map(staged)?
     if targets_apple():
         append_image_positions(staged, footer)?
     else:
@@ -90,14 +100,10 @@ pub def view_positioned_image(
             _ = write_authored_elf_positions(staged, line_positions(rows)?)?
         file = io_result(staged.open("ab"))?
         _ = io_result(file.write_bytes(footer))?
-    staged_debug = bundle_path(staged)
-    target_debug = bundle_path(destination)
-    mut members: list[str] = []
-    if debug and targets_apple():
-        if write_authored_debug_bundle(store, staged, rows, scratch.path(), staged_debug)?:
-            replace_view_directory(staged_debug, target_debug)?
-            record_payload(debug_data(target_debug, destination.name()), key)?
-            members.append("authored-dsym")
+    if authored:
+        replace_view_directory(staged_debug, target_debug)?
+        record_payload(debug_data(target_debug, destination.name()), key)?
+        members.append("authored-dsym")
     place(staged, destination)?
     record_payload(destination, key, members)?
     return Ok(len(members) > 0)

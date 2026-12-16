@@ -40,6 +40,7 @@ pub model LineTable:
 
     pub data: bytes
     pub addresses: Dict[int, int]
+    pub files: list[str] = []
 
 
 pub def line_positions(rows: str) -> Result[Dict[str, list[LineAnchor]], str]:
@@ -107,6 +108,13 @@ pub class Reader:
                 return Ok(value)
             scale *= 128
         return Err("DWARF line operand exceeds the supported range")
+
+    pub def skip_leb(mut self) -> Result[None, str]:
+        """Skip a DWARF integer without trying to represent its full 64-bit range."""
+        for _group in range(10):
+            if self.byte()? < 128:
+                return Ok(None)
+        return Err("DWARF integer exceeds 64-bit LEB encoding")
 
     pub def cstring(mut self) -> Result[str, str]:
         """Read a NUL-terminated source path."""
@@ -191,7 +199,7 @@ pub def relocate_line_table(
     length: u32 = (output.tell() - 4).wrapping_resize()
     _ = io_result(output.seek(0, 0))?
     _ = io_result(output.write(length, Endian.Little))?
-    return Ok(LineTable(data=output.getvalue(), addresses=addresses))
+    return Ok(LineTable(data=output.getvalue(), addresses=addresses, files=program.header.files))
 
 
 def read_header(mut reader: Reader, end: int, compilation_directory: str) -> Result[Header, str]:
@@ -331,8 +339,7 @@ pub def skip_attribute(mut entry: Reader, form: int, address_size: int) -> Resul
         _ = entry.cstring()?
         return Ok(None)
     if form in [13, 15, 21]:
-        _ = entry.leb(form == 13)?
-        return Ok(None)
+        return entry.skip_leb()
     mut size = 0
     match form:
         1 => size = address_size
@@ -411,21 +418,22 @@ def extended_instruction(
     return Ok(None)
 
 
-def authored_at(point: LineCoordinate, anchors: list[LineAnchor]) -> LineCoordinate:
+pub def authored_at(point: LineCoordinate, anchors: list[LineAnchor]) -> LineCoordinate:
     """Apply the last native anchor at or before this row."""
+    lookup = LineCoordinate(line=point.line, column=max([1, point.column]))
     mut first = 0
     mut last = len(anchors)
     while first < last:
         middle = first + (last - first) // 2
         anchor = anchors[middle].native_start
-        if earlier(point, anchor):
+        if earlier(lookup, anchor):
             last = middle
         else:
             first = middle + 1
     if first == 0:
         return point
     anchor = anchors[first - 1]
-    if earlier(point, anchor.native_end):
+    if earlier(lookup, anchor.native_end):
         column = match point.column:
             0 => 0
             _ => anchor.authored_start.column
@@ -437,7 +445,7 @@ def authored_at(point: LineCoordinate, anchors: list[LineAnchor]) -> LineCoordin
 
 
 def earlier(left: LineCoordinate, right: LineCoordinate) -> bool:
-    """Compare coordinates geometrically, keeping a line-only row at column zero."""
+    """Compare coordinates geometrically."""
     return left.line < right.line or (left.line == right.line and left.column < right.column)
 
 
@@ -448,7 +456,7 @@ def write_byte(output: _BytesIO, value: int) -> Result[None, str]:
     return Ok(None)
 
 
-def write_leb(output: _BytesIO, value: int, signed: bool) -> Result[None, str]:
+pub def write_leb(output: _BytesIO, value: int, signed: bool) -> Result[None, str]:
     """Encode the address and source-register deltas in DWARF's LEB form."""
     mut rest = value.clone()
     while true:

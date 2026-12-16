@@ -308,6 +308,7 @@ def check_position_edits(app: Path, library: Path, store: Path, profile: str, jo
     above = final_documentation.replace("pub def first", "# Above the next declaration.\npub def first")
     inside = above.replace("    if value < 0:", "    # Inside a body.\n    if value < 0:")
     blank = inside.replace("    if value < 0:", "\n    if value < 0:")
+    wide = "".join(list.repeat("# Move the declaration beyond its original DWARF field.\n", 256)) + blank
     for label, edited in [
         ("same-length", native_documentation_provider("The other text with padding.", joined)),
         ("equal-byte-multiline", native_documentation_provider("Short text.\n\n    More text. ", joined)),
@@ -316,6 +317,7 @@ def check_position_edits(app: Path, library: Path, store: Path, profile: str, jo
         ("comment-above", above),
         ("comment-inside", inside),
         ("blank", blank),
+        ("wide-declaration", wide),
         ("remove-comment", blank.replace("# Above the next declaration.\n", "")),
     ]:
         write(library, edited)?
@@ -326,6 +328,12 @@ def check_position_edits(app: Path, library: Path, store: Path, profile: str, jo
         check_docstring_failure(app, store, profile, trace, expected)?
         if OS == "macos" and profile == "debug":
             check_debug_line(app, expected)?
+            if not joined:
+                declaration = len(edited.split("pub def second")[0].split("\n"))
+                bundle = app.joinpath("target/incan/debug/bin/ordinary.dSYM")
+                archive = app.joinpath("target/incan/loaves/doc_provider/debug/libdoc_provider.rlib")
+                check_debug_declaration(bundle, declaration)?
+                check_debug_declaration(archive, declaration)?
         operations = native_library_work(trace)?
         assert len(operations) == 0, f"{profile} {label}: {operations}"
     write(library, native_documentation_provider(multiline, joined, signature_edit=true))?
@@ -411,6 +419,21 @@ def check_debug_line(app: Path, expected: int) -> Result[None, str]:
                 if fields[1] == str(expected) and fields[2] == "9":
                     return Ok(None)
     return Err(f"debug rows did not include authored src/lib.incn:{expected}:9")
+
+
+def check_debug_declaration(debug_artifact: Path, expected: int) -> Result[None, str]:
+    """Resolve the debugger's declaration DIE after a coordinate grows beyond one byte."""
+    output = Command.new("/usr/bin/xcrun").args(["dwarfdump", "--debug-info", debug_artifact.0]).output().map_err(
+        (error) => str(error),
+    )?
+    assert output.status.success(), str(from_utf8(output.stderr).map_err((error) => str(error))?)
+    text = str(from_utf8(output.stdout).map_err((error) => str(error))?)
+    for subprogram in text.split("DW_TAG_subprogram")[1:]:
+        fields = subprogram.split("\n0x")[0]
+        if 'DW_AT_name\t("second")' in fields and 'src/lib.incn")' in fields:
+            assert f"DW_AT_decl_line\t({expected})" in fields, fields
+            return Ok(None)
+    return Err("debug information did not contain the second declaration")
 
 
 def provider_line_tables(text: str) -> set[str]:

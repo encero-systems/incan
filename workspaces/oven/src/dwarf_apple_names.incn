@@ -1,0 +1,73 @@
+"""Rebase the DIE offsets in an Apple DWARF acceleration table."""
+
+from std.io import BytesIO, Endian, _BytesIO
+from pub::incan_platform.error_text import io_result
+from loaf.dwarf_line_program import Reader, skip_attribute
+
+const HASH_MAGIC: int = 1212240712
+const DIE_OFFSET: int = 1
+const DATA4: int = 6
+
+
+pub def authored_apple_names(data: bytes, dies: Dict[int, int]) -> Result[bytes, str]:
+    """
+    Preserve the table's buckets, hashes, names, and atom layout.
+
+    1. Select the distinct chains referenced by the bounded hash directory.
+    2. Rewrite the DIE offset of each tuple without shifting the chain.
+    """
+    # 1. The Apple accelerator version used by LLVM has a fixed-width hash directory.
+    mut reader = Reader(data=data)
+    if reader.word(4)? != HASH_MAGIC or reader.word(2)? != 1 or reader.word(2)? != 0:
+        return Err("unsupported Apple DWARF accelerator table")
+    buckets = reader.word(4)?
+    hashes = reader.word(4)?
+    header = reader.word(4)?
+    stop = reader.offset + header
+    base = reader.word(4)?
+    count = reader.word(4)?
+    if base != 0 or header != 8 + count * 4 or stop > len(data):
+        return Err("invalid Apple DWARF accelerator header")
+    atoms = [(reader.word(2)?, reader.word(2)?) for _ in range(count)]
+    _ = reader.take((buckets + hashes) * 4)?
+    first_chain = reader.offset + hashes * 4
+    mut chains: set[int] = set()
+    for _ in range(hashes):
+        chain = reader.word(4)?
+        if chain < first_chain or chain >= len(data):
+            return Err("Apple DWARF accelerator chain is outside the table")
+        chains.add(chain)
+    # 2. Every DW_ATOM_die_offset still names a DIE in the rewritten debug unit.
+    output = BytesIO(data)
+    for offset in chains:
+        mut chain = Reader(data=data, offset=offset)
+        patch_chain(chain, atoms, dies, output)?
+    return Ok(output.getvalue())
+
+
+def patch_chain(
+    mut reader: Reader, atoms: list[tuple[int, int]], dies: Dict[int, int], output: _BytesIO,
+) -> Result[None, str]:
+    """Visit one hash collision chain through its terminator."""
+    while reader.word(4)? != 0:
+        count = reader.word(4)?
+        if count > len(reader.data) - reader.offset:
+            return Err("Apple DWARF accelerator row count exceeds the table")
+        for _ in range(count):
+            for kind, form in atoms:
+                if kind != DIE_OFFSET:
+                    skip_attribute(reader, form, 0)?
+                    continue
+                if form != DATA4:
+                    return Err("unsupported Apple DWARF accelerator reference width")
+                field = reader.offset.clone()
+                old = reader.word(4)?
+                if old not in dies:
+                    return Err("Apple DWARF accelerator references an absent DIE")
+                position: Option[u32] = dies[old].try_resize()
+                match position:
+                    None => return Err("Apple DWARF accelerator reference exceeds DWARF32")
+                    Some(word) =>
+                        _ = io_result(output.seek(field, 0))?
+                        _ = io_result(output.write(word, Endian.Little))?
+    return Ok(None)

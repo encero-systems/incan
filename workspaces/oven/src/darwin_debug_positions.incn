@@ -77,6 +77,15 @@ pub def write_authored_debug_bundle(
     return Ok(true)
 
 
+pub def retire_link_debug_map(image: Path) -> Result[None, str]:
+    """Keep the authored dSYM as the debugger's source after using the native link inventory."""
+    result = Command.new(XCRUN).args(["strip", "-S", image.0]).output().map_err((error) => str(error))?
+    if not result.status.success():
+        errors = str(from_utf8(result.stderr).map_err((error) => str(error))?)
+        return Err(f"strip native debug map: {errors}")
+    return Ok(None)
+
+
 def remap_inventory(
     store: Path, dump: str, scratch: Path, positions: Dict[str, list[LineAnchor]],
 ) -> Result[tuple[str, bool], str]:
