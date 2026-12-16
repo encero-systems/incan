@@ -91,8 +91,8 @@ pub def run_protocols(
 
 pub def forwarded_lines(result: Result[Outcome, str]) -> Result[list[str], str]:
     """
-    The lines a protocol case's runner reported for its case: its verdict, reasons, notes and timings, without the
-    area and total summaries its parent prints. A runner that did not complete, or exited unlike its verdict, is refused.
+    Forward the verdict, reasons, notes, Plan rows and timings for a protocol case. The parent owns the summaries.
+    A runner that did not complete, or exited unlike its case verdict, is refused.
     """
     outcome = result?
     mut lines: list[str] = []
@@ -120,5 +120,7 @@ def summary_line(line: str) -> bool:
         or line.startswith("area ")
         or line.startswith("total:")
         or line.startswith("oven:")
+        or line.startswith("Plan comparisons:")
+        or line.endswith(" families could not be read")
         or line.startswith("TIME family ")
     )

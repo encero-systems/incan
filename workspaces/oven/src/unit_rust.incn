@@ -45,7 +45,7 @@ from target_link import dual_macro_builds, shipped_host_units, with_shipped_exte
 from sysroot_access import declared_libraries, runtime_sysroot
 from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler
 from standalone_rust import bind_published, standalone_crates
-from unit import UnitDescription, UnitLoaf, describe
+from unit import CheckedProductRefusal, UnitDescription, UnitLoaf, describe
 from observation import trace
 from intake import ManifestReader
 from native_closure_input import NativeClosureInput
@@ -53,6 +53,7 @@ from native_references import closure_reference, native_anchors
 from unit_compiler import PreparedUnitCompletion, compile_prepared_unit_completion
 from provider_body_work import ProviderBodyWork
 from callable_products import retain_callable_products
+from preparation_evidence import PreparationEvidence
 from compiler_rust_records import bind_provider_rust_records, bind_request_rust_records, supports_rust_records
 from provider_call_shapes import (
     LIBRARY_CALL_SHAPES_PROFILE,
@@ -108,6 +109,7 @@ pub def compile_incan_library(
     reader: ManifestReader,
     unattended: bool,
     provider_counts: Option[bool],
+    preparation: Option[PreparationEvidence],
 ) -> Result[PreparedUnitCompletion, str]:
     """
     Prepare one activated Incan provider after the shared graph prepared all its dependencies.
@@ -119,7 +121,7 @@ pub def compile_incan_library(
     """
     # 1. Defaults have already contributed to the local graph's closure.
     selected = FeatureRequest(features=features, default_features=false)
-    mut unit = describe(Path(source), profile, selected, reader, Some(toolchain))?
+    mut unit = describe(Path(source), profile, selected, reader, Some(toolchain), preparation=preparation)?
     unit.unattended = unattended
     unit.kind = "library"
     # 2. A provider sees the same selected artifacts as every other consumer in this graph.
@@ -453,7 +455,7 @@ pub def prepare_linked_inputs(
         if loaf.name in unit.not_prepared_loaves:
             continue
         # Checking-only exports supply a manifest, never a claim to an executable native artifact.
-        if loaf.name in checking_interfaces and not available(loaf_library(loaf)):
+        if loaf.name in checking_interfaces and not available(loaf.native_library()):
             continue
         linked, searched = link_loaf(unit, loaf, toolchain_crates, toolchain.native_closures)?
         unit = linked
@@ -484,7 +486,10 @@ def with_callable_products(unit: UnitDescription, toolchain: Toolchain) -> UnitD
         Ok(retained) => return retained
         Err(reason) =>
             trace(f"{unit.package}: private callable products unavailable: {reason}")
-            return unit
+            # Only a failed selection needs its own description to carry the diagnostic.
+            mut unavailable = unit.clone()
+            unavailable.checked_product_refusal = Some(CheckedProductRefusal.Unavailable(reason))
+            return unavailable
 
 
 def members(values: list[str]) -> set[str]:
@@ -500,19 +505,13 @@ def standard_available(loaf: UnitLoaf) -> bool:
     if not loaf.standard:
         return true
     interface = Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.incnlib")
-    library = loaf_library(loaf)
+    library = loaf.native_library()
     return available(library) and available(interface)
 
 
 def available(path: Path) -> bool:
     """Whether a payload was admitted with the installation page or exists as an editable project artifact."""
     return frozen_observation(path).is_some() or path.is_file()
-
-
-def loaf_library(loaf: UnitLoaf) -> Path:
-    """A Loaf's compiled library, using the shared native-name projection in its artifact directory."""
-    linked = native_crate_name(loaf.name)
-    return Path(loaf.dir).joinpath(f"lib{linked}.rlib")
 
 
 def with_toolchain_crates(described: UnitDescription, toolchain: Toolchain) -> UnitDescription:
@@ -559,11 +558,11 @@ def link_loaf(
     During bootstrap only already compiled standard packages may be linked.
     """
     linked = native_crate_name(loaf.name)
-    library = loaf_library(loaf)
+    library = loaf.native_library()
     if loaf.standard and not available(library):
         return Ok((described, []))
     unit = add_extern(described, NativeCrate(name=linked, path=library.0))?
-    closure = Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.native.json")
+    closure = loaf.native_closure()
     if not available(closure):
         return Ok((unit, [loaf.dir]))
     document = readings.read(closure)?
@@ -605,6 +604,7 @@ def resolve_dependencies(
         default_features=false,
         incan_compiler=Some(compile_incan_library),
         provider_body_work=provider_body_work,
+        preparation=prepared.preparation,
         toolchain_search=toolchain.search,
         toolchain=Some(toolchain),
         manifests=prepared.manifests,
@@ -660,7 +660,7 @@ def with_prepared_loaves(unit: UnitDescription, missing: list[MissingTrust]) -> 
         if not loaf.is_dependency():
             continue
         interface = Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.incnlib")
-        if (not available(loaf_library(loaf)) or not available(interface)) and loaf.name not in not_prepared:
+        if (not available(loaf.native_library()) or not available(interface)) and loaf.name not in not_prepared:
             not_prepared.append(loaf.name)
     ready.not_prepared_loaves = sorted(not_prepared)
     return Ok(ready)

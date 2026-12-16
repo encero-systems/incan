@@ -1,8 +1,8 @@
 """Optional live-editor parity checks within the existing Incan graph relationship case."""
 
-from rust::std::env import var
 from rust::std::process import Command
 from std.fs import Path
+from graph_native_commands import lsp_binary, lsp_build_arguments
 from std.json import JsonValue, parse
 from protocol_peer import Peer, decode, start
 from files import io_result, items, json_result, json_text, optional_text, parse_json, read, required, required_text, write
@@ -177,14 +177,6 @@ pub def check_untrusted_vocabulary(incan: str, project: Path) -> Result[None, st
     if read(path)? != source or prepared_vocabulary(project) or prepared_vocabulary(Path(views[0])):
         return Err("unattended editor preparation changed the authored source or produced a vocabulary registration")
     return observed
-
-
-def lsp_binary() -> Option[str]:
-    """Read the optional LSP path supplied to the graph Contracts runner."""
-    environment_key: str = "INCAN_LSP"
-    return match var(environment_key):
-        Ok(value) => Some(str(value))
-        Err(_) => None
 
 
 def prepared_vocabulary(project: Path) -> bool:
@@ -702,7 +694,9 @@ def check_vocabulary(incan: str, binary: str, project: Path) -> Result[None, str
 def prepare(incan: str, project: Path, profile: str = "debug") -> Result[None, str]:
     """Prepare the consumer's declared Loaves through Oven before a live session reads their compiled interfaces."""
     mut command = Command.new(incan)
-    command.arg("build").arg("src/main.incn").arg("--profile").arg(profile).current_dir(project.0)
+    command.current_dir(project.0)
+    for argument in lsp_build_arguments(profile):
+        command.arg(argument)
     output = command.output().map_err((error) => str(error))?
     if not output.status.success():
         return Err(f"cannot prepare the LSP consumer: {decode(output.stderr)?}")

@@ -1,0 +1,96 @@
+"""Request-local evidence of a required input that refused before the requested native unit."""
+
+from rust::std::cell import RefCell
+from rust::std::ops import Deref, DerefMut
+from rust::std::rc import Rc
+
+
+pub enum PreparationCause(str):
+    """Preparation refusals with enough evidence to exclude a Plan comparison."""
+
+    DependencyLibrary = "dependency library source refusal"
+    VocabularyEntry = "vocabulary registration source refusal"
+    VocabularyWorker = "vocabulary worker source refusal"
+    VocabularySchema = "unsupported vocabulary registration schema"
+    CloveCompiler = "Clove compiler unavailable by policy"
+
+
+pub model CompilerRejection:
+    """The diagnostic from a normal exit of one, with any compiler source certificate."""
+
+    pub diagnostic: str
+    pub certified: bool
+
+
+pub model PreparationRefusal:
+    """The selected prerequisite's refusal and the diagnostic that established it."""
+
+    pub cause: PreparationCause
+    pub message: str
+    pub diagnostic: str = ""
+    pub requires_expectation: bool = false
+
+    pub def explanation(self) -> str:
+        """Render the typed cause with the producer's original diagnostic for the census."""
+        message = f"{self.cause.value()}: {self.message}"
+        if self.diagnostic != "":
+            return f"{message} | {self.diagnostic}"
+        return message
+
+
+model PreparationState:
+    """The selected refusal owned by one comparison request."""
+
+    refusal: Option[PreparationRefusal] = None
+
+
+pub model PreparationEvidence:
+    """Pass a stop from the ordinary prerequisite producer to the requesting Plan comparison."""
+
+    state: Rc[RefCell[PreparationState]] = Rc.new(RefCell.new(PreparationState()))
+
+    pub def record(self, refusal: PreparationRefusal) -> None:
+        """Record the refusal at the boundary that returned it."""
+        mut held = self.state.as_ref().borrow_mut()
+        replace_refusal(held.deref_mut(), refusal)
+
+    pub def for_error(self, message: str) -> Option[PreparationRefusal]:
+        """Admit evidence only for the error that actually stopped this preparation."""
+        held = self.state.as_ref().borrow()
+        state = held.deref()
+        match state.refusal:
+            Some(found) =>
+                if found.message == message:
+                    return Some(found.clone())
+            None => pass
+        return None
+
+
+def replace_refusal(mut selected: BorrowedMut[PreparationState], refusal: PreparationRefusal) -> None:
+    """Set the selected refusal through the shared request's exclusive hold."""
+    selected.refusal = Some(refusal)
+
+
+pub def record_preparation_refusal(
+    evidence: Option[PreparationEvidence], cause: PreparationCause, message: str, diagnostic: str = "",
+) -> str:
+    """Keep the caller's existing diagnostic and give the comparison its typed cause."""
+    if let Some(report) = evidence:
+        report.record(PreparationRefusal(cause=cause, message=message, diagnostic=diagnostic))
+    return message
+
+
+pub def record_compiler_refusal(
+    evidence: Option[PreparationEvidence], cause: PreparationCause, message: str, rejection: Option[CompilerRejection],
+) -> str:
+    """A library publication without a certificate needs independent proof from the contract's expected diagnostic."""
+    if let Some(found) = rejection:
+        if not found.certified:
+            match cause:
+                PreparationCause.DependencyLibrary => pass
+                _ => return message
+        if let Some(report) = evidence:
+            report.record(PreparationRefusal(
+                cause=cause, message=message, diagnostic=found.diagnostic, requires_expectation=not found.certified,
+            ))
+    return message
