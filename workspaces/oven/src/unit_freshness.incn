@@ -2,6 +2,7 @@
 
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from rust::std::cell import RefCell
+from rust::std::mem import take
 from rust::std::ops import Deref, DerefMut
 from rust::std::rc import Rc
 from std.encoding.hex import hexlify
@@ -18,7 +19,7 @@ from home import unit_ledger
 from loaf_local_graph import unique
 from loaf_sources import unit_source_files
 from manifest_vocabulary import manifest_vocabulary
-from observation import Ledger, load_ledger, observe, trace
+from observation import Ledger, ReachRead, load_ledger, observe, trace
 from pub::incan_platform.trace import Operation
 pub from pub::incan_platform.native_source_evidence import fingerprint
 from jec import begin, record as record_work
@@ -279,11 +280,23 @@ def collected_project_modules(unit: UnitDescription, graph: Option[SourceGraph])
 
 pub def collect_program_reach(unit: UnitDescription, toolchain: Toolchain) -> Result[Option[SourceGraph], str]:
     """Collect the ordinary unit-key graph before a standalone program has a recorded capture."""
+    graph, _ = collected_program_reach(unit, toolchain, false)?
+    return Ok(graph)
+
+
+pub def collected_program_reach(
+    unit: UnitDescription, toolchain: Toolchain, retain_reads: bool,
+) -> Result[tuple[Option[SourceGraph], Dict[str, ReachRead]], str]:
+    """
+    Collect the unit-key graph through the unit's raw ledger. With `retain_reads`, also return the Incan sources the
+    ledger read, so the request capture that follows admits them instead of reading each file again (#4577).
+    """
     mut project = source_ledger(unit, raw_only=true)
+    project.retain_reads = retain_reads
     compiler = selected_unit_compiler(unit, toolchain, compiler_fingerprint(toolchain)?)?
     graph = source_graph(unit, toolchain, f"{compiler} {description_digest(unit)?}", project)?
     project.save()?
-    return Ok(graph)
+    return Ok((graph, take(project.reads)))
 
 
 pub def graph_imports(unit: UnitDescription, toolchain: Toolchain) -> Result[Option[list[JsonValue]], str]:

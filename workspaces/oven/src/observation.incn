@@ -392,6 +392,19 @@ pub model FileDigest:
     pub settled: bool = false
 
 
+pub model ReachRead:
+    """
+    An Incan source a ledger read while collecting a program's reach: its bytes, their digest, and the metadata observed
+    before the read. A capture of the same request admits these bytes instead of reading the file again only while the
+    file still shows that metadata and the ledger's clock proved it, so no write can have changed the bytes since.
+    """
+
+    pub metadata: FileMetadata
+    pub digest: str
+    pub proved: bool
+    pub content: Rc[bytes]
+
+
 pub model SourceReading:
     """An editable source read once for this request, with both identities its consumers need."""
 
@@ -524,6 +537,9 @@ pub model Ledger:
     pub retain_file_digests: bool = false
     pub file_digests: Dict[str, FileDigest] = {}
     pub captured_file_digests: Option[Arc[Dict[str, FileDigest]]] = None
+    # A reach collection keeps the Incan sources it read, so the capture that follows admits them unread (#4577).
+    pub retain_reads: bool = false
+    pub reads: Dict[str, ReachRead] = {}
     # Files hashed and directories listed since the ledger was loaded: the work reconciliation could not avoid.
     pub hashed: int = 0
     pub listed: int = 0
@@ -579,7 +595,8 @@ pub model Ledger:
         """
         1. Reuse an observation proved in an earlier pass for the same metadata.
         2. Reuse this pass's read of the same metadata, made by this ledger or by another ledger of the pass.
-        3. Read and hash when neither can answer, once for the pass. Retain the stamp only if the clock proves it.
+        3. Read and hash when neither can answer, once for the pass. Retain the stamp only if the clock proves it. A
+           reach collection keeps an Incan source's bytes for the capture that follows it.
         """
         observed = Observation.editable(path, metadata)
         # 1. A proved observation of this generation answers without its bytes.
@@ -613,6 +630,8 @@ pub model Ledger:
         mut pending: Option[Rc[bytes]] = None
         if code == "" and not self.raw_only:
             pending = Some(Rc.new(raw))
+        elif self.retain_reads and path.0.endswith(".incn"):
+            self.reads[path.0] = ReachRead(metadata=metadata, digest=entry.digest, proved=stamp != "", content=Rc.new(raw))
         self.pass_reads.remember_file(path.0, PassFile(stamp=observed.stamp, entry=entry, pending_source=pending))
         self.hashed += 1
         self.remember_file(path.0, entry)
