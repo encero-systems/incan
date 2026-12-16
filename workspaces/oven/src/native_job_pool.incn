@@ -28,12 +28,26 @@ const LOCK: str = "admission.lock"
 const MAX_PIPE_TOKENS: int = 512
 const TOKEN_WAIT_MS: u64 = 20
 
-static BUILD: str = ""
+model BuildSelection:
+    """Keep the one build selected by this scheduled worker."""
+
+    identity: str = ""
+
+    def select(mut self, identity: str) -> None:
+        """Bind the build that owns all activations in this worker."""
+        self.identity = identity
+
+    def selected(self) -> str:
+        """Return the identity for a scheduled worker, or empty for a foreground request."""
+        return self.identity.clone()
+
+
+static BUILD: BuildSelection = BuildSelection()
 
 
 pub def select_job_build(build: str) -> None:
     """Bind the scheduled workers of one build to the same withheld share."""
-    BUILD = build
+    BUILD.select(build)
 
 
 pub def compiler_job_pool() -> Result[NativeJobPool, str]:
@@ -56,7 +70,7 @@ pub def selected_compile_jobs(limit: int) -> int:
 pub def charge_compiler() -> Result[NativeJobPermit, str]:
     """Take a unit's implicit token and, for the first active unit, its build's withheld share."""
     pool = compiler_job_pool()?
-    mut build = BUILD.clone()
+    mut build = BUILD.selected()
     if build == "":
         build = str(id())
     return pool.take(build, selected_compile_jobs(pool.jobs))
