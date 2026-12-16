@@ -1166,9 +1166,6 @@ pub def reference_worker_arguments(
 ) -> list[str]:
     """Describe the internal Incan worker that owns the complete seed census and its private timings."""
     return [
-        "run",
-        source.joinpath("scripts/release.incn").0,
-        "--",
         "--reference-census",
         source.0,
         output.0,

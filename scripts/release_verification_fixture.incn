@@ -5,7 +5,7 @@ from std.fs import Path
 from pub::incan_platform.toolchain_location import GENERATION_PREFIX, OVEN_MEMBER, TOOLCHAINS, selector_target
 from check_support import git, io_result, make_directory
 from reference_cache import CensusInputs
-from release import PreparedInstallation, installed_verification
+from release_program import PreparedInstallation, installed_verification
 from release_helpers import manifest_string
 from release_run import ReleaseRun, release_paths
 from release_support import ReleaseTrace, digest, parse_release_options

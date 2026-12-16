@@ -1,0 +1,8 @@
+"""Start release production on the installed seed."""
+
+from seed_scripts import run_seed_script
+
+
+def main() -> None:
+    """Run release production with the installed seed's Platform and standard Loaves."""
+    run_seed_script("scripts/release.incn")
