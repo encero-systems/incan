@@ -12,6 +12,7 @@ mod schema;
 use schema::descriptions;
 
 const GENERATOR_OPERATION_FRAME_VERSION: &[u8] = b"NSNT\x4c";
+const DECORATED_ITEM_FRAME_VERSION: &[u8] = b"NSNT\x4d";
 const LIST_GENERATOR_FRAME_VERSION: &[u8] = b"NSNT\x4b";
 const FROZEN_OBSERVATION_FRAME_VERSION: &[u8] = b"NSNT\x4a";
 const STATIC_SNAPSHOT_CONVERSION_FRAME_VERSION: &[u8] = b"NSNT\x49";
@@ -239,6 +240,8 @@ pub enum NominalFrameVersion {
     ListGeneratorCalls,
     /// Retains generator construction, adapter, and consumer inputs before executable demand.
     GeneratorOperations,
+    /// Checked named callable reads distinguish the decorated binding from its original value.
+    DecoratedItems,
 }
 
 impl NominalFrameVersion {
@@ -493,6 +496,11 @@ impl NominalFrameVersion {
     /// Whether generator operations can carry their checked operands and lexical identity.
     pub fn has_generator_operations(self) -> bool {
         self >= Self::GeneratorOperations
+    }
+
+    /// Whether a checked named item records the original callable role.
+    pub fn has_decorated_items(self) -> bool {
+        self >= Self::DecoratedItems
     }
 
     /// Whether a standard string conversion call can retain its checked receiver type.
@@ -798,6 +806,9 @@ impl NominalFrameVersion {
                     "namespace nominal frames with generator operations"
                 )
             }
+            Self::DecoratedItems => {
+                prepared_schema!(DecoratedItems, "namespace nominal frames with original decorator items")
+            }
             Self::TypedHashEntries => {
                 prepared_schema!(TypedHashEntries, "namespace nominal frames with typed hash entries")
             }
@@ -996,6 +1007,7 @@ impl NominalFrameVersion {
             Self::FrozenObservations => FROZEN_OBSERVATION_FRAME_VERSION,
             Self::ListGeneratorCalls => LIST_GENERATOR_FRAME_VERSION,
             Self::GeneratorOperations => GENERATOR_OPERATION_FRAME_VERSION,
+            Self::DecoratedItems => DECORATED_ITEM_FRAME_VERSION,
         }
     }
 }
@@ -1016,7 +1028,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(GENERATOR_OPERATION_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(DECORATED_ITEM_FRAME_VERSION) {
+        (NominalFrameVersion::DecoratedItems, row)
+    } else if let Some(row) = encoded.strip_prefix(GENERATOR_OPERATION_FRAME_VERSION) {
         (NominalFrameVersion::GeneratorOperations, row)
     } else if let Some(row) = encoded.strip_prefix(LIST_GENERATOR_FRAME_VERSION) {
         (NominalFrameVersion::ListGeneratorCalls, row)

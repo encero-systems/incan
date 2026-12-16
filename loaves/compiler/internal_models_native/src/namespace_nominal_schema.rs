@@ -10,6 +10,13 @@ use super::{NominalFrameVersion, ROOT};
 /// Keep the same checked type dictionary while admitting versioned frame-demand tuples.
 pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     let mut descriptions = executable_type_descriptions(false);
+    if selected.has_decorated_items() {
+        descriptions.push(model_description(
+            b"ncalli\0",
+            "incan.compiler.namespace-callable-item-role/1",
+            &[ModelField::new(b"origin", "original", "boolean")],
+        ));
+    }
     let runtime = if selected.has_typed_runtime() {
         "list<tuple<string,u64,option<u64>>>"
     } else {
@@ -308,7 +315,8 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::StaticSnapshotsAndConversions
         | NominalFrameVersion::FrozenObservations
         | NominalFrameVersion::ListGeneratorCalls
-        | NominalFrameVersion::GeneratorOperations => (
+        | NominalFrameVersion::GeneratorOperations
+        | NominalFrameVersion::DecoratedItems => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
@@ -350,6 +358,7 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 NominalFrameVersion::FrozenObservations => "incan.compiler.namespace-nominal-frames/74",
                 NominalFrameVersion::ListGeneratorCalls => "incan.compiler.namespace-nominal-frames/75",
                 NominalFrameVersion::GeneratorOperations => "incan.compiler.namespace-nominal-frames/76",
+                NominalFrameVersion::DecoratedItems => "incan.compiler.namespace-nominal-frames/77",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",
@@ -411,7 +420,9 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 } else {
                     String::new()
                 },
-                if selected.has_callable_items() {
+                if selected.has_decorated_items() {
+                    ",list<tuple<string,list<enum@b0e0f36c4c22>,u64,u64,u64,list<tuple<u64,u64,option<u64>>>,record@6e63616c6c69>>"
+                } else if selected.has_callable_items() {
                     ",list<tuple<string,list<enum@b0e0f36c4c22>,u64,u64,u64,list<tuple<u64,u64,option<u64>>>>>"
                 } else {
                     ""
