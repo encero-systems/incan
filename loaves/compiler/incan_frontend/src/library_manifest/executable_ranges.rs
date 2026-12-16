@@ -4,25 +4,17 @@ use std::collections::BTreeSet;
 use super::LibraryManifest;
 use super::compiler_records::{CompilerRecord, RecordFamily};
 use super::executable_surface::own_public_identities;
+use incan_semantics_core::encode_checked_declaration_identity;
 use incan_semantics_core::executable_representation::{DeclarationCoverage, SurfaceReader, representation_version};
-use incan_semantics_core::{CanonicalSymbolId, encode_checked_declaration_identity};
 use internal_models_native::library_executable_facts;
-use serde::{Deserialize, Serialize};
+use internal_models_native::library_runtime_facts;
 use sha2::{Digest, Sha256};
 
 pub(crate) use internal_models_native::library_fact_families::{
     EXECUTABLE_RANGE as RANGE, EXECUTABLE_RANGE_SET as HEAD,
 };
 pub(crate) use library_executable_facts::RangeHead;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct RangeRecord {
-    pub surface_digest: String,
-    pub identity: CanonicalSymbolId,
-    pub public: bool,
-    pub coverage: DeclarationCoverage,
-    pub fragment_digest: Option<String>,
-}
+pub(crate) use library_runtime_facts::RangeRecord;
 
 /// These families always use ordinal zero: the stable, unique selector is the qualified identity itself.
 pub(crate) fn record_key(family: &str, member: &str) -> String {
@@ -103,7 +95,7 @@ pub(crate) fn prepare_ranges(
                 family: RecordFamily::ExecutableRange,
                 index: 0,
                 name: encode_checked_declaration_identity(identity),
-                value: crate::library_manifest::fact_value::encode(&record)?,
+                value: library_runtime_facts::encode_executable_range(&record)?,
             });
         }
     }

@@ -106,6 +106,9 @@ pub fn read_value(bytes: &[u8]) -> Result<Metadata, String> {
         if let Some(value) = crate::library_executable_facts::decode(bytes)? {
             return Ok(value);
         }
+        if let Some(value) = crate::library_runtime_facts::decode(bytes)? {
+            return Ok(value);
+        }
         return crate::library_name_facts::decode(bytes);
     }
     decode_executable_publication(&SELECTOR.to_vec(), &MODEL.to_owned(), &bytes.to_vec())
