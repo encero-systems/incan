@@ -35,6 +35,8 @@ pub(crate) enum LiftedDeclaration {
     DictionaryKey(crate::dictionary_key_text::DictionaryKeyFormatter),
     /// A comparison between a baked key and the borrowed source key used to probe it.
     FrozenKey(crate::frozen_key_probes::FrozenKeyPredicate),
+    /// The lifted mapper of a checked generator of owned models.
+    ModelMapStep(crate::generator_adapters::ModelMapStep),
 }
 
 impl LiftedDeclaration {
@@ -107,6 +109,7 @@ impl LiftedDeclaration {
             Self::StaticCollectionRead(value) => value.signature(),
             Self::DictionaryKey(value) => value.signature(),
             Self::FrozenKey(value) => value.signature(),
+            Self::ModelMapStep(value) => value.signature(),
         }
     }
 }

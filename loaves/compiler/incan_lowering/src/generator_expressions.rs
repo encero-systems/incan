@@ -7,9 +7,9 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{GeneratorBody, Operand as SourceOperand, Rvalue, StatementKind};
 
 use crate::closures::closure_capture_type;
-use crate::frame::{Builder, read_place, temporary, terminate_call, value_type};
-use crate::generators::{generator_element, generator_runtime_call, generator_shape};
-use crate::lists::{is_builtin_iteration, is_owned_list, list_element, list_shape};
+use crate::frame::{Builder, read_place, temporary, value_type};
+use crate::generators::{generator_element, generator_shape};
+use crate::lists::{is_builtin_iteration, is_owned_list, list_element};
 use crate::plan_indices::table_position;
 
 /// Return the Body IR local the deferred body polls each first-source item into.
@@ -88,49 +88,13 @@ fn polled_item(kind: &StatementKind, iterator: i64) -> Result<i64, String> {
 /// Lists and sets yield their owned snapshots, and builtin `zip` over lists yields its snapshot's pairs.
 pub fn source_generator(builder: &mut Builder, value: Operand, span: &SourceSpan) -> Result<Operand, String> {
     let ty = value_type(builder, &value)?;
-    match &ty {
-        PlanType::Set(leaf) => {
-            let result = PlanType::Generator(leaf.clone(), 0);
-            let element = generator_element(leaf, 0);
-            return owned_source(builder, "set_generator", element, ty.clone(), result, value, span);
-        }
-        PlanType::ZipIterator(left, right) => {
-            let result = PlanType::Generator(ListLeaf::Tuple(vec![left.clone(), right.clone()]), 0);
-            let output = temporary(builder, result.clone(), span);
-            let path = "incan_native_runtime::zip_lists_generator";
-            let types = vec![tuple_element_type(left), tuple_element_type(right)];
-            builder.externals.push(ExternalFunction {
-                path: path.into(),
-                type_arguments: types.clone(),
-                parameters: vec![ty.clone()],
-                return_type: result,
-                span: span.clone(),
-            });
-            terminate_call(
-                builder,
-                CalleeKind::Instantiated(path.into(), types),
-                vec![value],
-                output.clone(),
-                span,
-            );
-            builder.owned.push(output.local);
-            return Ok(read_place(output, true, span));
-        }
-        _ => {}
-    }
-    if let Some((leaf, depth)) = generator_shape(&ty) {
-        if ty != PlanType::Generator(leaf, depth) {
-            return Err("unsupported Body IR borrowed generator expression source".into());
-        }
-        return Ok(value);
-    }
-    let Some((leaf, depth)) = list_shape(&ty) else {
-        return Err("unsupported Body IR generator expression source".into());
+    let declaration = match ty {
+        PlanType::Generator(..) => return Ok(value),
+        PlanType::Set(..) => set_source_declaration(ty, span)?,
+        PlanType::ZipIterator(..) => zip_source_declaration(ty, span)?,
+        PlanType::List(..) => list_source_declaration(ty, span)?,
+        _ => return Err("unsupported Body IR generator expression source".into()),
     };
-    if ty != PlanType::List(leaf.clone(), depth) {
-        return Err("unsupported Body IR borrowed generator expression source".into());
-    }
-    let declaration = list_source_declaration(ty, span)?;
     let output = temporary(builder, declaration.return_type.clone(), span);
     crate::calls::emit_instantiated_external(builder, declaration, vec![value], output.clone())?;
     builder.owned.push(output.local);
@@ -151,29 +115,32 @@ pub(crate) fn list_source_declaration(ty: PlanType, span: &SourceSpan) -> Result
     })
 }
 
-/// Wrap one owned collection snapshot in its runtime generator, owned by the frame until the chain consumes it.
-fn owned_source(
-    builder: &mut Builder,
-    name: &str,
-    element: PlanType,
-    ty: PlanType,
-    result: PlanType,
-    value: Operand,
-    span: &SourceSpan,
-) -> Result<Operand, String> {
-    let output = temporary(builder, result.clone(), span);
-    generator_runtime_call(
-        builder,
-        name,
-        element,
-        vec![ty],
-        result,
-        vec![value],
-        output.clone(),
-        span,
-    );
-    builder.owned.push(output.local);
-    Ok(read_place(output, true, span))
+/// Declare the lazy cursor over an owned set.
+pub(crate) fn set_source_declaration(ty: PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let PlanType::Set(leaf) = &ty else {
+        return Err("checked generator source is not an owned set".into());
+    };
+    Ok(ExternalFunction {
+        path: "incan_native_runtime::set_generator".into(),
+        type_arguments: vec![generator_element(leaf, 0)],
+        return_type: PlanType::Generator(leaf.clone(), 0),
+        parameters: vec![ty],
+        span: span.clone(),
+    })
+}
+
+/// Declare the lazy cursor that transfers an already evaluated zip of two lists.
+pub(crate) fn zip_source_declaration(ty: PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let PlanType::ZipIterator(left, right) = &ty else {
+        return Err("checked generator source is not an owned list zip".into());
+    };
+    Ok(ExternalFunction {
+        path: "incan_native_runtime::zip_lists_generator".into(),
+        type_arguments: vec![tuple_element_type(left), tuple_element_type(right)],
+        return_type: PlanType::Generator(ListLeaf::Tuple(vec![left.clone(), right.clone()]), 0),
+        parameters: vec![ty],
+        span: span.clone(),
+    })
 }
 
 /// A compiled step value and the checked ABI that selects its exact native chain.

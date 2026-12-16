@@ -16,7 +16,6 @@ use crate::checked_values::indexed_location;
 use crate::closure_evaluator::LiftedDeclaration;
 use crate::closures::function_pointer_storage;
 use crate::foreign_calls::checked_foreign_declaration;
-use crate::frame_collection_uses::declare_collection_call;
 use crate::frame_runtime::{FrameRuntimeCall, ScalarFormatter};
 use crate::frame_storage_inputs::FrameStorageProjection;
 use crate::helper_sites::HelperSite;
@@ -34,6 +33,8 @@ use crate::type_parameters::substitute;
 
 #[path = "frame_native_callable_arguments.rs"]
 mod callable_arguments;
+#[path = "frame_native_collection_uses.rs"]
+mod collections;
 #[path = "frame_native_defaults.rs"]
 mod defaults;
 #[path = "frame_native_method_uses.rs"]
@@ -166,6 +167,7 @@ impl FrameSelection<'_> {
                 intrinsics,
                 (&helper_owner, &declaration.line_starts),
                 &mut externals,
+                &mut final_carriers,
             )?;
             declaration.helpers.extend(item_helpers);
             let mut arguments = callable_arguments.iter().peekable();
@@ -382,6 +384,7 @@ impl FrameSelection<'_> {
                         ),
                         DeclaredFrameInput::Collection(call) => self.declare_collection_input(
                             &call,
+                            &storage.pairs,
                             intrinsics,
                             native_owner,
                             &location(start),
@@ -627,7 +630,14 @@ impl FrameSelection<'_> {
                 }
                 ExternalUseOrder::Collection => {
                     let call = list.next().ok_or(mismatch)?;
-                    self.declare_collection_input(call, intrinsics, native_owner, &location(call.start), dependencies)?;
+                    self.declare_collection_input(
+                        call,
+                        &facts.storage.pairs,
+                        intrinsics,
+                        native_owner,
+                        &location(call.start),
+                        dependencies,
+                    )?;
                 }
                 ExternalUseOrder::OwnedClone => {
                     let clone = clones.next().ok_or(mismatch)?;
@@ -681,40 +691,6 @@ impl FrameSelection<'_> {
         externals: &mut Vec<ExternalFunction>,
     ) -> Result<(), String> {
         self.declare_runtime_use(&call.path, call.local, intrinsics, span, externals)
-    }
-
-    /// Declare each selected collection operation and any lifted helper the checked source requires.
-    fn declare_collection_input(
-        &self,
-        call: &internal_models_native::namespace_nominal_records::CollectionCallFacts,
-        intrinsics: &[EnumDeclaration],
-        native_owner: &str,
-        span: &SourceSpan,
-        dependencies: &mut FrameDependencies<'_>,
-    ) -> Result<(), String> {
-        if let internal_models_native::namespace_nominal_records::CollectionCallKind::FrozenGenerator(facts) =
-            &call.kind
-        {
-            return crate::frame_frozen_generators::declare(
-                self,
-                call.local,
-                facts,
-                intrinsics,
-                native_owner,
-                span,
-                &mut dependencies.externals,
-                &mut dependencies.guarded_helpers,
-            );
-        }
-        declare_collection_call(
-            self,
-            call,
-            intrinsics,
-            span,
-            &mut dependencies.externals,
-            &mut dependencies.calls,
-            &mut dependencies.stored_items,
-        )
     }
 
     /// Use a fixed runtime signature or close the concrete carrier selected by the checked local.

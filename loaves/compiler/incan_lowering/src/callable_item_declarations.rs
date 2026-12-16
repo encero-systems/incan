@@ -80,6 +80,7 @@ pub(crate) struct StoredItemUses {
     constructors: BTreeSet<String>,
     bound_arguments: BTreeMap<(usize, usize), PlanType>,
     named_materializations: BTreeSet<(usize, i64, i64)>,
+    observed_items: BTreeSet<usize>,
 }
 
 /// One storage boundary for which the checked input is a whole callable local.
@@ -90,6 +91,16 @@ struct StoredItemField {
 }
 
 impl StoredItemUses {
+    /// Keep a generator callback's named storage when a typed adapter receives the item.
+    pub(crate) fn retain_observed_item(&mut self, input: &NativeOperandFacts) {
+        if input.access == CheckedOperandAccess::Direct
+            && input.fields.is_empty()
+            && let CheckedTextInput::Local { slot, .. } = input.value
+        {
+            self.observed_items.insert(slot);
+        }
+    }
+
     /// Keep a checked field's exact erased signature without allocating a declaration for other input kinds.
     pub(crate) fn retain(&mut self, input: &NativeOperandFacts, expected: &PlanType, span: &SourceSpan) {
         self.retain_view(input, owned_signature(expected), span);
@@ -168,11 +179,14 @@ impl StoredItemUses {
         intrinsics: &[EnumDeclaration],
         (owner, line_starts): (&str, &[i64]),
         externals: &mut Vec<ExternalFunction>,
+        carriers: &mut BTreeMap<usize, PlanType>,
     ) -> Result<Vec<LiftedDeclaration>, String> {
         let mut repeated_slots = BTreeSet::new();
         let mut slots = BTreeSet::new();
         for item in items {
-            if self.fields.contains_key(&item.destination) && !slots.insert(item.destination) {
+            if (self.fields.contains_key(&item.destination) || self.observed_items.contains(&item.destination))
+                && !slots.insert(item.destination)
+            {
                 repeated_slots.insert(item.destination);
             }
         }
@@ -189,13 +203,22 @@ impl StoredItemUses {
             } else {
                 Vec::new()
             };
-            if local_view.is_some() || !fields.is_empty() {
+            let observed = self.observed_items.contains(&item.destination)
+                && !repeated_slots.contains(&item.destination)
+                && matches!(target, PlanType::FunctionPointer(_));
+            if observed || local_view.is_some() || !fields.is_empty() {
                 let selected = match &adapter {
                     Some(adapter) => Some((adapter.name.clone(), adapter.provides_defaults)),
                     None => native_item(frame, item)?,
                 };
                 if let Some((name, has_defaults)) = selected {
                     let actual = callable_signature(target)?;
+                    if observed {
+                        carriers.insert(
+                            item.destination + 1,
+                            PlanType::FunctionItem(name.clone(), actual.clone()),
+                        );
+                    }
                     for (signature, exclusive, site, is_use) in fields
                         .iter()
                         .map(|field| (field.signature.as_slice(), field.exclusive, &field.span, true))

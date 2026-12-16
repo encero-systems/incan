@@ -15,6 +15,15 @@ pub fn pair_generator_type(ty: PlanType) -> PlanType {
     }
 }
 
+/// Close the storage of a checked pair-producing slot using the frame's recorded classification.
+pub(crate) fn selected_pair_storage(ty: PlanType, native_slot: i64, pairs: &[i64]) -> PlanType {
+    if pairs.contains(&native_slot) {
+        pair_generator_type(ty)
+    } else {
+        ty
+    }
+}
+
 /// Record a pair-producing call's destination or its checked alias in the same frame.
 ///
 /// The checker types a pair adapter and `zip` over lists as `Iterator[tuple[A, B]]`. The latter keeps its

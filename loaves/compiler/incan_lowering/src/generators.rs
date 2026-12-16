@@ -431,28 +431,6 @@ pub fn generator_reference(builder: &mut Builder, receiver: Place, span: &Source
     Ok(read_place(reference, true, span))
 }
 
-/// Retain one exact Incan-runtime signature, generic over the generator element, alongside its call.
-#[allow(clippy::too_many_arguments)] // The Incan helper's eight parts of one runtime call.
-pub fn generator_runtime_call(
-    builder: &mut Builder,
-    name: &str,
-    element: PlanType,
-    parameters: Vec<PlanType>,
-    result: PlanType,
-    operands: Vec<Operand>,
-    output: Place,
-    span: &SourceSpan,
-) {
-    let declaration = ExternalFunction {
-        path: format!("incan_native_runtime::{name}"),
-        type_arguments: vec![element],
-        parameters,
-        return_type: result,
-        span: span.clone(),
-    };
-    emit_generator_declaration(builder, declaration, operands, output);
-}
-
 /// Emit one generator operation into its selected result storage, leaving ownership to the cursor.
 pub(crate) fn emit_generator_declaration(
     builder: &mut Builder,

@@ -7,10 +7,13 @@ use incan_mir_plan_native::{
     place as plan_place,
 };
 
+use crate::calls::emit_instantiated_external;
+use crate::closure_constructor::ClosureConstructor;
+use crate::closure_evaluator::LiftedDeclaration;
 use crate::closure_lifting::{step_callable, synthesize};
-use crate::frame::{Builder, external_call, read_place, temporary, terminate_call, value_type};
-use crate::generator_expressions::construct_chain;
-use crate::generators::{generator_element, generator_runtime_call, generator_shape};
+use crate::frame::{Builder, read_place, temporary, value_type};
+use crate::generator_expressions::{chain_declaration, construct_chain, step_result_declaration};
+use crate::generators::{generator_element, generator_shape};
 use crate::plan_indices::table_position;
 
 /// Report whether a checker-selected iterator operation chains a lazy adapter.
@@ -31,7 +34,23 @@ pub fn is_generator_adapter(method: IteratorMethodId) -> bool {
     )
 }
 
-/// Chain one lazy adapter onto the owned source; nothing is drawn until a consumer polls the result.
+/// The native operation of a checked adapter, including a lifted model mapper when it owns one.
+pub(crate) enum AdapterAbi {
+    /// A single runtime call with its exact checked carriers.
+    Runtime(ExternalFunction),
+    /// A checked model mapper that owns a lifted callback.
+    ModelMap(ModelMapAbi),
+}
+
+/// A model mapper retains its owned source, input item, and distinct checked output carrier.
+pub(crate) struct ModelMapAbi {
+    source: PlanType,
+    item: PlanType,
+    mapped: PlanType,
+    result: PlanType,
+}
+
+/// Chain a selected lazy adapter without polling its input.
 pub fn generator_adapter(
     builder: &mut Builder,
     method: IteratorMethodId,
@@ -41,341 +60,363 @@ pub fn generator_adapter(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let source_type = value_type(builder, &source)?;
-    source_element(&source_type)?;
-    if method == IteratorMethodId::Enumerate {
-        if !arguments.is_empty() {
-            return Err("invalid Body IR generator enumerate arguments".into());
-        }
-        return enumerate_adapter(builder, source, source_type, output, span);
-    }
-    let Ok([argument]) = <[Operand; 1]>::try_from(arguments) else {
-        return Err("invalid Body IR generator adapter arguments".into());
-    };
-    match method {
-        IteratorMethodId::Take | IteratorMethodId::Skip | IteratorMethodId::Batch => {
-            count_adapter(builder, method, source, source_type, argument, output, span)
-        }
-        IteratorMethodId::Chain => chain_adapter(builder, source, source_type, argument, output, span),
-        IteratorMethodId::Zip => zip_generators(builder, source, argument, output, span),
-        IteratorMethodId::Map => map_adapter(builder, source, source_type, argument, output, span),
-        IteratorMethodId::FlatMap => flat_map_adapter(builder, source, source_type, argument, output, span),
-        _ => predicate_adapter(builder, method, source, source_type, argument, output, span),
-    }
-}
-
-/// Keep a prefix, drop a prefix, or group items in lists of `count`, as legacy's runtime adapters do.
-fn count_adapter(
-    builder: &mut Builder,
-    method: IteratorMethodId,
-    source: Operand,
-    source_type: PlanType,
-    count: Operand,
-    output: Place,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    if value_type(builder, &count)? != PlanType::Int {
-        return Err("unsupported Body IR generator count-adapter type".into());
-    }
-    let element = source_element(&source_type)?;
-    let mut result = source_type.clone();
-    if method == IteratorMethodId::Batch {
-        let (leaf, depth) = require_generator(&source_type)?;
-        result = PlanType::Generator(leaf, depth + 1);
-    }
-    if builder.locals[table_position(output.local)].ty != result {
-        return Err("unsupported Body IR generator count-adapter types".into());
-    }
-    let name = match method {
-        IteratorMethodId::Skip => "skip_generator",
-        IteratorMethodId::Batch => "batch_generator",
-        _ => "take_generator",
-    };
-    let parameters = vec![source_type, PlanType::Int];
-    generator_runtime_call(
-        builder,
-        name,
-        element,
-        parameters,
-        result,
-        vec![source, count],
-        output,
-        span,
-    );
-    Ok(())
-}
-
-/// Draw the second owned generator's items after the first is exhausted.
-fn chain_adapter(
-    builder: &mut Builder,
-    source: Operand,
-    source_type: PlanType,
-    second: Operand,
-    output: Place,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    if owned_generator(builder, &second)? != source_type
-        || builder.locals[table_position(output.local)].ty != source_type
-    {
-        return Err("unsupported Body IR generator chain types".into());
-    }
-    let element = source_element(&source_type)?;
-    generator_runtime_call(
-        builder,
-        "chain_generators",
-        element,
-        vec![source_type.clone(), source_type.clone()],
-        source_type,
-        vec![source, second],
-        output,
-        span,
-    );
-    Ok(())
-}
-
-/// Keep the items a function value accepts, or the prefix it accepts, or what follows that prefix.
-fn predicate_adapter(
-    builder: &mut Builder,
-    method: IteratorMethodId,
-    source: Operand,
-    source_type: PlanType,
-    predicate: Operand,
-    output: Place,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    if builder.locals[table_position(output.local)].ty != source_type {
-        return Err("unsupported Body IR generator predicate-adapter types".into());
-    }
-    let element = source_element(&source_type)?;
-    let family = element_family(&element)?;
-    if method != IteratorMethodId::Filter && family != "int" {
-        return Err("unsupported Body IR generator predicate-adapter element outside int".into());
-    }
-    let signature = vec![element, PlanType::Bool];
-    let pointer = adapter_callable(builder, predicate, signature.clone(), span)?;
-    let operation = match method {
-        IteratorMethodId::TakeWhile => "take_while",
-        IteratorMethodId::SkipWhile => "skip_while",
-        _ => "filter",
-    };
-    external_call(
-        builder,
-        &format!("incan_native_runtime::{operation}_{family}_generator"),
-        vec![source_type.clone(), PlanType::FunctionPointer(signature)],
-        source_type,
-        vec![source, pointer],
-        output,
-        span,
-    );
-    Ok(())
-}
-
-/// Transform each item with a function value when it is polled.
-fn map_adapter(
-    builder: &mut Builder,
-    source: Operand,
-    source_type: PlanType,
-    transform: Operand,
-    output: Place,
-    span: &SourceSpan,
-) -> Result<(), String> {
     let result = builder.locals[table_position(output.local)].ty.clone();
-    let mapped = source_element(&result)?;
-    let element = source_element(&source_type)?;
-    let signature = vec![element.clone(), mapped.clone()];
-    let pointer = adapter_callable(builder, transform, signature.clone(), span)?;
-    if let PlanType::Model(..) = element {
-        return map_model_adapter(builder, source, pointer, &element, &mapped, result, output, span);
+    let argument_type = match method {
+        IteratorMethodId::Zip | IteratorMethodId::FlatMap => {
+            let [argument] = arguments.as_slice() else {
+                return Err("invalid Body IR generator adapter arguments".into());
+            };
+            let ty = if method == IteratorMethodId::Zip {
+                owned_generator(builder, argument)?
+            } else {
+                value_type(builder, argument)?
+            };
+            Some(ty)
+        }
+        _ => None,
+    };
+    match adapter_declaration(method, source_type, argument_type.as_ref(), result, span)? {
+        AdapterAbi::Runtime(declaration) => {
+            if declaration.parameters.len() != arguments.len() + 1 {
+                return Err("invalid Body IR generator adapter arguments".into());
+            }
+            let mut operands = vec![source];
+            for (argument, parameter) in arguments.into_iter().zip(&declaration.parameters[1..]) {
+                let value = match parameter {
+                    PlanType::FunctionPointer(signature) => {
+                        adapter_callable(builder, argument, signature.clone(), span)?
+                    }
+                    _ if value_type(builder, &argument)? == *parameter => argument,
+                    _ => return Err("unsupported Body IR generator adapter operand".into()),
+                };
+                operands.push(value);
+            }
+            emit_instantiated_external(builder, declaration, operands, output)
+        }
+        AdapterAbi::ModelMap(abi) => {
+            let [mapping] =
+                <[Operand; 1]>::try_from(arguments).map_err(|_| "invalid Body IR generator map arguments")?;
+            abi.emit(builder, source, mapping, output, span)
+        }
     }
-    if element == PlanType::String {
-        let name = "map_text_callable_generator";
-        return text_callable_adapter(
-            builder,
-            name,
-            source,
-            source_type,
-            pointer,
-            mapped,
-            result,
-            output,
-            span,
-        );
-    }
-    let name = format!("map_{}_generator", element_family(&element)?);
-    generator_runtime_call(
-        builder,
-        &name,
-        mapped,
-        vec![source_type, PlanType::FunctionPointer(signature)],
-        result,
-        vec![source, pointer],
-        output,
-        span,
-    );
-    Ok(())
 }
 
-/// Keep a model mapper lazy by forwarding each polled owned element through the existing generic step chain.
-#[allow(clippy::too_many_arguments)] // The source, mapper, both element types, result, output and span.
-fn map_model_adapter(
-    builder: &mut Builder,
-    source: Operand,
-    transform: Operand,
-    element: &PlanType,
-    mapped: &PlanType,
+/// Select the precise adapter ABI from checked storage and the registry method.
+pub(crate) fn adapter_declaration(
+    method: IteratorMethodId,
+    source: PlanType,
+    argument: Option<&PlanType>,
     result: PlanType,
-    output: Place,
     span: &SourceSpan,
-) -> Result<(), String> {
-    let name = format!("__incan_map_step_{}{}", builder.name, builder.helper_site_suffix());
-    let pointer = PlanType::FunctionPointer(vec![element.clone(), mapped.clone()]);
-    synthesize(builder, mapping_step(&name, element, mapped, &result, span));
-    builder.externals.push(ExternalFunction {
-        path: "incan_native_runtime::once_generator".into(),
-        type_arguments: vec![mapped.clone()],
-        parameters: vec![mapped.clone()],
-        return_type: result.clone(),
-        span: span.clone(),
-    });
-    let step = step_callable(
-        builder,
-        &name,
-        element.clone(),
-        result,
-        &[pointer],
-        vec![transform],
-        span,
-    );
-    construct_chain(builder, source, step, output, span)
-}
+) -> Result<AdapterAbi, String> {
+    use IteratorMethodId::{Batch, Chain, Enumerate, Filter, FlatMap, Map, Skip, SkipWhile, Take, TakeWhile, Zip};
 
-/// Call the retained mapper once for an owned item, then yield its owned result through a single-item generator.
-pub fn mapping_step(
-    name: &str,
-    element: &PlanType,
-    mapped: &PlanType,
-    result: &PlanType,
-    span: &SourceSpan,
-) -> Function {
-    let pointer = PlanType::FunctionPointer(vec![element.clone(), mapped.clone()]);
-    let parameter = |name: &str, ty: &PlanType| Parameter {
-        name: name.into(),
-        ty: ty.clone(),
-        span: span.clone(),
+    let (leaf, depth) = require_generator(&source)?;
+    let element = generator_element(&leaf, depth);
+    let unchanged = result == source;
+    let mut parameters = vec![source.clone()];
+    let mut types = Vec::new();
+    let path = match method {
+        Take | Skip | Batch => {
+            if !(method == Batch && result == PlanType::Generator(leaf, depth + 1) || method != Batch && unchanged) {
+                return Err("unsupported Body IR generator count-adapter types".into());
+            }
+            parameters.push(PlanType::Int);
+            types.push(element);
+            match method {
+                Take => "take_generator",
+                Skip => "skip_generator",
+                _ => "batch_generator",
+            }
+            .to_owned()
+        }
+        Chain if unchanged => {
+            parameters.push(source);
+            types.push(element);
+            "chain_generators".to_owned()
+        }
+        Zip => {
+            let argument = argument.ok_or("checked generator zip lost its second cursor")?;
+            return zip_declaration(source, argument.clone(), result, span).map(AdapterAbi::Runtime);
+        }
+        Enumerate => {
+            require_pair_result(&result, TupleElement::Int, pair_component(&element)?)?;
+            types.push(element);
+            "enumerate_generator".to_owned()
+        }
+        Map => {
+            let mapped = source_element(&result)?;
+            if matches!(element, PlanType::Model(..)) {
+                return Ok(AdapterAbi::ModelMap(ModelMapAbi {
+                    source,
+                    item: element,
+                    mapped,
+                    result,
+                }));
+            }
+            let callable = PlanType::FunctionPointer(vec![element.clone(), mapped.clone()]);
+            types.push(mapped);
+            parameters.push(callable.clone());
+            if element == PlanType::String {
+                types.push(callable);
+                "map_text_callable_generator".to_owned()
+            } else {
+                format!("map_{}_generator", element_family(&element)?)
+            }
+        }
+        FlatMap => {
+            let (path, mut extra_types, callback) = flat_map_abi(&source, argument, &result)?;
+            parameters.push(callback);
+            types.append(&mut extra_types);
+            path.to_owned()
+        }
+        Filter | TakeWhile | SkipWhile if unchanged => {
+            let family = element_family(&element)?;
+            if method != Filter && family != "int" {
+                return Err("unsupported Body IR generator predicate-adapter element outside int".into());
+            }
+            parameters.push(PlanType::FunctionPointer(vec![element, PlanType::Bool]));
+            let operation = match method {
+                TakeWhile => "take_while",
+                SkipWhile => "skip_while",
+                _ => "filter",
+            };
+            format!("{operation}_{family}_generator")
+        }
+        _ => return Err("unsupported Body IR generator adapter result or method".into()),
     };
-    let parameters = vec![parameter("transform", &pointer), parameter("item", element)];
-    let local = |ty: &PlanType| Local {
-        ty: ty.clone(),
-        span: span.clone(),
-    };
-    let locals = vec![local(result), local(&pointer), local(element), local(mapped)];
-    let call = TerminatorKind::Call(
-        Callee {
-            kind: CalleeKind::Value(read_place(plan_place(1, span), false, span)),
-            span: span.clone(),
-        },
-        vec![read_place(plan_place(2, span), true, span)],
-        plan_place(3, span),
-        1,
-        Unwind::Continue,
-    );
-    let yield_item = TerminatorKind::Call(
-        Callee {
-            kind: CalleeKind::Instantiated("incan_native_runtime::once_generator".into(), vec![mapped.clone()]),
-            span: span.clone(),
-        },
-        vec![read_place(plan_place(3, span), true, span)],
-        plan_place(0, span),
-        2,
-        Unwind::Continue,
-    );
-    let blocks = vec![
-        plan_block(Vec::new(), call, span),
-        plan_block(Vec::new(), yield_item, span),
-        plan_block(Vec::new(), TerminatorKind::Return, span),
-    ];
-    Function::new(
-        name.to_owned(),
+    Ok(AdapterAbi::Runtime(ExternalFunction {
+        path: format!("incan_native_runtime::{path}"),
+        type_arguments: types,
         parameters,
-        result.clone(),
-        locals,
-        blocks,
-        span.clone(),
-    )
+        return_type: result,
+        span: span.clone(),
+    }))
 }
 
-/// Expand each integer item with a function value and draw the expansion's items lazily.
-///
-/// An expansion is a list, or a generator whose own items are drawn only as the result is polled.
-fn flat_map_adapter(
-    builder: &mut Builder,
-    source: Operand,
-    source_type: PlanType,
-    expand: Operand,
-    output: Place,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let result = builder.locals[table_position(output.local)].ty.clone();
-    let (leaf, depth) = require_generator(&result)?;
+/// Select the iterator carrier returned by the callback without materializing its expansion.
+fn flat_map_abi(
+    source: &PlanType,
+    argument: Option<&PlanType>,
+    result: &PlanType,
+) -> Result<(&'static str, Vec<PlanType>, PlanType), String> {
+    let (leaf, depth) = require_generator(result)?;
     let mapped = generator_element(&leaf, depth);
-    if source_type == PlanType::Generator(ListLeaf::Str, 0) {
-        let signature = vec![PlanType::String, PlanType::List(leaf, depth + 1)];
-        let pointer = adapter_callable(builder, expand, signature, span)?;
-        let name = "flat_map_text_callable_generator";
-        return text_callable_adapter(
-            builder,
-            name,
-            source,
-            source_type,
-            pointer,
-            mapped,
-            result,
-            output,
-            span,
-        );
+    if *source == PlanType::Generator(ListLeaf::Str, 0) {
+        let callback = PlanType::FunctionPointer(vec![PlanType::String, PlanType::List(leaf, depth + 1)]);
+        return Ok((
+            "flat_map_text_callable_generator",
+            vec![mapped, callback.clone()],
+            callback,
+        ));
     }
-    if source_type != PlanType::Generator(ListLeaf::Int, 0) {
+    if *source != PlanType::Generator(ListLeaf::Int, 0) {
         return Err("unsupported Body IR generator flat_map element outside int".into());
     }
-    if expansion_result(builder, &expand)? == PlanType::Set(ListLeaf::Int) {
-        if result != source_type {
+    let Some([_, returned]) = argument.and_then(callable_signature) else {
+        return Err("unsupported Body IR generator adapter callable signature".into());
+    };
+    let (path, output) = if *returned == PlanType::Set(ListLeaf::Int) {
+        if result != source {
             return Err("unsupported Body IR set expansion outside integer generator".into());
         }
-        let signature = vec![PlanType::Int, PlanType::Set(ListLeaf::Int)];
-        let pointer = adapter_callable(builder, expand, signature.clone(), span)?;
-        external_call(
-            builder,
-            "incan_native_runtime::flat_map_int_set_generator",
-            vec![source_type, PlanType::FunctionPointer(signature)],
-            result,
-            vec![source, pointer],
-            output,
-            span,
-        );
-        return Ok(());
-    }
-    let (signature, name) = if expands_to_generators(builder, &expand, &result)? {
-        (vec![PlanType::Int, result.clone()], "flat_map_int_generators")
+        ("flat_map_int_set_generator", returned.clone())
+    } else if returned == result {
+        ("flat_map_int_generators", result.clone())
     } else {
-        (
-            vec![PlanType::Int, PlanType::List(leaf, depth + 1)],
-            "flat_map_int_generator",
-        )
+        ("flat_map_int_generator", PlanType::List(leaf, depth + 1))
     };
-    let pointer = adapter_callable(builder, expand, signature.clone(), span)?;
-    generator_runtime_call(
-        builder,
-        name,
-        mapped,
-        vec![source_type, PlanType::FunctionPointer(signature)],
-        result,
-        vec![source, pointer],
-        output,
-        span,
-    );
-    Ok(())
+    let types = if path == "flat_map_int_set_generator" {
+        Vec::new()
+    } else {
+        vec![mapped]
+    };
+    Ok((path, types, PlanType::FunctionPointer(vec![PlanType::Int, output])))
 }
 
-/// The retained signature of a function value, when it is a function pointer or item.
+impl ModelMapAbi {
+    /// Declare the mapper and its owning callable environment at the unchanged lexical helper site.
+    pub(crate) fn declare(
+        &self,
+        owner: &str,
+        suffix: &str,
+        span: &SourceSpan,
+        externals: &mut Vec<ExternalFunction>,
+        helpers: &mut Vec<LiftedDeclaration>,
+    ) -> Result<(), String> {
+        let name = mapping_step_name(owner, suffix);
+        let once = step_result_declaration(self.result.clone(), true, span)?;
+        let pointer = self.pointer();
+        let signature = vec![self.item.clone(), self.result.clone()];
+        let evaluator = ModelMapStep::new(&name, pointer.clone(), &self.item, &self.mapped, &self.result, span);
+        let constructor = ClosureConstructor::new(
+            &format!("{name}_new"),
+            &name,
+            &[pointer],
+            &signature,
+            false,
+            span,
+            false,
+            false,
+            false,
+        );
+        externals.push(once);
+        externals.push(chain_declaration(
+            self.item.clone(),
+            true,
+            self.source.clone(),
+            self.result.clone(),
+            span,
+        )?);
+        helpers.extend([
+            LiftedDeclaration::ModelMapStep(evaluator),
+            LiftedDeclaration::Constructor(constructor),
+        ]);
+        Ok(())
+    }
+
+    /// The callback accepts one owned source item and returns one owned mapped item.
+    fn pointer(&self) -> PlanType {
+        PlanType::FunctionPointer(vec![self.item.clone(), self.mapped.clone()])
+    }
+
+    /// Emit the declared lazy mapper and drive it through the ordinary generator chain.
+    fn emit(
+        self,
+        builder: &mut Builder,
+        source: Operand,
+        transform: Operand,
+        output: Place,
+        span: &SourceSpan,
+    ) -> Result<(), String> {
+        let name = mapping_step_name(&builder.name, &builder.helper_site_suffix());
+        let pointer = self.pointer();
+        let transform = adapter_callable(builder, transform, vec![self.item.clone(), self.mapped.clone()], span)?;
+        let once = step_result_declaration(self.result.clone(), true, span)?;
+        let evaluator = ModelMapStep::new(&name, pointer.clone(), &self.item, &self.mapped, &self.result, span);
+        synthesize(builder, evaluator.lower(&once));
+        builder.externals.push(once);
+        let step = step_callable(
+            builder,
+            &name,
+            self.item,
+            self.result,
+            &[pointer],
+            vec![transform],
+            span,
+        );
+        construct_chain(builder, source, step, output, span)
+    }
+}
+
+/// Use the same lifted mapper identity before and during executable demand.
+fn mapping_step_name(owner: &str, suffix: &str) -> String {
+    format!("__incan_map_step_{owner}{suffix}")
+}
+
+/// The checked native helper that maps an item and emits a single-item cursor.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ModelMapStep {
+    name: String,
+    parameters: Vec<Parameter>,
+    mapped: PlanType,
+    result: PlanType,
+    span: SourceSpan,
+}
+
+impl ModelMapStep {
+    /// Bind the native parameters before constructing any mapping body.
+    fn new(
+        name: &str,
+        pointer: PlanType,
+        item: &PlanType,
+        mapped: &PlanType,
+        result: &PlanType,
+        span: &SourceSpan,
+    ) -> Self {
+        Self {
+            name: name.to_owned(),
+            parameters: vec![
+                Parameter {
+                    name: "transform".into(),
+                    ty: pointer,
+                    span: span.clone(),
+                },
+                Parameter {
+                    name: "item".into(),
+                    ty: item.clone(),
+                    span: span.clone(),
+                },
+            ],
+            mapped: mapped.clone(),
+            result: result.clone(),
+            span: span.clone(),
+        }
+    }
+
+    /// Lend the lifted mapper's checked declaration independently of its executable.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        crate::OrdinaryFrameSignature {
+            name: &self.name,
+            parameters: &self.parameters,
+            yield_parameter: None,
+            return_type: &self.result,
+            span: &self.span,
+            is_async: false,
+            attributes: &[],
+            signature_lifetimes: &[],
+            generic_loans: &[],
+            retained_result_source: -1,
+            injected_call: None,
+            native_effects: &[],
+            rust_items: &[],
+            future_callee: None,
+        }
+    }
+
+    /// Call the retained mapper once and move its result into the selected cursor.
+    fn lower(self, once: &ExternalFunction) -> Function {
+        let span = &self.span;
+        let local = |ty: &PlanType| Local {
+            ty: ty.clone(),
+            span: span.clone(),
+        };
+        let locals = vec![
+            local(&self.result),
+            local(&self.parameters[0].ty),
+            local(&self.parameters[1].ty),
+            local(&self.mapped),
+        ];
+        let call = TerminatorKind::Call(
+            Callee {
+                kind: CalleeKind::Value(read_place(plan_place(1, span), false, span)),
+                span: span.clone(),
+            },
+            vec![read_place(plan_place(2, span), true, span)],
+            plan_place(3, span),
+            1,
+            Unwind::Continue,
+        );
+        let yield_item = TerminatorKind::Call(
+            Callee {
+                kind: CalleeKind::Instantiated(once.path.clone(), once.type_arguments.clone()),
+                span: span.clone(),
+            },
+            vec![read_place(plan_place(3, span), true, span)],
+            plan_place(0, span),
+            2,
+            Unwind::Continue,
+        );
+        let blocks = vec![
+            plan_block(Vec::new(), call, span),
+            plan_block(Vec::new(), yield_item, span),
+            plan_block(Vec::new(), TerminatorKind::Return, span),
+        ];
+        Function::new(self.name, self.parameters, self.result, locals, blocks, self.span)
+    }
+}
+
+/// Lend the checked callback signature whether its item has been reified or still has a named address.
 fn callable_signature(ty: &PlanType) -> Option<&[PlanType]> {
     match ty {
         PlanType::FunctionPointer(signature) | PlanType::FunctionItem(_, signature) => Some(signature),
@@ -383,80 +424,7 @@ fn callable_signature(ty: &PlanType) -> Option<&[PlanType]> {
     }
 }
 
-/// Read the retained callback result without assuming every flat_map expansion is a list.
-fn expansion_result(builder: &Builder, expand: &Operand) -> Result<PlanType, String> {
-    match callable_signature(&value_type(builder, expand)?) {
-        Some([_, result]) => Ok(result.clone()),
-        _ => Err("unsupported Body IR generator adapter callable signature".into()),
-    }
-}
-
-/// Instantiate the runtime's by-value text callable boundary with the checked result and function-pointer types.
-#[allow(clippy::too_many_arguments)] // The adapter's runtime name, both inputs with their types, result and output.
-fn text_callable_adapter(
-    builder: &mut Builder,
-    name: &str,
-    source: Operand,
-    source_type: PlanType,
-    callable: Operand,
-    element: PlanType,
-    result: PlanType,
-    output: Place,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let pointer = value_type(builder, &callable)?;
-    let path = format!("incan_native_runtime::{name}");
-    let types = vec![element, pointer.clone()];
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: types.clone(),
-        parameters: vec![source_type, pointer],
-        return_type: result,
-        span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path, types),
-        vec![source, callable],
-        output,
-        span,
-    );
-    Ok(())
-}
-
-/// Report whether a `flat_map` function value returns the result's own generator type rather than a list.
-fn expands_to_generators(builder: &Builder, expand: &Operand, result: &PlanType) -> Result<bool, String> {
-    Ok(matches!(
-        callable_signature(&value_type(builder, expand)?),
-        Some([_, returned]) if returned == result
-    ))
-}
-
-/// Pair each item with its zero-based position, drawing it only when polled.
-fn enumerate_adapter(
-    builder: &mut Builder,
-    source: Operand,
-    source_type: PlanType,
-    output: Place,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let element = source_element(&source_type)?;
-    let result = pair_output(builder, &output, TupleElement::Int, pair_component(&element)?)?;
-    let parameters = vec![source_type];
-    generator_runtime_call(
-        builder,
-        "enumerate_generator",
-        element,
-        parameters,
-        result,
-        vec![source],
-        output,
-        span,
-    );
-    Ok(())
-}
-
-/// Pair the items of two owned generators until either is exhausted, as `zip` over iterators does.
+/// Pair two owned cursors without advancing either during construction.
 pub fn zip_generators(
     builder: &mut Builder,
     first: Operand,
@@ -466,35 +434,36 @@ pub fn zip_generators(
 ) -> Result<(), String> {
     let first_type = owned_generator(builder, &first)?;
     let second_type = owned_generator(builder, &second)?;
-    let left = source_element(&first_type)?;
-    let right = source_element(&second_type)?;
-    let result = pair_output(builder, &output, pair_component(&left)?, pair_component(&right)?)?;
-    let path = "incan_native_runtime::zip_generators";
-    let types = vec![left, right];
-    builder.externals.push(ExternalFunction {
-        path: path.into(),
-        type_arguments: types.clone(),
-        parameters: vec![first_type, second_type],
-        return_type: result,
-        span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path.into(), types),
-        vec![first, second],
-        output,
-        span,
-    );
-    Ok(())
+    let result = builder.locals[table_position(output.local)].ty.clone();
+    let declaration = zip_declaration(first_type, second_type, result, span)?;
+    emit_instantiated_external(builder, declaration, vec![first, second], output)
 }
 
-/// Require the generator of pairs the frame laid out for a pair adapter's checked destination.
-fn pair_output(builder: &Builder, output: &Place, left: TupleElement, right: TupleElement) -> Result<PlanType, String> {
-    let result = PlanType::Generator(ListLeaf::Tuple(vec![left, right]), 0);
-    if builder.locals[table_position(output.local)].ty != result {
+/// Declare the same lazy pair ABI for the selected builtin and iterator method.
+pub(crate) fn zip_declaration(
+    first: PlanType,
+    second: PlanType,
+    result: PlanType,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let left = source_element(&first)?;
+    let right = source_element(&second)?;
+    require_pair_result(&result, pair_component(&left)?, pair_component(&right)?)?;
+    Ok(ExternalFunction {
+        path: "incan_native_runtime::zip_generators".into(),
+        type_arguments: vec![left, right],
+        parameters: vec![first, second],
+        return_type: result,
+        span: span.clone(),
+    })
+}
+
+/// Require the checked adapter output to retain both selected pair components.
+fn require_pair_result(result: &PlanType, left: TupleElement, right: TupleElement) -> Result<(), String> {
+    if *result != PlanType::Generator(ListLeaf::Tuple(vec![left, right]), 0) {
         return Err("unsupported Body IR generator pair destination".into());
     }
-    Ok(result)
+    Ok(())
 }
 
 /// Lay out one scalar or text pair component.
