@@ -63,13 +63,13 @@ pub def selected_compile_jobs(limit: int) -> int:
     return limit
 
 
-pub def charge_compiler() -> Result[NativeJobPermit, str]:
-    """Take a unit's implicit token and, for the first active unit, its build's withheld share."""
-    pool = compiler_job_pool()?
+pub def charge_compiler(backend_jobs: int = 0) -> Result[NativeJobPermit, str]:
+    """Charge the unit and any bounded backend share to the same build and FIFO."""
+    pool: NativeJobPool = compiler_job_pool()?
     mut build = BUILD.selected()
     if build == "":
         build = str(id())
-    return pool.take(build, selected_compile_jobs(pool.jobs))
+    return pool.take(build, selected_compile_jobs(pool.jobs), backend_jobs=backend_jobs)
 
 
 pub model NativeJobPool:
@@ -95,38 +95,49 @@ pub model NativeJobPool:
         locked = io_result(self.root.joinpath(LOCK).lock_exclusive())?
         return self.open(ChargeRoster.start(self.charges()?, self.jobs)?)
 
-    pub def take(self, build: str, selected: int) -> Result[NativeJobPermit, str]:
+    pub def take(self, build: str, selected: int, backend_jobs: int = 0) -> Result[NativeJobPermit, str]:
         """Wait for an atomic grant without holding the pool lock while another activation returns tokens."""
-        mut permit = self.try_take(build, selected)?
+        mut permit = self.try_take(build, selected, backend_jobs=backend_jobs)?
         while permit is None:
             sleep(Duration.from_millis(TOKEN_WAIT_MS))
-            permit = self.try_take(build, selected)?
+            permit = self.try_take(build, selected, backend_jobs=backend_jobs)?
         match permit:
             Some(granted) => return Ok(granted)
             None => return Err("native job pool did not return its grant")
 
-    pub def try_take(self, build: str, selected: int) -> Result[Option[NativeJobPermit], str]:
-        """Transfer all needed bytes under the same lock, or leave both the ledger and the FIFO unchanged."""
-        if selected < 1 or selected > self.jobs:
+    pub def try_take(
+        self, build: str, selected: int, backend_jobs: int = 0,
+    ) -> Result[Option[NativeJobPermit], str]:
+        """
+        Grant a compiler under the shared lock, or leave its pool unchanged.
+
+        1. Find the share available to the build and its compiler.
+        2. Transfer the build's withheld bytes and the compiler's activation and backend grant.
+        3. Publish the charge before the child can use either FIFO.
+        """
+        # 1. Bound the delivery by both the selected build share and the independent byte count.
+        if selected < 1 or selected > self.jobs or backend_jobs < 0:
             return Err("invalid native compile job selection")
         self.prepare_directory()?
         locked = io_result(self.root.joinpath(LOCK).lock_exclusive())?
         mut charges = self.charges()?
         roster = ChargeRoster.start(charges, self.jobs)?
         mut file = self.open(roster)?
-        active = roster.active(build)
+        active = roster.charged(build)
         mut withheld = 0
         if active == 0:
             withheld = self.jobs - selected
         elif roster.selected[build] != selected:
             return Err("scheduled units disagree on their build's job selection")
-        if active >= selected:
+        available = file.available()?
+        if active >= selected or available <= withheld:
             return Ok(None)
-        if file.available()? < withheld + 1:
-            return Ok(None)
+        backend = max([0, min([backend_jobs - 1, selected - active - 1, available - withheld - 1])])
+        taken = withheld + 1 + backend
+        # 2. Remove all charged bytes before publishing the private pipe or the grant.
         activation = hexlify(session_id()?)
         owner = hold_for_owner(self.root.0, activation)?
-        transferred = file.take(withheld + 1)
+        transferred = file.take(taken)
         match transferred:
             Ok(true) => pass
             Ok(false) =>
@@ -135,16 +146,54 @@ pub model NativeJobPool:
             Err(reason) =>
                 io_result(self.root.joinpath(activation).unlink())?
                 return Err(reason)
-        charge = JobCharge(activation=activation, build=build, jobs=selected)
+        mut compiler_backend: Option[BackendJobFifo] = None
+        if backend_jobs > 0:
+            opened: Result[BackendJobFifo, str] = self.open_backend(activation, backend)
+            if opened.is_err():
+                file.return_tokens(taken)?
+                io_result(self.root.joinpath(activation).unlink())?
+            compiler_backend = Some(opened?)
+        # 3. Publish the complete charge, rolling back the transfer on refusal.
+        charge = JobCharge(activation=activation, build=build, jobs=selected, backend=backend)
         path = self.charge_path(activation)
         written = write_charge(path, charge)
         if written.is_err():
-            file.return_tokens(withheld + 1)?
-            io_result(self.root.joinpath(activation).unlink())?
+            self.return_unstarted(file, activation, compiler_backend, backend, taken)?
         written?
         charges.append(charge)
-        self.record(file, charges, "take", activation)?
-        return Ok(Some(NativeJobPermit.start(self, charge, file, owner)))
+        recorded = self.record(file, charges, "take", activation)
+        if recorded.is_err():
+            io_result(path.unlink())?
+            self.return_unstarted(file, activation, compiler_backend, backend, taken)?
+        recorded?
+        return Ok(Some(NativeJobPermit.start(self, charge, file, owner, compiler_backend)))
+
+    def open_backend(self, activation: str, tokens: int) -> Result[BackendJobFifo, str]:
+        """Seed a private FIFO with only the bytes removed from the shared pool for this compiler."""
+        mut path = self.root.joinpath(f"{activation}.fifo")
+        if " " in self.root.0:
+            path = Path(f"{socket_prefix(self.root.0, short=true)?}{activation}.fifo")
+        make_job_fifo(path.0)?
+        backend: Result[BackendJobFifo, str] = seed_backend_fifo(path, tokens)
+        if backend.is_err():
+            io_result(path.unlink())?
+        return backend
+
+    pub def remove_activation(self, activation: str, backend: Borrowed[Option[BackendJobFifo]]) -> Result[None, str]:
+        """Remove the published FIFO name and process lease after the owner has returned the grant."""
+        if let Some(selected) = backend:
+            io_result(selected.path.unlink())?
+        return io_result(self.root.joinpath(activation).unlink())
+
+    def return_unstarted(
+        self, mut file: BorrowedMut[JobFifo], activation: str, backend: Borrowed[Option[BackendJobFifo]],
+        delegated: int, taken: int,
+    ) -> Result[None, str]:
+        """Roll back an admission before starting a child, draining any bytes moved into its private FIFO."""
+        if let Some(selected) = backend:
+            selected.retire(delegated)?
+        file.return_tokens(taken)?
+        return self.remove_activation(activation, backend)
 
     def prepare_directory(self) -> Result[None, str]:
         """Create only the home-owned control directories before opening the pool lock."""
@@ -170,7 +219,7 @@ pub model NativeJobPool:
     def verify(self, file: Borrowed[JobFifo], roster: Borrowed[ChargeRoster]) -> Result[int, str]:
         """Verify Oven's issued charges against the kernel's independent FIFO byte count."""
         available = file.available()?
-        if available + roster.implicit + roster.withheld > self.jobs:
+        if available + roster.implicit + roster.withheld + roster.backend > self.jobs:
             return Err("native job pool contains more tokens than its capacity")
         if roster.implicit == 0 and available != self.jobs:
             return Err("native job pool did not recover its tokens after compilation")
@@ -183,7 +232,7 @@ pub model NativeJobPool:
         taken = self.jobs - available - roster.implicit
         trace(
             f"native job pool {event} activation={activation} jobs={self.jobs} fifo={available} "
-            + f"taken={taken} withheld={roster.withheld} active={roster.implicit}",
+            + f"taken={taken} withheld={roster.withheld} active={roster.implicit} backend={roster.backend}",
         )
         return Ok(None)
 
@@ -209,6 +258,7 @@ model ChargeRoster:
 
     pub implicit: int
     pub withheld: int
+    pub backend: int
     counts: dict[str, int]
     pub selected: dict[str, int]
 
@@ -218,6 +268,7 @@ model ChargeRoster:
         mut counts: dict[str, int] = {}
         mut selected: dict[str, int] = {}
         mut withheld = 0
+        mut backend = 0
         for row in charges:
             if row.build not in selected:
                 if row.jobs < 1 or row.jobs > capacity:
@@ -226,12 +277,47 @@ model ChargeRoster:
                 withheld += capacity - row.jobs
             elif row.jobs != selected[row.build]:
                 return Err("native job pool recorded mismatched selections for one build")
-            counts[row.build] = counts.get(row.build, 0) + 1
-        return Ok(ChargeRoster(implicit=len(charges), withheld=withheld, counts=counts, selected=selected))
+            if row.backend < 0 or row.backend >= row.jobs:
+                return Err("native job pool recorded backend tokens outside their activation's grant")
+            charged = counts.get(row.build, 0) + 1 + row.backend
+            if charged > row.jobs:
+                return Err("native job pool recorded backend tokens outside their build's share")
+            counts[row.build] = charged
+            backend += row.backend
+        return Ok(ChargeRoster(
+            implicit=len(charges), withheld=withheld, backend=backend, counts=counts, selected=selected,
+        ))
 
-    pub def active(self, build: str) -> int:
-        """The implicit tokens already charged to this build."""
+    pub def charged(self, build: str) -> int:
+        """The build's owned implicit activations and delegated backend tokens."""
         return self.counts.get(build, 0)
+
+
+model BackendJobFifo:
+    """Keep a compiler's delegated backend bytes reachable until its terminal."""
+
+    path: Path
+    file: JobFifo
+
+    pub def retire(self, granted: int) -> Result[int, str]:
+        """Drain the private FIFO after its compiler stops, before crediting the shared pool."""
+        mut file: JobFifo = self.file.clone()
+        available = file.available()?
+        if available > granted:
+            return Err("native backend FIFO contains more tokens than its grant")
+        if available > 0 and not file.take(available)?:
+            return Err("native backend FIFO changed after its compiler settled")
+        return Ok(available)
+
+
+def seed_backend_fifo(path: Path, tokens: int) -> Result[BackendJobFifo, str]:
+    """Hold the new pipe open even when the compiler has only its implicit activation."""
+    mut fifo: JobFifo = JobFifo.open(path.0)?
+    if tokens > 0:
+        fifo.return_tokens(tokens)?
+    if fifo.available()? != tokens:
+        return Err("native backend FIFO was seeded with the wrong number of tokens")
+    return Ok(BackendJobFifo(path=path, file=fifo))
 
 
 pub class NativeJobPermit:
@@ -241,17 +327,27 @@ pub class NativeJobPermit:
     charge: JobCharge
     file: JobFifo
     owner: ProcessLease
+    backend: Option[BackendJobFifo]
 
     @staticmethod
-    pub def start(pool: NativeJobPool, charge: JobCharge, file: JobFifo, owner: ProcessLease) -> NativeJobPermit:
+    pub def start(
+        pool: NativeJobPool, charge: JobCharge, file: JobFifo, owner: ProcessLease, backend: Option[BackendJobFifo],
+    ) -> NativeJobPermit:
         """Keep the caller's lifetime and FIFO alive from the committed take through its terminal."""
-        return NativeJobPermit(pool=pool, charge=charge, file=file, owner=owner)
+        return NativeJobPermit(pool=pool, charge=charge, file=file, owner=owner, backend=backend)
+
+    pub def fifo(self) -> Result[Path, str]:
+        """Name exactly the FIFO this compiler may use after admission."""
+        if let Some(backend) = self.backend:
+            return Ok(backend.path)
+        return self.pool.fifo()
 
     pub def attach(
         self, mut command: BorrowedMut[Command], reclaim_large_allocations: bool = false,
     ) -> Result[None, str]:
         """Give the embedded driver the launch-only binding after stripping the caller's job variables."""
-        mut flags = self.pool.flags()?
+        fifo: Path = self.fifo()?
+        mut flags = f"--jobserver-auth=fifo:{fifo.0}"
         if reclaim_large_allocations:
             flags = compiler_allocator_flags(command, flags)
         command.env("MAKEFLAGS", flags)
@@ -264,8 +360,14 @@ pub class NativeJobPermit:
         remaining = [row for row in current if row.activation != self.charge.activation]
         if len(remaining) != len(current) - 1:
             return Err("native job pool cannot return an activation it did not charge")
-        mut returned = 1
-        if ChargeRoster.start(remaining, self.pool.jobs)?.active(self.charge.build) == 0:
+        if let Some(backend) = self.backend:
+            available = backend.retire(self.charge.backend)?
+            trace(
+                f"native backend pool terminal activation={self.charge.activation} "
+                + f"fifo={available} granted={self.charge.backend}",
+            )
+        mut returned = 1 + self.charge.backend
+        if ChargeRoster.start(remaining, self.pool.jobs)?.charged(self.charge.build) == 0:
             returned += self.pool.jobs - self.charge.jobs
         self.file.return_tokens(returned)?
         if len(remaining) == 0:
@@ -276,5 +378,4 @@ pub class NativeJobPermit:
                 trace(f"native job pool recovered {missing} backend tokens at quiescence")
         io_result(self.pool.charge_path(self.charge.activation).unlink())?
         self.pool.record(self.file, remaining, "return", self.charge.activation)?
-        io_result(self.pool.root.joinpath(self.charge.activation).unlink())?
-        return Ok(None)
+        return self.pool.remove_activation(self.charge.activation, self.backend)

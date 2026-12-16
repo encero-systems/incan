@@ -10,21 +10,24 @@ from publication import publish_binary
 
 const CHARGE: bytes = b"cpulse\x00"
 const ADMISSION: bytes = b"admiss"
+const BACKEND: bytes = b"backnd"
 const BUILD: bytes = b"build_"
 const JOBS: bytes = b"jobs__"
 
 
 pub model JobCharge:
-    """One running compiler owns one implicit token and may hold its build's withheld tokens."""
+    """One running compiler owns its implicit token and any bytes delegated to its private backend FIFO."""
 
     pub activation: str
     pub build: str
     pub jobs: int
+    pub backend: int = 0
 
     pub def encode(self) -> Result[bytes, str]:
         """Write one complete charge while the pool lock orders all admissions."""
-        return encode_graph_row(CHARGE, charge_description(), [
+        return encode_graph_row(CHARGE, charge_description(with_backend=true), [
             required_value(ADMISSION, Value.Text(self.activation)),
+            required_value(BACKEND, signed(self.backend)),
             required_value(BUILD, Value.Text(self.build)),
             required_value(JOBS, signed(self.jobs)),
         ])
@@ -32,19 +35,30 @@ pub model JobCharge:
     @staticmethod
     pub def decode(data: bytes) -> Result[JobCharge, str]:
         """Recover exactly the charge that removed the pool's tokens."""
-        fields = decode_graph_row(data, CHARGE, charge_description(), 3)?
+        current = decode_graph_row(data, CHARGE, charge_description(with_backend=true), 4)
+        if let Ok(fields) = current:
+            return Ok(JobCharge(
+                activation=text(fields[0].value)?, backend=number(fields[1].value)?,
+                build=text(fields[2].value)?, jobs=number(fields[3].value)?,
+            ))
+        fields = decode_graph_row(data, CHARGE, charge_description(with_backend=false), 3)?
         return Ok(JobCharge(
             activation=text(fields[0].value)?, build=text(fields[1].value)?, jobs=number(fields[2].value)?,
         ))
 
 
-def charge_description() -> Description:
-    """Describe the build, activation and withheld share in field-identity order."""
-    return model_description(CHARGE, "incan.oven.native-job-charge/1", [
-        ModelField(identity=ADMISSION, name="activation", storage="string"),
+def charge_description(with_backend: bool) -> Description:
+    """Keep reading the previous active-charge model while writing the backend count in version two."""
+    mut fields = [ModelField(identity=ADMISSION, name="activation", storage="string")]
+    mut schema = "incan.oven.native-job-charge/1"
+    if with_backend:
+        schema = "incan.oven.native-job-charge/2"
+        fields.append(ModelField(identity=BACKEND, name="backend_tokens", storage="i64"))
+    fields.extend([
         ModelField(identity=BUILD, name="build", storage="string"),
         ModelField(identity=JOBS, name="selected_jobs", storage="i64"),
     ])
+    return model_description(CHARGE, schema, fields)
 
 
 pub def read_charge(path: Path) -> Result[JobCharge, str]:

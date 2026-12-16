@@ -5,6 +5,7 @@ from rust::std::env import VarError, current_exe, var as launch_variable
 from rust::std::env::consts import OS
 from rust::std::fs import File
 from rust::std::io import Error, Read
+from rust::std::mem import take
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, ExitStatus, Stdio
 from std.fs import Path
@@ -66,18 +67,31 @@ pub def capture_compiler(
 
 
 pub def capture_native_compiler(
-    mut command: BorrowedMut[Command], grant: Option[CompilerGrant] = None, pooled: bool = true,
-    reclaim_large_allocations: bool = false,
+    mut command: BorrowedMut[Command], mut grant: Option[CompilerGrant] = None, pooled: bool = true,
+    reclaim_large_allocations: bool = false, backend_jobs: int = 0,
 ) -> Result[CompilerOutput, str]:
     """Charge an embedded native invocation and return its token after the process is reaped."""
     if not pooled:
-        return capture_compiler(command, grant).map_err((error) => str(error))
+        return capture_compiler(command, take(grant)).map_err((error) => str(error))
     remove_jobserver_environment(command)
-    mut permit: NativeJobPermit = charge_compiler()?
-    permit.attach(command, reclaim_large_allocations)?
-    captured = capture_started_compiler(command, grant).map_err((error) => str(error))
+    mut permit: NativeJobPermit = charge_compiler(backend_jobs=backend_jobs)?
+    captured: Result[CompilerOutput, str] = capture_admitted_compiler(command, permit, grant, reclaim_large_allocations)
     permit.finish()?
     return captured
+
+
+def capture_admitted_compiler(
+    mut command: BorrowedMut[Command], permit: Borrowed[NativeJobPermit], mut grant: Option[CompilerGrant],
+    reclaim_large_allocations: bool,
+) -> Result[CompilerOutput, str]:
+    """Grant a contained child access to its selected FIFO after the shared pool has committed the charge."""
+    permit.attach(command, reclaim_large_allocations)?
+    if let Some(mut permitted) = take(grant):
+        fifo: Path = permit.fifo()?
+        permitted.read.append(fifo.0.clone())
+        permitted.write.append(fifo.0.clone())
+        return capture_started_compiler(command, Some(permitted)).map_err((error) => str(error))
+    return capture_started_compiler(command, None).map_err((error) => str(error))
 
 
 def capture_started_compiler(

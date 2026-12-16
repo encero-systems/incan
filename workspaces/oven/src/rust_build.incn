@@ -877,6 +877,7 @@ pub def invoke_rustc(
     driver: Option[Toolchain] = None,
     receipt_path: Option[Path] = None,
     embedded_rustc: bool = false,
+    backend_jobs: int = 0,
 ) -> Result[None, str]:
     """
     Run the pinned rustc for one unit; a failure carries rustc's diagnostics.
@@ -909,7 +910,8 @@ pub def invoke_rustc(
     if unstable or dual:
         selected_environment["RUSTC_BOOTSTRAP"] = "1"
     captured: Result[CompilerOutput, str] = capture_rust_compiler(
-        command, rustc, invocation, selected_environment, unit, driver, receipt_path=receipt_path,
+        command, rustc, invocation, selected_environment, unit, driver,
+        receipt_path=receipt_path, backend_jobs=backend_jobs,
     )
     if sdk_link_diagnostic_pending() and links_executable(invocation):
         show_compiler_warnings(take_sdk_link_diagnostic().encode(), "")?

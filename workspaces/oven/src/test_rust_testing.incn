@@ -224,6 +224,11 @@ def verify_scheduler_policy() -> Result[None, str]:
         end_environment()
         assert selected == expected, f"unexpected job share for {configured}"
 
+    frontend = CompileSources(rust_files=717)
+    assert frontend.backend_jobs("release") == 4
+    assert frontend.backend_jobs("debug") == 0
+    assert CompileSources(rust_files=1).backend_jobs("release") == 0
+
     left = scheduling_facet("left")
     right = scheduling_facet("right")
     dependent = scheduling_facet("dependent", [LocalEdge(alias="left", project="left", domain=DependencyDomain.Target)])

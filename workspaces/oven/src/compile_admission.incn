@@ -24,6 +24,12 @@ pub model CompileSources:
             return band(total, profile_band(profile, RUST_DEBUG, RUST_RELEASE))
         return band(total, profile_band(profile, MIXED_DEBUG, MIXED_RELEASE))
 
+    pub def backend_jobs(self, profile: str) -> int:
+        """Bound the large Rust release band including its implicit activation. Zero selects the shared FIFO."""
+        if profile == "release" and self.incan_files == 0 and self.rust_files > RUST_RELEASE_SMALL_FILES:
+            return RUST_RELEASE_LARGE_JOBS
+        return 0
+
 
 pub def rust_sources(paths: Borrowed[list[str]]) -> CompileSources:
     """Count Rust inputs from the compiler inventory without reading or listing their paths again."""
@@ -47,9 +53,12 @@ const RUST_DEBUG: FrozenList[tuple[int, int]] = [
     (1, 441073664), (8, 564281344), (27, 590774272), (30, 893075456),
     (44, 1202618368), (86, 1741766656), (211, 2508652544), (717, 7102382080),
 ]
+# The next observed source band includes the frontend. Its one- and four-job runs fit the unit budget.
+const RUST_RELEASE_SMALL_FILES: int = 211
+const RUST_RELEASE_LARGE_JOBS: int = 4
 const RUST_RELEASE: FrozenList[tuple[int, int]] = [
     (1, 504004608), (8, 588759040), (21, 590168064), (27, 618512384), (30, 985055232),
-    (44, 1615265792), (86, 1851146240), (211, 3337535488), (717, 9434513408),
+    (44, 1615265792), (86, 1851146240), (RUST_RELEASE_SMALL_FILES, 3337535488), (717, 9434513408),
 ]
 const MIXED_DEBUG: FrozenList[tuple[int, int]] = [
     (3, 338640896), (9, 1426030592), (10, 1426030592), (48, 2457878528),
@@ -115,6 +124,7 @@ pub model CompilePermit:
     """An authorization for the request envelope, held until the compiler work returns."""
 
     pub scheduler: Option[Connection] = None
+    pub backend_jobs: int = 0
 
     pub def finish(self) -> Result[None, str]:
         """Return the envelope even when the compiler returned a refusal."""
@@ -135,7 +145,7 @@ pub def authorize_compile(unit: str, profile: str, sources: CompileSources) -> R
     trace(
         f"compile admission unit={unit} profile={profile} incan={sources.incan_files} rust={sources.rust_files} bytes={bytes}",
     )
-    return Ok(CompilePermit(scheduler=SCHEDULER.connection))
+    return Ok(CompilePermit(scheduler=SCHEDULER.connection, backend_jobs=sources.backend_jobs(profile)))
 
 
 pub class WorkerCompile:

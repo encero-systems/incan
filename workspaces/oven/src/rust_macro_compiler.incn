@@ -9,7 +9,6 @@ from apple_sdk import selected_sdk
 from compiler_runtime import compiler_executables
 from core_process import CompilerGrant, CompilerOutput, capture_native_compiler, set_environment
 from macro_policy import MacroMode
-from native_job_pool import NativeJobPool, compiler_job_pool
 from files import json_text
 from publication import place
 from pub::incan_platform.error_text import io_result
@@ -24,7 +23,7 @@ from unit_freshness import fingerprint
 pub def capture_rust_compiler(
     mut command: BorrowedMut[Command], program: str, arguments: list[str], environment: Dict[str, str],
     unit: str, selected: Option[Toolchain] = None, extra_reads: list[str] = [], receipt_path: Option[Path] = None,
-    unit_driver: bool = false, extra_directories: list[str] = [],
+    unit_driver: bool = false, extra_directories: list[str] = [], backend_jobs: int = 0,
 ) -> Result[CompilerOutput, str]:
     """
     Start rustc, a scoped driver or Clippy under one process-wide decision when its exact externs name native macros.
@@ -37,17 +36,21 @@ pub def capture_rust_compiler(
     reclaim = observes_rust_graph(arguments)
     externs = extern_paths(arguments)
     if len(externs) == 0:
-        return capture_native_compiler(command, pooled=pooled, reclaim_large_allocations=reclaim)
+        return capture_native_compiler(
+            command, pooled=pooled, reclaim_large_allocations=reclaim, backend_jobs=backend_jobs,
+        )
     project = Path(environment.get("CARGO_MANIFEST_DIR", ""))
     toolchain = match selected:
         Some(value) => value
         None => load_toolchain()?
     selection = match macro_artifacts(project, externs, toolchain)?:
-        None => return capture_native_compiler(command, pooled=pooled, reclaim_large_allocations=reclaim)
+        None => return capture_native_compiler(
+            command, pooled=pooled, reclaim_large_allocations=reclaim, backend_jobs=backend_jobs,
+        )
         Some(value) => value
     return capture_selected_macro_compiler(
         command, program, arguments, environment, project, unit, toolchain, selection, extra_reads, receipt_path,
-        unit_driver, extra_directories,
+        unit_driver, extra_directories, backend_jobs=backend_jobs,
     )
 
 
@@ -61,7 +64,7 @@ def embedded_driver(program: str, selection: Option[Toolchain]) -> bool:
 pub def capture_selected_macro_compiler(
     mut command: BorrowedMut[Command], program: str, arguments: list[str], environment: Dict[str, str],
     project: Path, unit: str, toolchain: Toolchain, selection: MacroArtifacts, extra_reads: list[str],
-    receipt_path: Option[Path], unit_driver: bool = false, extra_directories: list[str] = [],
+    receipt_path: Option[Path], unit_driver: bool = false, extra_directories: list[str] = [], backend_jobs: int = 0,
 ) -> Result[CompilerOutput, str]:
     """Apply the exact artifact and mode selection already used to identify a compiler's products."""
     if project.0 == "":
@@ -71,8 +74,9 @@ pub def capture_selected_macro_compiler(
     selection_note = f"macro mode {authority.mode.value()} for {unit}, artifacts {artifacts}"
     trace(f"{selection_note}, policy {authority.sources}")
     if authority.mode != MacroMode.Governed:
-        result = capture_native_compiler(
+        result: CompilerOutput = capture_native_compiler(
             command, pooled=program == toolchain.driver, reclaim_large_allocations=observes_rust_graph(arguments),
+            backend_jobs=backend_jobs,
         )?
         write_macro_receipt(receipt_path, selection, unit, program, arguments, result)?
         return Ok(result)
@@ -81,7 +85,7 @@ pub def capture_selected_macro_compiler(
     mut inputs = selected_reads(project, arguments, selection.native_reads, environment, toolchain)? + [
         path for path in extra_reads if not path.startswith("--") and Path(path).exists()
     ]
-    mut writes = output_directories(arguments)? + [scratch.0]
+    writes = output_directories(arguments)? + [scratch.0]
     mut settings = environment.clone()
     settings["TMPDIR"] = scratch.0
     settings["PATH"] = "/usr/bin:/bin"
@@ -116,15 +120,12 @@ pub def capture_selected_macro_compiler(
     directories = [Path(path).parent().0 for path in selection.native_reads] + extra_directories
     allowed = compiler_executables(inputs, execution)?
     pooled = program == toolchain.driver
-    if pooled:
-        pool: NativeJobPool = compiler_job_pool()?
-        fifo = pool.fifo()?.0
-        inputs.append(fifo)
-        writes.append(fifo)
-    grant = CompilerGrant(read=inputs, directories=directories, write=writes, execute=allowed)
-    result = capture_native_compiler(
-        command, Some(grant), pooled=pooled,
-        reclaim_large_allocations=observes_rust_graph(arguments),
+    mut grant: Option[CompilerGrant] = Some(CompilerGrant(
+        read=inputs, directories=directories, write=writes, execute=allowed,
+    ))
+    result: CompilerOutput = capture_native_compiler(
+        command, grant, pooled=pooled,
+        reclaim_large_allocations=observes_rust_graph(arguments), backend_jobs=backend_jobs,
     ).map_err((error) => f"{unit}: cannot start a governed procedural macro compiler: {error}")?
     if let Some(receipt) = result.containment:
         trace(f"procedural macro compiler {receipt.pid} for {unit}, mechanism {receipt.mechanism}, artifacts {artifacts}")

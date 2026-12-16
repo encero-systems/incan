@@ -193,9 +193,15 @@ pub def test_native_compilation_keeps_jobserver_inputs_out_of_the_archive() -> R
         assert f"# env-dep:{name}\n" in dependency and f"# env-dep:{name}=" not in dependency, dependency
 
     # Charge both builds before either compiler can spend a byte on an LLVM worker.
-    mut first_charge = pool.take("first-build", 4)?
+    mut first_charge = pool.take("first-build", 4, backend_jobs=2)?
     mut second_charge = pool.take("second-build", 4)?
-    assert pool_balance(pool)? == (2, 0, 2)
+    assert pool_balance(pool)? == (2, 0, 1)
+    private: Path = first_charge.fifo()?
+    mut backend: JobFifo = JobFifo.open(private.0)?
+    assert backend.available()? == 1, "the capped compiler received more than its delegated backend token"
+    assert backend.take(1)? and not backend.take(1)?, "a free shared byte reached the capped compiler"
+    backend.return_tokens(1)?
+    drop(backend)
     mut first_command = driver_command(toolchain, rust_request=true)?
     mut second_command = driver_command(toolchain, rust_request=true)?
     first_charge.attach(first_command, reclaim_large_allocations=true)?
