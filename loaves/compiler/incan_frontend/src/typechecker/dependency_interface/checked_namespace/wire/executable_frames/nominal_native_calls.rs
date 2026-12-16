@@ -227,7 +227,7 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
         }
         return Ok(call);
     }
-    if call.uses_associated_operands() {
+    if call.uses_associated_call() {
         if !version.has_aggregate_operands()
             || call.uses_associated_application() && !version.has_associated_applications()
         {
