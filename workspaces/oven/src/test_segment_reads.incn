@@ -10,7 +10,7 @@ from pub::incan_platform.store import (
     delete, measure_frame_reads, put, read_frame,
 )
 from pub::incan_platform.store.files import index_failure
-from pub::incan_platform.store.index import Location, page_file
+from pub::incan_platform.store.index import Location, page_file, page_reads
 from pub::incan_platform.store.value_ranges import stage_value_range
 from scratch import scratch_directory
 from store_path_conversion import collect_layouts, compact, snapshot, store_path
@@ -51,14 +51,23 @@ pub def test_distinct_index_pages_share_one_pack_mapping() -> Result[None, str]:
     end_request_reads()
     result?
     assert get(current, "60").is_err(), "the request retained an index pack mapping after it ended"
+    rename(pack.value + ".renamed", pack.value).map_err((error) => str(error))?
+    before = page_reads()
+    assert store_result(get(current, "0"))? == Some(b"0")
+    assert page_reads() > before, "the finished request retained an index answer"
     return Ok(None)
 
 
 def read_distinct_pages(current: Snapshot, pack: str) -> Result[None, str]:
-    """Make another map of this pack fail before selecting a distinct leaf."""
+    """Reuse the exact answer within one root and keep a distinct leaf readable from the same mapping."""
     assert store_result(get(current, "0"))? == Some(b"0")
+    changed = store_result(commit(put(begin(current), "0", b"changed")))?
+    assert store_result(get(changed, "0"))? == Some(b"changed")
     rename(pack, pack + ".renamed").map_err((error) => str(error))?
     assert store_result(get(current, "99"))? == Some(b"99")
+    before = page_reads()
+    assert store_result(get(current, "0"))? == Some(b"0")
+    assert page_reads() == before, "the request repeated an exact index point lookup"
     return Ok(None)
 
 

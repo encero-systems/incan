@@ -43,6 +43,8 @@ const NAME_BYTES: int = 64
 const DIGEST_BYTES: int = 32
 # The checked pages one process keeps; a process that meets more starts again from none.
 const CHECKED_PAGE_LIMIT: int = 2048
+const LOOKUP_ENTRY_LIMIT: int = 512
+const LOOKUP_TEXT_LIMIT: int = 262144
 # Where each part sits in a packed page reference `PACK:OFFSET:LENGTH:DIGEST`.
 pub const REFERENCE_PACK_PART: int = 0
 pub const REFERENCE_OFFSET_PART: int = 1
@@ -225,6 +227,52 @@ static pages_read: dict[str, int] = {}
 # static dictionary would copy the whole dictionary.
 static CHECKED: CheckedPages = CheckedPages()
 
+type LookupAddress = tuple[str, str, str, str]
+
+
+class IndexLookups:
+    """Keep point answers for the immutable roots one measured request actually selects."""
+
+    pub active: bool = false
+    locations: dict[LookupAddress, Option[Location]] = {}
+    text: int = 0
+
+    pub def start(mut self) -> None:
+        """Start with no answers borrowed from another request."""
+        self.active = true
+        self.locations = {}
+        self.text = 0
+
+    pub def finish(mut self) -> None:
+        """Release every answer with its request."""
+        self.active = false
+        self.locations = {}
+        self.text = 0
+
+    pub def prior(self, address: LookupAddress) -> Option[Option[Location]]:
+        """Retrieve an exact answer, including a confirmed absence."""
+        return self.locations.get(address)
+
+    pub def retain(mut self, address: LookupAddress, location: Option[Location]) -> None:
+        """Bound retained selector text and release large inventories at the end of the request."""
+        size = len(address[0]) + len(address[1]) + len(address[2]) + len(address[3])
+        if len(self.locations) < LOOKUP_ENTRY_LIMIT and size <= LOOKUP_TEXT_LIMIT - self.text:
+            self.locations[address] = location
+            self.text += size
+
+
+static LOOKUPS: IndexLookups = IndexLookups()
+
+
+pub def begin_index_lookups() -> None:
+    """Reuse exact point answers while the measured request can still select those immutable roots."""
+    LOOKUPS.start()
+
+
+pub def end_index_lookups() -> None:
+    """Release the point answers before another request can use this process."""
+    LOOKUPS.finish()
+
 
 pub def page_checked_bytes() -> int:
     """Physical bytes hashed on first access to immutable index pages in this process."""
@@ -325,7 +373,14 @@ pub def find(root: Path, top: str, key: str) -> Result[Option[Location], IndexEr
     Compare keys in place and copy only the references and frame location the search selects.
     """
     mut pages: list[str] = []
-    return find_location(root, top, key, false, pages)
+    if not LOOKUPS.active or top == "":
+        return find_location(root, top, key, false, pages)
+    address = (root.value, root.placement, top, key)
+    if let Some(found) = LOOKUPS.prior(address):
+        return Ok(found)
+    found = find_location(root, top, key, false, pages)?
+    LOOKUPS.retain(address, found)
+    return Ok(found)
 
 
 pub def search(root: Path, top: str, key: str) -> Result[SearchResult, IndexError]:

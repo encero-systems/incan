@@ -11,6 +11,7 @@ from pub::incan_platform.heap import release_free_heap
 from pub::incan_platform.ipc import Connection
 from pub::incan_platform.probes import current_footprint
 from pub::incan_platform.store import SnapshotAdmission
+from pub::incan_platform.store.segment_reads import begin_segment_reads, end_segment_reads
 from pub::incan_platform.trace import Operation, flush as flush_trace
 from apple_sdk import reset_sdk_diagnostic
 from bakery import forget_verified, verification_entries
@@ -147,9 +148,11 @@ pub class Settlement:
     def settle(mut self, request: bytes, submit: Submit) -> Result[None, Refusal]:
         """Select the caller's transient environment through capture and compilation."""
         begin_request(decode_entries(submit.runtime_environment)?, submit.temp_root, submit.issuing_oven)
+        begin_segment_reads()
         serve_from(submit.directory)
         settled = self.settle_with_environment(request, submit)
         served()
+        end_segment_reads()
         end_environment()
         reset_sdk_diagnostic()
         # Request values and observations are gone. Return their free heap pages while keeping the worker and its pins.

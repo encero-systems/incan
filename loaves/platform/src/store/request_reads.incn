@@ -1,7 +1,7 @@
 """Request-local authentication and independent measurement of immutable store frames."""
 
 from std.primitives.hex import hexlify
-from loaf.store.index import Location
+from loaf.store.index import Location, begin_index_lookups, end_index_lookups
 from loaf.store.codec import binding_revision
 from loaf.store.path import StorePath as Path
 from loaf.store.segment_reads import SegmentValue, begin_segment_reads, end_segment_reads
@@ -53,12 +53,14 @@ pub def retain_frame(address: Option[FrameAddress], selected: Lookup) -> None:
 pub def begin_request_reads() -> None:
     """Open the current request's reader for the snapshots it independently selects."""
     begin_segment_reads()
+    begin_index_lookups()
     request_frames.start()
 
 
 pub def end_request_reads() -> None:
     """Release the active request's authenticated frame views."""
     request_frames.finish()
+    end_index_lookups()
     end_segment_reads()
 
 
