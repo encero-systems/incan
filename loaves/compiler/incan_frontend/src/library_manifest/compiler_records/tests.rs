@@ -383,7 +383,7 @@ fn check_shared_archive_schema() -> Result<(), Box<dyn std::error::Error>> {
             .contains("unknown schema for library fact kind `function`")
     );
     assert!(error.to_string().contains(&hex::encode(schema)));
-    check_shared_generic_archive_schema()?;
+    check_shared_surface_archive_schema()?;
     Ok(())
 }
 
@@ -443,8 +443,10 @@ fn check_shared_archive_identities() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Two different generic families use the same reference model. Recover both logical rows from its one hash.
-fn check_shared_generic_archive_schema() -> Result<(), Box<dyn std::error::Error>> {
+/// A typed family and a generic family share one roster proof while retaining their exact logical row bytes.
+fn check_shared_surface_archive_schema() -> Result<(), Box<dyn std::error::Error>> {
+    use internal_models_native::library_fact_archive::{surface_schema, surface_schema_roster};
+
     let set = manifest(PRICES, "0.1.0")?.compiler_records(FIRST_FILE)?;
     let values = set
         .records
@@ -452,24 +454,37 @@ fn check_shared_generic_archive_schema() -> Result<(), Box<dyn std::error::Error
         .filter(|record| matches!(record.family, RecordFamily::DeclarationSource | RecordFamily::TypeScope))
         .collect::<Vec<_>>();
     assert_eq!(values.len(), 3);
-    let (schema, _) = internal_models_native::library_fact_values::library_fact_value_schema()?;
-    assert!(
-        values
-            .iter()
-            .all(|record| record.value.windows(schema.len()).any(|window| window == schema))
-    );
-    let (archive, _) = crate::library_manifest::fact_set::encode(values.clone())?;
-    assert_eq!(
-        archive.windows(schema.len()).filter(|window| *window == schema).count(),
-        1
-    );
+    for record in &values {
+        let schema = match surface_schema(record.family)? {
+            Some((schema, _)) => schema,
+            None => internal_models_native::library_fact_values::library_fact_value_schema()?.0,
+        };
+        assert!(record.value.windows(schema.len()).any(|window| window == schema));
+    }
+    let (mut archive, _) = crate::library_manifest::fact_set::encode(values.clone())?;
+    let roster = surface_schema_roster()?;
+    let slots = archive
+        .windows(roster.len())
+        .enumerate()
+        .filter_map(|(offset, window)| (window == roster).then_some(offset))
+        .collect::<Vec<_>>();
+    let &[slot] = slots.as_slice() else {
+        return Err("the archive must store exactly one surface-schema roster".into());
+    };
     let temp = tempfile::tempdir()?;
     let marker = temp.path().join("prices.incnlib");
-    fs::write(marker.with_extension(FACT_SET_EXTENSION), archive)?;
+    let path = marker.with_extension(FACT_SET_EXTENSION);
+    fs::write(&path, &archive)?;
     let mut published = PublishedFactSet::open(&marker)?;
     for record in values {
         assert_eq!(published.read(&record.key())?, Some(record.value));
     }
+    archive[slot] ^= 1;
+    fs::write(&path, archive)?;
+    let error = PublishedFactSet::open(&marker)
+        .err()
+        .ok_or("admitted an unknown surface-schema roster")?;
+    assert!(error.to_string().contains(&hex::encode(roster)));
     Ok(())
 }
 

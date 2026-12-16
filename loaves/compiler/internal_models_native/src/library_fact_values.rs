@@ -102,6 +102,12 @@ pub fn encode_value(value: &Metadata) -> Result<Vec<u8>, String> {
 
 /// Read the Crumb fields for callers that need to normalize the value before computing its hash.
 pub fn read_value(bytes: &[u8]) -> Result<Metadata, String> {
+    if !bytes.starts_with(b"CRMB\x01") {
+        if let Some(value) = crate::library_executable_facts::decode(bytes)? {
+            return Ok(value);
+        }
+        return crate::library_name_facts::decode(bytes);
+    }
     decode_executable_publication(&SELECTOR.to_vec(), &MODEL.to_owned(), &bytes.to_vec())
 }
 
