@@ -5,7 +5,7 @@
 //! driver resolves those and resumes with [`resume_unit_plan`]. The answers are byte-identical to the reference
 //! toolchain's on the golden corpus ([`corpus`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_semantics_core::body_ir::{BodyIrModule, LinkedStaticAccessors, NativeUnionDeclaration};
@@ -264,6 +264,8 @@ pub struct SourceInputs {
     /// Producer-owned checked inputs and consumed signatures; absence preserves ordinary lowering.
     pub scalar_products: Option<String>,
     pub scalar_bodies: Vec<(CompilerNodeId, String)>,
+    /// Native crate names from the unit descriptor, including crates used through values alone.
+    pub linked_native_crates: BTreeSet<String>,
     /// Checked stable member names for the bodies that can carry a closed generic request.
     pub member_owners: Arc<BTreeMap<CanonicalSymbolId, String>>,
     /// Request-local producer evidence; absence keeps ordinary lowering and emits no report files.
@@ -303,6 +305,7 @@ impl SourceInputs {
             overflow_checks: self.overflow_checks,
             scalar_products: self.scalar_products.clone(),
             scalar_bodies: &self.scalar_bodies,
+            linked_native_crates: &self.linked_native_crates,
             member_owners: &self.member_owners,
             record_report: self.record_report.clone(),
             recorded_layouts: &self.recorded_layouts,

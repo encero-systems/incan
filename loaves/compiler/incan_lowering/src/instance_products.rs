@@ -6,6 +6,7 @@
 //! body's checked witness and that request identity.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use incan_mir_plan_native::{
     CHECKED_MEMBER_INSTANCE, ExternalFunction, Function, UnitNominals, decode_instance_request, encode_instance_request,
@@ -24,8 +25,7 @@ use crate::compiler_record_adapters::{checked_type, checked_type_matches_native,
 use crate::nominal_frames::closed_type;
 use crate::nominal_records::retain_named_scalar;
 use crate::plan_product_inputs::{
-    ProductInputs, graph_owner, linked_crates, ordinary_product_inputs, producer_generation, recorded_frame,
-    signed_template,
+    ProductInputs, graph_owner, ordinary_product_inputs, producer_generation, recorded_frame, signed_template,
 };
 use crate::program_context::ProgramContext;
 use crate::scalar_store::{ProductEvent, report_scalar, report_scalar_refusal, reported, retained_scalar};
@@ -51,8 +51,8 @@ pub struct InstanceProducts {
     pub admitted: BTreeMap<CompilerNodeId, String>,
     pub report: Option<String>,
     pub overflow_checks: bool,
-    /// The crates the unit links; a restored instance names functions of no other crate.
-    pub linked: BTreeSet<String>,
+    /// The link domain a restored instance can name in its native functions and values.
+    pub linked: Arc<BTreeSet<String>>,
 }
 
 /// A closed instance's reused native function with its runtime demand, carried frames and own requests.
@@ -515,7 +515,7 @@ fn template_position(context: &BodyIrModule, program: Option<&ProgramContext>, d
 
 /// Share one records request's keyed-product transport with its closed instances; other requests keep none.
 pub fn instance_transport(
-    context: &BodyIrModule,
+    linked: Arc<BTreeSet<String>>,
     directory: Option<String>,
     admitted: &BTreeMap<CompilerNodeId, String>,
     report: Option<String>,
@@ -529,6 +529,6 @@ pub fn instance_transport(
         report,
         overflow_checks,
         generation,
-        linked: linked_crates(context),
+        linked,
     })
 }

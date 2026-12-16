@@ -25,6 +25,7 @@ mod module_statics;
 mod native_trait_adoptions;
 mod nested_carrier_conversions;
 mod nominal_tables;
+mod positioned_plan_modules;
 mod record_plan_outputs;
 mod record_positions;
 mod rust_runtime_calls;
