@@ -353,6 +353,7 @@ nav:
           - Architecture: contributing/explanation/architecture.md
           - Layering rules: contributing/explanation/layering.md
           - Oven and toolchain ownership map: contributing/explanation/oven_toolchain_ownership_map.md
+          - Bridges used by Incan-authored Oven: contributing/explanation/oven_bridge_matrix.md
           - Build engine architecture: contributing/explanation/build_engine_architecture.md
           - Bakery storage design: contributing/explanation/bakery_storage_design.md
           - Native driver identity verification: contributing/explanation/native_driver_identity_design.md
