@@ -156,17 +156,36 @@ fn bind_jobserver() -> Result<(), Box<dyn std::error::Error>> {
         std::env::remove_var("MFLAGS");
         std::env::remove_var("CARGO_MAKEFLAGS");
     }
-    if std::env::var_os("MAKEFLAGS").is_none() {
+    let Some(flags) = std::env::var_os("MAKEFLAGS") else {
         return Ok(());
-    }
+    };
     let mut refusal = None;
     rustc_data_structures::jobserver::initialize_checked(|error| refusal = Some(error));
     // SAFETY: Initialization only selects the client. The process is still single-threaded here.
-    unsafe { std::env::remove_var("MAKEFLAGS") };
+    unsafe {
+        std::env::remove_var("MAKEFLAGS");
+        if let Some(flags) = flags.to_str() {
+            for name in allocator_launch_flags(flags) {
+                std::env::remove_var(name);
+            }
+        }
+    }
     match refusal {
         Some(error) => Err(error.into()),
         None => Ok(()),
     }
+}
+
+/// Remove only allocator settings Oven added to start this driver. Authored values do not carry the launch marker.
+fn allocator_launch_flags(flags: &str) -> impl Iterator<Item = &str> {
+    flags.split_ascii_whitespace().filter_map(|flag| {
+        let name = flag.strip_prefix("--incan-allocator=")?;
+        matches!(
+            name,
+            "MallocSpaceEfficient" | "MallocAggressiveMadvise" | "MallocLargeCache"
+        )
+        .then_some(name)
+    })
 }
 
 /// Dispatch the command the first argument names.
@@ -256,6 +275,7 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--rust-caller-standard") => rust_caller_standard::projection(&args[1..]),
         Some("--rust-compile-codegraph") => rust_codegraph::compile(&args[1..]),
         Some("--rust-scoped") => rust_codegraph::compile_scoped(&args[1..]),
+        Some("--rustc-jobserver") => rust_codegraph::compile_jobserver(&args[1..]),
         Some("--rust-abi") => rust_facts_output(&args[1..], RustFactsOutput::Cache),
         Some("--rust-library-records") => rust_facts_output(&args[1..], RustFactsOutput::LibraryRecords),
         Some("--rust-imports") => rust_imports::export(&args[1..]),

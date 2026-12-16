@@ -29,6 +29,17 @@ pub fn compile(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     run(arguments, true)
 }
 
+/// Run the ordinary pinned frontend after this process has bound and cleared the launch jobserver.
+pub(crate) fn compile_jobserver(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    struct DefaultCallbacks;
+    impl rustc_driver::Callbacks for DefaultCallbacks {}
+
+    let mut args = vec!["rustc".to_owned()];
+    args.extend_from_slice(arguments);
+    rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut DefaultCallbacks))
+        .map_err(|_| "Rust compilation failed".into())
+}
+
 /// Run dependency discovery or binary code generation under an explicit source root.
 pub fn compile_scoped(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [project, root, rustc_arguments @ ..] = arguments else {
