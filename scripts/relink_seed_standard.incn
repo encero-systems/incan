@@ -6,6 +6,9 @@ from check_support import io_result, read, write
 from release_helpers import command_text
 
 
+pub const SEED_STANDARD_SOURCE: str = "seed-standard-source"
+
+
 pub def has_unscoped_standard_names(installed: Path) -> Result[bool, str]:
     """Recognize the installation generation that still compiled standard Loaves under their bare names."""
     # Remove this migration once the seed bundle ships the scoped standard names.

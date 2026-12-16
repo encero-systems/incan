@@ -14,6 +14,9 @@ inputs:
     required: false
     default: 'false'
 outputs:
+  source:
+    description: Source commit named by the host pin's manifest tag.
+    value: ${{ steps.pin.outputs.source }}
   bundle:
     description: Directory of the pulled bundle the pin names, with its toolchain.tar.zst, incan and incan-lsp.
     value: ${{ steps.pull.outputs.bundle }}
@@ -43,6 +46,9 @@ runs:
         reference="${line#    $field=\"}"
         reference="${reference%\",}"
         printf 'reference=%s\n' "$reference" >> "$GITHUB_OUTPUT"
+        tag="${reference%@*}"
+        tag="${tag##*:}"
+        printf 'source=%s\n' "${tag%%-*}" >> "$GITHUB_OUTPUT"
     - name: Install oras
       uses: oras-project/setup-oras@v1
       with:

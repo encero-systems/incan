@@ -36,7 +36,7 @@ from relink_test_fixture import executable, manifest_path, write_manifest
 from relink_seed import native_sources_changed, select_seed_source
 from relink_source import OVEN_SOURCE, oven_source_answer, oven_source_decision
 from relink_test_rust import (
-    fixture_record_path, fixture_standard_abi, fixture_sysroot, handoff_builder, require_ready_worker, selected_abi,
+    FixtureRustRecords, fixture_record_path, fixture_sysroot, handoff_builder, require_ready_worker, selected_abi,
 )
 from release_residents import ReleaseResidents
 from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
@@ -584,7 +584,7 @@ def test_a_relinked_manifest_names_its_driver_from_the_toolchain() -> Result[Non
     name = f"incan-rustc-driver-{suffix}"
     sysroot = fixture_sysroot(toolchain)?
     _ = install_driver(
-        toolchain, selected.executable, selected.companion, sysroot.0, fixture_standard_abi, "unadmitted_rust",
+        toolchain, selected.executable, selected.companion, sysroot.0, FixtureRustRecords(), "unadmitted_rust",
     )?
     text = read(toolchain.joinpath("toolchain.json"))?
     manifest = json_result(JsonValue.parse(text))?
@@ -613,7 +613,7 @@ def test_a_relink_drops_the_bundle_compiler_record_pin() -> Result[None, str]:
     linker = built.parent().joinpath("incan-link")
     io_result(linker.write_bytes(b"linker"))?
     sysroot = fixture_sysroot(toolchain)?
-    _ = install_driver(toolchain, built, linker, sysroot.0, fixture_standard_abi)?
+    _ = install_driver(toolchain, built, linker, sysroot.0, FixtureRustRecords())?
     text = read(toolchain.joinpath("toolchain.json"))?
     manifest = json_result(JsonValue.parse(text))?
     assert (manifest.get("compiler_records") is None), text
@@ -1161,7 +1161,7 @@ def test_a_relinked_driver_ships_its_development_linker_and_retires_the_earlier_
     sysroot = fixture_sysroot(toolchain)?
 
     # 1. Refuse an incomplete pair, then reuse a complete pair at its installed pathname.
-    match install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi):
+    match install_driver(toolchain, built, source_linker, sysroot.0, FixtureRustRecords()):
         Ok(_) => assert false, "installed a driver with no built companion"
         Err(message) => assert "needs a built companion" in message, message
     assert io_result(manifest.read_bytes())? == original
@@ -1169,11 +1169,11 @@ def test_a_relinked_driver_ships_its_development_linker_and_retires_the_earlier_
     first_suffix = paired_driver_suffix(driver_digest, digest(source_linker)?)
     alias = temporary.path().joinpath("rust-sysroot-alias")
     io_result(alias.symlink_to(sysroot))?
-    first = install_driver(toolchain, built, source_linker, alias.0, fixture_standard_abi)?
+    first = install_driver(toolchain, built, source_linker, alias.0, FixtureRustRecords())?
     assert first.name() == f"incan-rustc-driver-{first_suffix}"
     first_abi = selected_abi(toolchain)?
     first_manifest = io_result(manifest.read_bytes())?
-    same = install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi)?
+    same = install_driver(toolchain, built, source_linker, sysroot.0, FixtureRustRecords())?
     assert same.0 == first.0
     assert selected_abi(toolchain)?.0 == first_abi.0
     assert io_result(manifest.read_bytes())? == first_manifest
@@ -1181,7 +1181,7 @@ def test_a_relinked_driver_ships_its_development_linker_and_retires_the_earlier_
     # 2. Changed metadata at the same sysroot path selects another ABI with the same driver and companion.
     metadata = sysroot.joinpath("fixture.abi")
     io_result(metadata.write_bytes(b"changed abi"))?
-    changed = install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi)?
+    changed = install_driver(toolchain, built, source_linker, sysroot.0, FixtureRustRecords())?
     assert changed.0 == first.0
     changed_abi = selected_abi(toolchain)?
     assert changed_abi.0 != first_abi.0
@@ -1191,7 +1191,7 @@ def test_a_relinked_driver_ships_its_development_linker_and_retires_the_earlier_
     # 3. A changed companion selects a fresh pair while retaining the identical ABI.
     io_result(source_linker.write_bytes(b"second linker"))?
     second_suffix = paired_driver_suffix(driver_digest, digest(source_linker)?)
-    second = install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi)?
+    second = install_driver(toolchain, built, source_linker, sysroot.0, FixtureRustRecords())?
     assert second.0 != first.0
     assert second.name() == f"incan-rustc-driver-{second_suffix}"
     assert selected_abi(toolchain)?.0 == changed_abi.0
@@ -1205,7 +1205,7 @@ def test_a_relinked_driver_ships_its_development_linker_and_retires_the_earlier_
     abi_conflict = toolchain.joinpath(fixture_record_path(b"third abi"))
     make_directory(abi_conflict.parent())?
     io_result(abi_conflict.write_bytes(b"wrong abi"))?
-    match install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi):
+    match install_driver(toolchain, built, source_linker, sysroot.0, FixtureRustRecords()):
         Ok(_) => assert false, "selected an ABI with the wrong digest"
         Err(message) => assert "ABI conflicts" in message, message
     assert io_result(manifest.read_bytes())? == before
@@ -1214,7 +1214,7 @@ def test_a_relinked_driver_ships_its_development_linker_and_retires_the_earlier_
     conflict_suffix = paired_driver_suffix(driver_digest, digest(source_linker)?)
     conflict = toolchain.joinpath(f"bin/incan-link-{conflict_suffix}")
     io_result(conflict.write_bytes(b"conflicting bytes"))?
-    match install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi):
+    match install_driver(toolchain, built, source_linker, sysroot.0, FixtureRustRecords()):
         Ok(_) => assert false, "installed an immutable generation despite a conflicting development linker"
         Err(message) => assert "development linker generation conflicts" in message, message
     assert io_result(manifest.read_bytes())? == before

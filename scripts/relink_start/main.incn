@@ -9,7 +9,7 @@ from bootstrap_io import io_result, json_result, make_directory, read, required_
 from options import relink_location
 from projection import prepare_bootstrap
 from relink_seed_selection import SEED_SOURCE_OPTION, manifest_field, native_sources_changed, select_seed_source
-from toolchain_location import selected_generation
+from seed_scripts import installed, seed_script
 
 
 def main() -> None:
@@ -29,24 +29,27 @@ def start(arguments: list[str]) -> Result[i32, str]:
     3. Start the relink. Later support calls use the same executable.
     """
     # 1. A bootstrap selects a physical source generation before using any checkout providers.
-    standard = "--standard" in arguments
     location = relink_location()?
+    if len(arguments) > 0 and arguments[0] == "--seed-scripts":
+        if len(arguments) != 3 or arguments[1] != "check":
+            return Err("--seed-scripts expects check and a release script path")
+        return seed_script(location, "check", arguments[2], [])
+    standard = "--standard" in arguments
     make_directory(location.lane)?
     held = io_result(location.lane.joinpath("stock-relink").lock_exclusive())?
     selected = installed(location.home)?
     bootstrap_home = location.helper_home.clone()
     toolchain = installed(bootstrap_home)?
     platform = toolchain.joinpath("platform")
-    if not platform.joinpath("loaf.toml").is_file():
-        return Err(f"the installed toolchain at {toolchain.0} does not ship its platform source Loaf")
     manifest = json_result(JsonValue.parse(read(selected.joinpath("toolchain.json"))?))?
     previous = required_text(manifest, "name")?
     candidate = manifest_field(read(location.repo.joinpath("scripts/loaf.toml"))?, "project.version")?
     rebuild = standard and (previous != candidate or native_sources_changed(location.repo, selected)?)
     mut seed = ""
-    if standard:
+    if standard or not platform.joinpath("loaf.toml").is_file():
         seed = select_seed_source(
-            location.repo, bootstrap_home, get_or(SEED_SOURCE_OPTION, ""), previous, candidate, rebuild,
+            location.repo, bootstrap_home, get_or(SEED_SOURCE_OPTION, ""), previous, candidate,
+            rebuild or not platform.joinpath("loaf.toml").is_file(),
         )?
 
     # 2. The projected workspace binds every platform edge to the installed sources.
@@ -68,8 +71,3 @@ def start(arguments: list[str]) -> Result[i32, str]:
     status = relink.status().map_err((error) => f"cannot start the relink bootstrap: {error}")?
     _ = held
     return Ok(status.code().unwrap_or(1))
-
-
-def installed(home: Path) -> Result[Path, str]:
-    """Find the installation selected by this home, including legacy homes."""
-    return Ok(home.joinpath(selected_generation(home.0, "")?))

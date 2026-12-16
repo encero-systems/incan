@@ -7,7 +7,7 @@ from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.environ import get_or
 from std.tempfile import TemporaryDirectory
-from oven_tests import PROJECT_RESERVATION_BYTES, selected_builder_bakery
+from oven_test_program import PROJECT_RESERVATION_BYTES, selected_builder_bakery
 from release_memory import release_launch_reserve, small_release_host
 from release_support import TOOLCHAIN_DIRECTORY, builder_bakery, check_baseline, installed_builder_bakery
 from std.fs import Path
@@ -46,7 +46,7 @@ def test_relocated_oven_gate_reads_the_assigned_checkout() -> Result[None, str]:
     write(checkout.joinpath("AGENTS.md"), "")?
     write(checkout.joinpath("scripts/check_support.incn"), "")?
 
-    source = repository_from_working_directory()?.joinpath("scripts/oven_tests.incn")
+    source = repository_from_working_directory()?.joinpath("scripts/oven_test_program.incn")
     binaries = scratch.joinpath("bin")
     _ = command_text(get_or("INCAN", "incan"), ["build", source.0, binaries.0])?
     gate = binaries.joinpath("incan_release_scripts")

@@ -5,6 +5,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from check_support import io_result, json_result, make_directory, read, required_items, required_text
+from relink import RustRecordExtractor
 
 
 pub def fixture_sysroot(toolchain: Path) -> Result[Path, str]:
@@ -15,7 +16,14 @@ pub def fixture_sysroot(toolchain: Path) -> Result[Path, str]:
     return Ok(sysroot)
 
 
-pub def fixture_standard_abi(_driver: Path, sysroot: str, output: Path) -> Result[None, str]:
+pub model FixtureRustRecords with RustRecordExtractor:
+    """Extract the record inventory from the test sysroot's metadata file."""
+
+    def extract(self, _driver: Path, sysroot: str, directory: Path) -> Result[None, str]:
+        return fixture_standard_abi(sysroot, directory)
+
+
+def fixture_standard_abi(sysroot: str, output: Path) -> Result[None, str]:
     """Use the canonical sysroot's fixture metadata as the extractor output for the real publisher."""
     selected = Path(sysroot)
     assert io_result(selected.resolve())?.0 == sysroot

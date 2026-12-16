@@ -97,6 +97,20 @@ total: 8 passed, 0 failed, 0 pending
 """
 
 
+def test_release_deployment_memory_matches_platform() -> Result[None, str]:
+    """Keep the release's seed-compatible cgroup readings byte-identical to Platform's implementation."""
+    root = repository_from_working_directory()?
+    script = read(root.joinpath("scripts/release_deployment_memory.incn"))?
+    platform = read(root.joinpath("loaves/platform/src/probes.incn"))?
+    declarations = [block for block in script.strip().split("\n\n\n") if not block.startswith('"""')]
+    assert len(declarations) == 6
+    for block in declarations:
+        assert block in platform, block.split("\n")[0]
+    constants = [line for line in script.split("\n") if line.startswith("const CGROUP")]
+    assert constants == [line for line in platform.split("\n") if line.startswith("const CGROUP")]
+    return Ok(None)
+
+
 def test_release_census_shares_compilation_without_dropping_a_family() -> Result[None, str]:
     """The installed census keeps every family while leaving shared compilation enabled across its 1,491 cases."""
     arguments = census_arguments(Path("oven"), Path("fixtures"), Path("scratch"), 4, 120)
@@ -109,9 +123,6 @@ def test_release_census_shares_compilation_without_dropping_a_family() -> Result
     assert reference_census_jobs(3, false) == 3
     worker = reference_worker_arguments(Path("source"), Path("out"), Path("home"), Path("lsp"), 4, 120, Path("cache"))
     assert worker == [
-        "run",
-        "source/scripts/release.incn",
-        "--",
         "--reference-census",
         "source",
         "out",
@@ -121,7 +132,7 @@ def test_release_census_shares_compilation_without_dropping_a_family() -> Result
         "120",
         "cache",
     ]
-    assert reference_worker_arguments(Path("s"), Path("o"), Path("h"), Path("l"), 3, 120, Path("c"), false)[8] == "3"
+    assert reference_worker_arguments(Path("s"), Path("o"), Path("h"), Path("l"), 3, 120, Path("c"), false)[5] == "3"
     return Ok(None)
 
 

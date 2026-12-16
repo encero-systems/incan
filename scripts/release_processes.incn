@@ -192,8 +192,8 @@ pub def stop_child_process_tree(
     child: Rc[RefCell[Child]],
     observed: ReleaseTermination,
     name: str,
-    spared: Result[list[int], str] = Ok([]),
-    root_reaped: bool = false,
+    spared: Result[list[int], str],
+    root_reaped: bool,
 ) -> Result[None, str]:
     """Reap the child and stop confirmed descendants outside `spared`. An unknown exclusion leaves descendants alone."""
     root = int(child.borrow().id())

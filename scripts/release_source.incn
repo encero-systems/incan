@@ -21,7 +21,7 @@ from native_build import (
     start_conductor,
     standard_profiles,
 )
-from oven_tests import host_memory, shared_memory
+from oven_test_program import host_memory, shared_memory
 from release_archive_writer import (
     admit_archive_writer, archive_writer_plan, project_writerless_launcher, restore_publisher_launcher,
     verify_source_defaults,
@@ -46,7 +46,7 @@ from release_run import Candidate, ReleaseRun, release_step, require_release_ste
 from release_pin import C_TOOLCHAIN_PINS, RELEASE_TRUST
 from release_programs import bundle_programs
 from release_receipts import phase
-from relink import bind_seed_version, seed_candidate_toolchain, withdraw_seed_providers
+from relink import bind_seed_version, seed_candidate_toolchain, seed_standard_context, withdraw_seed_providers
 
 const SEED_BRIDGE_SOURCES: FrozenList[str] = [
     "loaves/compiler/internal_models/src/checker_records.incn",
@@ -136,9 +136,11 @@ pub def prepare_source_closure(run: ReleaseRun, transition: RegistryPinTransitio
         return Ok(SourceTools(context=stage_driver_context(run, conductor), seed_repo=seed.repo, helper=Some(helper)))
     pending = start_conductor(seed, bakery)?
     match source_providers_beside(run, beside_project(seed), pending.plan.destination):
-        Ok(_) =>
+        Ok(stdlib) =>
             conductor = finish_tool_build(seed, pending)?
-            return Ok(SourceTools(context=stage_driver_context(run, conductor), seed_repo=seed.repo, helper=None))
+            mut context = stage_driver_context(run, conductor)
+            context.stdlib = stdlib
+            return Ok(SourceTools(context=context, seed_repo=seed.repo, helper=None))
         Err(message) => return Err(refused_after(Some(pending.worker), message))
 
 
@@ -146,17 +148,17 @@ pub def finish_source_closure(
     run: ReleaseRun, tools: SourceTools, supply: PreparedRegistrySupply, transition: RegistryPinTransition,
 ) -> Result[tuple[Candidate, Option[RegistryIndex]], str]:
     """Finish the candidate's source providers after the seed home's last resident has exited."""
-    context = tools.context
-    candidate = Candidate(context=context, oven=Path(context.builder), lsp=Path(""))
-    match tools.helper:
-        None => return Ok((candidate, None))
-        Some(helper) =>
-            mut index: Option[RegistryIndex] = None
-            if transition.needed():
-                index = Some(refresh_source_closure(run, tools, helper, supply, transition)?)
-            phase(run, "source-providers")?
-            source_providers(run, context, helper)?
-            return Ok((candidate, index))
+    mut index: Option[RegistryIndex] = None
+    mut stdlib = tools.context.stdlib.clone()
+    if let Some(helper) = tools.helper:
+        if transition.needed():
+            index = Some(refresh_source_closure(run, tools, helper, supply, transition)?)
+        phase(run, "source-providers")?
+        stdlib = source_providers(run, tools.context, helper)?
+    # The candidate owns its path configuration after the seed tools retire.
+    mut context = tools.context.clone()
+    context.stdlib = stdlib
+    return Ok((Candidate(context=context, oven=Path(context.builder), lsp=Path("")), index))
 
 
 def refresh_source_closure(
@@ -169,28 +171,30 @@ def refresh_source_closure(
         phase(run, "archive-writer")?
         admit_archive_writer(context, helper, plan)?
         restore_publisher_launcher(tools.seed_repo, run.paths.source)?
-        publisher = stage_driver_context(run, run.seed_oven).with_repo(tools.seed_repo)
+        mut publisher = stage_driver_context(run, run.seed_oven).with_repo(tools.seed_repo)
+        publisher.stdlib = seed_stdlib(run)?
         _ = build_tool(publisher, "oven", false, "conductor-publisher-build")?
     phase(run, "registry-pin-refresh")?
     return refresh_registry_pins(context, run.target, supply, transition)
 
 
-def source_providers_beside(run: ReleaseRun, seed_context: NativeContext, conductor: Path) -> Result[None, str]:
+def source_providers_beside(run: ReleaseRun, seed_context: NativeContext, conductor: Path) -> Result[str, str]:
     """Build the support helper, then the source providers, in the capacity a running conductor build leaves."""
     helper = build_support_tool(seed_context, run.seed_home)?
     context = beside_project(stage_driver_context(run, conductor))
     return source_providers(run, context, helper)
 
 
-def source_providers(run: ReleaseRun, context: NativeContext, helper: Path) -> Result[None, str]:
+def source_providers(run: ReleaseRun, context: NativeContext, helper: Path) -> Result[str, str]:
     """Replace the seed's providers in the candidate home with the support closure and the standard Loaves."""
     withdraw_seed_providers(run.paths.home)?
     readmit_build_home(context, helper, "source-home-readmit")?
     publish_support(context, helper)?
     require_unique_runtime_root(context)?
-    return build_standard_packages(
-        context, helper, "", standard_profiles(StandardGeneration.SourceClosure), bootstrap=true,
-    )
+    installed = Path(seed_stdlib(run)?)
+    standards = seed_standard_context(context, run.options.seed_source, installed)?
+    build_standard_packages(standards, helper, "", standard_profiles(StandardGeneration.SourceClosure), bootstrap=true)?
+    return Ok(standards.stdlib)
 
 
 def seed_tool_context(run: ReleaseRun) -> Result[NativeContext, str]:
@@ -200,8 +204,9 @@ def seed_tool_context(run: ReleaseRun) -> Result[NativeContext, str]:
     A seed whose registry closure lacks the archive writer's Loaves builds both from the writer-less projection, and
     that conductor later compiles those Loaves for the candidate.
     """
-    context = native_context(run, run.seed_oven, run.seed_home)
+    mut context = native_context(run, run.seed_oven, run.seed_home)
     seed_toolchain = run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?)
+    context.stdlib = seed_toolchain.joinpath("stdlib").0
     writer = archive_writer_plan(run.paths.source, seed_toolchain, run.target)?
     source = seed_tool_source(run)?
     if writer is not None:
@@ -328,6 +333,20 @@ pub def build_environment(run: ReleaseRun, home: Path, oven: Path) -> Dict[str, 
     }
 
 
+pub def seed_build_environment(run: ReleaseRun) -> Result[Dict[str, str], str]:
+    """Give seed children the same installed standard Loaves as the release program."""
+    stdlib = seed_stdlib(run)?
+    mut environment = build_environment(run, run.seed_home, run.seed_oven)
+    environment["INCAN_STDLIB"] = stdlib
+    environment["SELFBUILD_STDLIB"] = stdlib
+    return Ok(environment)
+
+
+def seed_stdlib(run: ReleaseRun) -> Result[str, str]:
+    """Resolve the standard source directory of the seed home before any checkout paths are supplied."""
+    return Ok(run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?).joinpath("stdlib").0)
+
+
 def preserve_registry_lock(toolchain: Path) -> Result[None, str]:
     """Keep a relative registry-lock path meaningful after the seed manifest becomes candidate-owned."""
     path = toolchain.joinpath("toolchain.json")
@@ -384,7 +403,7 @@ def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
             run.seed_oven.0,
             arguments + ["--", archives[0].0, unpacked.0],
             run.paths.source,
-            build_environment(run, run.seed_home, run.seed_oven),
+            seed_build_environment(run)?,
         ),
     )?
     roots = [path for path in io_result(unpacked.iterdir())? if path.is_dir()]

@@ -21,13 +21,8 @@ pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -
     make_directory(root)?
     project = root.joinpath("workspaces/oven")
     archive_support(location.repo, root, seed)?
-    # 2. All relative platform edges in the projected workspace select this installed source view.
-    platform_view = root.joinpath("loaves/platform")
-    if platform_view.is_symlink():
-        io_result(platform_view.unlink())?
-    elif platform_view.exists():
-        io_result(platform_view.remove_tree())?
-    io_result(platform_view.symlink_to(platform))?
+    # 2. Every relative Platform edge selects the seed's sources.
+    bind_seed_platform(root, platform, seed)?
     sources = project.joinpath("src")
     stage_scripts(location.repo.joinpath("scripts"), sources)?
     # 3. The native helper's argument handling and release build plan stay intact.
@@ -41,6 +36,37 @@ pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -
     return Ok(project)
 
 
+pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path, seed: str) -> Result[None, str]:
+    """Project the current scripts and their local dependencies with the same seed Platform as stock relink."""
+    make_directory(root)?
+    paths = ["scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract"]
+    for path in paths + ["loaves/platform"]:
+        projected = root.joinpath(path)
+        if projected.is_symlink():
+            io_result(projected.unlink())?
+        elif projected.is_dir():
+            io_result(projected.remove_tree())?
+    archive_paths(repo, root, "HEAD", paths)?
+    apply_working_sources(repo, root, paths)?
+    if not platform.joinpath("loaf.toml").is_file():
+        if seed == "":
+            return Err(f"the installed toolchain at {platform.parent().0} has no selected Platform sources")
+        archive_paths(repo, root, seed, ["loaves/platform"])?
+    return bind_seed_platform(root, platform, seed)
+
+
+def bind_seed_platform(root: Path, platform: Path, seed: str) -> Result[None, str]:
+    """Select shipped Platform sources or the matching commit for a legacy bundle without those sources."""
+    projected = root.joinpath("loaves/platform")
+    if platform.joinpath("loaf.toml").is_file():
+        if projected.is_dir():
+            io_result(projected.remove_tree())?
+        return io_result(projected.symlink_to(platform))
+    if seed == "" or not projected.joinpath("loaf.toml").is_file():
+        return Err(f"the installed toolchain at {platform.parent().0} has no selected Platform sources")
+    return Ok(None)
+
+
 def archive_support(repo: Path, root: Path, seed: str) -> Result[None, str]:
     """Export only the native helper's authored source tree, with live edits when using the checkout's helper."""
     children = ["loaves", "workspaces/oven/src"]
@@ -52,11 +78,17 @@ def archive_support(repo: Path, root: Path, seed: str) -> Result[None, str]:
     if revision == "":
         revision = "HEAD"
     paths = ["loaf.toml", "loaves", "workspaces/oven/src", "workspaces/oven/loaf.toml"]
+    archive_paths(repo, root, revision, paths)?
+    if seed == "":
+        apply_working_sources(repo, root, paths)?
+    return Ok(None)
+
+
+def archive_paths(repo: Path, root: Path, revision: str, paths: list[str]) -> Result[None, str]:
+    """Materialize committed source paths without checking out or building another worktree."""
     archive = io_result(NamedTemporaryFile.try_new_with("relink-sources-", ".tar", Some(root)))?
     _ = command_text("git", ["-C", repo.0, "archive", "--format=tar", "-o", archive.path().0, revision, "--"] + paths)?
     _ = command_text("tar", ["-xf", archive.path().0, "-C", root.0])?
-    if seed == "":
-        apply_working_sources(repo, root, paths)?
     return Ok(None)
 
 
@@ -82,7 +114,7 @@ def stage_scripts(scripts: Path, sources: Path) -> Result[None, str]:
     """Add current script modules beside the seed modules, refusing a name collision."""
     for script in io_result(scripts.iterdir())?:
         name = script.name()
-        if name.endswith(".incn") and not name.startswith("test_") and name != "relink_driver.incn":
+        if name.endswith(".incn") and not name.startswith("test_") and not script.is_symlink():
             destination = sources.joinpath(name)
             if destination.exists():
                 return Err(f"{name} names both a relink script and a native support module")

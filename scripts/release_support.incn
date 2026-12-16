@@ -731,7 +731,7 @@ pub def cancel_background_step(step: BackgroundStep) -> Result[None, str]:
     """Stop and reap a background step and its complete observed descendant tree after an earlier refusal."""
     root = int(step.child.borrow().id())
     observed = observe_release_processes(root)
-    stop_child_process_tree(step.child, observed, step.name)?
+    stop_child_process_tree(step.child, observed, step.name, Ok([]), false)?
     finish_step_trace(step.trace, step.span)?
     return Ok(None)
 
@@ -913,9 +913,6 @@ pub def reference_worker_arguments(
 ) -> list[str]:
     """Describe the internal Incan worker that owns the complete seed census and its private timings."""
     return [
-        "run",
-        source.joinpath("scripts/release.incn").0,
-        "--",
         "--reference-census",
         source.0,
         output.0,

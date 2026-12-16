@@ -1,0 +1,55 @@
+"""Run release entry points on the same installed source selection as stock relink."""
+
+from rust::std::env import args
+from rust::std::process import Command, exit
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from bootstrap_io import io_result, json_result, make_directory, read, required_text, write_stderr
+from options import RelinkLocation, relink_location
+from projection import prepare_seed_scripts
+from relink_seed_selection import SEED_SOURCE_OPTION, manifest_field, select_seed_source
+from toolchain_location import selected_generation
+
+
+pub def installed(home: Path) -> Result[Path, str]:
+    """Find the installation selected by this home, including legacy homes."""
+    return Ok(home.joinpath(selected_generation(home.0, "")?))
+
+
+pub def run_seed_script(entry: str) -> None:
+    """Forward the public entry's arguments and return the seed program's status."""
+    arguments = [argument for argument in args()]
+    match relink_location().and_then((location) => seed_script(location, "run", entry, ["--"] + arguments[1:])):
+        Ok(code) => exit(code)
+        Err(reason) =>
+            write_stderr(f"{reason}\n")
+            exit(1)
+
+
+pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments: list[str]) -> Result[i32, str]:
+    """Run or check a release entry with the seed's Platform and shipped standard Loaves."""
+    program = match entry:
+        "scripts/release.incn" => "scripts/release_program.incn"
+        "scripts/oven_tests.incn" => "scripts/oven_test_program.incn"
+        _ => return Err(f"--seed-scripts has no entry {entry}")
+    make_directory(location.lane)?
+    held = io_result(location.lane.joinpath("seed-scripts").lock_exclusive())?
+    home = location.helper_home
+    toolchain = installed(home)?
+    platform = toolchain.joinpath("platform")
+    mut seed = ""
+    if not platform.joinpath("loaf.toml").is_file():
+        manifest = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
+        previous = required_text(manifest, "name")?
+        candidate = manifest_field(read(location.repo.joinpath("scripts/loaf.toml"))?, "project.version")?
+        seed = select_seed_source(location.repo, home, get_or(SEED_SOURCE_OPTION, ""), previous, candidate, true)?
+    project = location.lane.joinpath("seed-script-source")
+    prepare_seed_scripts(location.repo, project, platform, seed)?
+    mut command = Command.new(home.joinpath("bin/incan").0)
+    command.current_dir(location.repo.0).env("INCAN_HOME", home.0).env_remove("INCAN_STDLIB")
+    command.env(SEED_SOURCE_OPTION, seed)
+    command.args([action, project.joinpath(program).0]).args(arguments)
+    status = command.status().map_err((error) => f"cannot start {entry} with the seed toolchain: {error}")?
+    _ = held
+    return Ok(status.code().unwrap_or(1))
