@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::LazyLock;
 
 use crate::library_declaration_index::{
     FactRange, decode_fact_ranges, decode_library_symbols, encode_fact_ranges, encode_library_symbols,
@@ -16,8 +17,10 @@ use crate::library_declaration_rows::{
     LibraryDeclarationKind, library_declaration_schema_hash, library_declaration_schema_selector,
 };
 use crate::library_documentation::{library_documentation_schema_hash, library_documentation_schema_selector};
+use crate::library_executable_facts;
 use crate::library_fact_values::library_fact_value_schema;
 use crate::library_metadata::{library_metadata_schema_hash, library_metadata_schema_selector};
+use crate::library_name_facts;
 use crate::source_position_records::{runtime_anchors, source_position_schema};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,10 +38,30 @@ pub const FACT_SET_EXTENSION: &str = "incnrecords";
 const INDEX_LENGTH_BYTES: u64 = 8;
 const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 const LEGACY_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x05";
-const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x06";
+const POSITIONS_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x06";
+const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x07";
 const NAMED_RECORDS_DOMAIN: &[u8] = b"incan.library.named-records/2\0";
 const CRUMB_REFERENCE_ROW: &[u8] = b"CRMB\x01\x01\x00";
 const MAX_PREFIX: usize = 96;
+
+/// Directory versions select the exact schema of each family without consulting individual records.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectoryProfile {
+    Legacy,
+    Positions,
+    TypedSurface,
+}
+
+static SURFACE_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = LazyLock::new(|| {
+    let mut hash = Sha256::new_with_prefix(b"incan.library.surface-schema-roster/1\0");
+    hash.update(library_fact_value_schema()?.0);
+    for family in RecordFamily::ALL {
+        if let Some((schema, _)) = surface_schema(family)? {
+            hash.update(schema);
+        }
+    }
+    Ok(hash.finalize().into())
+});
 
 /// One full schema and its selector. The archive writes the digest once and uses the registry's selector.
 #[derive(Clone, Copy, Debug, Default)]
@@ -47,6 +70,7 @@ struct SharedSchema {
     selector: &'static [u8],
     external_hash: bool,
     declaration: bool,
+    surface_roster: bool,
 }
 
 /// Selected archive slots grouped by family and source spelling digest.
@@ -110,7 +134,7 @@ pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String>
         let (_, index, name) = split_address(&key)?;
         if kinds.last() != Some(&family) {
             kinds.push(family);
-            schema = shared_schema(family, true)?;
+            schema = shared_schema(family, DirectoryProfile::TypedSurface)?;
         }
         let slot = u32::try_from(kinds.len() - 1).map_err(|error| error.to_string())?;
         let payload = schema
@@ -158,9 +182,9 @@ fn encode_directory(
     append_symbols(&mut index, identities)?;
     let mut generic_seen = false;
     for family in kinds {
-        let schema = shared_schema(family, true)?;
-        if schema.has_directory_hash(&mut generic_seen) {
-            index.extend_from_slice(schema.digest);
+        let schema = shared_schema(family, DirectoryProfile::TypedSurface)?;
+        if let Some(digest) = schema.directory_hash(DirectoryProfile::TypedSurface, &mut generic_seen)? {
+            index.extend_from_slice(digest);
         }
     }
     index.extend(encode_fact_ranges(ranges)?);
@@ -177,7 +201,7 @@ fn append_symbols(index: &mut Vec<u8>, symbols: Vec<String>) -> Result<(), Strin
 }
 
 /// Select the registered reference schema of each typed kind or the common model for generic checked values.
-fn shared_schema(family: RecordFamily, typed_positions: bool) -> Result<SharedSchema, String> {
+fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<SharedSchema, String> {
     let (digest, selector, declaration) = match family {
         RecordFamily::Metadata => (
             library_metadata_schema_hash()?,
@@ -189,18 +213,30 @@ fn shared_schema(family: RecordFamily, typed_positions: bool) -> Result<SharedSc
             library_documentation_schema_selector(),
             false,
         ),
-        RecordFamily::SourcePosition if typed_positions => {
+        RecordFamily::SourcePosition if profile != DirectoryProfile::Legacy => {
             let (digest, selector) = source_position_schema()?;
             (digest, selector, false)
         }
         other => {
             let Some(kind) = LibraryDeclarationKind::from_name(other.as_str()) else {
+                if profile == DirectoryProfile::TypedSurface
+                    && let Some((digest, selector)) = surface_schema(other)?
+                {
+                    return Ok(SharedSchema {
+                        digest,
+                        selector,
+                        external_hash: true,
+                        declaration: false,
+                        surface_roster: true,
+                    });
+                }
                 let (digest, selector) = library_fact_value_schema()?;
                 return Ok(SharedSchema {
                     digest,
                     selector,
                     external_hash: false,
                     declaration: false,
+                    surface_roster: true,
                 });
             };
             (
@@ -215,13 +251,43 @@ fn shared_schema(family: RecordFamily, typed_positions: bool) -> Result<SharedSc
         selector,
         external_hash: true,
         declaration,
+        surface_roster: false,
     })
 }
 
+/// Supply the current surface-schema binding used for row admission and content receipts.
+pub fn surface_schema(family: RecordFamily) -> Result<Option<(&'static [u8], &'static [u8])>, String> {
+    if let Some(schema) = library_name_facts::schema(family)? {
+        return Ok(Some(schema));
+    }
+    library_executable_facts::schema(family)
+}
+
+/// Return the exact family roster digest written once to a current archive directory.
+pub fn surface_schema_roster() -> Result<&'static [u8], String> {
+    SURFACE_SCHEMA_ROSTER
+        .as_ref()
+        .map(|digest| digest.as_slice())
+        .map_err(Clone::clone)
+}
+
 impl SharedSchema {
-    /// Give each typed model its own digest and all generic checked values one shared digest.
-    fn has_directory_hash(self, generic_seen: &mut bool) -> bool {
-        self.external_hash || !std::mem::replace(generic_seen, true)
+    /// Bind the fixed surface roster once, with the original single generic digest in predecessor archives.
+    fn directory_hash(
+        self,
+        profile: DirectoryProfile,
+        roster_seen: &mut bool,
+    ) -> Result<Option<&'static [u8]>, String> {
+        if !self.surface_roster {
+            return Ok(Some(self.digest));
+        }
+        if std::mem::replace(roster_seen, true) {
+            return Ok(None);
+        }
+        if profile == DirectoryProfile::TypedSurface {
+            return surface_schema_roster().map(Some);
+        }
+        Ok(Some(self.digest))
     }
 
     /// Omit the external hash and repeated Crumb reference envelope only when the original header matches exactly.
@@ -514,11 +580,13 @@ impl PublishedEntry {
 
 /// Restore the logical key order and contiguous ranges without touching any record payloads.
 fn decode_directory(bytes: &[u8], end: u64) -> Result<(Vec<PublishedEntry>, Vec<String>), String> {
-    let (typed_positions, data) = if let Some(data) = bytes.strip_prefix(DIRECTORY_VERSION) {
-        (true, data)
+    let (profile, data) = if let Some(data) = bytes.strip_prefix(DIRECTORY_VERSION) {
+        (DirectoryProfile::TypedSurface, data)
+    } else if let Some(data) = bytes.strip_prefix(POSITIONS_DIRECTORY_VERSION) {
+        (DirectoryProfile::Positions, data)
     } else {
         (
-            false,
+            DirectoryProfile::Legacy,
             bytes
                 .strip_prefix(LEGACY_DIRECTORY_VERSION)
                 .ok_or("unsupported library fact directory")?,
@@ -536,7 +604,7 @@ fn decode_directory(bytes: &[u8], end: u64) -> Result<(Vec<PublishedEntry>, Vec<
     {
         return Err("invalid library kind table".into());
     }
-    let (schemas, ranges) = read_schemas(&kinds, schemas_and_ranges, typed_positions)?;
+    let (schemas, ranges) = read_schemas(&kinds, schemas_and_ranges, profile)?;
     let ranges = decode_fact_ranges(ranges)?;
     let mut checked: Vec<PublishedEntry> = Vec::with_capacity(ranges.len());
     let mut next = 0_u64;
@@ -584,7 +652,7 @@ fn read_symbols(data: &[u8]) -> Result<(Vec<String>, &[u8]), String> {
 fn read_schemas<'a>(
     kinds: &[String],
     mut data: &'a [u8],
-    typed_positions: bool,
+    profile: DirectoryProfile,
 ) -> Result<(Vec<SharedSchema>, &'a [u8]), String> {
     let mut schemas = Vec::with_capacity(kinds.len());
     let mut generic_seen = false;
@@ -593,19 +661,19 @@ fn read_schemas<'a>(
             .into_iter()
             .find(|kind| kind.as_str() == name)
             .ok_or_else(|| format!("unknown library fact kind `{name}`"))?;
-        let expected = shared_schema(family, typed_positions)?;
+        let expected = shared_schema(family, profile)?;
         schemas.push(expected);
-        if !expected.has_directory_hash(&mut generic_seen) {
+        let Some(digest) = expected.directory_hash(profile, &mut generic_seen)? else {
             continue;
-        }
+        };
         let (actual, remaining) = data
-            .split_at_checked(expected.digest.len())
+            .split_at_checked(digest.len())
             .ok_or_else(|| format!("incomplete schema for library fact kind `{name}`"))?;
-        if actual != expected.digest {
+        if actual != digest {
             return Err(format!(
                 "unknown schema for library fact kind `{name}`: recorded {}, expected {}",
                 hexlify(actual),
-                hexlify(expected.digest),
+                hexlify(digest),
             ));
         }
         data = remaining;

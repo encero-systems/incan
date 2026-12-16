@@ -29,8 +29,11 @@ use internal_models_native::library_declaration_rows::{
 use internal_models_native::library_documentation::{
     LibraryDocumentation, encode_library_documentation, library_documentation_hash,
 };
+use internal_models_native::library_executable_facts;
+use internal_models_native::library_fact_archive::surface_schema;
 use internal_models_native::library_fact_values::{Metadata, encode_value, read_value};
 use internal_models_native::library_metadata::{LibraryMetadata, encode_library_metadata, library_metadata_hash};
+use internal_models_native::library_name_facts;
 use internal_models_native::source_position_records;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -409,7 +412,13 @@ impl LibraryManifest {
     fn executable_records(&self) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
         let mut records = Vec::new();
         if let Some(descriptor) = &self.contract_metadata.executable_representation {
-            records.push(record(RecordFamily::ExecutableDescriptor, 0, &self.name, descriptor)?);
+            records.push(CompilerRecord {
+                family: RecordFamily::ExecutableDescriptor,
+                index: 0,
+                name: self.name.clone(),
+                value: library_executable_facts::encode_descriptor(descriptor)
+                    .map_err(LibraryManifestError::Serialize)?,
+            });
         }
         let identities = own_public_identities(self);
         records.push(record(RecordFamily::PublicIdentities, 0, &self.name, &identities)?);
@@ -433,7 +442,6 @@ impl LibraryManifest {
         &self,
         facts: &super::declaration_facts::DeclarationFacts<'_>,
     ) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
-        let library = &self.name;
         let facts = Some(facts);
         let mut records = Vec::new();
         self.append_export_records(&mut records, facts)?;
@@ -446,14 +454,15 @@ impl LibraryManifest {
                 value: vocab.encode_fact_value()?,
             });
         }
-        named(
-            &mut records,
-            library,
-            facts,
-            RecordFamily::SoftKeyword,
-            &self.soft_keywords.activations,
-            |item| &item.keyword,
-        )?;
+        for (index, item) in self.soft_keywords.activations.iter().enumerate() {
+            records.push(CompilerRecord {
+                family: RecordFamily::SoftKeyword,
+                index,
+                name: item.keyword.clone(),
+                value: library_name_facts::encode_soft_keyword(&item.namespace, &item.keyword)
+                    .map_err(LibraryManifestError::Serialize)?,
+            });
+        }
         Ok(records)
     }
 
@@ -746,8 +755,13 @@ fn enum_variant_records(
             .iter()
             .map(|alias| (&alias.name, &alias.target));
         for (name, variant) in variants.chain(aliases) {
-            let value = json!({ "enum": exported.name.as_str(), "variant": variant });
-            records.push(record(RecordFamily::EnumVariant, index, name, &value)?);
+            records.push(CompilerRecord {
+                family: RecordFamily::EnumVariant,
+                index,
+                name: name.clone(),
+                value: library_name_facts::encode_enum_variant(&exported.name, variant)
+                    .map_err(LibraryManifestError::Serialize)?,
+            });
             index += 1;
         }
     }
@@ -777,7 +791,13 @@ fn source_records(
     let (sources, additional) = facts.sources();
     let mut records = Vec::with_capacity(sources.len() + additional.len());
     for (index, (name, selection)) in sources.into_iter().enumerate() {
-        records.push(record(RecordFamily::DeclarationSource, index, &name, &selection)?);
+        records.push(CompilerRecord {
+            family: RecordFamily::DeclarationSource,
+            index,
+            name,
+            value: library_name_facts::encode_declaration_source(&selection)
+                .map_err(LibraryManifestError::Serialize)?,
+        });
     }
     for (key, declaration) in additional {
         records.push(authored_record(
@@ -930,6 +950,11 @@ fn content_member(key: String, family: RecordFamily, value: &[u8]) -> Result<[St
             return Ok([key, hex::encode(schema), sha256_hex(value)]);
         }
     }
+    if let Some((schema, _)) = surface_schema(family).map_err(LibraryManifestError::Parse)?
+        && value.starts_with(schema)
+    {
+        return Ok([key, hex::encode(schema), sha256_hex(value)]);
+    }
     Ok([key, family.model_description_hash(), sha256_hex(value)])
 }
 
@@ -985,7 +1010,9 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
 /// identity folds beside these facts.
 fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Cow<'_, [u8]>, LibraryManifestError> {
     let mut decoded = read_value(value).map_err(LibraryManifestError::Parse)?;
-    let mut changed = super::signature_positions::strip(&mut decoded);
+    // Keep semantic digests in their predecessor format while publishing typed name fields.
+    let mut changed = !value.starts_with(b"CRMB\x01");
+    changed |= super::signature_positions::strip(&mut decoded);
     let descriptor = match family {
         RecordFamily::ExecutableDescriptor => Some(&mut decoded),
         RecordFamily::ContractMetadata => {
