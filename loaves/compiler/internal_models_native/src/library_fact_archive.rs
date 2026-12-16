@@ -46,7 +46,9 @@ const POSITIONS_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x06";
 const SURFACE_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x07";
 const IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x08";
 const RUNTIME_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x09";
-const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0a";
+const RUNTIME_IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0a";
+const TYPE_SCOPE_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0b";
+const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0c";
 const NAMED_RECORDS_DOMAIN: &[u8] = b"incan.library.named-records/2\0";
 const CRUMB_REFERENCE_ROW: &[u8] = b"CRMB\x01\x01\x00";
 const MAX_PREFIX: usize = 96;
@@ -60,6 +62,8 @@ enum DirectoryProfile {
     SharedImplementations,
     TypedRuntime,
     SharedRuntimeImplementations,
+    TypedScopes,
+    SharedScopeImplementations,
 }
 
 impl DirectoryProfile {
@@ -70,12 +74,26 @@ impl DirectoryProfile {
 
     /// Current roster members also include runtime bindings and individual executable ranges.
     fn typed_runtime(self) -> bool {
-        matches!(self, Self::TypedRuntime | Self::SharedRuntimeImplementations)
+        matches!(
+            self,
+            Self::TypedRuntime
+                | Self::SharedRuntimeImplementations
+                | Self::TypedScopes
+                | Self::SharedScopeImplementations
+        )
+    }
+
+    /// The successor admits the independently selected typed type scopes.
+    fn typed_scope(self) -> bool {
+        matches!(self, Self::TypedScopes | Self::SharedScopeImplementations)
     }
 
     /// Only archives that actually share signatures carry their physical directory table.
     fn shared_implementations(self) -> bool {
-        matches!(self, Self::SharedImplementations | Self::SharedRuntimeImplementations)
+        matches!(
+            self,
+            Self::SharedImplementations | Self::SharedRuntimeImplementations | Self::SharedScopeImplementations
+        )
     }
 }
 
@@ -91,15 +109,30 @@ static SURFACE_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = LazyLock::new
 });
 
 static RUNTIME_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = LazyLock::new(|| {
-    let mut hash = Sha256::new_with_prefix(b"incan.library.surface-schema-roster/2\0");
+    roster_digest(
+        b"incan.library.surface-schema-roster/2\0",
+        DirectoryProfile::TypedRuntime,
+    )
+});
+
+static SCOPE_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = LazyLock::new(|| {
+    roster_digest(
+        b"incan.library.surface-schema-roster/3\0",
+        DirectoryProfile::TypedScopes,
+    )
+});
+
+/// Bind the family's exact current and predecessor descriptions in their registry order.
+fn roster_digest(domain: &[u8], profile: DirectoryProfile) -> Result<[u8; 32], String> {
+    let mut hash = Sha256::new_with_prefix(domain);
     hash.update(library_fact_value_schema()?.0);
     for family in RecordFamily::ALL {
-        if let Some((schema, _)) = surface_schema(family)? {
+        if let Some((schema, _)) = surface_schema_for(family, profile)? {
             hash.update(schema);
         }
     }
     Ok(hash.finalize().into())
-});
+}
 
 /// One full schema and its selector. The archive writes the digest once and uses the registry's selector.
 #[derive(Clone, Copy, Debug, Default)]
@@ -162,9 +195,9 @@ pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String>
     records.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     let signatures = shared_signatures(&records)?;
     let profile = if signatures.is_empty() {
-        DirectoryProfile::TypedRuntime
+        DirectoryProfile::TypedScopes
     } else {
-        DirectoryProfile::SharedRuntimeImplementations
+        DirectoryProfile::SharedScopeImplementations
     };
     let mut kinds = Vec::new();
     let mut ranges: Vec<FactRange> = Vec::with_capacity(records.len());
@@ -252,8 +285,8 @@ fn encode_directory(
     profile: DirectoryProfile,
 ) -> Result<Vec<u8>, String> {
     let mut index = match profile {
-        DirectoryProfile::SharedRuntimeImplementations => DIRECTORY_VERSION,
-        _ => RUNTIME_DIRECTORY_VERSION,
+        DirectoryProfile::SharedScopeImplementations => DIRECTORY_VERSION,
+        _ => TYPE_SCOPE_DIRECTORY_VERSION,
     }
     .to_vec();
     append_symbols(
@@ -347,7 +380,7 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
 
 /// Supply the current surface-schema binding used for row admission and content receipts.
 pub fn surface_schema(family: RecordFamily) -> Result<Option<(&'static [u8], &'static [u8])>, String> {
-    surface_schema_for(family, DirectoryProfile::TypedRuntime)
+    surface_schema_for(family, DirectoryProfile::TypedScopes)
 }
 
 /// Fence the added runtime family descriptions behind the successor directory profiles.
@@ -361,6 +394,13 @@ fn surface_schema_for(
     if let Some(schema) = library_executable_facts::schema(family)? {
         return Ok(Some(schema));
     }
+    if profile.typed_scope() {
+        match family {
+            RecordFamily::TypeScope => return crate::library_type_scope::schema().map(Some),
+            RecordFamily::PublicNamespace => return crate::library_namespace_facts::schema().map(Some),
+            _ => {}
+        }
+    }
     if profile.typed_runtime() {
         return library_runtime_facts::schema(family);
     }
@@ -369,7 +409,7 @@ fn surface_schema_for(
 
 /// Return the exact family roster digest written once to a current archive directory.
 pub fn surface_schema_roster() -> Result<&'static [u8], String> {
-    RUNTIME_SCHEMA_ROSTER
+    SCOPE_SCHEMA_ROSTER
         .as_ref()
         .map(|digest| digest.as_slice())
         .map_err(Clone::clone)
@@ -389,14 +429,17 @@ impl SharedSchema {
             return Ok(None);
         }
         if profile.typed_surface() {
-            return if profile.typed_runtime() {
-                surface_schema_roster().map(Some)
+            let roster = if profile.typed_scope() {
+                &SCOPE_SCHEMA_ROSTER
+            } else if profile.typed_runtime() {
+                &RUNTIME_SCHEMA_ROSTER
             } else {
-                SURFACE_SCHEMA_ROSTER
-                    .as_ref()
-                    .map(|digest| Some(digest.as_slice()))
-                    .map_err(Clone::clone)
+                &SURFACE_SCHEMA_ROSTER
             };
+            return roster
+                .as_ref()
+                .map(|digest| Some(digest.as_slice()))
+                .map_err(Clone::clone);
         }
         Ok(Some(self.digest))
     }
@@ -710,6 +753,10 @@ impl PublishedEntry {
 /// Restore the logical key order and contiguous ranges without touching any record payloads.
 fn decode_directory(bytes: &[u8], end: u64) -> Result<Directory, String> {
     let (profile, data) = if let Some(data) = bytes.strip_prefix(DIRECTORY_VERSION) {
+        (DirectoryProfile::SharedScopeImplementations, data)
+    } else if let Some(data) = bytes.strip_prefix(TYPE_SCOPE_DIRECTORY_VERSION) {
+        (DirectoryProfile::TypedScopes, data)
+    } else if let Some(data) = bytes.strip_prefix(RUNTIME_IMPLEMENTATION_DIRECTORY_VERSION) {
         (DirectoryProfile::SharedRuntimeImplementations, data)
     } else if let Some(data) = bytes.strip_prefix(RUNTIME_DIRECTORY_VERSION) {
         (DirectoryProfile::TypedRuntime, data)

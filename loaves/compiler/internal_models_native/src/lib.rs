@@ -38,8 +38,12 @@ pub mod library_fact_families;
 pub mod library_fact_values;
 pub mod library_metadata;
 pub mod library_name_facts;
+/// Typed storage for independently selected public Loaf namespaces.
+pub mod library_namespace_facts;
 pub mod library_runtime_facts;
 pub mod library_trait_implementation;
+/// Typed storage for independently selected Loaf module type scopes.
+pub mod library_type_scope;
 pub use internal_models_bindings::render_compiler_facts;
 pub mod manifest_cache;
 pub mod namespace_headers;
