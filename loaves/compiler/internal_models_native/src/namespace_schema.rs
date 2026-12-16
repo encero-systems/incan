@@ -46,6 +46,17 @@ pub fn executable_type_descriptions(include_declarations: bool) -> Vec<Descripti
     descriptions
 }
 
+/// Reuse checked type and docstring descriptions in the signature reflection record.
+pub(crate) fn signature_reflection_type_descriptions() -> Vec<Description> {
+    let mut descriptions = executable_type_descriptions(false);
+    descriptions.extend([
+        shape_api_docstring(),
+        shape_api_docstring_entry(),
+        shape_api_docstring_return(),
+    ]);
+    descriptions
+}
+
 /// Return every shape description of the checked namespace closure, in generated alphabetical order.
 pub fn namespace_descriptions() -> Vec<Description> {
     namespace_descriptions_for_signature(true, true, true, true, true)

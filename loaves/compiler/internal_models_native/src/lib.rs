@@ -59,6 +59,7 @@ pub mod runtime_requirement_rows;
 pub mod selection_bindings;
 pub mod settled_call_reads;
 pub mod signature_documentation_records;
+pub mod signature_reflection_records;
 pub mod source_position_records;
 pub mod source_value_records;
 pub mod store_record_source;

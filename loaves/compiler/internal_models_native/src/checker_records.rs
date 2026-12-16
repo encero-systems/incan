@@ -12,6 +12,7 @@ use crate::crumb_rows::{
 };
 use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
 use crate::hex_text::hexlify;
+use crate::library_declaration_cells::{read_frame, read_length};
 use crate::record_lengths::record_length;
 use crate::record_scope::MAX_CHECKER_ROW_BYTES;
 use crate::settled_call_reads::{call_read_values, decoded_call_reads};
@@ -23,9 +24,13 @@ use internal_models_bindings::{
 use sha2::{Digest, Sha256};
 
 pub const CHECKER_SCHEMA: &str = "incan.checker-fields/13";
+/// A checked row containing independently selected typed reflection facts.
+pub const CHECKER_REFLECTION_SCHEMA: &str = "incan.checker-fields/14";
 pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/26";
 pub(crate) const MAX_FIELDS: usize = 4096;
 const CHECKER_SELECTOR: &[u8] = b"checkr\x00";
+const CHECKER_REFLECTION_SELECTOR: &[u8] = b"chkref\x00";
+const SIGNATURE_REFLECTION_FIELD: &[u8] = b"sigref";
 const GRAPH_BODY_SELECTOR: &[u8] = b"grbody\x00";
 const GRAPH_CHECKING_SELECTOR: &[u8] = b"grchec\x00";
 const PRIOR_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam2\x00";
@@ -75,12 +80,12 @@ const FAMILIES: &[&str] = &[
 
 /// Encode one checked owner as one bounded Crumb row of the checker-record model.
 pub fn encode_record(record: &CheckedRecord) -> Result<Vec<u8>, CodecFault> {
-    let logical = record_value(record)?;
+    let (selector, logical) = record_value(record)?;
     let row = RowRecord {
-        key: CHECKER_SELECTOR.to_vec(),
+        key: selector.to_vec(),
         value: logical,
     };
-    encode_rows(&checker_description(), vec![row], MAX_CHECKER_ROW_BYTES).map_err(CodecFault::Encoding)
+    encode_rows(&checker_description(selector), vec![row], MAX_CHECKER_ROW_BYTES).map_err(CodecFault::Encoding)
 }
 
 /// Decode one complete Crumb row, then bind its profile, stable owner and semantic root.
@@ -112,17 +117,28 @@ pub fn content_digest(record: &CheckedRecord) -> Result<String, CodecFault> {
 /// Hash the model description and canonical fields, excluding documentation and publication-only fields.
 pub fn semantic_digest(record: &CheckedRecord) -> Result<String, CodecFault> {
     let mut budget = operation_budget(0).map_err(|_| Limit)?;
-    let value = value_hash(record_value(record)?, &Projection::Canonical, &mut budget, false).map_err(|_| Malformed)?;
-    let description = description_hash(&checker_description().metadata, &mut budget, false).map_err(|_| Malformed)?;
+    let (selector, value) = record_value(record)?;
+    let value = value_hash(value, &Projection::Canonical, &mut budget, false).map_err(|_| Malformed)?;
+    let description =
+        description_hash(&checker_description(selector).metadata, &mut budget, false).map_err(|_| Malformed)?;
     let preimage = format!("{}\n{}", hexlify(&description.digest), hexlify(&value.digest));
     Ok(format!("sha256:{}", hexlify(&Sha256::digest(preimage.as_bytes()))))
 }
 
 /// Project one validated checker record into its exact Crumb logical model.
-fn record_value(record: &CheckedRecord) -> Result<Value, CodecFault> {
+fn record_value(record: &CheckedRecord) -> Result<(&'static [u8], Value), CodecFault> {
     validate(record)?;
     let mut flattened = Vec::with_capacity(record.fields.iter().map(|field| 4 + field.values.len()).sum());
+    let mut reflections = Vec::new();
     for field in &record.fields {
+        if field.family == "signature-reflection" && field.selector == "typed" {
+            let bytes = crate::hex_text::unhexlify(&field.values[0]).map_err(CodecFault::Encoding)?;
+            reflections.push(Value::Tuple(vec![
+                Value::Text(field.node.clone()),
+                Value::Binary(bytes),
+            ]));
+            continue;
+        }
         flattened.extend([
             Value::Text(field.family.clone()),
             Value::Text(field.node.clone()),
@@ -131,13 +147,20 @@ fn record_value(record: &CheckedRecord) -> Result<Value, CodecFault> {
         ]);
         flattened.extend(field.values.iter().cloned().map(Value::Text));
     }
-    Ok(Value::Record(vec![
+    let mut fields = vec![
         required_value(b"family", Value::Text(family_name(record.family).to_owned())),
         required_value(b"fields", Value::List(flattened)),
         required_value(b"owner_", Value::Text(record.owner.clone())),
         required_value(b"profil", Value::Text(record.profile.clone())),
         required_value(b"root__", Value::Text(record.root.clone())),
-    ]))
+    ];
+    let selector = if reflections.is_empty() {
+        CHECKER_SELECTOR
+    } else {
+        fields.push(required_value(SIGNATURE_REFLECTION_FIELD, Value::List(reflections)));
+        CHECKER_REFLECTION_SELECTOR
+    };
+    Ok((selector, Value::Record(fields)))
 }
 
 /// Admit exactly one checker-model row and reconstruct all schema-owned fields.
@@ -149,30 +172,91 @@ fn decoded_record(encoded: &[u8]) -> Result<CheckedRecord, CodecFault> {
             MAX_CHECKER_ROW_BYTES,
         ));
     }
-    let rows = decode_rows(encoded, &vec![checker_description()], MAX_CHECKER_ROW_BYTES).map_err(|_| Malformed)?;
+    let selector = checker_reference_selector(encoded)?;
+    let descriptions = vec![checker_description(selector)];
+    let rows = decode_rows(encoded, &descriptions, MAX_CHECKER_ROW_BYTES).map_err(|_| Malformed)?;
     let [row] = rows.as_slice() else {
         return Err(Malformed);
     };
-    if row.key != CHECKER_SELECTOR {
+    if row.key != selector {
         return Err(Malformed);
     }
     let Value::Record(values) = &row.value else {
         return Err(Malformed);
     };
-    if values.len() != 5 {
+    let reflections = row.key == CHECKER_REFLECTION_SELECTOR;
+    if values.len() != 5 + usize::from(reflections) {
         return Err(Malformed);
     }
     let family = text_value(&values[0].value)?;
     let flattened = text_values(&values[1].value)?;
+    let mut fields = decoded_fields(flattened)?;
+    if fields
+        .iter()
+        .any(|field| field.family == "signature-reflection" && (reflections || field.selector == "typed"))
+    {
+        return Err(Malformed);
+    }
+    if reflections {
+        restore_reflection_fields(&values[5].value, &mut fields)?;
+    }
     let record = CheckedRecord {
         profile: text_value(&values[3].value)?,
         owner: text_value(&values[2].value)?,
         root: text_value(&values[4].value)?,
         family: read_family(&family)?,
-        fields: decoded_fields(flattened)?,
+        fields,
     };
     validate(&record)?;
     Ok(record)
+}
+
+/// Select the supplied model from the reference prelude before opening any fields.
+fn checker_reference_selector(encoded: &[u8]) -> Result<&[u8], CodecFault> {
+    let mut encoded = encoded.strip_prefix(b"CRMB\x01\x01\x00").ok_or(Malformed)?;
+    let mut frame = read_frame(&mut encoded).map_err(|_| Malformed)?;
+    if !encoded.is_empty() || read_length(&mut frame).map_err(|_| Malformed)? != 1 {
+        return Err(Malformed);
+    }
+    let mut shape = frame.strip_prefix(&[1]).ok_or(Malformed)?;
+    let selector = read_frame(&mut shape).map_err(|_| Malformed)?;
+    if selector == CHECKER_SELECTOR || selector == CHECKER_REFLECTION_SELECTOR {
+        Ok(selector)
+    } else {
+        Err(Malformed)
+    }
+}
+
+/// Rejoin reflection nodes with the transient primitive row interface used by native checker restoration.
+fn restore_reflection_fields(value: &Value, fields: &mut Vec<CanonicalField>) -> Result<(), CodecFault> {
+    let Value::List(reflections) = value else {
+        return Err(Malformed);
+    };
+    if reflections.is_empty() || reflections.len() > MAX_FIELDS.saturating_sub(fields.len()) {
+        return Err(Malformed);
+    }
+    let mut previous = "";
+    let tail = fields.split_off(fields.partition_point(|field| field.family.as_str() < "signature-reflection"));
+    for reflection in reflections {
+        let Value::Tuple(items) = reflection else {
+            return Err(Malformed);
+        };
+        let [Value::Text(node), Value::Binary(bytes)] = items.as_slice() else {
+            return Err(Malformed);
+        };
+        if node.as_str() <= previous || bytes.is_empty() {
+            return Err(Malformed);
+        }
+        fields.push(CanonicalField {
+            family: "signature-reflection".into(),
+            node: node.clone(),
+            selector: "typed".into(),
+            values: vec![hexlify(bytes)],
+        });
+        previous = node;
+    }
+    fields.extend(tail);
+    Ok(())
 }
 
 /// Restore the ordered checker-field list from the Crumb list payload.
@@ -218,18 +302,25 @@ fn text_values(value: &Value) -> Result<Vec<String>, CodecFault> {
 }
 
 /// Declare the complete checker-record model while keeping its repeated wire header referenced.
-fn checker_description() -> Description {
-    model_description(
-        CHECKER_SELECTOR,
-        CHECKER_SCHEMA,
-        &[
-            ModelField::new(b"family", "family", "string"),
-            ModelField::new(b"fields", "fields", "list<string>"),
-            ModelField::new(b"owner_", "owner", "string"),
-            ModelField::new(b"profil", "profile", "string"),
-            ModelField::new(b"root__", "root", "string"),
-        ],
-    )
+fn checker_description(selector: &[u8]) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"family", "family", "string"),
+        ModelField::new(b"fields", "fields", "list<string>"),
+        ModelField::new(b"owner_", "owner", "string"),
+        ModelField::new(b"profil", "profile", "string"),
+        ModelField::new(b"root__", "root", "string"),
+    ];
+    let path = if selector == CHECKER_REFLECTION_SELECTOR {
+        fields.push(ModelField::new(
+            SIGNATURE_REFLECTION_FIELD,
+            "signature_reflections",
+            "list<tuple<string,binary>>",
+        ));
+        CHECKER_REFLECTION_SCHEMA
+    } else {
+        CHECKER_SCHEMA
+    };
+    model_description(selector, path, &fields)
 }
 
 /// Require one logical Crumb byte-string value.
