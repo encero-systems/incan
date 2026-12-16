@@ -31,7 +31,7 @@ pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments
     """Run or check a release entry with the seed's Platform and shipped standard Loaves."""
     program = match entry:
         "scripts/release.incn" => "scripts/release_program.incn"
-        "scripts/oven_tests.incn" => "scripts/oven_tests.incn"
+        "scripts/oven_tests.incn" => "scripts/oven_test_program.incn"
         _ => return Err(f"--seed-scripts has no entry {entry}")
     make_directory(location.lane)?
     held = io_result(location.lane.joinpath("seed-scripts").lock_exclusive())?

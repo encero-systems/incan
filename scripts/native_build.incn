@@ -133,6 +133,9 @@ pub def standard_profiles(generation: StandardGeneration) -> list[StandardProfil
         StandardGeneration.Candidate => return [StandardProfile.Release, StandardProfile.Debug]
 
 
+pub const BOOTSTRAP_OMITTED_STANDARD: FrozenList[str] = ["db", "incan_platform"]
+
+
 pub def build_support_tool(context: NativeContext, builder_home: Path) -> Result[Path, str]:
     """Build and install the isolated Incan native-description helper before source providers exist."""
     plan = support_build_plan(context, builder_home)?
@@ -229,7 +232,7 @@ pub def build_standard_packages(
         write(admitted, "")?
         build_standard_package(context, helper, STANDARD_PACKAGES[0], profile, admitted, phase_prefix)?
         for wave in standard_build_waves():
-            packages = [package for package in wave if not bootstrap or package not in ["db", "incan_platform"]]
+            packages = [package for package in wave if not bootstrap or package not in BOOTSTRAP_OMITTED_STANDARD]
             if len(packages) != 0:
                 build_standard_wave(context, helper, packages, profile, admitted, phase_prefix)?
     return Ok(None)
