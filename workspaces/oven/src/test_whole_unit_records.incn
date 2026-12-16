@@ -95,6 +95,90 @@ def whole_unit_build(binary: str, project: Path, store: Path) -> Result[JsonValu
     return command_proof(outcome.stdout)
 
 
+pub def test_checked_api_metadata_refusals_show_stable_codes() -> Result[None, str]:
+    """The checked API refusal identifies a parser error and an undeclared public library by their own codes."""
+    scratch = scratch_directory()?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    project = scratch.path().joinpath("checked_api")
+    store = scratch.path().joinpath("bakery")
+    make_directory(project.joinpath("src"))?
+    write(project.joinpath("loaf.toml"), "[project]\nname = \"checked_api\"\nversion = \"0.1.0\"\n")?
+    cases = [
+        ("pub def broken(:\n", "INCAN-P0001", "Expected identifier"),
+        ("from pub::unknown_library import value\n", "INCAN-I0001", "Unknown `pub::` library `unknown_library`"),
+    ]
+    mut missing: list[str] = []
+    for source, code, message in cases:
+        write(project.joinpath("src/lib.incn"), source)?
+        errors = checked_api_refusal(binary, project, store)?
+        assert message in errors and "src/lib.incn:1:" in errors, errors
+        if f"error[{code}]: {message}" not in errors:
+            missing.append(f"missing {code}:\n{errors}")
+    if len(missing) > 0:
+        return Err("\n".join(missing))
+    return Ok(None)
+
+
+pub def test_cold_dependent_library_reports_its_grammar_error_code() -> Result[None, str]:
+    """
+    1. Publish the grammar from a separate provider so the shared Bakery has its checked registration.
+    2. Check a fresh dependent with a cold copy of that provider, and require the syntax code, message and span.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = root.joinpath("bakery")
+    fixture = Path("tests/fixtures/cold-metadata-vocabulary")
+    # 1. Publish the registration selected by the dependent's source interface.
+    seed = root.joinpath("seed")
+    copy_query_provider(fixture, seed)?
+    outcome = Command
+        .new(binary)
+        .current_dir(seed.0)
+        .args(["build", "src/lib.incn"])
+        .env("INCAN_BAKERY", store.0)
+        .output()
+        .map_err((error) => str(error))?
+    assert outcome.status.success(), str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+
+    # 2. The dependent library and its local provider have no prior project outputs.
+    project = root.joinpath("consumer")
+    provider = project.joinpath("deps/queries")
+    copy_query_provider(fixture, provider)?
+    make_directory(project.joinpath("src"))?
+    write(project.joinpath("loaf.toml"), read(fixture.joinpath("dependent.toml"))?)?
+    accepted = read(fixture.joinpath("dependent.incn"))?
+    refused = accepted.replace("FROM marker()", "UNDECLARED marker()")
+    assert refused != accepted, "the dependency grammar control must change the FROM clause"
+    write(project.joinpath("src/lib.incn"), refused)?
+    errors = checked_api_refusal(binary, project, store)?
+    assert "Expected a clause in `query`" in errors and "UNDECLARED marker()" in errors, errors
+    assert "error[INCAN-P0001]" in errors, errors
+    assert not provider.joinpath("target/incan/vocabulary/register").is_file(), errors
+    return Ok(None)
+
+
+def copy_query_provider(fixture: Path, project: Path) -> Result[None, str]:
+    """Copy the same authored grammar into the seed and the dependent's cold provider."""
+    make_directory(project.joinpath("src"))?
+    write(project.joinpath("loaf.toml"), read(fixture.joinpath("loaf.toml"))?)?
+    write(project.joinpath("src/lib.incn"), read(fixture.joinpath("lib.incn"))?)?
+    return write(project.joinpath("src/vocab.incn"), read(fixture.joinpath("source-expression.incn"))?)
+
+
+def checked_api_refusal(binary: str, project: Path, store: Path) -> Result[str, str]:
+    """Return the checked API command's stderr after verifying that it refused the request."""
+    outcome = Command
+        .new(binary)
+        .current_dir(project.0)
+        .args(["tools", "metadata", "api", "src/lib.incn"])
+        .env("INCAN_BAKERY", store.0)
+        .output()
+        .map_err((error) => str(error))?
+    assert not outcome.status.success(), f"checked API accepted {project.0}"
+    return from_utf8(outcome.stderr).map_err((error) => str(error)).map((errors) => str(errors))
+
+
 pub def test_a_library_build_asked_for_its_graph_publishes_it() -> Result[None, str]:
     """
     A library built by the records engine with `--codegraph` publishes its checked graph and callable ownership.

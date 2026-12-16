@@ -75,13 +75,35 @@ const REFUSAL_CERTIFICATE: &str = "incan.compiler-refusal/1\n";
 /// failure. Without `--certify PATH` it certifies nothing. The path travels with the request, so a short-lived process
 /// and the resident worker certify the same outcomes, and it crosses a rustc handoff to the process that runs rustc.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RefusalReceipt(Option<PathBuf>);
+#[serde(transparent)]
+pub(crate) struct RefusalReceipt {
+    certificate: Option<PathBuf>,
+    /// Source-interface refusals display the codes used in structured check reports.
+    #[serde(skip)]
+    phase_codes: bool,
+}
 
 impl RefusalReceipt {
+    /// Compilation can certify reproducible refusals and retains the existing command's diagnostic headings.
+    fn compilation(certificate: Option<PathBuf>) -> Self {
+        Self {
+            certificate,
+            phase_codes: false,
+        }
+    }
+
+    /// Source-interface checks show phase codes and never certify native build refusals.
+    fn source_interface() -> Self {
+        Self {
+            certificate: None,
+            phase_codes: true,
+        }
+    }
+
     /// Certify a refusal that unchanged inputs reproduce. A receipt that cannot be written only means the next
     /// unchanged compilation runs again.
     pub(crate) fn deterministic(&self) {
-        if let Some(path) = &self.0 {
+        if let Some(path) = &self.certificate {
             let _ = std::fs::write(path, REFUSAL_CERTIFICATE);
         }
     }
@@ -99,13 +121,13 @@ impl RefusalReceipt {
         if failure.reproducible() {
             self.deterministic();
         }
-        failure.render_human()
+        failure.render_human_with_phase_codes(self.phase_codes)
     }
 
     /// Append the warnings of a successful stage to this invocation's private companion. An empty companion
     /// certifies silent stages. The caller admits it only after normal compilation and input validation.
     fn checked_warnings<T, E>(&self, check: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
-        let Some(certificate) = self.0.as_ref().filter(|path| {
+        let Some(certificate) = self.certificate.as_ref().filter(|path| {
             path.extension()
                 .is_some_and(|extension| extension == "warning-certificate")
         }) else {

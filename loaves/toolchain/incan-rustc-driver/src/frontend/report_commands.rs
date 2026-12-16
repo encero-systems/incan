@@ -16,7 +16,7 @@ pub(crate) fn publish_checked_program(
         unit,
         rust,
         resident,
-        RefusalReceipt(None),
+        RefusalReceipt::compilation(None),
         dependencies.graph_body_records(),
         dependencies.graph_body_output,
         false,
@@ -42,7 +42,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
     let (kind, source, project_root) = (unit.kind, unit.source.clone(), unit.project_root.clone());
     let overflow_checks = unit.profile != "release";
     let rust = dependencies.rust_facts();
-    let receipt = RefusalReceipt(None);
+    let receipt = RefusalReceipt::compilation(None);
     let loaves = unit.loaves.clone();
     let mut program = check_compilation_source(
         unit,
@@ -211,7 +211,7 @@ pub fn source_interface(arguments: &[String]) -> Result<(), Box<dyn std::error::
             &unit,
             &rust,
             false,
-            &RefusalReceipt(None),
+            &RefusalReceipt::source_interface(),
             dependencies.graph_body_records,
             None,
             true,

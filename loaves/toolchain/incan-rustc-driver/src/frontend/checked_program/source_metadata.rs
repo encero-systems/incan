@@ -27,7 +27,7 @@ pub(in crate::frontend) fn checked_source_metadata(
     if unit.checked_context.is_some() {
         return Err("checked source metadata cannot use a native callable context".into());
     }
-    let receipt = RefusalReceipt(None);
+    let receipt = RefusalReceipt::source_interface();
     let request = AttemptRequest {
         unit,
         rust,

@@ -113,12 +113,18 @@ impl CliDiagnosticFailure {
     ///
     /// Warnings are deliberately excluded: they were already shown when they were produced.
     pub fn render_human(&self) -> String {
+        self.render_human_with_phase_codes(false)
+    }
+
+    /// Render source-highlighted failures, optionally using the report's catalog code for the producing phase.
+    pub fn render_human_with_phase_codes(&self, phase_codes: bool) -> String {
         let mut rendered = String::new();
         for diagnostic in &self.diagnostics {
             rendered.push_str(&diagnostics::format_error_with_related_sources(
                 &diagnostic.file_path,
                 &diagnostic.source,
                 &diagnostic.error,
+                phase_codes.then_some(diagnostic.phase),
                 |origin| {
                     self.related_sources
                         .get(origin)

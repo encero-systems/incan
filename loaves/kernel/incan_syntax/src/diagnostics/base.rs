@@ -8,6 +8,7 @@ use std::io::IsTerminal;
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 use serde::{Deserialize, Serialize};
 
+use super::stable::{DiagnosticPhase, code_for_error};
 use crate::ast::Span;
 
 /// A secondary source location that explains one compiler diagnostic.
@@ -438,20 +439,22 @@ impl std::fmt::Display for ErrorKind {
 /// Produces a rustc-style diagnostic with a header, source line, underline caret, notes and hints. Useful for
 /// CLI error handling where errors are collected into a `Result` instead of printed immediately.
 pub fn format_error(file_name: &str, source: &str, error: &CompileError) -> String {
-    format_error_with_related_sources(file_name, source, error, |_| None)
+    format_error_with_related_sources(file_name, source, error, None, |_| None)
 }
 
 /// Format a diagnostic while resolving related declarations into the source files their canonical origins own.
 ///
 /// A declaration whose source is unavailable remains a named package/module note; its provider-local byte offsets
 /// are never interpreted in the primary file's coordinate system.
+/// With a phase, the heading uses the same catalog code as the structured report.
 pub fn format_error_with_related_sources<'a>(
     file_name: &str,
     source: &str,
     error: &CompileError,
+    phase: Option<DiagnosticPhase>,
     source_for_origin: impl FnMut(&SymbolOrigin) -> Option<(&'a str, &'a str)>,
 ) -> String {
-    format_error_at_sources(file_name, source, error, source_for_origin, None)
+    format_error_at_sources(file_name, source, error, phase, source_for_origin, None)
 }
 
 /// One external annotation, in its own source coordinate system.
@@ -487,7 +490,7 @@ pub fn format_error_with_excerpt(
     error: &CompileError,
     excerpt: Option<SourceExcerpt<'_>>,
 ) -> String {
-    format_error_at_sources(file_name, source, error, |_| None, excerpt)
+    format_error_at_sources(file_name, source, error, None, |_| None, excerpt)
 }
 
 /// Use the same heading, annotations and help for every diagnostic, including cross-file and coordinate-only sites.
@@ -495,6 +498,7 @@ fn format_error_at_sources<'a>(
     file_name: &str,
     source: &str,
     error: &CompileError,
+    phase: Option<DiagnosticPhase>,
     mut source_for_origin: impl FnMut(&SymbolOrigin) -> Option<(&'a str, &'a str)>,
     excerpt: Option<SourceExcerpt<'_>>,
 ) -> String {
@@ -508,7 +512,8 @@ fn format_error_at_sources<'a>(
         ErrorKind::Error | ErrorKind::Syntax | ErrorKind::Type => red,
         ErrorKind::Warning | ErrorKind::Lint => yellow,
     };
-    let heading = match error.stable_code() {
+    let code = phase.map_or_else(|| error.stable_code(), |phase| Some(code_for_error(error, phase)));
+    let heading = match code {
         Some(code) => format!("{}[{code}]", severity_name(error.kind)),
         None => error.kind.to_string(),
     };

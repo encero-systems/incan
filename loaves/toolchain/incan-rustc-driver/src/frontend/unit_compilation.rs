@@ -128,7 +128,7 @@ impl<'a> UnitIntake<'a> {
         let (certificate, options) = crate::certified_options(&arguments[4..]);
         let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;
         unit.captured_sources = captured_sources.map(Path::to_path_buf);
-        let receipt = RefusalReceipt(certificate.map(Path::to_path_buf));
+        let receipt = RefusalReceipt::compilation(certificate.map(Path::to_path_buf));
         let dependencies = parse_dependencies(&unit, options, false, true)?;
         let selection = match &dependencies.plan_record_products {
             Some(products) => products.read_selection()?,
