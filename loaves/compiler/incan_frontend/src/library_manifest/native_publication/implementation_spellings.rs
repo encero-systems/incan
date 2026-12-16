@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 
 use incan_lang::interop::RustImplementedTrait;
 use internal_models_native::library_fact_values::{Metadata, project};
-use internal_models_native::library_trait_implementation::{decode_spellings, encode_spellings};
+use internal_models_native::library_trait_implementation::{
+    LEGACY_SPELLING_SUFFIX as LEGACY_SPELLING, TYPED_SPELLING_SUFFIX as TYPED_SPELLING, decode_spellings,
+    encode_spellings,
+};
 use sha2::{Digest, Sha256};
 
 use super::{LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, LibraryManifestError};
@@ -15,9 +18,6 @@ use crate::rust_abi_cache::Implementations;
 pub(super) type Substitutions = Vec<(u32, String)>;
 /// Shared names for the different checked views retained in one mixed Loaf.
 pub(super) type SpellingAliases = BTreeMap<LibraryDeclarationKey, LibraryDeclarationRow>;
-
-const LEGACY_SPELLING: &str = "#spelling:";
-const TYPED_SPELLING: &str = "#spelling-2:";
 
 /// Match a native view alias in the compiler's declaration namespace. Source paths cannot spell the suffix.
 pub(super) fn is_alias(key: &LibraryDeclarationKey) -> bool {

@@ -616,7 +616,8 @@ impl NativeLibraryReader {
             let alias = NativeAliasBinding {
                 key: key.clone(),
                 library: binding.library,
-                definition_path: fact_value::decode_embedded(binding.signature)?,
+                definition_path: internal_models_native::library_native_binding::decode(binding.signature)
+                    .map_err(invalid)?,
             };
             let target = alias_target(binding.references)?;
             let definition = self.read_definition(defining_library(&target)?, &target)?;

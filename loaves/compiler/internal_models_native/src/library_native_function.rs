@@ -43,8 +43,36 @@ static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
     )
 });
 
+/// The native callable fields shared by independently addressed functions and inherent methods.
+pub(crate) const CALLABLE_LAYOUT: &str = "tuple<boolean,list<tuple<string,string,list<string>,list<tuple<string,string>>>>,list<tuple<option<string>,string>>,option<tuple<boolean,boolean>>,string,list<string>,boolean>";
+
 /// Write the checked callable's native signature without repeating its declaration identity or source positions.
 pub fn encode(path: Option<&str>, signature: &RustFunctionSig, digest: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let [is_async, bounds, params, receiver, returns, generic, is_unsafe] = callable_fields(signature);
+    encode_graph_row(
+        ROOT,
+        &DESCRIPTION,
+        vec![
+            required_value(ASYNC, is_async),
+            required_value(BOUNDS, bounds),
+            required_value(DIGEST, Value::Binary(digest.to_vec())),
+            required_value(PARAMS, params),
+            required_value(PATH, option(path.map(|path| Value::Text(path.to_owned())))),
+            required_value(RECEIVER, receiver),
+            required_value(RETURN, returns),
+            required_value(TYPE_PARAMS, generic),
+            required_value(UNSAFE, is_unsafe),
+        ],
+    )
+}
+
+/// Encode an inherent method's own callable contract without inventing a separate definition or digest.
+pub(crate) fn callable(signature: &RustFunctionSig) -> Value {
+    Value::Tuple(Vec::from(callable_fields(signature)))
+}
+
+/// Write the same typed facts in either the function record or an owning type's method tuple.
+fn callable_fields(signature: &RustFunctionSig) -> [Value; 7] {
     let params = Value::List(
         signature
             .params
@@ -63,40 +91,37 @@ pub fn encode(path: Option<&str>, signature: &RustFunctionSig, digest: &[u8; 32]
             Value::Boolean(contract.returns_receiver_borrow),
         ])
     }));
-    encode_graph_row(
-        ROOT,
-        &DESCRIPTION,
-        vec![
-            required_value(ASYNC, Value::Boolean(signature.is_async)),
-            required_value(BOUNDS, encode_bounds(&signature.bounds)),
-            required_value(DIGEST, Value::Binary(digest.to_vec())),
-            required_value(PARAMS, params),
-            required_value(PATH, option(path.map(|path| Value::Text(path.to_owned())))),
-            required_value(RECEIVER, receiver),
-            required_value(RETURN, Value::Text(signature.return_type.clone())),
-            required_value(TYPE_PARAMS, texts(&signature.type_params)),
-            required_value(UNSAFE, Value::Boolean(signature.is_unsafe)),
-        ],
-    )
+    [
+        Value::Boolean(signature.is_async),
+        encode_bounds(&signature.bounds),
+        params,
+        receiver,
+        Value::Text(signature.return_type.clone()),
+        texts(&signature.type_params),
+        Value::Boolean(signature.is_unsafe),
+    ]
 }
 
 /// Restore the checked signature under its predecessor projection for native consumers and canonical hashing.
 pub fn read_metadata(bytes: Vec<u8>) -> Result<Metadata, String> {
+    if crate::library_native_macro_signature::matches(&bytes) {
+        return crate::library_native_macro_signature::read_metadata(&bytes);
+    }
     if !bytes.starts_with(b"CRMB\x01") {
         return crate::library_fact_values::read_embedded(bytes);
     }
     let fields = decode_graph_row(&bytes, ROOT, &DESCRIPTION, 9)?;
     let Ok(
         [
-            Value::Boolean(is_async),
-            Value::List(bounds),
+            is_async,
+            bounds,
             Value::Binary(digest),
-            Value::List(params),
+            params,
             path,
             receiver,
-            Value::Text(return_type),
-            type_params,
-            Value::Boolean(is_unsafe),
+            returns,
+            generic,
+            is_unsafe,
         ],
     ) = <[Value; 9]>::try_from(fields.into_iter().map(|field| field.value).collect::<Vec<_>>())
     else {
@@ -105,7 +130,37 @@ pub fn read_metadata(bytes: Vec<u8>) -> Result<Metadata, String> {
     if digest.len() != 32 {
         return Err("invalid Rust callable signature digest width".into());
     }
-    let signature = RustFunctionSig {
+    let signature = restore_fields([is_async, bounds, params, receiver, returns, generic, is_unsafe])?;
+    crate::library_fact_values::project(&Predecessor {
+        path: open_option(path)?.map(read_text).transpose()?,
+        kind: RustItemKind::Function(signature),
+        signature_digest: crate::hex_text::hexlify(&digest),
+    })
+}
+
+/// Open one inherent callable within its independently admitted owner signature.
+pub(crate) fn read_callable(value: Value) -> Result<RustFunctionSig, String> {
+    let Value::Tuple(fields) = value else {
+        return Err("invalid inherent callable signature".into());
+    };
+    restore_fields(fields.try_into().map_err(|_| "invalid inherent callable field count")?)
+}
+
+/// Reconstitute the checked callable facts without repeating their enclosing declaration.
+fn restore_fields(fields: [Value; 7]) -> Result<RustFunctionSig, String> {
+    let [
+        Value::Boolean(is_async),
+        Value::List(bounds),
+        Value::List(params),
+        receiver,
+        Value::Text(return_type),
+        type_params,
+        Value::Boolean(is_unsafe),
+    ] = fields
+    else {
+        return Err("invalid native callable signature fields".into());
+    };
+    Ok(RustFunctionSig {
         receiver_contract: open_option(receiver)?.map(read_receiver).transpose()?,
         type_params: strings(type_params)?,
         bounds: bounds.into_iter().map(read_bound).collect::<Result<Vec<_>, _>>()?,
@@ -113,11 +168,6 @@ pub fn read_metadata(bytes: Vec<u8>) -> Result<Metadata, String> {
         return_type,
         is_async,
         is_unsafe,
-    };
-    crate::library_fact_values::project(&Predecessor {
-        path: open_option(path)?.map(read_text).transpose()?,
-        kind: RustItemKind::Function(signature),
-        signature_digest: crate::hex_text::hexlify(&digest),
     })
 }
 

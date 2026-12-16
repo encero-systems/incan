@@ -317,27 +317,8 @@ pub fn library_declaration_hash(
     canonical: bool,
 ) -> Result<(&'static [u8], Vec<u8>), String> {
     let mut fields = declaration_fields(kind, name, encoded)?;
-    if canonical
-        && matches!(
-            kind,
-            LibraryDeclarationKind::Function
-                | LibraryDeclarationKind::TraitImplementation
-                | LibraryDeclarationKind::Const
-                | LibraryDeclarationKind::Static
-        )
-        && let Some(field) = fields.iter_mut().find(|field| field.identity == SIGNATURE)
-        && let Value::Binary(bytes) = &mut field.value
-        && bytes.starts_with(b"CRMB\x01")
-    {
-        let typed = std::mem::take(bytes);
-        let signature = match kind {
-            LibraryDeclarationKind::Function => crate::library_native_function::read_metadata(typed)?,
-            LibraryDeclarationKind::Const | LibraryDeclarationKind::Static => {
-                crate::library_native_constant::read_metadata(typed)?
-            }
-            _ => crate::library_trait_implementation::read_metadata(typed)?,
-        };
-        *bytes = crate::library_fact_values::encode_embedded(&signature)?;
+    if canonical {
+        canonicalize_native_signature(kind, &mut fields)?;
     }
     let projection = if canonical {
         Projection::Canonical
@@ -347,6 +328,50 @@ pub fn library_declaration_hash(
     let hash = value_hash(Value::Record(fields), &projection, &mut operation_budget(0)?, false)
         .map_err(|error| internal_models_bindings::crumb_message(&error))?;
     Ok((library_declaration_schema_hash(kind)?, hash.digest))
+}
+
+/// Normalize only the selected declaration's canonical value, independent of how its signature was stored.
+fn canonicalize_native_signature(kind: LibraryDeclarationKind, fields: &mut [ValueField]) -> Result<(), String> {
+    let rust = fields
+        .iter()
+        .any(|field| field.identity == LANGUAGE && matches!(&field.value, Value::Text(language) if language == "rust"));
+    let spelling = kind == LibraryDeclarationKind::Alias
+        && fields.iter().any(|field| {
+            field.identity == IDENTITY
+                && matches!(&field.value, Value::Text(identity)
+                if identity.contains(crate::library_trait_implementation::TYPED_SPELLING_SUFFIX))
+        });
+    let Some(field) = fields.iter_mut().find(|field| field.identity == SIGNATURE) else {
+        return Err("missing library declaration signature field".into());
+    };
+    let Value::Binary(bytes) = &mut field.value else {
+        return Err("invalid library declaration signature field".into());
+    };
+    if bytes.is_empty() || spelling {
+        return Ok(());
+    }
+    if !rust {
+        return Ok(());
+    }
+    if !bytes.starts_with(b"CRMB\x01") && !crate::library_native_macro_signature::matches(bytes) {
+        return Ok(());
+    }
+    let typed = std::mem::take(bytes);
+    let value = match kind {
+        LibraryDeclarationKind::Function => crate::library_native_function::read_metadata(typed)?,
+        LibraryDeclarationKind::Const | LibraryDeclarationKind::Static => {
+            crate::library_native_constant::read_metadata(typed)?
+        }
+        LibraryDeclarationKind::TraitImplementation => crate::library_trait_implementation::read_metadata(typed)?,
+        LibraryDeclarationKind::Trait => crate::library_native_trait::read_metadata(typed)?,
+        LibraryDeclarationKind::Alias => crate::library_native_binding::read_metadata(typed)?,
+        LibraryDeclarationKind::Class | LibraryDeclarationKind::Enum | LibraryDeclarationKind::TypeAlias => {
+            crate::library_native_type::read_metadata(typed, kind)?
+        }
+        _ => return Err("unregistered typed library declaration signature".into()),
+    };
+    *bytes = crate::library_fact_values::encode_embedded(&value)?;
+    Ok(())
 }
 
 /// Return the exact admitted declaration fields and model to the COMIC view.
