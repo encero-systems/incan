@@ -1,0 +1,284 @@
+"""Translate declaration and call coordinates in a native DWARF 4 object."""
+
+from std.io import BytesIO, Endian, _BytesIO
+from pub::incan_platform.error_text import io_result
+from loaf.dwarf_line_program import LineAnchor, LineCoordinate, Reader, authored_at, skip_attribute, write_leb
+
+const DECLARATION: tuple[int, int, int] = (58, 59, 57)
+const CALL: tuple[int, int, int] = (88, 89, 87)
+const DATA4: int = 6
+const REF4: int = 19
+const RELATIVE_REFERENCES: FrozenList[int] = [17, 18, REF4, 20, 21]
+
+
+model Attribute:
+    """The original form of an attribute and the form in the authored unit."""
+
+    name: int
+    form: int
+    authored_form: int
+
+
+model Abbreviation:
+    """A DIE descriptor and its ordered fields."""
+
+    tag: int
+    children: int
+    attributes: list[Attribute]
+
+
+model Reference:
+    """A rewritten reference field that will be bound to the target DIE's new offset."""
+
+    field: int
+    target: int
+
+
+pub model DebugAttributes:
+    """Authored debug bytes and the new offset of each original relocation operand."""
+
+    pub info: bytes
+    pub abbreviations: bytes
+    pub operands: list[DebugOperand]
+    pub dies: Dict[int, int]
+
+
+pub model DebugOperand:
+    """The extent of an unchanged field that can contain a relocation operand."""
+
+    pub native_start: int
+    pub native_end: int
+    pub authored_start: int
+
+
+class AttributeWriter:
+    """Keep the original fields, the new DIE inventory, and the still unresolved references."""
+
+    pub input: Reader
+    pub output: _BytesIO
+    pub address_size: int
+    pub dies: Dict[int, int] = {}
+    pub operands: list[DebugOperand] = []
+    pub references: list[Reference] = []
+    pub changed: bool = false
+
+    pub def entry(
+        mut self, table: Dict[int, Abbreviation], files: list[str], positions: Dict[str, list[LineAnchor]],
+    ) -> Result[None, str]:
+        """Bind the file index before translating coordinates, regardless of attribute order."""
+        self.dies[self.input.offset] = self.output.tell()
+        code = self.input.leb()?
+        write_leb(self.output, code, false)?
+        if code == 0:
+            return Ok(None)
+        if code not in table:
+            return Err("DWARF entry references an absent abbreviation")
+        attributes = table[code].attributes
+        mut values: Dict[int, int] = {}
+        mut starts: list[int] = []
+        for attribute in attributes:
+            starts.append(self.input.offset)
+            if source_attribute(attribute.name) or reference_form(attribute.form):
+                values[attribute.name] = number(self.input, attribute.form)?
+            else:
+                skip_attribute(self.input, attribute.form, self.address_size)?
+        starts.append(self.input.offset)
+        replacements = authored_values(values, files, positions)?
+        for index in range(len(attributes)):
+            attribute = attributes[index]
+            start = starts[index]
+            if reference_form(attribute.form):
+                self.references.append(Reference(field=self.output.tell(), target=values[attribute.name]))
+                write_word(self.output, 0)?
+            elif coordinate_attribute(attribute.name):
+                native = values[attribute.name]
+                authored = replacements.get(attribute.name, native)
+                self.changed = self.changed or native != authored
+                write_word(self.output, authored)?
+            else:
+                end = starts[index + 1]
+                if end > start:
+                    self.operands.append(DebugOperand(
+                        native_start=start, native_end=end, authored_start=self.output.tell(),
+                    ))
+                    _ = io_result(self.output.write_bytes(self.input.data[start:end]))?
+        return Ok(None)
+
+    pub def bind_references(self) -> Result[None, str]:
+        """Resolve the selected unit's references to DIE boundaries after field widths are final."""
+        for reference in self.references:
+            if reference.target not in self.dies:
+                return Err("DWARF entry reference does not name a DIE in its object")
+            _ = io_result(self.output.seek(reference.field, 0))?
+            write_word(self.output, self.dies[reference.target])?
+        return Ok(None)
+
+
+pub def authored_debug_attributes(
+    info: bytes, abbreviations: bytes, files: list[str], positions: Dict[str, list[LineAnchor]],
+) -> Result[Option[DebugAttributes], str]:
+    """
+    Rewrite a DWARF 4 object's source attributes against its selected line file inventory.
+
+    1. Read the bounded compilation unit and its abbreviations.
+    2. Rewrite declaration and call coordinates, using four-byte fields for positions and references.
+    3. Bind DIE references after all field widths are settled.
+    """
+    # 1. Other objects do not need a new abbreviation table or DIE offsets.
+    if len([file for file in files if file in positions]) == 0:
+        return Ok(None)
+    mut reader = Reader(data=info)
+    size = reader.word(4)?
+    if size != len(info) - 4 or reader.word(2)? != 4:
+        return Err("authored attributes require one DWARF32 version 4 object unit")
+    offset = reader.word(4)?
+    address_size = reader.byte()?
+    if address_size not in [4, 8]:
+        return Err("DWARF object has an unsupported address size")
+    table, codes = read_abbreviations(abbreviations, offset)?
+    # 2. The new unit owns its abbreviated forms, including coordinates that outgrow the original fields.
+    output = BytesIO(info[:reader.offset])
+    _ = io_result(output.seek(0, 2))?
+    mut writer = AttributeWriter(
+        input=reader, output=output, address_size=address_size,
+        operands=[DebugOperand(native_start=0, native_end=reader.offset, authored_start=0)],
+    )
+    while writer.input.offset < len(info):
+        writer.entry(table, files, positions)?
+    if not writer.changed:
+        return Ok(None)
+    # 3. Record the original operand locations for the object's relocation table.
+    end = output.tell()
+    writer.bind_references()?
+    _ = io_result(output.seek(0, 0))?
+    write_word(output, end - 4)?
+    _ = io_result(output.seek(6, 0))?
+    write_word(output, 0)?
+    return Ok(Some(DebugAttributes(
+        info=output.getvalue(), abbreviations=write_abbreviations(table, codes)?, operands=writer.operands,
+        dies=writer.dies,
+    )))
+
+
+pub def relocated_debug_operand(operands: list[DebugOperand], original: int) -> Option[int]:
+    """Keep offsets within copied blocks such as DW_OP_addr inside a location expression."""
+    mut first = 0
+    mut stop = len(operands)
+    while first < stop:
+        middle = first + (stop - first) // 2
+        if operands[middle].native_end <= original:
+            first = middle + 1
+        else:
+            stop = middle
+    if first < len(operands):
+        operand = operands[first]
+        if original >= operand.native_start:
+            return Some(operand.authored_start + original - operand.native_start)
+    return None
+
+
+def read_abbreviations(data: bytes, offset: int) -> Result[tuple[Dict[int, Abbreviation], list[int]], str]:
+    """Read each unique abbreviation in its encoded order."""
+    mut reader = Reader(data=data, offset=offset)
+    mut table: Dict[int, Abbreviation] = {}
+    mut codes: list[int] = []
+    while true:
+        code = reader.leb()?
+        if code == 0:
+            return Ok((table, codes))
+        if code in table:
+            return Err("DWARF object repeats an abbreviation code")
+        tag = reader.leb()?
+        children = reader.byte()?
+        table[code] = Abbreviation(tag=tag, children=children, attributes=read_attributes(reader)?)
+        codes.append(code)
+
+
+def read_attributes(mut reader: Reader) -> Result[list[Attribute], str]:
+    """Require forms whose extent and possible DIE reference are known."""
+    mut attributes: list[Attribute] = []
+    while true:
+        name = reader.leb()?
+        form = reader.leb()?
+        if name == 0 and form == 0:
+            return Ok(attributes)
+        if name == 0 or form in [0, 22, 33]:
+            return Err("DWARF object abbreviation has an unsupported attribute form")
+        mut authored_form = form.clone()
+        if coordinate_attribute(name):
+            authored_form = DATA4
+        elif form in RELATIVE_REFERENCES:
+            authored_form = REF4
+        attributes.append(Attribute(name=name, form=form, authored_form=authored_form))
+
+
+def write_abbreviations(table: Dict[int, Abbreviation], codes: list[int]) -> Result[bytes, str]:
+    """Serialize the forms of the rewritten unit under their original abbreviation codes."""
+    output = BytesIO(b"")
+    for code in codes:
+        abbreviation = table[code]
+        write_leb(output, code, false)?
+        write_leb(output, abbreviation.tag, false)?
+        write_leb(output, abbreviation.children, false)?
+        for attribute in abbreviation.attributes:
+            write_leb(output, attribute.name, false)?
+            write_leb(output, attribute.authored_form, false)?
+        _ = io_result(output.write_bytes(b"\x00\x00"))?
+    _ = io_result(output.write_bytes(b"\x00"))?
+    return Ok(output.getvalue())
+
+
+def authored_values(
+    values: Dict[int, int], files: list[str], positions: Dict[str, list[LineAnchor]],
+) -> Result[Dict[int, int], str]:
+    """Translate only coordinates whose DWARF file entry names the selected source."""
+    mut replacements: Dict[int, int] = {}
+    for file, line, column in [DECLARATION, CALL]:
+        if file not in values or line not in values or values[line] == 0 or values[file] == 0:
+            continue
+        if values[file] > len(files):
+            return Err("DWARF source attribute names a file outside the selected line program")
+        path = files[values[file] - 1]
+        if path in positions:
+            point = LineCoordinate(line=values[line], column=values.get(column, 0))
+            authored = authored_at(point, positions[path])
+            replacements[line] = authored.line
+            if column in values:
+                replacements[column] = authored.column
+    return Ok(replacements)
+
+
+def coordinate_attribute(name: int) -> bool:
+    """Match the two line/column pairs whose fields may grow."""
+    return name in [57, 59, 87, 89]
+
+
+def source_attribute(name: int) -> bool:
+    """Include the file indexes used to select the position map."""
+    return name in [58, 88] or coordinate_attribute(name)
+
+
+def reference_form(form: int) -> bool:
+    """Recognize DIE offsets, including section-relative offsets in this single-unit object."""
+    return form == 16 or form in RELATIVE_REFERENCES
+
+
+def number(mut reader: Reader, form: int) -> Result[int, str]:
+    """Decode a DWARF 4 unsigned coordinate or object-local reference."""
+    match form:
+        11 | 17 => return reader.word(1)
+        5 | 18 => return reader.word(2)
+        6 | 16 | 19 => return reader.word(4)
+        7 | 20 => return reader.word(8)
+        15 | 21 => return reader.leb()
+        _ => return Err("DWARF source coordinate or DIE reference uses an unexpected form")
+
+
+def write_word(output: _BytesIO, value: int) -> Result[None, str]:
+    """Write one DWARF32 coordinate or offset after checking its range."""
+    converted: Option[u32] = value.try_resize()
+    match converted:
+        Some(word) =>
+            _ = io_result(output.write(word, Endian.Little))?
+            return Ok(None)
+        None => return Err("authored debug coordinate or extent exceeds DWARF32")
