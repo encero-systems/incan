@@ -14,6 +14,7 @@ from pub::incan_platform.ipc import session_id
 from pub::incan_platform.job_tokens import job_fifo_bytes, make_job_fifo, open_job_fifo, return_job_bytes, take_job_bytes
 from pub::incan_platform.probes import allowed_cpus
 from pub::incan_platform.process_lease import ProcessLease, held as lease_held, hold_for_owner
+from compiler_allocator import compiler_allocator_flags
 from decimal_text import digits_only
 from files import make_directory
 from home_paths import home
@@ -236,9 +237,14 @@ pub class NativeJobPermit:
         """Keep the caller's lifetime and FIFO alive from the committed take through its terminal."""
         return NativeJobPermit(pool=pool, charge=charge, file=Rc.new(RefCell.new(file)), owner=owner)
 
-    pub def attach(self, mut command: BorrowedMut[Command]) -> Result[None, str]:
+    pub def attach(
+        self, mut command: BorrowedMut[Command], reclaim_large_allocations: bool = false,
+    ) -> Result[None, str]:
         """Give the embedded driver the launch-only binding after stripping the caller's job variables."""
-        command.env("MAKEFLAGS", self.pool.flags()?)
+        mut flags = self.pool.flags()?
+        if reclaim_large_allocations:
+            flags = compiler_allocator_flags(command, flags)
+        command.env("MAKEFLAGS", flags)
         return Ok(None)
 
     pub def finish(mut self) -> Result[None, str]:

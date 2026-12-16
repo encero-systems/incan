@@ -1,0 +1,32 @@
+"""Select the Darwin launch allocator settings without changing a compiler's authored environment."""
+
+from rust::std::env::consts import OS
+from rust::std::process import Command
+from request_environment import environment_value
+
+
+pub def economical_allocator() -> dict[str, str]:
+    """Ask Apple's allocator to return freed pages and drop its large allocation cache."""
+    if OS == "macos":
+        return {"MallocSpaceEfficient": "1", "MallocAggressiveMadvise": "1", "MallocLargeCache": "0"}
+    return {}
+
+
+pub def compiler_allocator_flags(mut command: BorrowedMut[Command], jobserver: str) -> str:
+    """
+    Set only allocator settings not already set or explicitly removed by a caller.
+    Name the added settings in the driver launch flags so it can remove them before compiling authored code.
+    """
+    settings = economical_allocator()
+    if len(settings) == 0:
+        return jobserver
+    mut selected: set[str] = set()
+    for name, _ in command.get_envs():
+        selected.add(str(name.to_string_lossy().into_owned()))
+    mut flags = jobserver.clone()
+    for name in sorted([key for key in settings.keys()]):
+        if name not in selected:
+            if let Ok(None) = environment_value(name):
+                command.env(name, settings[name])
+                flags += f" --incan-allocator={name}"
+    return flags
