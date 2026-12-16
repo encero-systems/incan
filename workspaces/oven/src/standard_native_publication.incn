@@ -4,12 +4,16 @@ from rust::incan_loaf_names import native_crate_name
 from std.environ import get_or
 from std.fs import Path
 from codegen import compiled_arguments
+from c_interop import archive_arguments
+from clove_link_records import CLOVE_LINKS, attach_clove_links, read_clove_links
 from compiler_worker import macro_handoff_status
 from files import read
 from graph_bindings import read_graph_bindings
 from graph_incan import inspect_prepared, publish_prepared_graph
 from native_macro_handoff import retire_native_macro_worker
 from publication import publish
+from registry_clove_links import published_clove_archives
+from target_selection import selected_target
 from toolchain import load_toolchain
 from unit import dependency_source_roots
 from unit_freshness import published_artifact_files, record, record_standard_graph, unit_key
@@ -47,6 +51,11 @@ pub def publish_prepared(arguments: list[str], open_callables: bool = false) -> 
     unit.open_native_callables = open_callables
     # 2. An input edit during compilation cannot be certified as the completed producer's identity.
     toolchain = load_toolchain()?
+    clove_selection = path.parent().joinpath(CLOVE_LINKS)
+    if clove_selection.is_file() and unit.kind == "library":
+        unit.c_archives = published_clove_archives(
+            Path(toolchain.registry_units), read_clove_links(clove_selection)?, selected_target(),
+        )?
     key = unit_key(unit, toolchain)?
     identity = Path(f"{path.0}.identity")
     if mode == "identify":
@@ -55,6 +64,7 @@ pub def publish_prepared(arguments: list[str], open_callables: bool = false) -> 
             unit.profile, key.codegen, unit.project_root, unit.kind in ["program", "test"],
             dependency_source_roots(unit), toolchain.sysroot,
         )?
+        native.extend(archive_arguments(unit.c_archives, false))
         if unit.open_native_callables:
             native.append("--open-native-callables")
         return publish(Path(f"{path.0}.arguments"), "\n".join(native))
@@ -79,7 +89,10 @@ pub def publish_prepared(arguments: list[str], open_callables: bool = false) -> 
         if unit_key(unit, toolchain)?.digest != key.digest:
             return Err("prepared unit inputs changed while compiling")
     # Checking-only interfaces have no native library; their emission mode already distinguishes their identity.
-    outputs = [artifact for artifact in published_artifact_files(directory, unit.package)? if artifact.is_file()]
+    mut outputs = [artifact for artifact in published_artifact_files(directory, unit.package)? if artifact.is_file()]
+    if len(unit.c_archives) > 0:
+        attach_clove_links(directory, unit.package)?
+        outputs.append(clove_selection)
     if len(outputs) == 0:
         return Err("native compilation published no unit payloads")
     record_standard_graph(directory, unit.package, key)?

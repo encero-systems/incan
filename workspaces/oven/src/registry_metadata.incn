@@ -32,7 +32,9 @@ pub def complete_legacy(units: list[RegistryUnit]) -> Result[list[RegistryUnit],
 
 def has_native_metadata(unit: RegistryUnit) -> bool:
     """A baked closure records the exact native identity or its producer's refusal; neither needs rediscovery."""
-    return unit.refusal != "" or (unit.recorded and unit.name != "" and unit.crate_hash != "" and unit.artifact != "")
+    return unit.refusal != "" or (
+        unit.recorded and unit.name != "" and unit.artifact != "" and (unit.kind == "clove" or unit.crate_hash != "")
+    )
 
 
 pub def completion_selection(rustc: str) -> Result[str, str]:
@@ -55,6 +57,8 @@ def completed_units(units: list[RegistryUnit], rustc: str, sysroot: str) -> Resu
     mut artifacts: Dict[str, str] = {}
     mut refusals: Dict[str, str] = {}
     for unit in units:
+        if unit.kind == "clove":
+            continue
         match unit_metadata(unit, rustc):
             Err(reason) => refusals[unit.entry] = reason
             Ok((artifact, printed, name, digest)) =>
@@ -71,6 +75,9 @@ def completed_units(units: list[RegistryUnit], rustc: str, sysroot: str) -> Resu
     mut completed: list[RegistryUnit] = []
     for original in units:
         mut unit = original.clone()
+        if unit.kind == "clove":
+            completed.append(unit)
+            continue
         if unit.entry in refusals:
             unit.refusal = refusals[unit.entry]
             completed.append(unit)

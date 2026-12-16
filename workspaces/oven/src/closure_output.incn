@@ -134,6 +134,8 @@ def write_unit(directory: Path, unit: RealizedUnit, profile: str, target: str) -
     """Copy the exact completed library, checked graph and portable inputs under the existing layout."""
     verify_library_publication(unit)?
     library = unit.library.path.name()
+    if let Some(receipt) = unit.clove_receipt:
+        return write_clove(directory, unit, receipt, profile, target)
     graph = unit.graph.path.name()
     portable = unit.portable.path.name()
     if not plain_name(library) or not plain_name(unit.crate_name) or not plain_name(unit.metadata_name):
@@ -146,6 +148,26 @@ def write_unit(directory: Path, unit: RealizedUnit, profile: str, target: str) -
     artifacts = directory.joinpath(root)
     make_directory(artifacts)?
     for file in [unit.library, unit.graph, unit.portable]:
+        copy_product(file, artifacts.joinpath(file.path.name()))?
+    verify_library_publication(unit)?
+    relative = root + library
+    record = unit_record(unit, profile, target, relative)
+    write_verified_json(artifacts.parent().joinpath("artifact.json"), record)?
+    return Ok(PackedUnit(artifact=relative, record=record))
+
+
+def write_clove(
+    directory: Path, unit: RealizedUnit, receipt: ProductFile, profile: str, target: str,
+) -> Result[PackedUnit, str]:
+    """Transport a C unit as one static archive and its typed receipt, beside the Rust units that link it."""
+    alias = unit.metadata_name
+    library = unit.library.path.name()
+    if unit.kind != "clove" or not plain_name(alias) or library != f"lib{alias}.a":
+        return Err(f"{unit.unit}: native closure has an invalid Clove archive")
+    root = f"entries/sha256-{unit.unit[7:]}/artifacts/"
+    artifacts = directory.joinpath(root)
+    make_directory(artifacts)?
+    for file in [unit.library, receipt]:
         copy_product(file, artifacts.joinpath(file.path.name()))?
     verify_library_publication(unit)?
     relative = root + library

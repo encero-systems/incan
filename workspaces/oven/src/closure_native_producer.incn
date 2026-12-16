@@ -1,11 +1,13 @@
 """Compile admitted source facets through Oven's ordinary Rust library producer."""
 
 from std.fs import Path
-from closure_compile import HOST_UNIT_PROFILE, NativeClosureContext, PreparedUnit, RealizedUnit
+from closure_cloves import PublishedCloveLink, PublishedCloves
+from closure_compile import HOST_UNIT_PROFILE, NativeClosureContext, PreparedUnit, RealizedEdge, RealizedUnit
 from closure_installed import resolve_bootstrap_installed, verify_bootstrap_payload
 from closure_realization import CompiledRustFacet, realize_compiled_units
 from compile_time_trust import decide
 from files import make_directory
+from loaf_local_graph import LocalFacet
 from registry_metadata import published_crate_identity
 from registry_units import RegistryUnits, ReusedRegistryUnit, sole_library
 from rust_activation import DependencyDomain, TargetConfiguration
@@ -34,13 +36,23 @@ pub def compile_native_units(
     prepare_archives: Callable[
         (PreparedUnit, Option[PreparedOut], Path, TargetConfiguration) -> Result[list[PublisherArchive], str]
     ],
+    cloves: PublishedCloves = PublishedCloves(),
 ) -> Result[list[RealizedUnit], str]:
     """Prepare all admitted Rust inputs before using the selected publisher or ordinary Rust compiler."""
     if len(units) == 0:
         return Ok([])
-    facets = ordered([unit.activation.facet for unit in units])?
+    rust_units = [unit for unit in units if unit.activation.facet.key() not in cloves.facets]
+    if len(rust_units) == 0:
+        return Ok(cloves.units)
+    mut selected_facets = [unit.activation.facet for unit in rust_units]
+    if len(cloves.facets) > 0:
+        for position in range(len(selected_facets)):
+            mut facet = selected_facets[position].clone()
+            facet.local = [edge for edge in facet.local if edge.key() not in cloves.facets]
+            selected_facets[position] = facet
+    facets = ordered(selected_facets)?
     validate_native_sources(facets)?
-    reader = units[0].activation.reader
+    reader = rust_units[0].activation.reader
     trust = decide(facets, context.work.0, false, reader)?
     if len(trust.missing) > 0:
         return Err(trust.stop())
@@ -58,9 +70,9 @@ pub def compile_native_units(
     )?
     mut by_facet: Dict[str, PreparedNativeFacet] = {}
     make_directory(context.work)?
-    for position in range(len(units)):
+    for position in range(len(rust_units)):
         work = context.work.joinpath(str(position))
-        selected = prepare_facet(units[position], work)?
+        selected = prepare_facet(rust_units[position], work)?
         by_facet[selected.unit.activation.facet.key()] = selected
     output = rust_output(context.work, context.profile)
     mut built: Dict[str, BuiltUnit] = {}
@@ -76,12 +88,18 @@ pub def compile_native_units(
                 ),
                 kind=selected.declared.kind, qualified_name=reused.unit.name, externs=[],
             )
-            None => compile_facet(selected, output, request, built, context.configuration, prepare_archives)?
+            None => compile_facet(
+                selected, facet, output, request, built, context.configuration, prepare_archives,
+                cloves.links.get(selected.unit.activation.binding.key(), []),
+            )?
         built[facet.key()] = result.library
         results[facet.key()] = result
     if let Some(boundary) = context.borrowed:
         verify_bootstrap_payload(boundary)?
-    return realize_compiled_units(units, results, rust_store()?, rustc, published_crate_identity, context.borrowed)
+    realized = realize_compiled_units(
+        rust_units, results, rust_store()?, rustc, published_crate_identity, context.borrowed,
+    )?
+    return Ok(realized + cloves.units)
 
 
 def prepare_facet(unit: PreparedUnit, work: Path) -> Result[PreparedNativeFacet, str]:
@@ -99,29 +117,43 @@ def prepare_facet(unit: PreparedUnit, work: Path) -> Result[PreparedNativeFacet,
 
 
 def compile_facet(
-    selected: PreparedNativeFacet, output: Path, base: RustBuild, built: Dict[str, BuiltUnit], configuration: TargetConfiguration,
+    selected: PreparedNativeFacet, facet: LocalFacet, output: Path, base: RustBuild, built: Dict[str, BuiltUnit],
+    configuration: TargetConfiguration,
     prepare_archives: Callable[
         (PreparedUnit, Option[PreparedOut], Path, TargetConfiguration) -> Result[list[PublisherArchive], str]
     ],
+    shared: list[PublishedCloveLink],
 ) -> Result[CompiledRustFacet, str]:
     """Bind verified published archives and return exactly the direct externs the producer received."""
     inputs = selected.inputs
-    archives = prepare_archives(selected.unit, inputs.out, selected.work, configuration)?
+    archives = prepare_archives(selected.unit, inputs.out, selected.work, configuration)? + [
+        link.archive for link in shared
+    ]
     if let Some(out) = inputs.out:
         verify_restored_out(out)?
     mut request = base.clone()
-    if selected.unit.activation.facet.domain == DependencyDomain.Host:
+    if facet.domain == DependencyDomain.Host:
         request.profile = HOST_UNIT_PROFILE
     request.publisher = Some(
         PublisherRustInputs(cfg=inputs.cfg, environment=inputs.environment, archives=archives, out=inputs.out),
     )
-    facet = selected.unit.activation.facet
     declared = selected.declared
     context = artifact_context(facet, declared, request.profile)?
     unit = compile_rust_library(facet, declared, output, request, built, [])?
     return Ok(
         CompiledRustFacet(
             library=unit, kind=declared.kind, qualified_name=f"{declared.crate_name}-{context}",
-            externs=unit.publisher_externs,
+            externs=unit.publisher_externs, cloves=verified_clove_edges(shared, unit.publisher_archives)?,
         ),
     )
+
+
+def verified_clove_edges(shared: list[PublishedCloveLink], observed: list[PublisherArchive]) -> Result[list[RealizedEdge], str]:
+    """Keep only archive edges that the ordinary Rust compile bound to the exact published Unit."""
+    mut edges: list[RealizedEdge] = []
+    for link in shared:
+        exact = [item for item in observed if item.shared and item.alias == link.archive.alias and item.unit == link.edge.unit]
+        if len(exact) != 1:
+            return Err(f"Rust compiler did not select the Clove archive {link.archive.alias} with Unit {link.edge.unit}")
+        edges.append(link.edge)
+    return Ok(edges)

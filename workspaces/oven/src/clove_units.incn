@@ -63,7 +63,7 @@ def c_compiler_override() -> str:
     return get_or(str(C_COMPILER_OVERRIDE), "")
 
 
-model CloveCompiler:
+pub model CloveCompiler:
     """The tools and platform files a Clove can use for one compilation."""
 
     pub c: str
@@ -132,13 +132,13 @@ pub model CloveUnit:
 
 
 
-model PlannedSource:
+pub model PlannedSource:
     """One source of a configuration, with the include roots and definitions of the entry that names it."""
 
-    path: str
-    kind: CSourceKind
-    include: list[str]
-    defines: Dict[str, str]
+    pub path: str
+    pub kind: CSourceKind
+    pub include: list[str]
+    pub defines: Dict[str, str]
 
 
 def fingerprint(inputs: list[str]) -> Result[str, str]:
@@ -172,7 +172,7 @@ def run(program: str, arguments: list[str], directory: str, managed: bool = fals
             return Ok(RustString.from_utf8_lossy(output.stdout).into_owned().strip())
 
 
-def clove_compiler(
+pub def clove_compiler(
     clove: str, preparation: Option[PreparationEvidence], installed: Option[CToolchainSelection],
 ) -> Result[CloveCompiler, str]:
     """Select the installed release or the explicit non-portable override for this request."""
@@ -214,6 +214,24 @@ def clove_compiler(
     return Ok(compiler)
 
 
+pub def issued_configuration(
+    name: str, root: Path, facet: CFacet, resolved: ResolvedConfiguration, planned: list[PlannedSource],
+    compiler: CloveCompiler, profile: str, directory: Path, identity: str,
+) -> Result[CloveConfigurationUnit, str]:
+    """Build the publisher's one admitted configuration through the same compiler as a local Clove."""
+    if not compiler.managed:
+        return Err(f"Clove `{name}`: publication requires the managed C toolchain")
+    return configuration_unit(name, root.0, facet, resolved, planned, compiler, profile, directory, identity)
+
+
+pub def configuration_identity(
+    name: str, root: Path, facet: CFacet, resolved: ResolvedConfiguration, planned: list[PlannedSource],
+    compiler: CloveCompiler, profile: str,
+) -> Result[str, str]:
+    """Key the selected compile by the same input selection as its typed receipt."""
+    return declared_identity(name, root.0, facet, resolved, planned, compiler, profile)
+
+
 pub def clove_unit(
     name: str, root: str, facet: CFacet, profile: str, artifact_root: str,
     preparation: Option[PreparationEvidence] = None,
@@ -234,7 +252,10 @@ pub def clove_unit(
             .joinpath(name.replace("/", "_"))
             .joinpath(configuration)
             .joinpath(profile)
-        configurations.append(configuration_unit(name, root, facet, resolved, planned, compiler, profile, directory)?)
+        identity = declared_identity(name, root, facet, resolved, planned, compiler, profile)?
+        configurations.append(
+            configuration_unit(name, root, facet, resolved, planned, compiler, profile, directory, identity)?,
+        )
     clang = match compiler.managed:
         true => compiler.c
         false => ""
@@ -326,7 +347,7 @@ pub def expanded(name: str, root: str, pattern: str) -> Result[list[str], str]:
     return Ok(sorted(matched))
 
 
-def planned_sources(
+pub def planned_sources(
     name: str,
     root: str,
     facet: CFacet,
@@ -415,9 +436,9 @@ def configuration_unit(
     compiler: CloveCompiler,
     profile: str,
     directory: Path,
+    identity: str,
 ) -> Result[CloveConfigurationUnit, str]:
     """Reuse the verified archive receipt, or compile and publish an updated receipt."""
-    identity = declared_identity(name, root, facet, resolved, planned, compiler, profile)?
     archive = directory.joinpath(f"lib{facet.library}.a")
     stamp = directory.joinpath(CLOVE_RECEIPT)
     label = f"unit {name} clove {resolved.name}"

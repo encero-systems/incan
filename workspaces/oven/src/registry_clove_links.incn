@@ -1,0 +1,61 @@
+"""Use the selected registry graph's exact target Clove archives at the native link."""
+
+from std.fs import Path
+from c_interop import LinkedArchive
+from clove_receipt import CLOVE_RECEIPT, read_receipt
+from registry_units import RegistryUnits
+from rust_registry import read_registry_units
+from unit_publication import publication
+
+
+pub def registry_clove_archives(registry: RegistryUnits, target: str) -> Result[list[LinkedArchive], str]:
+    """Keep the one retained archive and producer identity for each C library in the selected target graph."""
+    mut archives: list[LinkedArchive] = []
+    mut names: set[str] = set()
+    for unit in registry.units:
+        if unit.kind != "clove" or unit.domain != "target":
+            continue
+        path = Path(unit.artifact)
+        if unit.name == "" or unit.name in names or path.name() != f"lib{unit.name}.a":
+            return Err(f"{unit.loaf}: invalid or conflicting selected Clove archive")
+        proof = read_receipt(path.parent().joinpath(CLOVE_RECEIPT))?
+        identity, payload = publication(path)?
+        if identity != unit.entry or proof.archive != "sha256:" + payload or proof.target != target:
+            return Err(f"{unit.loaf}: registry Clove disagrees with its selected Unit or target")
+        names.add(unit.name)
+        archives.append(LinkedArchive(name=unit.loaf, path=path.0, link_name=unit.name, identity=identity, shared=true))
+    return Ok(archives)
+
+
+pub def published_clove_archives(path: Path, units: list[str], target: str) -> Result[list[LinkedArchive], str]:
+    """Relocate a library's exact portable C producer identities through the current installed registry."""
+    mut registry = read_registry_units(path, use_project_lock=false)?
+    wanted = set(units)
+    registry.units = [unit for unit in registry.units if unit.entry in wanted and unit.kind == "clove"]
+    if len(registry.units) != len(wanted):
+        return Err("published library names a Clove Unit absent from the installed registry")
+    return registry_clove_archives(registry, target)
+
+
+pub def merge_archives(first: list[LinkedArchive], reached: list[LinkedArchive]) -> Result[list[LinkedArchive], str]:
+    """Link one copy of each selected shared archive and refuse conflicting uses of the same link name."""
+    if len(reached) == 0:
+        return Ok(first)
+    mut combined = first.clone()
+    mut names = {archive.link_name: archive.identity for archive in first}
+    for archive in reached:
+        if archive.link_name in names:
+            if names[archive.link_name] != archive.identity:
+                return Err(f"conflicting native archives select the link name {archive.link_name}")
+        else:
+            combined.append(archive)
+            names[archive.link_name] = archive.identity
+    return Ok(combined)
+
+
+pub def rust_clove_link_arguments(registry: RegistryUnits, target: str) -> Result[list[str], str]:
+    """Supply raw rustc search paths and static library aliases for the graph's exact final native inputs."""
+    mut arguments: list[str] = []
+    for archive in registry_clove_archives(registry, target)?:
+        arguments.extend(["-L", "native=" + Path(archive.path).parent().0, "-l", "static=" + archive.link_name])
+    return Ok(arguments)

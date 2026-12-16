@@ -3,6 +3,7 @@
 from std.fs import Path
 from project_lock import LockCommand, LockResult, lock_project as installed_lock
 from closure_activation import activate_locked_units
+from closure_cloves import publish_cloves
 from closure_command import ClosureSourceAdmission, compile_closure_command
 from closure_compile import ActivatedUnit, ClosureOptions, ClosureProducer, FactContext, FactState, NativeClosureContext, PreparedUnit, RealizedUnit
 from closure_native_producer import compile_native_units
@@ -63,4 +64,4 @@ def publisher_fact(context: FactContext, unit: ActivatedUnit) -> Result[FactStat
 
 def compile_published(context: NativeClosureContext, units: list[PreparedUnit]) -> Result[list[RealizedUnit], str]:
     """Supply the one authenticated native archive producer to the ordinary Rust compiler callback."""
-    return compile_native_units(context, units, materialize_archives)
+    return compile_native_units(context, units, materialize_archives, publish_cloves(context, units)?)

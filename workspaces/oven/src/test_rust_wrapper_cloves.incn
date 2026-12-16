@@ -1,0 +1,196 @@
+"""An issued C configuration is a shared archive in the native source publisher."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.fs import Path
+from closure_fixture import archived, indexed, items, produce_closure, registry_entry, rooted, text
+from c_interop import LinkedArchive
+from clove_link_records import CLOVE_LINKS, read_clove_links, stage_clove_links
+from clove_units import CloveCompiler, clove_compiler
+from files import make_directory, parse_json, read, write
+from home_paths import TOOLCHAIN
+from lock_format import LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity, write_lock
+from observation import file_digest
+from pub::incan_platform.error_text import io_result
+from rust_target import compiler_version, host_triple
+from scratch import scratch_directory
+from toolchain import c_toolchain_selection, load_toolchain, rust_compiler
+
+const C_SOURCE: str = "int shared_clove(int x) { return x * FACTOR; }\n"
+const HASH: str = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+const WRAPPER: str = """unsafe extern "C" { fn shared_clove(input: i32) -> i32; }
+pub fn wrapped(input: i32) -> i32 { unsafe { shared_clove(input) } }
+"""
+
+const WRAPPER_MANIFEST: str = """[project]
+name = "crates-io/WRAPPER"
+version = "1.0.0"
+
+[dependencies]
+shared_clove = { loaf = "crates-io/shared-clove", version = "=1.0.0", default-features = false }
+
+[rust]
+type = "lib"
+edition = "2024"
+build-script = true
+
+[[rust.facts]]
+toolchain = "TOOLCHAIN"
+target = "TARGET"
+profile = "release"
+features = []
+cfg = []
+
+[[rust.facts.link]]
+name = "shared_clove"
+target = "TARGET"
+toolchain = "C_TOOL_PIN"
+platform-files = "C_PLATFORM_PIN"
+executable = { name = "clang", owner = "HASH", path = "bin/clang", digest = "HASH" }
+sources = [{ name = "source", kind = "file", path = "c/source.c", digest = "SOURCE" }]
+objects = [{ name = "source.o", language = "c", arguments = [
+    { literal = "-DFACTOR=2" }, { literal = "-c" }, { input = "source" }, { literal = "-o" }, { output = "source.o" },
+] }]
+library = { loaf = "crates-io/shared-clove", version = "1.0.0", configuration = "default" }
+"""
+
+
+model WrapperFixture:
+    """The ordinary local index, its canonical source archives and their resolved lock."""
+
+    root: Path
+    lock: Path
+    sources: Path
+    index: Path
+
+
+def issue(fixture: WrapperFixture, loaf: Path, name: str, target: str, edges: list[LockDependency]) -> Result[LockLoaf, str]:
+    """Issue a synthetic test Loaf without changing the existing registry fixture."""
+    digest = archived(loaf, fixture.sources)?
+    indexed(fixture.index, name, "1.0.0", read(loaf.joinpath("loaf.toml"))?, digest)?
+    return Ok(registry_entry(name, digest, target, [], edges))
+
+
+def edge(alias: str, loaf: str) -> LockDependency:
+    """Use one explicitly resolved source dependency in the fixture lock."""
+    return LockDependency(key=alias, loaf=f"crates-io/{loaf}", version="1.0.0", entry=f"sha256:{loaf}")
+
+
+def issued_clove(fixture: WrapperFixture, target: str, factor: str) -> Result[LockLoaf, str]:
+    """Issue the selected C facet with identical source bytes and a configuration supplied by the test."""
+    loaf = fixture.root.joinpath("shared-clove")
+    make_directory(loaf.joinpath("c"))?
+    write(loaf.joinpath("c/source.c"), C_SOURCE)?
+    write(loaf.joinpath("c/shared.h"), "int shared_clove(int x);\n")?
+    write(loaf.joinpath("loaf.toml"), """[project]
+name = "crates-io/shared-clove"
+version = "1.0.0"
+
+[c]
+library = "shared_clove"
+public-headers = ["c/shared.h"]
+
+[[c.compile]]
+sources = ["c/source.c"]
+
+[c.configurations.default.defines]
+FACTOR = "FACTOR_VALUE"
+""".replace("FACTOR_VALUE", factor))?
+    return issue(fixture, loaf, "shared-clove", target, [])
+
+
+def issued_wrapper(
+    fixture: WrapperFixture, name: str, compiler: str, target: str, c: CloveCompiler,
+) -> Result[LockLoaf, str]:
+    """Issue one Rust wrapper with its archived C evidence and a normal dependency edge to the Clove."""
+    loaf = fixture.root.joinpath(name)
+    make_directory(loaf.joinpath("c"))?
+    make_directory(loaf.joinpath("src"))?
+    native = loaf.joinpath("c/source.c")
+    write(native, C_SOURCE)?
+    manifest = WRAPPER_MANIFEST.replace("WRAPPER", name).replace("TOOLCHAIN", compiler).replace("TARGET", target)
+    pinned = manifest.replace("C_TOOL_PIN", c.identity).replace("C_PLATFORM_PIN", c.platform_identity)
+    write(loaf.joinpath("loaf.toml"), pinned.replace("HASH", HASH).replace("SOURCE", "sha256:" + file_digest(native)?))?
+    write(loaf.joinpath("src/lib.rs"), WRAPPER)?
+    return issue(fixture, loaf, name, target, [edge("shared_clove", "shared-clove")])
+
+
+def fixture_at(root: Path, rustc: str, factor: str) -> Result[WrapperFixture, str]:
+    """Select two independent Rust wrappers with one exact shared native dependency."""
+    compiler = compiler_version(rustc)?.split("\n")[0].strip()
+    target = host_triple(rustc)?
+    selected = clove_compiler("shared-clove", None, Some(c_toolchain_selection(load_toolchain()?)?))?
+    fixture = WrapperFixture(root=root, lock=root.joinpath("input.lock"), sources=root.joinpath("sources"), index=root.joinpath("index"))
+    rooted(fixture.index)?
+    native = issued_clove(fixture, target, factor)?
+    left = issued_wrapper(fixture, "wrapper-left", compiler, target, selected)?
+    right = issued_wrapper(fixture, "wrapper-right", compiler, target, selected)?
+    dependencies = [edge("left", "wrapper-left"), edge("right", "wrapper-right")]
+    mut lock = OvenLock(
+        format=1, mode="lowest", graph="", toolchain=LockToolchain(version=TOOLCHAIN, identity="fixture"),
+        loaves=[LockLoaf(name="app", version="1.0.0", origin="root", dependencies=dependencies), left, right, native],
+    )
+    lock.graph = graph_identity(lock)?
+    write_lock(fixture.lock, lock)?
+    return Ok(fixture)
+
+
+pub def test_rust_wrapper_links_shared_clove() -> Result[None, str]:
+    """Publish exactly one Clove for two wrappers and exercise both wrappers in the same native executable."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    rustc = rust_compiler(load_toolchain()?)
+    fixture = fixture_at(root, rustc, "2")?
+    output = root.joinpath("closure")
+    status, stdout, stderr = produce_closure(root, [fixture.lock], fixture.sources, fixture.index, output)?
+    assert status == 0i32, stdout + stderr
+    units = items(parse_json(read(output.joinpath("closure.json"))?)?, "units")?
+    natives = [entry for entry in units if text(entry, "kind")? == "clove"]
+    assert len(natives) == 1 and len(units) == 3, stdout + stderr
+    identity = text(natives[0], "unit")?
+    archive = output.joinpath(text(natives[0], "artifact")?)
+    assert stage_clove_links(root, [
+        LinkedArchive(name="shared-clove", path=archive.0, link_name="shared_clove", identity=identity, shared=true),
+    ])?
+    assert read_clove_links(root.joinpath(CLOVE_LINKS))? == [identity]
+    mut arguments = ["-L", "native=" + archive.parent().0]
+    for entry in units:
+        if text(entry, "kind")? == "clove":
+            continue
+        dependencies = items(entry, "dependencies")?
+        assert len(dependencies) == 1 and text(dependencies[0], "entry")? == identity
+        name = text(entry, "loaf")?.split("/")[-1].replace("-", "_")
+        artifact = output.joinpath(text(entry, "artifact")?)
+        defined = Command.new("nm").args(["-g", "--defined-only", artifact.0]).output().map_err((error) => str(error))?
+        assert defined.status.success(), str(from_utf8(defined.stderr).map_err((error) => str(error))?)
+        symbols = str(from_utf8(defined.stdout).map_err((error) => str(error))?)
+        assert " T _shared_clove" not in symbols and " T shared_clove" not in symbols, symbols
+        arguments.extend(["--extern", f"{name}={artifact.0}"])
+    return link_wrappers(root, rustc, arguments)
+
+
+def link_wrappers(root: Path, rustc: str, arguments: list[str]) -> Result[None, str]:
+    """Run the pinned native linker with both emitted wrappers and the one selected archive directory."""
+    main = root.joinpath("consumer.rs")
+    executable = root.joinpath("consumer")
+    write(main, "fn main() { assert_eq!(wrapper_left::wrapped(9) + wrapper_right::wrapped(12), 42); }\n")?
+    compiled = Command.new(rustc).args(
+        [main.0, "--edition", "2024", "-o", executable.0] + arguments,
+    ).output().map_err((error) => str(error))?
+    assert compiled.status.success(), str(from_utf8(compiled.stderr).map_err((error) => str(error))?)
+    ran = Command.new(executable.0).output().map_err((error) => str(error))?
+    assert ran.status.success(), str(from_utf8(ran.stderr).map_err((error) => str(error))?)
+    return Ok(None)
+
+
+pub def test_rust_wrapper_near_match_refused() -> Result[None, str]:
+    """An otherwise exact issued Clove with one changed definition cannot produce a native closure."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    fixture = fixture_at(root, rust_compiler(load_toolchain()?), "3")?
+    output = root.joinpath("closure")
+    status, _stdout, stderr = produce_closure(root, [fixture.lock], fixture.sources, fixture.index, output)?
+    assert status == 1i32, stderr
+    assert "Clove recipe mismatch" in stderr and "preprocessor definitions differ" in stderr, stderr
+    assert not output.exists(), "a near match published a native closure"
+    return Ok(None)

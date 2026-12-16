@@ -1,0 +1,241 @@
+"""Plan and publish the Clove dependencies reached by the ordinary native closure."""
+
+from std.fs import Path
+from bakery import bind_library_fact, lookup, selected_library_directory
+from c_facet import CFacet
+from clove_recipe import CheckedCloveRecipe, verify_clove_recipe, verify_clove_sources
+from clove_receipt import CLOVE_RECEIPT, read_receipt
+from clove_units import CloveCompiler, clove_compiler, configuration_identity, issued_configuration
+from closure_compile import NativeClosureContext, PreparedUnit, ProductFile, RealizedEdge, RealizedUnit, SelectedEdge
+from observation import file_digest
+from registry_units import ReusedRegistryUnit
+from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal_rust
+from rust_activation import target_matches
+from rust_link_records import CloveBinding, LinkRecord
+from rust_publisher_inputs import PublisherArchive
+from toolchain import c_toolchain_selection
+from unit_freshness import fingerprint
+from unit_publication import publication
+from error_text import intake_result
+
+
+pub model PublishedCloveLink:
+    """A retained static archive and the same exact Unit as an observed native edge."""
+
+    pub archive: PublisherArchive
+    pub edge: RealizedEdge
+
+
+pub model PublishedCloves:
+    """One realized archive per selected Clove and its uses by the activating Rust units."""
+
+    pub units: list[RealizedUnit] = []
+    pub links: Dict[str, list[PublishedCloveLink]] = {}
+    pub facets: set[str] = set()
+
+
+model ClovePlan:
+    """One exact C producer and the independently checked recipe it replaces."""
+
+    unit: PreparedUnit
+    facet: CFacet
+    recipe: CheckedCloveRecipe
+    selection: CloveBinding
+
+
+pub def publish_cloves(context: NativeClosureContext, requests: list[PreparedUnit]) -> Result[PublishedCloves, str]:
+    """
+    1. Bind each selected wrapper fact to an activated Clove and compare its recipe before compiling.
+    2. Materialize each distinct managed configuration once and project its exact identity into each Rust edge.
+    """
+    cloves = {unit.activation.binding.key(): unit for unit in requests if unit.activation.clove is not None}
+    if len(cloves) == 0:
+        for request in requests:
+            if let Some(fact) = request.fact:
+                if len([link for link in fact.links if link.clove is not None]) > 0:
+                    return Err(f"{request.activation.binding.source.loaf}: no issued Clove dependencies were selected")
+        return Ok(PublishedCloves())
+    mut plans: Dict[str, ClovePlan] = {}
+    mut edges: Dict[str, list[SelectedEdge]] = {}
+    # 1. Intake of all selected recipes precedes any C or Rust compilation.
+    for wrapper in requests:
+        if let Some(fact) = wrapper.fact:
+            for record in fact.links:
+                if let Some(binding) = record.clove:
+                    manifest = wrapper.activation.source_root.joinpath("loaf.toml").0
+                    active = target_matches(record.target, context.configuration, manifest, ["rust", "facts", "link"])
+                    if not intake_result(active)?:
+                        continue
+                    edge = clove_edge(wrapper, binding)?
+                    key = edge.binding.key()
+                    if key not in cloves:
+                        return Err(f"{manifest}: {binding.loaf} is not a selected Clove source facet")
+                    plan = checked_plan(cloves[key], wrapper, record, binding, context.configuration.triple)?
+                    if key in plans:
+                        prior = plans[key].recipe
+                        if (
+                            prior.configuration.name != plan.recipe.configuration.name or prior.digests != plan.recipe.digests
+                            or plans[key].selection.toolchain != binding.toolchain
+                            or plans[key].selection.platform_files != binding.platform_files
+                        ):
+                            return Err(f"{binding.loaf}: different Clove recipes enter the same native closure")
+                    else:
+                        plans[key] = plan
+                    parent = wrapper.activation.binding.key()
+                    edges[parent] = edges.get(parent, []) + [edge]
+    # 2. The selected toolchain is shared by the closure's Cloves.
+    compiler = clove_compiler("issued native closure", None, Some(c_toolchain_selection(context.toolchain)?))?
+    if not compiler.managed:
+        return Err("the native publisher requires a managed C toolchain for Cloves")
+    for plan in plans.values():
+        if plan.selection.toolchain != compiler.identity or plan.selection.platform_files != compiler.platform_identity:
+            return Err(f"{plan.selection.loaf}: issued Clove fact names another managed toolchain or platform files")
+        verify_clove_sources(plan.unit.activation.source_root, plan.recipe)?
+    store = rust_store()?
+    mut result = PublishedCloves(facets=set([unit.activation.facet.key() for unit in cloves.values()]))
+    mut products: Dict[str, RealizedUnit] = {}
+    for key in sorted([key for key in cloves.keys()]):
+        request = cloves[key]
+        if request.reused is None and key not in plans:
+            return Err(f"{request.activation.binding.source.loaf}: no exact wrapper fact for this Clove")
+        product = match request.reused:
+            Some(prior) => kept_clove(request, prior, compiler, plans.get(key))?
+            None => publish_clove(plans[key], compiler, context, store, len(result.units))?
+        result.units.append(product)
+        products[key] = product
+    for parent in edges.keys():
+        mut links: list[PublishedCloveLink] = []
+        for edge in edges[parent]:
+            clove = products[edge.binding.key()]
+            archive = PublisherArchive(
+                alias=clove.metadata_name, path=clove.library.path, unit=clove.unit,
+                digest=clove.library.digest, shared=true,
+            )
+            links.append(PublishedCloveLink(archive=archive, edge=RealizedEdge(selected=edge, unit=clove.unit)))
+        result.links[parent] = links
+    return Ok(result)
+
+
+def checked_plan(
+    selected: PreparedUnit, wrapper: PreparedUnit, link: LinkRecord, binding: CloveBinding, target: str,
+) -> Result[ClovePlan, str]:
+    """Compare the active issued dependency to the wrapper's exact typed harvest before native work starts."""
+    manifest = wrapper.activation.source_root.joinpath("loaf.toml").0
+    facet = match selected.activation.clove:
+        Some(found) => found
+        None => return Err(f"{manifest}: {binding.loaf} does not declare a C configuration")
+    if len(selected.activation.edges) != 0 or len(selected.activation.installed_edges) != 0:
+        return Err(f"{binding.loaf}: a publisher Clove requires a self-contained C facet")
+    if selected.activation.binding.target != target:
+        return Err(f"{binding.loaf}: the selected C toolchain does not compile for the wrapper's domain")
+    recipe = verify_clove_recipe(
+        binding.loaf, selected.activation.source_root, facet, binding.configuration, wrapper.activation.source_root, link,
+    ).map_err((error) => f"{manifest}: Clove recipe mismatch for {binding.loaf}: {error}")?
+    return Ok(ClovePlan(unit=selected, facet=facet, recipe=recipe, selection=binding))
+
+
+def kept_clove(
+    request: PreparedUnit, prior: ReusedRegistryUnit, compiler: CloveCompiler, plan: Option[ClovePlan],
+) -> Result[RealizedUnit, str]:
+    """Borrow the admitted C unit only when its typed receipt still describes the requested platform and recipe."""
+    unit = prior.unit
+    if unit.kind != "clove":
+        return Err(f"{unit.loaf}: reusable registry producer is not a Clove")
+    path = Path(unit.artifact)
+    receipt = path.parent().joinpath(CLOVE_RECEIPT)
+    observed = read_receipt(receipt)?
+    actual, digest = publication(path)?
+    if (
+        actual != unit.entry or observed.archive != "sha256:" + digest or observed.toolchain != compiler.identity
+        or observed.platform_files != compiler.platform_identity or observed.target != request.activation.binding.target
+    ):
+        return Err(f"{unit.loaf}: retained Clove differs from the selected producer or platform")
+    if let Some(selected) = plan:
+        inputs = configuration_identity(
+            unit.loaf, request.activation.source_root, selected.facet, selected.recipe.configuration,
+            selected.recipe.sources, compiler, unit.profile,
+        )?
+        _ = verify_reads(receipt, selected.recipe.digests, inputs)?
+    missing = ProductFile(path=Path(""), digest="")
+    return Ok(RealizedUnit(
+        binding=request.activation.binding, source_root=request.activation.source_root, edges=[], unit=unit.entry,
+        kind=unit.kind, crate_name="", metadata_name=unit.name, crate_hash="",
+        library=ProductFile(path=path, digest=observed.archive), graph=missing, portable=missing, reused=true,
+    ))
+
+
+def clove_edge(wrapper: PreparedUnit, selected: CloveBinding) -> Result[SelectedEdge, str]:
+    """Select the binding from the wrapper's independently activated native dependency graph."""
+    matches = [
+        edge for edge in wrapper.activation.edges
+        if edge.binding.source.loaf == selected.loaf and edge.binding.source.version == selected.version
+    ]
+    if len(matches) != 1:
+        return Err(f"{wrapper.activation.binding.source.loaf}: Clove {selected.loaf} needs one exact dependency edge")
+    return Ok(matches[0])
+
+
+def publish_clove(
+    plan: ClovePlan, compiler: CloveCompiler, context: NativeClosureContext, store: Path, position: int,
+) -> Result[RealizedUnit, str]:
+    """Bind the compiled archive and its typed receipt in a durable, content-checked Bakery unit."""
+    binding = plan.unit.activation.binding
+    source = binding.source
+    root = plan.unit.activation.source_root
+    recipe = plan.recipe
+    alias = plan.facet.library
+    directory = context.work.joinpath(f"clove-{position}")
+    inputs = configuration_identity(
+        source.loaf, root, plan.facet, recipe.configuration, recipe.sources, compiler, context.profile,
+    )?
+    identity = "sha256:" + fingerprint([
+        "incan.oven.issued-clove/1", source.issuer, source.loaf, source.version, str(source.revision),
+        source.checksum, plan.unit.activation.source.manifest_digest, inputs,
+    ])?
+    name = rust_unit_name("clove", alias, identity)
+    held = claim_rust(store, name)?
+    if lookup(store, name)? == Some(identity) and baked_rust(store, identity, directory, root.0, name)?:
+        if let Some(retained) = selected_library_directory(store, directory)?:
+            result = clove_product(plan, retained, identity, inputs)
+            _ = held
+            return result
+    compiled = issued_configuration(
+        source.loaf, root, plan.facet, recipe.configuration, recipe.sources, compiler, context.profile, directory,
+        inputs,
+    )?
+    archive = Path(compiled.archive)
+    receipt = directory.joinpath(CLOVE_RECEIPT)
+    verify_reads(receipt, recipe.digests, inputs)?
+    fact = seal_rust(store, identity, name, identity, [root.0], directory, [archive], [receipt], root.0, [])?
+    result = clove_product(plan, bind_library_fact(store, fact)?, identity, inputs)
+    _ = held
+    return result
+
+
+def clove_product(plan: ClovePlan, directory: Path, unit: str, inputs: str) -> Result[RealizedUnit, str]:
+    """Use only the retained archive with its verified contents and matching typed compile receipt."""
+    alias = plan.facet.library
+    archive = directory.joinpath(f"lib{alias}.a")
+    receipt = directory.joinpath(CLOVE_RECEIPT)
+    reads = verify_reads(receipt, plan.recipe.digests, inputs)?
+    actual, digest = publication(archive)?
+    if actual != unit or reads != "sha256:" + digest:
+        return Err(f"{archive.0}: published Clove archive differs from its selected receipt")
+    missing = ProductFile(path=Path(""), digest="")
+    return Ok(RealizedUnit(
+        binding=plan.unit.activation.binding, source_root=plan.unit.activation.source_root, edges=[], unit=unit,
+        kind="clove", crate_name="", metadata_name=alias, crate_hash="",
+        library=ProductFile(path=archive, digest=reads), graph=missing, portable=missing,
+        clove_receipt=Some(ProductFile(path=receipt, digest="sha256:" + file_digest(receipt)?)),
+    ))
+
+
+def verify_reads(receipt: Path, digests: Dict[str, str], inputs: str) -> Result[str, str]:
+    """Require the actual C dependency reads to be a subset of the authenticated harvested inventory."""
+    observed = read_receipt(receipt)?
+    if observed.inputs != inputs:
+        return Err(f"{receipt.0}: Clove receipt names another compile configuration")
+    for path, digest in observed.reads:
+        if digests.get(path, "") != "sha256:" + digest:
+            return Err(f"{path}: Clove compile read a file outside the harvested inventory")
+    return Ok(observed.archive)

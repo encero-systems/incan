@@ -18,6 +18,7 @@ pub model CompiledRustFacet:
     pub kind: str
     pub qualified_name: str
     pub externs: list[NativeCrate]
+    pub cloves: list[RealizedEdge] = []
 
 
 model ObservedProduct:
@@ -47,7 +48,8 @@ pub def realize_compiled_units(
             None => linked_edges(active.source_root, actual.externs, products, installed, shipped)?
         observed.append(
             RealizedUnit(
-                binding=active.binding, source_root=active.source_root, edges=edges, installed_edges=installed_edges, unit=artifacts.unit,
+                binding=active.binding, source_root=active.source_root, edges=edges + actual.cloves,
+                installed_edges=installed_edges, unit=artifacts.unit,
                 kind=actual.kind, crate_name=artifacts.crate_name, metadata_name=artifacts.metadata_name,
                 crate_hash=artifacts.crate_hash,
                 library=artifacts.library, graph=artifacts.graph, portable=artifacts.portable,

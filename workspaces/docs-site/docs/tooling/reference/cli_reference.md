@@ -226,7 +226,9 @@ It runs only on a toolchain the project's `requires-incan` admits. This command 
 
 The command writes `--out`, which must not exist, holding `closure.json` (`incan.oven.closure/1`) and an `entries/` directory. Every unit names the identity this Oven computed, its payload digest, the lock's registry, revision and archive checksum, its profile and features, and the entries it links. On success it prints `compiled N units into DIR; refused M` and exits `0`. A missing or mislabeled archive, a lock whose dependency graph differs from the one the manifests resolve, and two locks that bind one Loaf version to different revisions are refused before `--out` is written.
 
-A Loaf whose build fact for the selected binding has `[[rust.facts.link]]` records has its C objects compiled by the declared compiler from an owner named in `INCAN_OVEN_LINK_OWNERS`. The owner's inventory must have the recorded identity and its compiler the recorded digest. Oven writes the static archive in process and links it into the Loaf's library. A link fact in a local project's manifest is refused.
+An issued `[[rust.facts.link]]` with `library = { kind = "static", name = NAME }` compiles its C objects with the recorded compiler from an owner named in `INCAN_OVEN_LINK_OWNERS`. The owner's inventory and compiler must match their recorded digests. Oven writes the static archive in process and links it into the Loaf's library.
+
+An issued link with `library = { loaf = LOAF, version = VERSION, configuration = CONFIGURATION }` selects the exact Clove named by an active locked dependency. The link's `name` must match the Clove's archive name. The link records the managed C `toolchain` and `platform-files` digests and retains the harvested sources and object arguments used for admission. Oven refuses a mismatch in source bytes, preprocessor definitions, include order, toolchain or platform-file identity. The result holds one archive and typed receipt for each selected Clove Unit. Each wrapper records the Clove Unit as a dependency for the final native link. A link fact in a local project's manifest is refused.
 
 ## `oven trust`
 

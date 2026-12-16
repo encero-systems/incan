@@ -126,11 +126,15 @@ def observed_unit(
         child = indexed[key]
         edges.append(SelectedEdge(alias=crate_identifier(edge.alias), binding=child.binding))
     manifest = read_manifest(root, reader)?
+    intent = intake_result(read_project(root, reader))?.intent
+    clove = match intent.rust_type:
+        "" => intent.c_facet
+        _ => None
     return Ok(
         ActivatedUnit(
             binding=binding, source_root=root, edges=edges, installed_edges=installed_edges, facet=facet,
             source=selected.source, reader=reader,
-            build_script=optional_flag(manifest, "rust.build-script", false)?, facts=recorded_facts(manifest)?,
+            build_script=optional_flag(manifest, "rust.build-script", false)?, facts=recorded_facts(manifest)?, clove=clove,
         ),
     )
 

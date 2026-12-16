@@ -102,6 +102,8 @@ pub model RegistryUnits:
         entry = selected.bindings[demand.key()]
         for unit in selected.units:
             if unit.identity() == entry:
+                if unit.kind == "clove":
+                    return Err(f"{unit.loaf} is a Clove and cannot be selected as a Rust extern")
                 return sole_library(unit)
         return Err(f"selected registry entry is absent: {entry}")
 

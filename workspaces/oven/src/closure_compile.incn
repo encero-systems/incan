@@ -13,6 +13,7 @@ from registry_units import RegistryUnits, ReusedRegistryUnit
 from rust_fact_selection import RecordedRustFact
 from rust_activation import TargetConfiguration
 from rust_source import crate_identifier
+from c_facet import CFacet
 from toolchain_types import Toolchain
 
 pub const CLOSURE_DOCUMENT: str = "incan.oven.closure/1"
@@ -145,6 +146,7 @@ pub model ActivatedUnit:
     pub reader: ManifestReader
     pub build_script: bool
     pub facts: list[RecordedRustFact]
+    pub clove: Option[CFacet] = None
 
 
 pub model ProductFile:
@@ -174,6 +176,7 @@ pub model RealizedUnit:
     pub library: ProductFile
     pub graph: ProductFile
     pub portable: ProductFile
+    pub clove_receipt: Option[ProductFile] = None
     pub reused: bool = false
 
 
@@ -311,7 +314,9 @@ pub def verify_realized_graph(expected: list[LockedUnit], realized: list[Realize
             return Err(graph_error(unit.binding, "the realized dependency edges differ"))
         mut digests = [actual.unit, actual.library.digest]
         if not actual.reused:
-            digests.extend([actual.graph.digest, actual.portable.digest])
+            match actual.clove_receipt:
+                Some(receipt) => digests.append(receipt.digest)
+                None => digests.extend([actual.graph.digest, actual.portable.digest])
         for digest in digests:
             if not archive_digest(digest):
                 return Err(graph_error(unit.binding, "the realized Unit lacks an authenticated payload or companion digest"))
@@ -585,10 +590,18 @@ def publication_difference(left: RealizedUnit, right: RealizedUnit) -> str:
         ("library", left.library.digest == right.library.digest),
         ("graph", left.graph.digest == right.graph.digest),
         ("portable inputs", left.portable.digest == right.portable.digest),
+        ("Clove receipt", clove_receipt_digest(left) == clove_receipt_digest(right)),
         ("installed edges", left.installed_edges == right.installed_edges),
         ("edges", linked_units(left.edges) == linked_units(right.edges)),
     ]
     return ", ".join([name for name, same in checks if not same])
+
+
+def clove_receipt_digest(unit: RealizedUnit) -> str:
+    """Compare the typed receipt payload independently of the staging locator."""
+    match unit.clove_receipt:
+        Some(receipt) => return receipt.digest
+        None => return ""
 
 
 def linked_units(edges: list[RealizedEdge]) -> list[str]:

@@ -1,0 +1,70 @@
+"""Transport the exact Clove unit identities a published Incan library needs at its final link."""
+
+from rust::incan_loaf_names import artifact_stem
+from std.fs import Path
+from std.json import JsonValue
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from c_interop import LinkedArchive
+from error_text import json_result
+from files import json_text, read_bytes, read_json
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text
+from publication import publish, publish_binary
+from unit_publication import published_identity
+
+pub const CLOVE_LINKS: str = ".oven-clove-links.crumb"
+const LOCATOR: str = "clove_links"
+const ROW: bytes = b"clink_\x00"
+
+
+def description() -> Description:
+    """The typed identity set of the C dependencies pinned by one library publication."""
+    fields = [ModelField(identity=b"units_", name="units", storage="list<string>")]
+    return model_description(ROW, "incan.clove.links/1", fields)
+
+
+pub def write_clove_links(directory: Path, package: str, archives: list[LinkedArchive]) -> Result[Option[Path], str]:
+    """Attach the portable typed identities, with a sibling locator in the existing native closure."""
+    if stage_clove_links(directory, archives)?:
+        attach_clove_links(directory, package)?
+        return Ok(Some(directory.joinpath(CLOVE_LINKS)))
+    return Ok(None)
+
+
+pub def stage_clove_links(directory: Path, archives: list[LinkedArchive]) -> Result[bool, str]:
+    """Stage exact identities privately before the split standard compilation and publication steps."""
+    units = sorted(list(set([archive.identity for archive in archives if archive.shared])))
+    if len(units) == 0:
+        return Ok(false)
+    identities = required_value(b"units_", Value.List([Value.Text(unit) for unit in units]))
+    content = encode_graph_row(ROW, description(), [identities])?
+    publish_binary(directory.joinpath(CLOVE_LINKS), content)?
+    return Ok(true)
+
+
+pub def attach_clove_links(directory: Path, package: str) -> Result[None, str]:
+    """Point the compiled native closure at the typed member staged before compilation."""
+    closure = directory.joinpath(f"{artifact_stem(package)}.native.json")
+    mut fields = json_result(read_json(closure)?.expect_object())?
+    fields[LOCATOR] = JsonValue.string(CLOVE_LINKS)
+    return publish(closure, json_text(JsonValue.object(fields))?)
+
+
+pub def clove_link_units(closure: Path, document: JsonValue) -> Result[list[str], str]:
+    """Resolve the typed sibling only from a closure that explicitly names that publication member."""
+    if let Some(locator) = document.get(LOCATOR):
+        if json_result(locator.expect_str())? != CLOVE_LINKS:
+            return Err(f"{closure.0}: invalid Clove link receipt locator")
+        path = closure.parent().joinpath(CLOVE_LINKS)
+        if published_identity(path)? != published_identity(closure)?:
+            return Err(f"{closure.0}: Clove link receipt belongs to another library publication")
+        return read_clove_links(path)
+    return Ok([])
+
+
+pub def read_clove_links(path: Path) -> Result[list[str], str]:
+    """Decode the single typed unit-identity row from a selected companion."""
+    content = read_bytes(path)?
+    row = decode_graph_row(content, ROW, description(), 1)?
+    return Ok([text(value)? for value in items(row[0].value)?])

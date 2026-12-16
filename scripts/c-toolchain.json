@@ -5,8 +5,8 @@
   "clang": {
     "x86_64-unknown-linux-gnu": {
       "repository": "toolchain/clang",
-      "tag": "22.1.8-x86_64-unknown-linux-gnu",
-      "digest": "sha256:10c1931e3c9db6191ffbe8f7df4056b810d74eb7b06edd39c908e5933a72c25d"
+      "tag": "22.1.8-x86_64-unknown-linux-gnu-3beca9dbfbbc",
+      "digest": "sha256:22c991fea017b1f73895d9eba9dfb1c8531679ad4c6ca5ca5176d2ae433f8d91"
     },
     "aarch64-apple-darwin": {
       "repository": "toolchain/clang",
@@ -15,8 +15,8 @@
     },
     "aarch64-unknown-linux-gnu": {
       "repository": "toolchain/clang",
-      "tag": "22.1.8-aarch64-unknown-linux-gnu",
-      "digest": "sha256:c90485f5b038c5e202f4c1cc85b302ec2eea44dded602847eb5e7816d343c064"
+      "tag": "22.1.8-aarch64-unknown-linux-gnu-8339f730f569",
+      "digest": "sha256:744f23a5b6ebb9445412dec6aa9338d3aefb6e852857a27170841066a4cdae17"
     },
     "x86_64-pc-windows-msvc": {
       "repository": "toolchain/clang",
@@ -61,16 +61,16 @@
   "sysroots": {
     "x86_64-unknown-linux-gnu": {
       "repository": "toolchain/c-sysroot",
-      "tag": "glibc-2.28-x86_64-unknown-linux-gnu-81490a014fd0",
-      "digest": "sha256:2c9fb8f57c533d039a03f615db02d18c92d45510a9a40e83ed89e25f623d04d9",
-      "archive": "sha256:81490a014fd02fb181b5cbd1894831883199c38a5b5536e87177c6e7d319850b",
+      "tag": "glibc-2.28-x86_64-unknown-linux-gnu-b023530dcdcc",
+      "digest": "sha256:4e773fbb0544206f9f12b800c21790ca921a81c4cfd43e6153859679b73dacf5",
+      "archive": "sha256:b023530dcdcc15acff1f3cdeee336fb6334f9135c1512b78e2a5d8cf90c5e237",
       "image": "quay.io/pypa/manylinux_2_28_x86_64@sha256:1e7b8460ad8fb3fb0fbe1cd818845159ac896b4fd17452d56e892c291f3b97a8"
     },
     "aarch64-unknown-linux-gnu": {
       "repository": "toolchain/c-sysroot",
-      "tag": "glibc-2.28-aarch64-unknown-linux-gnu-7e30ec94e159",
-      "digest": "sha256:02cd277c347f94d5395ce33c6d3ca5a45444a2f6db8a184a174ec546e50c1201",
-      "archive": "sha256:7e30ec94e1595e681312e614b5efe31684ed2ed08edf714fc5518c1eb19b8ea7",
+      "tag": "glibc-2.28-aarch64-unknown-linux-gnu-ca1547799698",
+      "digest": "sha256:5051c85983df35792ff8d72ecca1fe16a7e574fbd198674e5a10bb199ee38bdb",
+      "archive": "sha256:ca15477996985f174effb5db0944076872691c0f150238da67e560e1fb21cef9",
       "image": "quay.io/pypa/manylinux_2_28_aarch64@sha256:b873ffc316ffe8a154e3dc4872871de2ebd170db4876c8bbd983d42ff320001e"
     }
   }

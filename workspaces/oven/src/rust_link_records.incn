@@ -45,6 +45,16 @@ pub model LinkObject:
     pub reads: list[str]
 
 
+pub model CloveBinding:
+    """The one issued Loaf version and configuration replacing a harvested archive."""
+
+    pub loaf: str
+    pub version: str
+    pub configuration: str
+    pub toolchain: str
+    pub platform_files: str
+
+
 pub model LinkRecord:
     """A publisher's link record: the target, the compiler, the library it builds, and its sources and objects."""
 
@@ -56,6 +66,7 @@ pub model LinkRecord:
     pub sources: list[LinkInput]
     pub objects: list[LinkObject]
     pub environment: list[TomlValue]
+    pub clove: Option[CloveBinding] = None
 
 
 pub def read_links(values: list[TomlValue]) -> Result[list[LinkRecord], str]:
@@ -84,26 +95,56 @@ pub def refuse_tool_out(values: list[TomlValue]) -> Result[None, str]:
 def read_link(value: TomlValue) -> Result[LinkRecord, str]:
     """Decode one link record, refusing unknown fields."""
     table = toml_result(value.as_table())?
-    closed(table, ["name", "target", "executable", "library", "sources", "objects", "environment"])?
+    closed(table, [
+        "name", "target", "executable", "library", "sources", "objects", "environment", "toolchain", "platform-files",
+    ])?
     executable = read_executable(table)?
-    library = required_string(value, "library.name")?
-    kind = required_string(value, "library.kind")?
+    name = required_string(value, "name")?
+    if "library" not in table:
+        return Err("rust.facts.link requires a library")
+    library_fields = toml_result(table["library"].as_table())?
+    clove = read_clove(value, table, library_fields)?
+    mut library = name.clone()
+    mut kind = "static"
+    if clove is None:
+        closed(library_fields, ["name", "kind"])?
+        library = required_string(value, "library.name")?
+        kind = required_string(value, "library.kind")?
     target = required_string(value, "target")?
     _ = parse_selector(target)?
     if library == "" or kind not in ["static", "dynamic"]:
         return Err("rust.facts.link library must name a static or dynamic carrier")
-    if "library" in table:
-        closed(toml_result(table["library"].as_table())?, ["name", "kind"])?
     sources = read_sources(items(table, "sources")?)?
     names = set([source.name for source in sources])
     objects = read_objects(items(table, "objects")?, names)?
     environment = items(table, "environment")?
     return Ok(
         LinkRecord(
-            name=required_string(value, "name")?, target=target, executable=executable,
-            library=library, library_kind=kind, sources=sources, objects=objects, environment=environment,
+            name=name, target=target, executable=executable, library=library, library_kind=kind,
+            sources=sources, objects=objects, environment=environment, clove=clove,
         ),
     )
+
+
+def read_clove(
+    value: TomlValue, link: Dict[str, TomlValue], fields: Dict[str, TomlValue],
+) -> Result[Option[CloveBinding], str]:
+    """Read the scoped alternative to a wrapper-owned library name and kind."""
+    if "loaf" not in fields:
+        if "toolchain" in link or "platform-files" in link:
+            return Err("rust.facts.link declares Clove identities without a Clove binding")
+        return Ok(None)
+    closed(fields, ["loaf", "version", "configuration"])?
+    loaf = required_string(value, "library.loaf")?
+    version = required_string(value, "library.version")?
+    configuration = required_string(value, "library.configuration")?
+    toolchain = required_string(value, "toolchain")?
+    platform_files = required_string(value, "platform-files")?
+    if loaf == "" or version == "" or configuration == "" or not fact_digest(toolchain) or not fact_digest(platform_files):
+        return Err("rust.facts.link library needs an exact Loaf, version, configuration, toolchain and platform digest")
+    return Ok(Some(CloveBinding(
+        loaf=loaf, version=version, configuration=configuration, toolchain=toolchain, platform_files=platform_files,
+    )))
 
 
 def read_executable(table: Dict[str, TomlValue]) -> Result[LinkExecutable, str]:

@@ -46,6 +46,9 @@ from mixed_rust_inputs import prepare_mixed_rust
 from rust_freshness import RELAXED_MACRO_REFUSAL
 from rust_library_items import append_linked_record_sets
 from registry_units import RegistryUnits
+from registry_clove_links import merge_archives, published_clove_archives, registry_clove_archives
+from clove_link_records import clove_link_units, write_clove_links
+from target_selection import selected_target
 from rust_target import target_configuration
 from search_index import search_index
 from target_link import dual_macro_builds, shipped_host_units, with_shipped_externs
@@ -443,7 +446,9 @@ def seal_library(
     """Admit all required artifacts and retain their exact producer and dependency reach."""
     # 4. Publication can add an indexed Rust ABI cache, and the new manifest decides whether a vocabulary worker
     #    belongs to the completed set; a partial set is never sealed.
-    artifacts = published_artifact_files(staged, library.package)?
+    mut artifacts = published_artifact_files(staged, library.package)?
+    if let Some(clove_links) = write_clove_links(staged, library.package, library.c_archives)?:
+        artifacts.append(clove_links)
     for artifact in artifacts:
         if not artifact.is_file():
             _ = staged.remove_tree()
@@ -622,7 +627,7 @@ pub def prepare_linked_inputs(
         # Checking-only exports supply a manifest, never a claim to an executable native artifact.
         if loaf.name in checking_interfaces and not available(loaf.native_library()):
             continue
-        linked, searched = link_loaf(unit, loaf, toolchain_crates, toolchain.native_closures)?
+        linked, searched = link_loaf(unit, loaf, toolchain_crates, toolchain.native_closures, toolchain.registry_units)?
         unit = linked
         for directory in searched:
             if directory not in indexed:
@@ -717,6 +722,7 @@ def link_loaf(
     loaf: UnitLoaf,
     toolchain_crates: list[str],
     readings: NativeClosureInput,
+    registry: str,
 ) -> Result[tuple[UnitDescription, list[str]], str]:
     """
     The unit linking one of its Loaves, with its library and macro crates bound, and the directories to search for it:
@@ -737,7 +743,11 @@ def link_loaf(
     if not available(closure):
         return Ok((unit, [loaf.dir]))
     document = readings.read(closure)?
-    exposed = expose_macro_crates(unit, closure, document, toolchain_crates)?
+    mut exposed = expose_macro_crates(unit, closure, document, toolchain_crates)?
+    clove_units = clove_link_units(closure, document)?
+    if len(clove_units) > 0:
+        archives = published_clove_archives(Path(registry), clove_units, selected_target())?
+        exposed.c_archives = merge_archives(exposed.c_archives, archives)?
     return Ok((exposed, [loaf.dir] + closure_search(closure, document)?))
 
 
@@ -791,6 +801,7 @@ def resolve_dependencies(
     # 4. The unit searches what was built, names its own crate, and binds each edge under the alias it is written by.
     #    The registry's directories are in the toolchain's search index.
     mut result = prepared.clone()
+    result.c_archives = merge_archives(result.c_archives, registry_clove_archives(registry, selected_target())?)?
     for key in sorted([key for key in built.keys()]):
         selected = built[key].clone()
         result.search = result.search + [selected.directory] + selected.search

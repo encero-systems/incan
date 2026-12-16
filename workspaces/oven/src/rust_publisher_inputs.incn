@@ -2,6 +2,7 @@
 
 from std.fs import Path
 from bakery_views import read_view
+from clove_receipt import CLOVE_RECEIPT, read_receipt
 from rust_fact_out import PreparedOut
 from toolchain_types import NativeCrate
 from unit_publication import publication
@@ -14,6 +15,7 @@ pub model PublisherArchive:
     pub path: Path
     pub unit: str
     pub digest: str
+    pub shared: bool = false
 
 
 pub model PublisherRustInputs:
@@ -39,15 +41,22 @@ pub def publisher_arguments(arguments: list[str], selected: PublisherRustInputs)
         if unit != archive.unit or "sha256:" + digest != archive.digest:
             return Err(f"{archive.path.0}: selected publisher archive changed before Rust compilation")
         parent = archive.path.parent()
-        match read_view(parent)?:
-            Some(marker) =>
-                if marker.identity != archive.unit or marker.recorded_layout() is None:
-                    return Err(f"{archive.path.0}: publisher archive names another Bakery layout")
-            None => return Err(f"{archive.path.0}: publisher archive has no retained Bakery view")
+        if archive.shared:
+            if read_receipt(parent.joinpath(CLOVE_RECEIPT))?.archive != archive.digest:
+                return Err(f"{archive.path.0}: publisher archive names another Clove receipt")
+        else:
+            match read_view(parent)?:
+                Some(marker) =>
+                    if marker.identity != archive.unit or marker.recorded_layout() is None:
+                        return Err(f"{archive.path.0}: publisher archive names another Bakery layout")
+                None => return Err(f"{archive.path.0}: publisher archive has no retained Bakery view")
         if parent.0 not in directories:
             directories.add(parent.0)
             searches.extend(["-L", "native=" + parent.0])
-        links.extend(["-l", "static=" + archive.alias])
+        mode = match archive.shared:
+            true => "static:-bundle="
+            false => "static="
+        links.extend(["-l", mode + archive.alias])
     # Preserve the source operand, then prefer these exact native paths to all other search paths.
     return Ok(arguments[:1] + searches + arguments[1:] + selected.cfg + links)
 

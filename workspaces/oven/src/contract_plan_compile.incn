@@ -152,7 +152,7 @@ def compiler_arguments(
         unit.profile, key.codegen, unit.project_root, not library, dependency_source_roots(unit), toolchain.sysroot,
     )?)
     arguments.extend(anchor_arguments(toolchain.closure_anchors)?)
-    arguments.extend(archive_arguments(unit.c_archives))
+    arguments.extend(archive_arguments(unit.c_archives, not library))
     if toolchain.codegraph_on_request:
         arguments.append("--no-codegraph")
     if keyed:

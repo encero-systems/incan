@@ -510,6 +510,7 @@ pub model LinkedArchive:
     pub path: str
     pub link_name: str
     pub identity: str
+    pub shared: bool = false
 
 
 pub def target_triple() -> str:
@@ -554,10 +555,13 @@ pub def linked_archives(root: str, targets: list[CInteropTarget]) -> Result[list
     return Ok(archives)
 
 
-pub def archive_arguments(archives: list[LinkedArchive]) -> list[str]:
+pub def archive_arguments(archives: list[LinkedArchive], executable: bool = true) -> list[str]:
     """Each archive as a static library rustc finds in its own directory, in link order."""
     mut arguments: list[str] = []
     for archive in archives:
         arguments.extend(["--rustc-arg", f"-Lnative={Path(archive.path).parent().0}"])
-        arguments.extend(["--rustc-arg", f"-lstatic={archive.link_name}"])
+        if archive.shared and not executable:
+            arguments.extend(["--rustc-arg", f"-lstatic:-bundle={archive.link_name}"])
+        else:
+            arguments.extend(["--rustc-arg", f"-lstatic={archive.link_name}"])
     return arguments

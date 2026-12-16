@@ -45,6 +45,8 @@ pub def materialize_archives(
     manifest = unit.activation.source_root.joinpath("loaf.toml").0
     for position in range(len(fact.links)):
         record = fact.links[position]
+        if record.clove is not None:
+            continue
         active = target_matches(record.target, target, manifest, ["rust", "facts", "link"])
         if intake_result(active)?:
             selected = unit.activation.source.source

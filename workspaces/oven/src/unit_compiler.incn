@@ -190,7 +190,7 @@ pub def compile_prepared_unit_completion(
         unit,
         toolchain,
         development,
-    )? + archive_arguments(unit.c_archives)
+    )? + archive_arguments(unit.c_archives, executable)
     native.extend(mixed_rust_arguments(unit, output)?)
     if toolchain.codegraph_on_request:
         native.append("--no-codegraph")

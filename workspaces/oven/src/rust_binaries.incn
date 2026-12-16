@@ -20,6 +20,7 @@ from verification_execution_layout import require_short_test_path, selected_test
 from unit_freshness import Key, fingerprint
 from rust_freshness import has_macro_grant
 from rust_macro_files import macro_receipt_name
+from registry_clove_links import rust_clove_link_arguments
 from rust_freshness import compilation_observations, dependency_arguments, inputs_unchanged, library_key
 from rust_freshness import relocate_dependencies
 from rust_bakery import claim_rust, rust_claim, rust_store, rust_unit_name, view_prior_evidence
@@ -29,7 +30,7 @@ from bakery_registration import Registration, lease_build_unit
 from rust_activation import DependencyDomain
 from rust_manifest import RustBinary, RustFacet, package_environment
 from sysroot_access import declared_libraries
-from target_selection import baked_selection, cross_target
+from target_selection import baked_selection, cross_target, selected_target
 from target_link import target_compiler_sysroot
 from toolchain import Toolchain, load_toolchain, rust_compiler
 from toolchain_types import InstalledRuntime
@@ -301,7 +302,8 @@ pub def binary_arguments(
             request,
             built,
             search,
-        )? + remap_arguments(facet.project, [], Path(request.rustc).parent().parent().0)?,
+        )? + rust_clove_link_arguments(request.registry, selected_target())?
+        + remap_arguments(facet.project, [], Path(request.rustc).parent().parent().0)?,
     )
 
 
