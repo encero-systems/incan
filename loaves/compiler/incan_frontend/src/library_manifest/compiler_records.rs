@@ -45,6 +45,7 @@ use super::fact_set::named_records_digest;
 use super::install_record::{LOAF_FACTS_SCHEMA, LoafInstallRecord, project_typed_install_value, write_install_value};
 use super::type_scope::module_type_scopes;
 use super::{LibraryManifest, LibraryManifestError};
+use crate::typechecker::contract_projection;
 
 pub(crate) use internal_models_native::library_fact_families::REACHABLE_DECLARATION_ORDINAL;
 use internal_models_native::library_fact_families::address;
@@ -71,6 +72,9 @@ pub fn read_registry_metadata(
             source,
         })?
         .ok_or_else(|| LibraryManifestError::Invalid(format!("missing library contract record `{key}`")))?;
+    if let Some(registry) = contract_projection::registry(&bytes).map_err(LibraryManifestError::Parse)? {
+        return Ok(registry);
+    }
     #[derive(serde::Deserialize)]
     struct RegistryView {
         registry: Option<crate::registry_metadata::CheckedRegistryMetadataPackage>,
@@ -369,11 +373,13 @@ impl LibraryManifest {
                 ));
             }
         }
-        let contract = PublishedContract {
-            metadata: &contract_facts,
-            package_internal: self.package_internal.as_ref(),
-        };
-        records.push(record(RecordFamily::ContractMetadata, 0, &self.name, &contract)?);
+        records.push(CompilerRecord {
+            family: RecordFamily::ContractMetadata,
+            index: 0,
+            name: self.name.clone(),
+            value: contract_projection::encode(&contract_facts, self.package_internal.as_ref())
+                .map_err(LibraryManifestError::Serialize)?,
+        });
         // A consumer reads one declaration's signature, layout or defaults by name, never the whole checked API.
         let (api, executable) = match prepared {
             Some(PreparedNamedRecords { api, executable }) => (api, executable),
@@ -601,15 +607,6 @@ fn seal_loaf_facts(set: CompilerRecordSet, manifest_digest: String) -> Result<Pr
     facts.insert("record_set_payload".to_owned(), json!(sha256_hex(&records)));
     let receipt = serde_json::to_vec(&facts).map_err(|error| LibraryManifestError::Serialize(error.to_string()))?;
     Ok(PreparedLoafFacts { receipt, records })
-}
-
-/// Keep package-only checked exports with the owning library's contract record.
-#[derive(Serialize)]
-struct PublishedContract<'a> {
-    #[serde(flatten)]
-    metadata: &'a super::LibraryContractMetadata,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    package_internal: Option<&'a super::PackageInternalExports>,
 }
 
 /// Add one record per value of a repeatable family, in declaration order.
@@ -982,21 +979,6 @@ fn type_scope_records(
         .collect()
 }
 
-/// Encode one checked value under the library fact schema.
-fn record<T: Serialize>(
-    family: RecordFamily,
-    index: usize,
-    name: &str,
-    value: &T,
-) -> Result<CompilerRecord, LibraryManifestError> {
-    Ok(CompilerRecord {
-        family,
-        index,
-        name: name.to_owned(),
-        value: crate::library_manifest::fact_value::encode(value)?,
-    })
-}
-
 /// Build one independently addressed documentation record from the checked API's documentable slot.
 pub(crate) fn documentation_record(
     item: crate::api_metadata::ApiDocumentation,
@@ -1115,12 +1097,17 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
 /// identified by the content of the native library compiled from the same checked bodies, which a consumer's unit
 /// identity folds beside these facts.
 fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Cow<'_, [u8]>, LibraryManifestError> {
-    let projection = if family == RecordFamily::InstallRecord {
-        project_typed_install_value(value).map_err(LibraryManifestError::Parse)?
-    } else {
-        None
+    let projection = match family {
+        RecordFamily::InstallRecord => project_typed_install_value(value),
+        RecordFamily::ContractMetadata => contract_projection::decode(value).and_then(|contract| {
+            contract
+                .as_ref()
+                .map(internal_models_native::library_fact_values::project)
+                .transpose()
+        }),
+        _ => Ok(None),
     };
-    let mut decoded = match projection {
+    let mut decoded = match projection.map_err(LibraryManifestError::Parse)? {
         Some(typed) => typed,
         None => read_value(value).map_err(LibraryManifestError::Parse)?,
     };

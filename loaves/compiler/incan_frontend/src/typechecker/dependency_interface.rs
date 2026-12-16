@@ -21,7 +21,9 @@ mod restored_provider_tests;
 mod stable_encoding;
 
 pub use checked_namespace::executable_frames;
-pub(crate) use checked_namespace::{CheckedCellProjection, callable_projection, install_projection};
+pub(crate) use checked_namespace::{
+    CheckedCellProjection, callable_projection, contract_projection, install_projection,
+};
 pub use checked_namespace::{
     CheckedNamespaceError, CheckedNamespaceInterface, NamespaceCell, NamespaceCrumb, executable_body_value,
     executable_module_value, executable_scope_value, restore_executable_body_value, restore_executable_module_value,

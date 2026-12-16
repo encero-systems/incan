@@ -151,27 +151,8 @@ fn descriptions() -> Vec<Description> {
                 ModelField::new(b"\x0b\x27\xc1\x58\xfe\xb3", "kind", "enum@e90384816612"),
             ],
         ),
-        model_description(
-            b"\xb5\xd5\x83\x80\x49\x47\x00",
-            "library_install.LibraryIdentityGraph",
-            &[
-                ModelField::new(b"\x8c\x08\xb3\xc1\xc9\x90", "schema_version", "u32"),
-                ModelField::new(b"\x4b\x4e\x49\xdd\x2d\xe5", "exports", "list<record@1cd4d01725a8>"),
-            ],
-        ),
-        model_description(
-            b"\x1c\xd4\xd0\x17\x25\xa8\x00",
-            "library_install.ExportIdentity",
-            &[
-                ModelField::new(b"\xac\x85\x0e\x08\x13\xc8", "public_name", "string"),
-                ModelField::new(b"\x6e\xbb\x96\x47\x7a\xd9", "public_path", "list<string>"),
-                ModelField::new(b"\x85\x7d\xc6\xeb\xc7\xd2", "source_path", "list<string>"),
-                ModelField::new(b"\x0b\x27\xc1\x58\xfe\xb3", "kind", "enum@37a88ff04758"),
-                ModelField::new(b"\x1b\x25\x0e\xa1\x99\xbe", "projection", "enum@31b55c768d82"),
-                ModelField::new(b"\x0d\xee\xb8\xfa\x1d\xbb", "canonical", "option<record@f1bb070a87e5>"),
-                ModelField::new(b"\x01\xb4\xfe\x29\x85\xfb", "source_signature", "option<string>"),
-            ],
-        ),
+        shape_identity_graph(),
+        shape_export_identity(),
         model_description(
             b"\xf2\x66\xf3\xd4\x2e\x2a\x00",
             "library_install.AliasExport",
@@ -237,55 +218,104 @@ fn descriptions() -> Vec<Description> {
                 ),
             ],
         ),
-        enum_schema(
-            b"\x37\xa8\x8f\xf0\x47\x58\x00",
-            "library_install.ExportIdentityKind",
-            vec![
-                variant_schema(b"\xc8\x03\x71\x03\x02\xd5", "Function", &[]),
-                variant_schema(b"\xa4\xd5\x0f\xb8\x54\x03", "Partial", &[]),
-                variant_schema(b"\xb1\x9e\x02\xe9\x50\x2b", "Alias", &[]),
-                variant_schema(b"\x6b\x9d\x65\x54\x6f\xf3", "TypeAlias", &[]),
-                variant_schema(b"\x5e\x2c\x61\x4c\x23\xf0", "Model", &[]),
-                variant_schema(b"\x4f\x3a\x9b\xd0\x03\x97", "Class", &[]),
-                variant_schema(b"\x28\xe3\xe4\x79\xe0\x87", "Trait", &[]),
-                variant_schema(b"\x54\x10\x8d\xaf\xaa\xc5", "Enum", &[]),
-                variant_schema(b"\x2e\x7e\x82\x4e\x59\x50", "Newtype", &[]),
-                variant_schema(b"\x10\x71\xe7\xae\x66\xc8", "Const", &[]),
-                variant_schema(b"\x1d\x2c\x73\xdc\x01\xf2", "Static", &[]),
-            ],
-        ),
-        enum_schema(
-            b"\x31\xb5\x5c\x76\x8d\x82\x00",
-            "library_install.ExportIdentityProjection",
-            vec![
-                variant_schema(b"\x00\x2c\x7c\x68\x46\x8b", "Direct", &[]),
-                variant_schema(
-                    b"\xb1\x9e\x02\xe9\x50\x2b",
-                    "Alias",
-                    &[ModelField::new(
-                        b"\xab\x80\x1b\xe6\x56\xe0",
-                        "target_path",
-                        "list<string>",
-                    )],
-                ),
-                variant_schema(
-                    b"\xbb\xb4\x8e\x76\x93\x3c",
-                    "Reexport",
-                    &[ModelField::new(
-                        b"\xab\x80\x1b\xe6\x56\xe0",
-                        "target_path",
-                        "list<string>",
-                    )],
-                ),
-                variant_schema(
-                    b"\xa4\xd5\x0f\xb8\x54\x03",
-                    "Partial",
-                    &[
-                        ModelField::new(b"\xab\x80\x1b\xe6\x56\xe0", "target_path", "list<string>"),
-                        ModelField::new(b"\xc6\x63\xf7\xf6\x0c\x47", "target_kind", "enum@73f5c6309ed9"),
-                    ],
-                ),
-            ],
-        ),
+        shape_export_kind(),
+        shape_export_projection(),
     ]
+}
+
+/// Reuse the install record's identity graph in the checked contract.
+pub(crate) fn identity_graph_descriptions() -> Vec<Description> {
+    vec![
+        shape_identity_graph(),
+        shape_export_identity(),
+        shape_export_kind(),
+        shape_export_projection(),
+    ]
+}
+
+/// Describe the checked LibraryIdentityGraph also selected by the library contract.
+fn shape_identity_graph() -> Description {
+    model_description(
+        b"\xb5\xd5\x83\x80\x49\x47\x00",
+        "library_install.LibraryIdentityGraph",
+        &[
+            ModelField::new(b"\x8c\x08\xb3\xc1\xc9\x90", "schema_version", "u32"),
+            ModelField::new(b"\x4b\x4e\x49\xdd\x2d\xe5", "exports", "list<record@1cd4d01725a8>"),
+        ],
+    )
+}
+
+/// Describe the checked ExportIdentity also selected by the library contract.
+fn shape_export_identity() -> Description {
+    model_description(
+        b"\x1c\xd4\xd0\x17\x25\xa8\x00",
+        "library_install.ExportIdentity",
+        &[
+            ModelField::new(b"\xac\x85\x0e\x08\x13\xc8", "public_name", "string"),
+            ModelField::new(b"\x6e\xbb\x96\x47\x7a\xd9", "public_path", "list<string>"),
+            ModelField::new(b"\x85\x7d\xc6\xeb\xc7\xd2", "source_path", "list<string>"),
+            ModelField::new(b"\x0b\x27\xc1\x58\xfe\xb3", "kind", "enum@37a88ff04758"),
+            ModelField::new(b"\x1b\x25\x0e\xa1\x99\xbe", "projection", "enum@31b55c768d82"),
+            ModelField::new(b"\x0d\xee\xb8\xfa\x1d\xbb", "canonical", "option<record@f1bb070a87e5>"),
+            ModelField::new(b"\x01\xb4\xfe\x29\x85\xfb", "source_signature", "option<string>"),
+        ],
+    )
+}
+
+/// Describe the checked ExportIdentityKind also selected by the library contract.
+fn shape_export_kind() -> Description {
+    enum_schema(
+        b"\x37\xa8\x8f\xf0\x47\x58\x00",
+        "library_install.ExportIdentityKind",
+        vec![
+            variant_schema(b"\xc8\x03\x71\x03\x02\xd5", "Function", &[]),
+            variant_schema(b"\xa4\xd5\x0f\xb8\x54\x03", "Partial", &[]),
+            variant_schema(b"\xb1\x9e\x02\xe9\x50\x2b", "Alias", &[]),
+            variant_schema(b"\x6b\x9d\x65\x54\x6f\xf3", "TypeAlias", &[]),
+            variant_schema(b"\x5e\x2c\x61\x4c\x23\xf0", "Model", &[]),
+            variant_schema(b"\x4f\x3a\x9b\xd0\x03\x97", "Class", &[]),
+            variant_schema(b"\x28\xe3\xe4\x79\xe0\x87", "Trait", &[]),
+            variant_schema(b"\x54\x10\x8d\xaf\xaa\xc5", "Enum", &[]),
+            variant_schema(b"\x2e\x7e\x82\x4e\x59\x50", "Newtype", &[]),
+            variant_schema(b"\x10\x71\xe7\xae\x66\xc8", "Const", &[]),
+            variant_schema(b"\x1d\x2c\x73\xdc\x01\xf2", "Static", &[]),
+        ],
+    )
+}
+
+/// Describe the checked ExportIdentityProjection also selected by the library contract.
+fn shape_export_projection() -> Description {
+    enum_schema(
+        b"\x31\xb5\x5c\x76\x8d\x82\x00",
+        "library_install.ExportIdentityProjection",
+        vec![
+            variant_schema(b"\x00\x2c\x7c\x68\x46\x8b", "Direct", &[]),
+            variant_schema(
+                b"\xb1\x9e\x02\xe9\x50\x2b",
+                "Alias",
+                &[ModelField::new(
+                    b"\xab\x80\x1b\xe6\x56\xe0",
+                    "target_path",
+                    "list<string>",
+                )],
+            ),
+            variant_schema(
+                b"\xbb\xb4\x8e\x76\x93\x3c",
+                "Reexport",
+                &[ModelField::new(
+                    b"\xab\x80\x1b\xe6\x56\xe0",
+                    "target_path",
+                    "list<string>",
+                )],
+            ),
+            variant_schema(
+                b"\xa4\xd5\x0f\xb8\x54\x03",
+                "Partial",
+                &[
+                    ModelField::new(b"\xab\x80\x1b\xe6\x56\xe0", "target_path", "list<string>"),
+                    ModelField::new(b"\xc6\x63\xf7\xf6\x0c\x47", "target_kind", "enum@73f5c6309ed9"),
+                ],
+            ),
+        ],
+    )
 }
