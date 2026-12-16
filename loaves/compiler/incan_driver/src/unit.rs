@@ -54,6 +54,9 @@ pub struct UnitDescription {
     /// Request-local source bytes admitted by Oven. The compiler invocation, not its durable unit, selects them.
     #[serde(skip)]
     pub captured_sources: Option<PathBuf>,
+    /// Oven's activation-local authored file proofs, before the checker associates them with modules.
+    #[serde(skip)]
+    pub authored_source_inputs: Option<std::sync::Arc<BTreeMap<String, [u8; 32]>>>,
     /// The entry contract; descriptions predating explicit kinds describe programs.
     #[serde(default)]
     pub kind: UnitKind,

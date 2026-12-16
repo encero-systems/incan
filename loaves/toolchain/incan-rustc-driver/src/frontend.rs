@@ -181,6 +181,8 @@ struct CheckedProgram {
     signature_documentation: Option<Vec<u8>>,
     /// Pure Incan library source spans to normalize after all checked diagnostics complete.
     native_documentation: crate::spans::NativeDocumentation,
+    /// Authored files admitted by Oven and identified by the module that checks their exact bytes.
+    authored_declaration_sources: incan_frontend::library_manifest::compiler_records::AuthoredDeclarationSources,
     /// The concrete callable bodies checked across this activation's actual attempts.
     body_evaluations: usize,
     /// Invocation-local producer evidence for self-contained scalar native function products.

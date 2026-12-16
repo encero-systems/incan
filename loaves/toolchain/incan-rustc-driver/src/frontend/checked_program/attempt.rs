@@ -160,6 +160,11 @@ pub(super) fn checked_attempt(
     if let Some(manifest) = &mut manifest {
         crate::rust_caller_defaults::publish(manifest, &modules, &program.bodies[own..]);
     }
+    let authored_declaration_sources = if manifest.is_some() {
+        super::library_sources::authored_declaration_sources(unit, &modules)?
+    } else {
+        Default::default()
+    };
     program.sources.extend(modules.into_iter().map(|module| module.source));
     program.complete_entry(
         unit,
@@ -170,6 +175,7 @@ pub(super) fn checked_attempt(
     let checked = AttemptProducts {
         signature_documentation,
         native_documentation,
+        authored_declaration_sources,
         body_evaluations,
         cacheable_bodies,
         member_owners,
@@ -1158,6 +1164,7 @@ fn checked_codegraph(
 
 /// What a complete attempt produced besides its Body IR modules.
 struct AttemptProducts {
+    authored_declaration_sources: incan_frontend::library_manifest::compiler_records::AuthoredDeclarationSources,
     signature_documentation: Option<Vec<u8>>,
     native_documentation: crate::spans::NativeDocumentation,
     capabilities: Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>,
@@ -1187,6 +1194,7 @@ impl AttemptProducts {
         complete_dependency_context(
             CheckedProgram {
                 signature_documentation: self.signature_documentation,
+                authored_declaration_sources: self.authored_declaration_sources,
                 native_documentation: self.native_documentation,
                 body_evaluations: self.body_evaluations,
                 cacheable_bodies: self.cacheable_bodies,

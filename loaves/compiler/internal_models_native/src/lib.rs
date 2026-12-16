@@ -28,6 +28,7 @@ pub mod graph_crumb_fields;
 mod hex_text;
 mod incan_debug;
 mod input_fields;
+pub mod library_authored_inputs;
 /// Typed published contract metadata and its selected registry field.
 pub mod library_contract_record;
 pub mod library_declaration_cells;
@@ -49,6 +50,7 @@ pub mod library_native_constant;
 /// Typed native callable fields in an independently selected Rust declaration.
 pub mod library_native_function;
 pub mod library_runtime_facts;
+pub mod library_signature_positions;
 pub mod library_trait_implementation;
 /// Typed storage for independently selected Loaf module type scopes.
 pub mod library_type_scope;
