@@ -511,7 +511,7 @@ fn retirement_reason(pid: u32, bytes: u64, limit: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Retention, Selection};
+    use super::{ACTIVATION, IDLE, OWNER_LOCK, Retention, Selection};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
