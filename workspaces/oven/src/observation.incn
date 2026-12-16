@@ -550,6 +550,9 @@ pub model Ledger:
     pub readings: Option[Rc[Dict[str, SourceReading]]] = None
     # A native preparation can carry its exact named file proofs to the engine capture that consumes it.
     pub retain_file_digests: bool = false
+    # A library key also supplies the compiler's checked declarations with the same authored source digests.
+    pub retain_authored_sources: bool = false
+    pub authored_sources: Dict[str, str] = {}
     pub file_digests: Dict[str, FileDigest] = {}
     pub captured_file_digests: Option[Arc[Dict[str, FileDigest]]] = None
     # A reach collection keeps the Incan sources it read, so the capture that follows admits them unread (#4577).
@@ -572,6 +575,7 @@ pub model Ledger:
     pub def digest(mut self, path: Path) -> Result[str, str]:
         """The digest of `path`'s bytes, reusing a matching retained observation or current pass read."""
         if let Some(captured) = self.captured_source(path.0):
+            self.record_authored_source(path, captured.digest)
             return Ok(captured.digest)
         metadata = observed_metadata(path)?
         found = match self.captured_digest(path.0, metadata):
@@ -579,7 +583,13 @@ pub model Ledger:
             None => self.digest_observed(path, metadata)?
         if self.retain_file_digests:
             self.file_digests[path.0] = found
+        self.record_authored_source(path, found.digest)
         return Ok(found.digest)
+
+    def record_authored_source(mut self, path: Path, digest: str) -> None:
+        """Bind checked source to the same observation that entered the library key."""
+        if self.retain_authored_sources and path.0.endswith(".incn"):
+            self.authored_sources[path.0] = digest
 
     def captured_digest(self, path: str, metadata: FileMetadata) -> Option[FileDigest]:
         """A capture covers these bytes only while this producer sees the same file observation."""

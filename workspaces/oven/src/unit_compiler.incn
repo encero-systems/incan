@@ -132,6 +132,8 @@ pub model NativeLibraryReuse:
     pub argument: str
     pub files: list[str] = []
     pub prior_key_digest: str = ""
+    # The receipt is request-local and drops with its final compiler reader.
+    pub private_inputs: Option[TemporaryDirectory] = None
 
 
 pub def compile_prepared_unit_completion(
@@ -245,7 +247,8 @@ pub def compile_prepared_unit_completion(
     if let Some(report) = tally:
         native += ["--checked-body-counts", report.0]
     mut previous_native_inputs: list[str] = []
-    if let Some(reuse) = native_library_reuse:
+    let retained_inputs: Borrowed[Option[NativeLibraryReuse]] = native_library_reuse
+    if let Some(reuse) = retained_inputs:
         native += ["--native-library-reuse", reuse.argument]
         previous_native_inputs = reuse.files
     invocation = ["--unit", path.0, compiled, output.0, toolchain.sysroot]
