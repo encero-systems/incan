@@ -98,6 +98,8 @@ pub(crate) enum FrameRuntimeCall {
     InitializePanicHook,
     /// Verify a checked f32 value at the native boundary.
     ValidateFloat,
+    /// Materialize a checked decimal literal at its exact coefficient and written scale.
+    DecimalFromParts,
     /// Materialize an owned string from two static string slices.
     ConcatText,
     /// Compare the owned-string borrows prepared for a generated field lookup.
@@ -143,6 +145,11 @@ impl FrameRuntimeCall {
             Self::InitializeInvocation => ("incan_native_runtime::initialize_invocation", &[], PlanType::Unit),
             Self::InitializePanicHook => ("incan_native_runtime::initialize_panic_hook", &[], PlanType::Unit),
             Self::ValidateFloat => (REQUIRE_FINITE_F32, &[PlanType::F32], PlanType::F32),
+            Self::DecimalFromParts => (
+                "incan_native_runtime::decimal_from_parts",
+                &[PlanType::I128, PlanType::U8],
+                PlanType::Decimal,
+            ),
             Self::ConcatText => (CONCAT_TEXT, &[PlanType::StrRef, PlanType::StrRef], PlanType::String),
             Self::EqualText => (
                 "incan_native_runtime::equal_text",
@@ -217,6 +224,7 @@ impl FrameRuntimeCall {
             PRINTLN_TEXT => &[Self::FormatText, Self::PrintLine],
             CONCAT_TEXT => &[Self::ConcatText],
             CLONE_TEXT => &[Self::CloneText],
+            "incan_native_runtime::decimal_from_parts" => &[Self::DecimalFromParts],
             CALLABLE_NAME => &[Self::ConcatText, Self::CallableName],
             TEXT_ITEMS => &[Self::TextItems],
             FORMAT_TEXT => &[Self::FormatText],

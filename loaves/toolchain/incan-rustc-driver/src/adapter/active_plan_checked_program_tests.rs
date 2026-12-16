@@ -171,6 +171,21 @@ const METADATA_OPERATIONS: &str = concat!(
     "    assert lookup(ReflectedCount(count=7), \"missing\").is_none()\n",
     "    return 0\n",
 );
+const DECIMAL_OPERATIONS: &str = concat!(
+    "def equal_values() -> bool:\n",
+    "    a: decimal[4, 2] = 1.50d\n",
+    "    b: decimal[3, 1] = 1.5d\n",
+    "    widened: decimal[4, 2] = b\n",
+    "    return a == widened\n\n",
+    "def ordered_values() -> bool:\n",
+    "    a: decimal[4, 2] = 1.49d\n",
+    "    b: decimal[3, 1] = 1.5d\n",
+    "    return a < b\n\n",
+    "def main() -> int:\n",
+    "    assert equal_values()\n",
+    "    assert ordered_values()\n",
+    "    return 0\n",
+);
 
 /// Find the stable linker beside this fixture's verified driver generation. The test binary itself cannot serve
 /// linker requests, so its native session explicitly selects the installed linker on Darwin.
@@ -340,6 +355,20 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
     verify_checked_program(
         "async def main() -> Result[None, str]:\n    print(7)\n    return Ok(None)\n",
         "async-entry-result",
+    )?;
+    verify_declared_calls(
+        DECIMAL_OPERATIONS,
+        "decimal-operations",
+        &[
+            (
+                "equal_values",
+                &[
+                    "incan_native_runtime::decimal_from_parts",
+                    "incan_native_runtime::equal_decimal",
+                ],
+            ),
+            ("ordered_values", &["incan_native_runtime::less_decimal"]),
+        ],
     )
 }
 
