@@ -32,7 +32,7 @@ from native_build import (
     share_seed_tree,
     standard_profiles,
 )
-from oven_tests import default_jobs, host_memory, shared_memory
+from oven_test_program import default_jobs, host_memory, shared_memory
 from registry_checksums import link_seed_entries, prepare_seed_registry, read_registry_supply
 from release_helpers import command_text, host_target
 from release_registry_supply import clear_relink_registry_scratch, complete_registry_supply
@@ -201,10 +201,11 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
     if relink.install:
         seed_version = manifest_text(manifest, "name")?
     mut rebuild_native = seed_version != TOOLCHAIN_VERSION
-    if let Some((_, selected_rebuild)) = bootstrap:
-        rebuild_native = selected_rebuild
-    elif relink.install and not rebuild_native:
-        rebuild_native = native_sources_changed(relink.repo, toolchain)?
+    match bootstrap:
+        Some((_, selected_rebuild)) => rebuild_native = selected_rebuild
+        None =>
+            if relink.install and not rebuild_native:
+                rebuild_native = native_sources_changed(relink.repo, toolchain)?
     mut source: Option[OvenSourceDecision] = None
     context = standard_context(relink)?
     mut tools = context.clone()
@@ -254,7 +255,7 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
         relink_installed_home(relink, relinked)?
     else:
         # A release relinks into its own candidate home, which it finishes itself.
-        driver = install_driver(toolchain, built.executable, built.companion, sysroot, standard_rust_records, schema)?
+        driver = install_driver(toolchain, built.executable, built.companion, sysroot, DriverRustRecords(), schema)?
         println(f"{relink.profile} driver installed: {driver.0}")
         finish_relink(relink, helper, compiler_home)?
     ended = started.elapsed().as_secs_f64()
@@ -454,7 +455,7 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
         relinked.built.executable,
         relinked.built.companion,
         relinked.sysroot,
-        standard_rust_records,
+        DriverRustRecords(),
         relinked.schema,
     )?
     println(f"{building.profile} driver installed in the candidate: {driver.0}")
@@ -940,12 +941,18 @@ pub def selected_driver_build(output: str, compiler_home: Path = Path("")) -> Re
     return Ok(DriverBuild(executable=drivers[0], companion=linkers[0], compiler_home=compiler_home))
 
 
-pub def install_driver(
+pub trait RustRecordExtractor:
+    """Produce the complete Rust standard record set for the selected driver and sysroot."""
+
+    def extract(self, driver: Path, sysroot: str, directory: Path) -> Result[None, str]: ...
+
+
+pub def install_driver[Extractor with RustRecordExtractor](
     toolchain: Path,
     built: Path,
     companion: Path,
     sysroot: str,
-    extract_records: Callable[(Path, str, Path) -> Result[None, str]],
+    extract_records: Extractor,
     schema: str = "",
 ) -> Result[Path, str]:
     """
@@ -1035,8 +1042,8 @@ def place_pair_member(source: Path, destination: Path, expected: str) -> Result[
 const STANDARD_RUST_LIBRARIES: FrozenList[str] = ["alloc", "core", "std"]
 
 
-def publish_standard_records(
-    directory: Path, driver: Path, sysroot: str, extract: Callable[(Path, str, Path) -> Result[None, str]],
+def publish_standard_records[Extractor with RustRecordExtractor](
+    directory: Path, driver: Path, sysroot: str, extractor: Extractor,
 ) -> Result[list[str], str]:
     """
     Publish one immutable group of Rust library record sets for the selected sysroot.
@@ -1048,7 +1055,7 @@ def publish_standard_records(
     make_directory(directory)?
     temporary = io_result(TemporaryDirectory.try_new_with(".relink-rust-records-", "", Some(directory)))?
     staged = temporary.path().joinpath("records")
-    extract(driver, selected.0, staged)?
+    extractor.extract(driver, selected.0, staged)?
     libraries = sorted([entry.name() for entry in io_result(staged.iterdir())?])
     if libraries != [library for library in STANDARD_RUST_LIBRARIES]:
         return Err(f"standard Rust extraction must publish alloc, core and std: {libraries}")
@@ -1089,6 +1096,13 @@ pub def driver_unit_schema(driver: Path) -> Result[str, str]:
         return Ok(schema)
     detail = RustString.from_utf8_lossy(output.stderr).into_owned()
     return Err(f"the built driver does not name the unit schema it reads: {driver.0}: {detail}")
+
+
+model DriverRustRecords with RustRecordExtractor:
+    """Read standard Rust records from the installed driver."""
+
+    def extract(self, driver: Path, sysroot: str, directory: Path) -> Result[None, str]:
+        return standard_rust_records(driver, sysroot, directory)
 
 
 def standard_rust_records(driver: Path, sysroot: str, directory: Path) -> Result[None, str]:

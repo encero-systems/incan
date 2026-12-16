@@ -11,7 +11,7 @@ from std.tempfile import TemporaryDirectory
 from check_support import io_result, make_directory, read
 from check_test_support import write
 from pub::incan_platform.probes import process_table
-from oven_tests import Invocation, planned_outcome
+from oven_test_program import Invocation, planned_outcome
 from shared_residents import process_row, shared_places, shared_resident
 
 const GIB: int = 1073741824

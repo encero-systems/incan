@@ -777,7 +777,7 @@ pub def cancel_background_step(step: BackgroundStep) -> Result[None, str]:
     """Stop and reap a background step and its complete observed descendant tree after an earlier refusal."""
     root = int(step.child.borrow().id())
     observed = observe_release_processes(root)
-    stop_child_process_tree(step.child, observed, step.name)?
+    stop_child_process_tree(step.child, observed, step.name, Ok([]), false)?
     finish_step_trace(step.trace, step.span)?
     return Ok(None)
 
@@ -1030,8 +1030,8 @@ pub def stop_child_process_tree(
     child: Rc[RefCell[Child]],
     observed: ReleaseTermination,
     name: str,
-    spared: Result[list[int], str] = Ok([]),
-    root_reaped: bool = false,
+    spared: Result[list[int], str],
+    root_reaped: bool,
 ) -> Result[None, str]:
     """Reap the child and stop confirmed descendants outside `spared`. An unknown exclusion leaves descendants alone."""
     root = int(child.borrow().id())
