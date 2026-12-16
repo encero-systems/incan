@@ -57,7 +57,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Option<Metadata>, String> {
         return Ok(None);
     };
     let codec = CODEC.as_ref().map_err(Clone::clone)?;
-    let Metadata::Map(mut fields) = VOCABULARY.restore(codec.decode(row)?)? else {
+    let Metadata::Map(mut fields) = VOCABULARY.restore(codec.decode(&row)?)? else {
         return Err("invalid compiled vocabulary record".into());
     };
     let Some(Metadata::Map(provenance)) = remove(&mut fields, "provenance") else {

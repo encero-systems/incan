@@ -1,12 +1,12 @@
 //! Store an archive-selected typed compiler projection with its prepared reference descriptions.
 
-use internal_models_bindings::{Description, Value, crumb_message, description_hash};
+use internal_models_bindings::{Description, Value, complete_view, crumb_message, description_hash, take_mapped_bytes};
 
 use crate::crumb_rows::{ModelField, model_description, operation_budget, required_value};
 use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
 use crate::library_declaration_cells::{read_frame, write_length};
 use crate::namespace_rows::{
-    NamespaceAtom, decode_prepared_checked_projection, encode_complete_checked_projection,
+    NamespaceAtom, checked_projection_fields, decode_prepared_checked_projection, encode_complete_checked_projection,
     encode_prepared_checked_projection,
 };
 use crate::plan_wire_rows::PreparedWireReader;
@@ -115,12 +115,27 @@ impl TypedLibraryProjection {
     }
 
     /// Reopen the selected fields with the prepared dictionary and no additional file read.
-    pub(crate) fn decode(&self, body: Vec<u8>) -> Result<NamespaceAtom, String> {
+    pub(crate) fn decode(&self, body: &[u8]) -> Result<NamespaceAtom, String> {
+        decode_prepared_checked_projection(&self.reader, &self.envelope(body))
+    }
+
+    /// Decode one root field without materializing its siblings from the selected archive row.
+    pub(crate) fn select(&self, body: &[u8], field: &[u8]) -> Result<NamespaceAtom, String> {
+        let mut bytes = self.envelope(body);
+        let mapping = take_mapped_bytes(&mut bytes)?;
+        let view = complete_view(&mapping).ok_or("missing typed library fact view")?;
+        checked_projection_fields(&self.reader, &view, &[field.to_vec()])?
+            .pop()
+            .ok_or_else(|| "missing typed library fact field".into())
+    }
+
+    /// Supply the admitted reference dictionary for only the selected typed library fact.
+    fn envelope(&self, body: &[u8]) -> Vec<u8> {
         let mut envelope = REFERENCE.to_vec();
         write_length(&mut envelope, self.dictionary.len() + body.len());
         envelope.extend_from_slice(&self.dictionary);
-        envelope.extend(body);
-        decode_prepared_checked_projection(&self.reader, &envelope)
+        envelope.extend_from_slice(body);
+        envelope
     }
 }
 
