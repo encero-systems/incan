@@ -386,6 +386,63 @@ fn check_shared_archive_schema() -> Result<(), Box<dyn std::error::Error>> {
     check_shared_surface_archive_schema()?;
     check_shared_implementation_signatures()?;
     check_typed_rust_callable_signature()?;
+    check_typed_rust_constant_signatures()?;
+    Ok(())
+}
+
+/// Rust value types preserve exact predecessor hashes for present and absent definition paths.
+fn check_typed_rust_constant_signatures() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_lang::interop::RustItemKind;
+    use internal_models_native::library_declaration_rows::{
+        LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, encode_library_declaration,
+        library_declaration_hash,
+    };
+    use internal_models_native::{library_fact_values, library_native_constant};
+
+    let digest = [7; 32];
+    let name = "prices::MAPPING";
+    let type_display = "&'static [(&'static str, usize)]";
+    for (kind, path) in [
+        (LibraryDeclarationKind::Const, None),
+        (LibraryDeclarationKind::Static, Some(name)),
+    ] {
+        let legacy = serde_json::json!({
+            "path": path,
+            "kind": RustItemKind::Constant { type_display: type_display.to_owned() },
+            "signature_digest": hex::encode(digest),
+        });
+        let prior = library_fact_values::encode_embedded(&library_fact_values::project(&legacy)?)?;
+        let typed = library_native_constant::encode(path, type_display, &digest)?;
+        assert_eq!(
+            library_fact_values::encode_embedded(&library_native_constant::read_metadata(typed.clone())?)?,
+            prior
+        );
+        assert!(typed.len() < prior.len());
+        println!(
+            "Rust {} signature logical bytes {} -> {}",
+            kind.name(),
+            prior.len(),
+            typed.len()
+        );
+        let key = LibraryDeclarationKey {
+            kind,
+            identity: name.into(),
+        };
+        let row = |signature| LibraryDeclarationRow {
+            language: "rust".into(),
+            library: "prices".into(),
+            exported: true,
+            signature,
+            signature_positions: None,
+            references: Vec::new(),
+            storage: Some(vec![1, 2, 3]),
+            body_digest: None,
+        };
+        assert_eq!(
+            library_declaration_hash(kind, name, &encode_library_declaration(&key, row(prior))?, true)?,
+            library_declaration_hash(kind, name, &encode_library_declaration(&key, row(typed))?, true)?,
+        );
+    }
     Ok(())
 }
 

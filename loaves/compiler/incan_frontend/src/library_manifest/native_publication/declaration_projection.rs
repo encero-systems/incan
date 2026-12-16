@@ -61,6 +61,21 @@ impl Definition<'_> {
             .map_err(invalid)?;
             return Ok(self.stored_row(signature, self.stored_fields()?, references));
         }
+        if let RustItemKind::Constant { type_display } = &self.item.kind
+            && matches!(
+                self.declaration.definition.kind,
+                LibraryDeclarationKind::Const | LibraryDeclarationKind::Static
+            )
+            && evidence.is_none()
+        {
+            let signature = internal_models_native::library_native_constant::encode(
+                self.item.definition_path.as_deref(),
+                type_display,
+                &self.signature_digest()?,
+            )
+            .map_err(invalid)?;
+            return Ok(self.stored_row(signature, self.stored_fields()?, references));
+        }
         let signature_slots = reference_slots(&references, &implementations.signature)?;
         let structural_slots = reference_slots(&references, &implementations.structural)?;
         let signature = NativeSignature {
@@ -388,11 +403,16 @@ pub(super) fn restore_native(
         changed_text
     };
     let thread_lookup = rust_thread_safety_owner(path).is_some();
-    let mut metadata = if key.kind == LibraryDeclarationKind::Function {
-        internal_models_native::library_native_function::read_metadata(row.signature).map_err(invalid)?
-    } else {
-        read_embedded(row.signature).map_err(invalid)?
-    };
+    let mut metadata = match key.kind {
+        LibraryDeclarationKind::Function => {
+            internal_models_native::library_native_function::read_metadata(row.signature)
+        }
+        LibraryDeclarationKind::Const | LibraryDeclarationKind::Static => {
+            internal_models_native::library_native_constant::read_metadata(row.signature)
+        }
+        _ => read_embedded(row.signature),
+    }
+    .map_err(invalid)?;
     let fields = signature_fields(&mut metadata)?;
     let signature_digest = fields
         .iter()
