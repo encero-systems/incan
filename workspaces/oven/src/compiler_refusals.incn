@@ -11,6 +11,7 @@ A retained stream names the entry by its role and the other locations relative t
 those locations in the requesting project's paths.
 """
 
+from native_job_pool import charge_compiler
 from rust::std::io import Write, stderr, stdout
 from rust::std::process import Stdio, id
 from rust::std::string import String as RustString
@@ -372,7 +373,11 @@ def cold_completion(toolchain: Toolchain, arguments: list[str]) -> Result[Comple
     for argument in arguments:
         command.arg(argument)
     clock = begin()
-    captured = capture_command(command, toolchain.driver)?
+    mut permit = charge_compiler()?
+    permit.attach(command)?
+    ended = capture_command(command, toolchain.driver)
+    permit.finish()?
+    captured = ended?
     record(Operation.DriverSpawn, invocation_key(arguments), clock)
     observe_plan_module_dispatch(arguments, "cold")
     if captured.terminal.succeeded():

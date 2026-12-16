@@ -138,13 +138,13 @@ pub def bindable(socket: str) -> Result[None, str]:
     return Ok(None)
 
 
-pub def socket_prefix(directory: str) -> Result[str, str]:
+pub def socket_prefix(directory: str, short: bool = false) -> Result[str, str]:
     """
     The short, depth-independent path prefix of the sockets that belong to the private `directory`.
 
     1. Make `directory` private; the user who owns it owns its sockets.
     2. Resolve its canonical spelling so aliases use the same path and length decision.
-    3. If the longest endpoint cannot fit, use the short private prefix for that directory's physical identity.
+    3. Use the short private prefix when required by the endpoint protocol or the platform path limit.
     """
     # 1. The directory the sockets belong to is private to its user before anything is named after it.
     prepare_directory(directory)?
@@ -152,7 +152,7 @@ pub def socket_prefix(directory: str) -> Result[str, str]:
     resolved = Path(directory).resolve().map_err((error) => f"cannot {error.message()}")?
     physical = metadata(f"{directory}").map_err((error) => f"{directory}: {error}")?
     identity = fingerprint([str(physical.dev()), str(physical.ino())])?[0:DIRECTORY_DIGITS]
-    if len(resolved.0.encode()) + DIRECTORY_DIGITS + 2 + MAX_ENDPOINT_NAME <= MAX_SOCKET_PATH:
+    if not short and len(resolved.0.encode()) + DIRECTORY_DIGITS + 2 + MAX_ENDPOINT_NAME <= MAX_SOCKET_PATH:
         return Ok(f"{resolved.0}/{identity}-")
     # 3. Device and inode identify the directory independently of its spelling.
     uid = owner_of(directory)?

@@ -7,8 +7,9 @@ from std.json import JsonValue
 from std.tempfile import NamedTemporaryFile
 from apple_sdk import selected_sdk
 from compiler_runtime import compiler_executables
-from core_process import CompilerGrant, CompilerOutput, capture_compiler, set_environment
+from core_process import CompilerGrant, CompilerOutput, capture_native_compiler, set_environment
 from macro_policy import MacroMode
+from native_job_pool import compiler_job_pool
 from files import json_text
 from publication import place
 from pub::incan_platform.error_text import io_result
@@ -32,20 +33,28 @@ pub def capture_rust_compiler(
     2. Establish the governed filesystem grant and explicit compiler environment before spawning.
     3. Preserve the compiler terminal, augment a reported OS refusal and trace the child-bound evidence.
     """
+    pooled = embedded_driver(program, selected)
     externs = extern_paths(arguments)
     if len(externs) == 0:
-        return capture_compiler(command).map_err((error) => str(error))
+        return capture_native_compiler(command, pooled=pooled)
     project = Path(environment.get("CARGO_MANIFEST_DIR", ""))
     toolchain = match selected:
         Some(value) => value
         None => load_toolchain()?
     selection = match macro_artifacts(project, externs, toolchain)?:
-        None => return capture_compiler(command).map_err((error) => str(error))
+        None => return capture_native_compiler(command, pooled=pooled)
         Some(value) => value
     return capture_selected_macro_compiler(
         command, program, arguments, environment, project, unit, toolchain, selection, extra_reads, receipt_path,
         unit_driver, extra_directories,
     )
+
+
+def embedded_driver(program: str, selection: Option[Toolchain]) -> bool:
+    """Whether this launch selects the driver's jobserver-aware entry."""
+    match selection:
+        Some(selected) => return program == selected.driver
+        None => return false
 
 
 pub def capture_selected_macro_compiler(
@@ -61,7 +70,7 @@ pub def capture_selected_macro_compiler(
     selection_note = f"macro mode {authority.mode.value()} for {unit}, artifacts {artifacts}"
     trace(f"{selection_note}, policy {authority.sources}")
     if authority.mode != MacroMode.Governed:
-        result = capture_compiler(command).map_err((error) => str(error))?
+        result = capture_native_compiler(command, pooled=program == toolchain.driver)?
         write_macro_receipt(receipt_path, selection, unit, program, arguments, result)?
         return Ok(result)
     temporary = scratch_directory()?
@@ -69,7 +78,7 @@ pub def capture_selected_macro_compiler(
     mut inputs = selected_reads(project, arguments, selection.native_reads, environment, toolchain)? + [
         path for path in extra_reads if not path.startswith("--") and Path(path).exists()
     ]
-    writes = output_directories(arguments)? + [scratch.0]
+    mut writes = output_directories(arguments)? + [scratch.0]
     mut settings = environment.clone()
     settings["TMPDIR"] = scratch.0
     settings["PATH"] = "/usr/bin:/bin"
@@ -102,10 +111,14 @@ pub def capture_selected_macro_compiler(
                 inputs.append(proof.0)
     inputs.extend(link_tool_libraries(execution[1:]))
     directories = [Path(path).parent().0 for path in selection.native_reads] + extra_directories
-    grant = CompilerGrant(
-        read=inputs, directories=directories, write=writes, execute=compiler_executables(inputs, execution)?,
-    )
-    result = capture_compiler(command, Some(grant)).map_err(
+    allowed = compiler_executables(inputs, execution)?
+    pooled = program == toolchain.driver
+    if pooled:
+        fifo = compiler_job_pool()?.fifo()?.0
+        inputs.append(fifo)
+        writes.append(fifo)
+    grant = CompilerGrant(read=inputs, directories=directories, write=writes, execute=allowed)
+    result = capture_native_compiler(command, Some(grant), pooled=pooled).map_err(
         (error) => f"{unit}: cannot start a governed procedural macro compiler: {error}",
     )?
     if let Some(receipt) = result.containment:

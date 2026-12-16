@@ -20,7 +20,7 @@ from registry_units import is_dynamic_library
 from rust_activation import DependencyDomain, TargetConfiguration
 from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal_rust
 from rust_build import (
-    BuiltUnit, RustBuild, extern_arguments, invoke_rustc, native_compiler_fingerprint, selected_toolchain,
+    BuiltUnit, RustBuild, extern_arguments, invoke_rust_source, native_compiler_fingerprint, selected_toolchain,
 )
 from rust_caller_graph import caller_driver
 from rust_caller_plan import CallerPlan
@@ -251,7 +251,9 @@ pub def compile_caller(
     arguments.extend(rustc_target_arguments(selected.host))
     arguments.extend(remap_arguments(source.parent().0, [], Path(rustc).parent().parent().0)?)
     environment = {"CARGO_MANIFEST_DIR": source.parent().0}
-    return invoke_rustc(rustc, arguments, environment, false, selected.crate_name)
+    return invoke_rust_source(
+        source.parent().0, "", rustc, arguments, environment, false, selected.crate_name, toolchain,
+    )
 
 
 def caller_support(toolchain: Toolchain) -> Result[NativeCrate, str]:

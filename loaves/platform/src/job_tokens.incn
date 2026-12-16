@@ -1,0 +1,59 @@
+"""Open and exchange single-byte jobserver tokens through the host's named pipe."""
+
+from rust::libc import O_NONBLOCK
+from rust::rustix::io import ioctl_fionread
+from rust::std::fs import File, OpenOptions
+from rust::std::io import ErrorKind, Read, Write
+from rust::std::os::fd import AsFd
+from rust::std::os::unix::fs import FileTypeExt, OpenOptionsExt
+from rust::std::process import Command
+from rust::std::string import String as RustString
+
+
+pub def make_job_fifo(path: str) -> Result[None, str]:
+    """Create the private pipe before publishing it to any compiler command."""
+    made = Command.new("/usr/bin/mkfifo").args(["-m", "600", path]).output().map_err(
+        (error) => f"{path}: {error}",
+    )?
+    if not made.status.success():
+        return Err(f"{path}: {str(RustString.from_utf8_lossy(made.stderr).into_owned()).strip()}")
+    return Ok(None)
+
+
+pub def open_job_fifo(path: str) -> Result[File, str]:
+    """Hold both ends in the owner so an empty pipe stays available to later compiler activations."""
+    mut options = OpenOptions.new()
+    options.read(true).write(true).custom_flags(O_NONBLOCK)
+    file = options.open(path).map_err((error) => f"{path}: {error}")?
+    if not file.metadata().map_err((error) => f"{path}: {error}")?.file_type().is_fifo():
+        return Err(f"{path}: expected a jobserver FIFO")
+    return Ok(file)
+
+
+pub def job_fifo_bytes(file: Borrowed[File]) -> Result[int, str]:
+    """Read the kernel's independent count of bytes currently available without draining them."""
+    return ioctl_fionread(file.as_fd()).map((value) => int(value)).map_err((error) => str(error))
+
+
+pub def take_job_bytes(mut file: BorrowedMut[File], count: int) -> Result[bool, str]:
+    """
+    Remove the delivery in one read while the caller owns the Oven admission lock.
+    An LLVM worker may take a byte concurrently. In that case put back an incomplete delivery and try later.
+    """
+    mut tokens: bytes = [43u8 for _ in range(count)]
+    match file.read(tokens):
+        Ok(received) =>
+            if int(received) == count:
+                return Ok(true)
+            file.write_all(tokens[:int(received)]).map_err((error) => str(error))?
+            return Ok(false)
+        Err(error) =>
+            if error.kind() in [ErrorKind.WouldBlock, ErrorKind.Interrupted]:
+                return Ok(false)
+            return Err(str(error))
+
+
+pub def return_job_bytes(mut file: BorrowedMut[File], count: int) -> Result[None, str]:
+    """Return one byte per token to the same FIFO, within its bounded capacity."""
+    tokens: bytes = [43u8 for _ in range(count)]
+    return file.write_all(tokens).map_err((error) => str(error))

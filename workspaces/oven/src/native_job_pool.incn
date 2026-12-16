@@ -1,0 +1,266 @@
+"""A home-wide jobserver whose implicit tokens are charged for compiler activations."""
+
+from rust::std::cell import RefCell
+from rust::std::fs import File
+from rust::std::ops import DerefMut
+from rust::std::rc import Rc
+from rust::std::process import Command, id
+from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.encoding.hex import hexlify
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.ipc import session_id
+from pub::incan_platform.job_tokens import job_fifo_bytes, make_job_fifo, open_job_fifo, return_job_bytes, take_job_bytes
+from pub::incan_platform.probes import allowed_cpus
+from pub::incan_platform.process_lease import ProcessLease, held as lease_held, hold_for_owner
+from decimal_text import digits_only
+from files import make_directory
+from home_paths import home
+from native_job_ledger import JobCharge, read_charge, write_charge
+from observation import trace
+from request_environment import get_or
+from resident_endpoints import socket_prefix
+
+const FIFO: str = "tokens"
+const LOCK: str = "admission.lock"
+const MAX_PIPE_TOKENS: int = 512
+const TOKEN_WAIT_MS: u64 = 20
+
+static BUILD: str = ""
+
+
+pub def select_job_build(build: str) -> None:
+    """Bind the scheduled workers of one build to the same withheld share."""
+    BUILD = build
+
+
+pub def compiler_job_pool() -> Result[NativeJobPool, str]:
+    """Select the stable pool shared by this home's engines and their compiler residents."""
+    root = home()?.joinpath("owners").joinpath("native-job-pool")
+    capacity = allowed_cpus()?
+    return Ok(NativeJobPool(root=root, jobs=min([capacity, MAX_PIPE_TOKENS])))
+
+
+pub def selected_compile_jobs(limit: int) -> int:
+    """Clamp this request's positive job selection to the home pool's CPU capacity."""
+    configured = get_or("INCAN_JOBS", "")
+    if len(configured) <= 18 and digits_only(configured):
+        selected = int(configured)
+        if selected > 0:
+            return min([selected, limit])
+    return limit
+
+
+pub def charge_compiler() -> Result[NativeJobPermit, str]:
+    """Take a unit's implicit token and, for the first active unit, its build's withheld share."""
+    pool = compiler_job_pool()?
+    mut build = BUILD.clone()
+    if build == "":
+        build = str(id())
+    return pool.take(build, selected_compile_jobs(pool.jobs))
+
+
+pub model NativeJobPool:
+    """The stable named pipe and its Oven-owned activation ledger."""
+
+    pub root: Path
+    pub jobs: int
+
+    pub def fifo(self) -> Result[Path, str]:
+        """Name the lifetime-stable FIFO from which a bound driver's backend may borrow tokens."""
+        if " " in self.root.0:
+            # The pinned jobserver's MAKEFLAGS parser terminates the value at the first space.
+            return Ok(Path(f"{socket_prefix(self.root.0, short=true)?}jobs.fifo"))
+        return Ok(self.root.joinpath(FIFO))
+
+    pub def flags(self) -> Result[str, str]:
+        """Frame the pinned driver's launch-only jobserver selection."""
+        return Ok(f"--jobserver-auth=fifo:{self.fifo()?.0}")
+
+    pub def prepare(self) -> Result[File, str]:
+        """Keep the FIFO open through a resident's startup without charging an idle process."""
+        self.prepare_directory()?
+        locked = io_result(self.root.joinpath(LOCK).lock_exclusive())?
+        return self.open(ChargeRoster.start(self.charges()?, self.jobs)?)
+
+    pub def take(self, build: str, selected: int) -> Result[NativeJobPermit, str]:
+        """Wait for an atomic grant without holding the pool lock while another activation returns tokens."""
+        mut permit = self.try_take(build, selected)?
+        while permit is None:
+            sleep(Duration.from_millis(TOKEN_WAIT_MS))
+            permit = self.try_take(build, selected)?
+        match permit:
+            Some(granted) => return Ok(granted)
+            None => return Err("native job pool did not return its grant")
+
+    pub def try_take(self, build: str, selected: int) -> Result[Option[NativeJobPermit], str]:
+        """Transfer all needed bytes under the same lock, or leave both the ledger and the FIFO unchanged."""
+        if selected < 1 or selected > self.jobs:
+            return Err("invalid native compile job selection")
+        self.prepare_directory()?
+        locked = io_result(self.root.joinpath(LOCK).lock_exclusive())?
+        mut charges = self.charges()?
+        roster = ChargeRoster.start(charges, self.jobs)?
+        mut file = self.open(roster)?
+        active = roster.active(build)
+        mut withheld = 0
+        if active == 0:
+            withheld = self.jobs - selected
+        elif roster.selected[build] != selected:
+            return Err("scheduled units disagree on their build's job selection")
+        if active >= selected:
+            return Ok(None)
+        if job_fifo_bytes(file)? < withheld + 1:
+            return Ok(None)
+        activation = hexlify(session_id()?)
+        owner = hold_for_owner(self.root.0, activation)?
+        transferred = take_job_bytes(file, withheld + 1)
+        match transferred:
+            Ok(true) => pass
+            Ok(false) =>
+                io_result(self.root.joinpath(activation).unlink())?
+                return Ok(None)
+            Err(reason) =>
+                io_result(self.root.joinpath(activation).unlink())?
+                return Err(reason)
+        charge = JobCharge(activation=activation, build=build, jobs=selected)
+        path = self.charge_path(activation)
+        written = write_charge(path, charge)
+        if written.is_err():
+            return_job_bytes(file, withheld + 1)?
+            io_result(self.root.joinpath(activation).unlink())?
+        written?
+        charges.append(charge)
+        self.record(file, charges, "take", activation)?
+        return Ok(Some(NativeJobPermit.start(self, charge, file, owner)))
+
+    def prepare_directory(self) -> Result[None, str]:
+        """Create only the home-owned control directories before opening the pool lock."""
+        if self.jobs < 1 or self.jobs > MAX_PIPE_TOKENS:
+            return Err("invalid native compile pool capacity")
+        return make_directory(self.root.joinpath("charges"))
+
+    def open(self, roster: Borrowed[ChargeRoster]) -> Result[File, str]:
+        """Seed a cold FIFO once, under the same lock that establishes the first activation."""
+        path = self.fifo()?
+        if not path.exists():
+            if roster.implicit > 0:
+                return Err("native job pool FIFO disappeared while compiler activations hold its tokens")
+            make_job_fifo(path.0)?
+        mut file = open_job_fifo(path.0)?
+        available = job_fifo_bytes(file)?
+        if roster.implicit == 0 and available == 0:
+            # No descriptor from a previous busy generation kept the old pipe buffer open.
+            return_job_bytes(file, self.jobs)?
+        self.verify(file, roster)?
+        return Ok(file)
+
+    def verify(self, file: Borrowed[File], roster: Borrowed[ChargeRoster]) -> Result[int, str]:
+        """Verify Oven's issued charges against the kernel's independent FIFO byte count."""
+        available = job_fifo_bytes(file)?
+        if available + roster.implicit + roster.withheld > self.jobs:
+            return Err("native job pool contains more tokens than its capacity")
+        if roster.implicit == 0 and available != self.jobs:
+            return Err("native job pool did not recover its tokens after compilation")
+        return Ok(available)
+
+    pub def record(self, file: Borrowed[File], charges: Borrowed[list[JobCharge]], event: str, activation: str) -> Result[None, str]:
+        """Record every Oven transfer with absolute counts, including rustc's outstanding borrowed bytes."""
+        roster = ChargeRoster.start(charges, self.jobs)?
+        available = self.verify(file, roster)?
+        taken = self.jobs - available - roster.implicit
+        trace(
+            f"native job pool {event} activation={activation} jobs={self.jobs} fifo={available} "
+            + f"taken={taken} withheld={roster.withheld} active={roster.implicit}",
+        )
+        return Ok(None)
+
+    pub def charge_path(self, activation: str) -> Path:
+        """Select the typed charge row owned by this activation."""
+        return self.root.joinpath("charges").joinpath(f"{activation}.crumb")
+
+    pub def charges(self) -> Result[list[JobCharge], str]:
+        """Read the live Oven transfers under the pool lock, refusing abandoned work without minting tokens."""
+        mut found: list[JobCharge] = []
+        for path in io_result(self.root.joinpath("charges").iterdir())?:
+            if not path.name().endswith(".crumb"):
+                continue
+            row = read_charge(path)?
+            if not lease_held(self.root.joinpath(row.activation).0, reap=false)?:
+                return Err(f"native job pool lost activation {row.activation} before its compiler settled")
+            found.append(row)
+        return Ok(found)
+
+
+model ChargeRoster:
+    """Totals derived from the exact active charges, with the withheld share counted once per build."""
+
+    pub implicit: int
+    pub withheld: int
+    counts: dict[str, int]
+    pub selected: dict[str, int]
+
+    @staticmethod
+    def start(charges: Borrowed[list[JobCharge]], capacity: int) -> Result[ChargeRoster, str]:
+        """Count each activation and reject inconsistent builds before granting further work."""
+        mut counts: dict[str, int] = {}
+        mut selected: dict[str, int] = {}
+        mut withheld = 0
+        for row in charges:
+            if row.build not in selected:
+                if row.jobs < 1 or row.jobs > capacity:
+                    return Err("native job pool recorded an invalid build share")
+                selected[row.build] = row.jobs
+                withheld += capacity - row.jobs
+            elif row.jobs != selected[row.build]:
+                return Err("native job pool recorded mismatched selections for one build")
+            counts[row.build] = counts.get(row.build, 0) + 1
+        return Ok(ChargeRoster(implicit=len(charges), withheld=withheld, counts=counts, selected=selected))
+
+    pub def active(self, build: str) -> int:
+        """The implicit tokens already charged to this build."""
+        return self.counts.get(build, 0)
+
+
+pub class NativeJobPermit:
+    """A compiler's charged implicit token, ending at its terminal, with an open FIFO descriptor."""
+
+    pool: NativeJobPool
+    charge: JobCharge
+    file: Rc[RefCell[File]]
+    owner: ProcessLease
+
+    @staticmethod
+    pub def start(pool: NativeJobPool, charge: JobCharge, file: File, owner: ProcessLease) -> NativeJobPermit:
+        """Keep the caller's lifetime and FIFO alive from the committed take through its terminal."""
+        return NativeJobPermit(pool=pool, charge=charge, file=Rc.new(RefCell.new(file)), owner=owner)
+
+    pub def attach(self, mut command: BorrowedMut[Command]) -> Result[None, str]:
+        """Give the embedded driver the launch-only binding after stripping the caller's job variables."""
+        command.env("MAKEFLAGS", self.pool.flags()?)
+        return Ok(None)
+
+    pub def finish(mut self) -> Result[None, str]:
+        """Return the activation's token and its build's withheld share when the last compiler leaves."""
+        locked = io_result(self.pool.root.joinpath(LOCK).lock_exclusive())?
+        current = self.pool.charges()?
+        remaining = [row for row in current if row.activation != self.charge.activation]
+        if len(remaining) != len(current) - 1:
+            return Err("native job pool cannot return an activation it did not charge")
+        mut returned = 1
+        if ChargeRoster.start(remaining, self.pool.jobs)?.active(self.charge.build) == 0:
+            returned += self.pool.jobs - self.charge.jobs
+        mut borrow = self.file.borrow_mut()
+        mut file: BorrowedMut[File] = borrow.deref_mut()
+        return_job_bytes(file, returned)?
+        if len(remaining) == 0:
+            # An interrupted backend can lose borrowed bytes. Only the last known terminal can recover them.
+            missing = self.pool.jobs - job_fifo_bytes(file)?
+            if missing > 0:
+                return_job_bytes(file, missing)?
+                trace(f"native job pool recovered {missing} backend tokens at quiescence")
+        io_result(self.pool.charge_path(self.charge.activation).unlink())?
+        self.pool.record(file, remaining, "return", self.charge.activation)?
+        io_result(self.pool.root.joinpath(self.charge.activation).unlink())?
+        return Ok(None)

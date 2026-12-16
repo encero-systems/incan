@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Output};
@@ -15,6 +15,7 @@ mod audit;
 use audit::Audit;
 
 const EXECUTE: u64 = 1 << 0;
+const WRITE_FILE: u64 = 1 << 1;
 const READ_FILE: u64 = 1 << 2;
 const READ_DIR: u64 = 1 << 3;
 const READ: u64 = READ_FILE | READ_DIR;
@@ -195,7 +196,10 @@ fn ruleset(grant: &Grant, compiler: bool) -> io::Result<(OwnedFd, libc::c_long)>
         add_path(&fd, path, if path.is_dir() { READ } else { READ_FILE })?;
     }
     for path in &grant.write {
-        let access = if compiler {
+        let access = if compiler && fs::metadata(path)?.file_type().is_fifo() {
+            // The jobserver pipe already exists. Its compiler can exchange bytes through this inode.
+            READ_FILE | WRITE_FILE
+        } else if compiler {
             READ | WRITE
         } else if path.is_dir() {
             WRITE

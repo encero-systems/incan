@@ -2,8 +2,7 @@
 
 from rust::std::process import Command, Output, Stdio
 from rust::std::env::consts import OS
-from rust::std::fs import File, FileTimes, OpenOptions
-from rust::std::io import Write
+from rust::std::fs import File, FileTimes
 from rust::std::mem import drop
 from rust::std::time import Duration, Instant, SystemTime
 from bakery import fact_member, find, lookup
@@ -15,6 +14,8 @@ from std.fs import Path
 from files import read, read_bytes, read_json, remove
 from json_fields import required_text
 from native_driver_facts import retain_binary_pair
+from native_job_pool import NativeJobPool
+from pub::incan_platform.job_tokens import job_fifo_bytes
 from intake import ManifestReader
 from invocation_identity import invocation_facts
 from observation import file_digest, load_ledger
@@ -171,14 +172,7 @@ pub def test_native_compilation_keeps_jobserver_inputs_out_of_the_archive() -> R
         name = str(selected)
         authored += f"pub fn {name.lower()}() -> Option<&'static str> {{ option_env!(\"{name}\") }}\n"
     write(source, authored)?
-    fifo = directory.joinpath("jobs")
-    made = Command.new("mkfifo").arg(fifo.0).output().map_err((error) => str(error))?
-    assert made.status.success(), decoded(made.stderr)
-    mut open = OpenOptions.new()
-    open.read(true).write(true)
-    mut pool = open.open(fifo.0).map_err((error) => str(error))?
-    # The parent holds the implicit process token. The remaining three bytes are shared with rustc.
-    pool.write_all([43u8, 43u8, 43u8]).map_err((error) => str(error))?
+    pool = NativeJobPool(root=directory.joinpath("jobs"), jobs=4)
     toolchain = load_toolchain()?
     entries = [
         EnvironmentEntry(name=str(name).encode(), value=b"inherited by Oven") for name in JOBSERVER_INPUTS
@@ -207,16 +201,50 @@ pub def test_native_compilation_keeps_jobserver_inputs_out_of_the_archive() -> R
     dep_info = read(dependencies)?
     for name in JOBSERVER_INPUTS:
         assert f"# env-dep:{name}\n" in dep_info and f"# env-dep:{name}=" not in dep_info, dep_info
+    mut second = pool.take("other-build", 4)?
+    mut first = pool.take("first-build", 4)?
+    assert pool_balance(pool)? == (2, 0, 2)
     mut pooled = driver_command(toolchain, rust_request=true)?
-    pooled.env("MAKEFLAGS", f"--jobserver-auth=fifo:{fifo.0}")
+    first.attach(pooled)?
     pooled.env("CARGO_MAKEFLAGS", "--jobserver-auth=fifo:/missing-cargo-jobserver")
     pooled.env("MFLAGS", "--jobserver-auth=fifo:/missing-make-jobserver")
     controlled = pooled.args(arguments).output().map_err((error) => str(error))?
+    first.finish()?
+    second.finish()?
     assert controlled.status.success(), decoded(controlled.stderr)
     for position in range(len(products)):
         assert read_bytes(products[position])? == expected[position], f"jobserver changed {products[position].name()}"
-    drop(pool)
+
+    # A two-job build may charge two activations. It withholds two only once, atomically with the first.
+    idle = pool.prepare()?
+    mut limited = pool.take("limited-build", 2)?
+    assert pool_balance(pool)? == (1, 2, 1)
+    assert (pool.try_take("other-build", 2)?).is_none()
+    mut companion = pool.take("limited-build", 2)?
+    assert pool_balance(pool)? == (2, 2, 0)
+    limited.finish()?
+    assert pool_balance(pool)? == (1, 2, 1)
+    companion.finish()?
+    assert pool_balance(pool)? == (0, 0, 4)
+    mut next = pool.take("new-activation", 4)?
+    assert pool_balance(pool)? == (1, 0, 3)
+    next.finish()?
+    assert pool_balance(pool)? == (0, 0, 4)
+    drop(idle)
     return Ok(None)
+
+
+def pool_balance(pool: NativeJobPool) -> Result[tuple[int, int, int], str]:
+    """Cross-check Oven's typed active charges with the pipe's independently reported extent."""
+    fifo = pool.prepare()?
+    charges = pool.charges()?
+    mut withheld = 0
+    mut counted: set[str] = set()
+    for charge in charges:
+        if charge.build not in counted:
+            withheld += pool.jobs - charge.jobs
+            counted.add(charge.build)
+    return Ok((len(charges), withheld, job_fifo_bytes(fifo)?))
 
 
 pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_it_links() -> Result[None, str]:

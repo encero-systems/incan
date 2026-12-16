@@ -2,6 +2,7 @@
 Submit each compilation to an idle driver in the home's pool for its immutable compiler launch identity.
 """
 
+from native_job_pool import charge_compiler, compiler_job_pool
 from rust::std::io import Error as IoError, Write, stderr, stdout
 from rust::std::mem import drop
 from rust::std::os::unix::process import CommandExt
@@ -52,6 +53,8 @@ from trace_adapter import worker_retired, worker_waited
 # The engine's working budget takes three of the four shares of effective memory.
 const MEMORY_SHARES: int = 4
 const RETENTION_LIMIT: str = "INCAN_WORKER_RETENTION_BYTES"
+# Workers started without a shared jobserver cannot acquire the binding on a later activation.
+const COMPILER_JOB_BINDING: str = "incan.compiler-job-binding/1"
 const ACTIVATION_SCHEMA: str = "incan.compiler-activation/1"
 # Where the unit and the output sit in a driver invocation `--unit UNIT CRATE OUTPUT SYSROOT [OPTION...]`, as
 # `unit_compiler` issues it, and where its options start after those fixed operands.
@@ -148,10 +151,13 @@ pub def activate_record(toolchain: Toolchain, request: RecordMessage, snapshot_a
     connected_socket, generation, _slot, retirements = found_connection?
     mut connected = connected_socket.clone()
     clock = begin()
-    connected.send(activation_frame(record_frame(request, generation)?, "", "", snapshot_authority.0, {})?)?
-    received = connected.receive()
+    frame = activation_frame(record_frame(request, generation)?, "", "", snapshot_authority.0, {})?
+    mut permit = charge_compiler()?
+    connected.send(frame)?
+    received = connected.receive()?
+    permit.finish()?
     observe_retirements(retirements)?
-    payload = received?
+    payload = received
     reply = decode_record_message(payload, generation)?
     accepted = accept_record_reply(request, reply)?
     record(Operation.DriverRequest, RECORD_SCHEMA, clock)
@@ -300,12 +306,15 @@ def compile_at(toolchain: Toolchain, arguments: list[str]) -> Result[Option[i32]
                 toolchain.retire_worker,
             )
             context = compiler_request_inputs(toolchain)?
-            connected.send(activation_frame(frame?, issuing_oven()?, temporary_root()?, "", context)?)?
+            request = activation_frame(frame?, issuing_oven()?, temporary_root()?, "", context)?
+            mut permit = charge_compiler()?
+            connected.send(request)?
             observe_plan_module_dispatch(arguments, "worker", generation)
             # 3. A completed request grants only its actual exit code, never a retained checking result.
-            received = connected.receive()
+            received = connected.receive()?
+            permit.finish()?
             observe_retirements(retirements)?
-            reply = read_completion(received?, generation)?
+            reply = read_completion(received, generation)?
             record(Operation.DriverRequest, invocation_key(arguments), clock)
             # 4. Retirement is an ordinary completion: the worker withdrew its endpoint before it replied.
             if reply.retired:
@@ -375,7 +384,10 @@ def rustc_from_handoff(toolchain: Toolchain, path: str) -> Result[i32, str]:
     command.stdout(open_stream(f"{toolchain.console}.out")?)
     command.stderr(open_stream(f"{toolchain.console}.err")?)
     clock = begin()
+    mut permit = charge_compiler()?
+    permit.attach(command)?
     ended = wait_for_command(command, toolchain.driver)
+    permit.finish()?
     record(Operation.DriverSpawn, path, clock)
     status = ended?
     if status.success():
@@ -542,7 +554,7 @@ pub def generation_for(toolchain: Toolchain, compiler: str) -> Result[str, str]:
 
 def launch_generation(toolchain: Toolchain, compiler: str, environment: dict[str, str]) -> Result[str, str]:
     """Bind the exact driver path and both wire schemas to the environment selected for process startup."""
-    selected = [ACTIVATION_SCHEMA, SCHEMA, RECORD_SCHEMA, compiler, toolchain.driver]
+    selected = [ACTIVATION_SCHEMA, SCHEMA, RECORD_SCHEMA, COMPILER_JOB_BINDING, compiler, toolchain.driver]
     settings = [f"{name}={environment[name]}" for name in sorted([key for key in environment.keys()])]
     identity = fingerprint(selected + settings)?[0:16]
     if toolchain.worker_protocol_crumb:
@@ -580,6 +592,9 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
     mut listener = listen(f"{endpoint.ready}", false)?
     mut command = Command.new(toolchain.driver)
     set_environment(command, environment)
+    pool = compiler_job_pool()?
+    pipe = pool.prepare()?
+    command.env("MAKEFLAGS", pool.flags()?)
     command.arg("--resident").arg(f"{endpoint.socket}").arg(f"{endpoint.generation}")
     command.arg(f"{endpoint.ready}").arg(f"{endpoint.directory}")
     command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null())
