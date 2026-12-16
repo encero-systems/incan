@@ -13,10 +13,11 @@ use crate::namespace_schema::{
     namespace_descriptions_for_signature, namespace_field_is_canonical, namespace_root, rich_type_ref_description,
 };
 use crate::plan_wire_rows::{PreparedWireReader, wire_field, write_wire, write_wire_with_budget};
+use crate::record_lengths::record_length;
 use internal_models_bindings::{
-    AbsentPolicy, Budget, Description, IntegerValue, MapEntry, MappedView, Projection, RowAdmission, RowRead, Value,
-    ValueField, binary_message, build_value, codec_allowance, crumb_message, depth_allowance, refusal, settle,
-    value_hash, view_len, view_request,
+    AbsentPolicy, Budget, Description, IntegerValue, MapEntry, MappedView, Projection, RowAdmission, RowRead,
+    RowRequest, Value, ValueField, binary_message, build_value, codec_allowance, crumb_message, depth_allowance,
+    refusal, settle, value_hash, view_len, view_request,
 };
 use std::sync::{Arc, LazyLock, OnceLock};
 
@@ -568,6 +569,86 @@ pub fn decode_checked_projection_view(reader: &PreparedWireReader, view: &Mapped
     let mut budget = graph_read_budget_at_depth(EXECUTABLE_DEPTH)?;
     let row = reader.admit_view(view, &mut budget)?;
     decode_admitted_executable(&row)
+}
+
+/// One bounded list and its enclosing fields in an authenticated checked projection.
+pub struct IndexedCheckedList {
+    count: usize,
+    field: Box<dyn Fn(bool, &[u8]) -> Result<NamespaceAtom, String> + Send + Sync>,
+    item: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
+}
+
+impl IndexedCheckedList {
+    /// Validate the referenced descriptions and record ranges without decoding any list elements.
+    pub fn open(reader: &PreparedWireReader, view: &MappedView, record: &[u8], list: &[u8]) -> Result<Self, String> {
+        if view_len(view) > super::plan_wire_rows::MAX_WIRE_BYTES {
+            return Err(format!("{} exceeds its byte limit", reader.name));
+        }
+        let budget = graph_read_budget_at_depth(EXECUTABLE_DEPTH)?;
+        Self::admit(reader, view_request(view, false, true), record, list, budget)
+    }
+
+    /// Admit a byte slice when the producer has not yet put it in a mapped extent.
+    pub fn open_bytes(reader: &PreparedWireReader, bytes: &[u8], record: &[u8], list: &[u8]) -> Result<Self, String> {
+        if record_length(bytes.len()) > super::plan_wire_rows::MAX_WIRE_BYTES {
+            return Err(format!("{} exceeds its byte limit", reader.name));
+        }
+        let budget = graph_read_budget_at_depth(EXECUTABLE_DEPTH)?;
+        Self::admit(
+            reader,
+            RowRequest::new(bytes.to_vec(), false, true),
+            record,
+            list,
+            budget,
+        )
+    }
+
+    /// Prepare a root and indexed field once, regardless of how its bytes were supplied.
+    fn admit(
+        reader: &PreparedWireReader,
+        mut request: RowRequest,
+        record: &[u8],
+        list: &[u8],
+        budget: Budget,
+    ) -> Result<Self, String> {
+        reader.supply_dictionary(&mut request);
+        let (bytes, elements) = codec_allowance(&budget);
+        let depth = depth_allowance(&budget);
+        request.allow(bytes, elements, depth);
+        let rows = Arc::new(
+            request
+                .index_record_list(&reader.root, record, list)
+                .map_err(indexed_row_error)?,
+        );
+        let fields = Arc::clone(&rows);
+        Ok(Self {
+            count: rows.len(),
+            field: Box::new(move |nested, name| {
+                restore_indexed_cell(fields.read_field(nested, name, bytes, elements, depth))
+            }),
+            item: Box::new(move |position| restore_indexed_cell(rows.read_item(position, bytes, elements, depth))),
+        })
+    }
+
+    /// Number of independently selectable list elements.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Whether the admitted list has any addressed items.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Read one field of the root or the list's enclosing record.
+    pub fn field(&self, nested: bool, identity: &[u8]) -> Result<NamespaceAtom, String> {
+        (self.field)(nested, identity)
+    }
+
+    /// Restore one list element through its indexed range.
+    pub fn item(&self, position: usize) -> Result<NamespaceAtom, String> {
+        (self.item)(position)
+    }
 }
 
 /// One authenticated executable namespace whose body list is indexed inside the original Crumb bytes.
