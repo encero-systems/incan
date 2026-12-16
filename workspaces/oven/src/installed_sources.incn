@@ -13,8 +13,8 @@ The comparison reads the same evidence the guard does: the producer's recorded s
 
 from std.fs import Path
 from pub::incan_platform.native_source_evidence import SOURCE_PROOFS, recorded_sources_part
-from files import read
-from home_paths import release_directory
+from files import make_directory, read
+from home_paths import installed_native_state, release_directory
 from loaf_local_graph import LocalFacet
 from observation import load_ledger
 from rust_build import RustBuild, native_artifacts, selected_toolchain
@@ -97,7 +97,10 @@ pub def built_from(project: Path, directory: Path) -> Result[bool, str]:
         Err(_) => return Ok(false)
         Ok(selected) =>
             # The guard reads the same ledger next, so digests taken here are not taken twice.
-            mut ledger = load_ledger(directory.joinpath("observations.crumb"), raw_only=true)
+            state = installed_native_state(directory)?
+            make_directory(state)?
+            reading = state.lock_exclusive().map_err((error) => f"cannot {error.message()}")?
+            mut ledger = load_ledger(state.joinpath("observations.crumb"), raw_only=true)
             # 3. A file the inventory lists and the project lacks is a different source.
             match recorded_sources(selected, project, ledger):
                 Err(_) => return Ok(false)

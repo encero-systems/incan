@@ -474,7 +474,7 @@ pub def prepare_linked_inputs(
         for cache in rust_fact_files(unit.rust_abi):
             admit_fact(Path(cache))?
     if supports_rust_records(toolchain):
-        append_linked_record_sets(unit.externs, unit.rust_crates, unit.rust_abi)?
+        append_linked_record_sets(unit.externs, unit.rust_crates, unit.rust_abi, toolchain.driver)?
     return Ok(unit)
 
 

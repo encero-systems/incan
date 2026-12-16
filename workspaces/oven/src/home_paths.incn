@@ -5,7 +5,9 @@ The bakery is resolved here and only here: `INCAN_BAKERY`, then `[storage] root`
 `bakery` in the home. Every command reaches the bakery through `bakery()` or `bakery_location()`.
 """
 
+from std.encoding.hex import hexlify
 from std.environ import get_or
+from std.hash import sha256
 from std.fs import Path
 from pub::incan_platform.toolchain_location import (
     TOOLCHAINS, active_generation, executable_generation, selected_generation,
@@ -179,6 +181,12 @@ pub def native_support_directory() -> Result[Path, str]:
     if target == "":
         return Ok(support)
     return Ok(support.joinpath("targets").joinpath(target))
+
+
+pub def installed_native_state(producer: Path) -> Result[Path, str]:
+    """The requesting home's validation state for one selected installed native producer directory."""
+    name = hexlify(sha256.digest(producer.0.encode("utf-8")))
+    return Ok(home()?.joinpath("cache/installed-native").joinpath(name))
 
 
 pub def installed(directory: Path) -> bool:

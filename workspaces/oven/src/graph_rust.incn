@@ -24,10 +24,10 @@ from graph_dependencies import GraphDependencies, prepare_graph
 from graph_loaves import registry_artifacts, registry_graphs, standard_graphs
 from loaf_local_graph import LocalFacet
 from observation import trace
-from rust_library_items import graph_publication, publish_rust_graph
+from rust_library_items import graph_publication, publish_rust_graph, selected_library_graph
 from rust_activation import DependencyDomain
 from rust_binaries import binary_arguments, binary_environment
-from rust_build import library_arguments, linking
+from rust_build import library_arguments, linking, selected_toolchain
 from rust_manifest import RustBinary, RustFacet, package_environment, rust_facet
 from rust_target import decoded
 from toolchain import NativeCrate, Toolchain
@@ -173,7 +173,9 @@ pub def published_rust_graphs(prepared: GraphDependencies) -> Result[list[GraphU
 def published_library_graph(facet: LocalFacet, declared: RustFacet, prepared: GraphDependencies) -> Result[Option[GraphUnit], str]:
     """Read the exact library's graph and native unit evidence through its current producer selection."""
     if let Some(library) = prepared.built.get(facet.key()):
-        graph = Path(library.directory).joinpath(f"{declared.crate_name}.incngraph")
+        shipped = Path(library.directory).joinpath(f"{declared.crate_name}.incngraph")
+        toolchain = selected_toolchain(prepared.request)?
+        graph = selected_library_graph(Path(library.artifact), shipped, toolchain.driver)?
         if graph.is_file():
             native = NativeCrate(name=declared.crate_name, path=library.artifact)
             publication = graph_publication(native, graph, prepared.request.profile)?
