@@ -26,7 +26,7 @@ pub fn schema() -> Result<(&'static [u8], &'static [u8]), String> {
 
 /// Write the install authority and checked declarations in one addressed record.
 pub fn encode(value: &NamespaceAtom) -> Result<Vec<u8>, String> {
-    let body = PROJECTION.as_ref().map_err(Clone::clone)?.encode(value)?;
+    let body = PROJECTION.as_ref().map_err(Clone::clone)?.encode_checked(value)?;
     ARCHIVE.as_ref().map_err(Clone::clone)?.encode(body)
 }
 

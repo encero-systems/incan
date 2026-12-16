@@ -5,7 +5,10 @@ use internal_models_bindings::{Description, Value, crumb_message, description_ha
 use crate::crumb_rows::{ModelField, model_description, operation_budget, required_value};
 use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
 use crate::library_declaration_cells::{read_frame, write_length};
-use crate::namespace_rows::{NamespaceAtom, decode_prepared_checked_projection, encode_prepared_checked_projection};
+use crate::namespace_rows::{
+    NamespaceAtom, decode_prepared_checked_projection, encode_complete_checked_projection,
+    encode_prepared_checked_projection,
+};
 use crate::plan_wire_rows::PreparedWireReader;
 
 const REFERENCE: &[u8] = b"CRMB\x01\x01\x00";
@@ -94,7 +97,18 @@ impl TypedLibraryProjection {
     /// Store the selected typed fields once. The codec supplies the exact reference dictionary.
     pub(crate) fn encode(&self, value: &NamespaceAtom) -> Result<Vec<u8>, String> {
         let wire = encode_prepared_checked_projection(&self.reader, value)?;
-        payload(&wire)?
+        self.compact(&wire)
+    }
+
+    /// Encode checked declarations under the fixed namespace dictionary, completing its defaulted fields.
+    pub(crate) fn encode_checked(&self, value: &NamespaceAtom) -> Result<Vec<u8>, String> {
+        let wire = encode_complete_checked_projection(&self.reader, value)?;
+        self.compact(&wire)
+    }
+
+    /// Copy only the typed payload selected by this projection's fixed dictionary.
+    fn compact(&self, wire: &[u8]) -> Result<Vec<u8>, String> {
+        payload(wire)?
             .strip_prefix(self.dictionary.as_slice())
             .map(<[u8]>::to_vec)
             .ok_or_else(|| "typed library fact differs from its admitted dictionary".into())
