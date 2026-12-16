@@ -374,6 +374,12 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 None
             };
             if site.is_some() {
+                if crate::decimal_plan::uses_decimal_literal(statement) {
+                    visit(
+                        DeclaredFrameInput::Runtime(FrameRuntimeCall::DecimalFromParts.path()),
+                        start,
+                    );
+                }
                 if let Some(path) = crate::patterns::match_text_use(statement) {
                     visit(DeclaredFrameInput::Runtime(path), start);
                 }
