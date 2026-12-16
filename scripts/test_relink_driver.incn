@@ -898,7 +898,7 @@ def test_a_version_step_authenticates_the_seed_before_building_its_helper() -> R
 
 
 def test_same_version_relink_detects_installed_support_source_changes() -> Result[None, str]:
-    """Source bytes select the rebuild, even when the version and committed tree stay the same."""
+    """Native input bytes and shipped Platform modules both select a same-version rebuild."""
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     repo, _ = seeded_repository(root)?
@@ -913,6 +913,17 @@ def test_same_version_relink_detects_installed_support_source_changes() -> Resul
     assert native_sources_changed(repo, toolchain)?, "different support bytes must select the rebuild"
     write(repo.joinpath("loaves/kernel/incan_lang/relink-marker"), "seed")?
     assert not native_sources_changed(repo, toolchain)?, "matching support bytes must keep the short route"
+
+    manifest_text = "[project]\nname='incan_platform'\nversion='1.0.0'\n[rust]\nname='incan_platform_clock'\n"
+    shipped = toolchain.joinpath("platform")
+    current = repo.joinpath("loaves/platform")
+    for platform in [shipped, current]:
+        make_directory(platform.joinpath("src"))?
+        write(platform.joinpath("loaf.toml"), manifest_text)?
+        write(platform.joinpath("src/lib.incn"), "pub def original() -> int:\n    return 1\n")?
+    assert not native_sources_changed(repo, toolchain)?, "matching shipped Platform sources selected a rebuild"
+    write(current.joinpath("src/job_tokens.incn"), "pub def tokens() -> int:\n    return 4\n")?
+    assert native_sources_changed(repo, toolchain)?, "the shipped Platform lacks this candidate module"
     return Ok(None)
 
 
