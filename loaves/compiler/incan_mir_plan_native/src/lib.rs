@@ -88,7 +88,7 @@ pub use records::plan_module::{
     PlanSelectionScope, REPOSITION_MODULE_PAGE, WHOLE_ADMISSION_SELECTOR, WholeModuleAdmission, compact_admission_pin,
     decode_plan_module, decode_plan_module_selection, decode_staged_plan_module_selection,
     decode_whole_module_admission, encode_plan_module, encode_plan_module_with_reuse, encode_whole_module_admission,
-    read_plan_module_directory, read_plan_module_reuse, read_positioned_plan_members,
+    read_plan_module_directory, read_plan_module_reuse, read_plan_module_selection, read_positioned_plan_members,
 };
 pub use records::plan_module_reuse::{PlanModuleReference, PlanModuleReuse, PlanModuleReuseMember};
 pub use records::unit_interface::UnitTable;
