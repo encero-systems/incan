@@ -15,6 +15,8 @@ from release_helpers import SEED_GENERATION_SOURCES, command_text, require_commi
 from pub::incan_platform.toolchain_location import selected_generation
 
 pub const SEED_SOURCE_OPTION: str = "SELFBUILD_SEED_SOURCE"
+const PLATFORM_LOAF: str = "loaves/platform"
+const SHIPPED_PLATFORM: str = "platform"
 
 
 model NativeSourceProof:
@@ -24,6 +26,7 @@ model NativeSourceProof:
     crate_name: str
     paths: list[str]
     digest: str
+    platform_sources: bool = false
 
 
 pub def select_seed_source(
@@ -66,9 +69,11 @@ def read_source_proof(directory: Path) -> Result[str, str]:
 
 
 pub def native_sources_changed(repo: Path, toolchain: Path) -> Result[bool, str]:
-    """Compare the candidate's actual source bytes against the installed support producers' input proofs."""
+    """Require the installed Platform source view as well as native producer proofs for a same-source bootstrap."""
     for proof in installed_proofs(repo, toolchain, false)?:
         project = repo.joinpath(proof.project)
+        if proof.platform_sources and platform_members(project)? != proof.paths:
+            return Ok(true)
         mut facts: list[str] = []
         for path in proof.paths:
             source = project.joinpath(path)
@@ -82,11 +87,9 @@ pub def native_sources_changed(repo: Path, toolchain: Path) -> Result[bool, str]
 
 
 def installed_proofs(repo: Path, toolchain: Path, require_all: bool = true) -> Result[list[NativeSourceProof], str]:
-    """Read the selected artifact and producer proof for each native project the seed source overlays."""
+    """Read the seed's native producer proofs and exact shipped Platform source inventory."""
     manifest = JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?).map_err((error) => error.message())?
     externs = required_items(manifest, "externs")?
-    if len(externs) == 0 and not require_all:
-        return Ok([])
     mut proofs: list[NativeSourceProof] = []
     for project in SEED_GENERATION_SOURCES:
         path = repo.joinpath(project).joinpath("loaf.toml")
@@ -113,7 +116,45 @@ def installed_proofs(repo: Path, toolchain: Path, require_all: bool = true) -> R
                 return Err(f"the installed native producer for {crate_name} has a nonportable source path: {path}")
         unique_paths = sorted(list(set(paths)))
         proofs.append(NativeSourceProof(project=project, crate_name=crate_name, paths=unique_paths, digest=digest))
+    installed = toolchain.joinpath(SHIPPED_PLATFORM)
+    if installed.joinpath("loaf.toml").is_file():
+        members = platform_members(installed)?
+        mut authored: list[str] = []
+        for path in members:
+            source = io_result(installed.joinpath(path).read_bytes())?
+            authored.append(f"{relative_source_binding(path)} {hexlify(sha256.digest(source))}")
+        proofs.append(NativeSourceProof(
+            project=PLATFORM_LOAF, crate_name="incan_platform", paths=members,
+            digest=fingerprint(sorted(authored))?, platform_sources=true,
+        ))
     return Ok(proofs)
+
+
+def platform_members(platform: Path) -> Result[list[str], str]:
+    """Inventory the Platform manifest and authored source modules independently of installed build outputs."""
+    mut files = ["loaf.toml"]
+    mut directories = ["src", "rust"]
+    mut position = 0
+    while position < len(directories):
+        directory = directories[position].clone()
+        position += 1
+        root = platform.joinpath(directory)
+        if not root.is_dir():
+            continue
+        for path in io_result(root.iterdir())?:
+            relative = f"{directory}/{path.name()}"
+            if path.is_dir() and not path.is_symlink():
+                directories.append(relative)
+            elif platform_member(relative):
+                files.append(relative)
+    return Ok(sorted(files))
+
+
+def platform_member(path: str) -> bool:
+    """Identify the authored files that can change the Platform manifest, module surface, or native bindings."""
+    return path == "loaf.toml" or (path.startswith("src/") and path.endswith(".incn")) or (
+        path.startswith("rust/") and path.endswith(".rs")
+    )
 
 
 pub def manifest_field(text: str, field: str) -> Result[str, str]:
@@ -179,6 +220,8 @@ def matches_proofs(repo: Path, trees: list[str], proofs: list[NativeSourceProof]
         tree = trees[index]
         proof = proofs[index]
         files = tree_entries(git_text(repo, ["ls-tree", "-r", "-z", tree])?, "blob")
+        if proof.platform_sources and sorted([path for path in files.keys() if platform_member(path)]) != proof.paths:
+            return Ok(false)
         mut facts: list[str] = []
         for path in proof.paths:
             if path not in files:

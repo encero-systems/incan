@@ -11,7 +11,7 @@ from graph_incan import inspect_prepared, publish_prepared_graph
 from native_macro_handoff import retire_native_macro_worker
 from publication import publish
 from toolchain import load_toolchain
-from unit import dependency_source_roots
+from unit import UnitDescription, dependency_source_roots
 from unit_freshness import published_artifact_files, record, record_standard_graph, unit_key
 from unit_reading import read_unit
 from unit_transport import read_unit_document
@@ -41,7 +41,7 @@ pub def publish_prepared(arguments: list[str], open_callables: bool = false) -> 
     if not identifying and not publishing:
         return Err("expected identify UNIT, publish UNIT DIRECTORY, or codegraph UNIT DIRECTORY")
     path = Path(arguments[UNIT_ARGUMENT])
-    mut unit = read_unit(read_unit_document(path)?)?
+    mut unit: UnitDescription = read_unit(read_unit_document(path)?)?
     if get_or("SELFBUILD_METADATA_ONLY", "") == "1":
         unit.kind = "metadata-only"
     unit.open_native_callables = open_callables

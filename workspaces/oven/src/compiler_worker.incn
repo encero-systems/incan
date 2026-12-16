@@ -29,7 +29,7 @@ from pub::incan_worker_host.record_protocol import (
     record_frame,
 )
 from observation import trace, trace_boundary
-from core_process import issuing_oven, resident_directory, set_environment, wait_for_command
+from core_process import CompilerOutput, issuing_oven, resident_directory, set_environment, wait_for_command
 from exit_status import status_code
 from native_macro_handoff import capture_native_macro_handoff
 from pub::incan_platform.children import ChildTerminal
@@ -389,7 +389,8 @@ def rustc_from_handoff(toolchain: Toolchain, path: str) -> Result[i32, str]:
 
 pub def macro_handoff_status(toolchain: Toolchain, packet: Path) -> Result[Option[i32], str]:
     """Relay the typed terminal and original streams of the process that owned the selected macro reach."""
-    if let Some(result) = capture_native_macro_handoff(toolchain, packet)?:
+    captured: Option[CompilerOutput] = capture_native_macro_handoff(toolchain, packet)?
+    if let Some(result) = captured:
         write_console(result.stdout, "out", toolchain.console)?
         write_console(result.stderr, "err", toolchain.console)?
         match result.terminal:

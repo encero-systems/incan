@@ -377,7 +377,8 @@ def cold_completion(toolchain: Toolchain, arguments: list[str]) -> Result[Comple
     observe_plan_module_dispatch(arguments, "cold")
     if captured.terminal.succeeded():
         if let Some(packet) = submitted_handoff(arguments):
-            if let Some(native) = capture_native_macro_handoff(toolchain, packet)?:
+            native_capture: Option[CompilerOutput] = capture_native_macro_handoff(toolchain, packet)?
+            if let Some(native) = native_capture:
                 mut result = completion(native)
                 result.output = joined_streams(captured.stdout, result.output)?
                 result.error = joined_streams(captured.stderr, result.error)?
@@ -404,7 +405,9 @@ def mixed_completion(
     """Run the mixed driver once under the selected macro authority."""
     mut command = driver_command(toolchain)?
     command.args(arguments)
-    captured = capture_mixed_compiler(command, unit, toolchain, descriptor, output, analysis_only=analysis_only)?
+    captured: CompilerOutput = capture_mixed_compiler(
+        command, unit, toolchain, descriptor, output, analysis_only=analysis_only,
+    )?
     return Ok(completion(captured))
 
 
