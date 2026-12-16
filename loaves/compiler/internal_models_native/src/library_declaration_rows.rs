@@ -320,7 +320,10 @@ pub fn library_declaration_hash(
     if canonical
         && matches!(
             kind,
-            LibraryDeclarationKind::Function | LibraryDeclarationKind::TraitImplementation
+            LibraryDeclarationKind::Function
+                | LibraryDeclarationKind::TraitImplementation
+                | LibraryDeclarationKind::Const
+                | LibraryDeclarationKind::Static
         )
         && let Some(field) = fields.iter_mut().find(|field| field.identity == SIGNATURE)
         && let Value::Binary(bytes) = &mut field.value
@@ -329,6 +332,9 @@ pub fn library_declaration_hash(
         let typed = std::mem::take(bytes);
         let signature = match kind {
             LibraryDeclarationKind::Function => crate::library_native_function::read_metadata(typed)?,
+            LibraryDeclarationKind::Const | LibraryDeclarationKind::Static => {
+                crate::library_native_constant::read_metadata(typed)?
+            }
             _ => crate::library_trait_implementation::read_metadata(typed)?,
         };
         *bytes = crate::library_fact_values::encode_embedded(&signature)?;
