@@ -30,6 +30,7 @@ from oven_tests import (
     run_all_failures,
     shared_memory,
 )
+from release_helpers import command_text
 from release_memory import guarded_release_memory
 from release_residents import ReleaseResidents
 from release_support import (
@@ -890,34 +891,7 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
     if not helper.is_file():
         return Err(f"native description helper was not built: {helper.0}")
 
-    identity_project = evidence.joinpath("identity-probe")
-    make_directory(identity_project.joinpath("src"))?
-    write(
-        identity_project.joinpath("loaf.toml"),
-        "[project]\nname = \"identity_probe\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
-    )?
-    write(
-        identity_project.joinpath("src/main.incn"),
-        "def main() -> None:\n    \"\"\"Run the direct-driver identity probe.\"\"\"\n    println(\"identity\")\n",
-    )?
-    identity_unit = evidence.joinpath("identity.unit.json")
-    describe_unit(installation, oven, identity_project.joinpath("src/main.incn"), identity_unit)?
-    identity_program = evidence.joinpath("verify_identity.incn")
-    _ = io_result(
-        installation.root
-            .joinpath("loaves/toolchain/incan-rustc-driver/tests/verify_identity.incn")
-            .copy(identity_program, true, true),
-    )?
-    require_step(
-        command_step(
-            installation,
-            "driver-identity",
-            installation.oven.0,
-            ["run", identity_program.0, "--", driver.0, sysroot.0, identity_unit.0, executables.joinpath("i").0],
-            installation.root,
-            evidence.joinpath("identity.log"),
-        ),
-    )?
+    run_driver_identity(installation, oven, driver, sysroot, evidence)?
 
     fixture = installation.root.joinpath(
         "loaves/toolchain/incan-rustc-driver/tests/fixtures/runtime_dependencies/empty.incn",
@@ -953,6 +927,55 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
         ),
     )?
     return Ok(None)
+
+
+def run_driver_identity(
+    installation: Installation, oven: Path, driver: Path, sysroot: Path, evidence: Path,
+) -> Result[None, str]:
+    """Run the identity probe when the effective user is subject to its permission check."""
+    identity_log = evidence.joinpath("identity.log")
+    if record_driver_identity_skip(identity_log, command_text("id", ["-u"])?)?:
+        return Ok(None)
+
+    identity_project = evidence.joinpath("identity-probe")
+    make_directory(identity_project.joinpath("src"))?
+    write(
+        identity_project.joinpath("loaf.toml"),
+        "[project]\nname = \"identity_probe\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
+    )?
+    write(
+        identity_project.joinpath("src/main.incn"),
+        "def main() -> None:\n    \"\"\"Run the direct-driver identity probe.\"\"\"\n    println(\"identity\")\n",
+    )?
+    identity_unit = evidence.joinpath("identity.unit.json")
+    describe_unit(installation, oven, identity_project.joinpath("src/main.incn"), identity_unit)?
+    identity_program = evidence.joinpath("verify_identity.incn")
+    _ = io_result(
+        installation.root
+            .joinpath("loaves/toolchain/incan-rustc-driver/tests/verify_identity.incn")
+            .copy(identity_program, true, true),
+    )?
+    execution = Path(installation.test_state).joinpath("i")
+    return require_step(
+        command_step(
+            installation,
+            "driver-identity",
+            installation.oven.0,
+            ["run", identity_program.0, "--", driver.0, sysroot.0, identity_unit.0, execution.0],
+            installation.root,
+            identity_log,
+        ),
+    )
+
+
+pub def record_driver_identity_skip(log: Path, effective_user_id: str) -> Result[bool, str]:
+    """Record an identity probe that could not run when the effective user ID reported by `id -u` is zero."""
+    if effective_user_id.strip() != "0":
+        return Ok(false)
+    reason = "NOT RUN driver identity: effective user ID 0 can write to a read-only home"
+    write(log, reason + "\n")?
+    println(reason)
+    return Ok(true)
 
 
 def describe_unit(installation: Installation, oven: Path, source: Path, output: Path) -> Result[None, str]:

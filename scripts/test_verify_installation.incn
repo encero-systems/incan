@@ -21,19 +21,31 @@ from verify_installation import (
     installed_verification_failure,
     oven_jobs,
     oven_test_arguments,
+    record_driver_identity_skip,
     require_lsp_contract,
     verification_gate_width,
     verification_phase_arguments,
     verification_phase_names,
     verification_phase_plans,
 )
-from check_support import io_result, make_directory, repository_root, write
+from check_support import io_result, make_directory, read, repository_root, write
 from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
 from release_helpers import command_text
 from rust_std_dispatch import build_rust_std_dispatch, require_rust_std_dispatch
 
 const BASELINE: str = "behavior/a/a\n"
 const GIB: int = 1073741824
+
+
+def test_driver_identity_records_root_as_not_run() -> Result[None, str]:
+    """Use the text returned by the effective user ID query to exercise both driver identity decisions."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    log = scratch.path().joinpath("identity.log")
+    assert not record_driver_identity_skip(log, "501\n")?
+    assert not log.exists()
+    assert record_driver_identity_skip(log, "0\n")?
+    assert read(log)? == "NOT RUN driver identity: effective user ID 0 can write to a read-only home\n"
+    return Ok(None)
 
 
 def test_relocated_oven_gate_reads_the_assigned_checkout() -> Result[None, str]:
