@@ -290,6 +290,11 @@ impl FrameSelection<'_> {
                 &mut dependencies.externals,
                 &mut dependencies.guarded_helpers,
             )?;
+            crate::frozen_key_probes::declare_key_predicates(
+                &name,
+                &mut dependencies.externals,
+                &mut dependencies.guarded_helpers,
+            )?;
         } else {
             for format in &site.formats {
                 let span = location(format.start);
@@ -299,6 +304,7 @@ impl FrameSelection<'_> {
                     intrinsics,
                     &span,
                     &mut dependencies.externals,
+                    &mut dependencies.calls,
                 )? {
                     dependencies.calls.push(Callee { kind, span });
                 }
@@ -374,14 +380,12 @@ impl FrameSelection<'_> {
                             &location(start),
                             &mut dependencies.externals,
                         ),
-                        DeclaredFrameInput::Collection(call) => declare_collection_call(
-                            self,
+                        DeclaredFrameInput::Collection(call) => self.declare_collection_input(
                             &call,
                             intrinsics,
+                            native_owner,
                             &location(start),
-                            &mut dependencies.externals,
-                            &mut dependencies.calls,
-                            &mut dependencies.stored_items,
+                            &mut dependencies,
                         ),
                         DeclaredFrameInput::Clone(call) => {
                             retain(FrameNativeUse::Clone(&call), call.start, &mut dependencies)
@@ -477,6 +481,11 @@ impl FrameSelection<'_> {
             native_owner,
             &self.program.nominals,
             &self.program.enums,
+            &mut dependencies.externals,
+            &mut dependencies.guarded_helpers,
+        )?;
+        crate::frozen_key_probes::declare_key_predicates(
+            native_owner,
             &mut dependencies.externals,
             &mut dependencies.guarded_helpers,
         )?;
@@ -618,15 +627,7 @@ impl FrameSelection<'_> {
                 }
                 ExternalUseOrder::Collection => {
                     let call = list.next().ok_or(mismatch)?;
-                    declare_collection_call(
-                        self,
-                        call,
-                        intrinsics,
-                        &location(call.start),
-                        &mut dependencies.externals,
-                        &mut dependencies.calls,
-                        &mut dependencies.stored_items,
-                    )?;
+                    self.declare_collection_input(call, intrinsics, native_owner, &location(call.start), dependencies)?;
                 }
                 ExternalUseOrder::OwnedClone => {
                     let clone = clones.next().ok_or(mismatch)?;
@@ -680,6 +681,40 @@ impl FrameSelection<'_> {
         externals: &mut Vec<ExternalFunction>,
     ) -> Result<(), String> {
         self.declare_runtime_use(&call.path, call.local, intrinsics, span, externals)
+    }
+
+    /// Declare each selected collection operation and any lifted helper the checked source requires.
+    fn declare_collection_input(
+        &self,
+        call: &internal_models_native::namespace_nominal_records::CollectionCallFacts,
+        intrinsics: &[EnumDeclaration],
+        native_owner: &str,
+        span: &SourceSpan,
+        dependencies: &mut FrameDependencies<'_>,
+    ) -> Result<(), String> {
+        if let internal_models_native::namespace_nominal_records::CollectionCallKind::FrozenGenerator(facts) =
+            &call.kind
+        {
+            return crate::frame_frozen_generators::declare(
+                self,
+                call.local,
+                facts,
+                intrinsics,
+                native_owner,
+                span,
+                &mut dependencies.externals,
+                &mut dependencies.guarded_helpers,
+            );
+        }
+        declare_collection_call(
+            self,
+            call,
+            intrinsics,
+            span,
+            &mut dependencies.externals,
+            &mut dependencies.calls,
+            &mut dependencies.stored_items,
+        )
     }
 
     /// Use a fixed runtime signature or close the concrete carrier selected by the checked local.
@@ -934,7 +969,7 @@ impl FrameSelection<'_> {
                 .map(|declaration| Some((declaration, Vec::new())));
         }
         if let Some(declaration) =
-            crate::frozen_key_probes::declare_checked_frozen_text_probe(self, call, intrinsics, &span)?
+            crate::frozen_key_probes::declare_checked_frozen_probe(self, call, intrinsics, &span)?
         {
             return Ok(Some((declaration, Vec::new())));
         }
@@ -1155,6 +1190,7 @@ impl FrameSelection<'_> {
                 intrinsics,
                 span,
                 &mut dependencies.externals,
+                &mut dependencies.calls,
             ),
             FrameNativeUse::OwnedClone(clone) => {
                 crate::frame_clone_uses::declare_owned_clone(self, clone, intrinsics, span, &mut dependencies.externals)

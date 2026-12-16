@@ -16,7 +16,7 @@ pub use closure_records::{
 mod native_call_records;
 pub use native_call_records::{
     CheckedFutureSite, CheckedOperandAccess, CheckedPayloadStep, NativeCallFacts, NativeOperandFacts,
-    is_stored_reconstruction, is_string_conversion_method,
+    is_frozen_length_method, is_stored_reconstruction, is_string_conversion_method,
 };
 
 #[path = "namespace_sequence_records.rs"]
@@ -186,6 +186,8 @@ pub struct FrameFormatFacts {
     pub local: usize,
     /// Canonical field path, empty for an unprojected local.
     pub fields: Vec<FrameFieldRead>,
+    /// Ordered storage steps of an indexed frozen receiver, empty for an ordinary field path.
+    pub indexed: Vec<CloneReceiverStep>,
     /// The checked formatting contract of the exact operand.
     pub style: FormatStyle,
     /// Byte offset of the operation in the checked source.
@@ -407,6 +409,21 @@ pub enum CollectionCallKind {
     },
     /// Read the initialized frozen iterable into an owned vector before polling it.
     FrozenSnapshot,
+    /// Prepare a lazy generator's baked first source and its checked expansion.
+    FrozenGenerator(FrozenGeneratorFacts),
+}
+
+/// One checked single-clause generator over an immutable literal collection.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FrozenGeneratorFacts {
+    /// Closed type of the baked collection selected as the written first source.
+    pub source: IncanType,
+    /// Checked local that receives one item before the step executes.
+    pub item: usize,
+    /// Position of the expression within its enclosing statement block.
+    pub statement: usize,
+    /// Enclosing checked lexical regions used to name the lifted step.
+    pub branches: Vec<ClosureBranch>,
 }
 
 /// Intrinsic variants whose checked construction can prepare an owned or borrowed payload.
@@ -429,6 +446,8 @@ pub enum CheckedLiteralEntry {
     Pair([Option<NativeOperandFacts>; 2]),
     /// A separately evaluated source to splice into the literal.
     Spread(Option<NativeOperandFacts>),
+    /// Splice a baked sequence's ordered items or dictionary keys using the checked immutable carrier.
+    FrozenSetSpread(IncanType),
 }
 
 impl CheckedLiteralEntry {
@@ -437,6 +456,7 @@ impl CheckedLiteralEntry {
         let operands: &[Option<NativeOperandFacts>] = match self {
             Self::Value(value) | Self::Spread(value) => std::slice::from_ref(value),
             Self::Pair(pair) => pair,
+            Self::FrozenSetSpread(_) => &[],
         };
         operands.iter().filter_map(Option::as_ref)
     }

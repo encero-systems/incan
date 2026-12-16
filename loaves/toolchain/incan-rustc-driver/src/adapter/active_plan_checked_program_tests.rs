@@ -23,6 +23,33 @@ const SIGNATURE_EDIT: &str = concat!(
     "def answer(value: int, extra: int) -> int:\n    return value + extra + 7\n\n",
     "def main() -> int:\n    return answer(1, 1)\n",
 );
+const FROZEN_READS: &str = concat!(
+    "const NUMBERS: FrozenDict[int, bool] = {1: true, 2: false}\n",
+    "const NAMES: FrozenDict[str, bool] = {\"one\": true, \"two\": false}\n",
+    "const LABELS: FrozenDict[bytes, bool] = {b\"one\": true, b\"two\": false}\n",
+    "const POINTS: FrozenDict[tuple[str, int], int] = {(\"a\", 1): 7}\n",
+    "const DATA: FrozenList[FrozenBytes] = [b\"one\", b\"four\"]\n",
+    "const VALUES: FrozenSet[bytes] = {b\"a\", b\"b\"}\n\n",
+    "const INTS: FrozenSet[int] = {1, 2}\n",
+    "const LIST: FrozenList[int] = [3]\n\n",
+    "def measured(values: FrozenList[FrozenBytes], index: int) -> int:\n",
+    "    return len(values[index])\n\n",
+    "def main() -> int:\n",
+    "    numbers = (key for key in NUMBERS)\n",
+    "    names = (name for name in NAMES)\n",
+    "    labels = (label for label in LABELS)\n",
+    "    assert len(list(numbers)) == 2\n",
+    "    assert len(list(names)) == 2\n",
+    "    assert len(list(labels)) == 2\n",
+    "    assert (\"a\", 1) in POINTS\n",
+    "    assert POINTS[(\"a\", 1)] == 7\n",
+    "    assert measured(DATA, -1) == 4\n",
+    "    assert DATA.len() == 2\n",
+    "    assert len(set(VALUES)) == 2\n",
+    "    assert 2 in INTS\n",
+    "    assert 3 in LIST\n",
+    "    return 0\n",
+);
 
 /// Find the stable linker beside this fixture's verified driver generation. The test binary itself cannot serve
 /// linker requests, so its native session explicitly selects the installed linker on Darwin.
@@ -95,7 +122,7 @@ fn compile_program(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
     .compile_at(&roster, checked, None, NativePlacement::Detached)?;
     assert!(
         deferred.is_none(),
-        "arithmetic fixture unexpectedly deferred native codegen"
+        "checked program fixture unexpectedly deferred native codegen"
     );
     Ok(())
 }
@@ -162,5 +189,19 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
         compare_fresh_program(path, revision, &current)?;
         previous = current;
     }
-    Ok(())
+    verify_frozen_program()
+}
+
+/// Run frozen reads and conversions from independently issued checked program frames.
+fn verify_frozen_program() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    issue_fixture(path, FROZEN_READS)?;
+    let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
+    fs::write(path.join("unit.json"), descriptor)?;
+    fs::create_dir(path.join("native"))?;
+    compile_program(path)?;
+    let output = path.join(EXECUTABLE);
+    assert!(Command::new(&output).status()?.success());
+    compare_fresh_program(path, "frozen-reads", &fs::read(output)?)
 }

@@ -33,6 +33,8 @@ pub(crate) enum LiftedDeclaration {
     StaticCollectionRead(GuardedReadSignature),
     /// A keyed lookup callback chosen by its checked probe ABI.
     DictionaryKey(crate::dictionary_key_text::DictionaryKeyFormatter),
+    /// A comparison between a baked key and the borrowed source key used to probe it.
+    FrozenKey(crate::frozen_key_probes::FrozenKeyPredicate),
 }
 
 impl LiftedDeclaration {
@@ -104,6 +106,7 @@ impl LiftedDeclaration {
             Self::StaticFieldWriter(value) => value.signature(),
             Self::StaticCollectionRead(value) => value.signature(),
             Self::DictionaryKey(value) => value.signature(),
+            Self::FrozenKey(value) => value.signature(),
         }
     }
 }

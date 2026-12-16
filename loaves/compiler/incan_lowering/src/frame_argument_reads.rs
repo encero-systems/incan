@@ -7,7 +7,6 @@ use internal_models_native::namespace_nominal_records::{
 
 use crate::collections::collection_arguments;
 use crate::frame_collection_uses::selected_field_type;
-use crate::frame_runtime::FrameRuntimeCall;
 use crate::frame_sequence_reads::declare_sequence_read;
 use crate::function_frames::FrameSelection;
 use crate::lists::{list_element, list_shape};
@@ -154,17 +153,15 @@ pub(crate) fn declare_string_probe(
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<(), String> {
     match key {
-        CheckedTextInput::Literal => return Ok(()),
-        CheckedTextInput::Frozen => externals.push(FrameRuntimeCall::ConcatText.declare(span)),
+        CheckedTextInput::Literal | CheckedTextInput::Frozen => return Ok(()),
         CheckedTextInput::Local { slot, .. } => {
             let source = selected_field_type(frame, slot, &[], intrinsics)?;
             if source == PlanType::StrRef {
                 return Ok(());
             }
-            if source == PlanType::FrozenStr
-                && let Some(formatter) = crate::frame_runtime::ScalarFormatter::for_type(&source)
-            {
-                externals.push(formatter.declare(span));
+            if source == PlanType::FrozenStr {
+                externals.push(crate::operand_borrows::frozen_string_slice_declaration(span));
+                return Ok(());
             }
         }
         CheckedTextInput::Other => return Ok(()),

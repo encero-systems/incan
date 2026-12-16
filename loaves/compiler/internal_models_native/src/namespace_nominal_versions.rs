@@ -11,6 +11,7 @@ use crate::plan_wire_rows::PreparedWireReader;
 mod schema;
 use schema::descriptions;
 
+const FROZEN_OBSERVATION_FRAME_VERSION: &[u8] = b"NSNT\x4a";
 const STATIC_SNAPSHOT_CONVERSION_FRAME_VERSION: &[u8] = b"NSNT\x49";
 const STATIC_MATCH_FRAME_VERSION: &[u8] = b"NSNT\x48";
 const ORDINARY_DEFAULT_FRAME_VERSION: &[u8] = b"NSNT\x47";
@@ -230,6 +231,8 @@ pub enum NominalFrameVersion {
     StaticMatches,
     /// Retains static snapshot operations and the selected string conversion input.
     StaticSnapshotsAndConversions,
+    /// Retains the baked source of a set spread and the indexed projection of a display operand.
+    FrozenObservations,
 }
 
 impl NominalFrameVersion {
@@ -469,6 +472,11 @@ impl NominalFrameVersion {
     /// Whether whole vectors and module-owned decorated bindings can retain their snapshot reads.
     pub fn has_static_snapshots(self) -> bool {
         self >= Self::StaticSnapshotsAndConversions
+    }
+
+    /// Whether checked demands can carry baked spreads and indexed formatting paths.
+    pub fn has_frozen_observations(self) -> bool {
+        self >= Self::FrozenObservations
     }
 
     /// Whether a standard string conversion call can retain its checked receiver type.
@@ -762,6 +770,9 @@ impl NominalFrameVersion {
                     "namespace nominal frames with static snapshots and string conversions"
                 )
             }
+            Self::FrozenObservations => {
+                prepared_schema!(FrozenObservations, "namespace nominal frames with frozen observations")
+            }
             Self::TypedHashEntries => {
                 prepared_schema!(TypedHashEntries, "namespace nominal frames with typed hash entries")
             }
@@ -957,6 +968,7 @@ impl NominalFrameVersion {
             Self::OrdinaryDefaults => ORDINARY_DEFAULT_FRAME_VERSION,
             Self::StaticMatches => STATIC_MATCH_FRAME_VERSION,
             Self::StaticSnapshotsAndConversions => STATIC_SNAPSHOT_CONVERSION_FRAME_VERSION,
+            Self::FrozenObservations => FROZEN_OBSERVATION_FRAME_VERSION,
         }
     }
 }
@@ -977,7 +989,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(STATIC_SNAPSHOT_CONVERSION_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(FROZEN_OBSERVATION_FRAME_VERSION) {
+        (NominalFrameVersion::FrozenObservations, row)
+    } else if let Some(row) = encoded.strip_prefix(STATIC_SNAPSHOT_CONVERSION_FRAME_VERSION) {
         (NominalFrameVersion::StaticSnapshotsAndConversions, row)
     } else if let Some(row) = encoded.strip_prefix(STATIC_MATCH_FRAME_VERSION) {
         (NominalFrameVersion::StaticMatches, row)

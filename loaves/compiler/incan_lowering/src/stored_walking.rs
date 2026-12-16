@@ -19,7 +19,7 @@ use crate::frame::{
     Builder, appended_field, dereferenced_place, drop_owned, literal, place_type, read_place, temporary, value_type,
     variant_payload_place,
 };
-use crate::layout_types::{shared_receiver_type, stored_field_type};
+use crate::layout_types::stored_field_type;
 use crate::list_methods::call_destination;
 use crate::method_calls::nominal_owner;
 use crate::options::{replace_owned_destination, variant_condition};
@@ -617,19 +617,8 @@ pub(super) fn frozen_item(
 
 /// Borrow an immutable metadata table entry under the same ABI at declaration and at its indexed read.
 pub(super) fn frozen_item_declaration(ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
-    let PlanType::FrozenCollection(_, elements) = ty else {
-        return Err("stored metadata table is not frozen".into());
-    };
-    let [element] = elements.as_slice() else {
-        return Err("stored metadata table has no checked element type".into());
-    };
-    Ok(ExternalFunction {
-        path: "incan_native_runtime::borrow_frozen_list".into(),
-        type_arguments: vec![element.clone()],
-        parameters: vec![shared_receiver_type(ty.clone())?, PlanType::Int],
-        return_type: shared_receiver_type(element.clone())?,
-        span: span.clone(),
-    })
+    crate::display_projections::frozen_list_borrow_declaration(ty, span)?
+        .ok_or_else(|| "stored metadata table is not a frozen list".into())
 }
 
 /// Retain an exact loop length or constant payload count as an Incan int.

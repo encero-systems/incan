@@ -9,7 +9,7 @@ use incan_semantics_core::body_ir::{
     Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace, PlaceElem,
 };
 
-use crate::calls::{emit_instantiated_external, instantiated_external_call};
+use crate::calls::emit_instantiated_external;
 use crate::checked_values::scalar_operand;
 use crate::collections::{borrow_collection, collection_arguments, is_collection};
 use crate::dictionary_key_text::dictionary_key_text;
@@ -280,24 +280,53 @@ fn list_element_place(
     span: &SourceSpan,
 ) -> Result<Place, String> {
     let ty = place_type(&builder.locals, &container);
-    let Some([element]) = frozen_elements(&ty, CollectionTypeId::FrozenList) else {
+    let Some(declaration) = frozen_list_borrow_declaration(&ty, span)? else {
         return shared_list_element(builder, container, index, span);
     };
-    let reference = shared_receiver_type(element.clone())?;
-    let output = temporary(builder, reference.clone(), span);
+    let [element] = declaration.type_arguments.as_slice() else {
+        return Err("invalid frozen list borrowed element signature".into());
+    };
+    let element = element.clone();
+    let output = temporary(builder, declaration.return_type.clone(), span);
     let receiver = borrow_frozen_receiver(builder, container, span)?;
-    let receiver_type = value_type(builder, &receiver)?;
-    instantiated_external_call(
-        builder,
-        "incan_native_runtime::borrow_frozen_list",
-        vec![element.clone()],
-        vec![receiver_type, PlanType::Int],
-        reference,
-        vec![receiver, index],
-        output.clone(),
-        span,
-    )?;
-    dereferenced_place(&output, element.clone(), span)
+    emit_instantiated_external(builder, declaration, vec![receiver, index], output.clone())?;
+    dereferenced_place(&output, element, span)
+}
+
+/// Declare the bounds-checked native borrow for the exact element and frozen collection layout.
+pub(crate) fn frozen_list_borrow_declaration(
+    storage: &PlanType,
+    span: &SourceSpan,
+) -> Result<Option<ExternalFunction>, String> {
+    let Some([element]) = frozen_elements(storage, CollectionTypeId::FrozenList) else {
+        return Ok(None);
+    };
+    let reference = if matches!(storage, PlanType::FrozenCollectionRef(..)) {
+        storage.clone()
+    } else {
+        crate::frozen_equality::frozen_reference_type(storage)?
+    };
+    Ok(Some(ExternalFunction {
+        path: "incan_native_runtime::borrow_frozen_list".into(),
+        type_arguments: vec![element.clone()],
+        parameters: vec![reference, PlanType::Int],
+        return_type: shared_receiver_type(element.clone())?,
+        span: span.clone(),
+    }))
+}
+
+/// Lend the physical value that a shared display path observes at one checked index.
+pub(crate) fn shared_index_type(storage: &PlanType) -> Option<PlanType> {
+    if let Some([item]) = frozen_elements(storage, CollectionTypeId::FrozenList) {
+        return Some(item.clone());
+    }
+    if let Some(item) = slice_element(storage) {
+        return Some(item);
+    }
+    if let Some((leaf, depth)) = crate::lists::list_shape(storage) {
+        return Some(list_element(&leaf, depth));
+    }
+    dictionary_types(storage).ok().map(|[_, value]| value)
 }
 
 /// Evaluate the key once and borrow the corresponding value in an indexed source place.

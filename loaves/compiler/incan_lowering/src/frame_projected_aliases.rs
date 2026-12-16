@@ -56,6 +56,48 @@ pub(crate) fn declare_shared_index(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<Option<PlanType>, String> {
+    if let Some(declaration) = crate::display_projections::frozen_list_borrow_declaration(storage, span)? {
+        let [element] = declaration.type_arguments.as_slice() else {
+            return Err("checked frozen list loan has no element type".into());
+        };
+        let element = element.clone();
+        externals.push(declaration);
+        return Ok(Some(element));
+    }
+    if let PlanType::FrozenCollection(name, fields) | PlanType::FrozenCollectionRef(name, fields) = storage
+        && incan_lang::lang::types::collections::from_str(name)
+            == Some(incan_lang::lang::types::collections::CollectionTypeId::FrozenDict)
+        && let [key_type, value] = fields.as_slice()
+    {
+        if let Some(declaration) = crate::frozen_key_probes::frozen_dictionary_predicate_declaration(
+            storage,
+            crate::frozen_key_probes::FrozenDictionaryProbe::Entry,
+            span,
+        )? {
+            externals.push(declaration);
+            return Ok(Some(value.clone()));
+        }
+        let (probe_type, probe) = if crate::frozen_key_probes::frozen_dictionary_text_key(key_type) {
+            crate::frame_argument_reads::declare_string_probe(frame, key, intrinsics, span, externals)?;
+            (PlanType::NativeStr, PlanType::StrRef)
+        } else {
+            (
+                key_type.clone(),
+                crate::layout_types::shared_receiver_type(key_type.clone())?,
+            )
+        };
+        let reference = PlanType::FrozenCollectionRef(name.clone(), fields.clone());
+        externals.push(crate::display_projections::dictionary_element_declaration(
+            reference,
+            key_type.clone(),
+            probe_type,
+            probe,
+            value.clone(),
+            true,
+            span,
+        )?);
+        return Ok(Some(value.clone()));
+    }
     if let Some(element) = slice_element(storage) {
         externals.push(slice_element_declaration(&element, span)?);
         return Ok(Some(element));

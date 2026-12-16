@@ -572,6 +572,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 || matches!(call.kind, CollectionCallKind::SliceCursor { item } | CollectionCallKind::BorrowedCursor { item, .. }
                     | CollectionCallKind::ProjectedCursor { item, .. } if invalid(item))
                 || matches!(&call.kind, CollectionCallKind::ProjectedCursor { source, .. } if invalid_operand(source))
+                || matches!(&call.kind, CollectionCallKind::FrozenGenerator(facts) if invalid(facts.item))
                 || call.kind.uses_iterator()
                     && i64::try_from(call.local)
                         .ok()
@@ -610,9 +611,12 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                     || read.fallback_operand.iter().any(invalid_operand))
         })
         || demands.callable_items.iter().any(|item| invalid(item.destination))
-        || demands.formats.iter().any(|format| invalid(format.local))
+        || demands.formats.iter().chain(demands.closures.iter().flat_map(|closure| &closure.formats)).any(|format| {
+            invalid(format.local) || format.indexed.iter().any(|step| {
+                matches!(step.index_input(), Some(CheckedTextInput::Local { slot, .. }) if invalid(slot))
+            })
+        })
         || demands.owned_clones.iter().any(|clone| invalid(clone.local))
-        || demands.closures.iter().flat_map(|closure| &closure.formats).any(|format| invalid(format.local))
         || demands.clone_calls.iter().any(|call| {
             invalid(call.local)
                 || call.projection.iter().any(|step| matches!(
@@ -744,7 +748,7 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
         ));
     }
     if version.has_selected_effects() {
-        fields.push(collections::project_formats(&demands.formats));
+        fields.push(collections::project_formats(&demands.formats, version));
     }
     if version.has_sequence_reads() {
         fields.push(collections::project_owned_clones(&demands.owned_clones, version));
@@ -1002,7 +1006,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         Vec::new()
     };
     let formats = if version.has_selected_effects() {
-        collections::restore_formats(fields.pop().ok_or("missing namespace format use list")?)?
+        collections::restore_formats(fields.pop().ok_or("missing namespace format use list")?, version)?
     } else {
         Vec::new()
     };

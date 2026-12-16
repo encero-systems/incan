@@ -9,12 +9,13 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{
     ArgumentElement, Body, Callee, Constant as SourceConstant, HelperOp, Operand as SourceOperand, Place as SourcePlace,
 };
+use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::{IncanType, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::NativeCallFacts;
 
-use crate::calls::instantiated_external_call;
 use crate::carrier_operands::boundary_operand;
 use crate::checked_values::scalar_place;
+use crate::closure_evaluator::LiftedDeclaration;
 use crate::element_places::is_element_place;
 use crate::frame::{Builder, dereferenced_place, literal, place_type, read_place, temporary, value_type};
 use crate::frozen_plan::frozen_read_type;
@@ -41,7 +42,7 @@ fn frozen_text_probe_path(kind: CollectionTypeId) -> Option<&'static str> {
 }
 
 /// Retain a baked container's checked carrier and needle before opening its executable value.
-pub(crate) fn checked_frozen_text_probe(
+pub(crate) fn checked_frozen_probe(
     body: &Body,
     callee: &Callee,
     args: &[ArgumentElement],
@@ -106,7 +107,7 @@ pub(crate) fn checked_frozen_text_probe(
 }
 
 /// Close the retained baked carrier before declaring the same native search used by emission.
-pub(crate) fn declare_checked_frozen_text_probe(
+pub(crate) fn declare_checked_frozen_probe(
     frame: &FrameSelection<'_>,
     call: &NativeCallFacts,
     intrinsics: &[EnumDeclaration],
@@ -137,16 +138,12 @@ pub(crate) fn declare_checked_frozen_text_probe(
         frame.file,
     )?;
     if kind == CollectionTypeId::FrozenDict {
-        return Ok(frozen_dictionary_declaration(
-            &carrier,
-            FrozenDictionaryProbe::Membership,
-            span,
-        ));
+        return match frozen_dictionary_declaration(&carrier, FrozenDictionaryProbe::Membership, span) {
+            Some(declaration) => Ok(Some(declaration)),
+            None => frozen_dictionary_predicate_declaration(&carrier, FrozenDictionaryProbe::Membership, span),
+        };
     }
-    let PlanType::FrozenCollection(name, fields) = carrier else {
-        return Ok(None);
-    };
-    Ok(frozen_text_probe_declaration(kind, name, &fields, span))
+    frozen_sequence_probe_declaration(&carrier, span).map(Some)
 }
 
 /// The two direct runtime read operations on an immutable dictionary.
@@ -193,6 +190,45 @@ pub(crate) fn frozen_dictionary_declaration(
         return_type: result,
         span: span.clone(),
     })
+}
+
+/// Declare the borrowed predicate operation selected when baked and source keys have different carriers.
+pub(crate) fn frozen_dictionary_predicate_declaration(
+    carrier: &PlanType,
+    operation: FrozenDictionaryProbe,
+    span: &SourceSpan,
+) -> Result<Option<ExternalFunction>, String> {
+    let (PlanType::FrozenCollection(name, fields) | PlanType::FrozenCollectionRef(name, fields)) = carrier else {
+        return Ok(None);
+    };
+    let [key, value] = fields.as_slice() else {
+        return Ok(None);
+    };
+    if collections::from_str(name) != Some(CollectionTypeId::FrozenDict) || !needs_key_predicate(key) {
+        return Ok(None);
+    }
+    let (path, result) = match (operation, key_is_indexed(key)) {
+        (FrozenDictionaryProbe::Entry, false) => (
+            "incan_native_runtime::borrow_frozen_dict_by",
+            shared_receiver_type(value.clone())?,
+        ),
+        (FrozenDictionaryProbe::Entry, true) => (
+            "incan_native_runtime::borrow_indexed_frozen_dict_by",
+            shared_receiver_type(value.clone())?,
+        ),
+        (FrozenDictionaryProbe::Membership, false) => ("incan_native_runtime::frozen_dict_contains_by", PlanType::Bool),
+        (FrozenDictionaryProbe::Membership, true) => {
+            ("incan_native_runtime::frozen_dict_indexed_contains_by", PlanType::Bool)
+        }
+    };
+    probe_declaration(
+        path,
+        PlanType::FrozenCollectionRef(name.clone(), fields.clone()),
+        fields,
+        result,
+        span,
+    )
+    .map(Some)
 }
 
 /// Both baked text carriers accept the runtime's borrowed string probe.
@@ -280,38 +316,20 @@ pub(crate) fn frozen_sequence_contains(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<bool, String> {
-    let (PlanType::FrozenCollection(name, fields) | PlanType::FrozenCollectionRef(name, fields)) =
-        argument_type(builder, arguments, 0, span)?
-    else {
-        return Ok(false);
-    };
-    let Some(kind) = collections::from_str(&name) else {
+    let carrier = argument_type(builder, arguments, 0, span)?;
+    let (PlanType::FrozenCollection(_, fields) | PlanType::FrozenCollectionRef(_, fields)) = &carrier else {
         return Ok(false);
     };
     let ([storage], Some(source)) = (fields.as_slice(), arguments.get(1).and_then(ArgumentElement::as_one)) else {
         return Err("unsupported Body IR frozen membership shape".into());
     };
-    let (exact, different) = match kind {
-        CollectionTypeId::FrozenList => (
-            "incan_native_runtime::frozen_list_contains",
-            "incan_native_runtime::frozen_list_contains_by",
-        ),
-        CollectionTypeId::FrozenSet if key_is_indexed(storage) => (
-            "incan_native_runtime::frozen_set_indexed_contains",
-            "incan_native_runtime::frozen_set_indexed_contains_by",
-        ),
-        CollectionTypeId::FrozenSet => (
-            "incan_native_runtime::frozen_set_contains",
-            "incan_native_runtime::frozen_set_contains_by",
-        ),
-        _ => return Err("unsupported Body IR frozen membership kind".into()),
-    };
+    let declaration = frozen_sequence_probe_declaration(&carrier, span)?;
     let (OperandKind::Copy(receiver) | OperandKind::Move(receiver)) = argument_value(builder, arguments, 0, span)?.kind
     else {
         return Err("invalid frozen membership receiver storage".into());
     };
     let output = call_destination(builder, destination, PlanType::Bool, span)?;
-    if let Some(declaration) = frozen_text_probe_declaration(kind, name, &fields, span) {
+    if matches!(declaration.parameters.first(), Some(PlanType::FrozenCollection(..))) {
         let receiver = collection_read_storage(builder, receiver, span)?;
         let probe = borrow_text_operand(builder, source, span)?;
         crate::calls::emit_instantiated_external(
@@ -323,20 +341,10 @@ pub(crate) fn frozen_sequence_contains(
     } else {
         let receiver = borrow_frozen_receiver(builder, receiver, span)?;
         let probe = borrow_key_probe(builder, source, storage, span)?;
-        if needs_key_predicate(storage) {
-            run_probe(builder, different, receiver, &fields, probe, output.clone(), span)?;
+        if declaration.parameters.len() == 3 {
+            run_probe(builder, declaration, receiver, probe, output.clone())?;
         } else {
-            let parameters = vec![value_type(builder, &receiver)?, value_type(builder, &probe)?];
-            instantiated_external_call(
-                builder,
-                exact,
-                fields,
-                parameters,
-                PlanType::Bool,
-                vec![receiver, probe],
-                output.clone(),
-                span,
-            )?;
+            crate::calls::emit_instantiated_external(builder, declaration, vec![receiver, probe], output.clone())?;
         }
     }
     if negated {
@@ -344,6 +352,41 @@ pub(crate) fn frozen_sequence_contains(
         builder.emit(plan_assign(output, RvalueKind::Unary(UnaryOp::Not, result), span));
     }
     Ok(true)
+}
+
+/// Select the same text view, equal-carrier comparison, or borrowed comparator for declaration and execution.
+fn frozen_sequence_probe_declaration(carrier: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let (PlanType::FrozenCollection(name, fields) | PlanType::FrozenCollectionRef(name, fields)) = carrier else {
+        return Err("unsupported Body IR frozen membership carrier".into());
+    };
+    let [storage] = fields.as_slice() else {
+        return Err("unsupported Body IR frozen membership shape".into());
+    };
+    let kind = collections::from_str(name).ok_or("unsupported Body IR frozen membership kind")?;
+    if let Some(declaration) = frozen_text_probe_declaration(kind, name.clone(), fields, span) {
+        return Ok(declaration);
+    }
+    let predicate = needs_key_predicate(storage);
+    let path = match (kind, key_is_indexed(storage), predicate) {
+        (CollectionTypeId::FrozenList, _, false) => "incan_native_runtime::frozen_list_contains",
+        (CollectionTypeId::FrozenList, _, true) => "incan_native_runtime::frozen_list_contains_by",
+        (CollectionTypeId::FrozenSet, true, false) => "incan_native_runtime::frozen_set_indexed_contains",
+        (CollectionTypeId::FrozenSet, true, true) => "incan_native_runtime::frozen_set_indexed_contains_by",
+        (CollectionTypeId::FrozenSet, false, false) => "incan_native_runtime::frozen_set_contains",
+        (CollectionTypeId::FrozenSet, false, true) => "incan_native_runtime::frozen_set_contains_by",
+        _ => return Err("unsupported Body IR frozen membership kind".into()),
+    };
+    let receiver = PlanType::FrozenCollectionRef(name.clone(), fields.clone());
+    if predicate {
+        return probe_declaration(path, receiver, fields, PlanType::Bool, span);
+    }
+    Ok(ExternalFunction {
+        path: path.into(),
+        type_arguments: fields.clone(),
+        parameters: vec![receiver, shared_receiver_type(storage.clone())?],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    })
 }
 
 /// Borrow the selected value using a predicate over the actual stored and observed key carriers.
@@ -355,13 +398,11 @@ pub(crate) fn borrow_dictionary_value(
     span: &SourceSpan,
 ) -> Result<Place, String> {
     let value = &fields[1];
-    let output = temporary(builder, shared_receiver_type(value.clone())?, span);
-    let path = if key_is_indexed(&fields[0]) {
-        "incan_native_runtime::borrow_indexed_frozen_dict_by"
-    } else {
-        "incan_native_runtime::borrow_frozen_dict_by"
-    };
-    run_probe(builder, path, receiver, fields, probe, output.clone(), span)?;
+    let declaration =
+        frozen_dictionary_predicate_declaration(&value_type(builder, &receiver)?, FrozenDictionaryProbe::Entry, span)?
+            .ok_or("invalid borrowed frozen dictionary lookup")?;
+    let output = temporary(builder, declaration.return_type.clone(), span);
+    run_probe(builder, declaration, receiver, probe, output.clone())?;
     dereferenced_place(&output, value.clone(), span)
 }
 
@@ -369,29 +410,46 @@ pub(crate) fn borrow_dictionary_value(
 pub(crate) fn contains_dictionary_key(
     builder: &mut Builder,
     receiver: Operand,
-    fields: &[PlanType],
     probe: Operand,
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let path = if key_is_indexed(&fields[0]) {
-        "incan_native_runtime::frozen_dict_indexed_contains_by"
-    } else {
-        "incan_native_runtime::frozen_dict_contains_by"
-    };
-    run_probe(builder, path, receiver, fields, probe, output, span)
+    let declaration = frozen_dictionary_predicate_declaration(
+        &value_type(builder, &receiver)?,
+        FrozenDictionaryProbe::Membership,
+        span,
+    )?
+    .ok_or("invalid frozen dictionary membership predicate")?;
+    run_probe(builder, declaration, receiver, probe, output)
 }
 
 /// Connect a borrowed lookup to a predicate over the baked and observed layouts.
 fn run_probe(
     builder: &mut Builder,
-    helper: &str,
+    declaration: ExternalFunction,
     receiver: Operand,
-    fields: &[PlanType],
     probe: Operand,
     output: Place,
-    span: &SourceSpan,
 ) -> Result<(), String> {
+    let [_, _, PlanType::FunctionPointer(signature)] = declaration.parameters.as_slice() else {
+        return Err("invalid frozen probe signature".into());
+    };
+    let [storage, observed, ..] = declaration.type_arguments.as_slice() else {
+        return Err("invalid frozen probe layout".into());
+    };
+    let predicate = predicate_function(builder, storage, observed, signature, &declaration.span)?;
+    let pointer = step_pointer(builder, &predicate, signature.clone(), &declaration.span);
+    crate::calls::emit_instantiated_external(builder, declaration, vec![receiver, probe, pointer], output)
+}
+
+/// Close the runtime predicate ABI so declaration and emission use the same pair of key loans.
+fn probe_declaration(
+    helper: &str,
+    receiver: PlanType,
+    fields: &[PlanType],
+    result: PlanType,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
     let Some((storage, values)) = fields.split_first() else {
         return Err("invalid frozen probe layout".into());
     };
@@ -401,27 +459,109 @@ fn run_probe(
         shared_receiver_type(observed.clone())?,
         PlanType::Bool,
     ];
-    let predicate = predicate_function(builder, storage, &observed, &signature, span)?;
-    let pointer = step_pointer(builder, &predicate, signature.clone(), span);
-    let inputs = vec![
-        value_type(builder, &receiver)?,
-        signature[1].clone(),
-        PlanType::FunctionPointer(signature),
-    ];
-    let result = place_type(&builder.locals, &output);
-    instantiated_external_call(
-        builder,
-        helper,
-        std::iter::once(storage.clone())
+    Ok(ExternalFunction {
+        path: helper.into(),
+        type_arguments: std::iter::once(storage.clone())
             .chain(std::iter::once(observed))
             .chain(values.iter().cloned())
             .collect(),
-        inputs,
-        result,
-        vec![receiver, probe, pointer],
-        output,
-        span,
-    )
+        parameters: vec![receiver, signature[1].clone(), PlanType::FunctionPointer(signature)],
+        return_type: result,
+        span: span.clone(),
+    })
+}
+
+/// Retain a comparison callback's exact key loans in the ordinary checked helper roster.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct FrozenKeyPredicate {
+    name: String,
+    parameters: [Parameter; 2],
+    span: SourceSpan,
+}
+
+impl FrozenKeyPredicate {
+    /// Close both reference parameters at the checked probe's first source use.
+    fn new(owner: &str, signature: &[PlanType], span: &SourceSpan) -> Result<Self, String> {
+        let [left, right, PlanType::Bool] = signature else {
+            return Err("invalid frozen key comparison signature".into());
+        };
+        let digest = semantic_digest(&signature).map_err(|why| why.to_string())?;
+        let name = format!("{owner}__incan_frozen_key_{}", digest.trim_start_matches("sha256:"));
+        let parameters = [("stored", left), ("probe", right)].map(|(name, ty)| Parameter {
+            name: name.into(),
+            ty: ty.clone(),
+            span: span.clone(),
+        });
+        Ok(Self {
+            name,
+            parameters,
+            span: span.clone(),
+        })
+    }
+
+    /// Expose the key callback before opening the checked body that requests it.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        crate::OrdinaryFrameSignature {
+            name: &self.name,
+            parameters: &self.parameters,
+            yield_parameter: None,
+            return_type: &PlanType::Bool,
+            span: &self.span,
+            is_async: false,
+            attributes: &[],
+            signature_lifetimes: &[],
+            generic_loans: &[],
+            retained_result_source: -1,
+            injected_call: None,
+            native_effects: &[],
+            rust_items: &[],
+            future_callee: None,
+        }
+    }
+}
+
+/// Identify a comparison helper emitted alongside the lifted frame that requested it.
+pub(crate) fn is_frozen_key_predicate(owner: &str, function: &Function) -> bool {
+    function
+        .name
+        .strip_prefix(owner)
+        .is_some_and(|suffix| suffix.starts_with("__incan_frozen_key_"))
+}
+
+/// Admit the same typed comparator for all probes of a given pair of key representations in this body.
+pub(crate) fn declare_key_predicates(
+    owner: &str,
+    externals: &mut Vec<ExternalFunction>,
+    helpers: &mut Vec<LiftedDeclaration>,
+) -> Result<(), String> {
+    let mut additional = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    for lookup in externals.iter() {
+        if !matches!(
+            lookup.path.as_str(),
+            "incan_native_runtime::borrow_frozen_dict_by"
+                | "incan_native_runtime::borrow_indexed_frozen_dict_by"
+                | "incan_native_runtime::frozen_dict_contains_by"
+                | "incan_native_runtime::frozen_dict_indexed_contains_by"
+                | "incan_native_runtime::frozen_list_contains_by"
+                | "incan_native_runtime::frozen_set_contains_by"
+                | "incan_native_runtime::frozen_set_indexed_contains_by"
+        ) {
+            continue;
+        }
+        let ([storage, observed, ..], [_, _, PlanType::FunctionPointer(signature)]) =
+            (lookup.type_arguments.as_slice(), lookup.parameters.as_slice())
+        else {
+            return Err("checked frozen lookup has no key predicate ABI".into());
+        };
+        let predicate = FrozenKeyPredicate::new(owner, signature, &lookup.span)?;
+        if names.insert(predicate.name.clone()) {
+            declare_comparison_components(storage, observed, &lookup.span, &mut additional)?;
+            helpers.push(LiftedDeclaration::FrozenKey(predicate));
+        }
+    }
+    externals.extend(additional);
+    Ok(())
 }
 
 /// Synthesize a predicate that short-circuits mismatches without materializing either key.
@@ -432,16 +572,11 @@ fn predicate_function(
     signature: &[PlanType],
     span: &SourceSpan,
 ) -> Result<String, String> {
-    let name = format!("{}__incan_frozen_key{}", builder.name, builder.helper_site_suffix());
-    let parameters = ["stored", "probe"]
-        .into_iter()
-        .zip(signature)
-        .map(|(name, ty)| Parameter {
-            name: name.into(),
-            ty: ty.clone(),
-            span: span.clone(),
-        })
-        .collect();
+    let predicate = FrozenKeyPredicate::new(&builder.name, signature, span)?;
+    let name = predicate.name;
+    if builder.synthesized.iter().any(|function| function.name == name) {
+        return Ok(name);
+    }
     let locals = [&signature[2], &signature[0], &signature[1]]
         .into_iter()
         .map(|ty| Local {
@@ -471,13 +606,73 @@ fn predicate_function(
     builder.externals.append(&mut frame.externals);
     builder.synthesized.push(Function::new(
         name.clone(),
-        parameters,
+        Vec::from(predicate.parameters),
         PlanType::Bool,
         frame.locals,
         frame.blocks,
         span.clone(),
     ));
     Ok(name)
+}
+
+/// Declare the scalar comparisons used to short-circuit a composite borrowed key probe.
+fn declare_comparison_components(
+    storage: &PlanType,
+    observed: &PlanType,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    if let (PlanType::Tuple(fields), PlanType::Tuple(probes)) = (storage, observed)
+        && storage != observed
+    {
+        if fields.len() != probes.len() {
+            return Err("invalid baked key tuple arity".into());
+        }
+        for (field, probe) in fields.iter().zip(probes) {
+            declare_comparison_components(
+                &incan_mir_plan_native::tuple_element_type(field),
+                &incan_mir_plan_native::tuple_element_type(probe),
+                span,
+                externals,
+            )?;
+        }
+    } else {
+        externals.push(component_declaration(storage, observed, span)?);
+    }
+    Ok(())
+}
+
+/// Close the exact native comparison shared by the helper declaration and the predicate body.
+fn component_declaration(
+    storage: &PlanType,
+    observed: &PlanType,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let (path, type_arguments, stored) = match storage {
+        PlanType::StaticText => (
+            "incan_native_runtime::frozen_key_text_equal",
+            Vec::new(),
+            PlanType::StaticText,
+        ),
+        PlanType::StaticBytes => (
+            "incan_native_runtime::frozen_key_bytes_equal",
+            Vec::new(),
+            PlanType::StaticBytes,
+        ),
+        ty if ty == observed => (
+            "incan_native_runtime::equal_model",
+            vec![ty.clone()],
+            shared_receiver_type(ty.clone())?,
+        ),
+        _ => return Err("invalid baked key field layout".into()),
+    };
+    Ok(ExternalFunction {
+        path: path.into(),
+        type_arguments,
+        parameters: vec![stored, shared_receiver_type(observed.clone())?],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    })
 }
 
 /// Compare one field through its ordinary shared equality, or descend into a tuple with differing storage.
@@ -502,36 +697,14 @@ fn compare_component(
         return Ok(());
     }
     let probe = borrow_observed_place(builder, probe, span)?;
-    let (path, types, key) = match storage {
-        PlanType::StaticText => (
-            "incan_native_runtime::frozen_key_text_equal",
-            Vec::new(),
-            read_place(stored, false, span),
-        ),
-        PlanType::StaticBytes => (
-            "incan_native_runtime::frozen_key_bytes_equal",
-            Vec::new(),
-            read_place(stored, false, span),
-        ),
-        ty if ty == observed => (
-            "incan_native_runtime::equal_model",
-            vec![ty],
-            borrow_observed_place(builder, stored, span)?,
-        ),
-        _ => return Err("invalid baked key field layout".into()),
+    let declaration = component_declaration(&storage, &observed, span)?;
+    let key = if matches!(storage, PlanType::StaticText | PlanType::StaticBytes) {
+        read_place(stored, false, span)
+    } else {
+        borrow_observed_place(builder, stored, span)?
     };
     let output = temporary(builder, PlanType::Bool, span);
-    let parameters = vec![value_type(builder, &key)?, value_type(builder, &probe)?];
-    instantiated_external_call(
-        builder,
-        path,
-        types,
-        parameters,
-        PlanType::Bool,
-        vec![key, probe],
-        output.clone(),
-        span,
-    )?;
+    crate::calls::emit_instantiated_external(builder, declaration, vec![key, probe], output.clone())?;
     let next = builder.new_block(span);
     builder.finish(
         TerminatorKind::SwitchBool(read_place(output, false, span), mismatch, next),
