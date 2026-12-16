@@ -18,7 +18,7 @@ from intake import LocalIntake, LocalProject, ManifestReader, intake, source_roo
 from workspace_inheritance import stands_alone
 from loaf_local_graph import LocalFacet, root_purpose
 from rust::std::rc import Rc
-from observation import SourceReading
+from observation import PassReads, SourceReading
 from preparation_evidence import PreparationEvidence
 from rust_activation import ActivationPurpose
 from toolchain import NativeCrate, Toolchain
@@ -91,6 +91,8 @@ pub model UnitDescription:
     pub preparation: Option[PreparationEvidence] = None
     # Request-only readings are derived from capture and never enter the portable unit description.
     pub source_readings: Option[Rc[Dict[str, SourceReading]]] = None
+    # The pass every source ledger opened for this unit shares within one command; request-only like the readings.
+    pub source_pass: PassReads = PassReads()
     # The selected member and authored project are keyed by the same immutable library directory the Loaf links.
     pub provider_call_shapes: Dict[str, tuple[str, FactFile]] = {}
     pub package: str
