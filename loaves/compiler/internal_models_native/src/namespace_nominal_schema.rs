@@ -129,6 +129,12 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     if selected.has_frozen_observations() {
         method_tail.push_str(",option<tuple<enum@b0e0f36c4c22,u64,u64,list<tuple<u64,u64,option<u64>>>>>");
     }
+    if selected.has_generator_operations() {
+        let branches = "list<tuple<u64,u64,option<u64>>>";
+        method_tail.push_str(&format!(
+            ",option<tuple<option<tuple<string,list<{operand}>,option<u64>,u64,{branches}>>,option<tuple<{operand},boolean,u64,u64,{branches}>>,option<tuple<{operand},{operand}>>>>"
+        ));
+    }
     let method_access = format!(
         concat!(
             "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>,option<u64>,",
@@ -301,7 +307,8 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::StaticMatches
         | NominalFrameVersion::StaticSnapshotsAndConversions
         | NominalFrameVersion::FrozenObservations
-        | NominalFrameVersion::ListGeneratorCalls => (
+        | NominalFrameVersion::ListGeneratorCalls
+        | NominalFrameVersion::GeneratorOperations => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
@@ -342,6 +349,7 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 NominalFrameVersion::StaticSnapshotsAndConversions => "incan.compiler.namespace-nominal-frames/73",
                 NominalFrameVersion::FrozenObservations => "incan.compiler.namespace-nominal-frames/74",
                 NominalFrameVersion::ListGeneratorCalls => "incan.compiler.namespace-nominal-frames/75",
+                NominalFrameVersion::GeneratorOperations => "incan.compiler.namespace-nominal-frames/76",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",

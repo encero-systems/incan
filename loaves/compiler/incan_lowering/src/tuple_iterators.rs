@@ -63,16 +63,28 @@ pub fn zip_call(
     output: Place,
     span: &SourceSpan,
 ) {
-    let types = vec![tuple_element_type(left), tuple_element_type(right)];
-    let path = format!("incan_native_runtime::{name}");
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: types.clone(),
+    let declaration = zip_declaration(name, left, right, parameters, result, span);
+    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
+    builder.externals.push(declaration);
+    terminate_call(builder, callee, arguments, output, span);
+}
+
+/// Declare the selected list zip protocol and the checked pair carriers it preserves.
+pub(crate) fn zip_declaration(
+    name: &str,
+    left: &TupleElement,
+    right: &TupleElement,
+    parameters: Vec<PlanType>,
+    result: PlanType,
+    span: &SourceSpan,
+) -> ExternalFunction {
+    ExternalFunction {
+        path: format!("incan_native_runtime::{name}"),
+        type_arguments: vec![tuple_element_type(left), tuple_element_type(right)],
         parameters,
         return_type: result,
         span: span.clone(),
-    });
-    terminate_call(builder, CalleeKind::Instantiated(path, types), arguments, output, span);
+    }
 }
 
 /// Snapshot both lists and their cursors for a checked value-preserving read.

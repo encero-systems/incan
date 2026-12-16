@@ -1045,7 +1045,7 @@ pub fn lower_later_clause(
 
 /// Identify a generated step by its checked position within the enclosing native frame.
 fn generator_step_name(builder: &Builder) -> String {
-    crate::frame_frozen_generators::step_name(&builder.name, &builder.helper_site_suffix())
+    crate::frame_generator_expressions::step_name(&builder.name, &builder.helper_site_suffix())
 }
 
 /// Snapshot a list, set or zip source per item, or move a generator the step built.

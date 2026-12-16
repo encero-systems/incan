@@ -17,7 +17,7 @@ pub(super) struct ReachedStatement<'a> {
     pub(super) branches: &'a [ClosureBranch],
     pub(super) text_loops: &'a [(usize, usize)],
     pub(super) inside_unsafe: bool,
-    pub(super) frozen_generator: Option<crate::frame_frozen_generators::FrozenGeneratorSite<'a>>,
+    pub(super) generator_expression: Option<crate::frame_generator_expressions::GeneratorExpressionSite<'a>>,
 }
 
 /// A declaration input and the original statement's position within its active executable.
@@ -178,11 +178,11 @@ pub(super) fn visit_block<'a>(
                 rvalue: Rvalue::Generator { .. },
                 ..
             } => {
-                let Some(generator) = crate::frame_frozen_generators::select(statement) else {
+                let Some(generator) = crate::frame_generator_expressions::select(statement) else {
                     return false;
                 };
                 let mut site = reached_statement(position, inside_unsafe, reached.as_deref());
-                site.frozen_generator = Some(generator);
+                site.generator_expression = Some(generator);
                 visit(statement, Some(site));
             }
             StatementKind::Call {
@@ -261,7 +261,7 @@ fn reached_statement<'site>(
         branches: reached.map_or(&[], |sites| sites.branches.as_slice()),
         text_loops: reached.map_or(&[], |sites| sites.text_loops.as_slice()),
         inside_unsafe,
-        frozen_generator: None,
+        generator_expression: None,
     }
 }
 

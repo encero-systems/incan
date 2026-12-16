@@ -418,6 +418,42 @@ pub enum CollectionCallKind {
         /// Whether the checked occurrence may transfer an owned vector into the iterator.
         may_move: bool,
     },
+    /// An adapter or consumer selected by the checked iterator method registry.
+    GeneratorMember(GeneratorMemberFacts),
+    /// A capture-free generator expansion whose first source is checked local storage.
+    GeneratorExpression(GeneratorExpressionFacts),
+    /// The checked result and ordered sources of a builtin zip.
+    GeneratorZip([NativeOperandFacts; 2]),
+}
+
+/// Checked source operands and lexical identity of one generator method.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GeneratorMemberFacts {
+    /// The selected standard iterator operation.
+    pub method: incan_lang::lang::surface::iterator_methods::IteratorMethodId,
+    /// Written inputs after the owned receiver.
+    pub arguments: Vec<NativeOperandFacts>,
+    /// The checked destination of an adapter or a consumer retaining its result.
+    pub result: Option<usize>,
+    /// The source call's position within its checked block.
+    pub statement: usize,
+    /// Enclosing checked regions, from the frame's root.
+    pub branches: Vec<ClosureBranch>,
+}
+
+/// The checked first source, item, and lexical identity of a generator expansion.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GeneratorExpressionFacts {
+    /// The first source place, including its canonical field and projection path.
+    pub source: NativeOperandFacts,
+    /// Whether a checked move may transfer the first vector into the cursor.
+    pub may_move: bool,
+    /// The checked slot bound to one input item.
+    pub item: usize,
+    /// The expansion's position within its checked block.
+    pub statement: usize,
+    /// Enclosing checked regions, from the frame's root.
+    pub branches: Vec<ClosureBranch>,
 }
 
 /// One checked single-clause generator over an immutable literal collection.
