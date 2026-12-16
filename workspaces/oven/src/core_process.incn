@@ -8,9 +8,10 @@ from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, ExitStatus, Stdio
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
+from compiler_environment_inputs import JOBSERVER_INPUTS
 from files import open_stream
 from home_paths import home, release_directory
-from request_environment import issuing_executable, temporary_root
+from request_environment import issuing_executable, remove_jobserver_environment, temporary_root
 from pub::incan_platform.children import (
     ChildTerminal, OwnedChild, capture_contained, spawn_unmasked, terminal_from_status,
 )
@@ -59,6 +60,7 @@ pub def capture_compiler(
     A governed request installs its complete grant before the compiler can run, and carries the enforcing
     mechanism and the retained child's PID with its result.
     """
+    remove_jobserver_environment(command)
     if let Some(selected) = grant:
         pid, output, denied = capture_contained(command, selected.read, selected.directories, selected.write, selected.execute)?
         mut mechanism = "Landlock/seccomp"
@@ -160,7 +162,8 @@ pub def set_environment(mut command: BorrowedMut[Command], environment: dict[str
     """Apply the complete launch configuration without carrying the process's own environment into the child."""
     command.env_clear()
     for name in sorted([key for key in environment.keys()]):
-        command.env(name, environment[name])
+        if name not in JOBSERVER_INPUTS:
+            command.env(name, environment[name])
 
 
 pub def wait_for_command(mut command: BorrowedMut[Command], program: str) -> Result[ExitStatus, str]:

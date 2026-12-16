@@ -1,5 +1,8 @@
 """Environment names read by native compiler and activation boundaries."""
 
+# These names belong to compiler launch coordination and are never authored inputs.
+pub const JOBSERVER_INPUTS: FrozenList[str] = ["MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"]
+
 # These names are process reads in pinned rustc 1.98.0. Other compile-time values use the session's logical
 # environment or the request's disposable Rust facet process. The paths below are under `compiler/`.
 pub const RUSTC_INPUTS: FrozenList[str] = [

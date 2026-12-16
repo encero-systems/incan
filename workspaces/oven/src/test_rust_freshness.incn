@@ -2,10 +2,14 @@
 
 from rust::std::process import Command, Output, Stdio
 from rust::std::env::consts import OS
-from rust::std::fs import File, FileTimes
+from rust::std::fs import File, FileTimes, OpenOptions
+from rust::std::io import Write
+from rust::std::mem import drop
 from rust::std::time import Duration, Instant, SystemTime
 from bakery import fact_member, find, lookup
 from codegen import native_arguments, rust_arguments, unit_metadata
+from compiler_environment_inputs import JOBSERVER_INPUTS
+from driver_command import driver_command
 from std.environ import get_or
 from std.fs import Path
 from files import read, read_bytes, read_json, remove
@@ -14,6 +18,9 @@ from native_driver_facts import retain_binary_pair
 from intake import ManifestReader
 from invocation_identity import invocation_facts
 from observation import file_digest, load_ledger
+from request_environment import (
+    EnvironmentEntry, begin_environment, caller_environment, end_environment, rust_environment,
+)
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_ticks
 from std.testing import fixture as test_fixture
 from rust_bakery import rust_unit_name
@@ -148,6 +155,67 @@ pub def test_native_rust_compilation_preserves_graph_and_abi_bytes() -> Result[N
             expected = read_bytes(Path(inspected.0 + suffix))?
             actual = read_bytes(Path(compiled.0 + suffix))?
             assert len(expected) > 0 and expected == actual, f"observer bytes differ in {profile}: {suffix}"
+    return Ok(None)
+
+
+pub def test_native_compilation_keeps_jobserver_inputs_out_of_the_archive() -> Result[None, str]:
+    """The selected driver binds the FIFO at entry. Its authored environment and products stay identical."""
+    scratch = scratch_directory()?
+    directory = scratch.path()
+    source = directory.joinpath("lib.rs")
+    dependencies = directory.joinpath("library.d")
+    graph = directory.joinpath("library.incngraph")
+    archive = directory.joinpath("libjobserver_environment.rlib")
+    mut authored = ""
+    for selected in JOBSERVER_INPUTS:
+        name = str(selected)
+        authored += f"pub fn {name.lower()}() -> Option<&'static str> {{ option_env!(\"{name}\") }}\n"
+    write(source, authored)?
+    fifo = directory.joinpath("jobs")
+    made = Command.new("mkfifo").arg(fifo.0).output().map_err((error) => str(error))?
+    assert made.status.success(), decoded(made.stderr)
+    mut open = OpenOptions.new()
+    open.read(true).write(true)
+    mut pool = open.open(fifo.0).map_err((error) => str(error))?
+    # The parent holds the implicit process token. The remaining three bytes are shared with rustc.
+    pool.write_all([43u8, 43u8, 43u8]).map_err((error) => str(error))?
+    toolchain = load_toolchain()?
+    entries = [
+        EnvironmentEntry(name=str(name).encode(), value=b"inherited by Oven") for name in JOBSERVER_INPUTS
+    ] + [EnvironmentEntry(name=b"OVEN_JOBSERVER_TEST_INPUT", value=b"selected")] + caller_environment()
+    begin_environment(Some(entries))
+    selected = driver_command(toolchain, rust_request=true)
+    mut child_environment = Command.new("/usr/bin/env")
+    rust_environment(child_environment)
+    end_environment()
+    observed = child_environment.output().map_err((error) => str(error))?
+    assert observed.status.success(), decoded(observed.stderr)
+    names = [entry.split("=")[0] for entry in decoded(observed.stdout).split("\n")]
+    assert "OVEN_JOBSERVER_TEST_INPUT" in names, "compiler child did not receive the selected environment"
+    for name in JOBSERVER_INPUTS:
+        assert str(name) not in names, f"compiler child inherited {name}"
+    mut unpooled = selected?
+    arguments = [
+        "--rust-compile-codegraph", graph.0, directory.0, "--sysroot", toolchain.sysroot,
+        "--crate-name", "jobserver_environment", "--crate-type=rlib", "--edition=2024", "--out-dir", directory.0,
+        f"--emit=link,dep-info={dependencies.0}", source.0,
+    ] + rust_arguments("release")
+    ordinary = unpooled.args(arguments).output().map_err((error) => str(error))?
+    assert ordinary.status.success(), decoded(ordinary.stderr)
+    products = [archive, graph, Path(graph.0 + ".rustabi"), dependencies]
+    expected = [read_bytes(path)? for path in products]
+    dep_info = read(dependencies)?
+    for name in JOBSERVER_INPUTS:
+        assert f"# env-dep:{name}\n" in dep_info and f"# env-dep:{name}=" not in dep_info, dep_info
+    mut pooled = driver_command(toolchain, rust_request=true)?
+    pooled.env("MAKEFLAGS", f"--jobserver-auth=fifo:{fifo.0}")
+    pooled.env("CARGO_MAKEFLAGS", "--jobserver-auth=fifo:/missing-cargo-jobserver")
+    pooled.env("MFLAGS", "--jobserver-auth=fifo:/missing-make-jobserver")
+    controlled = pooled.args(arguments).output().map_err((error) => str(error))?
+    assert controlled.status.success(), decoded(controlled.stderr)
+    for position in range(len(products)):
+        assert read_bytes(products[position])? == expected[position], f"jobserver changed {products[position].name()}"
+    drop(pool)
     return Ok(None)
 
 

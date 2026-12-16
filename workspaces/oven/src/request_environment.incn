@@ -5,7 +5,7 @@ from rust::std::ffi import OsString
 from rust::std::os::unix::ffi import OsStringExt
 from rust::std::process import Command
 from std.fs import Path
-from compiler_environment_inputs import COMPILER_REQUEST_INPUTS, RUSTC_INPUTS
+from compiler_environment_inputs import COMPILER_REQUEST_INPUTS, JOBSERVER_INPUTS, RUSTC_INPUTS
 
 # The request's scratch directory selection, separate from the resident's own storage.
 pub const STEP_SCRATCH: str = "OVEN_TEST_SCRATCH"
@@ -56,7 +56,7 @@ model RequestEnvironment:
         self.oven = oven
 
     pub def apply(self, mut command: BorrowedMut[Command]) -> None:
-        """Start rustc with this invocation's environment, including values removed since settlement started."""
+        """Start rustc with the invocation's authored inputs, including removals since settlement started."""
         let context: Borrowed[Option[list[EnvironmentEntry]]] = self.entries
         if let Some(entries) = context:
             command.env_clear()
@@ -64,6 +64,7 @@ model RequestEnvironment:
             for index in range(len(entries) - 1, -1, -1):
                 entry = entries[index]
                 command.env(OsString.from_vec(entry.name), OsString.from_vec(entry.value))
+        remove_jobserver_environment(command)
 
     def apply_search_path(self, mut command: BorrowedMut[Command]) -> None:
         """Restore the selected executable search path, preserving unset and non-Unicode values."""
@@ -155,6 +156,12 @@ pub def rust_environment(mut command: BorrowedMut[Command]) -> None:
     REQUEST.apply(command)
 
 
+pub def remove_jobserver_environment(mut command: BorrowedMut[Command]) -> None:
+    """Keep the parent's jobserver settings out of a compiler's authored environment."""
+    for name in JOBSERVER_INPUTS:
+        command.env_remove(str(name))
+
+
 pub def c_tool_search_path(mut command: BorrowedMut[Command]) -> None:
     """Run a host C tool with the invocation's executable search path."""
     REQUEST.apply_search_path(command)
@@ -162,6 +169,8 @@ pub def c_tool_search_path(mut command: BorrowedMut[Command]) -> None:
 
 pub def environment_value(name: str) -> Result[Option[str], str]:
     """Read the caller's value, distinguishing unset, empty and invalid Unicode."""
+    if name in JOBSERVER_INPUTS:
+        return Ok(None)
     return REQUEST.value(name)
 
 

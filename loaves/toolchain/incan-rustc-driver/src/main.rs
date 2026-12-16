@@ -142,9 +142,30 @@ const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT 
 /// The shared opt-in invocation sink is initialized before dispatch; disabled tracing uses the ordinary logging filter.
 /// A command that fails prints its error as [`report`] does and exits with that status.
 fn main() -> std::process::ExitCode {
-    match command() {
+    match bind_jobserver().and_then(|()| command()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => std::process::ExitCode::from(report(error.as_ref())),
+    }
+}
+
+/// Bind the pinned compiler's process-wide jobserver before authored code can read its launch environment.
+fn bind_jobserver() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: This runs at process entry, before tracing, rustc, or compiler workers can start threads. Rustc's
+    // jobserver initialization opens the selected transport. Its helper threads are created later by codegen.
+    unsafe {
+        std::env::remove_var("MFLAGS");
+        std::env::remove_var("CARGO_MAKEFLAGS");
+    }
+    if std::env::var_os("MAKEFLAGS").is_none() {
+        return Ok(());
+    }
+    let mut refusal = None;
+    rustc_data_structures::jobserver::initialize_checked(|error| refusal = Some(error));
+    // SAFETY: Initialization only selects the client. The process is still single-threaded here.
+    unsafe { std::env::remove_var("MAKEFLAGS") };
+    match refusal {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
     }
 }
 
