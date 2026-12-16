@@ -1135,9 +1135,15 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
 /// Declare the native executor and future wrapper before either variant of the checked async main opens.
 #[test]
 fn async_entry_declares_its_executor_and_constructor_without_mir() -> Result<(), Box<dyn std::error::Error>> {
-    for source in [
-        "async def main() -> None:\n    return None\n",
-        "async def main() -> Result[None, str]:\n    return Ok(None)\n",
+    for (source, executor) in [
+        (
+            "async def main() -> None:\n    return None\n",
+            "incan_native_runtime::run_future_entry",
+        ),
+        (
+            "async def main() -> Result[None, str]:\n    return Ok(None)\n",
+            "incan_native_runtime::run_result_future_entry",
+        ),
     ] {
         let directory = tempfile::tempdir()?;
         let directory = directory.path();
@@ -1154,6 +1160,15 @@ fn async_entry_declares_its_executor_and_constructor_without_mir() -> Result<(),
         for position in [2, 1] {
             let product = checked.claim_from(position, &tables)?;
             assert!(headers[position].matches(&product));
+            if position == 1 {
+                assert!(product.blocks.iter().any(|block| {
+                    use incan_mir_plan_native::{CalleeKind, TerminatorKind};
+                    matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
+                        if matches!(&callee.kind, CalleeKind::Instantiated(path, ..) | CalleeKind::External(path)
+                            if path == executor))
+                }));
+                println!("checked-native-body\tmain\t{executor}");
+            }
             assert_eq!(
                 postcard::to_allocvec(&**product)?,
                 postcard::to_allocvec(&*eager.functions[position])?
