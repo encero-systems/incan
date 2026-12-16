@@ -156,7 +156,7 @@ pub fn decode_incan_identity_from_demangled_symbol(
 pub fn encode_checked_declaration_identity(identity: &CanonicalSymbolId) -> String {
     format!(
         "{CHECKED_IDENTITY_PREFIX}{}",
-        hex::encode(checked_declaration_payload(identity))
+        hex::encode(encode_checked_declaration_bytes(identity))
     )
 }
 
@@ -168,11 +168,11 @@ pub fn encode_checked_declaration_property(identity: &CanonicalSymbolId) -> Stri
     } else {
         "__incan_v1_"
     };
-    format!("{prefix}{}", hex::encode(checked_declaration_payload(identity)))
+    format!("{prefix}{}", hex::encode(encode_checked_declaration_bytes(identity)))
 }
 
-/// Encode the authored identity fields shared by a checked text value and a checked property name.
-fn checked_declaration_payload(identity: &CanonicalSymbolId) -> Vec<u8> {
+/// Encode the complete checked declaration identity for a binary field using the same domain as the text form.
+pub fn encode_checked_declaration_bytes(identity: &CanonicalSymbolId) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.push(namespace_tag(identity.namespace));
     encode_origin(&mut payload, &identity.origin);
@@ -199,7 +199,12 @@ pub fn decode_checked_declaration_identity(field: &str) -> Result<Option<Canonic
         return Ok(None);
     };
     let bytes = payload_bytes(hex)?;
-    let mut reader = PayloadReader::new(&bytes);
+    decode_checked_declaration_bytes(&bytes).map(Some)
+}
+
+/// Read one exact binary checked declaration identity and its authored provenance.
+pub fn decode_checked_declaration_bytes(bytes: &[u8]) -> Result<CanonicalSymbolId, EmittedSymbolDecodeError> {
+    let mut reader = PayloadReader::new(bytes);
     let namespace = decode_namespace(reader.byte("namespace")?)?;
     let origin = decode_origin(&mut reader)?;
     let declaration_name = reader.string("declaration_name")?;
@@ -223,14 +228,14 @@ pub fn decode_checked_declaration_identity(field: &str) -> Result<Option<Canonic
     if !reader.remaining().is_empty() {
         return Err(EmittedSymbolDecodeError::TrailingPayload);
     }
-    Ok(Some(CanonicalSymbolId {
+    Ok(CanonicalSymbolId {
         namespace,
         origin,
         declaration_name,
         kind,
         scope_discriminant,
         declaration_span,
-    }))
+    })
 }
 
 /// Decode an exact lowercase hexadecimal payload shared by the two boundaries.
