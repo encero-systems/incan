@@ -8,6 +8,7 @@ from std.json import JsonValue
 from std.tempfile import NamedTemporaryFile
 from apple_sdk import sdk_root
 from apple_sdk_receipt import SdkReceipt
+from compiler_facts import SIGNATURE_CELLS
 from core_process import CompilerOutput
 from files import json_text
 from macro_grant_receipt import MacroGrantPaths
@@ -72,6 +73,9 @@ pub def selected_reads(
 ) -> Result[list[str], str]:
     """Collect exact source and native input paths plus the selected compiler's host runtime."""
     mut reads = [toolchain.sysroot] + externs + macro_source_reach(project, arguments)?
+    cells = Path(toolchain.driver).parent().parent().joinpath("loaves").joinpath(SIGNATURE_CELLS)
+    if cells.is_file():
+        reads.append(cells.0)
     out = environment.get("OUT_DIR", "")
     if out != "" and Path(out).is_dir():
         reads.append(out)
