@@ -2,6 +2,7 @@
 
 use super::{check_fixture, eager_fixture_plan, issue_fixture, prepare_frames};
 use crate::adapter::active_plan::NativeBodySource;
+use incan_frontend::checker_records::NamespaceDeclarationUse;
 use incan_frontend::typechecker::executable_frames::ExecutableScopeRecords;
 use incan_lowering::{NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, namespace_nominal_frames};
 use incan_mir_plan_native::fold_native_frame;
@@ -96,9 +97,12 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
         .spool_selected_modules(&mut spool, [&module])?
         .ok_or("missing checked static lease")?;
     let spool = leased.install(&mut layouts, std::io::Cursor::new(spool))?;
-    let declarations = open_namespace_plan_roster(&planning, file, None, |_, _, _| {
-        Err("static placement opened an ordinary declaration scope".into())
-    })?;
+    let declarations = open_namespace_plan_roster(
+        &planning,
+        file,
+        NamespaceDeclarationUse::NativePreparation(&Default::default()),
+        |_, _, _| Err("static placement opened an ordinary declaration scope".into()),
+    )?;
     let reader = internal_models::prepare_executable_namespace_reader()?;
     let rows = GraphExecutableBodyRows::open(
         &reader,
@@ -153,9 +157,12 @@ fn checked_graph_and_spool_restore_independent_decorator_roles() -> Result<(), B
         .spool_selected_modules(&mut archive, [&module])?
         .ok_or("missing checked decorator lease")?;
     let spool = lease.install(&mut layouts, std::io::Cursor::new(archive))?;
-    let declarations = open_namespace_plan_roster(&planning, file, None, |_, _, _| {
-        Err("decorator placement opened an ordinary declaration scope".into())
-    })?;
+    let declarations = open_namespace_plan_roster(
+        &planning,
+        file,
+        NamespaceDeclarationUse::NativePreparation(&Default::default()),
+        |_, _, _| Err("decorator placement opened an ordinary declaration scope".into()),
+    )?;
     let reader = internal_models::prepare_executable_namespace_reader()?;
     let rows = GraphExecutableBodyRows::open(
         &reader,

@@ -2,12 +2,12 @@
 //! these bootstrap adapters expose existing checked values and current native position bindings as field primitives.
 
 use crate::body_ir::{SettledCallError, SettledCallRead};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId, StableDeclarationLocation};
-use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
+use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
 mod owner_records;
 
@@ -70,13 +70,13 @@ impl GraphNamespaceInterface for crate::typechecker::CheckedNamespaceInterface {
 
 pub use internal_models_native::namespace_layout_records::{NamespacePreparationRecord, NamespaceReceiverCall};
 
-/// The request boundary that consumes a retained declaration projection.
+/// Authority to join full nominal bindings to the independently positioned native declarations.
 #[derive(Clone, Copy, Debug)]
-pub enum NamespaceDeclarationUse {
+pub enum NamespaceDeclarationUse<'a> {
     /// Validate the calling contract of an inherited receiver.
     ReceiverInheritance,
-    /// Supply the declarations reached by a rechecked source's Body IR construction.
-    SourceImports,
+    /// Supply the native roster, adding full bindings only for the rechecked sources' exact declarations.
+    NativePreparation(&'a HashSet<&'a CanonicalSymbolId>),
 }
 
 /// Independently authenticated namespace facts used before opening executable statements.
@@ -84,14 +84,11 @@ pub trait NamespacePlanningSource: std::fmt::Debug + Send + Sync {
     /// Return the exact positioned targets of this namespace that may need canonical rebinding.
     fn read_targets(&self) -> Result<std::sync::Arc<[incan_semantics_core::CanonicalSymbolId]>, String>;
 
-    /// Decode the compact declaration inventory against the same snapshot's nominal scope references.
+    /// Restore the positioned native declarations and join only the full scopes authorized by this use.
     fn read_declarations(
         &self,
-        demand: NamespaceDeclarationUse,
+        demand: NamespaceDeclarationUse<'_>,
     ) -> Result<incan_semantics_core::body_ir::BodyIrModule, String>;
-
-    /// Decode the Plan roster, retaining exact executable scope and default records by reference.
-    fn read_plan_roster(&self) -> Result<incan_semantics_core::body_ir::BodyIrModule, String>;
 
     /// Lend the positioned calls and exact constructions proved by this namespace.
     fn read_preparation(&self) -> Result<&NamespacePreparationRecord, String>;

@@ -48,6 +48,50 @@ impl TypeCheckInfo {
         self.project_semantic_facts(module_path, None, false)
     }
 
+    /// Lend the exact declaration and nominal requirements of this checked source to native preparation.
+    /// Constructor and generated-member requirements follow the same checked owner as semantic dependencies.
+    pub fn native_declaration_selections(&self) -> impl Iterator<Item = &CanonicalSymbolId> {
+        let references = self
+            .references
+            .resolved_identities
+            .iter()
+            .flat_map(|(&span, identity)| {
+                std::iter::once(identity).chain(self.body_ir_reference_requirement(span, identity))
+            });
+        references
+            .chain(self.references.resolved_write_identities.values())
+            .chain(
+                self.references
+                    .stable_declaration_contexts
+                    .values()
+                    .map(|context| &context.owner),
+            )
+            .chain(
+                self.expressions
+                    .expression_type_identities
+                    .values()
+                    .flat_map(|parts| parts.values()),
+            )
+            .chain(self.expressions.body_ir_nominal_pattern_owners.values())
+            .chain(self.declarations.body_ir_native_type_identities.values())
+            .chain(
+                self.calls
+                    .body_ir_module_constructor_bindings
+                    .values()
+                    .map(|(owner, _)| owner),
+            )
+            .chain(self.calls.body_ir_reexport_calls.values().map(|call| &call.canonical))
+            .chain(self.calls.body_ir_async_call_targets.values())
+            .chain(self.calls.source_display_methods.values())
+            .chain(self.protocols.body_ir_iterations.values().flat_map(|hooks| {
+                hooks.iter.iter().chain(std::iter::once(&hooks.next)).flat_map(|hook| {
+                    hook.canonical
+                        .iter()
+                        .chain(hook.declaration_context.iter().map(|context| &context.owner))
+                })
+            }))
+    }
+
     /// Project the checked relationships and optionally include their inspection and registry metadata.
     fn project_semantic_facts(
         &self,

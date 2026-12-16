@@ -689,14 +689,16 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
     )?;
     let planning = encode_namespace_plan_roster(source, &mut module, &packed, &[])?;
     assert!(planning.starts_with(b"CRMB"));
+    use crate::checker_records::NamespaceDeclarationUse;
+    let plan_only = NamespaceDeclarationUse::NativePreparation(&Default::default());
     assert!(
-        open_namespace_plan_roster(&planning, "other.incn", None, |_, _, _| {
+        open_namespace_plan_roster(&planning, "other.incn", plan_only, |_, _, _| {
             Err("opened scope for a different source".into())
         })
         .is_err()
     );
     let default_rows = NamespaceDefaultRows::open(&planning)?;
-    let native = open_namespace_plan_roster(&planning, source, None, |_, reason, owner| {
+    let native = open_namespace_plan_roster(&planning, source, plan_only, |_, reason, owner| {
         Err(format!(
             "native preparation opened full nominal bindings of {owner}: {reason}"
         ))
@@ -714,13 +716,19 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
             enum_layout_witness(planned).map_err(|error| error.to_string())?
         );
     }
-    let mut receiver = open_namespace_plan_roster(&planning, source, Some("receiver inheritance"), |digest, _, _| {
-        packed
-            .values
-            .get(digest)
-            .ok_or_else(|| "missing planning scope".to_owned())
-            .and_then(|bytes| open_graph_executable_scope(bytes, source, digest).map_err(String::from))
-    })?;
+    verify_selected_planning_scopes(&planning, source, &packed, &native, &projected)?;
+    let mut receiver = open_namespace_plan_roster(
+        &planning,
+        source,
+        NamespaceDeclarationUse::ReceiverInheritance,
+        |digest, _, _| {
+            packed
+                .values
+                .get(digest)
+                .ok_or_else(|| "missing planning scope".to_owned())
+                .and_then(|bytes| open_graph_executable_scope(bytes, source, digest).map_err(String::from))
+        },
+    )?;
     verify_planning_defaults(&mut receiver, &default_rows, &planning, source)?;
     assert_eq!(receiver, projected);
     let field_default = receiver
@@ -734,6 +742,57 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
         assert!(declaration.scopes.is_empty());
         assert_eq!(declaration.params, executable.params);
     }
+    Ok(())
+}
+
+/// One selected member joins its full scope once. Peers keep their compact bindings and original positions.
+#[cfg(test)]
+fn verify_selected_planning_scopes(
+    bytes: &[u8],
+    source: &str,
+    packed: &ExecutableScopeRecords,
+    native: &BodyIrModule,
+    full: &BodyIrModule,
+) -> Result<(), String> {
+    use crate::checker_records::NamespaceDeclarationUse;
+
+    let selected = full
+        .bodies
+        .iter()
+        .zip(&native.bodies)
+        .position(|(whole, compact)| {
+            whole.canonical.is_some() && whole.named_type_identities != compact.named_type_identities
+        })
+        .ok_or("missing fixture member with projected bindings")?;
+    let frame = &full.bodies[selected];
+    let selections = [frame
+        .canonical
+        .as_ref()
+        .ok_or("selected fixture member has no identity")?]
+    .into();
+    let mut reads = 0;
+    let opened = open_namespace_plan_roster(
+        bytes,
+        source,
+        NamespaceDeclarationUse::NativePreparation(&selections),
+        |digest, reason, owner| {
+            assert_eq!(reason, "checked source member");
+            assert_eq!(owner, frame.direct_call_id.path());
+            reads += 1;
+            let value = packed.values.get(digest).ok_or("missing selected fixture scope")?;
+            open_graph_executable_scope(value, source, digest).map_err(String::from)
+        },
+    )?;
+    assert_eq!(reads, 1);
+    let actual = opened.bodies.iter().map(|body| &body.named_type_identities);
+    let expected = native.bodies.iter().enumerate().map(|(index, body)| {
+        if index == selected {
+            &frame.named_type_identities
+        } else {
+            &body.named_type_identities
+        }
+    });
+    assert!(actual.eq(expected));
     Ok(())
 }
 
