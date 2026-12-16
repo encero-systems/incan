@@ -28,6 +28,8 @@ pub mod graph_crumb_fields;
 mod hex_text;
 mod incan_debug;
 mod input_fields;
+/// Typed published contract metadata and its selected registry field.
+pub mod library_contract_record;
 pub mod library_declaration_cells;
 pub mod library_declaration_index;
 pub mod library_declaration_rows;

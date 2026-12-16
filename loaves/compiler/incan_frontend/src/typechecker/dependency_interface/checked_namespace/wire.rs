@@ -480,6 +480,7 @@ macro_rules! sum { ($ty:ty { $($v:ident = $tag:literal $( ( $($p:ident : $pid:li
 
 mod atoms;
 pub(crate) mod callable_fields;
+pub(crate) mod contract_projection;
 mod declarations;
 mod executable;
 pub mod executable_frames;

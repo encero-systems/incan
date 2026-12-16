@@ -53,6 +53,7 @@ const VOCABULARY_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0d";
 const VOCABULARY_IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0e";
 const INSTALL_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0f";
 const INSTALL_IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x10";
+const CONTRACT_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x11";
 const NAMED_RECORDS_DOMAIN: &[u8] = b"incan.library.named-records/2\0";
 const CRUMB_REFERENCE_ROW: &[u8] = b"CRMB\x01\x01\x00";
 const MAX_PREFIX: usize = 96;
@@ -72,6 +73,7 @@ enum DirectoryProfile {
     SharedVocabularyImplementations,
     TypedInstall,
     SharedInstallImplementations,
+    Contract { install: bool, implementations: bool },
 }
 
 impl DirectoryProfile {
@@ -92,6 +94,7 @@ impl DirectoryProfile {
                 | Self::SharedVocabularyImplementations
                 | Self::TypedInstall
                 | Self::SharedInstallImplementations
+                | Self::Contract { .. }
         )
     }
 
@@ -102,12 +105,22 @@ impl DirectoryProfile {
 
     /// The successor shares the typed grammar's description closure with its keyed record.
     fn typed_vocabulary(self) -> bool {
-        matches!(self, Self::TypedVocabulary | Self::SharedVocabularyImplementations) || self.typed_install()
+        matches!(self, Self::TypedVocabulary | Self::SharedVocabularyImplementations)
+            || self.typed_contract()
+            || self.typed_install()
     }
 
     /// Keep the exact predecessor install schema for directories published before typed install records.
     fn typed_install(self) -> bool {
-        matches!(self, Self::TypedInstall | Self::SharedInstallImplementations)
+        matches!(
+            self,
+            Self::TypedInstall | Self::SharedInstallImplementations | Self::Contract { install: true, .. }
+        )
+    }
+
+    /// Bind the singleton authored contract separately from the native spelling indexes in the same family.
+    fn typed_contract(self) -> bool {
+        matches!(self, Self::Contract { .. })
     }
 
     /// Only archives that actually share signatures carry their physical directory table.
@@ -119,6 +132,10 @@ impl DirectoryProfile {
                 | Self::SharedScopeImplementations
                 | Self::SharedVocabularyImplementations
                 | Self::SharedInstallImplementations
+                | Self::Contract {
+                    implementations: true,
+                    ..
+                }
         )
     }
 }
@@ -162,6 +179,26 @@ static INSTALL_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = LazyLock::new
     )
 });
 
+static CONTRACT_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = LazyLock::new(|| {
+    roster_digest(
+        b"incan.library.surface-schema-roster/6\0",
+        DirectoryProfile::Contract {
+            install: false,
+            implementations: false,
+        },
+    )
+});
+
+static CONTRACT_INSTALL_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = LazyLock::new(|| {
+    roster_digest(
+        b"incan.library.surface-schema-roster/6\0",
+        DirectoryProfile::Contract {
+            install: true,
+            implementations: false,
+        },
+    )
+});
+
 /// Bind the family's exact current and predecessor descriptions in their registry order.
 fn roster_digest(domain: &[u8], profile: DirectoryProfile) -> Result<[u8; 32], String> {
     let mut hash = Sha256::new_with_prefix(domain);
@@ -183,6 +220,7 @@ struct SharedSchema {
     declaration: bool,
     surface_roster: bool,
     shared_implementations: bool,
+    contract: bool,
 }
 
 /// Selected archive slots grouped by family and source spelling digest.
@@ -229,21 +267,30 @@ fn hash_named_record(hash: &mut Sha256, key: &str, digest: &[u8; 32]) {
 /// Encode the publisher's exact record bytes followed by a keyed Crumb directory and its length.
 pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String> {
     let mut typed_install = false;
+    let mut typed_contract = false;
     let mut ordered = Vec::with_capacity(records.len());
     for record in records {
         if record.family == RecordFamily::InstallRecord {
             let (schema, _) = crate::library_install_record::schema()?;
             typed_install |= record.value.starts_with(schema);
         }
+        if record.family == RecordFamily::ContractMetadata && record.index == 0 {
+            let (schema, _) = crate::library_contract_record::schema()?;
+            typed_contract |= record.value.starts_with(schema);
+        }
         ordered.push((record.key(), record.family, record.value));
     }
     ordered.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     let signatures = shared_signatures(&ordered)?;
-    let profile = match (typed_install, signatures.is_empty()) {
-        (true, true) => DirectoryProfile::TypedInstall,
-        (true, false) => DirectoryProfile::SharedInstallImplementations,
-        (false, true) => DirectoryProfile::TypedVocabulary,
-        (false, false) => DirectoryProfile::SharedVocabularyImplementations,
+    let profile = match (typed_contract, typed_install, signatures.is_empty()) {
+        (true, install, empty) => DirectoryProfile::Contract {
+            install,
+            implementations: !empty,
+        },
+        (false, true, true) => DirectoryProfile::TypedInstall,
+        (false, true, false) => DirectoryProfile::SharedInstallImplementations,
+        (false, false, true) => DirectoryProfile::TypedVocabulary,
+        (false, false, false) => DirectoryProfile::SharedVocabularyImplementations,
     };
     let mut kinds = Vec::new();
     let mut ranges: Vec<FactRange> = Vec::with_capacity(ordered.len());
@@ -260,6 +307,7 @@ pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String>
             kinds.push(*family);
             schema = shared_schema(*family, profile)?;
         }
+        let schema = schema.at(index)?;
         let slot = u32::try_from(kinds.len() - 1).map_err(|error| error.to_string())?;
         let payload = schema
             .payload(bytes)
@@ -331,12 +379,20 @@ fn encode_directory(
     profile: DirectoryProfile,
 ) -> Result<Vec<u8>, String> {
     let mut index = match profile {
+        DirectoryProfile::Contract { .. } => CONTRACT_DIRECTORY_VERSION,
         DirectoryProfile::SharedInstallImplementations => INSTALL_IMPLEMENTATION_DIRECTORY_VERSION,
         DirectoryProfile::TypedInstall => INSTALL_DIRECTORY_VERSION,
         DirectoryProfile::SharedVocabularyImplementations => VOCABULARY_IMPLEMENTATION_DIRECTORY_VERSION,
         _ => VOCABULARY_DIRECTORY_VERSION,
     }
     .to_vec();
+    if let DirectoryProfile::Contract {
+        install,
+        implementations,
+    } = profile
+    {
+        index.push(u8::from(install) | (u8::from(implementations) << 1));
+    }
     append_symbols(
         &mut index,
         kinds.iter().map(|family| family.as_str().to_owned()).collect(),
@@ -397,6 +453,7 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
                         declaration: false,
                         surface_roster: true,
                         shared_implementations: false,
+                        contract: other == RecordFamily::ContractMetadata && profile.typed_contract(),
                     });
                 }
                 let (digest, selector) = library_fact_value_schema()?;
@@ -407,6 +464,7 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
                     declaration: false,
                     surface_roster: true,
                     shared_implementations: false,
+                    contract: false,
                 });
             };
             (
@@ -423,12 +481,19 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
         declaration,
         surface_roster: false,
         shared_implementations: family == RecordFamily::TraitImplementation && profile.shared_implementations(),
+        contract: false,
     })
 }
 
 /// Supply the current surface-schema binding used for row admission and content receipts.
 pub fn surface_schema(family: RecordFamily) -> Result<Option<(&'static [u8], &'static [u8])>, String> {
-    surface_schema_for(family, DirectoryProfile::TypedInstall)
+    surface_schema_for(
+        family,
+        DirectoryProfile::Contract {
+            install: true,
+            implementations: false,
+        },
+    )
 }
 
 /// Fence the added runtime family descriptions behind the successor directory profiles.
@@ -448,6 +513,9 @@ fn surface_schema_for(
     if profile.typed_install() && family == RecordFamily::InstallRecord {
         return crate::library_install_record::schema().map(Some);
     }
+    if profile.typed_contract() && family == RecordFamily::ContractMetadata {
+        return crate::library_contract_record::schema().map(Some);
+    }
     if profile.typed_scope() {
         match family {
             RecordFamily::TypeScope => return crate::library_type_scope::schema().map(Some),
@@ -461,15 +529,29 @@ fn surface_schema_for(
     Ok(None)
 }
 
-/// Return the exact family roster digest written once to a current archive directory.
+/// Return the exact family roster digest written once to a contract archive without an install record.
 pub fn surface_schema_roster() -> Result<&'static [u8], String> {
-    VOCABULARY_SCHEMA_ROSTER
+    CONTRACT_SCHEMA_ROSTER
         .as_ref()
         .map(|digest| digest.as_slice())
         .map_err(Clone::clone)
 }
 
 impl SharedSchema {
+    /// Preserve the independent schemas of native supplement records that predate the authored contract model.
+    fn at(self, ordinal: u64) -> Result<Self, String> {
+        if !self.contract || ordinal == 0 {
+            return Ok(self);
+        }
+        let (digest, selector) = library_fact_value_schema()?;
+        Ok(Self {
+            digest,
+            selector,
+            external_hash: false,
+            ..self
+        })
+    }
+
     /// Bind the fixed surface roster once, with the original single generic digest in predecessor archives.
     fn directory_hash(
         self,
@@ -483,7 +565,11 @@ impl SharedSchema {
             return Ok(None);
         }
         if profile.typed_surface() {
-            let roster = if profile.typed_install() {
+            let roster = if profile.typed_contract() && profile.typed_install() {
+                &CONTRACT_INSTALL_SCHEMA_ROSTER
+            } else if profile.typed_contract() {
+                &CONTRACT_SCHEMA_ROSTER
+            } else if profile.typed_install() {
                 &INSTALL_SCHEMA_ROSTER
             } else if profile.typed_vocabulary() {
                 &VOCABULARY_SCHEMA_ROSTER
@@ -810,7 +896,19 @@ impl PublishedEntry {
 
 /// Restore the logical key order and contiguous ranges without touching any record payloads.
 fn decode_directory(bytes: &[u8], end: u64) -> Result<Directory, String> {
-    let (profile, data) = if let Some(data) = bytes.strip_prefix(INSTALL_IMPLEMENTATION_DIRECTORY_VERSION) {
+    let (profile, data) = if let Some(data) = bytes.strip_prefix(CONTRACT_DIRECTORY_VERSION) {
+        let (&flags, rest) = data.split_first().ok_or("missing contract directory flags")?;
+        if flags > 3 {
+            return Err("unsupported contract directory flags".into());
+        }
+        (
+            DirectoryProfile::Contract {
+                install: flags & 1 != 0,
+                implementations: flags & 2 != 0,
+            },
+            rest,
+        )
+    } else if let Some(data) = bytes.strip_prefix(INSTALL_IMPLEMENTATION_DIRECTORY_VERSION) {
         (DirectoryProfile::SharedInstallImplementations, data)
     } else if let Some(data) = bytes.strip_prefix(INSTALL_DIRECTORY_VERSION) {
         (DirectoryProfile::TypedInstall, data)
@@ -888,7 +986,7 @@ fn decode_directory(bytes: &[u8], end: u64) -> Result<Directory, String> {
         checked.push(PublishedEntry {
             key,
             digest,
-            schema: schemas[slot],
+            schema: schemas[slot].at(index)?,
             start,
             length,
         });

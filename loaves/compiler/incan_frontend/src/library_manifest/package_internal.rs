@@ -239,8 +239,9 @@ mod tests {
         crate::library_exports::collect_checked_public_exports(&program, &checker)
     }
 
+    /// Round-trip the source-only defaults through the typed shared-library contract.
     #[test]
-    fn a_project_library_lists_each_default_its_public_family_leaves_required_and_no_other() {
+    fn a_project_library_lists_each_default_its_public_family_leaves_required_and_no_other() -> Result<(), String> {
         let exports = checked_exports(
             "pub static ITEMS: list[int] = [1, 2]\n\n\npub def has(flag: bool = ITEMS.contains(2)) -> bool:\n    return flag\n\n\npub def size(n: int = len(ITEMS)) -> int:\n    return n\n\n\npub def take(n: int = 3, m: int = 4) -> int:\n    return n + m\n",
         );
@@ -257,6 +258,11 @@ mod tests {
             .find(|export| export.name == "has")
             .and_then(|export| export.identity.canonical.clone());
         assert!(has.is_some_and(|identity| section.omittable_parameters(&identity).count() == 1));
+        let metadata = crate::library_manifest::LibraryContractMetadata::default();
+        let contract = crate::typechecker::contract_projection::encode(&metadata, Some(&section))?;
+        let decoded = crate::typechecker::contract_projection::decode(&contract)?.ok_or("missing typed contract")?;
+        assert_eq!(decoded.package_internal, Some(section));
+        Ok(())
     }
 
     #[test]

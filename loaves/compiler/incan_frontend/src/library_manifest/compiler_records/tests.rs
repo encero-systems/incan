@@ -730,24 +730,67 @@ fn check_shared_archive_identities() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A typed family and a generic family share one roster proof while retaining their exact logical row bytes.
+/// A typed contract and the native adjuncts in its family share one roster and retain their exact logical rows.
 fn check_shared_surface_archive_schema() -> Result<(), Box<dyn std::error::Error>> {
     use internal_models_native::library_fact_archive::{surface_schema, surface_schema_roster};
 
-    let set = manifest(PRICES, "0.1.0")?.compiler_records(FIRST_FILE)?;
-    let generic = set
+    let mut manifest = manifest(PRICES, "0.1.0")?;
+    let registry = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "modules": [{
+            "module_path": ["prices"],
+            "registries": [],
+            "entries": [{
+                "registry_identity": "prices::catalog",
+                "registry_public": true,
+                "key": {"kind": "string", "value": "price"},
+                "descriptor": {"kind": "model", "value": {
+                    "name": "Price", "fields": [{
+                        "name": "cents", "value": {"kind": "option", "value": {"kind": "int", "value": 1999}}
+                    }]
+                }},
+                "subject_kind": "function",
+                "subject_identity": "prices::price",
+                "registration_anchor": {"id": "entry", "start": 210, "end": 244},
+                "subject_anchor": {"id": "function", "start": 0, "end": 50},
+                "provenance": "checked_declaration"
+            }]
+        }]
+    }))?;
+    manifest.contract_metadata.registry = Some(registry);
+    let set = manifest.compiler_records(FIRST_FILE)?;
+    let typed = set
         .records
         .iter()
         .find(|record| record.family == RecordFamily::ContractMetadata)
-        .ok_or("missing generic contract metadata record")?
-        .clone();
+        .ok_or("missing typed contract metadata record")?;
+    let (stripped, _) = manifest.contract_metadata.split_documentation();
+    let expected = crate::typechecker::contract_projection::PublishedContract {
+        metadata: stripped,
+        package_internal: None,
+    };
+    let prior = crate::library_manifest::fact_value::encode(&expected)?;
+    assert_eq!(
+        super::canonical_value(RecordFamily::ContractMetadata, &prior)?,
+        super::canonical_value(RecordFamily::ContractMetadata, &typed.value)?,
+    );
+    assert_eq!(
+        crate::typechecker::contract_projection::registry(&typed.value)?,
+        Some(expected.metadata.registry),
+    );
+    assert!(typed.value.len() < prior.len());
+    println!("Loaf contract logical bytes {} -> {}", prior.len(), typed.value.len());
     let mut values = set
         .records
         .into_iter()
-        .filter(|record| matches!(record.family, RecordFamily::DeclarationSource | RecordFamily::TypeScope))
+        .filter(|record| {
+            matches!(
+                record.family,
+                RecordFamily::DeclarationSource | RecordFamily::TypeScope | RecordFamily::ContractMetadata
+            )
+        })
         .collect::<Vec<_>>();
-    assert_eq!(values.len(), 3);
-    values.push(generic);
+    assert_eq!(values.len(), 4);
     for record in &values {
         let schema = match surface_schema(record.family)? {
             Some((schema, _)) => schema,
@@ -755,6 +798,12 @@ fn check_shared_surface_archive_schema() -> Result<(), Box<dyn std::error::Error
         };
         assert!(record.value.windows(schema.len()).any(|window| window == schema));
     }
+    values.push(super::CompilerRecord {
+        family: RecordFamily::ContractMetadata,
+        index: super::REACHABLE_DECLARATION_ORDINAL,
+        name: "native-overlay".into(),
+        value: crate::library_manifest::fact_value::encode(&["native", "binding"])?,
+    });
     let (mut archive, _) = crate::library_manifest::fact_set::encode(values.clone())?;
     let roster = surface_schema_roster()?;
     let slots = archive
