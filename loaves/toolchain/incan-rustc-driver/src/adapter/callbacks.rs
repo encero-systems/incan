@@ -275,13 +275,16 @@ impl rustc_driver::Callbacks for Callbacks {
             config.opts.unstable_opts.query_dep_graph = true;
         }
         crate::cross_target::configure(config);
-        completed_codegen::install(config, self.completed_objects.take(), self.development);
+        completed_codegen::install(config, self.completed_objects.take(), self.development, true);
         config.input = Input::Str {
             name: FileName::Custom(SYNTHETIC_SOURCE_NAME.to_owned()),
             input: String::new(),
         };
         config.override_queries = Some(|session, providers| {
             crate::native_timing::provide_codegen(providers);
+            if super::native_caller_locations::supported(session) {
+                providers.hooks.const_caller_location = super::native_caller_locations::caller_location;
+            }
             providers.queries.mir_built = mir_built;
             providers.queries.type_of = native_alias_type;
             providers.queries.fn_sig = native_function_signature;
@@ -304,6 +307,9 @@ impl rustc_driver::Callbacks for Callbacks {
         krate: &mut ast::Crate,
     ) -> rustc_driver::Compilation {
         self.timing.mark("rustc_session");
+        if super::native_caller_locations::supported(&compiler.sess) {
+            super::native_caller_locations::declare(&compiler.sess, krate);
+        }
         let sources = Sources::new(compiler.sess.source_map());
         let plan = active_plan().unwrap_or_else(|error| compiler.sess.dcx().fatal(error.to_string()));
 

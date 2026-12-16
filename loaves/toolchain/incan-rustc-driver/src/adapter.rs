@@ -35,7 +35,9 @@ mod late_closure;
 mod late_hir;
 mod library_inlining;
 mod library_verification;
+mod location_object;
 mod mixed;
+mod native_caller_locations;
 #[cfg(test)]
 mod native_frames;
 mod native_object_products;
@@ -252,6 +254,7 @@ fn write_validation_report(
 /// Discovery-only macro handoffs end before code generation; their teardown belongs to the discovery phase.
 fn run_plan_compiler(args: &[String], callbacks: &mut Callbacks) -> Result<(), DriverError> {
     let capture = crate::native_timing::Capture::begin();
+    let _locations = native_caller_locations::Scope::begin();
     crate::native_crates::release_extern_crates();
     let result = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(args, callbacks));
     crate::native_crates::release_extern_crates();
