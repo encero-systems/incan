@@ -100,6 +100,28 @@ const OVEN_OPERATIONS: &str = concat!(
     "    text: FrozenStr\n",
     "\n\npub def format_baked_field(value: BakedField) -> str:\n",
     "    return f\"{value.text}\"\n",
+    "\n\npub def typed_list_membership(values: list[int], needle: int) -> bool:\n",
+    "    return values.contains(needle)\n",
+    "\n\npub def typed_borrowed_iterator(values: list[int]) -> list[int]:\n",
+    "    cursor = values.iter()\n",
+    "    return list(cursor)\n",
+    "\n\npub def typed_text_enumeration(value: str) -> int:\n",
+    "    return len(enumerate(value))\n",
+    "\n\npub def typed_bytes_enumeration(value: bytes) -> int:\n",
+    "    return len(enumerate(value))\n",
+    "\n\npub def typed_text_checkpoints(text: str, times: int) -> str:\n",
+    "    mut result = \"\"\n",
+    "    for index in range(times):\n",
+    "        result = text[index]\n",
+    "    return result\n",
+    "\n\npub def typed_boolean_sum(values: list[bool]) -> int:\n",
+    "    return sum(values)\n",
+    "\n\npub def typed_integer_sum(values: list[int]) -> int:\n",
+    "    return sum(values)\n",
+    "\n\npub def typed_float_sort(values: list[float]) -> list[float]:\n",
+    "    return sorted(values)\n",
+    "\n\npub def typed_slice_join(values: list[str]) -> str:\n",
+    "    return \"/\".join(values)\n",
 );
 
 /// Compare the exact roster and requested effects of the stored protocol's normal library operations.
@@ -140,6 +162,22 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
     verify_body_externals(&native, "join_retained_field", &["incan_native_runtime::join_text"])?;
     verify_body_externals(&native, "debug_retained_slice", &[])?;
     verify_frozen_operations(&native)?;
+    for (body, operation) in [
+        (
+            "typed_list_membership",
+            "incan_std_primitives::collections::list_contains",
+        ),
+        ("typed_borrowed_iterator", "incan_std_primitives::iter::borrowed_list"),
+        ("typed_text_enumeration", "incan_native_runtime::enumerate_text"),
+        ("typed_bytes_enumeration", "incan_native_runtime::enumerate_bytes"),
+        ("typed_text_checkpoints", "incan_native_runtime::empty_list"),
+        ("typed_boolean_sum", "incan_native_runtime::sum_bool"),
+        ("typed_integer_sum", "incan_native_runtime::sum_int"),
+        ("typed_float_sort", "incan_native_runtime::sorted_float"),
+        ("typed_slice_join", "incan_std_primitives::strings::str_join"),
+    ] {
+        verify_body_externals(&native, body, &[operation])?;
+    }
     verify_body_externals(
         &native,
         "add_indexed_set",

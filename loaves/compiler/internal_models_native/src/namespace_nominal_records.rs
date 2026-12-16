@@ -411,6 +411,13 @@ pub enum CollectionCallKind {
     FrozenSnapshot,
     /// Prepare a lazy generator's baked first source and its checked expansion.
     FrozenGenerator(FrozenGeneratorFacts),
+    /// Create a lazy iterator from the checked list place and its move permission.
+    ListGenerator {
+        /// Canonical path from the source slot to its list.
+        fields: Vec<FrameFieldRead>,
+        /// Whether the checked occurrence may transfer an owned vector into the iterator.
+        may_move: bool,
+    },
 }
 
 /// One checked single-clause generator over an immutable literal collection.

@@ -429,6 +429,7 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
             }
             if let Some(builtin) = crate::frame_sequence_builtins::checked_sequence_builtin(statement)
                 .or_else(|| crate::frame_sequence_builtins::checked_enumeration(statement))
+                .or_else(|| crate::frame_sequence_builtins::checked_list_generator(statement))
             {
                 visit(DeclaredFrameInput::Collection(builtin), start);
             }

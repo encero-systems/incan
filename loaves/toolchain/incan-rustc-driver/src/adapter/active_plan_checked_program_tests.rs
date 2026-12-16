@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use incan_driver::unit::{UnitDescription, UnitKind};
+use incan_mir_plan_native::{CalleeKind, TerminatorKind};
 
 use super::{issue_fixture, prepare_frames};
 use crate::adapter::CompilationSession;
@@ -48,6 +49,31 @@ const FROZEN_READS: &str = concat!(
     "    assert len(set(VALUES)) == 2\n",
     "    assert 2 in INTS\n",
     "    assert 3 in LIST\n",
+    "    return 0\n",
+);
+const TYPED_SEQUENCES: &str = concat!(
+    "const SINGLETONS: FrozenList[tuple[int]] = [(3,)]\n\n",
+    "def observed(values: list[int]) -> list[int]:\n",
+    "    cursor = values.iter()\n",
+    "    return list(cursor)\n\n",
+    "def selected(text: str, times: int) -> str:\n",
+    "    mut result = \"\"\n",
+    "    for index in range(times):\n",
+    "        result = text[index]\n",
+    "    return result\n\n",
+    "def joined(values: list[str]) -> str:\n    return \"/\".join(values)\n\n",
+    "def main() -> int:\n",
+    "    values = observed([1, 2, 3])\n",
+    "    assert values.contains(2)\n",
+    "    assert len(SINGLETONS) == 1\n",
+    "    assert len(enumerate(\"é🙂\")) == 2\n",
+    "    assert len(enumerate(b\"AZ\")) == 2\n",
+    "    assert selected(\"hé🙂\", 3) == \"🙂\"\n",
+    "    assert joined([\"a\", \"b\"]) == \"a/b\"\n",
+    "    assert sum([true, false, true]) == 2\n",
+    "    assert sum([5, 6]) == 11\n",
+    "    sorted_values = sorted([3.5, 0.1, 2.0])\n",
+    "    assert sorted_values[0] == 0.1\n",
     "    return 0\n",
 );
 
@@ -190,7 +216,27 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
         previous = current;
     }
     verify_checked_program(FROZEN_READS, "frozen-reads")?;
-    verify_checked_program(super::role_tests::STATIC_OPERATIONS, "static-operations")
+    verify_checked_program(super::role_tests::STATIC_OPERATIONS, "static-operations")?;
+    verify_typed_sequences()
+}
+
+/// Demand the computed frozen list initializer and execute the same checked sequence cases.
+fn verify_typed_sequences() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    issue_fixture(directory.path(), TYPED_SEQUENCES)?;
+    let (tables, headers, checked) = prepare_frames(directory.path(), "program", &[])?;
+    let position = headers
+        .iter()
+        .position(|header| header.name.starts_with("__incan_static_init_"))
+        .ok_or("checked frozen tuple list has no initializer")?;
+    let body = checked.claim_from(position, &tables)?;
+    let freeze = "incan_native_runtime::freeze_list";
+    assert!(body.blocks.iter().any(|block| {
+        matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
+            if matches!(&callee.kind, CalleeKind::Instantiated(path, ..) if path == freeze))
+    }));
+    println!("checked-native-body\tfrozen_tuple_list_initializer\t{freeze}");
+    verify_checked_program(TYPED_SEQUENCES, "typed-sequences")
 }
 
 /// Run a focused probe through two independent checked native program sessions.

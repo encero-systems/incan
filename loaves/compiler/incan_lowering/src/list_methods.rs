@@ -29,7 +29,7 @@ use crate::frozen_equality::{borrow_frozen_argument, frozen_reference_type};
 use crate::frozen_key_probes::frozen_sequence_contains;
 use crate::generator_adapters::is_generator_adapter;
 use crate::generator_consumers::is_generator_consumer;
-use crate::generators::{generator_collect, generator_runtime_call, generator_shape};
+use crate::generators::{generator_collect, generator_shape};
 use crate::hashed_collections::collection_length;
 use crate::helper_sites::HelperSite;
 use crate::layout_types::shared_receiver_type;
@@ -39,12 +39,13 @@ use crate::list_values::{
 };
 use crate::lists::{list_element, list_shape, require_list_shape};
 use crate::model_lists::prefix_place;
-use crate::operand_borrows::{borrow_slice_operand, list_slice_view, lower_text_helper};
+use crate::operand_borrows::{borrow_slice_operand, list_slice_declaration, list_slice_view, lower_text_helper};
 use crate::options::none_operand;
 use crate::plan_indices::table_position;
 use crate::sequence_builtins::argument_type;
 use crate::slice_inputs::{
-    lower_slice_method, slice_argument, slice_length, slice_view, snapshot_slice_place, viewed_list_shape,
+    lower_slice_method, slice_argument, slice_element, slice_length, slice_view, snapshot_slice_place,
+    viewed_list_shape,
 };
 use crate::static_projections;
 use crate::static_storage::{persist_static_value, read_static};
@@ -189,7 +190,6 @@ pub fn lower_list_iter(
     }
     let (leaf, depth) = viewed_list_shape(&argument_type(builder, arguments, 0, span)?)
         .ok_or("unsupported Body IR iter on non-list")?;
-    let element = list_element(&leaf, depth);
     let result = PlanType::Generator(leaf.clone(), depth - 1);
     let output = call_destination(builder, destination, result.clone(), span)?;
     if builder.locals[table_position(output.local)].ty != result {
@@ -203,17 +203,14 @@ pub fn lower_list_iter(
             // A lent slice is already the view the borrowed cursor reads.
             if let Some((view, _)) = slice_view(builder, &root, span) {
                 borrowed_list_generator_call(builder, view, &leaf, depth, &output, span)?;
-            } else if read.fact == OwnershipFact::Move && place_type(&builder.locals, &root) == list {
-                generator_runtime_call(
+            } else if transfers_list_to_generator(&place_type(&builder.locals, &root), read.fact == OwnershipFact::Move)
+            {
+                emit_instantiated_external(
                     builder,
-                    "list_generator",
-                    element,
-                    vec![list],
-                    result,
+                    crate::generator_expressions::list_source_declaration(list, span)?,
                     vec![read_place(root, true, span)],
                     output.clone(),
-                    span,
-                );
+                )?;
             } else {
                 let reference = list_borrow(builder, root, false, span)?;
                 borrowed_list_generator_call(builder, reference, &leaf, depth, &output, span)?;
@@ -221,20 +218,47 @@ pub fn lower_list_iter(
         }
         Some(_) => {
             let owned = argument_value(builder, arguments, 0, span)?;
-            generator_runtime_call(
+            emit_instantiated_external(
                 builder,
-                "list_generator",
-                element,
-                vec![list],
-                result,
+                crate::generator_expressions::list_source_declaration(list, span)?,
                 vec![owned],
                 output.clone(),
-                span,
-            );
+            )?;
         }
         None => return Err("unsupported Body IR list iter spread".into()),
     }
     builder.owned.push(output.local);
+    Ok(())
+}
+
+/// Whether iterator construction can transfer the vector with no borrow or snapshot.
+fn transfers_list_to_generator(source: &PlanType, may_move: bool) -> bool {
+    may_move && matches!(source, PlanType::List(..))
+}
+
+/// Declare the checked iterator's selected list transfer or exact slice loan.
+pub(crate) fn declare_list_generator(
+    source: PlanType,
+    may_move: bool,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    if transfers_list_to_generator(&source, may_move) {
+        externals.push(crate::generator_expressions::list_source_declaration(source, span)?);
+        return Ok(());
+    }
+    let (leaf, depth) = viewed_list_shape(&source).ok_or("checked iterator source has no list shape")?;
+    let declaration = borrowed_list_generator_declaration(&leaf, depth, span);
+    if slice_element(&source).is_none() {
+        let element = list_element(&leaf, depth);
+        externals.push(list_slice_declaration(
+            PlanType::ListRef(leaf, depth),
+            std::slice::from_ref(&element),
+            false,
+            span,
+        )?);
+    }
+    externals.push(declaration);
     Ok(())
 }
 
@@ -248,25 +272,25 @@ pub fn borrowed_list_generator_call(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let element = list_element(leaf, depth);
-    let slice_type = PlanType::SliceRef(vec![element.clone()]);
     let slice_reference = list_slice_view(builder, reference, std::slice::from_ref(&element), false, span)?;
-    let result = PlanType::Generator(leaf.clone(), depth - 1);
-    let path = "incan_std_primitives::iter::borrowed_list";
-    builder.externals.push(ExternalFunction {
-        path: path.into(),
-        type_arguments: vec![element.clone()],
-        parameters: vec![slice_type],
-        return_type: result,
-        span: span.clone(),
-    });
-    terminate_call(
+    emit_instantiated_external(
         builder,
-        CalleeKind::Instantiated(path.into(), vec![element]),
+        borrowed_list_generator_declaration(leaf, depth, span),
         vec![slice_reference],
         output.clone(),
-        span,
-    );
-    Ok(())
+    )
+}
+
+/// Use the slice borrower ABI shared by list iteration and lazy expression sources.
+fn borrowed_list_generator_declaration(leaf: &ListLeaf, depth: i64, span: &SourceSpan) -> ExternalFunction {
+    let element = list_element(leaf, depth);
+    ExternalFunction {
+        path: "incan_std_primitives::iter::borrowed_list".into(),
+        type_arguments: vec![element.clone()],
+        parameters: vec![PlanType::SliceRef(vec![element])],
+        return_type: PlanType::Generator(leaf.clone(), depth - 1),
+        span: span.clone(),
+    }
 }
 
 /// Lower a checker-selected iterator or generator adapter, consumer, or collection terminal.

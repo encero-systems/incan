@@ -11,6 +11,7 @@ use crate::plan_wire_rows::PreparedWireReader;
 mod schema;
 use schema::descriptions;
 
+const LIST_GENERATOR_FRAME_VERSION: &[u8] = b"NSNT\x4b";
 const FROZEN_OBSERVATION_FRAME_VERSION: &[u8] = b"NSNT\x4a";
 const STATIC_SNAPSHOT_CONVERSION_FRAME_VERSION: &[u8] = b"NSNT\x49";
 const STATIC_MATCH_FRAME_VERSION: &[u8] = b"NSNT\x48";
@@ -233,6 +234,8 @@ pub enum NominalFrameVersion {
     StaticSnapshotsAndConversions,
     /// Retains the baked source of a set spread and the indexed projection of a display operand.
     FrozenObservations,
+    /// Retains the checked list iterator's receiver and transfer permission.
+    ListGeneratorCalls,
 }
 
 impl NominalFrameVersion {
@@ -477,6 +480,11 @@ impl NominalFrameVersion {
     /// Whether checked demands can carry baked spreads and indexed formatting paths.
     pub fn has_frozen_observations(self) -> bool {
         self >= Self::FrozenObservations
+    }
+
+    /// Whether a list generator can declare its selected loan or transfer.
+    pub fn has_list_generator_calls(self) -> bool {
+        self >= Self::ListGeneratorCalls
     }
 
     /// Whether a standard string conversion call can retain its checked receiver type.
@@ -773,6 +781,9 @@ impl NominalFrameVersion {
             Self::FrozenObservations => {
                 prepared_schema!(FrozenObservations, "namespace nominal frames with frozen observations")
             }
+            Self::ListGeneratorCalls => {
+                prepared_schema!(ListGeneratorCalls, "namespace nominal frames with list generator calls")
+            }
             Self::TypedHashEntries => {
                 prepared_schema!(TypedHashEntries, "namespace nominal frames with typed hash entries")
             }
@@ -969,6 +980,7 @@ impl NominalFrameVersion {
             Self::StaticMatches => STATIC_MATCH_FRAME_VERSION,
             Self::StaticSnapshotsAndConversions => STATIC_SNAPSHOT_CONVERSION_FRAME_VERSION,
             Self::FrozenObservations => FROZEN_OBSERVATION_FRAME_VERSION,
+            Self::ListGeneratorCalls => LIST_GENERATOR_FRAME_VERSION,
         }
     }
 }
@@ -989,7 +1001,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(FROZEN_OBSERVATION_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(LIST_GENERATOR_FRAME_VERSION) {
+        (NominalFrameVersion::ListGeneratorCalls, row)
+    } else if let Some(row) = encoded.strip_prefix(FROZEN_OBSERVATION_FRAME_VERSION) {
         (NominalFrameVersion::FrozenObservations, row)
     } else if let Some(row) = encoded.strip_prefix(STATIC_SNAPSHOT_CONVERSION_FRAME_VERSION) {
         (NominalFrameVersion::StaticSnapshotsAndConversions, row)

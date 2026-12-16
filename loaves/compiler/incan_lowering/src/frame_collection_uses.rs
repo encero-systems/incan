@@ -528,6 +528,10 @@ pub(crate) fn declare_collection_call(
     callable_storage: &mut crate::callable_item_declarations::StoredItemUses,
 ) -> Result<(), String> {
     match &call.kind {
+        CollectionCallKind::ListGenerator { fields, may_move } => {
+            let storage = selected_field_type(frame, call.local, fields, intrinsics)?;
+            return crate::list_methods::declare_list_generator(storage, *may_move, span, externals);
+        }
         CollectionCallKind::TupleOperand(input) => {
             return crate::frame_source_operands::declare_tuple_operand(
                 frame, call.local, input, intrinsics, span, externals, effects,
