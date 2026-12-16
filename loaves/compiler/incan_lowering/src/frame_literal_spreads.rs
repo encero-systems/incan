@@ -1,5 +1,6 @@
 //! Close an aggregate's checked spread sources before preparing any of its owned entries.
 
+use incan_lang::lang::types::collections::{self as collection_types, CollectionTypeId};
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan, tuple_element_type};
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentElement, Body, Constant, DictEntry, Operand, OwnershipFact, PlaceElem, Rvalue, Statement,
@@ -28,20 +29,24 @@ pub(crate) fn checked_typed_literal(body: &Body, statement: &Statement) -> Optio
     let StatementKind::Assign { place, rvalue } = &statement.kind else {
         return None;
     };
+    let frozen_list = crate::nominal_frames::whole_slot(place)
+        .and_then(|slot| body.locals.get(slot))
+        .is_some_and(|local| local.ty.collection_arguments(CollectionTypeId::FrozenList).is_some());
     let entries = match rvalue {
         Rvalue::Aggregate(kind @ (AggregateKind::List | AggregateKind::Set), items)
-            if items.iter().any(|item| {
-                matches!(item, ArgumentElement::Spread(_))
-                    || item.as_one().is_some_and(|operand| {
-                        if *kind == AggregateKind::List {
-                            callable_entry(body, operand)
-                                || crate::frame_indexed_fields::checked_indexed_field(operand).is_some()
-                                || frozen_text_entry(body, operand)
-                        } else {
-                            owns_prepared_entry(body, operand)
-                        }
-                    })
-            }) =>
+            if frozen_list
+                || items.iter().any(|item| {
+                    matches!(item, ArgumentElement::Spread(_))
+                        || item.as_one().is_some_and(|operand| {
+                            if *kind == AggregateKind::List {
+                                callable_entry(body, operand)
+                                    || crate::frame_indexed_fields::checked_indexed_field(operand).is_some()
+                                    || frozen_text_entry(body, operand)
+                            } else {
+                                owns_prepared_entry(body, operand)
+                            }
+                        })
+                }) =>
         {
             items
                 .iter()
@@ -154,7 +159,9 @@ pub(crate) fn declare_literal(
     effects: &mut Vec<Callee>,
     callable_storage: &mut StoredItemUses,
 ) -> Result<(), String> {
-    let freeze = if matches!(&output, PlanType::FrozenCollection(name, _) if name == "FrozenList") {
+    let freeze = if matches!(&output, PlanType::FrozenCollection(name, _)
+        if collection_types::from_str(name) == Some(CollectionTypeId::FrozenList))
+    {
         Some(crate::list_values::freeze_list_declaration(&output, span)?)
     } else {
         None

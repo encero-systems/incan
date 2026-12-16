@@ -4,8 +4,8 @@ use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{Callee as NativeCallee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{
-    ArgumentElement, Body, BuiltinFnId, CallableTarget, Callee, Constant, Operand, Place, PlaceElem, Statement,
-    StatementKind,
+    ArgumentElement, Body, BuiltinFnId, CallableTarget, Callee, Constant, Operand, OwnershipFact, Place, PlaceElem,
+    Statement, StatementKind,
 };
 use internal_models_native::namespace_nominal_records::{
     CheckedOperandAccess, CheckedSequenceBuiltin, CheckedSequenceRead, CheckedTextInput, CollectionCallFacts,
@@ -236,6 +236,38 @@ pub(crate) fn checked_enumeration(statement: &Statement) -> Option<CollectionCal
     Some(CollectionCallFacts {
         local: whole_slot(destination)?,
         kind: CollectionCallKind::Enumerate { source },
+        start: statement.span.start,
+        text_literal: None,
+    })
+}
+
+/// Retain the list iterator's checked place and whether it is permitted to move.
+pub(crate) fn checked_list_generator(statement: &Statement) -> Option<CollectionCallFacts> {
+    let StatementKind::Call {
+        callee: Callee::Method(target),
+        args,
+        ..
+    } = &statement.kind
+    else {
+        return None;
+    };
+    if !target.is_builtin_list_iter() {
+        return None;
+    }
+    let [argument] = args.as_slice() else { return None };
+    let Operand::Place(read) = argument.as_one()? else {
+        return None;
+    };
+    let path = match read.place.projection.as_slice() {
+        [PlaceElem::Deref, path @ ..] => path,
+        path => path,
+    };
+    Some(CollectionCallFacts {
+        local: read.place.local_id()?.index(),
+        kind: CollectionCallKind::ListGenerator {
+            fields: crate::frame_collection_uses::checked_collection_fields_in(path)?,
+            may_move: read.fact == OwnershipFact::Move,
+        },
         start: statement.span.start,
         text_literal: None,
     })

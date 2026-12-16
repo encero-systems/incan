@@ -111,6 +111,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         },
         CollectionCallKind::FrozenSnapshot => 32,
         CollectionCallKind::FrozenGenerator(_) => 68,
+        CollectionCallKind::ListGenerator { may_move, .. } => 69 + usize::from(may_move),
         CollectionCallKind::Read {
             operation: CheckedSequenceRead::BorrowElement { mutable, .. },
             ..
@@ -137,6 +138,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             | CollectionCallKind::SpreadLiteral { fields, .. }
             | CollectionCallKind::StoreField { fields, .. }
             | CollectionCallKind::BorrowedCursor { fields, .. }
+            | CollectionCallKind::ListGenerator { fields, .. }
             | CollectionCallKind::Read { fields, .. }
             | CollectionCallKind::WriteIndex { fields, .. }
             | CollectionCallKind::SequenceBuiltin { fields, .. }
@@ -784,6 +786,10 @@ pub(super) fn restore_collection_call(
                 .take()
                 .ok_or("missing checked frozen generator facts")?,
         ),
+        69 | 70 if version.has_list_generator_calls() => CollectionCallKind::ListGenerator {
+            fields: std::mem::take(&mut selectors),
+            may_move: tag == 70,
+        },
         _ => return Err("unknown namespace list operation".into()),
     };
     if frozen_generator.is_some() {
@@ -861,6 +867,7 @@ pub(super) fn restore_collection_call(
             | CollectionCallKind::SequenceBuiltin { .. }
             | CollectionCallKind::FrozenSnapshot
             | CollectionCallKind::FrozenGenerator(_)
+            | CollectionCallKind::ListGenerator { .. }
     ) && text_literal.is_some()
     {
         return Err("collection operation names a legacy text literal slot".into());
