@@ -46,7 +46,9 @@ fn main() -> ExitCode {
     runtime.block_on(async {
         let stdin = tokio::io::stdin();
         let stdout = tokio::io::stdout();
-        let (service, socket) = LspService::new(move |client| IncanLanguageServer::new(client, Arc::clone(&profile)));
+        let (service, socket) = LspService::build(move |client| IncanLanguageServer::new(client, Arc::clone(&profile)))
+            .custom_method("incan/architectureFindings", IncanLanguageServer::architecture_findings)
+            .finish();
         Server::new(stdin, stdout, socket).serve(service).await;
         ExitCode::SUCCESS
     })

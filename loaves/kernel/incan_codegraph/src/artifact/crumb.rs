@@ -2,6 +2,8 @@
 
 #[path = "directory.rs"]
 mod directory;
+#[path = "match_row.rs"]
+mod match_row;
 #[path = "value.rs"]
 mod value;
 
@@ -17,6 +19,7 @@ use incan_crumb_codec::crumb::{
 use sha2::{Digest, Sha256};
 
 pub(super) use directory::{decode_index, decode_origins, encode_index, encode_origins, read_first_row};
+pub(super) use match_row::{decode_match, encode_match};
 
 pub use incan_crumb_codec::crumb::{
     Encoded, encode_integer_unsigned, encode_native_signed, encode_native_unsigned, frame,

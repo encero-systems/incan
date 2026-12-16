@@ -12,6 +12,7 @@ from codegen import rust_iteration
 from features import FeatureRequest
 from files import json_text, parse_json, read
 from graph_bindings import read_graph_bindings
+from graph_architecture import inspect_architecture_policy
 from graph_cache import (
     VIEW_CHANGED,
     pin_graph_views,
@@ -84,6 +85,7 @@ pub const VALUE_OPTIONS: FrozenList[str] = [
     "--task",
     "--budget",
     "--coverage-report",
+    "--architecture",
     "--language",
     "--provenance",
 ]
@@ -116,6 +118,7 @@ pub model GraphOptions:
     pub task: str = ""
     pub budget: int = 8000
     pub risk: bool = false
+    pub architecture: Option[str] = None
     pub coverage_report: Option[str] = None
     # 0.5.1's feature options: the root package's features the inspected unit is checked with.
     pub request: FeatureRequest = FeatureRequest()
@@ -167,7 +170,7 @@ pub model GraphOptions:
         The page identity of a request: every graph option and the resolved path. An Incan source's answer and a Rust
         project's are paged; a process-risk answer, which observes running processes, never is.
         """
-        if self.risk:
+        if self.risk or self.architecture is not None:
             return Ok("")
         source = entry_source(path)
         mut parts = [self.presentation_domain(), path.0, source.0, self.profile, self.cached_format(), self.query]
@@ -250,6 +253,8 @@ pub def options(arguments: list[str]) -> Result[GraphOptions, str]:
         return Err("a PATH is required")
     if result.coverage_report is not None and not result.risk:
         return Err("--coverage-report requires --risk")
+    if result.architecture is not None and (result.query != "" or result.stale != ""):
+        return Err("--architecture cannot be combined with --query or --stale")
     if result.strict and result.allow_errors:
         return Err("--allow-errors cannot be combined with --strict")
     if result.format not in ["json", "jsonl", "compact"]:
@@ -283,6 +288,7 @@ pub def help_text() -> str:
             "  --strict                    Refuse unchecked units. Plain exports check by default.",
             "  --allow-errors              Export unchecked units' parseable facts.",
             "  --risk                      Include optional Git and coverage evidence.",
+            "  --architecture POLICY       Include advisory findings; use - for the built-in policy.",
             "  --coverage-report PATH      Read one coverage report with --risk.",
             "  --substitute NAME=DIR       Select a local dependency source; repeatable.",
             "  --features A,B              Add public root-package features.",
@@ -311,6 +317,13 @@ def apply_flag(mut result: GraphOptions, flag: str, item: str) -> Result[None, s
         result.task = item
     elif flag == "--budget":
         result.budget = budget_of(item)?
+    elif flag == "--architecture":
+        if result.architecture is not None or item == "":
+            return Err("--architecture needs one policy path or -")
+        if item == "-":
+            result.architecture = Some("")
+        else:
+            result.architecture = Some(item)
     elif flag == "--coverage-report":
         if item.strip() == "" or item.startswith("--"):
             return Err("--coverage-report needs a path")
@@ -647,7 +660,7 @@ def response(
         status = json_text(snapshot_status(selected.stale, snapshot))?
         return Ok(Answered(text=status, snapshot=snapshot, unchecked=degraded))
     mut author_root: Option[str] = None
-    mut cacheable = true
+    mut cacheable = selected.architecture is None
     if selected.shared_relationship_hits():
         anchors = observe_anchor_root(Path(root), marker_only=true)
         if let Some(problem) = anchors.failure:
@@ -774,6 +787,9 @@ def render(
     if selected.task != "":
         started = Instant.now()
         mut index = context_index(paths, root, toolchain, process)?
+        if let Some(policy) = selected.architecture:
+            facts = export_records(paths, root, selected, toolchain, degraded, snapshot)?
+            index.add_architecture(inspect_architecture_policy(facts, policy)?, anchor_root(Path(root)).0)?
         trace(f"graph context index: {started.elapsed().as_millis()} ms")
         packed = pack(
             index,
@@ -801,7 +817,11 @@ def render(
             return render_hits(hits, selected.limit, true)
         hits = query(records, selected.query, selected.term, anchor_root(Path(root)).0)
         return render_hits(hits, selected.limit, false)
-    records = selected.filter.records(export_records(paths, root, selected, toolchain, degraded, snapshot)? + process)
+    mut exported = export_records(paths, root, selected, toolchain, degraded, snapshot)?
+    if let Some(policy) = selected.architecture:
+        findings = inspect_architecture_policy(exported, policy)?
+        exported.extend(findings)
+    records = selected.filter.records(exported + process)
     if selected.format == "json":
         return Ok(RenderedGraph(text=json_text(JsonValue.array(records))?))
     return Ok(RenderedGraph(text="\n".join([json_text(record)? for record in records])))

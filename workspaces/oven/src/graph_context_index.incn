@@ -79,6 +79,7 @@ pub model ContextLink:
     pub target: str
     pub kind: str
     pub position: RecordRange
+    pub inline: Option[JsonValue] = None
 
 
 pub class ContextIndex:
@@ -191,6 +192,33 @@ pub class ContextIndex:
             row = [unescape(field) for field in index_row(record, 0, 0, root)?.split("\t")]
             self.nodes[identifier] = context_node(row, "")
             self.extra[identifier] = record
+        return Ok(None)
+
+    pub def add_architecture(mut self, findings: list[JsonValue], root: str) -> Result[None, str]:
+        """Attach requested architecture findings to evidence nodes or their represented source owners."""
+        self.add_process(findings, root)?
+        for finding in findings:
+            if text(finding, "record") != "architecture_finding" or text(finding, "disposition") != "open":
+                continue
+            for fact in json_result(nested(finding, "evidence").expect_array())?:
+                for owner in [text(fact, "id"), text(fact, "owner_id"), text(fact, "module_id")]:
+                    if owner not in self.nodes:
+                        continue
+                    source = text(finding, "id")
+                    mut relation = "advises"
+                    if owner == text(fact, "id"):
+                        relation = "evidences"
+                    entry = JsonValue.object({
+                        "record": JsonValue.string(relation), "source_id": JsonValue.string(source),
+                        "target_id": JsonValue.string(owner), "span": nested(fact, "span"),
+                        "provenance": nested(finding, "provenance"), "degraded": nested(fact, "degraded"),
+                        "author": Author(kind=AuthorKind.Workspace).json(),
+                    })
+                    self.links.append(ContextLink(
+                        source=source, target=owner, kind=relation,
+                        position=RecordRange(path="", offset="", length=""), inline=Some(entry),
+                    ))
+                    break
         return Ok(None)
 
     pub def rank(self, task: str, preferences: Dict[str, int]) -> Result[tuple[Dict[str, int], Dict[str, str]], str]:
@@ -310,8 +338,11 @@ pub class ContextIndex:
         mut records: list[JsonValue] = []
         mut selected: list[RecordRange] = []
         for link in self.links:
-            if link.source in local and link.target in local:
-                selected.append(link.position)
+            if link.source not in local or link.target not in local:
+                continue
+            match link.inline:
+                Some(record) => records.append(record)
+                None => selected.append(link.position)
         for row in selected:
             records.append(self.payload(row)?)
         return Ok(records)
@@ -516,7 +547,7 @@ pub def keywords(task: str) -> list[str]:
 
 pub def eligible(record: JsonValue) -> bool:
     """Only meaningful graph nodes participate; source locations and relationships are separate records."""
-    kinds = ["declaration", "module", "import", "diagnostic", "namespace", "risk_signal"]
+    kinds = ["declaration", "module", "import", "diagnostic", "namespace", "risk_signal", "architecture_finding"]
     return text(record, "id") != "" and text(record, "record") in kinds
 
 
@@ -531,6 +562,8 @@ pub def endpoints(record: JsonValue) -> tuple[str, str, str]:
         return (text(record, "module_id"), text(record, "source_id"), "exports")
     if kind == "import":
         return (text(record, "module_id"), text(record, "id"), "imports")
+    if kind in ["evidences", "advises"]:
+        return (text(record, "source_id"), text(record, "target_id"), kind)
     return ("", "", "")
 
 

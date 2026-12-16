@@ -1,11 +1,15 @@
 //! Import, declaration body, statement and expression records.
 
+use incan_codegraph::{CodegraphLanguage, CodegraphMatchPattern, CodegraphMatchRecord};
+use incan_frontend::ast::{Literal, Pattern};
+use incan_semantics_core::{CompilerNodeId, IncanType, module_identity_for_path};
+
 use super::{
     AssertKind, CallArg, CodegraphBuilder, CodegraphProvenance, CodegraphRecord, ComprehensionClause, Condition,
     Declaration, Decorator, DecoratorArg, DecoratorArgValue, DictEntry, Expr, ExpressionRecordContext, FStringPart,
     ImportDecl, ListEntry, MatchArm, MatchBody, ParsedModule, RaceForBody, Span, Spanned, Statement,
     SurfaceExprPayload, SurfaceStmtPayload, Visibility, codegraph_callee_identity_span, containment_record,
-    export_record, expr_label, import_export_names, import_id, import_record,
+    export_record, expr_label, import_export_names, import_id, import_record, source_span,
 };
 
 impl<'analysis> CodegraphBuilder<'analysis> {
@@ -407,7 +411,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                 self.collect_expr(module, module_id, owner_id, base, degraded);
                 self.push_reference(module, module_id, owner_id, field, "field", expr.span, degraded);
             }
-            Expr::Match(scrutinee, arms) => self.collect_match_expression(context, scrutinee, arms),
+            Expr::Match(scrutinee, arms) => self.collect_match_expression(context, scrutinee, arms, expr.span),
             Expr::If(if_expr) => {
                 self.collect_expr(module, module_id, owner_id, &if_expr.condition, degraded);
                 self.collect_statements(module, module_id, owner_id, &if_expr.then_body, degraded);
@@ -605,13 +609,13 @@ impl<'analysis> CodegraphBuilder<'analysis> {
         }
     }
 
-    /// Walk the match scrutinee before each arm's guard and body in source order. Patterns remain outside this
-    /// expression walk, and block arms retain the ordinary statement collector rather than inventing references.
+    /// Project dispatch evidence in the shared graph walk, then visit the scrutinee, guards, and bodies normally.
     pub(super) fn collect_match_expression(
         &mut self,
         context: ExpressionRecordContext<'_>,
         scrutinee: &Spanned<Expr>,
         arms: &[Spanned<MatchArm>],
+        span: Span,
     ) {
         let ExpressionRecordContext {
             module,
@@ -619,6 +623,39 @@ impl<'analysis> CodegraphBuilder<'analysis> {
             owner_id,
             degraded,
         } = context;
+        let subject = CompilerNodeId::expression_at(&module_identity_for_path(&module.path_segments), scrutinee.span);
+        let domain = self
+            .semantic_snapshots_by_path
+            .get(&module.file_path)
+            .and_then(|checked| checked.facts.type_facts_for(&subject).next())
+            .and_then(|ty| match ty {
+                IncanType::Primitive(primitive) => Some(primitive.to_string()),
+                _ => None,
+            });
+        let provenance = if domain.is_some() {
+            CodegraphProvenance::Checked
+        } else {
+            CodegraphProvenance::Syntax
+        };
+        self.records.push(CodegraphRecord::MatchDispatch(CodegraphMatchRecord {
+            id: format!("dispatch:{module_id}:{span:?}"),
+            language: CodegraphLanguage::Incan,
+            module_id: module_id.to_owned(),
+            owner_id: owner_id.map(str::to_owned),
+            domain,
+            patterns: arms
+                .iter()
+                .map(|arm| CodegraphMatchPattern {
+                    span: source_span(module, arm.node.pattern.span),
+                    literal: dispatch_literal(&arm.node.pattern.node),
+                    fallback: matches!(arm.node.pattern.node, Pattern::Wildcard),
+                    guarded: arm.node.guard.is_some(),
+                })
+                .collect(),
+            span: source_span(module, span),
+            provenance,
+            degraded,
+        }));
         self.collect_expr(module, module_id, owner_id, scrutinee, degraded);
         for arm in arms {
             if let Some(guard) = &arm.node.guard {
@@ -729,5 +766,16 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                 }
             }
         }
+    }
+}
+
+/// Compare scalar patterns by their value. Other pattern shapes retain their anchors without asserting equivalence.
+fn dispatch_literal(pattern: &Pattern) -> Option<String> {
+    match pattern {
+        Pattern::Literal(Literal::String(value)) => Some(format!("str:{value}")),
+        Pattern::Literal(Literal::Int(value)) => value.signed_value(false).map(|value| format!("int:{value}")),
+        Pattern::Literal(Literal::Bool(value)) => Some(format!("bool:{value}")),
+        Pattern::Group(pattern) => dispatch_literal(&pattern.node),
+        _ => None,
     }
 }

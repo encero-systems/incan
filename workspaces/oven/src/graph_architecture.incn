@@ -1,0 +1,366 @@
+"""Derive advisory findings from the selected compiler graph and an explicit review policy."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.serde.json import Deserialize
+from pub::incan_platform.native_source_evidence import fingerprint
+from error_text import json_result
+from files import json_text, parse_json, read
+from graph_queries import nested, text
+
+pub const SCHEMA: str = "incan.architecture-finding/1"
+pub const PROVENANCE: str = "derived_advisory"
+
+
+pub enum Rule(str):
+    """The initial graph-backed architecture rules."""
+
+    RepeatedDispatch = "repeated_dispatch"
+    DuplicatedRegistry = "duplicated_registry"
+    ApiDrift = "api_drift"
+    WrongLayerImport = "wrong_layer_import"
+    HiddenInitialization = "hidden_initialization"
+
+
+pub enum Disposition(str):
+    """A review decision on one exact set of evidence."""
+
+    Open = "open"
+    Accepted = "accepted"
+    Rejected = "rejected"
+    Fixed = "fixed"
+
+
+@derive(Deserialize)
+pub model LayerRule:
+    """An authored policy forbidding imports between two namespace prefixes."""
+
+    pub importer: str
+    pub imported: str
+
+
+@derive(Deserialize)
+pub model Review:
+    """An explicit disposition keyed by the exact advisory and evidence identity."""
+
+    pub finding: str
+    pub disposition: str
+
+
+@derive(Deserialize)
+pub model Policy:
+    """Optional architecture review inputs supplied by the caller."""
+
+    pub schema: str
+    pub layers: Option[list[LayerRule]] = None
+    pub reviews: Option[list[Review]] = None
+    pub baseline: Option[str] = None
+    pub rule: Option[str] = None
+
+
+pub def inspect_architecture_policy(
+    records: Borrowed[list[JsonValue]], policy_path: str,
+) -> Result[list[JsonValue], str]:
+    """Read the selected policy and its baseline, then derive the report from the current graph records."""
+    if policy_path == "":
+        return inspect_architecture(records, None, [])
+    path = Path(policy_path)
+    policy = Policy.from_json(read(path)?)?
+    mut baseline: list[JsonValue] = []
+    if let Some(previous) = policy.baseline:
+        baseline = json_result(parse_json(read(path.parent().joinpath(previous))?)?.expect_array())?
+        if len(baseline) == 0 or text(baseline[0], "record") != "header":
+            return Err("architecture baseline must be a complete checked JSON graph export")
+        if (
+            nested(baseline[0], "schema_version").as_int() != nested(records[0], "schema_version").as_int()
+            or text(baseline[0], "mode") != "strict"
+            or nested(baseline[0], "degraded").as_bool() != Some(false)
+            or not text(baseline[0], "snapshot_id").startswith("snapshot:")
+        ):
+            return Err("architecture baseline graph is unchecked or has an incompatible schema")
+    return inspect_architecture(records, Some(policy), baseline)
+
+
+pub def inspect_architecture(
+    records: Borrowed[list[JsonValue]], policy: Option[Policy], baseline: list[JsonValue],
+) -> Result[list[JsonValue], str]:
+    """
+    Derive and present advisory graph records.
+
+    1. Index the compiler's modules and declared boundaries.
+    2. Compare only the facts each rule needs.
+    3. Emit the findings and directed evidence links in ID order.
+    """
+    if len(records) == 0:
+        return Ok([])
+    # 1. Index the selected graph once.
+    mut index = ArchitectureIndex()
+    for record in records:
+        index.add(record)?
+    # 2. Derive advisories from compiler-owned records and explicit review inputs.
+    active = policy.unwrap_or(Policy(schema="incan.architecture-policy/1"))
+    header = records[0]
+    degraded = nested(header, "degraded").as_bool() == Some(true)
+    findings = index.findings(active.layers.unwrap_or([]), baseline, degraded)?
+    # 3. Attach dispositions and edges without changing the source graph.
+    return render_findings(findings, active, header)
+
+
+model Finding:
+    """An advisory assertion with the compiler records that support it."""
+
+    rule: Rule
+    message: str
+    evidence: list[JsonValue]
+
+    def key(self) -> Result[str, str]:
+        """Bind review decisions to the advisory and its evidence independently of the editor's overlay path."""
+        mut parts = [SCHEMA, self.rule.value(), self.message]
+        for fact in self.evidence:
+            keys = [
+                "id", "provenance", "degraded", "canonical_identity", "semantic_digest", "signature",
+                "path", "domain", "registry_identity", "key", "descriptor", "canonical_owner",
+            ]
+            parts.append(json_text(JsonValue.object({key: nested(fact, key) for key in keys}))?)
+            if text(fact, "record") == "match_dispatch":
+                for pattern in json_result(nested(fact, "patterns").expect_array())?:
+                    fields = ["literal", "fallback", "guarded"]
+                    parts.append(json_text(JsonValue.object({key: nested(pattern, key) for key in fields}))?)
+        return Ok("finding:" + fingerprint(parts)?)
+
+
+class ArchitectureIndex:
+    """The declarations, grouped observations, and direct edges used by the five rules."""
+
+    modules: Dict[str, JsonValue] = {}
+    declarations: Dict[str, JsonValue] = {}
+    dispatch: Dict[str, list[JsonValue]] = {}
+    registry: Dict[str, list[JsonValue]] = {}
+    calls: list[JsonValue] = []
+    imports: list[JsonValue] = []
+
+    pub def add(mut self, fact: JsonValue) -> Result[None, str]:
+        """Keep only the graph facts used by a rule."""
+        kind = text(fact, "record")
+        identifier = text(fact, "id")
+        if kind == "module":
+            self.modules[identifier] = fact
+        elif kind == "declaration":
+            self.declarations[identifier] = fact
+        elif kind == "call":
+            self.calls.append(fact)
+        elif kind == "import":
+            self.imports.append(fact)
+        elif kind == "registry":
+            descriptor = json_text(JsonValue.array([nested(fact, "key"), nested(fact, "descriptor")]))?
+            mut entries = self.registry.get(descriptor).unwrap_or([])
+            entries.append(fact)
+            self.registry[descriptor] = entries
+        elif kind == "match_dispatch":
+            domain = text(fact, "domain")
+            mut matches = self.dispatch.get(domain).unwrap_or([])
+            matches.append(fact)
+            self.dispatch[domain] = matches
+        return Ok(None)
+
+    pub def findings(
+        self, layers: list[LayerRule], baseline: list[JsonValue], degraded: bool,
+    ) -> Result[list[Finding], str]:
+        """Apply each independent rule to its selected graph facts."""
+        mut findings = self.dispatch_findings()?
+        findings.extend(self.registry_findings())
+        findings.extend(self.import_findings(layers))
+        findings.extend(self.initialization_findings())
+        if not degraded:
+            findings.extend(self.api_findings(baseline)?)
+        return Ok(findings)
+
+    def dispatch_findings(self) -> Result[list[Finding], str]:
+        """Require two or more common unguarded literals in two matches over the same checked domain."""
+        mut findings: list[Finding] = []
+        for domain in self.dispatch.keys():
+            matches = self.dispatch[domain]
+            for index in range(len(matches)):
+                first = patterns(matches[index])?
+                for other in matches[index + 1:]:
+                    if text(matches[index], "owner_id") == text(other, "owner_id"):
+                        continue
+                    second = patterns(other)?
+                    overlap = len([key for key in first if key in second])
+                    # Literal value tags retain a domain when tolerant analysis has no checked subject type.
+                    if overlap >= 2:
+                        findings.append(Finding(
+                            rule=Rule.RepeatedDispatch,
+                            message=f"Two match expressions share {overlap} unguarded literal patterns.",
+                            evidence=[matches[index], other],
+                        ))
+        return Ok(findings)
+
+    def registry_findings(self) -> list[Finding]:
+        """Require independently owned registrations with the same checked key and descriptor."""
+        mut findings: list[Finding] = []
+        for key in self.registry.keys():
+            entries = self.registry[key]
+            registries = {text(entry, "registry_identity"): true for entry in entries}
+            if len(registries) >= 2:
+                findings.append(Finding(
+                    rule=Rule.DuplicatedRegistry,
+                    message="Separate registries declare the same checked key and descriptor.",
+                    evidence=entries,
+                ))
+        return findings
+
+    def import_findings(self, layers: list[LayerRule]) -> list[Finding]:
+        """Require an explicit authored boundary and a matching graph import."""
+        mut findings: list[Finding] = []
+        for fact in self.imports:
+            module_id = text(fact, "module_id")
+            if module_id not in self.modules:
+                continue
+            owner = self.modules[module_id]
+            for layer in layers:
+                matched_owner = in_namespace(text(owner, "name"), layer.importer)
+                if matched_owner and in_namespace(text(fact, "path"), layer.imported):
+                    findings.append(Finding(
+                        rule=Rule.WrongLayerImport,
+                        message=f"Import crosses the review policy from {layer.importer} to {layer.imported}.",
+                        evidence=[owner, fact],
+                    ))
+        return findings
+
+    def initialization_findings(self) -> list[Finding]:
+        """Report calls owned by a static initializer, preserving their source provenance."""
+        mut findings: list[Finding] = []
+        for call in self.calls:
+            owner = text(call, "owner_id")
+            if owner not in self.declarations or text(self.declarations[owner], "kind") != "static":
+                continue
+            findings.append(Finding(
+                rule=Rule.HiddenInitialization,
+                message="A static declaration contains a call in its initializer.",
+                evidence=[self.declarations[owner], call],
+            ))
+        return findings
+
+    def api_findings(self, baseline: list[JsonValue]) -> Result[list[Finding], str]:
+        """Compare complete checked public signature sets of a named declaration in two graph snapshots."""
+        mut previous: Dict[str, list[JsonValue]] = {}
+        mut current: Dict[str, list[JsonValue]] = {}
+        for fact in baseline:
+            add_public_signature(previous, fact)?
+        for identifier in self.declarations.keys():
+            add_public_signature(current, self.declarations[identifier])?
+        mut findings: list[Finding] = []
+        for key in previous.keys():
+            if key in current and signatures(previous[key]) != signatures(current[key]):
+                findings.append(Finding(
+                    rule=Rule.ApiDrift,
+                    message="The checked public signature set changed from the selected baseline.",
+                    evidence=current[key] + previous[key],
+                ))
+        return Ok(findings)
+
+
+def add_public_signature(mut groups: Dict[str, list[JsonValue]], fact: JsonValue) -> Result[None, str]:
+    """Group checked signatures by compiler-owned module-level identity excluding the signature itself."""
+    if text(fact, "record") != "declaration" or text(fact, "visibility") != "public":
+        return Ok(None)
+    if text(fact, "provenance") not in ["checked", "rust_inspection"] or text(fact, "signature") == "":
+        return Ok(None)
+    stable = nested(fact, "stable_identity")
+    if text(nested(stable, "location"), "kind") != "module_level":
+        return Ok(None)
+    key = json_text(JsonValue.array([
+        nested(stable, "namespace"), nested(stable, "origin"),
+        nested(stable, "declaration_kind"), nested(stable, "declaration_name"),
+    ]))?
+    mut group = groups.get(key).unwrap_or([])
+    group.append(fact)
+    groups[key] = group
+    return Ok(None)
+
+
+def signatures(facts: list[JsonValue]) -> list[str]:
+    """Normalize signature sets for deterministic comparison."""
+    unique = {text(fact, "signature"): true for fact in facts}
+    return sorted([key for key in unique.keys()])
+
+
+def patterns(fact: JsonValue) -> Result[list[str], str]:
+    """Return unique, unguarded literal arm keys from the match record."""
+    values = json_result(nested(fact, "patterns").expect_array())?
+    mut keys: Dict[str, bool] = {}
+    for arm in values:
+        literal = text(arm, "literal")
+        if literal != "" and nested(arm, "guarded").as_bool() == Some(false):
+            keys[literal] = true
+    return Ok([key for key in keys.keys()])
+
+
+def in_namespace(path: str, prefix: str) -> bool:
+    """Match whole namespace components, excluding an empty policy prefix."""
+    name = path.replace("::", ".")
+    boundary = prefix.replace("::", ".")
+    return boundary != "" and (name == boundary or name.startswith(f"{boundary}."))
+
+
+def render_findings(findings: list[Finding], policy: Policy, header: JsonValue) -> Result[list[JsonValue], str]:
+    """Resolve explicit dispositions and present a deterministic record and edges per finding."""
+    if policy.schema != "incan.architecture-policy/1":
+        return Err("unsupported architecture policy schema")
+    if let Some(rule) = policy.rule:
+        if Rule.from_value(rule) is None:
+            return Err("unknown architecture rule")
+    mut reviewed: Dict[str, Disposition] = {}
+    for review in policy.reviews.unwrap_or([]):
+        if review.finding in reviewed:
+            return Err("duplicate architecture disposition")
+        match Disposition.from_value(review.disposition):
+            None => return Err("invalid architecture disposition")
+            Some(disposition) => reviewed[review.finding] = disposition
+    mut ordered: Dict[str, Finding] = {}
+    for finding in findings:
+        if policy.rule is not None and policy.rule != Some(finding.rule.value()):
+            continue
+        ordered[finding.key()?] = finding
+    mut result: list[JsonValue] = []
+    for key in sorted([key for key in ordered.keys()]):
+        finding = ordered[key]
+        disposition = reviewed.get(key).unwrap_or(Disposition.Open)
+        result.extend(present_finding(key, finding, disposition, header))
+    return Ok(result)
+
+
+def present_finding(key: str, finding: Finding, disposition: Disposition, header: JsonValue) -> list[JsonValue]:
+    """Retain every evidence anchor and reported provenance in both the finding and its links."""
+    mut evidence: list[JsonValue] = []
+    mut degraded = false
+    for fact in finding.evidence:
+        record_degraded = nested(fact, "degraded").as_bool().unwrap_or(false)
+        degraded = degraded or record_degraded
+        mut span = nested(fact, "span")
+        if text(fact, "record") == "registry":
+            span = nested(fact, "registration_span")
+        evidence.append(JsonValue.object({
+            "id": nested(fact, "id"), "span": span,
+            "provenance": nested(fact, "provenance"), "degraded": JsonValue.bool(record_degraded),
+            "owner_id": nested(fact, "owner_id"), "module_id": nested(fact, "module_id"),
+        }))
+    summary = JsonValue.object({
+        "record": JsonValue.string("architecture_finding"), "schema": JsonValue.string(SCHEMA),
+        "snapshot_id": nested(header, "snapshot_id"), "schema_version": nested(header, "schema_version"),
+        "id": JsonValue.string(key), "kind": JsonValue.string(finding.rule.value()),
+        "name": JsonValue.string(finding.rule.value()), "message": JsonValue.string(finding.message),
+        "language": nested(finding.evidence[0], "language"), "span": nested(evidence[0], "span"),
+        "provenance": JsonValue.string(PROVENANCE), "degraded": JsonValue.bool(degraded),
+        "disposition": JsonValue.string(disposition.value()), "evidence": JsonValue.array(evidence),
+        "author": JsonValue.object({"kind": JsonValue.string("workspace")}),
+    })
+    edges = [JsonValue.object({
+        "record": JsonValue.string("evidences"), "kind": JsonValue.string("evidences"),
+        "id": JsonValue.string(f"{key}:evidence:{index}"),
+        "source_id": JsonValue.string(key), "target_id": nested(item, "id"),
+        "provenance": nested(item, "provenance"), "span": nested(item, "span"),
+        "degraded": nested(item, "degraded"),
+    }) for index, item in enumerate(evidence)]
+    return [summary] + edges

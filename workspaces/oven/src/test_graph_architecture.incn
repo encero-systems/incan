@@ -1,0 +1,105 @@
+"""Compiler graph evidence supports five independent architecture advisories."""
+
+from std.json import JsonValue
+from error_text import json_result
+from files import json_text, parse_json
+from graph_architecture import LayerRule, Policy, Review, inspect_architecture
+from graph_queries import nested, text
+
+
+pub def test_architecture_findings_keep_their_evidence_and_dispositions() -> Result[None, str]:
+    """Five rule fixtures retain anchors and provenance, and only the selected evidence can be reviewed."""
+    minimal = Policy.from_json("""{"schema":"incan.architecture-policy/1"}""")?
+    assert minimal.layers is None and minimal.reviews is None
+    records = graph_fixture()?
+    baseline = [public_api("previous", "() -> int")?]
+    original_policy = Policy(
+        schema="incan.architecture-policy/1",
+        layers=Some([LayerRule(importer="core", imported="app")]),
+    )
+    report = inspect_architecture(records, Some(original_policy), baseline)?
+    findings = [item for item in report if text(item, "record") == "architecture_finding"]
+    expected = ["api_drift", "duplicated_registry", "hidden_initialization", "repeated_dispatch", "wrong_layer_import"]
+    assert sorted([text(item, "kind") for item in findings]) == expected
+
+    mut reviewed: list[Review] = []
+    for finding in findings:
+        key = text(finding, "id")
+        kind = text(finding, "kind")
+        assert text(finding, "provenance") == "derived_advisory"
+        assert text(finding, "disposition") == "open"
+        assert nested(finding, "degraded").as_bool() == Some(kind == "repeated_dispatch")
+        anchors = json_result(nested(finding, "evidence").expect_array())?
+        links = [item for item in report if text(item, "source_id") == key]
+        assert len(anchors) == len(links)
+        for index in range(len(anchors)):
+            fact, link = anchors[index], links[index]
+            assert text(fact, "id") == text(link, "target_id")
+            assert text(fact, "provenance") == text(link, "provenance")
+            assert text(nested(fact, "span"), "file") == "src/main.incn"
+        match kind:
+            "api_drift" => reviewed.append(Review(finding=key, disposition="fixed"))
+            "duplicated_registry" => reviewed.append(Review(finding=key, disposition="accepted"))
+            "repeated_dispatch" => reviewed.append(Review(finding=key, disposition="rejected"))
+            _ => pass
+
+    closed = Policy(schema=original_policy.schema, layers=original_policy.layers, reviews=Some(reviewed))
+    decided = inspect_architecture(records, Some(closed), baseline)?
+    outcomes = [text(item, "disposition") for item in decided if text(item, "record") == "architecture_finding"]
+    assert sorted(outcomes) == ["accepted", "fixed", "open", "open", "rejected"]
+    filtered = Policy(
+        schema=closed.schema, layers=closed.layers, reviews=closed.reviews, rule=Some("duplicated_registry"),
+    )
+    selected = inspect_architecture(records, Some(filtered), baseline)?
+    assert len(selected) == 3
+    assert text(selected[0], "disposition") == "accepted"
+    repeated = JsonValue.array(inspect_architecture(records, Some(filtered), baseline)?)
+    assert json_text(repeated)? == json_text(JsonValue.array(selected))?
+    return Ok(None)
+
+
+def graph_fixture() -> Result[list[JsonValue], str]:
+    """Represent the checked and tolerant graph inputs and one unrelated process observation."""
+    facts = [
+        """{"record":"module","id":"core","name":"core.compute"}""",
+        """{"record":"import","id":"import","module_id":"core","path":"app::views"}""",
+        """{"record":"declaration","id":"state","kind":"static"}""",
+        """{"record":"call","id":"init","owner_id":"state","target_id":"setup"}""",
+        """{"record":"registry","id":"left","registry_identity":"left","key":"known","descriptor":"value"}""",
+        """{"record":"registry","id":"right","registry_identity":"right","key":"known","descriptor":"value"}""",
+        """{"record":"match_dispatch","id":"first","owner_id":"first_owner","degraded":true,"provenance":"syntax",
+            "patterns":[{"literal":"str:get","guarded":false},{"literal":"str:put","guarded":false}]}""",
+        """{"record":"match_dispatch","id":"second","owner_id":"second_owner","degraded":true,"provenance":"syntax",
+            "patterns":[{"literal":"str:put","guarded":false},{"literal":"str:get","guarded":false}]}""",
+        """{"record":"match_dispatch","id":"guarded","owner_id":"guarded_owner","degraded":true,"provenance":"syntax",
+            "patterns":[{"literal":"str:get","guarded":true},{"literal":"str:put","guarded":false}]}""",
+        """{"record":"risk_signal","id":"risk","target_id":"core","churn":10000}""",
+    ]
+    mut records: list[JsonValue] = []
+    for source in facts:
+        records.append(anchored(parse_json(source)?)?)
+    records.append(public_api("current", "() -> str")?)
+    return Ok(records)
+
+
+def public_api(identifier: str, signature: str) -> Result[JsonValue, str]:
+    """Describe two checked signatures for one identity family, across snapshots."""
+    mut record = parse_json("""{"record":"declaration","kind":"function","visibility":"public",
+        "stable_identity":{"namespace":"ordinary_lexical","origin":{"kind":"module","path":["main"]},
+        "location":{"kind":"module_level"},"declaration_name":"convert","declaration_kind":"function"}}""")?
+    json_result(record.set("id", JsonValue.string(identifier)))?
+    json_result(record.set("signature", JsonValue.string(signature)))?
+    return anchored(record)
+
+
+def anchored(record: JsonValue) -> Result[JsonValue, str]:
+    """Attach the same complete source range to fixture facts for edge assertions."""
+    span = parse_json("""{"file":"src/main.incn","start":0,"end":10,
+        "start_line":1,"start_column":1,"end_line":1,"end_column":11}""")?
+    mut fields = json_result(record.expect_object())?
+    fields["span"] = span
+    fields["registration_span"] = span
+    fields["language"] = JsonValue.string("incan")
+    if record.get("provenance") is None:
+        fields["provenance"] = JsonValue.string("checked")
+    return Ok(JsonValue.object(fields))

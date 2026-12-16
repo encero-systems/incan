@@ -29,6 +29,7 @@ pub model ExportFilter:
             "oven_resolved",
             "generated",
             "process_observed",
+            "derived_advisory",
         ]:
             return Err(f"unknown graph provenance `{self.provenance}`")
         if not export and (self.language != "" or self.provenance != ""):

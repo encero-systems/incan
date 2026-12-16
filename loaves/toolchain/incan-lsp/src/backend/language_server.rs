@@ -674,6 +674,21 @@ fn item_document(item: &CallHierarchyItem) -> Option<Url> {
 }
 
 impl IncanLanguageServer {
+    /// Return Oven's graph-backed advisory records for the current editor view.
+    ///
+    /// This request uses the same open buffers and staleness check as graph navigation. Its findings carry source
+    /// anchors and evidence, independently of the editor's diagnostic stream.
+    pub async fn architecture_findings(&self, params: DocumentSymbolParams) -> Result<Option<serde_json::Value>> {
+        Ok(self
+            .graph_answer(
+                &params.text_document.uri,
+                true,
+                |_| Some(json!({"query": "architecture"})),
+                |request, hits| json!({"version": request.version, "records": hits}),
+            )
+            .await)
+    }
+
     /// Complete only a Rust caller namespace. Leave the rest of the Rust document to its own language server.
     async fn caller_completions(&self, uri: &Url, position: Position) -> Option<CompletionResponse> {
         let line = line_text_before_cursor(self.caller_documents.read().await.get(uri)?, position);

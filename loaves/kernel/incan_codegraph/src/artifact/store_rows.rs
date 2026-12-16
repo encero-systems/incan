@@ -7,8 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::crumb::encode_graph_value;
-use super::{GraphArtifact, GraphArtifactError, payload_codec, project_value, record_value};
+use super::{GraphArtifact, GraphArtifactError, payload_codec, project_value, record_payload, record_value};
 
 /// A checked row and the selectors Oven needs to admit it. The field table belongs to this row alone.
 #[derive(Deserialize, Serialize)]
@@ -40,7 +39,7 @@ impl GraphArtifact {
             object.remove("record");
             object.remove("id");
             let mut interned = BTreeMap::new();
-            let payload = encode_graph_value(value, &mut interned)?;
+            let payload = record_payload(&entry.kind, value, &mut interned)?;
             let mut fields = vec![String::new(); interned.len()];
             for (name, slot) in interned {
                 let slot = usize::try_from(slot).map_err(|_| malformed())?;

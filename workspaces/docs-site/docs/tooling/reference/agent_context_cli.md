@@ -5,9 +5,9 @@ This page specifies `incan inspect codegraph` retrieval, context packing and sna
 ## CLI signatures
 
 ```text
-incan inspect codegraph PATH [--profile NAME] [--format json|jsonl] [--strict | --allow-errors] [--language incan|rust] [--provenance TIER] [--risk [--coverage-report PATH]] [--substitute NAME=DIR]... [FEATURE OPTIONS]
+incan inspect codegraph PATH [--profile NAME] [--format json|jsonl] [--strict | --allow-errors] [--language incan|rust] [--provenance TIER] [--architecture POLICY] [--risk [--coverage-report PATH]] [--substitute NAME=DIR]... [FEATURE OPTIONS]
 incan inspect codegraph PATH --query KIND TERM [--profile NAME] [--limit N] [--format json|jsonl] [--strict] [--substitute NAME=DIR]... [FEATURE OPTIONS]
-incan inspect codegraph PATH --task TASK [--profile NAME] [--budget N] [--format compact|json|jsonl] [--strict] [--risk [--coverage-report PATH]] [--substitute NAME=DIR]... [FEATURE OPTIONS]
+incan inspect codegraph PATH --task TASK [--profile NAME] [--budget N] [--format compact|json|jsonl] [--strict] [--architecture POLICY] [--risk [--coverage-report PATH]] [--substitute NAME=DIR]... [FEATURE OPTIONS]
 incan inspect codegraph PATH --stale SNAPSHOT [--profile NAME] [--strict | --allow-errors] [--risk [--coverage-report PATH]] [--substitute NAME=DIR]... [FEATURE OPTIONS]
 incan mcp PATH [--profile NAME] [--coverage-report PATH]
 ```
@@ -24,6 +24,7 @@ incan mcp PATH [--profile NAME] [--coverage-report PATH]
 | `--task TASK` | Nonempty string | Declaration ID, name, qualified name or free task text. Cannot be combined with `--query` or `--stale`. |
 | `--budget N` | Integer, default `8000`, range `128..1000000` | Conservative token upper bound: the complete UTF-8 response, including its final newline, must fit in this many bytes. The MCP JSON-RPC envelope is outside this bound. |
 | `--stale SNAPSHOT` | String beginning `snapshot:` | Returns a JSON object with `record: "snapshot_status"`, `expected`, the current `snapshot_id` and Boolean `stale`. A stale snapshot is a successful status response. It takes precedence over a simultaneous query. |
+| `--architecture POLICY` | Policy JSON path or `-` | Adds architecture findings and their evidence links to a graph export or task pack. `-` selects the built-in rules without a layer policy, review decisions, or a public API baseline. Incompatible with `--query` and `--stale`. |
 | `--strict` | Boolean flag | Refuses if any selected unit fails checking and reports its diagnostics. A plain raw export uses this mode by default. |
 | `--allow-errors` | Boolean flag | Selects a tolerant raw export that keeps available facts and warns about unchecked units on stderr. Combined with `--strict` it exits `1` with `--allow-errors cannot be combined with --strict`. |
 | `--risk` | Boolean, default `false` | Adds optional local Git and coverage observations when their inputs are available. |
@@ -32,6 +33,22 @@ incan mcp PATH [--profile NAME] [--coverage-report PATH]
 | `--features A,B`, `--no-default-features`, `--all-features` | Root-package feature selection, as for [unit commands](cli_reference.md#unit-options); default features | The inspected unit and its dependencies are checked with this selection. A source outside any project refuses it. Each selection has its own export. |
 
 Unknown options exit `2`. Absent values, invalid formats, unknown query kinds, invalid limits or budgets, missing paths and conflicting task selectors exit `1` with a diagnostic. A task request fails if even its header cannot fit. Empty query results return no hits; alongside unchecked-unit warnings they do not prove absence of callers or references.
+
+## Architecture findings
+
+The `incan.architecture-finding/1` record has an `id`, a rule in `kind`, an explanation in `message`, a `span`, provenance `derived_advisory`, Boolean `degraded`, a `disposition`, and an `evidence` array. Each evidence item carries the graph record ID, source range, provenance, and degraded flag. Graph exports include a directed `evidences` edge per item from the finding ID to the graph record ID. A match from parseable unchecked source carries degraded evidence. The reported overlap counts unguarded patterns.
+
+| Rule | Evidence |
+| --- | --- |
+| `repeated_dispatch` | Two matches in different declarations that share at least two unguarded comparable patterns in the same graph domain. |
+| `duplicated_registry` | Equal checked keys and descriptors from distinct registry identities. |
+| `api_drift` | Different checked public signature sets at a shared module-level declaration origin, kind, and name in the current export and the baseline. |
+| `wrong_layer_import` | A graph import between the namespace prefixes prohibited by the selected policy. |
+| `hidden_initialization` | A call expression in a static declaration's initializer. |
+
+The policy is a JSON object with `schema: "incan.architecture-policy/1"`. Its optional `layers` array contains `{importer, imported}` namespace prefix pairs. Its optional `baseline` is a path relative to the policy file to a strict JSON graph export of the same schema. The optional `rule` selects one rule. The optional `reviews` array contains `{finding, disposition}` entries, with a finding ID and one of `open`, `accepted`, `rejected`, or `fixed`. The default disposition is `open`. Review decisions apply to the exact evidence the ID names. Duplicate review entries, unknown rules or dispositions, and incompatible baselines fail the request.
+
+The language server's `incan/architectureFindings` request accepts `{"textDocument":{"uri":"file://…"}}` for an open document. It returns the checked buffer version and architecture records under `records`. The editor request uses the built-in policy and returns `null` if it cannot answer from the current buffers.
 
 ## Export identity and snapshots
 

@@ -482,6 +482,42 @@ pub struct CodegraphCallRecord {
     pub degraded: bool,
 }
 
+/// Syntax and checked domain evidence for one Incan match expression.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodegraphMatchRecord {
+    /// Stable id unique within the export.
+    pub id: String,
+    /// Source language for this fact.
+    pub language: CodegraphLanguage,
+    /// Enclosing module.
+    pub module_id: String,
+    /// Declaration enclosing the match, when present.
+    pub owner_id: Option<String>,
+    /// Compiler-resolved scrutinee type, where available.
+    pub domain: Option<String>,
+    /// The arms in source order.
+    pub patterns: Vec<CodegraphMatchPattern>,
+    /// Source anchor covering the match.
+    pub span: CodegraphSourceSpan,
+    /// Whether the compiler established the domain or supplied syntax alone.
+    pub provenance: CodegraphProvenance,
+    /// Whether the match came from a partial module.
+    pub degraded: bool,
+}
+
+/// One authored match arm. Guards and unclassified patterns cannot prove complete dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodegraphMatchPattern {
+    /// Exact graph anchor for the pattern.
+    pub span: CodegraphSourceSpan,
+    /// Comparable normalized literal key, when the projection can prove one.
+    pub literal: Option<String>,
+    /// Whether this arm is an explicit fallback.
+    pub fallback: bool,
+    /// Whether evaluating this arm requires a guard.
+    pub guarded: bool,
+}
+
 /// Containment relationship between graph records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodegraphContainmentRecord {
@@ -912,6 +948,8 @@ pub enum CodegraphRecord {
     Reference(CodegraphReferenceRecord),
     /// Source-level call expression.
     Call(CodegraphCallRecord),
+    /// Source-level match dispatch and its authored arm anchors.
+    MatchDispatch(CodegraphMatchRecord),
     /// Containment relationship.
     Containment(CodegraphContainmentRecord),
     /// Compiler diagnostic fact.

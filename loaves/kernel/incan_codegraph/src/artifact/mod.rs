@@ -9,8 +9,8 @@ pub use store_rows::project_store_rows;
 
 use crate::CodegraphRecord;
 use crumb::{
-    PayloadCodec, decode_graph_value, decode_index, decode_origins, encode_graph_value, encode_index, encode_origins,
-    read_first_row,
+    PayloadCodec, decode_graph_value, decode_index, decode_match, decode_origins, encode_graph_value, encode_index,
+    encode_match, encode_origins, read_first_row,
 };
 use serde_json::Value;
 use std::borrow::Borrow;
@@ -146,7 +146,7 @@ fn write_portable_rows(
         if matches!(kind.as_str(), "reference" | "call" | "import") {
             package_origins(&wire, &mut origins)?;
         }
-        let document = encode_graph_value(wire, &mut fields)?;
+        let document = record_payload(&kind, wire, &mut fields)?;
         let bytes = payload_codec(&mut codecs, &kind)?
             .write(&id, document)
             .ok_or_else(|| GraphArtifactError::Malformed("cannot encode graph Crumb row".into()))?;
@@ -168,6 +168,14 @@ fn write_portable_rows(
     output.write_all(&encode_index(index)?)?;
     output.write_all(&payload)?;
     Ok(())
+}
+
+/// Persist each added typed graph family through its declared field contract.
+fn record_payload(kind: &str, wire: Value, fields: &mut BTreeMap<String, u32>) -> Result<Vec<u8>, GraphArtifactError> {
+    if kind == "match_dispatch" {
+        return encode_match(wire);
+    }
+    encode_graph_value(wire, fields)
 }
 
 /// Read a graph file's package origins from its first Crumb row, ahead of the record index.
@@ -316,7 +324,12 @@ impl GraphArtifact {
 
 /// Admit the decoded row's identity and header schema for both storage placements.
 fn record_value(payload: &[u8], fields: &[String], kind: &str, id: &str) -> Result<Value, GraphArtifactError> {
-    let Value::Object(mut value) = decode_graph_value(payload, fields)? else {
+    let record = if kind == "match_dispatch" {
+        decode_match(payload)?
+    } else {
+        decode_graph_value(payload, fields)?
+    };
+    let Value::Object(mut value) = record else {
         return Err(GraphArtifactError::Malformed("expected graph record fields".into()));
     };
     if value.contains_key("record") || value.contains_key("id") {
@@ -376,6 +389,7 @@ fn crumb_model(kind: &str) -> Option<(&'static [u8], &'static str)> {
         "export" => (b"cgexpt\0", "incan.codegraph.export/4"),
         "reference" => (b"cgrefe\0", "incan.codegraph.reference/4"),
         "call" => (b"cgcall\0", "incan.codegraph.call/4"),
+        "match_dispatch" => (b"cgmtch\0", "incan.codegraph.match-dispatch-frame/1"),
         "containment" => (b"cgcont\0", "incan.codegraph.containment/4"),
         "diagnostic" => (b"cgdiag\0", "incan.codegraph.diagnostic/4"),
         "registry" => (b"cgregi\0", "incan.codegraph.registry/4"),
@@ -391,15 +405,15 @@ fn crumb_model(kind: &str) -> Option<(&'static [u8], &'static str)> {
 mod tests {
     use super::{GraphArtifact, GraphArtifactError, crumb_model, encode_graph, reencode_graph, write_owned_graph};
     use crate::{
-        CODEGRAPH_SCHEMA_VERSION, CodegraphFileRecord, CodegraphHeaderRecord, CodegraphLanguage, CodegraphMode,
-        CodegraphProvenance, CodegraphRecord,
+        CODEGRAPH_SCHEMA_VERSION, CodegraphFileRecord, CodegraphHeaderRecord, CodegraphLanguage, CodegraphMatchPattern,
+        CodegraphMatchRecord, CodegraphMode, CodegraphProvenance, CodegraphRecord, CodegraphSourceSpan,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::path::Path;
 
     #[test]
-    fn all_sixteen_record_kinds_have_distinct_crumb_models() -> Result<(), String> {
+    fn all_record_kinds_have_distinct_crumb_models() -> Result<(), String> {
         let kinds = [
             "header",
             "file",
@@ -410,6 +424,7 @@ mod tests {
             "export",
             "reference",
             "call",
+            "match_dispatch",
             "containment",
             "diagnostic",
             "registry",
@@ -435,6 +450,15 @@ mod tests {
     /// Independently published rows use the portable artifact projection.
     #[test]
     fn every_indexed_graph_record_is_an_independent_crumb_row() -> Result<(), Box<dyn std::error::Error>> {
+        let pattern = CodegraphSourceSpan {
+            file: "src/main.incn".into(),
+            start: 5,
+            end: 9,
+            start_line: 2,
+            start_column: 3,
+            end_line: 2,
+            end_column: 7,
+        };
         let records = vec![
             CodegraphRecord::Header(CodegraphHeaderRecord {
                 schema_version: CODEGRAPH_SCHEMA_VERSION,
@@ -452,6 +476,22 @@ mod tests {
                 path: "src/main.incn".to_string(),
                 size_bytes: 12,
                 provenance: CodegraphProvenance::Source,
+                degraded: false,
+            }),
+            CodegraphRecord::MatchDispatch(CodegraphMatchRecord {
+                id: "dispatch:src/main.incn:0".into(),
+                language: CodegraphLanguage::Incan,
+                module_id: "module:src/main.incn".into(),
+                owner_id: None,
+                domain: Some("str".into()),
+                patterns: vec![CodegraphMatchPattern {
+                    span: pattern.clone(),
+                    literal: Some("str:key".into()),
+                    fallback: false,
+                    guarded: false,
+                }],
+                span: pattern,
+                provenance: CodegraphProvenance::Checked,
                 degraded: false,
             }),
             CodegraphRecord::File(CodegraphFileRecord {

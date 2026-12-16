@@ -9,6 +9,7 @@ same identity with a tagged origin. Both reduce to one key, so a hit is selected
 from std.json import JsonValue
 from engine_overlay import document_path
 from error_text import json_result
+from graph_architecture import inspect_architecture
 from json_fields import array_value, required_text
 
 # The schema of the document a graph ask answers with.
@@ -48,8 +49,8 @@ pub def graph_ask(value: JsonValue) -> Result[GraphAsk, str]:
         ask.item = required_text(value, "item")?
     elif query == "named":
         ask.name = required_text(value, "name")?
-    else:
-        known = "definition, references, prepare, impact, incoming, outgoing or named"
+    elif query != "architecture":
+        known = "definition, references, prepare, impact, incoming, outgoing, named or architecture"
         return Err(f"a graph ask is {known}, got `{query}`")
     if let Some(flag) = value.get("include_declaration"):
         ask.include_declaration = json_result(flag.expect_bool())?
@@ -72,6 +73,8 @@ pub def graph_hits(ask: GraphAsk, records: list[JsonValue], overlay: str, progra
         return calls(ask, records, overlay, program)
     if ask.query == "named":
         return named(ask.name, records, overlay, program)
+    if ask.query == "architecture":
+        return editor_anchors(inspect_architecture(records, None, [])?, overlay, program)
     wanted = checked_identity_key(ask.identity)?
     if let Some(native) = rust_definition_query(ask)?:
         return rust_declaration_hit(native, records, overlay, program)
@@ -93,6 +96,34 @@ pub def graph_hits(ask: GraphAsk, records: list[JsonValue], overlay: str, progra
             seen.add(field(record, "id"))
             hits.append(found)
     return Ok(sorted_by_place(hits))
+
+
+def editor_anchors(records: list[JsonValue], overlay: str, program: str) -> Result[list[JsonValue], str]:
+    """Map only the emitted advisories and their evidence to the editor's document paths."""
+    mut mapped: list[JsonValue] = []
+    for record in records:
+        mut updated = editor_anchor(record, overlay, program)?
+        if let Some(evidence) = record.get("evidence"):
+            mut anchors: list[JsonValue] = []
+            for fact in array_value(evidence)?:
+                anchors.append(editor_anchor(fact, overlay, program)?)
+            json_result(updated.set("evidence", JsonValue.array(anchors)))?
+        mapped.append(updated)
+    return Ok(mapped)
+
+
+def editor_anchor(record: JsonValue, overlay: str, program: str) -> Result[JsonValue, str]:
+    """Keep the original graph range while changing its file to the editor URI's source."""
+    mut fields = json_result(record.expect_object())?
+    mut span = nested(record, "span")
+    path = field(span, "file")
+    if path != "":
+        mut authored = document_path(path, overlay, program)?
+        if not path.startswith("/"):
+            authored = f"{program}/{path}"
+        json_result(span.set("file", JsonValue.string(authored)))?
+        fields["span"] = span
+    return Ok(JsonValue.object(fields))
 
 
 def rust_declaration_hit(
