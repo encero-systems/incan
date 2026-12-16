@@ -15,6 +15,7 @@ from pub::incan_platform.store import (
     finish_frame_reads,
     fork,
     get,
+    keys,
     keys_with_prefix,
     locate_value,
     measure_frame_reads,
@@ -86,6 +87,7 @@ from compiler_source_projection import (
 from publication import publish_binary
 from scratch import scratch_directory
 from unit import UnitDescription, UnitLoaf
+from rust::std::mem import drop
 from rust::incan_authority import (
     CanonicalSymbolId as RustCanonicalSymbolId,
     HirSourceSpan as RustHirSourceSpan,
@@ -93,6 +95,7 @@ from rust::incan_authority import (
 )
 from rust::incan_semantics_core import encode_incan_symbol_identity
 from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store.collection import collect_layouts
 
 
 def check_positioned_namespace_products() -> Result[None, str]:
@@ -971,27 +974,7 @@ def publish_compiled_output(output: Path, outputs: CompiledBodyOutputs) -> Resul
 pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[None, str]:
     """The header, positioned interface and planning companion share the executable namespace's selected inputs."""
     scratch = scratch_directory()?
-    root = scratch.path().joinpath("program")
-    io_result(root.mkdir(true, true))?
-    source = root.joinpath("main.incn")
-    io_result(source.write_text("def main() -> None:\n    println(\"edited\")\n", "utf-8", "strict", None))?
-    unit = UnitDescription(
-        source=source.0, project_root=root.0, source_root=root.0, package="main", version="0.1.0", profile="debug",
-        declared_features=[], active_features=[], loaves=[], rust_crates=[], contract_models=[], c_headers=[],
-    )
-    namespace = CompiledNamespaceValue(
-        module="main.incn",
-        interface=b"interface",
-        semantic_interface=b"01234567890123456789012345678901",
-        body_ir=executable_namespace("main.incn")?,
-        dependencies=[],
-        identity_proof=b"compiler identity proof",
-    )
-    output = scratch.path().joinpath("compiled-body-output")
-    publish_compiled_output(output, CompiledBodyOutputs(namespaces=[namespace], values=[], fallbacks=[]))?
-    layouts = output.joinpath(namespace_layout_output_directory())
-    io_result(layouts.mkdir(true, true))?
-    publish_binary(layouts.joinpath(hexlify(sha256.digest("main.incn".encode("utf-8")))), b"compiler planning facts")?
+    unit, output = positioned_namespace_fixture(scratch.path())?
     empty = store_result(store_snapshot(memory_root()))?
     published = publish_compiled_bodies(empty, unit, output)?
     header = match reusable_evaluation(published.snapshot, namespace_header_key("main", "main.incn"), CHECKER_PROFILE)?:
@@ -1013,6 +996,58 @@ pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[Non
     assert reusable_evaluation(edited.snapshot, interface_key, CHECKER_PROFILE)?.is_none()
     assert reusable_evaluation(edited.snapshot, layout_key, CHECKER_PROFILE)?.is_none()
     return Ok(None)
+
+
+pub def test_collection_keeps_the_positioned_interface_after_its_namespace_retires() -> Result[None, str]:
+    """Relocate a real published namespace range with only the positioned interface key still selected."""
+    scratch = scratch_directory()?
+    unit, output = positioned_namespace_fixture(scratch.path())?
+    root = disk_root(scratch.path().joinpath("interface-store").0)
+    selected = publish_compiled_bodies(store_result(store_snapshot(root))?, unit, output)?.snapshot
+    interface = encode_record_key(namespace_interface_key("main", "main.incn"))?
+    before = required_location(selected, interface)?
+    assert before.is_embedded()
+    mut retire = begin(selected)
+    for key in store_result(keys(selected))?:
+        if key != interface:
+            retire = delete(retire, key)
+    _ = store_result(commit(retire))?
+    drop(selected)
+
+    _ = store_result(collect_layouts(root))?
+    current = store_result(store_snapshot(root))?
+    after = required_location(current, interface)?
+    assert store_result(keys(current))? == [interface]
+    assert after.is_embedded() and after.segment != before.segment and after.digest == before.digest
+    assert not root.joinpath("segments").joinpath(before.segment + ".seg").exists()
+    assert store_result(get(current, interface))? == Some(b"interface")
+    return Ok(None)
+
+
+def positioned_namespace_fixture(scratch: Path) -> Result[tuple[UnitDescription, Path], str]:
+    """Capture one namespace with a positioned interface, semantic companion and planning facts."""
+    root = scratch.joinpath("program")
+    io_result(root.mkdir(true, true))?
+    source = root.joinpath("main.incn")
+    io_result(source.write_text("def main() -> None:\n    println(\"edited\")\n", "utf-8", "strict", None))?
+    unit = UnitDescription(
+        source=source.0, project_root=root.0, source_root=root.0, package="main", version="0.1.0", profile="debug",
+        declared_features=[], active_features=[], loaves=[], rust_crates=[], contract_models=[], c_headers=[],
+    )
+    namespace = CompiledNamespaceValue(
+        module="main.incn",
+        interface=b"interface",
+        semantic_interface=b"01234567890123456789012345678901",
+        body_ir=executable_namespace("main.incn")?,
+        dependencies=[],
+        identity_proof=b"compiler identity proof",
+    )
+    output = scratch.joinpath("compiled-body-output")
+    publish_compiled_output(output, CompiledBodyOutputs(namespaces=[namespace], values=[], fallbacks=[]))?
+    layouts = output.joinpath(namespace_layout_output_directory())
+    io_result(layouts.mkdir(true, true))?
+    publish_binary(layouts.joinpath(hexlify(sha256.digest("main.incn".encode("utf-8")))), b"compiler planning facts")?
+    return Ok((unit, output))
 
 
 def verify_positioned_interface(selected: Snapshot, namespace: RecordKey, key: RecordKey) -> Result[None, str]:

@@ -30,7 +30,7 @@ from loaf.store.repacking import Repacking
 from loaf.store.path import StoreDirectory, StorePath as Path, directory_entry_bytes
 from loaf.store.reader_leases import ReaderStatus, probe_reader
 from loaf.store.releases import recover_releases
-from loaf.store.relocated_frames import fragment_path, frame_key
+from loaf.store.relocated_frames import fragment_path, frame_key, requires_backing
 from loaf.store.retention_roots import RetainedRoot, selected_root
 from loaf.store.view_layers import layer_parent
 from loaf.store.work_budget import COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes
@@ -449,7 +449,7 @@ def mark_selection(
                                     retain_name(marked.work, marked.discovered_roots, target.token)?
                                     roots.append(read_retained_root(view.root, target, marked.work)?)
                         original = view.root.joinpath(f"segments/{location.segment}.seg")
-                        if view.root.managed_layouts and not location.is_shared():
+                        if view.root.managed_layouts and not requires_backing(location):
                             independent = fragment_path(view.root, frame_key(location))
                             if independent.is_file():
                                 retain_name(marked.work, marked.files, independent.value)?

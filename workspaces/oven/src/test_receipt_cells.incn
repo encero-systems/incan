@@ -49,17 +49,22 @@ pub def test_packed_receipts_keep_exact_evidence_and_live_cells() -> Result[None
 
     left_location = address(selected, left_key)?
     path = root.joinpath("segments").joinpath(left_location.segment + ".seg")
-    retained = store_result(commit(delete(begin(selected), left_key)))?
+    _ = store_result(commit(delete(begin(selected), left_key)))?
     drop(selected)
     drop(mixed)
     drop(base)
     _ = store_result(collect_layouts(root))?
-    assert path.is_file()
+    retained = store_result(snapshot(root))?
+    assert not path.exists(), "collection left the retired receipt's original backing"
+    assert store_result(get(retained, left_key))? is None
+    kept = address(retained, right_key)?
+    assert kept.is_cell_value() and kept.segment != left_location.segment
     assert decode_selected_receipt(selected_value(retained, right_key)?)? == right
+    kept_path = root.joinpath("segments").joinpath(kept.segment + ".seg")
     retired = store_result(commit(delete(begin(retained), right_key)))?
     drop(retained)
     _ = store_result(collect_layouts(root))?
-    assert not path.exists()
+    assert not kept_path.exists()
     assert store_result(get(retired, left_key))? is None and store_result(get(retired, right_key))? is None
     assert decode_selected_receipt(selected_value(retired, legacy_key)?)? == legacy
     return Ok(None)

@@ -134,6 +134,27 @@ pub def test_a_value_range_outlives_replacement_of_its_container() -> Result[Non
     _ = store_result(collect_layouts(root))?
     assert store_result(get(retired, "scalar"))? is None
     assert not segment.exists(), "collection must release the backing after its last indexed range"
+    verify_empty_range_at_next_frame(scratch.path().joinpath("empty-range"))?
+    return Ok(None)
+
+
+def verify_empty_range_at_next_frame(root: Path) -> Result[None, str]:
+    """Keep an empty range at its parent's end when the next directory row starts at the same coordinate."""
+    initial = store_result(snapshot(root))?
+    mut writes = put(put(put(begin(initial), "module", b"value"), "sibling", b"next"), "empty", b"")
+    stage_value_range(writes, "empty", "module", 5)
+    selected = store_result(commit(writes))?
+    before = address(selected, "empty")?
+    sibling = address(selected, "sibling")?
+    assert before.is_embedded() and before.physical_offset() == sibling.offset
+    _ = store_result(commit(delete(delete(begin(selected), "module"), "sibling")))?
+    drop(selected)
+    drop(initial)
+    _ = store_result(collect_layouts(root))?
+    current = store_result(snapshot(root))?
+    after = address(current, "empty")?
+    assert after.is_embedded() and after.segment != before.segment
+    assert store_result(get(current, "empty"))? == Some(b"")
     return Ok(None)
 
 

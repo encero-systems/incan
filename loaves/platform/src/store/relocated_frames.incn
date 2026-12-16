@@ -4,6 +4,9 @@ from rust::std::rc import Rc
 from rust::std::sync import Arc
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedFile, MappedView
+from loaf.store.cell_frames import cell_dictionary, verify_cell_frame
+from loaf.store.cell_layout import CELL_BLOCK_LEN_BYTES, DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES, cell_segment_magic
+from loaf.store.codec import segment_magic
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, natural, place_segment, sync_directory, unreadable_failure
 from loaf.store.index import Location, view_digest
@@ -11,8 +14,6 @@ from loaf.store.path import StorePath as Path
 from loaf.store.segment_data import SegmentData, SegmentFrame, Write
 from loaf.store.segment_reads import open_segment
 
-const DIRECTORY_HEADER_BYTES: int = 16
-const DIRECTORY_ROW_BYTES: int = 88
 const FRAME_OFFSET: int = 32
 const FRAME_LENGTH: int = 40
 const FRAME_DIGEST: int = 48
@@ -25,9 +26,14 @@ pub def segment_path(root: Path, segment: str) -> Path:
 
 pub def frame_key(location: Location) -> str:
     """Name an authenticated physical extent independently of its index pages."""
-    if location.is_shared():
+    if requires_backing(location):
         return "s:" + location.segment
     return extent_key(location.segment, location.offset, location.length, hexlify(location.digest))
+
+
+pub def requires_backing(location: Location) -> bool:
+    """Keep the original file for locations that the managed release queue cannot evacuate independently."""
+    return location.is_shared() or location.is_cell_value() or location.is_embedded()
 
 
 pub def fragment_path(root: Path, key: str) -> Path:
@@ -41,7 +47,7 @@ pub def open_frame(root: Path, path: Path, location: Location) -> Result[tuple[A
     match open_segment(path, offset, location.length):
         Ok(mapped) => return Ok((mapped, offset))
         Err(error) =>
-            if not root.managed_layouts or location.is_shared() or path.exists():
+            if not root.managed_layouts or requires_backing(location) or path.exists():
                 return Err(unreadable_failure(path, error))
             fragment = fragment_path(root, frame_key(location))
             mapped = open_segment(fragment, 0, location.length).map_err(
@@ -81,6 +87,7 @@ pub model EvacuationCursor:
     segment: str
     mapped: Arc[MappedFile]
     count: int
+    pub dictionary: Option[MappedView] = None
 
     @staticmethod
     pub def open(root: Path, segment: str) -> Result[EvacuationCursor, StoreError]:
@@ -90,12 +97,17 @@ pub model EvacuationCursor:
         let area: Borrowed[MappedFile] = mapped.as_ref()
         header = require_view(path, area.view(0, DIRECTORY_HEADER_BYTES))?
         magic = require_view(path, header.slice(0, 8))?
-        if magic.to_bytes() != b"INCSEG\x00\x03":
-            return Err(bad_directory(path))
         count = number(path, header, 8)?
         if count > (area.len() - DIRECTORY_HEADER_BYTES) // DIRECTORY_ROW_BYTES:
             return Err(bad_directory(path))
-        return Ok(EvacuationCursor(path=path, segment=segment, mapped=mapped, count=count))
+        version = magic.to_bytes()
+        mut dictionary: Option[MappedView] = None
+        if version == cell_segment_magic():
+            first = require_view(path, area.view(DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES))?
+            dictionary = Some(cell_dictionary(path, area, number(path, first, FRAME_OFFSET)?)?)
+        elif version != segment_magic():
+            return Err(bad_directory(path))
+        return Ok(EvacuationCursor(path=path, segment=segment, mapped=mapped, count=count, dictionary=dictionary))
 
     pub def at(self, position: int) -> Result[Option[EvacuationFrame], StoreError]:
         """Visit one bounded directory row and present only its frame extent."""
@@ -126,9 +138,25 @@ pub model EvacuationCursor:
 
     pub def extent(self, offset: int, length: int) -> Result[MappedView, StoreError]:
         """Select a complete immutable frame beyond the segment directory."""
-        if offset < DIRECTORY_HEADER_BYTES + self.count * DIRECTORY_ROW_BYTES:
+        if offset < self.directory_end() + self.cell_block_bytes():
             return Err(bad_directory(self.path))
         return require_view(self.path, self.mapped.as_ref().view(offset, length))
+
+    pub def directory_end(self) -> int:
+        """Return the boundary between the directory and its data."""
+        return DIRECTORY_HEADER_BYTES + self.count * DIRECTORY_ROW_BYTES
+
+    pub def cell_block_bytes(self) -> int:
+        """Count the dictionary header and bytes that precede all frames in a packed segment."""
+        if let Some(dictionary) = self.dictionary:
+            return CELL_BLOCK_LEN_BYTES + dictionary.len()
+        return 0
+
+    pub def verify_cell(self, frame: MappedView, digest: bytes) -> Result[None, StoreError]:
+        """Check the logical digest of a packed row against this directory's anchored dictionary."""
+        match self.dictionary:
+            Some(dictionary) => return verify_cell_frame(self.path, frame, dictionary, digest)
+            None => return Err(bad_directory(self.path))
 
 
 pub def segment_for_extent(key: str) -> str:

@@ -5,10 +5,10 @@ from std.primitives.crumb.encoding_cursor import EncodingCursor
 from std.primitives.hash import sha256
 from std.primitives.views import MappedFile, MappedView
 from loaf.store.cell_layout import CELL_BLOCK_LEN_BYTES, DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES, cell_segment_magic
-from loaf.store.cell_rows import read_cell_value
+from loaf.store.cell_rows import CellValueRow, read_cell_value
 from loaf.store.codec import frame_prefix
 from loaf.store.failure_kind import StoreFailure
-from loaf.store.files import StoreError, failure, unreadable_failure
+from loaf.store.files import StoreError, decode_text, failure, unreadable_failure
 from loaf.store.index import Location
 from loaf.store.path import StorePath
 from loaf.store.segment_reads import SegmentValue, open_segment
@@ -36,15 +36,43 @@ pub def read_cell_frame(path: StorePath, key: str, location: Location) -> Result
     if selected.length != location.length - len(prefix):
         return Err(bad_cells(path, "packed frame does not supply its original length"))
 
-    # 2. The digest includes the canonical receipt's exact headers, cell table and ordered witnesses.
+    # 2. Bind the canonical receipt's headers, cell table and ordered witnesses.
+    authenticate_cells(path, stored, selected, location.digest)?
+    return Ok(SegmentValue.with_cells(selected.prefix, selected.cells, selected.length, owner))
+
+
+pub def verify_cell_frame(
+    path: StorePath, frame: MappedView, dictionary: MappedView, expected: bytes,
+) -> Result[None, StoreError]:
+    """Authenticate an exact physical directory extent before relocating its descriptor and dictionary."""
+    size = number(path, frame, 0)?
+    if frame.len() < 8 or size > frame.len() - 8:
+        return Err(bad_cells(path, "packed frame key runs past its directory extent"))
+    key_bytes = require_part(path, frame.slice(8, size))?
+    key = match decode_text(key_bytes.to_bytes()):
+        Some(text) => text
+        None => return Err(bad_cells(path, "packed frame key is not text"))
+    prefix = require_part(path, frame.slice(0, 8 + size))?
+    remaining = require_part(path, frame.slice(prefix.len(), frame.len() - prefix.len()))?
+    descriptor = descriptor_view(path, remaining)?
+    if descriptor.len() != remaining.len():
+        return Err(bad_cells(path, "packed frame descriptor leaves trailing bytes"))
+    selected = read_cell_value(key, descriptor, dictionary)?
+    return authenticate_cells(path, prefix, selected, expected)
+
+
+def authenticate_cells(
+    path: StorePath, prefix: MappedView, selected: Borrowed[CellValueRow], expected: bytes,
+) -> Result[None, StoreError]:
+    """Bind the keyed descriptor and its cells to the original canonical frame digest."""
     mut digest = sha256.new()
-    digest.update(prefix)
+    digest.update_view(prefix)
     digest.update_view(selected.prefix)
     for cell in selected.cells:
         digest.update_view(cell)
-    if digest.finalize_bytes() != location.digest:
+    if digest.finalize_bytes() != expected:
         return Err(bad_cells(path, "packed frame does not match its original binding digest"))
-    return Ok(SegmentValue.with_cells(selected.prefix, selected.cells, selected.length, owner))
+    return Ok(None)
 
 
 def descriptor_view(path: StorePath, remaining: MappedView) -> Result[MappedView, StoreError]:
@@ -60,7 +88,7 @@ def descriptor_view(path: StorePath, remaining: MappedView) -> Result[MappedView
     return require_part(path, remaining.slice(0, start + bytes))
 
 
-def cell_dictionary(path: StorePath, owner: Borrowed[MappedFile], limit: int) -> Result[MappedView, StoreError]:
+pub def cell_dictionary(path: StorePath, owner: Borrowed[MappedFile], limit: int) -> Result[MappedView, StoreError]:
     """Find the cell block immediately after the immutable segment's fixed-width directory."""
     header = require_part(path, owner.view(0, DIRECTORY_HEADER_BYTES))?
     magic = require_part(path, header.slice(0, 8))?

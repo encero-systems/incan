@@ -217,6 +217,6 @@ pub def leaf_entries(encoded: Borrowed[FrameIndex], segment: str) -> list[Entry]
 # ---- Transactions ----
 
 
-def segment_magic() -> bytes:
-    """The header every segment starts with."""
+pub def segment_magic() -> bytes:
+    """Identify a segment whose frames follow the directory directly."""
     return b"INCSEG\x00\x03"
