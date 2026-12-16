@@ -216,7 +216,7 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             ownership_end(values)
         }
         "signature" => signature_end(values, selector),
-        "signature-reflection" if node && selector == "checked" => match values {
+        "signature-reflection" if node && matches!(selector, "checked" | "typed") => match values {
             [description] if !description.is_empty() => Ok(1),
             _ => Err(Malformed),
         },
