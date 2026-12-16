@@ -4,8 +4,10 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, read_text
 from loaf.store.path import StorePath as Path
 
-const FORMAT: str = "incan.segment-store/8"
-const MANAGED_FORMAT: str = "incan.segment-store/9"
+const FORMAT: str = "incan.segment-store/10"
+const MANAGED_FORMAT: str = "incan.segment-store/11"
+const COMPACT_SEGMENT_FORMAT: str = "incan.segment-store/8"
+const COMPACT_SEGMENT_MANAGED_FORMAT: str = "incan.segment-store/9"
 const BINARY_INDEX_FORMAT: str = "incan.segment-store/6"
 const BINARY_INDEX_MANAGED_FORMAT: str = "incan.segment-store/7"
 const LEGACY_FORMAT: str = "incan.segment-store/4"
@@ -24,11 +26,12 @@ pub def check_format(root: Path) -> Result[None, StoreError]:
     text = read_text(marker)?
     version = text.strip()
     if root.managed_layouts and (
-        version == MANAGED_FORMAT or version == BINARY_INDEX_MANAGED_FORMAT or version == LEGACY_MANAGED_FORMAT
+        version == MANAGED_FORMAT or version == COMPACT_SEGMENT_MANAGED_FORMAT
+        or version == BINARY_INDEX_MANAGED_FORMAT or version == LEGACY_MANAGED_FORMAT
     ):
         return Ok(None)
     if (
-        version != FORMAT and version != BINARY_INDEX_FORMAT
+        version != FORMAT and version != COMPACT_SEGMENT_FORMAT and version != BINARY_INDEX_FORMAT
         and version != LEGACY_FORMAT and version != PAGE_FILE_FORMAT
     ):
         return Err(failure(StoreFailure.Format, marker.value, f"unsupported store format {version}"))

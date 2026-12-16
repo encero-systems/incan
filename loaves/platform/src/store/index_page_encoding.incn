@@ -1,0 +1,101 @@
+"""Write immutable index pages with a single optional prefix and independently addressed suffixes."""
+
+from rust::std::primitive import str as NativeText
+from rust::std::string import String as RustString
+from rust::std::vec import Vec
+from loaf.store.bytes import append_bytes, append_digest, append_u64
+from loaf.store.index import Location, Page
+
+pub const INDEX_MAGIC: bytes = b"INCIDX\x00"
+pub const PAGE_VERSION_BYTE: int = 7
+pub const PAGE_FILE_VERSION: u8 = 1u8
+const PACKED_PAGE_VERSION: u8 = 2u8
+pub const BINARY_LEAF_VERSION: u8 = 6u8
+pub const PREFIX_PAGE_VERSION: u8 = 7u8
+pub const INDEX_HEADER_BYTES: int = 24
+pub const PREFIX_LENGTH_BYTES: int = 8
+pub const NAME_BYTES: int = 64
+
+
+pub def encode_page(page: Page) -> Result[bytes, str]:
+    """Pack a page, writing the common key prefix only when it reduces the total encoded length."""
+    width = shared_prefix_width(page)
+    return encode_index_page(page, width, false)
+
+
+pub def encode_page_file(page: Page) -> Result[bytes, str]:
+    """Keep the original standalone representation when replacing a legacy page file."""
+    return encode_index_page(page, 0, true)
+
+
+def shared_prefix_width(page: Borrowed[Page]) -> int:
+    """Find the UTF-8 prefix shared by the first and last keys in an already sorted page."""
+    count = len(page.entries)
+    if count < 2:
+        return 0
+    first = RustString.as_bytes(page.entries[0].key)
+    last = RustString.as_bytes(page.entries[count - 1].key)
+    limit = min([int(first.len()), int(last.len())])
+    mut width = 0
+    while width < limit and first[width] == last[width]:
+        width += 1
+    # A byte shared by different multibyte characters cannot be cut off from either key.
+    while width > 0 and not NativeText.is_char_boundary(page.entries[0].key, width.saturating_resize[usize]()):
+        width -= 1
+    if width * (count - 1) <= PREFIX_LENGTH_BYTES:
+        return 0
+    return width
+
+
+def encode_index_page(page: Page, prefix_width: int, standalone: bool) -> Result[bytes, str]:
+    """Write the header and shared prefix followed by one directly addressable entry per key."""
+    mut buffer: list[u8] = []
+    append_bytes(buffer, INDEX_MAGIC)
+    binary = page.level == 0
+    version = match (prefix_width > 0, binary, standalone):
+        (true, _, _) => PREFIX_PAGE_VERSION
+        (_, true, _) => BINARY_LEAF_VERSION
+        (_, _, true) => PAGE_FILE_VERSION
+        _ => PACKED_PAGE_VERSION
+    buffer.append(version)
+    append_u64(buffer, page.level, "index")?
+    append_u64(buffer, len(page.entries), "index")?
+    skip = prefix_width.saturating_resize[usize]()
+    if prefix_width > 0:
+        append_u64(buffer, prefix_width, "index prefix")?
+        prefix = RustString.as_bytes(page.entries[0].key).split_at(skip).0
+        Vec.extend_from_slice(buffer, prefix)
+    for entry in page.entries:
+        key = RustString.as_bytes(entry.key).split_at(skip).1
+        append_u64(buffer, len(key), "index key")?
+        Vec.extend_from_slice(buffer, key)
+        match entry.location:
+            Some(location) => append_location(buffer, location)?
+            None =>
+                child = RustString.as_bytes(entry.child)
+                if version == PAGE_FILE_VERSION:
+                    if int(child.len()) != NAME_BYTES:
+                        return Err("a legacy page's child must name a standalone page")
+                else:
+                    append_u64(buffer, int(child.len()), "index child")?
+                Vec.extend_from_slice(buffer, child)
+    return Ok(buffer)
+
+
+def append_location(mut buffer: list[u8], location: Location) -> Result[None, str]:
+    """Write the packed leaf's binary segment locator and existing frame binding."""
+    append_digest(buffer, location.segment)?
+    append_u64(buffer, location.physical_offset(), "index")?
+    append_u64(buffer, location.length, "index")?
+    append_bytes(buffer, location.digest)
+    if location.is_cell_value():
+        buffer.append(4u8)
+    elif location.is_embedded():
+        buffer.append(3u8)
+    elif location.is_shared():
+        buffer.append(2u8)
+    elif location.tombstone:
+        buffer.append(1u8)
+    else:
+        buffer.append(0u8)
+    return Ok(None)

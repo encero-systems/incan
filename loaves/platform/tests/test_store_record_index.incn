@@ -4,8 +4,18 @@ from loaf.error_text import store_result
 from loaf.store import (
     BindingLookup, begin_compared, commit, lookup_binding, read_counts, snapshot, stage_delete, stage_put,
 )
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from loaf.store.files import index_failure, io_failure
+from loaf.store.index import (
+    Entry, IndexCursor, Page, encode_page_file, entries_with_prefixes, find, first_stored_key,
+    limited_entries_with_prefix, page_path, page_reads, page_working_bytes, read_transient_page_with_bytes,
+)
+from loaf.store.index_maintenance import read_budgeted_page
 from loaf.store.memory import root
+from loaf.store.path import StorePath
 from loaf.store.record_index import RecordIndex
+from loaf.store.work_budget import WorkBudget
 
 
 pub def test_identity_index_reads_one_mapping_and_one_record_at_the_selected_revision() -> Result[None, str]:
@@ -69,3 +79,82 @@ pub def test_identity_index_reads_one_mapping_and_one_record_at_the_selected_rev
     assert len(unchanged.writes) == 0
     assert store_result(commit(unchanged))?.digest == retired.digest
     return Ok(None)
+
+
+pub def test_page_prefixes_keep_exact_and_range_seeks_on_the_same_pages() -> Result[None, str]:
+    """Compare packed prefix pages to an equivalent tree of independently stored full keys."""
+    store = root()
+    empty = store_result(snapshot(store))?
+    names = ["records/range"] + [f"records/range/é/{i}" for i in range(48)]
+    ordered = sorted(names + [f"records/range/ê/{i}" for i in range(47)])
+    mut writes = begin_compared(empty)
+    for key in ordered:
+        stage_put(writes, key, key.encode("utf-8"))
+    current = store_result(commit(writes))?
+    page, wire = store_result(read_transient_page_with_bytes(store, current.index).map_err(index_failure))?
+    full = unprefixed_tree(store, page)?
+    assert wire.read_u64_le(24) == Some(13u64), "the branch must include its shared UTF-8 prefix"
+    mapped_only = store_result(page_working_bytes(store, current.index).map_err(index_failure))?
+    budget = store_result(WorkBudget.open(mapped_only))?
+    assert read_budgeted_page(store, current.index, budget).is_err()
+    assert budget.remaining() == mapped_only, "a refused decode must release its mapped page charge"
+    for key in ordered + ["", "records/range/é", "records/range/ë", "records/rangf"]:
+        before = page_reads()
+        full_key = store_result(find(store, full, key).map_err(index_failure))?
+        full_pages = page_reads() - before
+        after = page_reads()
+        packed_key = store_result(find(store, current.index, key).map_err(index_failure))?
+        assert page_reads() - after == full_pages
+        match (full_key, packed_key):
+            (Some(full_location), Some(packed_location)) =>
+                assert full_location.digest == packed_location.digest
+            (None, None) => pass
+            _ => return Err(f"prefixed point seek changed the result for {key}")
+        first_full = store_result(first_stored_key(store, full, key).map_err(index_failure))?
+        assert store_result(first_stored_key(store, current.index, key).map_err(index_failure))? == first_full
+
+    for prefix in ["", "records", "records/range", "records/range/é", "records/range/ê/3", "records/range/ë"]:
+        for lower in [prefix, prefix + "/3"]:
+            before = page_reads()
+            full_keys = cursor_names(IndexCursor.seek(store, full, prefix, lower))?
+            full_pages = page_reads() - before
+            after = page_reads()
+            packed_keys = cursor_names(IndexCursor.seek(store, current.index, prefix, lower))?
+            assert page_reads() - after == full_pages and packed_keys == full_keys
+        full_limited = store_result(limited_entries_with_prefix(store, full, prefix, 7).map_err(index_failure))?
+        limited = store_result(limited_entries_with_prefix(store, current.index, prefix, 7).map_err(index_failure))?
+        assert [entry.key for entry in full_limited] == [entry.key for entry in limited]
+
+    prefixes = ["records/range/é/1", "records/range/ê", "records/range/ë"]
+    combined = store_result(entries_with_prefixes(store, current.index, prefixes).map_err(index_failure))?
+    full_combined = store_result(entries_with_prefixes(store, full, prefixes).map_err(index_failure))?
+    assert [entry.key for entry in combined] == [entry.key for entry in full_combined]
+    return Ok(None)
+
+
+def unprefixed_tree(store: StorePath, page: Page) -> Result[str, str]:
+    """Keep the live tree's boundaries while saving its same entries in the standalone layout."""
+    mut children: list[Entry] = []
+    assert page.level == 1
+    for entry in page.entries:
+        leaf, _ = store_result(read_transient_page_with_bytes(store, entry.child).map_err(index_failure))?
+        assert leaf.level == 0
+        children.append(Entry(key=entry.key, location=None, child=store_page_file(store, leaf)?))
+    return store_page_file(store, Page(level=page.level, entries=children))
+
+
+def store_page_file(store: StorePath, page: Page) -> Result[str, str]:
+    """Install one immutable comparison page at its authenticated address."""
+    data = encode_page_file(page)?
+    digest = hexlify(sha256.digest(data))
+    path = page_path(store, digest)
+    store_result(path.store_write_bytes(data).map_err((error) => io_failure(path, error)))?
+    return Ok(digest)
+
+
+def cursor_names(mut cursor: IndexCursor) -> Result[list[str], str]:
+    """Collect the complete ordered range through the normal seek cursor."""
+    mut keys: list[str] = []
+    while let Some(entry) = store_result(cursor.next().map_err(index_failure))?:
+        keys.append(entry.key)
+    return Ok(keys)

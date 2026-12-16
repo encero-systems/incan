@@ -25,7 +25,8 @@ from loaf.store.files import place_barriered, publication_boundary, remove_tree,
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.history import HistorySelection, current_revision, settle_all, settle_history
 from loaf.store.history_state import HistoryPolicy
-from loaf.store.index import IndexCursor, Location, page_directory, page_file, page_working_bytes, read_transient_page
+from loaf.store.index import IndexCursor, Location, page_directory, page_file
+from loaf.store.index_maintenance import read_budgeted_page
 from loaf.store.repacking import Repacking
 from loaf.store.path import StoreDirectory, StorePath as Path, directory_entry_bytes
 from loaf.store.reader_leases import ReaderStatus, probe_reader
@@ -428,9 +429,7 @@ def mark_selection(
         marked.work.release(inventory_bytes(name))?
         if name == "" or name in marked.pages:
             continue
-        scratch = page_working_bytes(view.root, name).map_err(index_failure)?
-        marked.work.reserve(scratch, "collection mark page")?
-        page = read_transient_page(view.root, name).map_err(index_failure)?
+        scratch, page, _ = read_budgeted_page(view.root, name, marked.work)?
         retain_name(marked.work, marked.pages, name)?
         retain_name(marked.work, marked.files, page_file(view.root, name).map_err(index_failure)?.value)?
         for entry in page.entries:

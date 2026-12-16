@@ -1,0 +1,36 @@
+"""Reserve scratch for transient index pages on their collection path."""
+
+from std.primitives.views import MappedView
+from loaf.store.files import StoreError, index_failure
+from loaf.store.index import Page, TransientPage, page_working_bytes
+from loaf.store.path import StorePath as Path
+from loaf.store.work_budget import WorkBudget
+
+
+pub def read_budgeted_page(
+    root: Path, reference: str, work: WorkBudget,
+) -> Result[tuple[int, Page, MappedView], StoreError]:
+    """Reserve the mapped layout, then account for expanded keys before decoding the owned page."""
+    charge = page_working_bytes(root, reference).map_err(index_failure)?
+    work.reserve(charge, reference)?
+    result = TransientPage.open(root, reference).map_err(index_failure).and_then(
+        (page) => decode_page(page, reference, work, charge),
+    )
+    if result.is_err():
+        work.release(charge)?
+    return result
+
+
+def decode_page(
+    page: TransientPage, reference: str, work: WorkBudget, charge: int,
+) -> Result[tuple[int, Page, MappedView], StoreError]:
+    """Charge the full key bytes before allocating the entries and return the reservation to the caller."""
+    expanded = page.extra_decode_bytes(work.remaining()).map_err(index_failure)?
+    if expanded > 0:
+        work.reserve(expanded, reference)?
+    match page.decode():
+        Ok((decoded, source)) => return Ok((charge + expanded, decoded, source))
+        Err(error) =>
+            if expanded > 0:
+                work.release(expanded)?
+            return Err(index_failure(error))

@@ -1,0 +1,47 @@
+"""Compare a seek key with an authenticated page prefix, then compare only suffixes."""
+
+from rust::std::cmp import Ord, Ordering
+from rust::std::str import from_utf8
+from rust::std::string import String as RustString
+from std.primitives.views import MappedView
+
+
+pub model PageQuery:
+    """The search key's position around the page prefix and where to split its suffix."""
+
+    pub order: Ordering = Ordering.Equal
+    pub skip: usize = 0usize
+    pub covers_prefix: bool = false
+
+    @staticmethod
+    pub def against(prefix: Option[MappedView], wanted: str) -> Self:
+        """Compare common-length byte heads once, including a bound shorter than the page prefix."""
+        if let Some(shared) = prefix:
+            key = RustString.as_bytes(wanted)
+            page = shared.0.as_bytes()
+            width = min([int(key.len()), int(page.len())]).saturating_resize[usize]()
+            order = Ord.cmp(key.split_at(width).0, page.split_at(width).0)
+            if order == Ordering.Equal and key.len() < page.len():
+                return PageQuery(order=Ordering.Less, covers_prefix=true)
+            return PageQuery(order=order, skip=width)
+        return PageQuery()
+
+    pub def matches(self, candidate: MappedView, wanted: str) -> bool:
+        """Whether the complete key begins with the requested prefix after the common bytes are accounted for."""
+        if self.covers_prefix:
+            return true
+        if self.order != Ordering.Equal:
+            return false
+        return candidate.0.as_bytes().starts_with(RustString.as_bytes(wanted).split_at(self.skip).1)
+
+    pub def compare(self, candidate: MappedView, wanted: str) -> Ordering:
+        """Compare a wanted key to this one slot without visiting predecessor slots."""
+        if self.order != Ordering.Equal:
+            return self.order
+        return Ord.cmp(RustString.as_bytes(wanted).split_at(self.skip).1, candidate.0.as_bytes())
+
+
+pub def validate_key_bytes(value: MappedView) -> Result[None, str]:
+    """Require the shared prefix and each suffix to end at valid UTF-8 boundaries."""
+    _ = from_utf8(value.0.as_bytes()).map_err((_) => "key is not valid UTF-8")?
+    return Ok(None)

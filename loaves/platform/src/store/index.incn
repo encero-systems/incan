@@ -11,7 +11,8 @@ commit installs one index file however many leaves its keys reach. A page refere
 inside the pack being written it is `:offset:length:digest`, the pack it lies in. A store written before packs names
 its pages by their digest alone, one `indexes/<digest>.page` file each; those references stay readable.
 
-Page layout (little-endian): magic, level (0 for a leaf), entry count, then per entry the full key's length and bytes,
+Page layout (little-endian): magic, level (0 for a leaf), entry count, then an optional shared key prefix.
+Each entry holds its key suffix's length and bytes,
 then for a leaf the frame's segment digest, offset, length, SHA-256 and kind byte, or for an inner page the child's
 reference: its length and bytes (a page file's page: the child's 64-character name). Entries are sorted by key, and
 an inner entry's key is the smallest key below its child.
@@ -25,26 +26,34 @@ cannot reach an answer.
 """
 
 from rust::std::cell import RefCell
-from rust::std::str import from_utf8
+from rust::std::cmp import Ordering
 from rust::std::ops import Deref, DerefMut
 from rust::std::rc import Rc
+from rust::std::str import from_utf8
 from rust::std::sync import Arc
 from rust::std::string import String as RustString
+from rust::std::vec import Vec
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedFile, MappedView
-from loaf.store.bytes import append_bytes, append_digest, append_u64
+from loaf.store.bytes import append_bytes
 from loaf.store.failure_kind import StoreFailure
+from loaf.store.index_page_encoding import (
+    BINARY_LEAF_VERSION, INDEX_HEADER_BYTES, INDEX_MAGIC, NAME_BYTES, PAGE_FILE_VERSION, PAGE_VERSION_BYTE,
+    PREFIX_LENGTH_BYTES, PREFIX_PAGE_VERSION,
+)
+pub from loaf.store.index_page_encoding import encode_page, encode_page_file
+from loaf.store.index_page_query import PageQuery, validate_key_bytes
 from loaf.store.path import StoreIoError, StorePath as Path
 from loaf.store.segment_reads import open_segment
 
 const FANOUT: int = 32
-const NAME_BYTES: int = 64
 const DIGEST_BYTES: int = 32
 # The checked pages one process keeps; a process that meets more starts again from none.
 const CHECKED_PAGE_LIMIT: int = 2048
 const LOOKUP_ENTRY_LIMIT: int = 512
 const LOOKUP_TEXT_LIMIT: int = 262144
+const PAGE_DECODE_MULTIPLIER: int = 16
 # Where each part sits in a packed page reference `PACK:OFFSET:LENGTH:DIGEST`.
 pub const REFERENCE_PACK_PART: int = 0
 pub const REFERENCE_OFFSET_PART: int = 1
@@ -56,8 +65,6 @@ pub const REFERENCE_DIGEST_PART: int = 3
 # This keeps Location's native carrier stable. On disk, the location kind carries the distinction.
 const WHOLE_VALUE_OFFSET: int = -1
 pub const CELL_VALUE_OFFSET: int = 4611686018427387904
-const PAGE_VERSION_BYTE: int = 7
-const BINARY_LEAF_VERSION: u8 = 6
 
 
 pub model Location:
@@ -161,6 +168,7 @@ model Layout:
     spans: Arc[list[Span]]
     version: int
     pack: str
+    prefix: Option[MappedView]
 
 
 model PageLocation:
@@ -428,19 +436,25 @@ def select_span(page: Borrowed[Layout], wanted: str, floor: bool) -> Result[Opti
 
 def seek_position(page: Borrowed[Layout], wanted: str) -> Result[tuple[int, bool], str]:
     """Find a key or its insertion point using the authenticated key spans in place."""
+    return seek_suffix(page, wanted, PageQuery.against(page.prefix, wanted))
+
+
+def seek_suffix(page: Borrowed[Layout], wanted: str, query: PageQuery) -> Result[tuple[int, bool], str]:
+    """Apply the usual binary search to suffixes after comparing the page prefix once."""
+    if query.order == Ordering.Less:
+        return Ok((0, false))
+    if query.order == Ordering.Greater:
+        return Ok((len(page.spans.as_ref()), false))
     mut lower = 0
     mut upper = len(page.spans.as_ref())
     while lower < upper:
         middle = (lower + upper) // 2
         span = page.spans.as_ref()[middle]
         candidate = key_view(page.view, span)?
-        text = from_utf8(candidate.0.as_bytes()).map_err((_) => "key is not valid UTF-8")?
-        if text < wanted:
-            lower = middle + 1
-        elif text > wanted:
-            upper = middle
-        else:
-            return Ok((middle, true))
+        match query.compare(candidate, wanted):
+            Ordering.Greater => lower = middle + 1
+            Ordering.Less => upper = middle
+            Ordering.Equal => return Ok((middle, true))
     return Ok((lower, false))
 
 
@@ -465,6 +479,7 @@ model CursorPage:
     pub layout: Layout
     pub next: int
     pub working_bytes: int = 0
+    pub prefix_query: PageQuery
 
 
 pub class IndexCursor:
@@ -504,7 +519,7 @@ pub class IndexCursor:
             parent.next += 1
             self.stack[last] = parent
             if parent.layout.level == 0:
-                if not has_key_prefix(parent.layout.view, span, self.prefix).map_err(
+                if not has_key_prefix(parent.layout.view, span, self.prefix, parent.prefix_query).map_err(
                     (detail) => malformed_at(parent.reference, detail),
                 )?:
                     self.stack = []
@@ -528,14 +543,24 @@ pub class IndexCursor:
             return Err(malformed_at(reference, "index depth exceeds its supported range"))
         if len(self.stack) > 0 and self.stack[len(self.stack) - 1].layout.level != page.level + 1:
             return Err(malformed_at(reference, "a child has the wrong index level"))
+        prefix_query = match page.level == 0:
+            true => PageQuery.against(page.prefix, self.prefix)
+            false => PageQuery()
         mut position = 0
         if seek and self.lower != "":
-            boundary, exact = seek_position(page, self.lower).map_err((detail) => malformed_at(reference, detail))?
+            lower_query = match page.level == 0 and self.lower == self.prefix:
+                true => prefix_query
+                false => PageQuery.against(page.prefix, self.lower)
+            boundary, exact = seek_suffix(page, self.lower, lower_query).map_err(
+                (detail) => malformed_at(reference, detail),
+            )?
             position = boundary
             if page.level > 0 and not exact and position > 0:
                 position -= 1
         self.working_bytes += reserved
-        self.stack.append(CursorPage(reference=reference, layout=page, next=position, working_bytes=reserved))
+        self.stack.append(CursorPage(
+            reference=reference, layout=page, next=position, working_bytes=reserved, prefix_query=prefix_query,
+        ))
         if seek and page.level > 0 and position < len(page.spans.as_ref()):
             self.stack[len(self.stack) - 1].next += 1
             child = child_at(page, page.spans.as_ref()[position]).map_err((detail) => malformed_at(reference, detail))?
@@ -552,7 +577,7 @@ pub def first_stored_key(root: Path, top: str, lower: str) -> Result[Option[str]
     if page.level == 0:
         if position == len(page.spans.as_ref()):
             return Ok(None)
-        key = key_at(page.view, page.spans.as_ref()[position]).map_err((detail) => malformed_at(top, detail))?
+        key = key_at(page, page.spans.as_ref()[position]).map_err((detail) => malformed_at(top, detail))?
         return Ok(Some(key))
     mut start = position.clone()
     if not exact and start > 0:
@@ -589,13 +614,14 @@ def prefix_entries_below(root: Path, reference: str, prefixes: list[str]) -> Res
     mut entries: list[Entry] = []
     mut children: Dict[int, list[str]] = {}
     for prefix in prefixes:
-        boundary, exact = seek_position(page, prefix).map_err((detail) => malformed_at(reference, detail))?
+        query = PageQuery.against(page.prefix, prefix)
+        boundary, exact = seek_suffix(page, prefix, query).map_err((detail) => malformed_at(reference, detail))?
         mut start = boundary.clone()
         if page.level != 0 and not exact and start > 0:
             start -= 1
         for position in range(start, len(page.spans.as_ref())):
             span = page.spans.as_ref()[position]
-            if position >= boundary and not has_key_prefix(page.view, span, prefix).map_err(
+            if position >= boundary and not has_key_prefix(page.view, span, prefix, query).map_err(
                 (detail) => malformed_at(reference, detail),
             )?:
                 break
@@ -618,11 +644,12 @@ pub def limited_entries_with_prefix(root: Path, top: str, prefix: str, limit: in
     if top == "":
         return Ok(result)
     page = mapped_page(root, top)?
-    boundary, exact = seek_position(page, prefix).map_err((detail) => malformed_at(top, detail))?
+    query = PageQuery.against(page.prefix, prefix)
+    boundary, exact = seek_suffix(page, prefix, query).map_err((detail) => malformed_at(top, detail))?
     if page.level == 0:
         for index in range(boundary, len(page.spans.as_ref())):
             span = page.spans.as_ref()[index]
-            if not has_key_prefix(page.view, span, prefix).map_err((detail) => malformed_at(top, detail))?:
+            if not has_key_prefix(page.view, span, prefix, query).map_err((detail) => malformed_at(top, detail))?:
                 break
             result.append(entry_at(page, span).map_err((detail) => malformed_at(top, detail))?)
             if limit > 0 and len(result) == limit:
@@ -634,7 +661,9 @@ pub def limited_entries_with_prefix(root: Path, top: str, prefix: str, limit: in
         start -= 1
     for index in range(start, len(page.spans.as_ref())):
         span = page.spans.as_ref()[index]
-        if index >= boundary and not has_key_prefix(page.view, span, prefix).map_err((detail) => malformed_at(top, detail))?:
+        if index >= boundary and not has_key_prefix(page.view, span, prefix, query).map_err(
+            (detail) => malformed_at(top, detail),
+        )?:
             break
         child = child_at(page, span).map_err((detail) => malformed_at(top, detail))?
         mut remaining = 0
@@ -646,11 +675,9 @@ pub def limited_entries_with_prefix(root: Path, top: str, prefix: str, limit: in
     return Ok(result)
 
 
-def has_key_prefix(view: MappedView, span: Span, prefix: str) -> Result[bool, str]:
-    """Compare a prevalidated key in place without allocating an owned string."""
-    candidate = key_view(view, span)?
-    text = from_utf8(candidate.0.as_bytes()).map_err((_) => "key is not valid UTF-8")?
-    return Ok(text.startswith(prefix))
+def has_key_prefix(view: MappedView, span: Span, prefix: str, query: PageQuery) -> Result[bool, str]:
+    """Check a prefix on one prevalidated slot using the comparison already made for this page."""
+    return Ok(query.matches(key_view(view, span)?, prefix))
 
 
 pub def entries_for_keys(root: Path, top: str, keys: list[str]) -> Result[list[Entry], IndexError]:
@@ -688,14 +715,21 @@ def selected_leaf_entries(page: Borrowed[Layout], keys: list[str]) -> Result[lis
     """Compare borrowed ordered keys and copy only selected locations, still validating all segment names."""
     mut result: list[Entry] = []
     mut wanted = 0
+    mut query = PageQuery.against(page.prefix, keys[0])
     for span in page.spans.as_ref():
         candidate = key_view(page.view, span)?
-        text = from_utf8(candidate.0.as_bytes()).map_err((_) => "not text")?
-        while wanted < len(keys) and text > keys[wanted]:
+        mut found = false
+        while wanted < len(keys):
+            order = query.compare(candidate, keys[wanted])
+            if order != Ordering.Less:
+                found = order == Ordering.Equal
+                break
             wanted += 1
-        if wanted < len(keys) and text == keys[wanted]:
+            if wanted < len(keys):
+                query = PageQuery.against(page.prefix, keys[wanted])
+        if found:
             result.append(entry_at(page, span)?)
-        elif page.view.read_u8(PAGE_VERSION_BYTE) != Some(BINARY_LEAF_VERSION):
+        elif leaf_segment_width(page.view) == NAME_BYTES:
             # Layout already checked the extent of the numeric fields, digest and kind byte.
             segment = field_view(page.view, span.field, NAME_BYTES)?
             _ = from_utf8(segment.0.as_bytes()).map_err((_) => "not text")?
@@ -713,9 +747,9 @@ pub def page_working_bytes(root: Path, reference: str) -> Result[int, IndexError
     mut length = location.length.clone()
     if length < 0:
         length = location.file.store_stat().map_err((error) => unreadable(location.file, error))?.length
-    if length > (9223372036854775807 - 4096) // 16:
+    if length > (9223372036854775807 - 4096) // PAGE_DECODE_MULTIPLIER:
         return Err(IndexError(kind=StoreFailure.Busy, object=reference, detail="index page exceeds working range"))
-    return Ok(4096 + length * 16)
+    return Ok(4096 + length * PAGE_DECODE_MULTIPLIER)
 
 
 pub def read_transient_page(root: Path, reference: str) -> Result[Page, IndexError]:
@@ -725,8 +759,36 @@ pub def read_transient_page(root: Path, reference: str) -> Result[Page, IndexErr
 
 pub def read_transient_page_with_bytes(root: Path, reference: str) -> Result[tuple[Page, MappedView], IndexError]:
     """Keep the original authenticated bytes with the decoded collection page so a move can reuse its digest."""
-    layout = mapped_page(root, reference, keep=false)?
-    return Ok((decoded_page(layout, reference)?, layout.view))
+    return TransientPage.open(root, reference).and_then((page) => page.decode())
+
+
+pub model TransientPage:
+    """An authenticated page held only until the current maintenance operation finishes decoding it."""
+
+    layout: Layout
+    reference: str
+
+    @staticmethod
+    pub def open(root: Path, reference: str) -> Result[Self, IndexError]:
+        """Authenticate and lay out a maintenance page before decoding its owned keys."""
+        layout = mapped_page(root, reference, keep=false)?
+        return Ok(TransientPage(layout=layout, reference=reference))
+
+    pub def extra_decode_bytes(self, available: int) -> Result[int, IndexError]:
+        """Account for the prefix copies needed by owned keys, within the supplied working allowance."""
+        if let Some(prefix) = self.layout.prefix:
+            repeats = max([0, len(self.layout.spans.as_ref()) - 1])
+            allowance = available // PAGE_DECODE_MULTIPLIER + PREFIX_LENGTH_BYTES
+            if repeats > 0 and prefix.len() > allowance // repeats:
+                return Err(IndexError(
+                    kind=StoreFailure.Busy, object=self.reference, detail="expanded index keys exceed working allowance",
+                ))
+            return Ok(max([0, prefix.len() * repeats - PREFIX_LENGTH_BYTES]) * PAGE_DECODE_MULTIPLIER)
+        return Ok(0)
+
+    pub def decode(self) -> Result[tuple[Page, MappedView], IndexError]:
+        """Decode the entries alongside the original bytes so unchanged pages can be relocated intact."""
+        return Ok((decoded_page(self.layout, self.reference)?, self.layout.view))
 
 
 def decoded_page(page: Layout, reference: str) -> Result[Page, IndexError]:
@@ -792,28 +854,32 @@ pub def view_digest(view: MappedView) -> bytes:
 
 def layout(view: MappedView, pack: str) -> Result[Layout, str]:
     """Validate the ordered UTF-8 keys and record the bounds of each entry in the checked page."""
-    if view.len() < 24:
+    if view.len() < INDEX_HEADER_BYTES or not view.0.as_bytes().starts_with(INDEX_MAGIC):
         return Err("not an index page")
-    magic = scalar(view, 0)?
-    mut version = 0
-    if (
-        magic == u64_at(page_magic(), 0)?
-        or magic == u64_at(shared_page_magic(), 0)?
-        or magic == u64_at(range_page_magic(), 0)?
-        or magic == u64_at(packed_page_magic(), 0)?
-        or magic == u64_at(binary_leaf_magic(), 0)?
-    ):
-        version = 2
-    elif magic == u64_at(page_file_magic(), 0)?:
-        version = 1
-    else:
+    wire = match view.read_u8(PAGE_VERSION_BYTE):
+        Some(found) => found
+        None => return Err("not an index page")
+    if wire < PAGE_FILE_VERSION or wire > PREFIX_PAGE_VERSION:
         return Err("not an index page")
+    version = match wire == PAGE_FILE_VERSION:
+        true => 1
+        false => 2
     level = scalar(view, 8)?
     segment_width = leaf_segment_width(view)
-    if level != 0 and segment_width == DIGEST_BYTES:
+    if level != 0 and wire == BINARY_LEAF_VERSION:
         return Err("binary segment digests require a leaf page")
     count = scalar(view, 16)?
-    mut offset = 24
+    mut offset = INDEX_HEADER_BYTES
+    mut shared: Option[MappedView] = None
+    if wire == PREFIX_PAGE_VERSION:
+        prefix_width = scalar(view, offset)?
+        offset += PREFIX_LENGTH_BYTES
+        if prefix_width <= 0 or prefix_width > view.len() - offset:
+            return Err("index key prefix runs past the page")
+        prefix = field_view(view, offset, prefix_width)?
+        validate_key_bytes(prefix)?
+        shared = Some(prefix)
+        offset += prefix_width
     mut spans: list[Span] = []
     mut previous: Option[MappedView] = None
     for _position in range(count):
@@ -842,12 +908,12 @@ def layout(view: MappedView, pack: str) -> Result[Layout, str]:
         offset = field + width
     if offset != view.len():
         return Err("trailing bytes")
-    return Ok(Layout(view=view, level=level, spans=Arc.new(spans), version=version, pack=pack))
+    return Ok(Layout(view=view, level=level, spans=Arc.new(spans), version=version, pack=pack, prefix=shared))
 
 
 def entry_at(page: Layout, span: Span) -> Result[Entry, str]:
     """One entry copied out of its page: the key, then the location of a leaf or the child of an inner page."""
-    key = key_at(page.view, span)?
+    key = key_at(page, span)?
     if page.level == 0:
         return Ok(Entry(key=key, location=Some(location_at(page.view, span)?), child=""))
     return Ok(Entry(key=key, location=None, child=child_at(page, span)?))
@@ -860,9 +926,17 @@ def key_view(view: MappedView, span: Span) -> Result[MappedView, str]:
         None => return Err("key runs past the page")
 
 
-def key_at(view: MappedView, span: Span) -> Result[str, str]:
+def key_at(page: Layout, span: Span) -> Result[str, str]:
     """One entry's full key, copied out."""
-    return text_of(copied(view, span.key, span.size)?)
+    if let Some(prefix) = page.prefix:
+        suffix = key_view(page.view, span)?
+        size = prefix.len() + suffix.len()
+        mut data: bytes = Vec.with_capacity(size.saturating_resize[usize]())
+        Vec.extend_from_slice(data, prefix.0.as_bytes())
+        Vec.extend_from_slice(data, suffix.0.as_bytes())
+        pages_read["copied"] = pages_read.get("copied", 0) + size
+        return text_of(data)
+    return text_of(copied(page.view, span.key, span.size)?)
 
 
 def child_at(page: Layout, span: Span) -> Result[str, str]:
@@ -900,13 +974,17 @@ def location_at(view: MappedView, span: Span) -> Result[Location, str]:
                     return Err("shared values must start at the beginning of their file")
                 return Ok(Location.shared_value(segment, length, digest))
             if kind == 3u8:
-                if start == 0 or version not in [Some(4u8), Some(5u8), Some(BINARY_LEAF_VERSION)]:
+                if start == 0 or version not in [
+                    Some(4u8), Some(5u8), Some(BINARY_LEAF_VERSION), Some(PREFIX_PAGE_VERSION),
+                ]:
                     return Err("embedded value has no range page or physical offset")
                 return Ok(Location.embedded_value(segment, start, length, digest))
             if start >= CELL_VALUE_OFFSET:
                 return Err("framed value offset exceeds supported file range")
             if kind == 4u8:
-                if start == 0 or length == 0 or version not in [Some(5u8), Some(BINARY_LEAF_VERSION)]:
+                if start == 0 or length == 0 or version not in [
+                    Some(5u8), Some(BINARY_LEAF_VERSION), Some(PREFIX_PAGE_VERSION),
+                ]:
                     return Err("packed value has no cell-backed page or physical extent")
                 return Ok(Location.cell_value(segment, start, length, digest))
             return Ok(Location(segment=segment, offset=start, length=length, digest=digest, tombstone=kind == 1u8))
@@ -914,7 +992,7 @@ def location_at(view: MappedView, span: Span) -> Result[Location, str]:
 
 def leaf_segment_width(view: MappedView) -> int:
     """Return the segment field width for this page's authenticated wire version."""
-    if view.read_u8(PAGE_VERSION_BYTE) == Some(BINARY_LEAF_VERSION):
+    if view.read_u8(PAGE_VERSION_BYTE) in [Some(BINARY_LEAF_VERSION), Some(PREFIX_PAGE_VERSION)]:
         return DIGEST_BYTES
     return NAME_BYTES
 
@@ -1173,116 +1251,8 @@ pub def packed_page(root: Path, reference: str) -> Result[tuple[str, int], Index
     return Ok((location.pack, location.length))
 
 
-# ---- Encoding ----
-
-
-pub def encode_page(page: Page) -> Result[bytes, str]:
-    """The canonical bytes of a page written into a pack."""
-    return encode_index_page(page, false)
-
-
-pub def encode_page_file(page: Page) -> Result[bytes, str]:
-    """Keep legacy branch references fixed-width when replacing a legacy page file's selected frames."""
-    return encode_index_page(page, true)
-
-
-def encode_index_page(page: Page, standalone: bool) -> Result[bytes, str]:
-    """Encode the existing standalone or packed representation for the selected backing."""
-    mut buffer: list[u8] = []
-    binary = page.level == 0
-    mut magic = page_magic()
-    if binary:
-        magic = binary_leaf_magic()
-    elif standalone:
-        magic = page_file_magic()
-    append_bytes(buffer, magic)
-    append_u64(buffer, page.level, "index")?
-    append_u64(buffer, len(page.entries), "index")?
-    for entry in page.entries:
-        key = entry.key.encode("utf-8")
-        append_u64(buffer, len(key), "index")?
-        append_bytes(buffer, key)
-        match entry.location:
-            Some(location) =>
-                if binary:
-                    append_digest(buffer, location.segment)?
-                else:
-                    append_bytes(buffer, location.segment.encode("utf-8"))
-                append_u64(buffer, location.physical_offset(), "index")?
-                append_u64(buffer, location.length, "index")?
-                append_bytes(buffer, location.digest)
-                if location.is_cell_value():
-                    if not binary:
-                        buffer[PAGE_VERSION_BYTE] = packed_page_magic()[PAGE_VERSION_BYTE]
-                    append_bytes(buffer, b"\x04")
-                elif location.is_embedded():
-                    if buffer[PAGE_VERSION_BYTE] < range_page_magic()[PAGE_VERSION_BYTE]:
-                        buffer[PAGE_VERSION_BYTE] = range_page_magic()[PAGE_VERSION_BYTE]
-                    append_bytes(buffer, b"\x03")
-                elif location.is_shared():
-                    if buffer[PAGE_VERSION_BYTE] < shared_page_magic()[PAGE_VERSION_BYTE]:
-                        buffer[PAGE_VERSION_BYTE] = shared_page_magic()[PAGE_VERSION_BYTE]
-                    append_bytes(buffer, b"\x02")
-                elif location.tombstone:
-                    append_bytes(buffer, b"\x01")
-                else:
-                    append_bytes(buffer, b"\x00")
-            None =>
-                child = entry.child.encode("utf-8")
-                if standalone:
-                    if len(child) != NAME_BYTES:
-                        return Err("a legacy page's child must name a standalone page")
-                else:
-                    append_u64(buffer, len(child), "index")?
-                append_bytes(buffer, child)
-    return Ok(buffer)
-
-
-def page_magic() -> bytes:
-    """The header every page in a pack starts with: inner entries name their child by a length-prefixed reference."""
-    return b"INCIDX\x00\x02"
-
-
-def shared_page_magic() -> bytes:
-    """Identify a page with shared payload locations so earlier readers refuse its new location kind."""
-    return b"INCIDX\x00\x03"
-
-
-def range_page_magic() -> bytes:
-    """Fence leaf pages containing raw ranges from readers that require a key prefix at every offset."""
-    return b"INCIDX\x00\x04"
-
-
-def packed_page_magic() -> bytes:
-    """Fence cell-backed locations from readers that require one contiguous logical value."""
-    return b"INCIDX\x00\x05"
-
-
-def binary_leaf_magic() -> bytes:
-    """Identify a leaf with binary segment digests and all existing location kinds."""
-    return b"INCIDX\x00\x06"
-
-
-def page_file_magic() -> bytes:
-    """The header of a page file from a store written before packs: inner entries name a 64-character page file."""
-    return b"INCIDX\x00\x01"
-
-
 def text_of(data: bytes) -> Result[str, str]:
     """`data` as UTF-8 text."""
     match RustString.from_utf8(data):
         Ok(text) => return Ok(str(text))
         Err(_) => return Err("not text")
-
-
-def u64_at(data: bytes, offset: int) -> Result[int, str]:
-    """One little-endian u64 at `offset`, when eight bytes are there."""
-    if offset < 0 or offset + 8 > len(data):
-        return Err("field runs past the page")
-    return Ok(
-        int(data[offset]) + int(data[offset + 1]) * 256 + int(data[offset + 2]) * 65536 + int(data[offset + 3]) * 16777216 + int(
-            data[offset + 4],
-        ) * 4294967296 + int(data[offset + 5]) * 1099511627776 + int(data[offset + 6]) * 281474976710656 + int(
-            data[offset + 7],
-        ) * 72057594037927936,
-    )

@@ -11,8 +11,8 @@ from loaf.store.files import (
 )
 from loaf.store.index import (
     Page, encode_page, encode_page_file, installed_reference, pack_path, packed_page, page_digest, page_file, page_path,
-    page_working_bytes, read_transient_page_with_bytes,
 )
+from loaf.store.index_maintenance import read_budgeted_page
 from loaf.store.path import StoreIoError, StorePath as Path
 from loaf.store.range_relocation import FrameRelocation
 from loaf.store.segment_data import SegmentData
@@ -294,10 +294,7 @@ pub class Repacking:
 
     def open_page(self, reference: str) -> Result[tuple[int, Page, MappedView], StoreError]:
         """Authenticate one source page and account for decode scratch until the caller finishes."""
-        charge = page_working_bytes(self.root, reference).map_err(index_failure)?
-        self.work.reserve(charge, reference)?
-        page, source = read_transient_page_with_bytes(self.root, reference).map_err(index_failure)?
-        return Ok((charge, page, source))
+        return read_budgeted_page(self.root, reference, self.work)
 
 
 def pack_stat_failure(path: Path, error: StoreIoError) -> StoreError:
