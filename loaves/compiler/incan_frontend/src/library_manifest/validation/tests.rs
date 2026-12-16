@@ -73,7 +73,7 @@ fn digests_accept_only_the_lowercase_form_writers_emit() -> Result<(), Box<dyn s
     Ok(())
 }
 
-/// Keep native bytes while requiring one authenticated, non-executable provenance for checked source metadata.
+/// Reopen predecessor and typed vocabularies with the same checked producer authority and grammar.
 #[test]
 fn vocabulary_records_preserve_native_and_checked_provenance() -> Result<(), Box<dyn std::error::Error>> {
     let mut document = serde_json::json!({
@@ -88,7 +88,45 @@ fn vocabulary_records_preserve_native_and_checked_provenance() -> Result<(), Box
     });
     let prior_native = fact_value::encode(&document)?;
     let native = VocabExports::decode_fact_value(&prior_native, "catalog")?;
-    assert_eq!(native.encode_fact_value()?, prior_native);
+    let native_typed = native.encode_fact_value()?;
+    assert_eq!(VocabExports::decode_fact_value(&native_typed, "catalog")?, native);
+    let restored = internal_models_native::library_fact_values::read_value(&native_typed)?;
+    assert_eq!(
+        internal_models_native::library_fact_values::encode_value(&restored)?,
+        prior_native
+    );
+
+    let mut rich = native.clone();
+    rich.dsl_surfaces.push(
+        incan_vocab::DslSurface::on_import("catalog").with_declaration(
+            incan_vocab::DeclarationSurface::new("catalog")
+                .with_declaration(incan_vocab::DeclarationSurface::new("row").in_block("catalog")),
+        ),
+    );
+    rich.provider_manifest.modules.push(incan_vocab::ModuleExport {
+        path: "catalog".into(),
+        functions: vec![incan_vocab::FunctionExport {
+            name: "rows".into(),
+            return_type: Some(incan_vocab::TypeRef::Optional(Box::new(incan_vocab::TypeRef::Generic(
+                "list".into(),
+                vec![incan_vocab::TypeRef::Union(vec![
+                    incan_vocab::TypeRef::Named("str".into()),
+                    incan_vocab::TypeRef::Named("int".into()),
+                ])],
+            )))),
+            ..incan_vocab::FunctionExport::default()
+        }],
+        ..incan_vocab::ModuleExport::default()
+    });
+    let prior_rich = fact_value::encode(&crate::library_manifest::wire::RawVocabExports::from_semantic(&rich))?;
+    let typed_rich = rich.encode_fact_value()?;
+    assert_eq!(VocabExports::decode_fact_value(&typed_rich, "catalog")?, rich);
+    let restored = internal_models_native::library_fact_values::read_value(&typed_rich)?;
+    assert_eq!(
+        internal_models_native::library_fact_values::encode_value(&restored)?,
+        prior_rich
+    );
+    println!("vocabulary logical bytes {} -> {}", prior_rich.len(), typed_rich.len());
 
     let decode = |value: &serde_json::Value| VocabExports::decode_fact_value(&fact_value::encode(value)?, "catalog");
 
@@ -100,6 +138,10 @@ fn vocabulary_records_preserve_native_and_checked_provenance() -> Result<(), Box
     });
     let worker = decode(&document)?;
     assert!(worker.desugarer_artifact.is_some(), "native worker disappeared");
+    assert_eq!(
+        VocabExports::decode_fact_value(&worker.encode_fact_value()?, "catalog")?,
+        worker
+    );
     let artifact = document["desugarer_artifact"].clone();
     document = original;
     document
