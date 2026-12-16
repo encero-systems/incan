@@ -13,7 +13,7 @@ use incan_lang::interop::{RustImplementedTrait, RustItemKind, RustItemMetadata, 
 use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration,
 };
-use internal_models_native::library_fact_values::{Metadata, decode_projected, read_embedded, restore_projected};
+use internal_models_native::library_fact_values::{Metadata, decode_projected, restore_projected};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -761,7 +761,10 @@ impl NativeLibraryReader {
             || {
                 let signature = self.read_definition(defining_library(key)?, key)?.signature;
                 let source_bytes = signature.len();
-                Ok((read_embedded(signature).map_err(invalid)?, source_bytes))
+                Ok((
+                    internal_models_native::library_trait_implementation::read_metadata(signature).map_err(invalid)?,
+                    source_bytes,
+                ))
             },
         )?;
         // The name projection owns its copy. The memo retains the authenticated names for other consumers.
