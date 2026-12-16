@@ -6,7 +6,6 @@ The dependency commands (RFC 118, RFC 125): `oven dependency add|list|remove`, w
 
 from rust::std::io import IsTerminal, Write, stderr, stdin
 from rust::std::string import String as RustString
-from rust::std::time import SystemTime, UNIX_EPOCH
 from std.fs import Path
 from cli_help import refused_option
 from closure_launcher_binding import lock_project
@@ -25,8 +24,7 @@ from dependency_plans import (
     registry_dependencies,
     short_name_matches,
 )
-from files import read, read_bytes, write
-from home_paths import installation_catalog
+from files import read, write
 from git_pins import EVERY_LOCAL, local_key
 from git_sources import GitRequest
 from intake import ManifestReader
@@ -37,8 +35,8 @@ from manifest_intent import parse_document
 from project_lock import LockCommand, locked_report, root_project, selected_mode
 from registry_configuration import RegistryConfiguration, configured_registries
 from registry_dependency_selection import RegistryDependencySelection
-from registry_index import IndexVersion, signed_mirror_index_rows
-from registry_observation import observe_mirror
+from registry_index import IndexVersion
+from registry_mirror_index import observe_package, package_mirror
 from registry_units import RegistryUnit
 from rust_registry import read_registry_units
 from toolchain import load_toolchain
@@ -306,35 +304,14 @@ def plan_mirror_change(
     return Ok(combined)
 
 
-def package_mirror(loaf: str, mirrors: list[RegistryConfiguration]) -> Result[Option[RegistryConfiguration], str]:
-    """Select one configured authority for the full sparse-index name."""
-    mut selected: Option[RegistryConfiguration] = None
-    for registry in mirrors:
-        if let Some(root) = registry.mirror:
-            if root.joinpath(f"index/{loaf}").is_file():
-                if selected is not None:
-                    return Err(f"{loaf}: multiple configured registry mirrors contain this package")
-                selected = Some(registry)
-    return Ok(selected)
-
-
 def selected_mirror(
     project: Path, loaf: str, registry: RegistryConfiguration, units: list[RegistryUnit],
 ) -> Result[tuple[RegistryDependencySelection, list[IndexVersion]], str]:
     """Open and verify the operator-owned mirror and the source facts consumed by dependency planning."""
-    match registry.mirror:
-        None => return Err(f"{registry.alias}: no configured registry mirror")
-        Some(root) =>
-            clock = SystemTime.now().duration_since(UNIX_EPOCH).map_err(
-                (error) => f"cannot read the audit clock: {error}",
-            )?
-            audit = observe_mirror(installation_catalog()?, registry, root, int(clock.as_secs()))?
-            path = root.joinpath(f"index/{loaf}")
-            statement = read(Path(path.0 + ".statement"))?
-            rows = signed_mirror_index_rows(audit, loaf, read_bytes(path)?, statement)?
-            publishers = load_trust(Some(project))?.values(PUBLISHER)
-            selection = RegistryDependencySelection(audit=audit, profile="debug", units=units, publishers=publishers)
-            return Ok((selection, rows))
+    package = observe_package(loaf, registry)?
+    publishers = load_trust(Some(project))?.values(PUBLISHER)
+    selection = RegistryDependencySelection(audit=package.audit, profile="debug", units=units, publishers=publishers)
+    return Ok((selection, package.rows))
 
 
 def plan_mirrored_update(

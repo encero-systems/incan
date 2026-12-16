@@ -459,7 +459,7 @@ def bake_audit_unit(store: Path, identity: str, name: str) -> Result[str, str]:
     return Ok(fact.files[0].digest)
 
 
-pub def signed_audit(directory: Path, payloads: list[str]) -> Result[tuple[Root, str], str]:
+pub def signed_audit(directory: Path, payloads: list[str], now: int = FIXTURE_NOW) -> Result[tuple[Root, str], str]:
     """Make an independently signed feed from newly generated root and online test keys."""
     root_key = generated_key(directory, "root")?
     signer = generated_key(directory, "signer")?
@@ -488,7 +488,7 @@ pub def signed_audit(directory: Path, payloads: list[str]) -> Result[tuple[Root,
         }))
         head = signed_head(head, sequence, envelope)
     size = len(events)
-    checkpoint = f"incan-registry-checkpoint-v1\nhead={head}\nlength={size}\ntimestamp={FIXTURE_NOW}\n"
+    checkpoint = f"incan-registry-checkpoint-v1\nhead={head}\nlength={size}\ntimestamp={now}\n"
     envelope = statement_payload(
         root.registry, signer_id, StatementKind.Checkpoint, size, digest(checkpoint.encode("utf-8")),
     )
@@ -499,7 +499,7 @@ pub def signed_audit(directory: Path, payloads: list[str]) -> Result[tuple[Root,
         "checkpoint": JsonValue.object({
             "head": JsonValue.string(head),
             "length": JsonValue.int(size),
-            "timestamp": JsonValue.int(FIXTURE_NOW),
+            "timestamp": JsonValue.int(now),
             "key": JsonValue.string(signer_id),
             "signature": signed_bytes(directory, "signer", envelope)?,
         }),
@@ -550,7 +550,7 @@ def sign(directory: Path, name: str, raw: bytes) -> Result[Signature, str]:
     return Ok(Signature(raw=read_bytes(output)?, r=b"", s=b""))
 
 
-def openssl(arguments: list[str]) -> Result[None, str]:
+pub def openssl(arguments: list[str]) -> Result[None, str]:
     """Run the test-only signer and surface its complete diagnostic when it refuses."""
     mut command = Command.new("openssl")
     for argument in arguments:

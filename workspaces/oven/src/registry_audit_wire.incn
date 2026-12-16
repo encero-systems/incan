@@ -219,8 +219,12 @@ def project_event(mut log: BorrowedMut[AuditLog], statement: VerifiedStatement, 
                     if before.unit != asset.unit or before.payload != asset.payload:
                         return Err(f"registry archive {asset.archive} names conflicting units or payloads")
                 None =>
-                    if let Some(published) = asset.publisher:
-                        log.asset_changes[f"{published.loaf}@{published.version}"] = statement.sequence
+                    if let Some(subject) = event.get("subject"):
+                        loaf = required_text(subject, "scope")? + "/" + required_text(subject, "name")?
+                        validate_loaf_identity(loaf)?
+                        version = required_text(subject, "version")?
+                        _ = parse_version(version)?
+                        log.asset_changes[f"{loaf}@{version}"] = statement.sequence
                     log.assets[asset.archive] = asset
         elif kind == "trusted-publisher":
             log.publishers.append(publisher_rule(event, statement.sequence)?)
