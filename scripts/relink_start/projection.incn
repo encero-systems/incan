@@ -1,0 +1,62 @@
+"""Compose the release scripts with the seed Platform in a private workspace."""
+
+from std.fs import Path
+from std.tempfile import NamedTemporaryFile
+from bootstrap_io import io_result, make_directory, read, write
+from release_git import command_text
+
+pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path, seed: str) -> Result[None, str]:
+    """Project the current scripts and their local dependencies with the same seed Platform as stock relink."""
+    make_directory(root)?
+    paths = ["scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract"]
+    for path in paths + ["loaves/platform"]:
+        projected = root.joinpath(path)
+        if projected.is_symlink():
+            io_result(projected.unlink())?
+        elif projected.is_dir():
+            io_result(projected.remove_tree())?
+    archive_paths(repo, root, "HEAD", paths)?
+    apply_working_sources(repo, root, paths)?
+    if not platform.joinpath("loaf.toml").is_file():
+        if seed == "":
+            return Err(f"the installed toolchain at {platform.parent().0} has no selected Platform sources")
+        archive_paths(repo, root, seed, ["loaves/platform"])?
+    return bind_seed_platform(root, platform, seed)
+
+
+def bind_seed_platform(root: Path, platform: Path, seed: str) -> Result[None, str]:
+    """Select shipped Platform sources or the matching commit for a legacy bundle without those sources."""
+    projected = root.joinpath("loaves/platform")
+    if platform.joinpath("loaf.toml").is_file():
+        if projected.is_dir():
+            io_result(projected.remove_tree())?
+        return io_result(projected.symlink_to(platform))
+    if seed == "" or not projected.joinpath("loaf.toml").is_file():
+        return Err(f"the installed toolchain at {platform.parent().0} has no selected Platform sources")
+    return Ok(None)
+
+
+def archive_paths(repo: Path, root: Path, revision: str, paths: list[str]) -> Result[None, str]:
+    """Materialize committed source paths without checking out or building another worktree."""
+    archive = io_result(NamedTemporaryFile.try_new_with("relink-sources-", ".tar", Some(root)))?
+    _ = command_text("git", ["-C", repo.0, "archive", "--format=tar", "-o", archive.path().0, revision, "--"] + paths)?
+    _ = command_text("tar", ["-xf", archive.path().0, "-C", root.0])?
+    return Ok(None)
+
+
+def apply_working_sources(repo: Path, root: Path, paths: list[str]) -> Result[None, str]:
+    """Replace committed helper files with the checkout's modified and untracked source inputs."""
+    scope = ["--"] + paths
+    edited = command_text("git", ["-C", repo.0, "diff", "--name-only", "--no-renames", "-z", "HEAD"] + scope)?
+    added = command_text("git", ["-C", repo.0, "ls-files", "--others", "--exclude-standard", "-z"] + scope)?
+    for relative in (edited + added).split("\u{0}"):
+        if relative == "":
+            continue
+        source = repo.joinpath(relative)
+        destination = root.joinpath(relative)
+        if destination.is_file() or destination.is_symlink():
+            io_result(destination.unlink())?
+        if source.is_file() or source.is_symlink():
+            make_directory(destination.parent())?
+            _ = io_result(source.copy(destination, false, false))?
+    return Ok(None)
