@@ -1,0 +1,210 @@
+"""Bind the compiler's witnessed Rust caller allocations before publishing the authored image."""
+
+from rust::std::str import from_utf8
+from std.fs import File, Path
+from std.io import BytesIO, Endian
+from pub::incan_platform.error_text import io_result
+from loaf.dwarf_line_program import LineAnchor, LineCoordinate, authored_at
+from loaf.mach64_layout import little_u32
+
+const MACHO_HEADER: int = 32
+const MACHO_MAGIC: int = 4277009103
+const MACHO_SEGMENT: int = 25
+const MACHO_SECTION: int = 80
+const MACHO_COMMAND_BYTES: int = 1024 * 1024
+const ELF_HEADER: int = 64
+const ELF_SECTION: int = 64
+const ELF_PROGBITS: int = 1
+const ELF_STRTAB: int = 3
+const MAX_WITNESS_BYTES: int = 64 * 1024 * 1024
+const FRAME_HEADER: int = 16
+const CELL_BYTES: int = 24
+const FILE_OFFSET_BYTES: int = 4
+const COORDINATE_OFFSET: int = 16
+
+model Extent:
+    """One recognized file-backed object section."""
+
+    start: int
+    size: int
+
+    def validate(self, length: int) -> Result[None, str]:
+        """Reject truncated, out-of-bounds, or excessive image extents before any body read."""
+        if self.start < 0 or self.start > length or self.size < 0 or self.size > length - self.start:
+            return Err("caller-location image extent is out of bounds")
+        if self.size > MAX_WITNESS_BYTES:
+            return Err("caller-location image extent exceeds its byte limit")
+        return Ok(None)
+
+
+pub def bind_caller_positions(path: Path, positions: Dict[str, list[LineAnchor]]) -> Result[None, str]:
+    """Update only cells in a recognized section of a private image selected by the native payload receipt."""
+    file = io_result(path.open("r+b"))?
+    length = io_result(file.seek(0, 2))?
+    header = read(file, 0, ELF_HEADER)?
+    selected = match little_u32(header, 0)? == MACHO_MAGIC:
+        true => macho_locations(file, header, length)?
+        false => elf_locations(file, header, length)?
+    if let Some(extent) = selected:
+        extent.validate(length)?
+        witness = read(file, extent.start, extent.size)?
+        mut start = 0
+        while start < len(witness):
+            width = bind_frame(file, extent.start, witness, start, positions)?
+            start += width
+        _ = io_result(file.flush())?
+    return Ok(None)
+
+
+def bind_frame(
+    file: File, origin: int, witness: bytes, start: int, positions: Dict[str, list[LineAnchor]],
+) -> Result[int, str]:
+    """Resolve one compiler-declared group of cell offsets and patch its live line and column words."""
+    if start + FRAME_HEADER > len(witness) or witness[start:start + 8] != b"INCLOC01":
+        return Err("invalid native caller-location witness")
+    width = little_u32(witness, start + 8)?
+    count = little_u32(witness, start + 12)?
+    files = start + FRAME_HEADER + count * (CELL_BYTES + FILE_OFFSET_BYTES)
+    if count == 0 or width % 8 != 0 or width > len(witness) - start or files >= start + width:
+        return Err("invalid native caller-location frame extent")
+    mut sources: Dict[int, tuple[int, str]] = {}
+    for ordinal in range(count):
+        cell = start + FRAME_HEADER + ordinal * CELL_BYTES
+        selection = start + FRAME_HEADER + count * CELL_BYTES + ordinal * FILE_OFFSET_BYTES
+        file_start = start + little_u32(witness, selection)?
+        name_length = word64(witness, cell + 8)?
+        if file_start < files or file_start >= start + width or name_length < 1:
+            return Err("native caller location selects a non-file extent")
+        if name_length >= start + width - file_start or witness[file_start + name_length] != 0u8:
+            return Err("native caller location's file name is out of bounds")
+        if file_start not in sources:
+            name = from_utf8(
+                witness[file_start:file_start + name_length].as_slice(),
+            ).map_err((error) => error.to_string())?
+            sources[file_start] = (name_length, str(name))
+        selected_length, source = sources[file_start]
+        if name_length != selected_length:
+            return Err("repeated native caller file extent has a different length")
+        point = LineCoordinate(
+            line=little_u32(witness, cell + COORDINATE_OFFSET)?,
+            column=little_u32(witness, cell + COORDINATE_OFFSET + 4)?,
+        )
+        if point.line == 0 or point.column == 0:
+            return Err("native caller-location cell has a zero coordinate")
+        if source in positions:
+            authored = authored_at(point, positions[source])
+            if authored.line != point.line or authored.column != point.column:
+                written = BytesIO()
+                _ = io_result(written.write(coordinate_word(authored.line)?, Endian.Little))?
+                _ = io_result(written.write(coordinate_word(authored.column)?, Endian.Little))?
+                _ = io_result(file.seek(origin + cell + COORDINATE_OFFSET, 0))?
+                _ = io_result(file.write_bytes(written.getvalue()))?
+    return Ok(width)
+
+
+def coordinate_word(value: int) -> Result[u32, str]:
+    """Require the authored position to fit the compiler's live caller-location field."""
+    word: Option[u32] = value.try_resize()
+    match word:
+        None => return Err("authored native caller position exceeds its coordinate field")
+        Some(word) => return Ok(word)
+
+
+def macho_locations(file: File, header: bytes, length: int) -> Result[Option[Extent], str]:
+    """Select only the compiler-named section of an allocated Mach-O data segment."""
+    size = little_u32(header, 20)?
+    if size > MACHO_COMMAND_BYTES or size > length - MACHO_HEADER:
+        return Err("caller-location Mach-O load commands are out of bounds")
+    commands = read(file, MACHO_HEADER, size)?
+    mut cursor = 0
+    mut found: Option[Extent] = None
+    for _command in range(little_u32(header, 16)?):
+        kind = little_u32(commands, cursor)?
+        width = little_u32(commands, cursor + 4)?
+        if width < 8 or width > len(commands) - cursor:
+            return Err("caller-location Mach-O load command is out of bounds")
+        if kind == MACHO_SEGMENT:
+            if width < 72:
+                return Err("caller-location Mach-O segment header is truncated")
+            if commands[cursor + 8:cursor + 24] == b"__DATA\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00":
+                if let Some(selected) = macho_section(commands, cursor, width)?:
+                    if found is not None:
+                        return Err("Mach-O repeats its native caller-location section")
+                    found = Some(selected)
+        cursor += width
+    if cursor != len(commands):
+        return Err("caller-location Mach-O command count does not cover its table")
+    return Ok(found)
+
+
+def macho_section(commands: bytes, segment: int, size: int) -> Result[Option[Extent], str]:
+    """Authenticate section placement against the data segment's actual file extent."""
+    count = little_u32(commands, segment + 64)?
+    if count * MACHO_SECTION != size - 72:
+        return Err("caller-location Mach-O section headers exceed their segment command")
+    start = word64(commands, segment + 40)?
+    length = word64(commands, segment + 48)?
+    mut found: Option[Extent] = None
+    for ordinal in range(count):
+        section = segment + 72 + ordinal * MACHO_SECTION
+        if commands[section:section + 16] != b"__incan_loc\x00\x00\x00\x00\x00":
+            continue
+        extent = Extent(start=little_u32(commands, section + 48)?, size=word64(commands, section + 40)?)
+        if found is not None or extent.start < start or extent.start - start > length:
+            return Err("caller-location section is outside its Mach-O data segment or is repeated")
+        if extent.size > length - (extent.start - start):
+            return Err("caller-location section exceeds its Mach-O data segment")
+        found = Some(extent)
+    return Ok(found)
+
+
+def elf_locations(file: File, header: bytes, length: int) -> Result[Option[Extent], str]:
+    """Select an allocated data section by its exact ELF section name and bounded name table."""
+    if header[:7] != b"\x7fELF\x02\x01\x01" or word16(header, 58)? != ELF_SECTION:
+        return Err("caller-location publication requires a little-endian ELF64 image")
+    count = word16(header, 60)?
+    names = word16(header, 62)?
+    table = Extent(start=word64(header, 40)?, size=count * ELF_SECTION)
+    table.validate(length)?
+    if names == 0 or names >= count:
+        return Err("caller-location ELF section names have no admitted table")
+    entries = read(file, table.start, table.size)?
+    index = names * ELF_SECTION
+    strtab = Extent(start=word64(entries, index + 24)?, size=word64(entries, index + 32)?)
+    strtab.validate(length)?
+    if little_u32(entries, index + 4)? != ELF_STRTAB:
+        return Err("caller-location ELF section names are outside a string table")
+    text = read(file, strtab.start, strtab.size)?
+    full_name = b".incan_loc\x00"
+    mut found: Option[Extent] = None
+    for slot in range(1, count):
+        at = slot * ELF_SECTION
+        name = little_u32(entries, at)?
+        if name > len(text) - len(full_name) or text[name:name + len(full_name)] != full_name:
+            continue
+        if found is not None or little_u32(entries, at + 4)? != ELF_PROGBITS or word64(entries, at + 8)? & 3 != 3:
+            return Err("caller-location ELF section is repeated or lacks allocated data")
+        found = Some(Extent(start=word64(entries, at + 24)?, size=word64(entries, at + 32)?))
+    return Ok(found)
+
+
+def word16(data: bytes, offset: int) -> Result[int, str]:
+    """Read an ELF header field without assuming its containing image is fully available."""
+    if offset + 2 > len(data):
+        return Err("caller-location integer exceeds its section")
+    return Ok(int(data[offset]) + 256 * int(data[offset + 1]))
+
+
+def word64(data: bytes, offset: int) -> Result[int, str]:
+    """Read a bounded 64-bit offset while keeping the result within Incan's signed file-position range."""
+    low = little_u32(data, offset)?
+    high = little_u32(data, offset + 4)?
+    if high >= 2147483648:
+        return Err("caller-location data exceeds the signed image range")
+    return Ok(low + high * 4294967296)
+
+
+def read(file: File, offset: int, count: int) -> Result[bytes, str]:
+    """Read only the already bounded file extent the caller requires."""
+    _ = io_result(file.seek(offset, 0))?
+    return io_result(file.read_exact(count))
