@@ -385,6 +385,87 @@ fn check_shared_archive_schema() -> Result<(), Box<dyn std::error::Error>> {
     assert!(error.to_string().contains(&hex::encode(schema)));
     check_shared_surface_archive_schema()?;
     check_shared_implementation_signatures()?;
+    check_typed_rust_callable_signature()?;
+    Ok(())
+}
+
+/// A typed native callable preserves its previous canonical meaning and its exact checked receiver and generic facts.
+fn check_typed_rust_callable_signature() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_lang::interop::metadata::{
+        RustAssociatedTypeBinding, RustFunctionSig, RustItemKind, RustParam, RustReceiverContract, RustTraitBound,
+    };
+    use internal_models_native::library_declaration_rows::{
+        LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, encode_library_declaration,
+        library_declaration_hash,
+    };
+    use internal_models_native::{library_fact_values, library_native_function};
+
+    let signature = RustFunctionSig {
+        receiver_contract: Some(RustReceiverContract {
+            shared: true,
+            returns_receiver_borrow: true,
+        }),
+        type_params: vec!["ResultItem".to_owned()],
+        bounds: vec![RustTraitBound {
+            self_type: "ResultItem".into(),
+            path: "core::iter::Iterator".into(),
+            type_arguments: Vec::new(),
+            associated_type_bindings: vec![RustAssociatedTypeBinding {
+                name: "Item".into(),
+                value_path: "&str".into(),
+            }],
+        }],
+        params: vec![
+            RustParam {
+                name: Some("receiver".into()),
+                type_display: "&Self".into(),
+            },
+            RustParam {
+                name: None,
+                type_display: "ResultItem".into(),
+            },
+        ],
+        return_type: "Option<&str>".into(),
+        is_async: false,
+        is_unsafe: false,
+    };
+    let path = "prices::next";
+    let digest = [7; 32];
+    let legacy = serde_json::json!({
+        "path": path,
+        "kind": RustItemKind::Function(signature.clone()),
+        "signature_digest": hex::encode(digest),
+    });
+    let prior = library_fact_values::encode_embedded(&library_fact_values::project(&legacy)?)?;
+    let typed = library_native_function::encode(Some(path), &signature, &digest)?;
+    let fields = library_native_function::read_metadata(typed.clone())?;
+    assert_eq!(library_fact_values::encode_embedded(&fields)?, prior);
+    assert!(typed.len() < prior.len());
+    println!(
+        "Rust callable signature logical bytes {} -> {}",
+        prior.len(),
+        typed.len()
+    );
+    let key = LibraryDeclarationKey {
+        kind: LibraryDeclarationKind::Function,
+        identity: path.into(),
+    };
+    let row = |signature| LibraryDeclarationRow {
+        language: "rust".into(),
+        library: "prices".into(),
+        exported: true,
+        signature,
+        signature_positions: None,
+        references: Vec::new(),
+        storage: None,
+        body_digest: None,
+    };
+    let before = encode_library_declaration(&key, row(prior))?;
+    let after = encode_library_declaration(&key, row(typed))?;
+    assert_eq!(
+        library_declaration_hash(key.kind, path, &before, true)?,
+        library_declaration_hash(key.kind, path, &after, true)?,
+    );
     Ok(())
 }
 
