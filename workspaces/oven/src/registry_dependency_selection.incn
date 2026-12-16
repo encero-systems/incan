@@ -26,9 +26,14 @@ pub model RegistryDependencySelection:
         """Require current publisher authority and an exact source and profile binding."""
         label = f"{row.loaf} {row.version}"
         scope = row.loaf.split("/")[0]
-        if not (row.adopted and is_adopted_scope(scope)) and row.publisher not in self.publishers:
+        policy_publisher = match row.publisher_scope:
+            "" => row.publisher
+            declared => declared
+        if not (row.adopted and is_adopted_scope(scope)) and policy_publisher not in self.publishers:
             return Err(f"{label}: publisher {row.publisher} is not trusted")
         require_not_revoked(RevocationKind.Publisher, row.publisher, self.audit.revocations)?
+        if row.publisher_scope != "":
+            require_not_revoked(RevocationKind.Publisher, row.publisher_scope, self.audit.revocations)?
         if row.yanked:
             return Err(f"{label}: the signed index has yanked this version")
         audit_advisories(row.loaf, row.version, self.audit.advisories)?

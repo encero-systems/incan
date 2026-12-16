@@ -18,8 +18,9 @@ from registry_audit_selection import LockedRegistryAudit, NO_REGISTRY_ORIGIN, au
 from registry_audit_wire import VerifiedAudit, verify_audit_document
 from registry_configuration import RegistryConfiguration, read_registries
 from registry_dependency_selection import RegistryDependencySelection
-from registry_index import mirror_index_rows, published_index_versions
+from registry_index import mirror_index_rows, published_index_versions, signed_mirror_index_rows
 from registry_observation import audit_observed_lock, retain_audit, retained_audit
+from registry_projection import verify_projection
 from registry_units import RegistryUnit
 from registry_trust import Key, KeyKind, Root, Signature, StatementKind, delegation_payload, pin, statement_payload
 from scratch import scratch_directory
@@ -458,7 +459,7 @@ def bake_audit_unit(store: Path, identity: str, name: str) -> Result[str, str]:
     return Ok(fact.files[0].digest)
 
 
-def signed_audit(directory: Path, payloads: list[str]) -> Result[tuple[Root, str], str]:
+pub def signed_audit(directory: Path, payloads: list[str]) -> Result[tuple[Root, str], str]:
     """Make an independently signed feed from newly generated root and online test keys."""
     root_key = generated_key(directory, "root")?
     signer = generated_key(directory, "signer")?
@@ -567,6 +568,7 @@ pub def test_signed_dependency_changes_require_a_trusted_publisher_and_exact_uni
     1. Apply a newer signed source with an admitted compiled unit in the consumer profile.
     2. Refuse an untrusted publisher, a missing profile and a mirror that changes signed facts.
     3. Remove the dependency after its signed yank when no usable later version remains.
+    4. Read the hosted authored publication and verify a detached asset manifest at its own path.
     """
     temporary = scratch_directory()?
     directory = temporary.path()
@@ -626,7 +628,78 @@ pub def test_signed_dependency_changes_require_a_trusted_publisher_and_exact_uni
     selection.audit = yank_audit
     removed = selection.update(yank_pin, yank_rows, manifest, "loaf.toml")?
     assert removed.text == original
+    hosted = directory.joinpath("hosted")
+    io_result(hosted.mkdir(false, false))?
+    return prove_authored_projection(hosted, first)
+
+
+def prove_authored_projection(directory: Path, checksum: str) -> Result[None, str]:
+    """Verify the hosted publisher envelope and the path-bound manifest statement using independent keys."""
+    repository = "example/widgets"
+    workflow = ".github/workflows/release.yml"
+    tag = "refs/tags/v1.0.0"
+    issuer = "https://token.actions.githubusercontent.com"
+    identity = f"https://github.com/{repository}/{workflow}@{tag}"
+    policy = json_text(JsonValue.object({
+        "schema": JsonValue.string("loaves.pub/event/1"), "kind": JsonValue.string("trusted-publisher"),
+        "subject": JsonValue.object({"scope": JsonValue.string("example")}),
+        "provider": JsonValue.string("github-actions"), "action": JsonValue.string("add"),
+        "issuer": JsonValue.string(issuer), "repository": JsonValue.string(repository),
+        "workflow": JsonValue.string(workflow), "ref": JsonValue.string("refs/tags/v*"),
+    }))?
+    publication = json_text(JsonValue.object({
+        "schema": JsonValue.string("loaves.pub/event/1"), "kind": JsonValue.string("publish"),
+        "actor": JsonValue.string("loaves.pub"), "subject": JsonValue.object({
+            "scope": JsonValue.string("example"), "name": JsonValue.string("loaf"),
+            "version": JsonValue.string("1.0.0"),
+        }),
+        "source": JsonValue.object({"archive": JsonValue.string(checksum)}),
+        "publisher": JsonValue.object({
+            "repository": JsonValue.string(repository), "workflow": JsonValue.string(workflow),
+            "issuer": JsonValue.string(issuer), "ref": JsonValue.string(tag),
+            "identity": JsonValue.string(identity),
+            "commit": JsonValue.string("1234567890123456789012345678901234567890"),
+        }),
+    }))?
+    feed = signed_audit(directory, [policy, publication])?
+    audit = verify_audit_document(feed[0], feed[1], None, FIXTURE_NOW)?
+    loaf = "example/loaf"
+    row = index_version("1.0.0", checksum, false)?.replace('"publisher":"example"', f'"publisher":"{identity}"')
+    index = detached_statement(directory, audit, StatementKind.Index, f"index/{loaf}", row.encode())?
+    verified = signed_mirror_index_rows(audit, loaf, row.encode(), index)?[0]
+    assert verified.publisher == identity and verified.publisher_scope == "example"
+    unit = RegistryUnit(
+        loaf=loaf, version="1.0.0", registry=f"sha256:{audit.registry}", source_digest=checksum, entry=checksum,
+        domain="target", directory="release", profile="release",
+    )
+    selection = RegistryDependencySelection(audit=audit, profile="release", units=[unit], publishers=["example"])
+    assert selection.available(verified).is_ok()
+
+    path = f"{loaf}/1.0.0/assets.json"
+    raw = b'{"assets":[]}'
+    statement = detached_statement(directory, audit, StatementKind.Manifest, path, raw)?
+    assert verify_projection(audit, StatementKind.Manifest, path, raw, statement, 0)? == audit.checkpoint.length
+    assert verify_projection(audit, StatementKind.Manifest, path, b'{}', statement, 0).is_err()
+    assert verify_projection(audit, StatementKind.Manifest, f"{loaf}/2.0.0/assets.json", raw, statement, 0).is_err()
+    assert verify_projection(audit, StatementKind.Index, path, raw, statement, 0).is_err()
+    assert verify_projection(audit, StatementKind.Manifest, path, raw, statement, audit.checkpoint.length + 1).is_err()
     return Ok(None)
+
+
+pub def detached_statement(
+    directory: Path, audit: VerifiedAudit, kind: StatementKind, path: str, raw: bytes,
+) -> Result[str, str]:
+    """Sign the fixture's exact served bytes using the delegate enrolled in its audit log."""
+    signer = list(audit.signers.keys())[0]
+    sequence = audit.checkpoint.length
+    checksum = digest(raw)
+    preimage = statement_payload(audit.registry, signer, kind, sequence, checksum, path=path)
+    return json_text(JsonValue.object({
+        "schema": JsonValue.string("loaves.pub/statement/1"), "kind": JsonValue.string(kind.value()),
+        "registry": JsonValue.string(audit.registry), "key": JsonValue.string(signer),
+        "sequence": JsonValue.int(sequence), "payload-sha256": JsonValue.string(checksum),
+        "signature": signed_bytes(directory, "signer", preimage)?,
+    }))
 
 
 def version_event(kind: str, version: str, checksum: str) -> Result[str, str]:

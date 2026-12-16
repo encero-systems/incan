@@ -1,0 +1,106 @@
+"""Read a registry's signed workflow authority for one publisher scope."""
+
+from std.json import JsonValue
+from error_text import json_result
+from git_sources import commit_id
+from json_fields import required_text
+from loaf_identity import validate_loaf_identity
+
+const GITHUB_ACTIONS: str = "github-actions"
+const GITHUB_ISSUER: str = "https://token.actions.githubusercontent.com"
+pub const TAG_PREFIX: str = "refs/tags/"
+
+
+pub model PublisherRun:
+    """The workflow identity the registry recorded after verifying a publisher bundle."""
+
+    pub repository: str
+    pub workflow: str
+    pub git_ref: str
+    pub commit: str
+    pub issuer: str
+
+    pub def identity(self) -> str:
+        """Return the certificate URI independently of the event's identity string."""
+        return f"https://github.com/{self.repository}/{self.workflow}@{self.git_ref}"
+
+
+pub model PublisherRule:
+    """One signed addition or removal of a workflow and tag pattern."""
+
+    pub scope: str
+    pub repository: str
+    pub workflow: str
+    pub pattern: str
+    pub issuer: str
+    pub added: bool
+    pub sequence: int
+
+    pub def matches(self, scope: str, run: PublisherRun) -> bool:
+        """Match every coordinate, treating only a final wildcard as a prefix."""
+        if (
+            self.scope != scope or self.issuer != run.issuer
+            or self.repository != run.repository or self.workflow != run.workflow
+        ):
+            return false
+        if self.pattern.endswith("*"):
+            return run.git_ref.startswith(self.pattern[:len(self.pattern) - 1])
+        return run.git_ref == self.pattern
+
+
+pub def publisher_run(value: JsonValue) -> Result[PublisherRun, str]:
+    """Decode the recorded run and require the coordinates to spell the recorded certificate identity."""
+    run = PublisherRun(
+        repository=required_text(value, "repository")?, workflow=required_text(value, "workflow")?,
+        git_ref=required_text(value, "ref")?, commit=required_text(value, "commit")?,
+        issuer=required_text(value, "issuer")?,
+    )
+    if run.identity() != required_text(value, "identity")?:
+        return Err("recorded publisher identity differs from its workflow and ref")
+    if not valid_workflow(run.repository, run.workflow, run.git_ref, run.issuer):
+        return Err("recorded publisher does not name a GitHub Actions workflow at a ref")
+    if "*" in run.git_ref or len(run.commit) != 40:
+        return Err("recorded publisher needs an exact ref and commit")
+    _ = commit_id(run.commit)?
+    return Ok(run)
+
+
+pub def publisher_rule(event: JsonValue, sequence: int) -> Result[PublisherRule, str]:
+    """Read the scoped policy change from a verified trusted-publisher event."""
+    subject = json_result(event.require("subject"))?
+    action = required_text(event, "action")?
+    if action not in ["add", "remove"] or required_text(event, "provider")? != GITHUB_ACTIONS:
+        return Err("unsupported trusted-publisher event")
+    rule = PublisherRule(
+        scope=required_text(subject, "scope")?, repository=required_text(event, "repository")?,
+        workflow=required_text(event, "workflow")?, pattern=required_text(event, "ref")?,
+        issuer=required_text(event, "issuer")?, added=action == "add", sequence=sequence,
+    )
+    validate_loaf_identity(f"{rule.scope}/publisher")?
+    if not valid_workflow(rule.repository, rule.workflow, rule.pattern, rule.issuer):
+        return Err("trusted publisher needs a GitHub Actions workflow and ref")
+    if "*" in rule.pattern[:len(rule.pattern) - 1]:
+        return Err("trusted-publisher ref permits only a final wildcard")
+    return Ok(rule)
+
+
+pub def publisher_in_force(rules: list[PublisherRule], scope: str, run: PublisherRun, sequence: int) -> bool:
+    """Require one matching rule in effect before the publication, even when tag patterns overlap."""
+    mut active: Dict[str, bool] = {}
+    for rule in rules:
+        if rule.sequence >= sequence:
+            break
+        if rule.matches(scope, run):
+            active[rule.pattern] = rule.added
+    return true in active.values()
+
+
+def valid_workflow(repository: str, workflow: str, git_ref: str, issuer: str) -> bool:
+    """Recognize the registry's GitHub issuer, repository, workflow path and ref domain."""
+    parts = repository.split("/")
+    return (
+        len(parts) == 2 and parts[0] != "" and parts[1] != ""
+        and issuer == GITHUB_ISSUER and workflow.startswith(".github/workflows/")
+        and (workflow.endswith(".yml") or workflow.endswith(".yaml"))
+        and git_ref.startswith("refs/") and len(git_ref) > len("refs/")
+    )

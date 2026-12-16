@@ -1,5 +1,6 @@
 """Permanent RFC 125 signing-key, publisher and artifact revocations with their distinct authorities."""
 
+from registry_publisher import PublisherRun
 from registry_trust import Root, Signature, StatementKind, Trust, verify_root_revocation, verify_statement
 
 
@@ -37,6 +38,19 @@ pub model AuditedAsset:
     pub unit: str
     pub payload: str
     pub sequence: int
+    pub publisher: Option[AuditedPublisherAsset] = None
+
+
+pub model AuditedPublisherAsset:
+    """Publisher provenance the signed asset event binds to an archive."""
+
+    pub loaf: str
+    pub version: str
+    pub entry: str
+    pub toolchain: str
+    pub attestation: str
+    pub bundle: str
+    pub run: PublisherRun
 
 
 pub def revoked_asset_units(

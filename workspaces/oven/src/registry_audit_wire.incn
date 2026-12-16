@@ -8,7 +8,8 @@ from json_fields import required_items, required_text
 from loaf_identity import validate_loaf_identity
 from registry_advisory import AdvisoryAction, VerifiedAdvisory
 from registry_checkpoint import Checkpoint, DEFAULT_MAX_AGE_SECONDS, verify_checkpoint
-from registry_revocation import AuditedAsset, RevocationKind, VerifiedRevocation
+from registry_publisher import PublisherRule, publisher_in_force, publisher_rule, publisher_run
+from registry_revocation import AuditedAsset, AuditedPublisherAsset, RevocationKind, VerifiedRevocation
 from registry_trust import (
     Key,
     KeyKind,
@@ -48,6 +49,7 @@ pub model VersionAuthority:
     pub publisher: str
     pub yanked: bool
     pub adopted: bool
+    pub publisher_scope: str = ""
 
 
 pub model VerifiedAudit:
@@ -61,6 +63,8 @@ pub model VerifiedAudit:
     pub assets: Dict[str, AuditedAsset]
     pub version_changes: Dict[str, int]
     pub versions: Dict[str, VersionAuthority] = {}
+    pub publishers: list[PublisherRule] = []
+    pub asset_changes: Dict[str, int] = {}
 
 
 model AuditLog:
@@ -73,6 +77,8 @@ model AuditLog:
     pub assets: Dict[str, AuditedAsset] = {}
     pub version_changes: Dict[str, int] = {}
     pub versions: Dict[str, VersionAuthority] = {}
+    pub publishers: list[PublisherRule] = []
+    pub asset_changes: Dict[str, int] = {}
 
 
 pub def verify_audit_document(
@@ -133,6 +139,7 @@ pub def verify_audit_document(
     return Ok(VerifiedAudit(
         registry=root.registry, checkpoint=verified, advisories=log.advisories, revocations=log.revocations,
         signers=log.signers, assets=log.assets, version_changes=log.version_changes, versions=log.versions,
+        publishers=log.publishers, asset_changes=log.asset_changes,
     ))
 
 
@@ -211,22 +218,27 @@ def project_event(mut log: BorrowedMut[AuditLog], statement: VerifiedStatement, 
                 Some(before) =>
                     if before.unit != asset.unit or before.payload != asset.payload:
                         return Err(f"registry archive {asset.archive} names conflicting units or payloads")
-                None => log.assets[asset.archive] = asset
+                None =>
+                    if let Some(published) = asset.publisher:
+                        log.asset_changes[f"{published.loaf}@{published.version}"] = statement.sequence
+                    log.assets[asset.archive] = asset
+        elif kind == "trusted-publisher":
+            log.publishers.append(publisher_rule(event, statement.sequence)?)
         elif kind in ["publish", "adopt", "supersede", "yank", "unyank"]:
             subject = json_result(event.require("subject"))?
             package = required_text(subject, "scope")? + "/" + required_text(subject, "name")?
             validate_loaf_identity(package)?
             log.version_changes[package] = statement.sequence
-            record_version_event(log, package, subject, kind, event)?
+            record_version_event(log, package, subject, kind, event, statement.sequence)?
     return Ok(None)
 
 
 def record_version_event(
-    mut log: BorrowedMut[AuditLog], package: str, subject: JsonValue, kind: str, event: JsonValue,
+    mut log: BorrowedMut[AuditLog], package: str, subject: JsonValue, kind: str, event: JsonValue, sequence: int,
 ) -> Result[None, str]:
     """Track only source archives and yank state authenticated by the registry log."""
-    # Historical metadata-only publication events have no archive and cannot authorize an index row.
-    if kind in ["publish", "adopt", "supersede"] and event.get("archive").is_none():
+    authored = kind == "publish" and event.get("source").is_some()
+    if kind in ["publish", "adopt", "supersede"] and not authored and event.get("archive").is_none():
         return Ok(None)
     version = required_text(subject, "version")?
     _ = parse_version(version)?
@@ -236,13 +248,26 @@ def record_version_event(
             found.yanked = kind == "yank"
             log.versions[key] = found
         return Ok(None)
-    checksum = required_text(event, "archive")?
+    mut checksum = ""
+    mut publisher = ""
+    mut publisher_scope = ""
+    if authored:
+        source = json_result(event.require("source"))?
+        checksum = required_text(source, "archive")?
+        run = publisher_run(json_result(event.require("publisher"))?)?
+        scope = required_text(subject, "scope")?
+        if not publisher_in_force(log.publishers, scope, run, sequence):
+            return Err(f"{key}: source publication has no trusted publisher in force")
+        publisher = run.identity()
+        publisher_scope = scope
+    else:
+        checksum = required_text(event, "archive")?
+        publisher = required_text(event, "actor")?
     if not fact_digest(checksum):
         return Err(f"{key}: the signed version event has no canonical source digest")
-    publisher = required_text(event, "actor")?
     adopted = kind == "adopt" and event.get("adopted").is_some()
     log.versions[key] = VersionAuthority(
-        checksum=checksum, publisher=publisher, yanked=false, adopted=adopted,
+        checksum=checksum, publisher=publisher, yanked=false, adopted=adopted, publisher_scope=publisher_scope,
     )
     return Ok(None)
 
@@ -317,7 +342,29 @@ def asset_event(event: JsonValue, sequence: int) -> Result[AuditedAsset, str]:
     payload = required_text(asset, "payload")?
     if not fact_digest(archive) or not fact_digest(unit) or not fact_digest(payload):
         return Err("registry asset event needs exact archive, unit and payload digests")
-    return Ok(AuditedAsset(archive=archive, unit=unit, payload=payload[7:], sequence=sequence))
+    mut published: Option[AuditedPublisherAsset] = None
+    if let Some(builder) = asset.get("builder"):
+        if builder.as_str() == Some("publisher"):
+            published = Some(asset_publisher(event, asset)?)
+    return Ok(AuditedAsset(archive=archive, unit=unit, payload=payload[7:], sequence=sequence, publisher=published))
+
+
+def asset_publisher(event: JsonValue, asset: JsonValue) -> Result[AuditedPublisherAsset, str]:
+    """Read the exact publisher and bundle digest from a publisher-built asset event."""
+    subject = json_result(event.require("subject"))?
+    loaf = required_text(subject, "scope")? + "/" + required_text(subject, "name")?
+    validate_loaf_identity(loaf)?
+    version = required_text(subject, "version")?
+    _ = parse_version(version)?
+    publisher = json_result(asset.require("publisher"))?
+    bundle = required_text(publisher, "bundle")?
+    if not fact_digest(bundle):
+        return Err(f"{loaf} {version}: registry asset event has no canonical publisher bundle digest")
+    return Ok(AuditedPublisherAsset(
+        loaf=loaf, version=version, entry=required_text(asset, "entry")?,
+        toolchain=required_text(asset, "toolchain")?, attestation=required_text(asset, "attestation")?,
+        bundle=bundle, run=publisher_run(publisher)?,
+    ))
 
 
 pub def require_fields(value: JsonValue, names: list[str], label: str) -> Result[None, str]:

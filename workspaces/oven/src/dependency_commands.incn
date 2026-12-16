@@ -37,7 +37,7 @@ from manifest_intent import parse_document
 from project_lock import LockCommand, locked_report, root_project, selected_mode
 from registry_configuration import RegistryConfiguration, configured_registries
 from registry_dependency_selection import RegistryDependencySelection
-from registry_index import IndexVersion, mirror_index_rows
+from registry_index import IndexVersion, signed_mirror_index_rows
 from registry_observation import observe_mirror
 from registry_units import RegistryUnit
 from rust_registry import read_registry_units
@@ -329,7 +329,9 @@ def selected_mirror(
                 (error) => f"cannot read the audit clock: {error}",
             )?
             audit = observe_mirror(installation_catalog()?, registry, root, int(clock.as_secs()))?
-            rows = mirror_index_rows(audit, loaf, read_bytes(root.joinpath(f"index/{loaf}"))?)?
+            path = root.joinpath(f"index/{loaf}")
+            statement = read(Path(path.0 + ".statement"))?
+            rows = signed_mirror_index_rows(audit, loaf, read_bytes(path)?, statement)?
             publishers = load_trust(Some(project))?.values(PUBLISHER)
             selection = RegistryDependencySelection(audit=audit, profile="debug", units=units, publishers=publishers)
             return Ok((selection, rows))
