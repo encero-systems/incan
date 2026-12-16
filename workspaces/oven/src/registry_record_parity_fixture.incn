@@ -1,0 +1,148 @@
+"""Compare three isolated admissions against the same native producer's actual receipt."""
+
+from rust::incan_loaf_names import native_crate_name
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from baked_loaf import BakedLoaf, admitted_bake, evidence_name
+from bakery import find, view_directory
+from bakery_records import Fact
+from bakery_views import read_view
+from compiler_record_admission import (
+    CompilerRecordPin, SHIPPED_RECORDS, compiler_record_profile, convert, export_records, installed_records,
+    read_export, shipped_pin,
+)
+from files import json_text, make_directory, read_bytes, read_json, write
+from pub::incan_platform.error_text import store_result
+from pub::internal_models.compiler_export import CompilerExportMember
+from pub::incan_platform.store import lease
+from registry_asset_offer import AssetDemand
+from sealed_set import SetSpec, admit_with_spec, mapped_value
+from toolchain import load_toolchain
+from toolchain_archive import archive as pack_archive, run_command, shipped_manifests
+
+const FIXTURE_RECORDS: int = 12
+
+
+pub model RecordParity:
+    """The native unit, receipt and ordered records checked against every route."""
+
+    unit: AssetDemand
+    native_payload: str
+    bake: BakedLoaf
+    roster: list[str]
+    driver: str
+
+    pub def from_original(root: Path, unit: AssetDemand, payload: str, store: Path) -> Result[RecordParity, str]:
+        """
+        Establish the exact local result and verify it through a frozen record bundle.
+
+        1. Materialize the native producer's original unit, then export its verified compiler records.
+        2. Admit the sealed result through the local record store and keep every exact revision.
+        3. Carry the original producer receipt through the bundle and verify its installed selection.
+        """
+        # 1. The source of truth is the local bake in the producer's Bakery.
+        driver = load_toolchain()?.driver
+        fact = match find(store, unit.identity)?:
+            None => return Err("the original publisher bake is absent from its Bakery")
+            Some(found) => found
+        stage = root.joinpath("bundle-stage")
+        original = stage.joinpath("loaves/widgets/release")
+        make_directory(original.parent())?
+        _ = view_directory(store, fact, original)?
+        manifests = root.joinpath("shipped-manifests")
+        shipped_manifests(stage, manifests)?
+        exported = manifests.joinpath(SHIPPED_RECORDS)
+        export_records(driver, manifests, exported, true)?
+        expected = read_export(exported)?
+        bake = admitted_bake(original, unit.loaf)?
+        parity = RecordParity(unit=unit, native_payload=payload, bake=bake, roster=[], driver=driver)
+        parity.verify_native(original)?
+
+        # 2. The store admitted from the export must expose the exact keys and revisions in the local view.
+        pin = convert(driver, manifests, stage, portable=true)?
+        local = admit_records(root.joinpath("local-bakery"), stage, pin, expected)?
+        roster = sealed_roster(local)
+        assert len(roster) == FIXTURE_RECORDS, f"the original bake exported {len(roster)} compiler records"
+        verified = RecordParity(unit=unit, native_payload=payload, bake=bake, roster=roster, driver=driver)
+
+        # 3. The bundle carries the original native output along with its sealed compiler records.
+        bake.write(original, unit.loaf)?
+        verified.verify_bundle(root, stage, pin, expected)?
+        return Ok(verified)
+
+    pub def verify_registry(self, root: Path, store: Path, fact: Fact) -> Result[None, str]:
+        """Open the actual selected registry Bakery entry and compare its receipt and compiler records."""
+        assert fact.identity == self.unit.identity, "registry selected another RFC 124 identity"
+        installed = root.joinpath("selected/release")
+        make_directory(installed.parent())?
+        _ = view_directory(store, fact, installed)?
+        assert installed.joinpath(evidence_name(self.unit.loaf)).is_file()
+        exported = root.joinpath("registry-records")
+        export_records(self.driver, installed, exported, true)?
+        self.verify_native(installed)?
+        assert export_roster(exported)? == self.roster, "registry admission selected different compiler records"
+        receipt = self.bake.receipt_digest
+        println(f"parity: {len(self.roster)} records, unit {fact.identity}, producer receipt {receipt}")
+        return Ok(None)
+
+    def verify_bundle(
+        self, root: Path, stage: Path, pin: CompilerRecordPin, expected: list[CompilerExportMember],
+    ) -> Result[None, str]:
+        """Pack, reopen and admit the same selection through the frozen installation's record pin."""
+        write(stage.joinpath("toolchain.json"), json_text(JsonValue.object({"compiler_records": pin.to_json()}))?)?
+        archive = root.joinpath("toolchain.tar")
+        pack_archive(stage, archive)?
+        installation = root.joinpath("bundle-installation")
+        make_directory(installation)?
+        run_command("tar", ["-xf", archive.0, "-C", installation.0])?
+        selected = shipped_pin(read_json(installation.joinpath("toolchain.json"))?)?
+        admitted = installed_records(self.driver, installation, selected)?
+        assert admitted.digest == pin.digest and admitted.directory == pin.directory
+        bundled = admit_records(root.joinpath("bundle-bakery"), installation, admitted, expected)?
+        assert sealed_roster(bundled) == self.roster, "bundle admission selected different compiler records"
+        original = installation.joinpath("loaves/widgets/release")
+        assert original.joinpath(evidence_name(self.unit.loaf)).is_file()
+        exported = root.joinpath("installed-bundle-records")
+        export_records(self.driver, original, exported, true)?
+        assert export_roster(exported)? == self.roster, "bundle producer receipt covered different compiler records"
+        return self.verify_native(original)
+
+    def verify_native(self, directory: Path) -> Result[None, str]:
+        """Check the Bakery view identity, native payload and original compiler receipt together."""
+        selection = match read_view(directory)?:
+            None => return Err("the admitted unit has no Bakery view record")
+            Some(found) => found
+        assert selection.identity == self.unit.identity, "Bakery view selected another RFC 124 identity"
+        library = directory.joinpath(f"lib{native_crate_name(self.unit.loaf)}.rlib")
+        assert "sha256:" + hexlify(sha256.digest(read_bytes(library)?)) == self.native_payload
+        received = admitted_bake(directory, self.unit.loaf)?
+        assert received.receipt_digest == self.bake.receipt_digest, "admission changed the original producer receipt"
+        return Ok(None)
+
+
+def admit_records(
+    store: Path, installation: Path, pin: CompilerRecordPin, expected: list[CompilerExportMember],
+) -> Result[SetSpec, str]:
+    """Admit an exact sealed set in a fresh Bakery and reopen each immutable record there."""
+    view, admitted = store_result(admit_with_spec(
+        store, installation.joinpath(pin.root), pin.digest, compiler_record_profile(),
+    ))?
+    held = store_result(lease(view))?
+    assert len(admitted.records) == len(expected), "admission changed the compiler record count"
+    for index, member in enumerate(admitted.records):
+        original = expected[index]
+        assert member.key == original.key and member.revision == original.revision
+        _ = store_result(mapped_value(view, admitted, member, original.revision))?
+    return Ok(admitted)
+
+
+def export_roster(directory: Path) -> Result[list[str], str]:
+    """Use the driver's exact verified record revisions, including its profile catalog."""
+    return Ok([f"{member.key}\t{member.revision}" for member in read_export(directory)?])
+
+
+def sealed_roster(spec: SetSpec) -> list[str]:
+    """Compare complete logical membership and content revisions in canonical order."""
+    return [f"{record.key}\t{record.revision}" for record in spec.records]
