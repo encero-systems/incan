@@ -10,6 +10,7 @@ use internal_models_native::library_declaration_rows::{
 use internal_models_native::library_fact_values::{
     Metadata, MetadataEntry, encode_embedded, project as project_metadata, read_embedded, restore, restore_projected,
 };
+use internal_models_native::library_trait_implementation;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -220,7 +221,7 @@ pub(super) fn implementation_row(
         language: "rust".into(),
         library: defining_library(key)?.to_owned(),
         exported: false,
-        signature: fact_value::encode_embedded(template)?,
+        signature: library_trait_implementation::encode(template).map_err(invalid)?,
         signature_positions: None,
         references: Vec::new(),
         storage: None,

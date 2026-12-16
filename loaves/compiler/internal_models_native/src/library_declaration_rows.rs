@@ -181,19 +181,10 @@ pub fn encode_library_declaration(key: &LibraryDeclarationKey, row: LibraryDecla
 /// Locate identity texts in one writer-produced row after its shared model prefix has been removed.
 /// Only the declaration key and reference keys are visited. The signature, storage and body stay opaque.
 fn emitted_declaration_identities(mut payload: &[u8]) -> Result<Vec<Range<usize>>, String> {
-    let length = payload.len();
-    if read_length(&mut payload)? != 1 || read_length(&mut payload)? != 0 {
-        return Err("invalid emitted library declaration envelope".into());
-    }
-    let row = read_frame(&mut payload)?;
-    if !payload.is_empty() {
-        return Err("trailing emitted library declaration bytes".into());
-    }
-    let row_origin = length - row.len();
+    let (row, row_origin) = emitted_declaration_cells(&mut payload)?;
     // The declaration schema has nine required fields in identity order.
-    let fields = EmittedCells::new(row, 9)?;
-    let (own, own_start) = fields.cell(1)?;
-    let (mut references, refs_start) = fields.cell(5)?;
+    let (own, own_start) = row.cell(1)?;
+    let (mut references, refs_start) = row.cell(5)?;
     let refs_len = references.len();
     let count = read_length(&mut references)?;
     let refs_origin = row_origin + refs_start + refs_len - references.len();
@@ -211,6 +202,27 @@ fn emitted_declaration_identities(mut payload: &[u8]) -> Result<Vec<Range<usize>
         identities.push(text_range(identity, pair_origin + start)?);
     }
     Ok(identities)
+}
+
+/// Locate the exact encoded signature cell, including the boundary needed for byte-equivalent reconstruction.
+pub(crate) fn emitted_signature_cell(mut payload: &[u8]) -> Result<Range<usize>, String> {
+    let (row, origin) = emitted_declaration_cells(&mut payload)?;
+    let (cell, offset) = row.cell(6)?;
+    let start = origin + offset;
+    Ok(start..start + cell.len())
+}
+
+/// Open the compiler-generated single declaration cell table at its relative offset.
+fn emitted_declaration_cells<'a>(payload: &mut &'a [u8]) -> Result<(EmittedCells<'a>, usize), String> {
+    let length = payload.len();
+    if read_length(payload)? != 1 || read_length(payload)? != 0 {
+        return Err("invalid emitted library declaration envelope".into());
+    }
+    let row = read_frame(payload)?;
+    if !payload.is_empty() {
+        return Err("trailing emitted library declaration bytes".into());
+    }
+    Ok((EmittedCells::new(row, 9)?, length - row.len()))
 }
 
 /// Select a text's bytes while leaving its original Crumb length in the row.
@@ -304,7 +316,18 @@ pub fn library_declaration_hash(
     encoded: &[u8],
     canonical: bool,
 ) -> Result<(&'static [u8], Vec<u8>), String> {
-    let fields = declaration_fields(kind, name, encoded)?;
+    let mut fields = declaration_fields(kind, name, encoded)?;
+    if canonical && kind == LibraryDeclarationKind::TraitImplementation {
+        for field in &mut fields {
+            if field.identity == SIGNATURE
+                && let Value::Binary(bytes) = &mut field.value
+                && bytes.starts_with(b"CRMB\x01")
+            {
+                let signature = crate::library_trait_implementation::read_metadata(std::mem::take(bytes))?;
+                *bytes = crate::library_fact_values::encode_embedded(&signature)?;
+            }
+        }
+    }
     let projection = if canonical {
         Projection::Canonical
     } else {
