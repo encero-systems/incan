@@ -2,7 +2,7 @@
 Submit each compilation to an idle driver in the home's pool for its immutable compiler launch identity.
 """
 
-from native_job_pool import charge_compiler, compiler_job_pool
+from native_job_pool import NativeJobPermit, NativeJobPool, charge_compiler, compiler_job_pool
 from rust::std::io import Error as IoError, Write, stderr, stdout
 from rust::std::mem import drop
 from rust::std::os::unix::process import CommandExt
@@ -30,7 +30,7 @@ from pub::incan_worker_host.record_protocol import (
     record_frame,
 )
 from observation import trace, trace_boundary
-from core_process import issuing_oven, resident_directory, set_environment, wait_for_command
+from core_process import CompilerOutput, issuing_oven, resident_directory, set_environment, wait_for_command
 from exit_status import status_code
 from native_macro_handoff import capture_native_macro_handoff
 from pub::incan_platform.children import ChildTerminal
@@ -152,7 +152,7 @@ pub def activate_record(toolchain: Toolchain, request: RecordMessage, snapshot_a
     mut connected = connected_socket.clone()
     clock = begin()
     frame = activation_frame(record_frame(request, generation)?, "", "", snapshot_authority.0, {})?
-    mut permit = charge_compiler()?
+    mut permit: NativeJobPermit = charge_compiler()?
     connected.send(frame)?
     received = connected.receive()?
     permit.finish()?
@@ -307,7 +307,7 @@ def compile_at(toolchain: Toolchain, arguments: list[str]) -> Result[Option[i32]
             )
             context = compiler_request_inputs(toolchain)?
             request = activation_frame(frame?, issuing_oven()?, temporary_root()?, "", context)?
-            mut permit = charge_compiler()?
+            mut permit: NativeJobPermit = charge_compiler()?
             connected.send(request)?
             observe_plan_module_dispatch(arguments, "worker", generation)
             # 3. A completed request grants only its actual exit code, never a retained checking result.
@@ -384,7 +384,7 @@ def rustc_from_handoff(toolchain: Toolchain, path: str) -> Result[i32, str]:
     command.stdout(open_stream(f"{toolchain.console}.out")?)
     command.stderr(open_stream(f"{toolchain.console}.err")?)
     clock = begin()
-    mut permit = charge_compiler()?
+    mut permit: NativeJobPermit = charge_compiler()?
     permit.attach(command)?
     ended = wait_for_command(command, toolchain.driver)
     permit.finish()?
@@ -401,7 +401,8 @@ def rustc_from_handoff(toolchain: Toolchain, path: str) -> Result[i32, str]:
 
 pub def macro_handoff_status(toolchain: Toolchain, packet: Path) -> Result[Option[i32], str]:
     """Relay the typed terminal and original streams of the process that owned the selected macro reach."""
-    if let Some(result) = capture_native_macro_handoff(toolchain, packet)?:
+    captured: Option[CompilerOutput] = capture_native_macro_handoff(toolchain, packet)?
+    if let Some(result) = captured:
         write_console(result.stdout, "out", toolchain.console)?
         write_console(result.stderr, "err", toolchain.console)?
         match result.terminal:
@@ -592,7 +593,7 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
     mut listener = listen(f"{endpoint.ready}", false)?
     mut command = Command.new(toolchain.driver)
     set_environment(command, environment)
-    pool = compiler_job_pool()?
+    pool: NativeJobPool = compiler_job_pool()?
     pipe = pool.prepare()?
     command.env("MAKEFLAGS", pool.flags()?)
     command.arg("--resident").arg(f"{endpoint.socket}").arg(f"{endpoint.generation}")

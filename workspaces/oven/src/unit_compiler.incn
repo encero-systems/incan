@@ -1,6 +1,6 @@
 """Write and compile one prepared unit through the installed compiler, without resolving dependencies."""
 
-from native_job_pool import charge_compiler
+from native_job_pool import NativeJobPermit, charge_compiler
 from rust::incan_loaf_names import native_crate_name
 from rust::std::process import Stdio
 from rust::std::fs import remove_dir_all
@@ -734,7 +734,7 @@ pub def run_compiler(toolchain: Toolchain, arguments: list[str]) -> Result[i32, 
         command.stdout(Stdio.from(open_stream(f"{toolchain.console}.out")?))
         command.stderr(Stdio.from(open_stream(f"{toolchain.console}.err")?))
     # 3. Signal termination remains a failure, like any other compiler exit.
-    mut permit = charge_compiler()?
+    mut permit: NativeJobPermit = charge_compiler()?
     permit.attach(command)?
     ended = wait_for_command(command, toolchain.driver)
     permit.finish()?

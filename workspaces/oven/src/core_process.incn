@@ -1,6 +1,6 @@
 """Thin OS process facilities with an opaque retained child handle for disposable service startup."""
 
-from native_job_pool import charge_compiler
+from native_job_pool import NativeJobPermit, charge_compiler
 from rust::std::env import VarError, current_exe, var as launch_variable
 from rust::std::env::consts import OS
 from rust::std::fs import File
@@ -73,7 +73,7 @@ pub def capture_native_compiler(
     if not pooled:
         return capture_compiler(command, grant).map_err((error) => str(error))
     remove_jobserver_environment(command)
-    mut permit = charge_compiler()?
+    mut permit: NativeJobPermit = charge_compiler()?
     permit.attach(command, reclaim_large_allocations)?
     captured = capture_started_compiler(command, grant).map_err((error) => str(error))
     permit.finish()?

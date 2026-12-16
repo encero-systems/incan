@@ -9,7 +9,7 @@ from apple_sdk import selected_sdk
 from compiler_runtime import compiler_executables
 from core_process import CompilerGrant, CompilerOutput, capture_native_compiler, set_environment
 from macro_policy import MacroMode
-from native_job_pool import compiler_job_pool
+from native_job_pool import NativeJobPool, compiler_job_pool
 from files import json_text
 from publication import place
 from pub::incan_platform.error_text import io_result
@@ -117,7 +117,8 @@ pub def capture_selected_macro_compiler(
     allowed = compiler_executables(inputs, execution)?
     pooled = program == toolchain.driver
     if pooled:
-        fifo = compiler_job_pool()?.fifo()?.0
+        pool: NativeJobPool = compiler_job_pool()?
+        fifo = pool.fifo()?.0
         inputs.append(fifo)
         writes.append(fifo)
     grant = CompilerGrant(read=inputs, directories=directories, write=writes, execute=allowed)

@@ -33,7 +33,7 @@ from features import FeatureRequest
 from observation import SourceReading, children, observe, trace
 from request_environment import environment_value
 from rust_freshness import environment_observation, refresh_environment
-from unit import describe, discovered_project
+from unit import UnitDescription, describe, discovered_project
 from unit_freshness import collect_program_reach, fingerprint
 from unit_sources import SourceGraph, recorded_reach
 from jec import begin as begin_work, record as record_work
@@ -288,7 +288,9 @@ def first_standalone_reach(source: Path, profile: str, selected: Borrowed[Select
     if len(beside.directories) == 0 and beside.files == [source.name()]:
         return Ok(None)
     before = observe(source)?.stamp
-    unit = describe(source, profile, FeatureRequest(), direct=true, selected_standard=Some(selected.standard))?
+    unit: UnitDescription = describe(
+        source, profile, FeatureRequest(), direct=true, selected_standard=Some(selected.standard),
+    )?
     collected = collect_program_reach(unit, selected.toolchain)?
     if observe(source)?.stamp != before:
         return Ok(None)

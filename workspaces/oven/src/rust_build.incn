@@ -17,6 +17,7 @@ from std.encoding.hex import hexlify
 from bakery_records import FactFile
 from codegen import rust_arguments, unit_metadata
 from driver_command import driver_command
+from core_process import CompilerOutput
 from rust_macro_compiler import capture_rust_compiler, links_executable
 from request_directory import compiler_command
 from request_environment import rust_environment
@@ -907,7 +908,7 @@ pub def invoke_rustc(
     mut selected_environment = environment.clone()
     if unstable or dual:
         selected_environment["RUSTC_BOOTSTRAP"] = "1"
-    captured = capture_rust_compiler(
+    captured: Result[CompilerOutput, str] = capture_rust_compiler(
         command, rustc, invocation, selected_environment, unit, driver, receipt_path=receipt_path,
     )
     if sdk_link_diagnostic_pending() and links_executable(invocation):

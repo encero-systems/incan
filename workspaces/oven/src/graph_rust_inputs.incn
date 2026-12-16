@@ -3,6 +3,7 @@
 from rust::std::process import Command
 from std.fs import Path
 from bakery import bakery, fact_file, find, lookup
+from core_process import CompilerOutput
 from driver_command import driver_command
 from rust_macro_compiler import capture_rust_compiler
 from rust_target import decoded
@@ -89,7 +90,7 @@ pub def discover(
     mut settings = environment.clone()
     if unstable:
         settings["RUSTC_BOOTSTRAP"] = "1"
-    result = capture_rust_compiler(
+    result: CompilerOutput = capture_rust_compiler(
         command, program, invocation, settings, project.0, Some(toolchain), extra_reads=extra_reads,
         extra_directories=extra_directories,
     )?

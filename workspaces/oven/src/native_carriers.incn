@@ -10,7 +10,7 @@ from apple_sdk import selected_sdk
 from codegen import DARWIN_UUID_SALT
 from compiler_plan_frames import canonical_digest
 from compiler_runtime import compiler_executables
-from core_process import CompilerGrant, capture_compiler, set_environment
+from core_process import CompilerGrant, CompilerOutput, capture_compiler, set_environment
 from files import json_text, make_directory, parse_json, write
 from json_fields import array_value, required_items, required_text, string_value
 from observation import trace
@@ -125,7 +125,7 @@ def produce_carrier(toolchain: Toolchain, work: Path, output: Path, request: Jso
         read=sorted(list(set(reads))), directories=directories, write=[output.0],
         execute=compiler_executables(reads, programs)?,
     )
-    result = capture_compiler(command, Some(grant)).map_err((error) => str(error))?
+    result: CompilerOutput = capture_compiler(command, Some(grant)).map_err((error) => str(error))?
     if not result.terminal.succeeded():
         return Err(f"installed native carrier producer {result.terminal.describe()}: {decoded(result.stderr)}")
     return Ok(None)
@@ -136,7 +136,7 @@ def carrier_command(toolchain: Toolchain, arguments: list[str]) -> Result[str, s
     mut command = Command.new(toolchain.driver)
     command.args(arguments)
     set_environment(command, carrier_environment(toolchain.sysroot)?)
-    result = capture_compiler(command).map_err((error) => str(error))?
+    result: CompilerOutput = capture_compiler(command).map_err((error) => str(error))?
     if not result.terminal.succeeded():
         return Err(f"native carrier settlement {result.terminal.describe()}: {decoded(result.stderr)}")
     return Ok(decoded(result.stdout))

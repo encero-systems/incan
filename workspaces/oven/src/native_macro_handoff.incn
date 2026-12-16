@@ -1,6 +1,6 @@
 """Settle a native handoff under the exact macro reach the lowering worker selected."""
 
-from native_job_pool import charge_compiler, compiler_job_pool
+from native_job_pool import NativeJobPermit, NativeJobPool, charge_compiler, compiler_job_pool
 from rust::std::env::consts import OS
 from rust::std::fs import File
 from rust::std::io import Read, Seek, SeekFrom, copy as copy_stream
@@ -149,7 +149,7 @@ model Worker:
             count = stage_link_objects(inputs.joinpath("records"), Path(handoff.objects), inputs.joinpath("objects"))?
             trace(f"native link objects admitted: unit={handoff.unit} count={count}")
         trace(f"native macro handoff serialized for {handoff.unit}, packet {handoff.digest}")
-        mut permit = charge_compiler()?
+        mut permit: NativeJobPermit = charge_compiler()?
         compiled = self.compile()
         if compiled.is_err():
             # Drop and reap the child before returning the token after a broken exchange.
@@ -468,7 +468,7 @@ def launch_worker(
         environment["RC_UUID_SALT"] = DARWIN_UUID_SALT
     set_environment(command, environment)
     handoff.diagnostics.configure(outputs, command)?
-    pool = compiler_job_pool()?
+    pool: NativeJobPool = compiler_job_pool()?
     pipe = pool.prepare()?
     command.env("MAKEFLAGS", pool.flags()?)
     fifo = pool.fifo()?.0
