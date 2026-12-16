@@ -33,6 +33,13 @@ edition = "2024"
 name = "incan_frontend"
 type = "lib"
 
+[rust.source]
+inputs = [
+    "src/body_ir/zen.txt",
+    "tests/fixtures/field_metadata/field_info.incn",
+    "tests/fixtures/field_metadata/reflection_facade.incn",
+]
+
 # Filesystem fixtures belong to the frontend's own test harness, not its library artifact.
 [envs.test.dependencies]
 tempfile = { loaf = "crates-io/tempfile", version = "3" }
