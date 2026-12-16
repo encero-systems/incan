@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use incan_semantics_core::body_ir::RuntimeCallableBinding;
+use internal_models_native::library_fact_values::{Metadata, project};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,9 +23,61 @@ use super::{
     AliasExport, CanonicalIdentityExport, LibraryIdentityGraph, LibraryManifest, LibraryManifestError,
     NominalTypeOriginExport, TypeParamExport, TypeRef,
 };
+use crate::typechecker::install_projection;
 
 /// Version of the Oven library-facts sidecar, including optional independently addressed values.
 pub use internal_models_native::library_fact_archive::LOAF_FACTS_SCHEMA;
+
+/// The legacy spelling of the install value, also used to preserve existing semantic receipts.
+#[derive(Serialize, Deserialize)]
+struct InstallValue {
+    #[serde(flatten)]
+    record: LoafInstallRecord,
+    path_lookup_digest: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    indexed_rust_reexports: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rust_reexport_manifest_format: Option<u32>,
+}
+
+impl InstallValue {
+    /// Admit the exact typed install model or its predecessor value with the same authority fields.
+    fn read(bytes: &[u8]) -> Result<Self, LibraryManifestError> {
+        if let Some(record) = Self::read_typed(bytes).map_err(LibraryManifestError::Parse)? {
+            return Ok(record);
+        }
+        super::fact_value::decode(bytes)
+    }
+
+    /// Decode the selected typed receipt without materializing a generic record on the path-build route.
+    fn read_typed(bytes: &[u8]) -> Result<Option<Self>, String> {
+        Ok(install_projection::decode(bytes)?.map(|value| Self {
+            record: value.record,
+            path_lookup_digest: hex::encode(value.path_lookup_digest),
+            indexed_rust_reexports: value.indexed_rust_reexports,
+            rust_reexport_manifest_format: value.rust_reexport_manifest_format,
+        }))
+    }
+}
+
+/// Store the checked install data and the named-record authority in their typed model.
+pub(super) fn write_install_value(
+    install: &LoafInstallRecord,
+    path_lookup_digest: &str,
+    indexed_rust_reexports: bool,
+    rust_reexport_manifest_format: Option<u32>,
+) -> Result<Vec<u8>, LibraryManifestError> {
+    let mut digest = [0; 32];
+    hex::decode_to_slice(path_lookup_digest, &mut digest)
+        .map_err(|error| LibraryManifestError::Invalid(error.to_string()))?;
+    install_projection::encode(install, digest, indexed_rust_reexports, rust_reexport_manifest_format)
+        .map_err(LibraryManifestError::Serialize)
+}
+
+/// Restore the selected install record in the predecessor projection used by semantic and generic readers.
+pub(super) fn project_typed_install_value(bytes: &[u8]) -> Result<Option<Metadata>, String> {
+    InstallValue::read_typed(bytes)?.as_ref().map(project).transpose()
+}
 
 /// Open the exact install row identified by the library publication and its authenticated record directory.
 pub fn read_published_install_record(
@@ -108,20 +161,11 @@ impl PathInstallFacts {
         manifest_digest: &str,
         expected_digest: Option<&str>,
     ) -> Result<Self, LibraryManifestError> {
-        #[derive(Deserialize)]
-        struct InstallValue {
-            #[serde(flatten)]
-            record: LoafInstallRecord,
-            path_lookup_digest: String,
-            #[serde(default)]
-            indexed_rust_reexports: bool,
-            rust_reexport_manifest_format: Option<u32>,
-        }
         let (install, set): (Option<InstallValue>, _) = if let Some(expected_digest) = expected_digest {
             let (value, set) = open_install(manifest_path, name, manifest_digest, expected_digest)?;
             tracing::trace!(target: "incan::invocation", phase = "path_install_record",
                 loaf = name, key = %value.key(), revision = expected_digest, bytes = value.value.len());
-            (Some(crate::library_manifest::fact_value::decode(&value.value)?), set)
+            (Some(InstallValue::read(&value.value)?), set)
         } else {
             let digest = manifest_digest.strip_prefix("sha256:").unwrap_or(manifest_digest);
             let (set, _) = PublishedFactSet::open_for_read(manifest_path, digest)?;

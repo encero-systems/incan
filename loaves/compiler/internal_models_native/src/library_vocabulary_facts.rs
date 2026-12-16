@@ -5,111 +5,22 @@ mod schema;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use internal_models_bindings::{Description, Metadata, MetadataEntry, Value, crumb_message, description_hash};
+use internal_models_bindings::{Metadata, MetadataEntry};
 
-use crate::crumb_rows::{ModelField, model_description, operation_budget, required_value};
-use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
-use crate::library_declaration_cells::{read_frame, write_length};
-use crate::namespace_rows::{
-    NamespaceAtom, NamespaceField, decode_prepared_checked_projection, encode_prepared_checked_projection,
-};
-use crate::plan_wire_rows::PreparedWireReader;
+use crate::crumb_rows::ModelField;
+use crate::library_typed_row::{TypedArchiveRow, TypedLibraryProjection};
+use crate::namespace_rows::{NamespaceAtom, NamespaceField};
 
 use schema::{BODY, VOCABULARY};
 
-const SELECTOR: &[u8] = b"libvoc\0";
-const CONTENT: &[u8] = b"conten";
-const CRUMB_REFERENCE: &[u8] = b"CRMB\x01\x01\x00";
-
-static ARCHIVE_SCHEMA: LazyLock<Result<(Description, Vec<u8>), String>> = LazyLock::new(|| {
-    // The archive description version binds the complete inner vocabulary description contract.
-    let description = model_description(
-        SELECTOR,
-        "compiler.library.vocabulary/1",
-        &[ModelField::new(CONTENT, "vocabulary", "binary")],
-    );
-    let hash = description_hash(&description.metadata, &mut operation_budget(0)?, false)
-        .map_err(|error| crumb_message(&error))?
-        .digest;
-    Ok((description, hash))
-});
-
-struct Codec {
-    reader: PreparedWireReader,
-    dictionary: Vec<u8>,
-}
-
-static CODEC: LazyLock<Result<Codec, String>> = LazyLock::new(Codec::prepare);
-
-impl Codec {
-    /// Prepare the nested description closure only when a consumer writes or selects a vocabulary.
-    fn prepare() -> Result<Self, String> {
-        let descriptions = schema::descriptions();
-        let reader = PreparedWireReader::create(BODY, &descriptions, "compiled Loaf vocabulary")
-            .map_err(|error| format!("vocabulary descriptions: {error}"))?;
-        let empty = reader
-            .empty_envelope(&mut operation_budget(0)?)
-            .map_err(|error| format!("vocabulary reference dictionary: {error}"))?;
-        let (count, dictionary) = payload(&empty)?.split_last().ok_or("missing vocabulary dictionary")?;
-        if *count != 0 {
-            return Err("invalid vocabulary description envelope".into());
-        }
-        Ok(Self {
-            reader,
-            dictionary: dictionary.to_vec(),
-        })
-    }
-
-    /// Keep the typed vocabulary fields in the archive once. The fixed reference dictionary belongs to the codec.
-    fn encode(&self, value: &NamespaceAtom) -> Result<Vec<u8>, String> {
-        let wire = encode_prepared_checked_projection(&self.reader, value)
-            .map_err(|error| format!("typed vocabulary fields: {error}"))?;
-        let checked = payload(&wire)?
-            .strip_prefix(self.dictionary.as_slice())
-            .ok_or("vocabulary differs from the admitted dictionary")?;
-        let (description, hash) = ARCHIVE_SCHEMA.as_ref().map_err(Clone::clone)?;
-        let row = encode_graph_row(
-            SELECTOR,
-            description,
-            vec![required_value(CONTENT, Value::Binary(checked.to_vec()))],
-        )
-        .map_err(|error| format!("vocabulary archive envelope: {error}"))?;
-        let mut bytes = hash.clone();
-        bytes.extend(row);
-        Ok(bytes)
-    }
-
-    /// Restore the fixed descriptions without fetching a second archive range.
-    fn decode(&self, bytes: &[u8]) -> Result<NamespaceAtom, String> {
-        let (description, _) = ARCHIVE_SCHEMA.as_ref().map_err(Clone::clone)?;
-        let mut fields = decode_graph_row(bytes, SELECTOR, description, 1)?;
-        let Some(Value::Binary(body)) = fields.pop().map(|field| field.value) else {
-            return Err("invalid vocabulary record body".into());
-        };
-        let mut envelope = CRUMB_REFERENCE.to_vec();
-        write_length(&mut envelope, self.dictionary.len() + body.len());
-        envelope.extend_from_slice(&self.dictionary);
-        envelope.extend(body);
-        decode_prepared_checked_projection(&self.reader, &envelope)
-    }
-}
-
-/// Admit the bounded reference payload before supplying the checked vocabulary's shared dictionary.
-fn payload(bytes: &[u8]) -> Result<&[u8], String> {
-    let mut envelope = bytes
-        .strip_prefix(CRUMB_REFERENCE)
-        .ok_or("invalid vocabulary reference envelope")?;
-    let payload = read_frame(&mut envelope)?;
-    if !envelope.is_empty() {
-        return Err("trailing bytes in vocabulary reference envelope".into());
-    }
-    Ok(payload)
-}
+static ARCHIVE_SCHEMA: LazyLock<Result<TypedArchiveRow, String>> =
+    LazyLock::new(|| TypedArchiveRow::prepare(b"libvoc\0", b"conten", "compiler.library.vocabulary/1", "vocabulary"));
+static CODEC: LazyLock<Result<TypedLibraryProjection, String>> =
+    LazyLock::new(|| TypedLibraryProjection::prepare(BODY, &schema::descriptions(), "compiled Loaf vocabulary"));
 
 /// Return the exact typed vocabulary scheme authorized by the archive directory.
 pub fn vocabulary_schema() -> Result<(&'static [u8], &'static [u8]), String> {
-    let (_, hash) = ARCHIVE_SCHEMA.as_ref().map_err(Clone::clone)?;
-    Ok((hash.as_slice(), SELECTOR))
+    Ok(ARCHIVE_SCHEMA.as_ref().map_err(Clone::clone)?.schema())
 }
 
 /// Store the checked grammar and exclusive producer authority using the vocabulary model's field identities.
@@ -133,16 +44,16 @@ pub fn encode(value: Metadata) -> Result<Vec<u8>, String> {
         _ => return Err("compiled vocabulary needs exactly one producer authority".into()),
     };
     fields.push(entry("provenance", provenance));
-    CODEC
+    let body = CODEC
         .as_ref()
         .map_err(Clone::clone)?
-        .encode(&VOCABULARY.lower(Metadata::Map(fields))?)
+        .encode(&VOCABULARY.lower(Metadata::Map(fields))?)?;
+    ARCHIVE_SCHEMA.as_ref().map_err(Clone::clone)?.encode(body)
 }
 
 /// Project a selected typed grammar into the original fields used by manifest admission and semantic digests.
 pub(crate) fn decode(bytes: &[u8]) -> Result<Option<Metadata>, String> {
-    let (_, hash) = ARCHIVE_SCHEMA.as_ref().map_err(Clone::clone)?;
-    let Some(row) = bytes.strip_prefix(hash.as_slice()) else {
+    let Some(row) = ARCHIVE_SCHEMA.as_ref().map_err(Clone::clone)?.decode(bytes)? else {
         return Ok(None);
     };
     let codec = CODEC.as_ref().map_err(Clone::clone)?;
