@@ -28,7 +28,7 @@ pub(super) fn import_item_completions(line_prefix: &str, loaves: &EditorLoaves) 
         for member in &loaf.flat_exports {
             completions
                 .entry(member.name.clone())
-                .or_insert_with(|| completion(member.name.clone(), item_kind(member.kind), &member.detail));
+                .or_insert_with(|| member_completion(member));
         }
     } else {
         for member in loaf
@@ -36,10 +36,7 @@ pub(super) fn import_item_completions(line_prefix: &str, loaves: &EditorLoaves) 
             .map(|module| module.members.as_slice())
             .unwrap_or_default()
         {
-            completions.insert(
-                member.name.clone(),
-                completion(member.name.clone(), item_kind(member.kind), &member.detail),
-            );
+            completions.insert(member.name.clone(), member_completion(member));
         }
         for child in loaf.children(path) {
             completions
@@ -108,9 +105,13 @@ pub(super) fn import_item_hover(
         .iter()
         .find(|item| item.alias.as_deref().unwrap_or(item.name.as_str()) == ident || item.name == ident)?;
     let loaf = loaves.owner_of(&module)?;
-    let markdown = loaf
-        .module(&module[loaf.binding_root.len()..])?
-        .members
+    let path = &module[loaf.binding_root.len()..];
+    let members = if path.is_empty() {
+        &loaf.flat_exports
+    } else {
+        &loaf.module(path)?.members
+    };
+    let markdown = members
         .iter()
         .find(|member| member.name == item.name)?
         .markdown
@@ -174,6 +175,18 @@ fn item_kind(kind: MemberKind) -> CompletionItemKind {
         MemberKind::Constant => CompletionItemKind::CONSTANT,
         MemberKind::Reference => CompletionItemKind::REFERENCE,
     }
+}
+
+/// Attach checked callable documentation to the same member offered in the import list.
+fn member_completion(member: &incan_syntax::editor_loaves::LoafMember) -> CompletionItem {
+    let mut item = completion(member.name.clone(), item_kind(member.kind), &member.detail);
+    item.documentation = member.markdown.as_ref().map(|markdown| {
+        tower_lsp::lsp_types::Documentation::MarkupContent(tower_lsp::lsp_types::MarkupContent {
+            kind: tower_lsp::lsp_types::MarkupKind::Markdown,
+            value: markdown.clone(),
+        })
+    });
+    item
 }
 
 /// One compact completion item for a Loaf's public surface.

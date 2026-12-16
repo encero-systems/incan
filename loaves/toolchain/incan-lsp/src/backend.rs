@@ -87,6 +87,7 @@ use hovers_and_symbols::{
 };
 use incan_syntax::editor_document::{
     CallableSurface, EditorDocument, Occurrence, ParseContext, Preview, PreviewKind, RustBinding, RustCall, RustSymbol,
+    TypeDirectedCallable,
 };
 use incan_syntax::editor_loaves::{EditorLoaves, MemberKind};
 use scoped_symbol_contexts::{active_scoped_symbol_completions, scoped_symbol_context_at_offset};
@@ -158,6 +159,8 @@ struct CheckedIdentitySnapshot {
     rust_calls: Vec<RustCall>,
     /// Checked callable displays for this document's source and invocation ranges.
     callable_surfaces: Vec<CallableSurface>,
+    /// Checked overload sets and the spelled binding names available to this document.
+    type_directed_callables: Vec<TypeDirectedCallable>,
     /// The file each identity origin names, read only when a definition is asked for.
     declaration_sources: BTreeMap<SymbolOrigin, PathBuf>,
     /// The document's logical module path, which its own declarations name as their origin.

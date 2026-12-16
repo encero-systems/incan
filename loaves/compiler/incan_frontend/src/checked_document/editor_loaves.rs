@@ -13,7 +13,7 @@ use super::api_markdown::{
 };
 use crate::api_metadata::{
     ApiDeclaration, CheckedApiMetadataPackage, checked_api_declaration_is_public_namespace_member,
-    checked_api_modules_for_public_namespace, checked_api_public_module_paths,
+    checked_api_modules_for_public_namespace, checked_api_public_module_paths, resolve_api_alias_target,
 };
 use crate::library_manifest::LibraryManifest;
 use crate::library_manifest::compiler_records::RecordFamily;
@@ -115,7 +115,7 @@ fn editor_loaf(entry: &LoafEntry) -> EditorLoaf {
         },
         binding_root,
         modules,
-        flat_exports: flat_exports(manifest),
+        flat_exports: flat_exports(manifest, &entry.binding_root()),
     }
 }
 
@@ -150,14 +150,21 @@ fn members(api: &CheckedApiMetadataPackage, binding_root: &[String], path: &[Str
             declarations.entry(name.to_string()).or_default().push((
                 source_module.module_path.clone(),
                 kind,
-                declaration_markdown(declaration),
+                member_markdown(api, &source_module.module_path, declaration),
             ));
         }
     }
     declarations
         .into_iter()
         .map(|(name, mut candidates)| {
-            let markdown = candidates.first().map(|candidate| candidate.2.clone());
+            let markdown = candidates.first().map(|candidate| {
+                candidates
+                    .iter()
+                    .filter(|item| item.0 == candidate.0)
+                    .map(|item| item.2.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            });
             candidates.sort_by(|left, right| left.0.cmp(&right.0));
             candidates.dedup_by(|left, right| left.0 == right.0);
             let (kind, detail) = match candidates.as_slice() {
@@ -185,7 +192,7 @@ fn members(api: &CheckedApiMetadataPackage, binding_root: &[String], path: &[Str
 }
 
 /// A Loaf's flat export facade, by name; a name in two export groups keeps the first group's kind.
-fn flat_exports(manifest: &LibraryManifest) -> Vec<LoafMember> {
+fn flat_exports(manifest: &LibraryManifest, binding_root: &[String]) -> Vec<LoafMember> {
     let exports = &manifest.exports;
     let groups: [(Vec<&str>, MemberKind); 11] = [
         (
@@ -244,6 +251,13 @@ fn flat_exports(manifest: &LibraryManifest) -> Vec<LoafMember> {
             });
         }
     }
+    if let Some(api) = &manifest.contract_metadata.api {
+        for member in self::members(api, binding_root, &[]) {
+            if let Some(export) = members.get_mut(&member.name) {
+                export.markdown = member.markdown;
+            }
+        }
+    }
     members.into_values().collect()
 }
 
@@ -277,6 +291,47 @@ fn declaration_member(declaration: &ApiDeclaration) -> Option<(&str, MemberKind)
         )),
         ApiDeclaration::Partial(item) => Some((&item.name, MemberKind::Function)),
     }
+}
+
+/// Project an alias through the same checked target path used by package publication, preserving every
+/// same-name function under that path.
+fn member_markdown(api: &CheckedApiMetadataPackage, module_path: &[String], declaration: &ApiDeclaration) -> String {
+    let ApiDeclaration::Alias(alias) = declaration else {
+        return declaration_markdown(declaration);
+    };
+    let mut path = resolve_api_alias_target(module_path, &alias.target_path);
+    let mut visited = std::collections::BTreeSet::new();
+    while visited.insert(path.clone()) {
+        let Some((name, module)) = path.split_last() else {
+            break;
+        };
+        let Some(source) = api.modules.iter().find(|source| source.module_path == module) else {
+            break;
+        };
+        let functions = source
+            .declarations
+            .iter()
+            .filter_map(|item| match item {
+                ApiDeclaration::Function(function) if function.name == *name => Some(api_function_markdown(function)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if !functions.is_empty() {
+            return format!(
+                "`{}` is an alias of `{name}`.\n\n{}",
+                alias.name,
+                functions.join("\n\n")
+            );
+        }
+        let Some(next) = source.declarations.iter().find_map(|declaration| match declaration {
+            ApiDeclaration::Alias(next) if next.name == *name => Some(next),
+            _ => None,
+        }) else {
+            break;
+        };
+        path = resolve_api_alias_target(module, &next.target_path);
+    }
+    declaration_markdown(declaration)
 }
 
 /// The hover markdown of one checked public API declaration.

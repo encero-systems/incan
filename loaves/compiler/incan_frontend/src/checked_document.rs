@@ -48,6 +48,7 @@ pub fn editor_document(module: &ParsedModule, checker: &TypeChecker) -> EditorDo
         rust_symbols: rust_symbols(checker),
         rust_calls: rust_calls(type_info),
         callable_surfaces: callable_surfaces::checked_callable_surfaces(module, type_info),
+        type_directed_callables: callable_surfaces::type_directed_callables(checker),
         previews: checked_previews(module, checker),
     }
 }

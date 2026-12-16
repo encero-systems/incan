@@ -176,6 +176,7 @@ impl DocumentFacts {
             occurrences: document.occurrences,
             rust_calls: document.rust_calls,
             callable_surfaces: document.callable_surfaces,
+            type_directed_callables: document.type_directed_callables,
             declaration_sources: document
                 .sources
                 .into_iter()

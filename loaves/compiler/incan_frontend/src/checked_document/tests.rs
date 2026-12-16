@@ -210,3 +210,38 @@ fn a_loaf_index_lists_public_modules_with_their_members() -> Result<(), Box<dyn 
     );
     Ok(())
 }
+
+/// Checked editor data includes the full type-token overload set for its source name and callable alias.
+#[test]
+fn editor_type_directed_alias_keeps_both_overloads() -> Result<(), String> {
+    let source = r#"type Positive = newtype int
+
+def cast(target: Type[int]) -> str:
+    return "integer"
+
+def cast(target: Type[Positive]) -> Positive:
+    return Positive(1)
+
+safe_cast = alias cast
+
+def consume() -> str:
+    return safe_cast(int)
+"#;
+    let (document, result) = document_of(source)?;
+    result.map_err(|errors| format!("{errors:?}"))?;
+    let group = document
+        .type_directed_callables
+        .iter()
+        .find(|group| group.name == "safe_cast")
+        .ok_or("missing alias overloads")?;
+    assert_eq!(group.source_name, "cast");
+    assert_eq!(group.signatures.len(), 2);
+    assert!(
+        group
+            .signatures
+            .iter()
+            .any(|signature| signature.contains("Type[Positive]"))
+    );
+    assert!(group.signatures.iter().all(|signature| signature.starts_with("cast(")));
+    Ok(())
+}

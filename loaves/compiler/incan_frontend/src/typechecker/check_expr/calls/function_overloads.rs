@@ -214,9 +214,10 @@ impl TypeChecker {
 
     /// Render one overload candidate as source-shaped signature text for a rejection listing.
     ///
-    /// The rendering is for diagnostics only: `name[T with Bound, U](x: int, *rest: str) -> float`. Parameter and
-    /// return types use the checker's type display, and bounds use the same display the bound checker reports.
-    pub(super) fn overload_candidate_signature(&self, func_name: &str, info: &FunctionInfo) -> String {
+    /// The rendering is shared by diagnostics and the editor: `name[T with Bound, U](x: int, *rest: str) -> float`.
+    /// Parameter and return types use the checker's type display, and bounds use the same display the bound checker
+    /// reports.
+    pub(crate) fn overload_candidate_signature(&self, func_name: &str, info: &FunctionInfo) -> String {
         let no_bindings = HashMap::new();
         let type_params = info
             .type_params

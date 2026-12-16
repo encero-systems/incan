@@ -1,12 +1,12 @@
 //! Editor locations for rendered caller-facing types already selected by the checker.
 
-use incan_syntax::editor_document::CallableSurface;
+use incan_syntax::editor_document::{CallableSurface, TypeDirectedCallable};
 use incan_syntax::source_tokens::first_identifier_span_named;
 
 use crate::ast::{Expr, Span, Spanned};
 use crate::parsed_module::ParsedModule;
 use crate::symbols::{CallableParam, ResolvedType, render_callable_parameters};
-use crate::typechecker::TypeCheckInfo;
+use crate::typechecker::{TypeCheckInfo, TypeChecker};
 
 /// Project the checked shape of a rich call or callable read onto its source token. The AST supplies locations
 /// and spelling for that token. Parameter and result facts come from the same checker record used by lowering.
@@ -23,6 +23,59 @@ pub(super) fn checked_callable_surfaces(module: &ParsedModule, types: &TypeCheck
     surfaces.sort_unstable();
     surfaces.dedup();
     surfaces
+}
+
+/// List the module's checked overload sets that can dispatch on types. A binding contributes one completion,
+/// retaining every candidate signature and the source name even when the binding is a callable alias.
+pub(super) fn type_directed_callables(checker: &TypeChecker) -> Vec<TypeDirectedCallable> {
+    use crate::symbols::SymbolKind;
+
+    let mut groups = checker
+        .symbols
+        .active_module_symbols()
+        .filter_map(|(_, symbol)| {
+            let SymbolKind::FunctionOverloads(overloads) = &symbol.kind else {
+                return None;
+            };
+            let type_directed = overloads.iter().any(|candidate| {
+                candidate
+                    .info
+                    .params
+                    .iter()
+                    .any(|parameter| matches!(parameter.ty, ResolvedType::TypeToken(_)))
+                    || candidate
+                        .info
+                        .type_param_bound_details
+                        .values()
+                        .flatten()
+                        .any(|bound| checker.bound_names_a_type(&bound.name).is_some())
+            });
+            if !type_directed {
+                return None;
+            }
+            let source_name = overloads
+                .iter()
+                .find_map(|candidate| {
+                    candidate
+                        .identity
+                        .as_ref()
+                        .or_else(|| checker.declaration_view().function(candidate.span)?.identity.as_ref())
+                        .map(|identity| identity.declaration_name.as_str())
+                })
+                .unwrap_or(&symbol.name);
+            let signatures = overloads
+                .iter()
+                .map(|candidate| checker.overload_candidate_signature(source_name, &candidate.info))
+                .collect();
+            Some(TypeDirectedCallable {
+                name: symbol.name.clone(),
+                source_name: source_name.to_owned(),
+                signatures,
+            })
+        })
+        .collect::<Vec<_>>();
+    groups.sort_by(|left, right| left.name.cmp(&right.name));
+    groups
 }
 
 /// Render a call from its selected parameters, or from the checked callee value when that already holds the

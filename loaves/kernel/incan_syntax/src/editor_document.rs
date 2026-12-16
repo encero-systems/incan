@@ -177,6 +177,17 @@ pub struct ParseContext {
 }
 
 /// What one check established about one source document.
+/// Checked signatures for an overloaded source binding that accepts type tokens or exact generic arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeDirectedCallable {
+    /// Name visible in this document, including an import rename or alias.
+    pub name: String,
+    /// Authored declaration name shared by the overloads.
+    pub source_name: String,
+    /// Checked overload signatures in declaration order.
+    pub signatures: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditorDocument {
     /// Always [`EDITOR_DOCUMENT_SCHEMA`].
@@ -210,6 +221,9 @@ pub struct EditorDocument {
     /// Checked rich callable signatures at their display sites. Older documents leave the list empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub callable_surfaces: Vec<CallableSurface>,
+    /// Checked type-directed overload groups available in this document's module.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_directed_callables: Vec<TypeDirectedCallable>,
     /// The rendered previews, in span order; empty for an authored document.
     pub previews: Vec<Preview>,
 }
@@ -221,6 +235,7 @@ impl EditorDocument {
         self.state = DocumentState::Authored;
         self.previews.clear();
         self.callable_surfaces.clear();
+        self.type_directed_callables.clear();
         self
     }
 }

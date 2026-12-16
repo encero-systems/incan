@@ -537,6 +537,22 @@ pub(super) fn push_document_completions(
     let Some(ast) = &doc.ast else {
         return;
     };
+    for group in &doc.checked_identities.type_directed_callables {
+        if seen.insert(group.name.clone()) {
+            items.push(CompletionItem {
+                label: group.name.clone(),
+                kind: Some(CompletionItemKind::FUNCTION),
+                detail: Some(format!("{} checked overloads", group.signatures.len())),
+                documentation: Some(tower_lsp::lsp_types::Documentation::MarkupContent(
+                    tower_lsp::lsp_types::MarkupContent {
+                        kind: tower_lsp::lsp_types::MarkupKind::Markdown,
+                        value: super::hovers_and_symbols::type_directed_markdown(group),
+                    },
+                )),
+                ..CompletionItem::default()
+            });
+        }
+    }
     for declaration in &ast.declarations {
         if !declaration_active_for_lsp(declaration, &doc.active_features) {
             continue;

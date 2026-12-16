@@ -243,6 +243,23 @@ pub(super) fn resolved_value_hover(
             });
         return Some(ResolvedValueHover::Ready(hover));
     }
+    if let Some((name, span)) = &identifier
+        && let Some(group) = doc
+            .checked_identities
+            .type_directed_callables
+            .iter()
+            .find(|group| group.name == *name)
+        && checked_identity_at_offset(&doc.source, &doc.checked_identities, offset).is_none_or(|occurrence| {
+            occurrence.identity.declaration_name == group.source_name
+                || occurrence.identity.declaration_name == group.name
+        })
+    {
+        return Some(ResolvedValueHover::Ready(source_markdown_hover(
+            &doc.source,
+            type_directed_markdown(group),
+            Some(*span),
+        )));
+    }
     if let Some(occurrence) = checked_identity_at_offset(&doc.source, &doc.checked_identities, offset) {
         return Some(if occurrence.private_function {
             ResolvedValueHover::PrivateFunction(occurrence)
@@ -265,6 +282,21 @@ pub(super) fn resolved_value_hover(
         )));
     }
     None
+}
+
+/// Render checked overload signatures and preserve the binding's relationship to its source callable.
+pub(super) fn type_directed_markdown(group: &super::TypeDirectedCallable) -> String {
+    let signatures = group
+        .signatures
+        .iter()
+        .map(|signature| format!("def {signature}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut markdown = format!("```incan\n{signatures}\n```");
+    if group.name != group.source_name {
+        markdown.push_str(&format!("\n\n`{}` is an alias of `{}`.", group.name, group.source_name));
+    }
+    markdown
 }
 
 /// Return whether every positive package-feature condition on a declaration is active in the editor projection.

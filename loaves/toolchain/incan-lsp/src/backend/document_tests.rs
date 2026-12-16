@@ -148,3 +148,20 @@ fn navigation_maps_ranges_and_refuses_stale_items() -> Result<(), Box<dyn std::e
     assert!(edited.item_ask("incoming", &items[0]).is_none());
     Ok(())
 }
+
+/// An overload alias is shown with its source name and all checked token signatures.
+#[test]
+fn overload_hover_shows_token_signatures_and_alias() {
+    let group = incan_syntax::editor_document::TypeDirectedCallable {
+        name: "safe_cast".into(),
+        source_name: "cast".into(),
+        signatures: vec![
+            "cast(target: Type[int]) -> str".into(),
+            "cast(target: Type[Positive]) -> Positive".into(),
+        ],
+    };
+    let markdown = super::hovers_and_symbols::type_directed_markdown(&group);
+    assert!(markdown.contains("def cast(target: Type[int]) -> str"));
+    assert!(markdown.contains("def cast(target: Type[Positive]) -> Positive"));
+    assert!(markdown.contains("`safe_cast` is an alias of `cast`"));
+}
