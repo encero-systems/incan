@@ -5,6 +5,7 @@
 
 pub mod capabilities;
 mod checked_replay;
+mod checked_signature;
 pub mod compiler_records;
 mod declaration_facts;
 pub mod declaration_records;
@@ -20,6 +21,7 @@ pub(crate) mod ownership;
 pub mod package_internal;
 pub mod public_identities;
 mod publication_marker;
+mod root_signature;
 mod signature_positions;
 mod type_projection;
 mod type_refs;

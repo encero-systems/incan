@@ -407,7 +407,7 @@ fn read_fields<const N: usize>(fields: Vec<(u64, Cell)>, expected: [u64; N]) -> 
 ///
 /// Naming every field in the destructuring makes adding a field to the model a compile error here, which a generic
 /// impl over field lists could not give.
-macro_rules! model { ($ty:ty { $($f:ident : $id:literal),* $(,)? }) => {impl Project for $ty {
+macro_rules! model { ($ty:ty { $($f:ident : $id:expr),* $(,)? }) => {impl Project for $ty {
     /// Project the model as a record cell of its fields under their member identities.
     fn project(&self) -> Cell { let Self{$($f),*}=self; Cell::Record(vec![$(($id,$f.project())),*]) }
     /// Restore the model from a record cell carrying exactly its member identities, in any order.
@@ -486,6 +486,7 @@ mod executable;
 pub mod executable_frames;
 pub(crate) mod install_projection;
 pub use atoms::{to_atom, to_cell};
+pub(crate) use declarations::source_span_field_ids;
 #[cfg(test)]
 pub(super) use executable::verify_executable_codec;
 pub use executable::{

@@ -316,9 +316,20 @@ pub fn library_declaration_hash(
     encoded: &[u8],
     canonical: bool,
 ) -> Result<(&'static [u8], Vec<u8>), String> {
+    library_declaration_hash_with_projection(kind, name, encoded, canonical, None)
+}
+
+/// Use the frontend's checked semantic projection for typed Incan signatures without changing the enclosing model.
+pub fn library_declaration_hash_with_projection(
+    kind: LibraryDeclarationKind,
+    name: &str,
+    encoded: &[u8],
+    canonical: bool,
+    project: Option<fn(LibraryDeclarationKind, &str, &[u8]) -> Result<Vec<u8>, String>>,
+) -> Result<(&'static [u8], Vec<u8>), String> {
     let mut fields = declaration_fields(kind, name, encoded)?;
     if canonical {
-        canonicalize_native_signature(kind, &mut fields)?;
+        canonicalize_signature(kind, name, &mut fields, project)?;
     }
     let projection = if canonical {
         Projection::Canonical
@@ -331,7 +342,12 @@ pub fn library_declaration_hash(
 }
 
 /// Normalize only the selected declaration's canonical value, independent of how its signature was stored.
-fn canonicalize_native_signature(kind: LibraryDeclarationKind, fields: &mut [ValueField]) -> Result<(), String> {
+fn canonicalize_signature(
+    kind: LibraryDeclarationKind,
+    address: &str,
+    fields: &mut [ValueField],
+    project: Option<fn(LibraryDeclarationKind, &str, &[u8]) -> Result<Vec<u8>, String>>,
+) -> Result<(), String> {
     let rust = fields
         .iter()
         .any(|field| field.identity == LANGUAGE && matches!(&field.value, Value::Text(language) if language == "rust"));
@@ -351,6 +367,15 @@ fn canonicalize_native_signature(kind: LibraryDeclarationKind, fields: &mut [Val
         return Ok(());
     }
     if !rust {
+        if crate::library_signature_wire::is_incan_typed(bytes) {
+            if let Some(project) = project {
+                *bytes = project(kind, address, bytes)?;
+            }
+        } else {
+            let mut value = crate::library_fact_values::read_embedded(std::mem::take(bytes))?;
+            crate::library_fact_values::strip_source_positions(&mut value);
+            *bytes = crate::library_fact_values::encode_embedded(&value)?;
+        }
         return Ok(());
     }
     if !bytes.starts_with(b"CRMB\x01") && !crate::library_native_macro_signature::matches(bytes) {

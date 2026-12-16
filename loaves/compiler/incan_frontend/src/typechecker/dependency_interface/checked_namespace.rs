@@ -27,6 +27,7 @@ pub use wire::{
 };
 pub(crate) use wire::{
     Project as CheckedCellProjection, callable_fields as callable_projection, contract_projection, install_projection,
+    source_span_field_ids,
 };
 
 /// Durable checked surface of one editable source namespace.
