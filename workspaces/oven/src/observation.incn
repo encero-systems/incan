@@ -8,9 +8,10 @@ metadata only. A file whose metadata is unchanged keeps its digest without being
 listed; a changed file is a reason to hash its bytes again, and only a different digest changes what a build is keyed
 on.
 
-An editable observation can vouch for later reuse only when a witness from the same filesystem proves that the stamp's
-timestamp tick ended before the file was read or the directory was listed. An unproved editable observation is read
-again. Frozen inputs retain the identity of their admitted generation.
+An editable observation can vouch for reuse across passes only when a witness from the same filesystem proves that
+the stamp's timestamp tick ended before the file was read or the directory was listed. The current pass shares its
+own read of each observed file generation even if the stamp could not be proved. Frozen inputs retain the identity
+of their admitted generation.
 
 `FileMetadata` is the one status query every metadata-first check builds on: the ledgers here and request capture
 (`engine_capture`) alike.
@@ -420,6 +421,13 @@ model FileEntry:
     code: str = ""
 
 
+model FileRead:
+    """The generation actually read in this pass and any bytes still needed for a positioned digest."""
+
+    stamp: str
+    pending_source: Option[Rc[bytes]] = None
+
+
 @derive(Eq)
 model DirectoryEntry:
     """A directory's metadata when it was last listed, with the Incan sources and the subdirectories it held."""
@@ -435,6 +443,8 @@ pub model Ledger:
     pub location: Path
     # Which files a listing keeps: those whose names end with this, every file when it is empty.
     pub extension: str = ".incn"
+    # A caller that only needs raw digests releases payload bytes as soon as it hashes them.
+    pub raw_only: bool = false
     # A records request already owns these readings and validates their observations before publication.
     pub readings: Option[Rc[Dict[str, SourceReading]]] = None
     # A native preparation can carry its exact named file proofs to the engine capture that consumes it.
@@ -447,6 +457,8 @@ pub model Ledger:
     clock: ObservationClock = ObservationClock()
     changed: bool = false
     files: Dict[str, FileEntry] = {}
+    # Unproved reads and pending source bytes live only for this pass.
+    file_reads: Dict[str, FileRead] = {}
     directories: Dict[str, DirectoryEntry] = {}
 
     pub def settle_publication(mut self, written: list[tuple[Path, FileMetadata]]) -> None:
@@ -454,7 +466,7 @@ pub model Ledger:
         self.clock.settle_publication(written)
 
     pub def digest(mut self, path: Path) -> Result[str, str]:
-        """The digest of `path`'s bytes, read only when its metadata differs from the retained observation."""
+        """The digest of `path`'s bytes, reusing a matching retained observation or current pass read."""
         if let Some(captured) = self.captured_source(path.0):
             return Ok(captured.digest)
         metadata = observed_metadata(path)?
@@ -474,45 +486,60 @@ pub model Ledger:
         return None
 
     pub def digest_observed(mut self, path: Path, metadata: FileMetadata) -> Result[FileDigest, str]:
-        """Digest a caller-observed generation using the ledger's clock. The caller rechecks any multi-file proof."""
-        observed = Observation.editable(path, metadata)
-        if path.0 in self.files and self.files[path.0].stamp == observed.stamp:
-            return Ok(FileDigest(metadata=metadata, digest=self.files[path.0].digest, settled=true))
-        trace(f"hashing {path.0}")
-        stamp = observed.retained(self.clock)
-        content = file_digest(path)?
-        self.hashed += 1
-        mut code = ""
-        if path.0 in self.files and self.files[path.0].digest == content:
-            code = self.files[path.0].code
-        self.remember_file(path.0, FileEntry(stamp=stamp, digest=content, code=code))
-        return Ok(FileDigest(metadata=metadata, digest=content, settled=stamp != ""))
+        """Digest a caller-observed generation. The caller rechecks any multi-file proof."""
+        self.reconcile_file(path, metadata, false)?
+        return Ok(FileDigest(
+            metadata=metadata, digest=self.files[path.0].digest, settled=self.files[path.0].stamp != "",
+        ))
 
     pub def code_digest(mut self, path: Path) -> Result[str, str]:
         """
-        The digest of `path`'s text without its comments, every line and column of code kept; read only when its
-        metadata differs from the retained observation or no code digest was retained. A comment edit that moves no
-        code leaves it unchanged.
+        The digest of `path`'s text without its comments, every line and column of code kept. A comment edit that
+        moves no code leaves it unchanged. A raw digest computed in this pass supplies the bytes for positioning.
         """
         if let Some(captured) = self.captured_source(path.0):
             return Ok(captured.code)
-        observed = observe(path)?
-        if path.0 in self.files and self.files[path.0].stamp == observed.stamp and self.files[path.0].code != "":
-            return Ok(self.files[path.0].code)
+        self.reconcile_file(path, observed_metadata(path)?, true)?
+        return Ok(self.files[path.0].code)
+
+    def reconcile_file(mut self, path: Path, metadata: FileMetadata, positioned: bool) -> Result[None, str]:
+        """
+        1. Reuse an observation proved in an earlier pass or read in this pass for the same metadata.
+        2. Read and hash when neither observation can answer. Retain the stamp only if the clock proves it.
+        """
+        observed = Observation.editable(path, metadata)
+        # 1. Complete either digest from the known observation, releasing any bytes held for positioning.
+        if path.0 in self.files:
+            digest_ready = not positioned or self.files[path.0].code != ""
+            if self.files[path.0].stamp == observed.stamp and digest_ready:
+                return Ok(None)
+            if let Some(current) = self.file_reads.get(path.0):
+                if current.stamp == observed.stamp:
+                    if digest_ready:
+                        return Ok(None)
+                    if let Some(raw) = current.pending_source:
+                        code = positioned_digest(raw.as_ref(), self.files[path.0].digest)
+                        self.files[path.0].code = code
+                        self.file_reads[path.0] = FileRead(stamp=observed.stamp)
+                        self.changed = true
+                        return Ok(None)
+        # 2. Refresh the requested digest and retain freshly read bytes only until positioning uses them.
         trace(f"hashing {path.0}")
         stamp = observed.retained(self.clock)
         raw = read_file_bytes(path)?
-        clock = begin()
-        content = hexlify(sha256.digest(raw))
-        record(Operation.FileHash, path.0, clock, len(raw))
-        mut code = content.clone()
-        match raw.decode("utf-8", "strict"):
-            Ok(text) => code = source_reading(text, content).positioned_digest
-            # Bytes that are not text have no positioned reading; their content digest names them instead.
-            Err(_) => pass
+        content = hash_file_bytes(path, raw)
+        mut code = ""
+        if path.0 in self.files and self.files[path.0].digest == content:
+            code = self.files[path.0].code
+        if positioned and code == "":
+            code = positioned_digest(raw, content)
+        if code == "" and not self.raw_only:
+            self.file_reads[path.0] = FileRead(stamp=observed.stamp, pending_source=Some(Rc.new(raw)))
+        elif stamp == "" or path.0 in self.file_reads:
+            self.file_reads[path.0] = FileRead(stamp=observed.stamp)
         self.hashed += 1
         self.remember_file(path.0, FileEntry(stamp=stamp, digest=content, code=code))
-        return Ok(code)
+        return Ok(None)
 
     def captured_source(mut self, path: str) -> Option[FileEntry]:
         """Carry a proved capture's two digests into the ledger without keeping its source text."""
@@ -732,10 +759,22 @@ def read_digest(value: Value, optional: bool) -> Result[str, str]:
 pub def file_digest(path: Path) -> Result[str, str]:
     """Hash exact bytes, preserving read failures rather than treating them as unchanged inputs."""
     content = read_file_bytes(path)?
+    return Ok(hash_file_bytes(path, content))
+
+
+def hash_file_bytes(path: Path, content: Borrowed[bytes]) -> str:
+    """Hash bytes already read and attribute the hash to their file."""
     clock = begin()
     result = hexlify(sha256.digest(content))
     record(Operation.FileHash, path.0, clock, len(content))
-    return Ok(result)
+    return result
+
+
+def positioned_digest(raw: Borrowed[bytes], content: str) -> str:
+    """Project positioned source from the read, using the raw digest for bytes that are not UTF-8."""
+    match raw.decode("utf-8", "strict"):
+        Ok(text) => return source_reading(text, content).positioned_digest
+        Err(_) => return content
 
 
 def read_file_bytes(path: Path) -> Result[bytes, str]:
@@ -935,9 +974,9 @@ pub def settled_since(newest: int, settle: int) -> bool:
         Err(_) => return false
 
 
-pub def load_ledger(location: Path, extension: str = ".incn") -> Ledger:
-    """The ledger saved at `location`; a missing or unreadable one is an empty ledger, since it only saves work."""
-    empty = Ledger(location=location, extension=extension)
+pub def load_ledger(location: Path, extension: str = ".incn", raw_only: bool = false) -> Ledger:
+    """Open saved observations, or start empty. A raw-only pass releases payload bytes as soon as it hashes them."""
+    empty = Ledger(location=location, extension=extension, raw_only=raw_only)
     if not location.is_file():
         return empty
     mut loaded = empty.clone()

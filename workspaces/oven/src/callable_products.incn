@@ -57,7 +57,7 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
         refused.checked_product_refusal = Some(reason)
         return Ok(refused)
     # 2. Profile flags never enter checked-source equivalence, but every semantic input does.
-    mut ledger = load_ledger(unit_ledger(unit.project_root, "checked-source"))
+    mut ledger = load_ledger(unit_ledger(unit.project_root, "checked-source"), raw_only=true)
     identities = ArtifactIdentities()
     locations = resolved_loaves(unit)?
     anchors = native_anchors()?
