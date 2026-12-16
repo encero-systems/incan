@@ -492,9 +492,11 @@ pub(crate) fn declare_constructor_operands<'a>(
             input.parameter,
             intrinsics,
         )?;
-        let expected = match &expected {
-            PlanType::Boxed(inner) if inner.len() == 1 => &inner[0],
-            other => other,
+        let expected = if let Some(inner) = crate::model_construction::boxed_field_referent(&expected) {
+            externals.push(crate::model_construction::box_value_declaration(inner.clone(), span));
+            inner
+        } else {
+            &expected
         };
         if matches!(expected, PlanType::Enum(..))
             && input.access == CheckedOperandAccess::Direct

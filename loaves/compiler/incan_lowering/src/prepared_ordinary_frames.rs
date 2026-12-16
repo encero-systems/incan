@@ -583,6 +583,13 @@ impl PreparedOrdinaryFrames {
             pending,
             (&source_context, &template_constructors),
         )?;
+        crate::callable_methods::declare_boxed_adopter_bridges(
+            &prepared.program,
+            &prepared.context,
+            &prepared.intrinsics,
+            &prepared.unions,
+            &mut inventories.models,
+        )?;
         let mut library = if kind == "library" {
             publish_local_layouts(&mut inventories.models, &mut inventories.enums);
             LibraryDeclarationInputs {

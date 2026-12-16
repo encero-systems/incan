@@ -323,9 +323,7 @@ fn materialize_field(
         let text = display_operand(builder, value, span)?;
         return Ok(read_place(text, true, span));
     }
-    if let PlanType::Boxed(referent) = field_type
-        && let Some(inner) = referent.first()
-    {
+    if let Some(inner) = boxed_field_referent(field_type) {
         let operand = boundary_operand(builder, value, inner, span)?;
         let stored = coerce_numeric_operand(builder, operand, inner, span)?;
         return Ok(boxed_operand(builder, stored, inner.clone(), span));
@@ -352,25 +350,32 @@ fn model_field_boundary(
     })
 }
 
-/// Move a checked field value onto the heap for a boxed class field, as `Box::new` does.
-fn boxed_operand(builder: &mut Builder, value: Operand, referent: PlanType, span: &SourceSpan) -> Operand {
-    let path = "std::boxed::Box::new";
-    let boxed = PlanType::Boxed(vec![referent.clone()]);
-    builder.externals.push(ExternalFunction {
-        path: path.to_string(),
+/// Lend the one checked field value stored inside the recursive field's native box.
+pub(crate) fn boxed_field_referent(field: &PlanType) -> Option<&PlanType> {
+    match field {
+        PlanType::Boxed(fields) if fields.len() == 1 => fields.first(),
+        _ => None,
+    }
+}
+
+/// Close the exact native allocation shared by a recursive field and a stored callable adopter.
+pub(crate) fn box_value_declaration(referent: PlanType, span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "std::boxed::Box::new".into(),
         type_arguments: vec![referent.clone()],
         parameters: vec![referent.clone()],
-        return_type: boxed.clone(),
+        return_type: PlanType::Boxed(vec![referent]),
         span: span.clone(),
-    });
-    let destination = temporary(builder, boxed, span);
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path.to_string(), vec![referent]),
-        vec![value],
-        destination.clone(),
-        span,
-    );
+    }
+}
+
+/// Move a checked field value onto the heap for a boxed class field, as `Box::new` does.
+fn boxed_operand(builder: &mut Builder, value: Operand, referent: PlanType, span: &SourceSpan) -> Operand {
+    let declaration = box_value_declaration(referent, span);
+    let destination = temporary(builder, declaration.return_type.clone(), span);
+    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
+    builder.externals.push(declaration);
+    terminate_call(builder, callee, vec![value], destination.clone(), span);
     builder.owned.push(destination.local);
     read_place(destination, true, span)
 }
