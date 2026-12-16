@@ -26,6 +26,8 @@ pub model RegistryConfiguration:
     pub max_age_seconds: int
     pub source: str
     pub mirror: Option[Path] = None
+    pub provenance_root: Option[str] = None
+    pub bake_workflow: Option[str] = None
 
 
 pub def configured_registries(project_root: Path) -> Result[list[RegistryConfiguration], str]:
@@ -58,6 +60,10 @@ pub def read_registries(
                     return Err(
                         f"{entry.source}: registry {entry.alias} conflicts with the root pinned by {previous.source}",
                     )
+                if entry.provenance_root is not None and entry.provenance_root != previous.provenance_root:
+                    return Err(f"{entry.source}: registry {entry.alias} conflicts with the configured provenance root")
+                if entry.bake_workflow is not None and entry.bake_workflow != previous.bake_workflow:
+                    return Err(f"{entry.source}: registry {entry.alias} conflicts with the configured bake workflow")
                 mut merged = previous.clone()
                 for url in entry.audit_urls:
                     if url not in merged.audit_urls:
@@ -124,8 +130,15 @@ def read_registration(
         selected = authority_location(path)?
         refuse_project_config(selected, Some(project_root))?
         mirror = Some(selected)
+    provenance_root = match "provenance-trusted-root" in table:
+        true => Some(text_field(table, "provenance-trusted-root")?)
+        false => None
+    bake_workflow = match "registry-bake-workflow" in table:
+        true => Some(text_field(table, "registry-bake-workflow")?)
+        false => None
     return Ok(Some(RegistryConfiguration(
         alias=alias, root=root, audit_urls=urls, max_age_seconds=max_age(table)?, source=file.0, mirror=mirror,
+        provenance_root=provenance_root, bake_workflow=bake_workflow,
     )))
 
 

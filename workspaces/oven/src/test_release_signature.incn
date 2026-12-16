@@ -1,5 +1,6 @@
 """Release signature verification (DD-0016) against a release signed the way the release workflow signs."""
 
+from sigstore_public_root import sigstore_trusted_root
 from std.encoding.base64 import b64decode
 from std.hash import sha256
 from std.testing import fail
@@ -15,7 +16,6 @@ from release_signature_fixtures import (
     forged_log_bundle,
     late_bundle,
     other_trusted_root,
-    sigstore_trusted_root,
     trusted_root,
 )
 from error_text import encoding_result

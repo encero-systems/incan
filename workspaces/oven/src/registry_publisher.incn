@@ -22,7 +22,11 @@ pub model PublisherRun:
 
     pub def identity(self) -> str:
         """Return the certificate URI independently of the event's identity string."""
-        return f"https://github.com/{self.repository}/{self.workflow}@{self.git_ref}"
+        return f"{self.workflow_identity()}@{self.git_ref}"
+
+    pub def workflow_identity(self) -> str:
+        """Return the workflow URI an operator can pin across concrete runs."""
+        return f"https://github.com/{self.repository}/{self.workflow}"
 
 
 pub model PublisherRule:

@@ -1,5 +1,5 @@
 """
-The one verifier of a signed toolchain release (DD-0016).
+Offline verification of Sigstore certificates, release signatures and provenance envelopes.
 
 A release asset is signed keylessly through Sigstore: a short-lived certificate names the release workflow's identity,
 and a transparency log records the signature. `verify_bundle` checks a Sigstore bundle against the asset's digest, the
@@ -11,10 +11,11 @@ from std.encoding.base64 import b64decode
 from std.encoding.hex import hexlify
 from std.hash import sha256, sha384
 from std.json import JsonValue
-from ecdsa import verify
+from ecdsa import Curve, verify
 from x509 import Certificate, PublicKey, SignatureHash, certificate, public_key, signature
 
 const BUNDLE_MEDIA_TYPE: str = "application/vnd.dev.sigstore.bundle.v0.3+json"
+const LEGACY_DSSE_MEDIA_TYPE: str = "application/vnd.dev.sigstore.bundle+json;version=0.1"
 const TRUST_ROOT_MEDIA_TYPE: str = "application/vnd.dev.sigstore.trustedroot+json;version=0.1"
 # The transparency-log key kinds whose signatures this verifier checks.
 const CHECKED_LOG_KEYS: FrozenList[str] = ["PKIX_ECDSA_P256_SHA_256", "PKIX_ECDSA_P384_SHA_384"]
@@ -65,6 +66,13 @@ pub model Verified:
     pub issuer: str
     pub integrated_time: int
     pub log_index: int
+
+
+pub model VerifiedEnvelope:
+    """The statement bytes signed by a trusted certificate and recorded in a trusted log."""
+
+    pub payload: bytes
+    pub signer: Certificate
 
 
 model Entry:
@@ -151,11 +159,7 @@ pub def verify_bundle(text: str, digest: bytes, root: TrustRoot, signer: Signer)
         return Err(f"the signature bundle signs another file: this one's SHA-256 is {hexlify(digest)}")
     # 2. The signing certificate.
     material = member(document, "verificationMaterial")?
-    raw_certificate = octets(member_text(member(material, "certificate")?, "rawBytes")?)?
-    leaf = certificate(raw_certificate)?
-    chain = issuing_chain(leaf, root)?
-    if not leaf.code_signing or leaf.authority:
-        return Err("the signing certificate is not a code-signing certificate")
+    raw_certificate, leaf, chain = signing_certificate(material, root)?
     mut tag = ""
     match release_tag(leaf.uris, signer.workflow):
         Some(found) => tag = found
@@ -171,14 +175,10 @@ pub def verify_bundle(text: str, digest: bytes, root: TrustRoot, signer: Signer)
     entries = member_items(material, "tlogEntries")?
     if len(entries) == 0:
         return Err("the signature bundle has no transparency-log entry")
+    require_entry_kind(entries[0], "hashedrekord", "0.0.1")?
     found = entry(entries[0])?
     recorded(found, digest, raw_signature, raw_certificate)?
-    log = trusted_log(root, found.log_identifier)?
-    promised(found, log)?
-    included(found, log)?
-    for link in [leaf] + chain:
-        if found.integrated_time < link.not_before or found.integrated_time > link.not_after:
-            return Err("the transparency log recorded the signature outside its certificates' validity")
+    verify_transparency(found, root, leaf, chain)?
     return Ok(
         Verified(
             identity=f"{signer.workflow}{TAG_REF}{tag}",
@@ -188,6 +188,157 @@ pub def verify_bundle(text: str, digest: bytes, root: TrustRoot, signer: Signer)
             log_index=found.log_index,
         ),
     )
+
+
+pub def verify_envelope(text: str, root: TrustRoot) -> Result[VerifiedEnvelope, str]:
+    """
+    Return the authenticated in-toto payload and certificate from a Sigstore DSSE bundle.
+
+    1. Require one code-signing certificate chaining to the pinned authority.
+    2. Verify the signature over the DSSE pre-authentication encoding.
+    3. Require a trusted log to have recorded the same payload, signature and certificate.
+    """
+    document = parsed(text, "provenance bundle")?
+    media_type = member_text(document, "mediaType")?
+    if media_type != BUNDLE_MEDIA_TYPE and media_type != LEGACY_DSSE_MEDIA_TYPE:
+        return Err("provenance policy: unsupported Sigstore bundle version")
+    # 1. The certificate is verified independently of the registry's signing key.
+    material = member(document, "verificationMaterial")?
+    raw, leaf, chain = signing_certificate(material, root, media_type == LEGACY_DSSE_MEDIA_TYPE).map_err(
+        (reason) => f"certificate: {reason}",
+    )?
+
+    # 2. The payload type and exact decoded bytes both enter the signature.
+    envelope = member(document, "dsseEnvelope")?
+    payload_type = member_text(envelope, "payloadType")?
+    if payload_type != "application/vnd.in-toto+json":
+        return Err("statement subject: DSSE must carry an in-toto statement")
+    payload = octets(member_text(envelope, "payload")?)?
+    signatures = member_items(envelope, "signatures")?
+    if len(signatures) != 1:
+        return Err("certificate: DSSE envelope must have one signature")
+    raw_signature = octets(member_text(signatures[0], "sig")?)?
+    signed = signature(raw_signature).map_err((reason) => f"certificate: {reason}")?
+    header = f"DSSEv1 {len(payload_type)} {payload_type} {len(payload)} ".encode("utf-8")
+    digest = ecdsa_digest(leaf.key, [header, payload])
+    if not verify(leaf.key.curve, leaf.key.point, digest, signed.r, signed.s):
+        return Err("certificate: the DSSE signature does not verify")
+
+    # 3. Use the same signed timestamp and checkpoint verification as release signatures.
+    verify_envelope_log(material, root, leaf, chain, raw, raw_signature, payload).map_err(
+        (reason) => f"transparency proof: {reason}",
+    )?
+    return Ok(VerifiedEnvelope(payload=payload, signer=leaf))
+
+
+def signing_certificate(
+    material: JsonValue, root: TrustRoot, legacy: bool = false,
+) -> Result[tuple[bytes, Certificate, list[Certificate]], str]:
+    """Decode a code-signing leaf and find its pinned issuing chain."""
+    leaf_document = match legacy:
+        true => legacy_leaf(material)?
+        false => member(material, "certificate")?
+    raw = octets(member_text(leaf_document, "rawBytes")?)?
+    leaf = certificate(raw)?
+    chain = issuing_chain(leaf, root)?
+    if not leaf.code_signing or leaf.authority:
+        return Err("the signing certificate is not a code-signing certificate")
+    return Ok((raw, leaf, chain))
+
+
+def legacy_leaf(material: JsonValue) -> Result[JsonValue, str]:
+    """Use only the leaf from a legacy chain. Its issuing chain comes from the pinned root."""
+    certificates = member_items(member(material, "x509CertificateChain")?, "certificates")?
+    if len(certificates) == 0:
+        return Err("the bundle supplies no signing certificate")
+    return Ok(certificates[0])
+
+
+def verify_envelope_log(
+    material: JsonValue, root: TrustRoot, leaf: Certificate, chain: list[Certificate],
+    raw_certificate: bytes, raw_signature: bytes, payload: bytes,
+) -> Result[None, str]:
+    """Join a Rekor DSSE or in-toto entry to the envelope and check its timestamp and inclusion."""
+    entries = member_items(material, "tlogEntries")?
+    if len(entries) != 1:
+        return Err("the provenance bundle must carry one transparency-log entry")
+    value = entries[0]
+    kind = member(value, "kindVersion")?
+    log_type = member_text(kind, "kind")?
+    version = member_text(kind, "version")?
+    found = entry(value)?
+    body = parsed(text_of(found.body)?, "transparency-log entry")?
+    if member_text(body, "kind")? != log_type or member_text(body, "apiVersion")? != version:
+        return Err("the logged body uses a different entry type")
+    spec = member(body, "spec")?
+    if log_type == "dsse" and version == "0.0.1":
+        logged = only_logged_signature(spec)?
+        verify_logged_envelope(
+            spec, logged, "signature", "verifier", raw_certificate, raw_signature, payload,
+        )?
+    elif log_type == "intoto" and version == "0.0.2":
+        content = member(spec, "content")?
+        envelope = member(content, "envelope")?
+        if member_text(envelope, "payloadType")? != "application/vnd.in-toto+json":
+            return Err("the transparency log records another payload type")
+        logged = only_logged_signature(envelope)?
+        # The in-toto record adds a Base64 layer to the DSSE signature's Base64 text.
+        verify_logged_envelope(
+            content, logged, "sig", "publicKey", raw_certificate, raw_signature, payload, true,
+        )?
+    else:
+        return Err(f"unsupported provenance transparency entry {log_type}/{version}")
+    return verify_transparency(found, root, leaf, chain)
+
+
+def only_logged_signature(value: JsonValue) -> Result[JsonValue, str]:
+    """Read the signature covering the envelope's single signer."""
+    signatures = member_items(value, "signatures")?
+    if len(signatures) != 1:
+        return Err("the transparency log must record one DSSE signature")
+    return Ok(signatures[0])
+
+
+def verify_logged_envelope(
+    spec: JsonValue, logged: JsonValue, signature_key: str, certificate_key: str,
+    raw_certificate: bytes, raw_signature: bytes, payload: bytes, wrapped: bool = false,
+) -> Result[None, str]:
+    """Require the authenticated log body to identify the envelope's exact payload, signature and leaf."""
+    hash = member(spec, "payloadHash")?
+    if member_text(hash, "algorithm")? != "sha256" or member_text(hash, "value")? != hexlify(sha256.digest(payload)):
+        return Err("the transparency log records another DSSE payload")
+    mut logged_signature = octets(member_text(logged, signature_key)?)?
+    if wrapped:
+        logged_signature = octets(text_of(logged_signature)?)?
+    if logged_signature != raw_signature:
+        return Err("the transparency log records another DSSE signature")
+    pem = text_of(octets(member_text(logged, certificate_key)?)?)?
+    if unarmored(pem)? != raw_certificate:
+        return Err("the transparency log records another certificate")
+    return Ok(None)
+
+
+def verify_transparency(
+    found: Entry, root: TrustRoot, leaf: Certificate, chain: list[Certificate],
+) -> Result[None, str]:
+    """Check log authority, recording time, inclusion and certificate validity for a joined entry."""
+    log = trusted_log(root, found.log_identifier)?
+    promised(found, log)?
+    included(found, log)?
+    for link in [leaf] + chain:
+        if found.integrated_time < link.not_before or found.integrated_time > link.not_after:
+            return Err("the transparency log recorded the signature outside its certificates' validity")
+    return Ok(None)
+
+
+def ecdsa_digest(key: PublicKey, parts: list[bytes]) -> bytes:
+    """Hash a message using the externalized hash for the signer's curve."""
+    if key.curve == Curve.P384:
+        mut hasher = sha384.new()
+        for part in parts:
+            hasher.update(part)
+        return hasher.finalize_bytes()
+    return hashed(parts)
 
 
 def issuing_chain(leaf: Certificate, root: TrustRoot) -> Result[list[Certificate], str]:
@@ -208,11 +359,16 @@ def signed_by(subject: Certificate, issuer: Certificate) -> bool:
     return verify(issuer.key.curve, issuer.key.point, digest, subject.signature.r, subject.signature.s)
 
 
-def entry(value: JsonValue) -> Result[Entry, str]:
-    """Decode a bundle's transparency-log entry; it must carry both an inclusion promise and an inclusion proof."""
+def require_entry_kind(value: JsonValue, expected: str, version: str) -> Result[None, str]:
+    """Require the log entry schema used by the selected signature type."""
     kind = member(value, "kindVersion")?
-    if member_text(kind, "kind")? != "hashedrekord" or member_text(kind, "version")? != "0.0.1":
-        return Err("the transparency-log entry is not a hashedrekord of version 0.0.1")
+    if member_text(kind, "kind")? != expected or member_text(kind, "version")? != version:
+        return Err(f"the transparency-log entry is not a {expected} of version {version}")
+    return Ok(None)
+
+
+def entry(value: JsonValue) -> Result[Entry, str]:
+    """Decode a log entry with both an inclusion promise and an inclusion proof."""
     proof = member(value, "inclusionProof")?
     mut hashes: list[bytes] = []
     for item in member_items(proof, "hashes")?:
@@ -268,7 +424,7 @@ def promised(found: Entry, log: Log) -> Result[None, str]:
         ",\"logID\":\"" + hexlify(found.log_identifier) + "\",\"logIndex\":" + str(found.log_index) + "}"
     )
     signed = signature(found.promise)?
-    if not verify(log.key.curve, log.key.point, sha256.digest(payload.encode("utf-8")), signed.r, signed.s):
+    if not verify(log.key.curve, log.key.point, ecdsa_digest(log.key, [payload.encode("utf-8")]), signed.r, signed.s):
         return Err("the transparency log's signed entry timestamp does not verify")
     return Ok(None)
 
@@ -319,7 +475,7 @@ def included(found: Entry, log: Log) -> Result[None, str]:
             signed = octets(parts[SIGNATURE_WORD])?
             if len(signed) > 4 and signed[0:4] == log.identifier[0:4]:
                 parsed_signature = signature(signed[4:])?
-                digest = sha256.digest(note.encode("utf-8"))
+                digest = ecdsa_digest(log.key, [note.encode("utf-8")])
                 if verify(log.key.curve, log.key.point, digest, parsed_signature.r, parsed_signature.s):
                     return Ok(None)
     return Err("the transparency-log checkpoint is not signed by its log")

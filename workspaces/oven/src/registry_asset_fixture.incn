@@ -7,13 +7,15 @@ from std.hash import sha256
 from std.json import JsonValue
 from compiler_record_admission import compiler_record_profile, convert
 from error_text import json_result
-from files import json_text, make_directory, parse_json, read_bytes, write
+from files import json_text, make_directory, parse_json, read, read_bytes, write
 from json_fields import required_text
 from publication import publish_binary
-from registry_asset_archive import read_asset_archive, read_mirrored_archive
-from registry_asset_offer import AssetDemand, PublisherAssetOffer, read_mirror_asset_offer
+from registry_asset_archive import AssetArchive, read_asset_archive, read_mirrored_archive
+from registry_asset_offer import AssetDemand, AssetOffer, read_mirror_asset_offer
 from registry_audit_wire import verify_audit_document
 from registry_configuration import read_registries
+from registry_publisher import PublisherRun
+from registry_provenance_fixture import PrivateProvenance
 from registry_trust import StatementKind
 from sealed_set import verify
 from source_archive_codec import TarEntry, write_archive
@@ -27,7 +29,6 @@ const WORKFLOW: str = ".github/workflows/release.yml"
 const ISSUER: str = "https://token.actions.githubusercontent.com"
 const TAG: str = "refs/tags/v1.0.0"
 const COMMIT: str = "1234567890123456789012345678901234567890"
-const CHECKPOINT: int = 1795392150
 
 
 pub def prove_signed_offer(
@@ -36,7 +37,7 @@ pub def prove_signed_offer(
     """
     Verify one published archive through a signed mirror.
 
-    1. Select the requested identity and refuse an unrelated publisher, workflow or tag.
+    1. Select the requested identity from a manifest whose publisher enrollment has since ended.
     2. Refuse archive and payload digest mismatches. An absent unit leaves the existing source route eligible.
     3. Stage the verified archive and use the compiler's ordinary producer receipt check.
     """
@@ -44,39 +45,31 @@ pub def prove_signed_offer(
     make_directory(directory)?
     scope = demand.loaf.split("/")[0]
     manifest = AssetManifestFixture.from_publication(demand, archive, entries)?
-    accepted = match manifest.select(directory, publisher(REPOSITORY, WORKFLOW, TAG), demand, [scope])?:
+    signer = PrivateProvenance.create(directory.joinpath("authority"), signing_run())?
+    bundle = signer.bundle([demand.source, digest(archive)])?
+    accepted = match manifest.select(
+        directory, publisher(REPOSITORY, WORKFLOW, TAG, digest(bundle.encode())), demand, [scope], signer.now,
+    )?:
         None => return Err("the signed mirror did not offer the exact published unit")
         Some(offer) => offer
     require_refusal(
-        manifest.select(directory, publisher(REPOSITORY, WORKFLOW, TAG), demand, []),
+        manifest.select(directory, publisher(REPOSITORY, WORKFLOW, TAG), demand, [], signer.now),
         "publisher scope",
-    )?
-    require_refusal(
-        manifest.select(directory, publisher("someone/widgets", WORKFLOW, TAG), demand, [scope]),
-        "publisher workflow or tag",
-    )?
-    require_refusal(
-        manifest.select(directory, publisher(REPOSITORY, ".github/workflows/check.yml", TAG), demand, [scope]),
-        "publisher workflow or tag",
-    )?
-    require_refusal(
-        manifest.select(directory, publisher(REPOSITORY, WORKFLOW, "refs/tags/nightly"), demand, [scope]),
-        "publisher workflow or tag",
     )?
 
     # 2. An inapplicable unit is different from an offered unit whose bytes disagree.
     missing = AssetDemand(loaf=demand.loaf, version=demand.version, source=demand.source, identity=digest(b"miss"))
-    assert manifest.select(directory, publisher(REPOSITORY, WORKFLOW, TAG), missing, [scope])?.is_none()
+    assert manifest.select(directory, publisher(REPOSITORY, WORKFLOW, TAG), missing, [scope], signer.now)?.is_none()
     match read_asset_archive(accepted, b"wrong archive bytes"):
         Err(reason) => assert "archive digest" in reason, reason
         Ok(_) => return Err("the signed provider accepted other archive bytes")
-    prove_payload_digest(directory, demand, scope, entries)?
+    prove_payload_digest(directory, demand, scope, entries, signer.now)?
 
     # 3. The exact archived bytes must pass the same producer receipt check as the local publication.
     blob = directory.joinpath(f"blobs/sha256/{accepted.archive[7:]}.loaf")
     make_directory(blob.parent())?
     publish_binary(blob, archive)?
-    transported = read_mirrored_archive(accepted, directory)?
+    transported = prove_provenance(directory, accepted, signer, bundle)?
     stage = directory.joinpath(manifest.profile)
     make_directory(stage)?
     library = transported.stage(stage, set_unix_source_mode)?
@@ -90,11 +83,144 @@ pub def prove_signed_offer(
     return Ok(None)
 
 
+pub def publish_consumer_mirror(
+    directory: Path, demand: AssetDemand, archive: bytes, entries: list[TarEntry], source: bytes, manifest: str,
+    builder: str = "publisher",
+) -> Result[Path, str]:
+    """Serve the real producer's source and asset, audited and signed by independent fixture authorities."""
+    make_directory(directory)?
+    run = signing_run(builder)
+    signer = PrivateProvenance.create(directory.joinpath("authority"), run)?
+    bundle = place_bundle(directory, signer.bundle([demand.source, digest(archive)])?)?
+    fixture = AssetManifestFixture.from_publication(demand, archive, entries)?
+    scope = demand.loaf.split("/")[0]
+    offer = fixture.select(
+        directory, publisher(run.repository, run.workflow, run.git_ref, bundle), demand, [scope], signer.now, builder,
+    )?
+    if offer.is_none():
+        return Err("the consumer fixture did not publish the exact selected unit")
+    index_path = f"index/{demand.loaf}"
+    manifest_path = f"{demand.loaf}/{demand.version}/loaf.toml"
+    row = json_text(JsonValue.object({
+        "name": JsonValue.string(demand.loaf), "vers": JsonValue.string(demand.version),
+        "publisher": JsonValue.string(signing_run().identity()), "yanked": JsonValue.bool(false),
+        "cksum": JsonValue.string(demand.source), "manifest": JsonValue.string(manifest_path),
+    }))? + "\n"
+    config = directory.joinpath("config.toml")
+    registered = read_registries(config, None, directory.joinpath("consumer"))?[0]
+    audit = verify_audit_document(registered.root, read(directory.joinpath("audit/v1.json"))?, None, signer.now)?
+    index = directory.joinpath(index_path)
+    make_directory(index.parent())?
+    write(index, row)?
+    write(Path(index.0 + ".statement"), detached_statement(
+        directory, audit, StatementKind.Index, index_path, row.encode(),
+    )?)?
+    version_manifest = directory.joinpath(manifest_path)
+    write(version_manifest, manifest)?
+    write(Path(version_manifest.0 + ".statement"), detached_statement(
+        directory, audit, StatementKind.Manifest, manifest_path, manifest.encode(),
+    )?)?
+    blobs = directory.joinpath("blobs/sha256")
+    make_directory(blobs)?
+    publish_binary(blobs.joinpath(f"{demand.source[7:]}.tar"), source)?
+    publish_binary(blobs.joinpath(f"{digest(archive)[7:]}.loaf"), archive)?
+    workflow = match builder:
+        "registry" => run.workflow_identity()
+        _ => ""
+    return configure_provenance(directory, config, signer.root, workflow)
+
+
+def prove_provenance(
+    directory: Path, offer: AssetOffer, signer: PrivateProvenance, bundle: str,
+) -> Result[AssetArchive, str]:
+    """Accept an independently enrolled builder and check each provenance refusal."""
+    consumer = directory.joinpath("consumer")
+    config = directory.joinpath("config.toml")
+    without_pin = read_registries(config, None, consumer)?[0]
+    _ = place_bundle(directory, bundle)?
+    provenance_refusal(read_mirrored_archive(offer, directory, without_pin), "certificate:")?
+    pinned = read_registries(
+        configure_provenance(directory, config, signer.root)?, None, consumer,
+    )?[0]
+    mut other = offer.clone()
+    other.bundle = digest(b"missing provenance bundle")
+    provenance_refusal(read_mirrored_archive(other, directory, pinned), "mirror is missing bundle")?
+    misplaced = directory.joinpath(f"content/sha256/{other.bundle[7:]}")
+    publish_binary(misplaced, bundle.encode())?
+    provenance_refusal(read_mirrored_archive(other, directory, pinned), "bundle digest differs")?
+    other.bundle = place_bundle(directory, signer.bundle([offer.archive], logged=false)?)?
+    provenance_refusal(read_mirrored_archive(other, directory, pinned), "transparency-log entry")?
+    other.bundle = place_bundle(directory, bundle.replace('"treeSize":"1"', '"treeSize":"2"'))?
+    provenance_refusal(read_mirrored_archive(other, directory, pinned), "transparency proof:")?
+    other.bundle = place_bundle(directory, signer.bundle([digest(b"another subject")])?)?
+    provenance_refusal(read_mirrored_archive(other, directory, pinned), "statement subject:")?
+    other.bundle = offer.bundle
+    mut different = offer.run.clone()
+    different.workflow = ".github/workflows/other.yml"
+    other.run = different
+    provenance_refusal(read_mirrored_archive(other, directory, pinned), "workflow identity:")?
+    different = offer.run.clone()
+    different.repository = "someone/widgets"
+    other.run = different
+    provenance_refusal(read_mirrored_archive(other, directory, pinned), "workflow identity:")?
+    different = offer.run.clone()
+    different.git_ref = "refs/heads/another-ref"
+    other.run = different
+    provenance_refusal(read_mirrored_archive(other, directory, pinned), "workflow identity:")?
+    different = offer.run.clone()
+    different.commit = "0000000000000000000000000000000000000000"
+    other.run = different
+    provenance_refusal(read_mirrored_archive(other, directory, pinned), "another source commit")?
+    absent = directory.joinpath("asset-unavailable")
+    _ = place_bundle(absent, bundle)?
+    assert read_mirrored_archive(offer, absent, pinned)?.is_none(), "a verified transport miss must allow source baking"
+    match read_mirrored_archive(offer, directory, pinned)?:
+        None => return Err("the fixture omitted the verified archive")
+        Some(asset) => return Ok(asset)
+
+
+def signing_run(builder: str = "publisher") -> PublisherRun:
+    """Name the GitHub identity the private fixture certificate carries."""
+    if builder == "registry":
+        return PublisherRun(
+            repository="encero-systems/loaves.pub", workflow=".github/workflows/bake.yml",
+            git_ref="refs/heads/main", commit=COMMIT, issuer=ISSUER,
+        )
+    return PublisherRun(repository=REPOSITORY, workflow=WORKFLOW, git_ref=TAG, commit=COMMIT, issuer=ISSUER)
+
+
+def configure_provenance(directory: Path, base: Path, root: str, bake_workflow: str = "") -> Result[Path, str]:
+    """Write a distinct operator configuration with the test-only trust root enrolled."""
+    config = directory.joinpath("provenance.toml")
+    mut configuration = read(base)? + "provenance-trusted-root = '" + root + "'\n"
+    if bake_workflow != "":
+        configuration += f'registry-bake-workflow = "{bake_workflow}"\n'
+    write(config, configuration)?
+    return Ok(config)
+
+
+def place_bundle(directory: Path, bundle: str) -> Result[str, str]:
+    """Serve the exact bundle bytes at the signed content address."""
+    raw = bundle.encode("utf-8")
+    checksum = digest(raw)
+    path = directory.joinpath(f"content/sha256/{checksum[7:]}")
+    make_directory(path.parent())?
+    publish_binary(path, raw)?
+    return Ok(checksum)
+
+
+def provenance_refusal(result: Result[Option[AssetArchive], str], expected: str) -> Result[None, str]:
+    """Require the named verification rule to refuse before the archive is staged."""
+    match result:
+        Err(reason) => assert expected in reason, reason
+        Ok(_) => return Err(f"provenance accepted a bundle that should fail {expected}")
+    return Ok(None)
+
+
 model AssetManifestFixture:
     """Fields carried by the publisher's archive and projected by a test-owned registry."""
 
     demand: AssetDemand
-    raw: bytes
     projected: JsonValue
     profile: str
 
@@ -119,16 +245,13 @@ model AssetManifestFixture:
                     "profile": JsonValue.string(profile), "features": json_result(receipt.require("features"))?,
                 }),
             })
-            raw = json_text(JsonValue.object({
-                "name": JsonValue.string(demand.loaf), "vers": JsonValue.string(demand.version),
-                "assets": JsonValue.array([projected]),
-            }))?.encode()
-            return Ok(AssetManifestFixture(demand=demand, raw=raw, projected=projected, profile=profile))
+            return Ok(AssetManifestFixture(demand=demand, projected=projected, profile=profile))
         return Err("the installed publisher omitted artifact.json")
 
     pub def select(
-        self, directory: Path, builder: JsonValue, requested: AssetDemand, trusted: list[str],
-    ) -> Result[Option[PublisherAssetOffer], str]:
+        self, directory: Path, evidence: JsonValue, requested: AssetDemand, trusted: list[str], now: int,
+        builder: str = "publisher",
+    ) -> Result[Option[AssetOffer], str]:
         """Sign a feed and manifest for this candidate using the same statements as a hosted registry."""
         names = self.demand.loaf.split("/")
         policy = JsonValue.object({
@@ -148,12 +271,25 @@ model AssetManifestFixture:
             "publisher": publisher(REPOSITORY, WORKFLOW, TAG),
         })
         mut fields = json_result(self.projected.expect_object())?
-        fields["publisher"] = builder
+        fields["builder"] = JsonValue.string(builder)
+        coordinates = match builder:
+            "publisher" => "publisher"
+            _ => "bake"
+        fields[coordinates] = evidence
+        projected = JsonValue.object(fields)
+        raw = json_text(JsonValue.object({
+            "name": JsonValue.string(self.demand.loaf), "vers": JsonValue.string(self.demand.version),
+            "assets": JsonValue.array([projected]),
+        }))?.encode()
         asset = JsonValue.object({
             "schema": JsonValue.string("loaves.pub/event/1"), "kind": JsonValue.string("asset"), "subject": subject,
-            "asset": JsonValue.object(fields),
+            "asset": projected,
         })
-        feed = signed_audit(directory, [json_text(policy)?, json_text(source)?, json_text(asset)?])?
+        mut removal = json_result(policy.expect_object())?
+        removal["action"] = JsonValue.string("remove")
+        feed = signed_audit(directory, [
+            json_text(policy)?, json_text(source)?, json_text(asset)?, json_text(JsonValue.object(removal))?,
+        ], now)?
         consumer = directory.joinpath("consumer")
         make_directory(consumer)?
         config = directory.joinpath("config.toml")
@@ -163,25 +299,29 @@ model AssetManifestFixture:
             config,
             f'[trust]\npublishers = [{enrolled}]\n\n[registries.fixture]\nkind = "loaf"\n' +
             f'id = "sha256:{feed[0].registry}"\nroot-keys = ["ed25519:{spki}"]\n' +
-            'trust = "require-signature"\nendpoints = ["https://registry-fixture.invalid"]\nmirror = "."\n',
+            'trust = "require-signature"\nendpoints = ["https://registry-fixture.invalid"]\n' +
+            f'mirror = "{directory.0}"\n',
         )?
+        feed_path = directory.joinpath("audit/v1.json")
+        make_directory(feed_path.parent())?
+        write(feed_path, feed[1])?
         registry = read_registries(config, None, consumer)?[0]
         scopes = read_policy(config, None, [], Some(consumer))?.values(PUBLISHER)
-        audit = verify_audit_document(registry.root, feed[1], None, CHECKPOINT)?
+        audit = verify_audit_document(registry.root, feed[1], None, now)?
         path = self.demand.manifest_path()?
-        statement = detached_statement(directory, audit, StatementKind.Manifest, path, self.raw)?
+        statement = detached_statement(directory, audit, StatementKind.Manifest, path, raw)?
         mirror = match registry.mirror:
             None => return Err("the configured operator mirror was not read")
             Some(root) => root
         manifest = mirror.joinpath(path)
         make_directory(manifest.parent())?
-        publish_binary(manifest, self.raw)?
+        publish_binary(manifest, raw)?
         write(Path(manifest.0 + ".statement"), statement)?
         return read_mirror_asset_offer(mirror, audit, requested, scopes)
 
 
 def prove_payload_digest(
-    directory: Path, demand: AssetDemand, scope: str, entries: list[TarEntry],
+    directory: Path, demand: AssetDemand, scope: str, entries: list[TarEntry], now: int,
 ) -> Result[None, str]:
     """Keep the claimed native digest fixed while verifying an archive with a different payload."""
     mut members: list[TarEntry] = []
@@ -192,7 +332,7 @@ def prove_payload_digest(
             members.append(member)
     raw = write_archive(members)?
     fixture = AssetManifestFixture.from_publication(demand, raw, members)?
-    offer = match fixture.select(directory, publisher(REPOSITORY, WORKFLOW, TAG), demand, [scope])?:
+    offer = match fixture.select(directory, publisher(REPOSITORY, WORKFLOW, TAG), demand, [scope], now)?:
         None => return Err("the second signed manifest did not offer the requested unit")
         Some(value) => value
     match read_asset_archive(offer, raw):
@@ -201,17 +341,20 @@ def prove_payload_digest(
     return Ok(None)
 
 
-def publisher(repository: str, workflow: str, tag: str) -> JsonValue:
+def publisher(repository: str, workflow: str, tag: str, bundle: str = "") -> JsonValue:
     """The recorded coordinates of a test publisher run in the hosted event's wire shape."""
+    checked = match bundle:
+        "" => digest(b"fixture bundle reference")
+        supplied => supplied
     return JsonValue.object({
         "identity": JsonValue.string(f"https://github.com/{repository}/{workflow}@{tag}"),
         "issuer": JsonValue.string(ISSUER), "repository": JsonValue.string(repository),
         "workflow": JsonValue.string(workflow), "ref": JsonValue.string(tag), "commit": JsonValue.string(COMMIT),
-        "bundle": JsonValue.string(digest(b"fixture bundle reference")),
+        "bundle": JsonValue.string(checked),
     })
 
 
-def require_refusal(offer: Result[Option[PublisherAssetOffer], str], expected: str) -> Result[None, str]:
+def require_refusal(offer: Result[Option[AssetOffer], str], expected: str) -> Result[None, str]:
     """Require the claimed authorization failure at selection, before reading an archive."""
     match offer:
         Err(reason) => assert expected in reason, reason

@@ -4,9 +4,12 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
+from compiler_signature_documentation import SIGNATURE_DOCUMENTATION_FILE
 from files import parse_json, read_bytes
 from json_fields import required_text
-from registry_asset_offer import AssetBinding, PublisherAssetOffer
+from registry_asset_offer import AssetBinding, AssetOffer
+from registry_asset_provenance import verify_mirrored_provenance
+from registry_configuration import RegistryConfiguration
 from registry_units import is_rust_library
 from source_archive_codec import TarEntry, path_problem, read_archive
 from source_archive_stage import stage_archive_entries
@@ -28,16 +31,23 @@ pub model AssetArchive:
         return Ok(directory.joinpath(self.library))
 
 
-pub def read_mirrored_archive(offer: PublisherAssetOffer, mirror: Path) -> Result[AssetArchive, str]:
-    """Read the archive named by the signed offer from a registered mirror's content-addressed blobs."""
+pub def read_mirrored_archive(
+    offer: AssetOffer, mirror: Path, registry: RegistryConfiguration,
+) -> Result[Option[AssetArchive], str]:
+    """Verify provenance, then read the archive if its transport bytes are available."""
+    verify_mirrored_provenance(offer, mirror, registry)?
     relative = f"blobs/sha256/{offer.archive[7:]}.loaf"
     archive = mirror.joinpath(relative)
-    if not archive.is_file() or archive.is_symlink():
-        return Err(f"registry mirror is missing the asset {offer.archive}")
-    return read_asset_archive(offer, read_bytes(archive)?)
+    if archive.is_symlink():
+        return Err(f"registry asset {offer.archive} must be a regular file")
+    if not archive.exists():
+        return Ok(None)
+    if not archive.is_file():
+        return Err(f"registry asset {offer.archive} must be a regular file")
+    return Ok(Some(read_asset_archive(offer, read_bytes(archive)?)?))
 
 
-pub def read_asset_archive(offer: PublisherAssetOffer, raw: bytes) -> Result[AssetArchive, str]:
+pub def read_asset_archive(offer: AssetOffer, raw: bytes) -> Result[AssetArchive, str]:
     """
     Verify the transport of the requested unit without admitting any files.
 
@@ -60,8 +70,14 @@ pub def read_asset_archive(offer: PublisherAssetOffer, raw: bytes) -> Result[Ass
             _ =>
                 if not member.path.startswith(ARTIFACTS):
                     return Err(f"registry archive has unexpected member {member.path}")
+                relative = member.path[len(ARTIFACTS):]
+                if (
+                    (relative.startswith(".") and relative != SIGNATURE_DOCUMENTATION_FILE)
+                    or relative.endswith(".oven-unit")
+                ):
+                    return Err(f"registry archive carries store-owned evidence {relative}")
                 members.append(TarEntry(
-                    path=member.path[len(ARTIFACTS):], data=member.data, executable=member.executable,
+                    path=relative, data=member.data, executable=member.executable,
                 ))
 
     # 2. The receipt must name the same bytes and compilation identity selected by the consumer.
@@ -85,6 +101,8 @@ pub def read_asset_archive(offer: PublisherAssetOffer, raw: bytes) -> Result[Ass
     actual = digest(primary.data)
     if actual != offer.payload:
         return Err(f"registry payload digest {actual} differs from {offer.payload}")
+    if library in [member.path for member in members]:
+        return Err("registry archive includes the native library twice")
     members.append(TarEntry(path=library, data=primary.data, executable=false))
     return Ok(AssetArchive(library=library, members=members))
 
@@ -94,7 +112,7 @@ def read_receipt(data: bytes) -> Result[JsonValue, str]:
     return parse_json(data.decode("utf-8", "strict").map_err((_) => "registry artifact receipt is not UTF-8")?)
 
 
-def validate_receipt(offer: PublisherAssetOffer, document: JsonValue) -> Result[None, str]:
+def validate_receipt(offer: AssetOffer, document: JsonValue) -> Result[None, str]:
     """Check all manifest and selected source identities against the archive receipt."""
     expected = offer.demand
     if (
