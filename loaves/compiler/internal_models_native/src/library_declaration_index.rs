@@ -307,12 +307,12 @@ pub(crate) fn visit_pages(
 }
 
 /// Place a byte count in the unsigned Crumb domain without truncation.
-fn unsigned(number: u64) -> Value {
+pub(crate) fn unsigned(number: u64) -> Value {
     Value::Integer(IntegerValue::Unsigned(u128::from(number)))
 }
 
 /// Enforce the full unsigned storage width before building a plaintext range.
-fn decode_unsigned(value: Value) -> Result<u64, String> {
+pub(crate) fn decode_unsigned(value: Value) -> Result<u64, String> {
     let Value::Integer(IntegerValue::Unsigned(value)) = value else {
         return Err("invalid unsigned library index bound".into());
     };
