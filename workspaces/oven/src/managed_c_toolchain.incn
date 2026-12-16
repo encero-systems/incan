@@ -1,0 +1,79 @@
+"""Resolve the installation's RFC 159 tools and the platform files for a Clove."""
+
+from rust::std::env::consts import OS
+from std.fs import Path
+from apple_sdk import selected_sdk
+from apple_sdk_content import sdk_content_identity
+from pub::incan_platform.error_text import io_result
+from request_environment import get_or
+from toolchain_types import CToolchainSelection
+from target_selection import selected_target
+
+
+pub model ManagedCToolchain:
+    """The installed host tools, target arguments and their unit identities."""
+
+    pub clang: str
+    pub archiver: str
+    pub identity: str
+    pub platform_root: str
+    pub platform_identity: str
+    pub arguments: list[str]
+    pub read_roots: list[str]
+
+
+pub def managed_c_toolchain(toolchain: CToolchainSelection) -> Result[Option[ManagedCToolchain], str]:
+    """
+    Read the host installation's named C release and resolve its target environment.
+
+    1. Require Clang, its resources and LLVM tools from the same distribution.
+    2. Select the corresponding target files and bind their identity to any compilation.
+    """
+    identity = toolchain.pin.release
+    if identity == "":
+        return Ok(None)
+
+    # 1. The installer names the compiler and authenticates the distribution as one artifact.
+    clang = io_result(Path(toolchain.clang).resolve())?
+    suffix = match OS == "windows":
+        true => ".exe"
+        false => ""
+    archiver = clang.parent().joinpath(f"llvm-ar{suffix}")
+    linker = clang.parent().joinpath(f"ld.lld{suffix}")
+    resources = clang.parent().parent().joinpath("lib/clang")
+    if not clang.is_file() or not archiver.is_file() or not linker.is_file() or not resources.is_dir():
+        return Err(f"incomplete managed C toolchain at {clang.parent().parent().0}")
+
+    # 2. The target's own SDK or published sysroot supplies its platform files.
+    target = selected_target()
+    if target == "aarch64-apple-darwin" and OS == "macos":
+        mut sdk = get_or("SDKROOT", "")
+        if sdk == "":
+            sdk = selected_sdk(toolchain.rust_sysroot)?
+        if sdk == "":
+            return Err("the managed C toolchain requires the selected macOS SDK")
+        root = io_result(Path(sdk).resolve())?
+        sdk_identity = sdk_content_identity(root)?
+        return Ok(Some(ManagedCToolchain(
+            clang=clang.0,
+            archiver=archiver.0,
+            identity=identity,
+            platform_root=root.0,
+            platform_identity=sdk_identity,
+            arguments=["--target=arm64-apple-macos11", "-isysroot", root.0],
+            read_roots=[resources.0, root.0],
+        )))
+    if target.endswith("-unknown-linux-gnu"):
+        if toolchain.pin.sysroot == "":
+            return Err(f"the installed toolchain has no glibc 2.28 sysroot for {target}")
+        root = io_result(Path(toolchain.pin.sysroot).resolve())?
+        return Ok(Some(ManagedCToolchain(
+            clang=clang.0,
+            archiver=archiver.0,
+            identity=identity,
+            platform_root=root.0,
+            platform_identity=toolchain.pin.platform_files,
+            arguments=[f"--target={target}", f"--sysroot={root.0}"],
+            read_roots=[resources.0, root.0],
+        )))
+    return Err(f"the managed C toolchain has no platform file selection for {target}")

@@ -7,7 +7,7 @@ changes the lock, so `--locked` refuses it, and `oven interop stage --locked` co
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from c_interop import CArtifactKind, CInteropTarget
+from c_interop import CArtifactKind, CInteropTarget, package_archive
 
 # The digest a lock records for a declared file that is not there.
 pub const MISSING: str = "missing"
@@ -60,7 +60,7 @@ pub def locked_interop(root: str, targets: list[CInteropTarget]) -> Result[list[
             )
             if artifact.kind != CArtifactKind.System:
                 locked.path = artifact.path
-                locked.digest = file_digest(root, artifact.path)?
+                locked.digest = digest_if_file(package_archive(root, artifact.path)?)?
             if let Some(origin) = artifact.origin:
                 locked.source = origin.source
                 locked.revision = origin.revision
@@ -89,7 +89,11 @@ def requirement_text(target: CInteropTarget) -> str:
 
 def file_digest(root: str, path: str) -> Result[str, str]:
     """A declared file's `sha256:` digest, or `missing` when it is not a file."""
-    file = Path(root).joinpath(path)
+    return digest_if_file(Path(root).joinpath(path))
+
+
+def digest_if_file(file: Path) -> Result[str, str]:
+    """Identify an existing physical input, retaining a miss for a file the lock has yet to select."""
     if not file.is_file():
         return Ok(MISSING)
     raw = file.read_bytes().map_err((error) => f"{file.0}: {error.message()}")?

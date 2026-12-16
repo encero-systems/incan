@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use incan_frontend::typechecker::{CBindingDescriptor, CBindingEnum, CBindingStruct, CBindingType};
@@ -24,6 +24,8 @@ type EnumValueProbeRequest = (String, String, String);
 pub enum CAbiTarget {
     /// GNU-compatible Linux x86-64 ABI.
     LinuxX86_64,
+    /// A Linux GNU AArch64 verification target.
+    LinuxAarch64,
     /// Apple arm64 ABI.
     MacosArm64,
     /// Android arm64 ABI with its NDK API level.
@@ -45,6 +47,7 @@ impl CAbiTarget {
     pub fn triple(&self) -> String {
         match self {
             Self::LinuxX86_64 => "x86_64-unknown-linux-gnu".to_string(),
+            Self::LinuxAarch64 => "aarch64-unknown-linux-gnu".to_string(),
             Self::MacosArm64 => "arm64-apple-macos11".to_string(),
             Self::AndroidArm64 { api_level } => format!("aarch64-linux-android{api_level}"),
             Self::IosArm64 {
@@ -68,6 +71,10 @@ impl CAbiTarget {
         {
             return Some(Self::LinuxX86_64);
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            return Some(Self::LinuxAarch64);
+        }
         #[allow(unreachable_code)]
         None
     }
@@ -81,6 +88,7 @@ impl CAbiTarget {
             target.deployment_target.as_deref(),
         ) {
             ("x86_64-unknown-linux-gnu", None, None) => Ok(Self::LinuxX86_64),
+            ("aarch64-unknown-linux-gnu", None, None) => Ok(Self::LinuxAarch64),
             ("aarch64-apple-darwin", None, None) => Ok(Self::MacosArm64),
             ("aarch64-linux-android", Some(api_level), None) => Ok(Self::AndroidArm64 { api_level }),
             ("aarch64-apple-ios", None, Some(deployment_target)) => Ok(Self::IosArm64 {
@@ -92,7 +100,7 @@ impl CAbiTarget {
                 simulator: true,
             }),
             _ => Err(CAbiVerificationError::toolchain(format!(
-                "interop target `{}` is not supported by checked C ABI verification; declare one of `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `aarch64-linux-android` with Android platform facts, or `aarch64-apple-ios`/`aarch64-apple-ios-sim` with iOS platform facts",
+                "interop target `{}` is not supported by checked C ABI verification; declare one of `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `aarch64-linux-android` with Android platform facts, or `aarch64-apple-ios`/`aarch64-apple-ios-sim` with iOS platform facts",
                 target.target
             ))),
         }
@@ -194,6 +202,8 @@ impl CAbiVerificationPlan {
 pub struct ClangToolchain {
     executable: PathBuf,
     arguments: Vec<OsString>,
+    /// A managed archive's verifier accepts only the settings already bound to the C compile.
+    managed_archive: bool,
 }
 
 impl ClangToolchain {
@@ -202,27 +212,44 @@ impl ClangToolchain {
     pub fn discover(plan: &CAbiVerificationPlan) -> Result<Self, CAbiVerificationError> {
         let (toolchain, sdk) = Self::select(plan)?;
         if let Some(declared) = &plan.declared {
-            toolchain.require_capabilities(declared, sdk.as_deref())?;
+            toolchain.require_capabilities(declared, || match sdk.as_deref() {
+                Some(name) => selected_platform_sdk(name),
+                None => selected_android_platform(&toolchain.executable),
+            })?;
+        }
+        Ok(toolchain)
+    }
+
+    /// Reuse the archive's compiler and SDK or sysroot for header verification.
+    pub(crate) fn for_clove(
+        executable: &Path,
+        root: &Path,
+        plan: &CAbiVerificationPlan,
+    ) -> Result<Self, CAbiVerificationError> {
+        let apple = matches!(plan.target(), CAbiTarget::MacosArm64);
+        let arguments = if apple {
+            vec![OsString::from("-isysroot"), root.as_os_str().to_owned()]
+        } else {
+            let mut sysroot = OsString::from("--sysroot=");
+            sysroot.push(root);
+            vec![sysroot]
+        };
+        let toolchain = Self {
+            executable: executable.to_path_buf(),
+            arguments,
+            managed_archive: true,
+        };
+        if let Some(declared) = &plan.declared {
+            toolchain.require_capabilities(declared, || if apple { archive_apple_sdk(root) } else { None })?;
         }
         Ok(toolchain)
     }
 
     /// The verification's compiler and, when the platform's tool selects one for the target, the SDK's name.
     fn select(plan: &CAbiVerificationPlan) -> Result<(Self, Option<String>), CAbiVerificationError> {
-        if let Some(executable) =
-            crate::invocation_inputs::setting("INCAN_C_ABI_CLANG").filter(|value| !value.is_empty())
-        {
-            let toolchain = Self {
-                executable: PathBuf::from(executable),
-                arguments: Vec::new(),
-            };
-            return Ok((toolchain, None));
-        }
-        if plan.target().is_android() {
-            return Err(CAbiVerificationError::toolchain(android_toolchain_message(plan)));
-        }
+        let explicit = crate::invocation_inputs::setting("INCAN_C_ABI_CLANG").filter(|value| !value.is_empty());
         #[cfg(target_os = "macos")]
-        {
+        if matches!(plan.target(), CAbiTarget::MacosArm64 | CAbiTarget::IosArm64 { .. }) {
             let sdk = if plan.target().is_ios_simulator() {
                 "iphonesimulator"
             } else if plan.target().is_ios() {
@@ -230,36 +257,44 @@ impl ClangToolchain {
             } else {
                 "macosx"
             };
-            let executable = xcrun_value(Some(sdk), &["--find", "clang"], "Xcode Clang")?;
-            let sysroot_description = if plan.target().is_ios_simulator() {
-                "iPhoneSimulator SDK"
-            } else if plan.target().is_ios() {
-                "iPhoneOS SDK"
-            } else {
-                "macOS SDK"
+            let executable = match explicit {
+                Some(path) => PathBuf::from(path),
+                None => PathBuf::from(xcrun_value(Some(sdk), &["--find", "clang"], "Xcode Clang")?),
             };
-            let sysroot = xcrun_value(Some(sdk), &["--show-sdk-path"], sysroot_description)?;
+            let sysroot = xcrun_value(Some(sdk), &["--show-sdk-path"], "selected Apple SDK")?;
             let arguments = vec![OsString::from("-isysroot"), OsString::from(sysroot)];
-            let toolchain = Self {
-                executable: PathBuf::from(executable),
-                arguments,
-            };
-            Ok((toolchain, Some(sdk.to_string())))
+            return Ok((
+                Self {
+                    executable,
+                    arguments,
+                    managed_archive: false,
+                },
+                Some(sdk.to_string()),
+            ));
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let toolchain = Self {
-                executable: PathBuf::from("clang"),
+        let executable = match explicit {
+            Some(path) => PathBuf::from(path),
+            None if plan.target().is_android() => {
+                return Err(CAbiVerificationError::toolchain(android_toolchain_message(plan)));
+            }
+            None => PathBuf::from("clang"),
+        };
+        Ok((
+            Self {
+                executable,
                 arguments: Vec::new(),
-            };
-            Ok((toolchain, None))
-        }
+                managed_archive: false,
+            },
+            None,
+        ))
     }
 
-    /// Refuse, by name, a declared toolchain or SDK capability this selection does not provide. The toolchain is the
-    /// selected compiler; the SDK is the one the platform's tool selected for the target or, for an NDK Clang, the
-    /// newest Android platform its NDK carries.
-    fn require_capabilities(&self, declared: &UnitCAbiTarget, sdk: Option<&str>) -> Result<(), CAbiVerificationError> {
+    /// Validate declared requirements against this compiler and its selected SDK. Read the SDK only when required.
+    fn require_capabilities(
+        &self,
+        declared: &UnitCAbiTarget,
+        sdk: impl FnOnce() -> Option<SelectedCapability>,
+    ) -> Result<(), CAbiVerificationError> {
         if let Some(requirement) = &declared.toolchain {
             let selected = selected_toolchain(&self.executable);
             let unknown = format!(
@@ -270,10 +305,7 @@ impl ClangToolchain {
                 .map_err(CAbiVerificationError::toolchain)?;
         }
         if let Some(requirement) = &declared.sdk {
-            let selected = match sdk {
-                Some(name) => selected_platform_sdk(name),
-                None => selected_android_platform(&self.executable),
-            };
+            let selected = sdk();
             require(
                 &declared.target,
                 "SDK",
@@ -292,8 +324,19 @@ impl ClangToolchain {
         Self {
             executable: executable.into(),
             arguments: Vec::new(),
+            managed_archive: false,
         }
     }
+}
+
+/// Read the version from the exact licensed SDK selected by the archive.
+fn archive_apple_sdk(root: &Path) -> Option<SelectedCapability> {
+    let bytes = std::fs::read(root.join("SDKSettings.json")).ok()?;
+    let settings: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    Some(SelectedCapability {
+        capability: "macosx".to_string(),
+        version: settings.get("Version")?.as_str()?.to_string(),
+    })
 }
 
 /// Read one Xcode-selected path or capability without treating its value as a package declaration.
@@ -465,6 +508,9 @@ pub fn verify_checked_c_binding(
 /// `gai_strerror` in `netdb.h`, which macOS headers expose either way.
 fn verifier_command(toolchain: &ClangToolchain, plan: &CAbiVerificationPlan) -> Command {
     let mut command = Command::new(&toolchain.executable);
+    if toolchain.managed_archive {
+        command.env_clear();
+    }
     command.args(&toolchain.arguments);
     for definition in plan.definitions() {
         command.arg(format!("-D{definition}"));

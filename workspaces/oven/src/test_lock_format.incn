@@ -7,7 +7,8 @@ from rust::incan_loaf_names import artifact_stem
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
-from c_interop import CArtifactKind, CArtifactOrigin, CInteropArtifact, CInteropTarget, target_triple
+from std.toml import parse
+from c_interop import CArtifactKind, CArtifactOrigin, CInteropArtifact, CInteropTarget, parse_c_targets, target_triple
 from dependency_commands import DependencyVerb, parse_dependency_command
 from dependency_plans import (
     chosen_name,
@@ -310,6 +311,44 @@ def rewrite_in_place(path: Path, text: str) -> Result[None, str]:
     options.write(true)
     file = options.open(path.0).map_err((error) => f"{prefix}{error}")?
     file.set_modified(before).map_err((error) => f"{prefix}{error}")?
+    return Ok(None)
+
+
+pub def test_static_artifact_refuses_invalid_origin_and_package_escape() -> Result[None, str]:
+    """Refuse each incomplete archive origin and both authored and symbolic-link escapes."""
+    template = """[interop.c]
+[[interop.c.targets]]
+target = "aarch64-apple-darwin"
+[[interop.c.targets.artifacts]]
+name = "bridge"
+kind = "static"
+path = "ARCHIVE"
+origin = { source = "SOURCE", revision = "REVISION", license = "LICENSE" }
+"""
+    fields = [
+        ("SOURCE", "http://example.org/bridge", "an origin source is an HTTPS URL"),
+        ("REVISION", "", "revision"),
+        ("LICENSE", "", "license"),
+        ("ARCHIVE", "../libbridge.a", "path"),
+    ]
+    for field, rejected, diagnosis in fields:
+        manifest = template.replace(field, rejected).replace("SOURCE", "https://example.org/bridge")
+        complete = manifest.replace("REVISION", "v1.0.0").replace("LICENSE", "MIT").replace("ARCHIVE", "libbridge.a")
+        document = parse(complete).map_err((error) => error.message())?
+        table = document.as_table().map_err((error) => error.message())?
+        match parse_c_targets(table, "loaf.toml"):
+            Ok(_) => return Err(f"accepted invalid static-artifact {field}")
+            Err(error) => assert diagnosis in error.message()
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("package")
+    outside = scratch.path().joinpath("libbridge.a")
+    make_directory(root)?
+    write(outside, "outside archive")?
+    io_result(root.joinpath("libbridge.a").symlink_to(outside))?
+    artifact = CInteropArtifact(name="bridge", kind=CArtifactKind.Static, path="libbridge.a")
+    match locked_interop(root.0, [CInteropTarget(target=target_triple(), artifacts=[artifact])]):
+        Ok(_) => return Err("accepted an archive symlink leaving its package")
+        Err(reason) => assert "points outside its package" in reason
     return Ok(None)
 
 

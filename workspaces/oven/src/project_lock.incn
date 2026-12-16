@@ -3,6 +3,8 @@
 from std.fs import Path
 from std.json import JsonValue
 from c_interop import parse_c_targets
+from c_facet import parse_c_facet
+from clove_units import clove_lock
 from cli_help import refused_option
 from features import FeatureRequest
 from git_pins import GitSource
@@ -24,6 +26,7 @@ from interop_lock import LockInterop, interop_difference, locked_interop
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, unique
 from lock_format import (
     DEFAULT_MODE,
+    LockClove,
     LockDependency,
     LockFeatures,
     LockLoaf,
@@ -57,7 +60,7 @@ from rust_registry import (
 )
 from store_path_conversion import ClientStoreAdmission
 from rust_target import target_configuration
-from toolchain import load_toolchain, rust_compiler
+from toolchain import Toolchain, c_toolchain_selection, load_toolchain, rust_compiler
 from unit import discovered_project
 from unit_freshness import compiler_fingerprint
 from error_text import intake_result
@@ -198,7 +201,7 @@ pub def ensure_project_lock_with_admission(
     match root_project(path)?:
         None => return Ok(None)
         Some(root) =>
-            # 1. An edit to a source changes nothing a lock is resolved from.
+            # 1. Only locks without file-sensitive C contracts retain a settled answer.
             mut question = settled_question(profile, request, substitutes, locked)?
             mut lock = ""
             if lock_path(root).is_file():
@@ -374,7 +377,9 @@ def reconcile(
     selected = resolve_registry(registry, facets, profile, root.0)?
     mut generated = resolved_lock(root, mode, identity, configuration.triple, facets, selected, reader)?
     projects = [("", root.0)] + [(facet_package(facet), facet.project) for facet in facets]
-    generated.interop = local_interop(root.0, projects, reader)?
+    interop, cloves = local_c_contracts(root.0, projects, reader, Some(toolchain), generated.loaves)?
+    generated.interop = interop
+    generated.cloves = cloves
     generated.graph = graph_identity(generated)?
     root_entry = root_loaf(generated)?
     changed = existing is None or not same_resolution(existing, generated)
@@ -403,7 +408,7 @@ def reconcile(
             version=root_entry.version,
             mode=mode,
             changed=changed,
-            interop=len(generated.interop),
+            interop=len(generated.interop) + len(generated.cloves),
             untested=untested_bounds(facets, registry.units, selected)?,
             resolved=resolved,
             difference=changed_at,
@@ -461,39 +466,45 @@ def published_version(units: list[RegistryUnit], loaf: str, version: Version) ->
 
 
 pub def local_interop(
-    root: str,
-    projects: list[Tuple[str, str]],
-    reader: ManifestReader,
+    root: str, projects: list[Tuple[str, str]], reader: ManifestReader,
 ) -> Result[list[LockInterop], str]:
-    """
-    Each local project's `[[interop.c.targets]]` contracts, as `(package, root)` pairs name them: the root's, then each
-    path dependency's under its package, every declared file identified by its bytes.
-    """
+    """The declared interop targets, independent of compiling a C facet."""
+    interop, _ = local_c_contracts(root, projects, reader, None, [])?
+    return Ok(interop)
+
+
+def local_c_contracts(
+    root: str, projects: list[Tuple[str, str]], reader: ManifestReader, toolchain: Option[Toolchain],
+    loaves: list[LockLoaf],
+) -> Result[tuple[list[LockInterop], list[LockClove]], str]:
+    """Read each local manifest's interop and Clove contracts once."""
     mut entries: list[LockInterop] = []
-    mut seen: list[str] = []
+    mut cloves: list[LockClove] = []
+    mut seen: set[str] = set()
     for package, named in projects:
-        project = Path(named).resolve().map_err((error) => f"{named}: {error.message()}")?.0
-        if project in seen:
+        project = Path(named).resolve().map_err((error) => f"{named}: {error.message()}")?
+        if project.0 in seen:
             continue
-        seen.append(project)
-        for entry in project_interop(Path(project), reader)?:
+        seen.add(project.0)
+        snapshot = intake_result(read_manifest_snapshot(project, reader))?
+        manifest = project.joinpath("loaf.toml").0
+        table = snapshot.parsed.as_table().map_err((error) => f"{manifest}: {error.message()}")?
+        targets = intake_result(parse_c_targets(table, manifest))?
+        for entry in locked_interop(project.0, targets)?:
             mut scoped = entry.clone()
-            if project != root:
+            if project.0 != root:
                 scoped.package = package
             entries.append(scoped)
-    return Ok(entries)
-
-
-def project_interop(root: Path, reader: ManifestReader) -> Result[list[LockInterop], str]:
-    """
-    One manifest's `[[interop.c.targets]]` contracts. Only the `[interop]` table is read here, so a project of any
-    kind, a Rust facet's included, locks as before.
-    """
-    snapshot = intake_result(read_manifest_snapshot(root, reader))?
-    manifest = root.joinpath("loaf.toml").0
-    table = snapshot.parsed.as_table().map_err((error) => f"{manifest}: {error.message()}")?
-    targets = intake_result(parse_c_targets(table, manifest))?
-    return locked_interop(root.0, targets)
+        if let Some(installed) = toolchain:
+            if let Some(facet) = intake_result(parse_c_facet(table, manifest))?:
+                for entry in loaves:
+                    root_loaf = project.0 == root and entry.origin == "root"
+                    path_loaf = package != "" and entry.name == package
+                    if root_loaf or path_loaf:
+                        tools = c_toolchain_selection(installed)?
+                        cloves.extend(clove_lock(entry.name, entry.version, project.0, facet, tools)?)
+                        break
+    return Ok((entries, cloves))
 
 
 pub def selected_mode(existing: Option[OvenLock], requested: str) -> str:
@@ -813,6 +824,8 @@ def difference(existing: Option[OvenLock], generated: OvenLock) -> str:
         interop = interop_difference(known.interop, generated.interop)
         if interop != "":
             return interop
+        if known.cloves != generated.cloves:
+            return "a Clove's configuration, inputs, C toolchain or platform files"
         if known_root != generated_root:
             return "the root Loaf or one of its dependency edges"
         return "the resolved dependency graph"

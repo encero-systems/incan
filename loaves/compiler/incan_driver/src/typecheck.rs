@@ -757,39 +757,45 @@ fn verify_checked_c_bindings(
         None => selected_plan.cloned().or_else(CAbiVerificationPlan::host),
     };
     let Some(plan) = plan else {
-        let message = "checked C bindings currently require a Linux x86-64 or macOS arm64 host verification target";
+        let message =
+            "checked C bindings currently require a Linux x86-64, Linux arm64, or macOS arm64 host verification target";
         for (_, module, binding) in bindings {
             diagnostics_out.push(binding_refusal(module, binding.span, message.to_string()));
         }
         return;
     };
-    let toolchain = match ClangToolchain::discover(&plan) {
-        Ok(toolchain) => toolchain,
-        Err(error) => {
-            for (_, module, binding) in bindings {
-                diagnostics_out.push(binding_refusal(module, binding.span, error.to_string()));
-            }
-            return;
-        }
-    };
+    let mut ambient_toolchain = None;
     let mut clove_configurations = BTreeMap::new();
     for (module_index, module, binding) in bindings {
-        let (verification_binding, binding_plan, clove_library) = if !binding.configuration.is_empty() {
-            match resolve_clove_binding(unit, &binding, &plan, &mut clove_configurations) {
-                Ok((resolved, clove_plan, library)) => (resolved, clove_plan, Some(library)),
-                Err(message) => {
-                    diagnostics_out.push(binding_refusal(module, binding.span, message));
+        let (verification_binding, binding_plan, clove_library, archive_toolchain) =
+            if !binding.configuration.is_empty() {
+                match resolve_clove_binding(unit, &binding, &plan, &mut clove_configurations) {
+                    Ok((resolved, clove_plan, library, toolchain)) => (resolved, clove_plan, Some(library), toolchain),
+                    Err(message) => {
+                        diagnostics_out.push(binding_refusal(module, binding.span, message));
+                        continue;
+                    }
+                }
+            } else {
+                (
+                    resolve_package_owned_c_binding_header(unit, &binding),
+                    plan.clone(),
+                    None,
+                    None,
+                )
+            };
+        let toolchain = if let Some(selected) = &archive_toolchain {
+            selected
+        } else {
+            match ambient_toolchain.get_or_insert_with(|| ClangToolchain::discover(&plan)) {
+                Ok(toolchain) => toolchain,
+                Err(error) => {
+                    diagnostics_out.push(binding_refusal(module, binding.span, error.to_string()));
                     continue;
                 }
             }
-        } else {
-            (
-                resolve_package_owned_c_binding_header(unit, &binding),
-                plan.clone(),
-                None,
-            )
         };
-        match verify_checked_c_binding(&toolchain, &binding_plan, &verification_binding) {
+        match verify_checked_c_binding(toolchain, &binding_plan, &verification_binding) {
             Ok(receipt) => {
                 let c_abi = &mut Arc::make_mut(&mut type_infos[module_index]).c_abi;
                 c_abi.verified_bindings.insert(binding.class_name.clone());
@@ -831,7 +837,7 @@ fn resolve_clove_binding(
     binding: &CBindingDescriptor,
     plan: &CAbiVerificationPlan,
     selected: &mut BTreeMap<String, String>,
-) -> Result<(CBindingDescriptor, CAbiVerificationPlan, String), String> {
+) -> Result<(CBindingDescriptor, CAbiVerificationPlan, String, Option<ClangToolchain>), String> {
     let loaf = &binding.system_library;
     let Some(clove) = unit.cloves.iter().find(|clove| &clove.name == loaf) else {
         let reached = unit
@@ -880,12 +886,36 @@ fn resolve_clove_binding(
             clove.public_headers.join(", ")
         ));
     }
+    let toolchain = match (&clove.clang, &clove.platform_root) {
+        (Some(clang), Some(platform_root)) if !clove.platform_identity.is_empty() => {
+            let triple = plan.target().triple();
+            let matches_target = if triple.starts_with("arm64-apple-macos") {
+                clove.target == "aarch64-apple-darwin"
+            } else {
+                clove.target == triple
+            };
+            if !matches_target {
+                return Err(format!(
+                    "Clove `{loaf}` is built for {}, and cannot verify headers for {triple}",
+                    clove.target
+                ));
+            }
+            Some(ClangToolchain::for_clove(clang, platform_root, plan).map_err(|error| error.to_string())?)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(format!(
+                "Clove `{loaf}` has incomplete compiler or platform-file selection"
+            ));
+        }
+    };
     let mut resolved = binding.clone();
     resolved.header = clove.root.join(&binding.header).to_string_lossy().into_owned();
     Ok((
         resolved,
         plan.with_clove(&configuration.definitions, &clove.include),
         clove.library.clone(),
+        toolchain,
     ))
 }
 

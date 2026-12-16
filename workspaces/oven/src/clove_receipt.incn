@@ -1,0 +1,76 @@
+"""Typed inputs and outputs of one successful Clove compilation."""
+
+from std.fs import Path
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text, tuple_items
+from pub::incan_platform.error_text import io_result
+from publication import publish_binary
+
+pub const CLOVE_RECEIPT: str = ".oven-clove-receipt.crumb"
+const ROW: bytes = b"clover\x00"
+
+
+pub model CloveReceipt:
+    """The selected configuration, its inputs, the declared ABI environment and the complete archive digest."""
+
+    pub archive: str
+    pub configuration: str
+    pub definitions: list[str]
+    pub inputs: str
+    pub platform_files: str
+    pub profile: str
+    pub reads: list[tuple[str, str]]
+    pub target: str
+    pub toolchain: str
+
+
+def description() -> Description:
+    """Identify each independent receipt field and the package-relative file readings."""
+    return model_description(ROW, "incan.clove.receipt/1", [
+        ModelField(identity=b"archiv", name="archive", storage="string"),
+        ModelField(identity=b"config", name="configuration", storage="string"),
+        ModelField(identity=b"define", name="definitions", storage="list<string>"),
+        ModelField(identity=b"inputs", name="inputs", storage="string"),
+        ModelField(identity=b"platfm", name="platform_files", storage="string"),
+        ModelField(identity=b"profil", name="profile", storage="string"),
+        ModelField(identity=b"reads_", name="file_reads", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"target", name="target", storage="string"),
+        ModelField(identity=b"toolch", name="toolchain", storage="string"),
+    ])
+
+
+pub def write_receipt(path: Path, receipt: CloveReceipt) -> Result[None, str]:
+    """Publish a complete receipt only after the archive and all input digests are available."""
+    reads = [Value.Tuple([Value.Text(name), Value.Text(digest)]) for name, digest in receipt.reads]
+    content = encode_graph_row(ROW, description(), [
+        required_value(b"archiv", Value.Text(receipt.archive)),
+        required_value(b"config", Value.Text(receipt.configuration)),
+        required_value(b"define", Value.List([Value.Text(value) for value in receipt.definitions])),
+        required_value(b"inputs", Value.Text(receipt.inputs)),
+        required_value(b"platfm", Value.Text(receipt.platform_files)),
+        required_value(b"profil", Value.Text(receipt.profile)),
+        required_value(b"reads_", Value.List(reads)),
+        required_value(b"target", Value.Text(receipt.target)),
+        required_value(b"toolch", Value.Text(receipt.toolchain)),
+    ])?
+    return publish_binary(path, content)
+
+
+pub def read_receipt(path: Path) -> Result[CloveReceipt, str]:
+    """Decode the typed fields in identity order and require valid file-read tuples."""
+    content = io_result(path.read_bytes())?
+    row = decode_graph_row(content, ROW, description(), 9)?
+    mut reads: list[tuple[str, str]] = []
+    for item in items(row[6].value)?:
+        pair = tuple_items(item, 2)?
+        reads.append((text(pair[0])?, text(pair[1])?))
+    mut definitions: list[str] = []
+    for item in items(row[2].value)?:
+        definitions.append(text(item)?)
+    return Ok(CloveReceipt(
+        archive=text(row[0].value)?, configuration=text(row[1].value)?, definitions=definitions,
+        inputs=text(row[3].value)?, platform_files=text(row[4].value)?, profile=text(row[5].value)?, reads=reads,
+        target=text(row[7].value)?, toolchain=text(row[8].value)?,
+    ))

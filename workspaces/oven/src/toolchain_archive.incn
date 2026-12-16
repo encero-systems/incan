@@ -189,7 +189,7 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     # 2. The driver and the Rust fact caches are linked in under names relative to the toolchain.
     driver = stage_driver(Path(toolchain.driver), stage)?
     abi = stage_abi_caches(toolchain.rust_abi, stage)?
-    c_tools = stage_c_toolchain(toolchain, stage)?
+    c_tools = stage_c_toolchain(toolchain, directory, stage)?
     # 3. The runtime and support crates, the directories their dependencies live in and the standard Loaves come along,
     # with the standard sources, so the installation never names the checkout it was built from.
     externs = contents.externs(toolchain.externs)?
@@ -225,6 +225,13 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
         description = replaced(description, "compiler_records", records.to_json())?
     for key, relative in c_tools:
         description = replaced(description, key, JsonValue.string(relative))?
+    if let Some(platform) = installed.get("platform_files"):
+        source = Path(located(directory, required_text(platform, "sysroot")?))
+        relative = "c/sysroot"
+        link_file(source, stage.joinpath(relative))?
+        description = replaced(description, "platform_files", JsonValue.object({
+            "sysroot": JsonValue.string(relative), "identity": JsonValue.string(required_text(platform, "identity")?),
+        }))?
     if toolchain.registry_lock != "":
         write_json(stage.joinpath("registry/selected.json"), shipped_lock(Path(toolchain.registry_lock), shipped)?)?
         description = replaced(description, "registry_lock", JsonValue.string("registry/selected.json"))?
@@ -685,23 +692,22 @@ pub def stage_driver(driver: Path, stage: Path) -> Result[str, str]:
     return Ok(staged)
 
 
-def stage_c_toolchain(toolchain: Toolchain, stage: Path) -> Result[list[Tuple[str, str]], str]:
-    """
-    Stage the Clang that C ABI checks use; the description fields that name it.
-
-    The checks only parse headers, so Clang travels with its resource headers; the machine supplies the headers of the
-    system libraries a binding links.
-    """
-    mut fields: list[Tuple[str, str]] = []
-    if toolchain.c_compiler != "":
-        compiler_path = Path(toolchain.c_compiler)
-        compiler = compiler_path
-            .resolve()
-            .map_err((error) => f"C compiler: cannot {error.message()}")?
-        link_file(compiler, stage.joinpath("c/clang/bin/clang"))?
-        resources = compiler.parent().parent().joinpath("lib").joinpath("clang")
-        link_file(resources, stage.joinpath("c/clang/lib/clang"))?
-        fields.append(("c_compiler", "c/clang/bin/clang"))
+def stage_c_toolchain(toolchain: Toolchain, directory: Path, stage: Path) -> Result[list[Tuple[str, str]], str]:
+    """Stage the complete managed C distribution, keeping its installed release identity and relative tool paths."""
+    if toolchain.c_compiler == "":
+        return Ok([])
+    compiler = Path(toolchain.c_compiler).resolve().map_err((error) => f"C compiler: cannot {error.message()}")?
+    manifest = read_json(directory.joinpath("toolchain.json"))?
+    destination = "c/clang"
+    mut fields = [("c_compiler", f"{destination}/bin/{compiler.name()}")]
+    if let Some(identity) = manifest.get("c_toolchain_identity"):
+        fields.append(("c_toolchain_identity", string_value(identity)?))
+        link_file(compiler.parent().parent(), stage.joinpath(destination))?
+    else:
+        # A seed that only shipped the ABI verifier still packs its original layout.
+        link_file(compiler, stage.joinpath(f"{destination}/bin/{compiler.name()}"))?
+        resources = compiler.parent().parent().joinpath("lib/clang")
+        link_file(resources, stage.joinpath(f"{destination}/lib/clang"))?
     return Ok(fields)
 
 
@@ -1165,6 +1171,8 @@ def manifest_paths(document: JsonValue) -> Result[list[str], str]:
     for key in ["registry_lock", "c_compiler"]:
         if document.get(key) is not None:
             paths.append(required_text(document, key)?)
+    if let Some(platform) = document.get("platform_files"):
+        paths.append(required_text(platform, "sysroot")?)
     for key in ["rust_abi", "search"]:
         for value in required_items(document, key)?:
             paths.append(string_value(value)?)

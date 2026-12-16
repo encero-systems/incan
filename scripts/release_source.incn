@@ -87,11 +87,9 @@ pub def prepare_candidate_home(run: ReleaseRun) -> Result[tuple[PreparedRegistry
     verify_source_defaults(context, supply.pins, supply.evidence, supply.coordinates())?
     preserve_registry_lock(run.paths.toolchain)?
     retain_seed_digests(run, seed)?
-    if run.target == "x86_64-unknown-linux-gnu":
-        clang_started = Instant.now()
-        clang = fetch_c_toolchain(run)?
-        append_timing(run.paths.output.joinpath("timings.tsv"), "c-toolchain", clang_started.elapsed().as_secs_f64())?
-        set_manifest_string(run.paths.toolchain.joinpath("toolchain.json"), "c_compiler", clang.0)?
+    clang_started = Instant.now()
+    stage_managed_c(run)?
+    append_timing(run.paths.output.joinpath("timings.tsv"), "c-toolchain", clang_started.elapsed().as_secs_f64())?
     rust_step = release_step(
         run,
         "rust",
@@ -350,49 +348,85 @@ def retain_seed_digests(run: ReleaseRun, seed: Path) -> Result[None, str]:
     return write(run.paths.output.joinpath("seed.sha256"), text)
 
 
-def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
-    """Pull the pinned Linux Clang artifact with oras and unpack its sole gzip-compressed tar layer in Incan."""
+def stage_managed_c(run: ReleaseRun) -> Result[None, str]:
+    """Stage the release's pinned Clang and, for Linux, the final link's glibc platform files."""
     pins = read_json(run.paths.source.joinpath(C_TOOLCHAIN_PINS))?
-    registry = manifest_string(pins, "registry")?
     clang = json_result(pins.require("clang").and_then((value) => value.require(run.target)))?
-    repository = manifest_string(clang, "repository")?
-    digest_value = manifest_string(clang, "digest")?
-    download = run.paths.output.joinpath("c-toolchain-download")
+    downloaded = fetch_c_component(run, pins, clang, "clang")?
+    unpacked = run.paths.output.joinpath("clang-unpacked")
+    unpack_c_component(run, downloaded, unpacked)?
+    roots = [path for path in io_result(unpacked.iterdir())? if path.is_dir()]
+    executable = match run.target.endswith("-windows-msvc"):
+        true => "clang.exe"
+        false => "clang"
+    if len(roots) != 1 or not roots[0].joinpath(f"bin/{executable}").is_file():
+        return Err("pinned Clang archive has an unexpected root")
+    destination = run.paths.toolchain.joinpath("c-toolchain/clang")
+    make_directory(destination.parent())?
+    _ = io_result(roots[0].move(destination))?
+    manifest = run.paths.toolchain.joinpath("toolchain.json")
+    set_manifest_string(manifest, "c_compiler", destination.joinpath(f"bin/{executable}").0)?
+    set_manifest_string(manifest, "c_toolchain_identity", manifest_string(clang, "digest")?)?
+    io_result(downloaded.parent().remove_tree())?
+    io_result(unpacked.remove_tree())?
+    if run.target.endswith("-unknown-linux-gnu"):
+        stage_linux_sysroot(run, pins, manifest)?
+    return Ok(None)
+
+
+def stage_linux_sysroot(run: ReleaseRun, pins: JsonValue, toolchain: Path) -> Result[None, str]:
+    """Bind the matching published manylinux_2_28 archive and its platform identity to the installation."""
+    component = json_result(pins.require("sysroots").and_then((value) => value.require(run.target)))?
+    downloaded = fetch_c_component(run, pins, component, "c-sysroot")?
+    manifest = read_json(downloaded.parent().joinpath(f"c-sysroot-glibc-2.28-{run.target}.json"))?
+    identity = "sha256:" + digest(downloaded)?
+    if manifest_string(manifest, "target")? != run.target or manifest_string(manifest, "glibc")? != "2.28":
+        return Err(f"pinned C sysroot does not provide glibc 2.28 for {run.target}")
+    if manifest_string(manifest, "image")? != manifest_string(component, "image")?:
+        return Err(f"pinned C sysroot for {run.target} has a different manylinux input")
+    if manifest_string(manifest, "archive")? != identity or manifest_string(component, "archive")? != identity:
+        return Err(f"pinned C sysroot for {run.target} has a different archive digest")
+    destination = run.paths.toolchain.joinpath("c-toolchain/sysroot")
+    unpack_c_component(run, downloaded, destination)?
+    mut fields = json_result(read_json(toolchain)?.expect_object())?
+    fields["platform_files"] = JsonValue.object({
+        "sysroot": JsonValue.string(destination.0),
+        "identity": JsonValue.string(identity),
+    })
+    replace_json(toolchain, JsonValue.object(fields))?
+    io_result(downloaded.parent().remove_tree())?
+    return Ok(None)
+
+
+def fetch_c_component(run: ReleaseRun, pins: JsonValue, component: JsonValue, name: str) -> Result[Path, str]:
+    """Pull one pinned OCI component and return its sole archive layer."""
+    registry = manifest_string(pins, "registry")?
+    repository = manifest_string(component, "repository")?
+    identity = manifest_string(component, "digest")?
+    download = run.paths.output.joinpath(f"{name}-download")
     require_release_step(
         run,
         release_step(
-            run,
-            "c-toolchain-pull",
-            "oras",
-            ["pull", f"{registry}/{repository}@{digest_value}", "--output", download.0],
-            run.paths.source,
-            {},
+            run, f"{name}-pull", "oras", ["pull", f"{registry}/{repository}@{identity}", "--output", download.0],
+            run.paths.source, {},
         ),
     )?
     archives = io_result(download.rglob("*.tar.gz"))?
     if len(archives) != 1:
-        return Err("pinned Clang artifact must contain one .tar.gz layer")
-    unpacked = run.paths.output.joinpath("c-toolchain-unpacked")
-    make_directory(unpacked)?
+        return Err(f"pinned {name} artifact must contain one .tar.gz layer")
+    return Ok(archives[0])
+
+
+def unpack_c_component(run: ReleaseRun, archive: Path, destination: Path) -> Result[None, str]:
+    """Unpack the selected component using the seed-built release archive reader."""
+    make_directory(destination)?
     program = bundle_programs().archive_unpack
     arguments = program.build_arguments("run", run.paths.source.joinpath(program.project))
     require_release_step(
         run,
         release_step(
-            run,
-            "c-toolchain-unpack",
-            run.seed_oven.0,
-            arguments + ["--", archives[0].0, unpacked.0],
-            run.paths.source,
-            build_environment(run, run.seed_home, run.seed_oven),
+            run, "c-toolchain-unpack", run.seed_oven.0, arguments + ["--", archive.0, destination.0],
+            run.paths.source, build_environment(run, run.seed_home, run.seed_oven),
         ),
     )?
-    roots = [path for path in io_result(unpacked.iterdir())? if path.is_dir()]
-    if len(roots) != 1 or not roots[0].joinpath("bin/clang").is_file():
-        return Err("pinned Clang archive has an unexpected root")
-    destination = run.paths.toolchain.joinpath("c-toolchain/clang")
-    make_directory(destination.parent())?
-    _ = io_result(roots[0].move(destination))?
-    io_result(download.remove_tree())?
-    io_result(unpacked.remove_tree())?
-    return Ok(destination.joinpath("bin/clang"))
+    return Ok(None)

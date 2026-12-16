@@ -1,0 +1,82 @@
+"""Content identity of the licensed Apple SDK selected for native C compilation."""
+
+from rust::std::fs import read_link
+from rust::std::os::unix::ffi import OsStrExt
+from rust::std::str import from_utf8
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from home_paths import home
+from observation import Ledger, load_ledger
+from pub::incan_platform.error_text import io_result
+from request_environment import issuing_executable
+
+
+model SdkObservation:
+    """The one complete SDK observation shared by Cloves in a settlement."""
+
+    root: str = ""
+    identity: str = ""
+
+    def select(mut self, root: str, identity: str) -> None:
+        """Retain the digest with its canonical root for the current request."""
+        self.root = root
+        self.identity = identity
+
+
+static SDK: SdkObservation = SdkObservation()
+
+
+pub def reset_sdk_content() -> None:
+    """Retire the selected SDK when the owning settlement completes."""
+    SDK.select("", "")
+
+
+pub def sdk_content_identity(root: Path) -> Result[str, str]:
+    """Share one SDK observation among producers in a request with the same canonical root."""
+    scoped = issuing_executable() != ""
+    if scoped and SDK.root == root.0:
+        return Ok(SDK.identity)
+    identity = observe_sdk(root)?
+    if scoped:
+        SDK.select(root.0, identity)
+    return Ok(identity)
+
+
+def observe_sdk(root: Path) -> Result[str, str]:
+    """
+    Hash the physical SDK tree, including its version and build metadata, in portable path order.
+
+    1. Observe each current file and directory entry, reusing byte digests only when its saved observation validates.
+    2. Hash member paths, kinds and contents. A symlink contributes its spelling, not a second copy of its target.
+    3. Keep the observations for the next selection of this licensed local SDK.
+    """
+    cache = home()?.joinpath("cache/c-sdk-files.crumb")
+    mut ledger = load_ledger(cache, extension="")
+    mut entries: list[tuple[str, str, str]] = []
+    sdk_entries(root, root, entries, ledger)?
+    mut hash = sha256.new()
+    for name, kind, value in sorted(entries):
+        hash.update(f"{len(name)}:{name}{kind}{len(value)}:{value}".encode())
+    ledger.save()?
+    return Ok("sha256:" + hexlify(hash.finalize_bytes()))
+
+
+def sdk_entries(
+    root: Path, directory: Path, mut entries: BorrowedMut[list[tuple[str, str, str]]], mut ledger: BorrowedMut[Ledger],
+) -> Result[None, str]:
+    """Visit each physical child once. The compile separately verifies the resolved paths it actually reads."""
+    for child in io_result(directory.iterdir())?:
+        name = child.0[len(root.0) + 1:]
+        if child.is_symlink():
+            relative = read_link(child.0).map_err((error) => error.to_string())?
+            target = from_utf8(relative.as_os_str().as_bytes()).map_err((error) => error.to_string())?
+            entries.append((name, "link", str(target)))
+        elif child.is_dir():
+            entries.append((name, "dir", ""))
+            sdk_entries(root, child, entries, ledger)?
+        elif child.is_file():
+            entries.append((name, "file", ledger.digest(child)?))
+        else:
+            return Err(f"Apple SDK member {child.0} is neither a file, directory nor link")
+    return Ok(None)

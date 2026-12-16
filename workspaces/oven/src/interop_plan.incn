@@ -9,10 +9,11 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
+from clove_receipt import CLOVE_RECEIPT, read_receipt
 from c_facet import configuration_names, resolve_configuration
 from c_interop import CArtifactKind, CInteropTarget, target_triple, linked_artifacts
 from c_interop_requirements import CCapabilityRequirement, CPlatformKind
-from files import json_text, read
+from files import json_text
 from json_fields import required_items, required_text, string_value
 from intake import LocalProject, intake
 from unit import discovered_project
@@ -219,9 +220,9 @@ def built_profiles(directory: Path) -> Result[list[str], str]:
         return Ok([])
     mut built: list[str] = []
     for profile in directory.iterdir().map_err((error) => f"{directory.0}: {error.message()}")?:
-        stamp = profile.joinpath(".oven-clove-inputs")
+        stamp = profile.joinpath(CLOVE_RECEIPT)
         if stamp.is_file():
-            identity = read(stamp)?.split("\n")[0]
+            identity = read_receipt(stamp)?.inputs
             built.append(f"{profile.name()} {identity}")
     return Ok(sorted(built))
 

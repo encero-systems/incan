@@ -37,6 +37,16 @@ pub model Reader:
                     .map((value) => str(value))
                     .map_err((_) => "page text is not UTF-8")
 
+    pub def binary(mut self) -> Result[bytes, str]:
+        """Read a length-delimited binary record within this page."""
+        size = self.number()?
+        match self.view.slice(self.offset, size):
+            None => return Err("page binary record has an invalid range")
+            Some(field) =>
+                self.offset += size
+                return Ok(field.to_bytes())
+
+
     pub def count(mut self, minimum: int = 8) -> Result[int, str]:
         """Bound a collection by the minimum encoded size of each member."""
         count = self.number()?

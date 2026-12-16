@@ -620,7 +620,9 @@ def clove_facts(unit: UnitDescription, producers: bool) -> list[str]:
     mut facts: list[str] = []
     for clove in unit.cloves:
         binding = f"clove={clove.name}:{clove.library}:{clove.cplusplus}"
-        if producers:
+        if clove.platform_identity != "":
+            facts.append(f"{binding}:{clove.compiler}:{clove.platform_identity}:{clove.target}")
+        elif producers:
             facts.append(f"{binding}:{clove.compiler}")
         else:
             facts.append(binding)

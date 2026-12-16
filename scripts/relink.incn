@@ -907,6 +907,10 @@ def absolute_fields(manifest: JsonValue, base: str, sysroot: Option[str]) -> Res
                 if text != "":
                     fields[key] = JsonValue.string(absolute(text, base))
             None => pass
+    if let Some(value) = manifest.get("platform_files"):
+        mut platform = json_result(value.expect_object())?
+        platform["sysroot"] = JsonValue.string(absolute(manifest_text(value, "sysroot")?, base))
+        fields["platform_files"] = JsonValue.object(platform)
     match manifest.get("compiler_records"):
         Some(value) =>
             mut records = json_result(value.expect_object())?

@@ -42,14 +42,15 @@ from std.hash import sha256
 from std.json import JsonValue
 from pub::internal_models.unit_document import unit_schema, unit_schema_fields
 from files import read_json
-from home_paths import TOOLCHAIN, home, release_directory_at, toolchain_directory as selected_toolchain_directory
+from home_paths import TOOLCHAIN, home, release_directory, release_directory_at
+from home_paths import toolchain_directory as selected_toolchain_directory
 from target_selection import cross_target
 from observation import observe
 from json_fields import array, field, strings, text_field, required_items, required_text
 from native_closure_input import NativeClosureInput
 from compiler_record_admission import CompilerRecordPin
 pub from toolchain_types import NativeCrate, Toolchain
-from toolchain_types import GRAPH_EXECUTABLE_FIELD, GRAPH_EXECUTABLE_REQUIRED
+from toolchain_types import CToolchainPin, CToolchainSelection, GRAPH_EXECUTABLE_FIELD, GRAPH_EXECUTABLE_REQUIRED
 from payload_types import PayloadAdmission
 from unit_publication import (
     import_payload,
@@ -70,6 +71,7 @@ from installation_page import (
     recall as recall_installation,
     retain as retain_installation,
 )
+from rust_fact_values import fact_digest
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
 
@@ -132,6 +134,18 @@ pub def load_toolchain() -> Result[Toolchain, str]:
     if target != "" and selected.target != target:
         return Err(f"{directory.0} is not the target support of {target}: it names `{selected.target}`")
     return Ok(selected)
+
+
+pub def c_toolchain_selection(selected: Toolchain) -> Result[CToolchainSelection, str]:
+    """Project the admitted target's platform files and the build host's executable from existing installations."""
+    mut clang = selected.c_compiler.clone()
+    mut pin = selected.c_toolchain.clone()
+    if cross_target() != "":
+        host = load_toolchain_at(release_directory()?)?
+        if host.c_toolchain.release != "":
+            clang = host.c_compiler
+            pin.release = host.c_toolchain.release
+    return Ok(CToolchainSelection(clang=clang, rust_sysroot=selected.sysroot, pin=pin))
 
 
 pub def toolchain_directory() -> Result[Path, str]:
@@ -484,11 +498,28 @@ def toolchain_of(document: JsonValue, directory: Path) -> Result[Toolchain, list
             native_closures=NativeClosureInput(),
             registry_lock=optional_path(document, "registry_lock", directory)?,
             c_compiler=optional_path(document, "c_compiler", directory)?,
+            c_toolchain=c_toolchain_pin(document, directory)?,
             target=optional_text(document, "target")?,
             default_trusted_publishers=sorted(default_trusted_publishers),
             compiler_records=optional_compiler_records(document, directory)?,
         ),
     )
+
+
+def c_toolchain_pin(document: JsonValue, directory: Path) -> Result[CToolchainPin, list[str]]:
+    """Read the fixed C release and platform-file authority during installation admission."""
+    release = optional_text(document, "c_toolchain_identity")?
+    if release != "" and not fact_digest(release):
+        return Err(["c_toolchain_identity"])
+    platform = match document.get("platform_files"):
+        Some(value) => value
+        None => return Ok(CToolchainPin(release=release))
+    prefix = ["platform_files"]
+    identity = text_field(platform, "identity", prefix)?
+    root = located(directory, text_field(platform, "sysroot", prefix)?)
+    if not Path(root).is_dir():
+        return Err(prefix + ["sysroot"])
+    return Ok(CToolchainPin(release=release, platform_files=identity, sysroot=root))
 
 
 def optional_compiler_records(document: JsonValue, directory: Path) -> Result[Option[CompilerRecordPin], list[str]]:

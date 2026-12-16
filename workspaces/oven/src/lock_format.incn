@@ -82,6 +82,19 @@ pub model LockLoaf:
 
 
 @derive(Clone, Eq)
+pub model LockClove:
+    """The selected inputs of one Clove configuration in the locked graph."""
+
+    pub package: str
+    pub version: str
+    pub target: str
+    pub configuration: str
+    pub toolchain: str
+    pub platform_files: str
+    pub inputs: str
+
+
+@derive(Clone, Eq)
 pub model OvenLock:
     """The complete generated lock document."""
 
@@ -92,6 +105,7 @@ pub model OvenLock:
     pub loaves: list[LockLoaf]
     # The root project's `[[interop.c.targets]]` contracts with their file digests; part of the graph identity.
     pub interop: list[LockInterop] = []
+    pub cloves: list[LockClove] = []
 
 
 pub def lock_path(project: Path) -> Path:
@@ -116,7 +130,7 @@ pub def read_lock_text(source: str, provenance: str) -> Result[OvenLock, str]:
     """Decode checked format-1 lock text carried by another integrity-checked artifact."""
     document = parse(source).map_err((error) => f"{provenance}: {error.message()}")?
     root = document.as_table().map_err((error) => f"{provenance}: {error.message()}")?
-    require_keys(root, ["format", "mode", "graph", "toolchain", "loaf", "interop"], provenance, "lock")?
+    require_keys(root, ["format", "mode", "graph", "toolchain", "loaf", "interop", "clove"], provenance, "lock")?
     format = required_int(root, "format", provenance)?
     if format != LOCK_FORMAT:
         return Err(f"{provenance}: unsupported lock format {format}; expected {LOCK_FORMAT}")
@@ -129,6 +143,10 @@ pub def read_lock_text(source: str, provenance: str) -> Result[OvenLock, str]:
     if let Some(values) = optional_array(root, "interop", provenance)?:
         for value in values:
             interop.append(read_interop(value, provenance)?)
+    mut cloves: list[LockClove] = []
+    if let Some(values) = optional_array(root, "clove", provenance)?:
+        for value in values:
+            cloves.append(read_clove(value, provenance)?)
     lock = OvenLock(
         format=format,
         mode=mode,
@@ -136,12 +154,29 @@ pub def read_lock_text(source: str, provenance: str) -> Result[OvenLock, str]:
         toolchain=toolchain,
         loaves=loaves,
         interop=interop,
+        cloves=cloves,
     )
     expected = graph_identity(lock)?
     if lock.graph != expected:
         name = first_entry_name(lock)
         return Err(f"{provenance}: graph differs at Loaf {name}; run `oven lock`")
     return Ok(lock)
+
+
+def read_clove(value: TomlValue, source: str) -> Result[LockClove, str]:
+    """Decode one complete, target-specific Clove lock entry."""
+    table = value.as_table().map_err((error) => f"{source}: {error.message()}")?
+    keys = ["package", "version", "target", "configuration", "toolchain", "platform-files", "inputs"]
+    require_keys(table, keys, source, "clove")?
+    return Ok(LockClove(
+        package=required_text(table, "package", source)?,
+        version=required_text(table, "version", source)?,
+        target=required_text(table, "target", source)?,
+        configuration=required_text(table, "configuration", source)?,
+        toolchain=required_text(table, "toolchain", source)?,
+        platform_files=required_text(table, "platform-files", source)?,
+        inputs=required_text(table, "inputs", source)?,
+    ))
 
 
 def read_interop(value: TomlValue, source: str) -> Result[LockInterop, str]:
@@ -414,12 +449,20 @@ pub def published_lock(lock: OvenLock, name: str, version: str) -> Result[OvenLo
             selected.adopted = false
             selected.entry = ""
         loaves.append(selected)
+    cloves = [
+        clove for clove in lock.cloves
+        if (clove.package, clove.version) in [(entry.name, entry.version) for entry in loaves]
+    ]
+    for clove in cloves:
+        if clove.toolchain.startswith("host:"):
+            return Err(f"{clove.package}: a Clove built with INCAN_C_COMPILER=host cannot be published")
     mut sliced = OvenLock(
         format=lock.format,
         mode=lock.mode,
         graph="",
         toolchain=lock.toolchain,
         loaves=loaves,
+        cloves=cloves,
     )
     sliced.graph = graph_identity(sliced)?
     return Ok(sliced)
@@ -438,10 +481,15 @@ pub def graph_identity(lock: OvenLock) -> Result[str, str]:
         return Err(f"oven.lock contains {len(lock.loaves) - len(reached)} Loaf entries outside the root graph")
     mut visiting: set[str] = set()
     digest = entry_digest(roots[0], lock, visiting)?
-    if len(lock.interop) == 0:
+    mut parts = [digest]
+    if len(lock.interop) > 0:
+        parts.append(interop_fact(lock.interop))
+    if len(lock.cloves) > 0:
+        cloves = sorted([length_prefixed(clove_fields(clove)) for clove in lock.cloves])
+        parts.extend(["clove"] + cloves)
+    if len(parts) == 1:
         return Ok("sha256:" + digest)
-    # A root that declares C interop targets folds their contracts in; a lock without them keeps its identity.
-    folded = length_prefixed([digest, interop_fact(lock.interop)])
+    folded = length_prefixed(parts)
     return Ok("sha256:" + hexlify(sha256.digest(folded.encode("utf-8"))))
 
 
@@ -606,7 +654,26 @@ pub def lock_text(lock: OvenLock) -> Result[str, str]:
         text += render_loaf(ordered[key])
     for entry in sorted_interop(lock.interop):
         text += render_interop(entry)
+    mut cloves: list[str] = []
+    for clove in lock.cloves:
+        cloves.append(render_clove(clove))
+    text += "".join(sorted(cloves))
     return Ok(text)
+
+
+def clove_fields(clove: LockClove) -> list[str]:
+    """The values used in the lock's graph digest, in schema order."""
+    return [
+        clove.package, clove.version, clove.target, clove.configuration, clove.toolchain,
+        clove.platform_files, clove.inputs,
+    ]
+
+
+def render_clove(clove: LockClove) -> str:
+    """Write the human-readable lock facts of one Clove configuration."""
+    keys = ["package", "version", "target", "configuration", "toolchain", "platform-files", "inputs"]
+    fields = clove_fields(clove)
+    return "\n[[clove]]\n" + "".join([f"{keys[index]} = {quoted(fields[index])}\n" for index in range(len(keys))])
 
 
 def render_loaf(entry: LockLoaf) -> str:

@@ -146,3 +146,8 @@ graph = "sha256:edited"
 ```
 
 Refused: the stored graph identity does not authenticate the entries.
+
+
+## Clove configurations
+
+A graph that reaches a Clove records a `[[clove]]` entry for each declared configuration. Each entry carries the Loaf's `package` and `version`, `target`, `configuration`, the C `toolchain` identity, the `platform-files` identity and an `inputs` digest. The digest covers the resolved definitions, include roots, source files and public headers. A changed entry changes the graph digest. A lock with a `host:` toolchain identity is local to the host build and cannot be published.

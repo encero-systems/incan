@@ -7,6 +7,71 @@
       "repository": "toolchain/clang",
       "tag": "22.1.8-x86_64-unknown-linux-gnu",
       "digest": "sha256:10c1931e3c9db6191ffbe8f7df4056b810d74eb7b06edd39c908e5933a72c25d"
+    },
+    "aarch64-apple-darwin": {
+      "repository": "toolchain/clang",
+      "tag": "22.1.8-aarch64-apple-darwin",
+      "digest": "sha256:8cc12635b32726ab2625a4bb8835dd2c5dc100b9cd5be860845f494b64132ac0"
+    },
+    "aarch64-unknown-linux-gnu": {
+      "repository": "toolchain/clang",
+      "tag": "22.1.8-aarch64-unknown-linux-gnu",
+      "digest": "sha256:c90485f5b038c5e202f4c1cc85b302ec2eea44dded602847eb5e7816d343c064"
+    },
+    "x86_64-pc-windows-msvc": {
+      "repository": "toolchain/clang",
+      "tag": "22.1.8-x86_64-pc-windows-msvc",
+      "digest": "sha256:7c34c18e0e0a119bcd9770352e011ba709b5b524889da9f4c6b2eef18150e3c2"
+    }
+  },
+  "llvm_source_sha256": "922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888",
+  "build_configuration": {
+    "source": "https://github.com/encero-systems/incan.pub/blob/8d46d848644e420ec852bb2185c6013fa2d1d414/.github/workflows/c-toolchain.yml",
+    "common": [
+      "CMAKE_BUILD_TYPE=Release",
+      "LLVM_ENABLE_PROJECTS=clang;lld",
+      "LLVM_TARGETS_TO_BUILD=X86;AArch64",
+      "LLVM_ENABLE_ASSERTIONS=OFF",
+      "LLVM_PARALLEL_LINK_JOBS=1",
+      "LLVM_ENABLE_ZLIB=OFF",
+      "LLVM_ENABLE_ZSTD=OFF",
+      "LLVM_ENABLE_LIBXML2=OFF",
+      "LLVM_ENABLE_LIBEDIT=OFF",
+      "LLVM_INCLUDE_TESTS=OFF",
+      "LLVM_INCLUDE_EXAMPLES=OFF",
+      "LLVM_INCLUDE_BENCHMARKS=OFF",
+      "LLVM_INCLUDE_DOCS=OFF",
+      "CLANG_INCLUDE_TESTS=OFF",
+      "CLANG_INCLUDE_DOCS=OFF",
+      "LLVM_DISTRIBUTION_COMPONENTS=clang;clang-resource-headers;lld;llvm-ar;llvm-ranlib;llvm-nm;llvm-objcopy;llvm-strip;llvm-objdump;llvm-readobj"
+    ],
+    "darwin": [
+      "CMAKE_OSX_DEPLOYMENT_TARGET=13.0"
+    ],
+    "linux": [
+      "LLVM_STATIC_LINK_CXX_STDLIB=ON"
+    ],
+    "windows": [
+      "CMAKE_C_COMPILER=cl",
+      "CMAKE_CXX_COMPILER=cl",
+      "CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"
+    ],
+    "windows_source": "https://github.com/encero-systems/incan.pub/blob/e3576732747bb83613c40643488416720c15d8de/.github/workflows/c-toolchain.yml"
+  },
+  "sysroots": {
+    "x86_64-unknown-linux-gnu": {
+      "repository": "toolchain/c-sysroot",
+      "tag": "glibc-2.28-x86_64-unknown-linux-gnu-81490a014fd0",
+      "digest": "sha256:2c9fb8f57c533d039a03f615db02d18c92d45510a9a40e83ed89e25f623d04d9",
+      "archive": "sha256:81490a014fd02fb181b5cbd1894831883199c38a5b5536e87177c6e7d319850b",
+      "image": "quay.io/pypa/manylinux_2_28_x86_64@sha256:1e7b8460ad8fb3fb0fbe1cd818845159ac896b4fd17452d56e892c291f3b97a8"
+    },
+    "aarch64-unknown-linux-gnu": {
+      "repository": "toolchain/c-sysroot",
+      "tag": "glibc-2.28-aarch64-unknown-linux-gnu-7e30ec94e159",
+      "digest": "sha256:02cd277c347f94d5395ce33c6d3ca5a45444a2f6db8a184a174ec546e50c1201",
+      "archive": "sha256:7e30ec94e1595e681312e614b5efe31684ed2ed08edf714fc5518c1eb19b8ea7",
+      "image": "quay.io/pypa/manylinux_2_28_aarch64@sha256:b873ffc316ffe8a154e3dc4872871de2ebd170db4876c8bbd983d42ff320001e"
     }
   }
 }

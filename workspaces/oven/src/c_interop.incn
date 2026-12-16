@@ -364,7 +364,7 @@ def bundled_artifact(
         if key not in entry:
             return Err(refused(manifest, field + [key], IntakeErrorKind.Missing, f"a bundled artifact requires {key}"))
         text = as_text(entry[key], manifest, field + [key])?.strip()
-        if text == "":
+        if text.strip() == "":
             return Err(refused(manifest, field + [key], IntakeErrorKind.Invalid, "empty value"))
         values[key] = text
     if let Some(reason) = loaf_path_refusal(values["path"]):
@@ -422,7 +422,7 @@ def origin_entry(value: TomlValue, manifest: str, field: list[str]) -> Result[CA
         if key not in entry:
             return Err(refused(manifest, field + [key], IntakeErrorKind.Missing, f"required field {key}"))
         text = as_text(entry[key], manifest, field + [key])?
-        if text == "":
+        if text.strip() == "":
             return Err(refused(manifest, field + [key], IntakeErrorKind.Invalid, "empty value"))
         values[key] = text
     if not values["source"].startswith("https://"):
@@ -517,6 +517,18 @@ pub def target_triple() -> str:
     return selected_target()
 
 
+pub def package_archive(root: str, relative: str) -> Result[Path, str]:
+    """Resolve the declared archive without allowing a symbolic link to leave its package."""
+    named = Path(root).joinpath(relative)
+    if not named.is_file():
+        return Ok(named)
+    package = Path(root).resolve().map_err((error) => f"{root}: {error.message()}")?
+    physical = named.resolve().map_err((error) => f"{relative}: {error.message()}")?
+    if not physical.0.startswith(package.0 + "/"):
+        return Err(f"interop artifact `{relative}` points outside its package")
+    return Ok(named)
+
+
 pub def linked_archives(root: str, targets: list[CInteropTarget]) -> Result[list[LinkedArchive], str]:
     """
     The static archives the host target declares, in link order, each identified by its
@@ -527,7 +539,7 @@ pub def linked_archives(root: str, targets: list[CInteropTarget]) -> Result[list
         if target.target != target_triple():
             continue
         for artifact in linked_artifacts(target):
-            path = Path(root).joinpath(artifact.path)
+            path = package_archive(root, artifact.path)?
             if not path.is_file():
                 return Err(f"static artifact `{artifact.name}`: `{artifact.path}` is not a file in {root}")
             raw = path.read_bytes().map_err((error) => f"cannot {error.message()}")?

@@ -251,6 +251,18 @@ pub struct UnitClove {
     pub cplusplus: bool,
     /// The compiler identity that built the archives; `host:` marks the non-portable local override.
     pub compiler: String,
+    /// The managed Clang selected for the archive's verified headers.
+    #[serde(default)]
+    pub clang: Option<PathBuf>,
+    /// The same SDK or sysroot the archive was built against.
+    #[serde(default)]
+    pub platform_root: Option<PathBuf>,
+    /// The content identity that binds the selected platform files to this unit.
+    #[serde(default)]
+    pub platform_identity: String,
+    /// The archive's target triple, which the binding's ABI must match.
+    #[serde(default)]
+    pub target: String,
     /// Every compiled configuration.
     pub configurations: Vec<UnitCloveConfiguration>,
 }

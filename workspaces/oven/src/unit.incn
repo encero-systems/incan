@@ -24,7 +24,8 @@ from compiler_rust_witnesses import RustWitnessValues
 from observation import SourceReading
 from preparation_evidence import PreparationEvidence
 from rust_activation import ActivationPurpose
-from toolchain import NativeCrate, Toolchain
+from toolchain import NativeCrate, Toolchain, c_toolchain_selection, load_toolchain
+from toolchain_types import CToolchainSelection
 from toolchain_access import ToolchainAccess
 from unadmitted_rust import UnadmittedRust
 from pub::incan_platform.trace import Operation
@@ -568,12 +569,18 @@ def project_cloves(
     the Clove's own `target`, so every unit that reaches one Clove shares its archives.
     """
     mut cloves: list[CloveUnit] = []
+    mut tools: Option[CToolchainSelection] = None
     for root in reachable_roots(own.root, active):
         if root not in projects:
             continue
         project = projects[root]
         if let Some(facet) = project.intent.c_facet:
-            cloves.append(clove_unit(project.intent.name, root, facet, profile, root, preparation)?)
+            if tools is None:
+                selected = match active.toolchain:
+                    Some(compiler) => compiler
+                    None => load_toolchain()?
+                tools = Some(c_toolchain_selection(selected)?)
+            cloves.append(clove_unit(project.intent.name, root, facet, profile, root, preparation, tools)?)
     return Ok(cloves)
 
 

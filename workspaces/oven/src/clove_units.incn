@@ -1,10 +1,8 @@
 """
 Clove units (RFC 159): one configuration of a local Loaf's C facet compiled into a deterministic static archive.
 
-Until the Incan toolchain names a managed C toolchain release, a Clove compiles only through RFC 159's explicit,
-non-portable local override, `INCAN_C_COMPILER=host`; the unit records that the host compiler built it and is not
-publishable. Each configuration is its own unit under the Clove's own `target/incan/cloves`, reused while its
-declared inputs and every file its last compile read are unchanged.
+The installed C toolchain builds Cloves by default. The explicit local override records a host compiler identity
+and produces an unpublishable archive. Each configuration has its own archive under the Clove's target directory.
 """
 
 from rust::std::env::consts import ARCH, OS
@@ -25,14 +23,18 @@ from c_facet import (
     source_kind,
 )
 from cfg_predicate import Selector, evaluate_cfg, parse_selector
+from managed_c_toolchain import managed_c_toolchain
+from lock_format import LockClove
 from c_interop import target_triple
-from files import json_text, read, write
+from files import json_text, read
+from clove_receipt import CLOVE_RECEIPT, CloveReceipt, read_receipt, write_receipt
 from observation import trace
+from pub::incan_platform.native_source_evidence import dependency_inputs
+from toolchain_types import CToolchainSelection
 from preparation_evidence import PreparationCause, PreparationEvidence, record_preparation_refusal
 
 pub const C_COMPILER_OVERRIDE: str = "INCAN_C_COMPILER"
 const CLOVE_DOMAIN: str = "incan.clove-unit/1"
-const STAMP: str = ".oven-clove-inputs"
 # The override of the request an engine serves, which is its caller's, never the engine's own environment.
 static REQUESTED: RequestedCompiler = RequestedCompiler()
 
@@ -61,8 +63,8 @@ def c_compiler_override() -> str:
     return get_or(str(C_COMPILER_OVERRIDE), "")
 
 
-pub model HostCompiler:
-    """The host C toolchain the explicit local override selects, and the identity a unit records for it."""
+model CloveCompiler:
+    """The tools and platform files a Clove can use for one compilation."""
 
     pub c: str
     pub cplusplus: str
@@ -71,6 +73,9 @@ pub model HostCompiler:
     # The target's platform files (the SDK the compiler is pointed at), which a compile may read.
     pub platform_roots: list[str] = []
     pub identity: str = ""
+    pub platform_identity: str = ""
+    pub platform_root: str = ""
+    pub managed: bool = false
 
 
 pub model CloveConfigurationUnit:
@@ -100,19 +105,31 @@ pub model CloveUnit:
     pub include: list[str]
     pub cplusplus: bool
     pub compiler: str
+    pub platform_identity: str = ""
+    pub clang: str = ""
+    pub platform_root: str = ""
+    pub target: str = ""
     pub configurations: list[CloveConfigurationUnit]
 
     pub def to_json(self) -> JsonValue:
         """The Clove as the unit description spells it."""
-        return JsonValue.object(
-            {"name": JsonValue.string(self.name), "root": JsonValue.string(self.root), "library": JsonValue.string(
-                self.library,
-            ), "public_headers": JsonValue.array([JsonValue.string(item) for item in self.public_headers]), "include": JsonValue.array(
-                [JsonValue.string(item) for item in self.include],
-            ), "cplusplus": JsonValue.bool(self.cplusplus), "compiler": JsonValue.string(self.compiler), "configurations": JsonValue.array(
-                [item.to_json() for item in self.configurations],
-            )},
-        )
+        mut fields = {
+            "name": JsonValue.string(self.name),
+            "root": JsonValue.string(self.root),
+            "library": JsonValue.string(self.library),
+            "public_headers": JsonValue.array([JsonValue.string(item) for item in self.public_headers]),
+            "include": JsonValue.array([JsonValue.string(item) for item in self.include]),
+            "cplusplus": JsonValue.bool(self.cplusplus),
+            "compiler": JsonValue.string(self.compiler),
+            "configurations": JsonValue.array([item.to_json() for item in self.configurations]),
+        }
+        if self.clang != "":
+            fields["clang"] = JsonValue.string(self.clang)
+            fields["platform_root"] = JsonValue.string(self.platform_root)
+            fields["platform_identity"] = JsonValue.string(self.platform_identity)
+            fields["target"] = JsonValue.string(self.target)
+        return JsonValue.object(fields)
+
 
 
 model PlannedSource:
@@ -136,10 +153,13 @@ def content_digest(path: Path) -> Result[str, str]:
     return Ok(hexlify(sha256.digest(raw)))
 
 
-def run(program: str, arguments: list[str], directory: str) -> Result[str, str]:
-    """Run a host tool with the caller's search path and report its stderr on failure."""
+def run(program: str, arguments: list[str], directory: str, managed: bool = false) -> Result[str, str]:
+    """Invoke an absolute managed tool with declared inputs, or use the caller's path for an explicit host override."""
     mut command = Command.new(program)
-    c_tool_search_path(command)
+    if managed:
+        command.env_clear()
+    else:
+        c_tool_search_path(command)
     command.current_dir(directory)
     for argument in arguments:
         command.arg(argument)
@@ -152,17 +172,32 @@ def run(program: str, arguments: list[str], directory: str) -> Result[str, str]:
             return Ok(RustString.from_utf8_lossy(output.stdout).into_owned().strip())
 
 
-pub def host_compiler(clove: str, preparation: Option[PreparationEvidence] = None) -> Result[HostCompiler, str]:
-    """The host compiler, only when the explicit local override selects it; otherwise the missing-release refusal."""
+def clove_compiler(
+    clove: str, preparation: Option[PreparationEvidence], installed: Option[CToolchainSelection],
+) -> Result[CloveCompiler, str]:
+    """Select the installed release or the explicit non-portable override for this request."""
     selected = c_compiler_override()
     if selected == "":
+        if let Some(selection) = installed:
+            if let Some(tools) = managed_c_toolchain(selection)?:
+                return Ok(CloveCompiler(
+                    c=tools.clang,
+                    cplusplus=tools.clang,
+                    archiver=tools.archiver,
+                    arguments=tools.arguments,
+                    platform_roots=tools.read_roots,
+                    identity=tools.identity,
+                    platform_identity=tools.platform_identity,
+                    platform_root=tools.platform_root,
+                    managed=true,
+                ))
         missing = f"Clove `{clove}`: no C toolchain release is installed with this Incan toolchain; "
         override = f"set {C_COMPILER_OVERRIDE}=host to compile it with the host compiler for local development "
         reason = missing + override + "(non-portable: such a unit is never publishable)"
         return Err(record_preparation_refusal(preparation, PreparationCause.CloveCompiler, reason))
     if selected != "host":
         return Err(f"{C_COMPILER_OVERRIDE}={selected}: the only local override is `host`")
-    mut compiler = HostCompiler(c="cc", cplusplus="c++", archiver="ar")
+    mut compiler = CloveCompiler(c="cc", cplusplus="c++", archiver="ar")
     if OS == "macos":
         compiler.c = run("xcrun", ["--find", "clang"], ".")?
         compiler.cplusplus = run("xcrun", ["--find", "clang++"], ".")?
@@ -182,9 +217,10 @@ pub def host_compiler(clove: str, preparation: Option[PreparationEvidence] = Non
 pub def clove_unit(
     name: str, root: str, facet: CFacet, profile: str, artifact_root: str,
     preparation: Option[PreparationEvidence] = None,
+    installed: Option[CToolchainSelection] = None,
 ) -> Result[CloveUnit, str]:
     """Compile or reuse every configuration of one Clove, each as its own unit."""
-    compiler = host_compiler(name, preparation)?
+    compiler = clove_compiler(name, preparation, installed)?
     mut configurations: list[CloveConfigurationUnit] = []
     mut cplusplus = false
     for configuration in configuration_names(facet):
@@ -199,6 +235,9 @@ pub def clove_unit(
             .joinpath(configuration)
             .joinpath(profile)
         configurations.append(configuration_unit(name, root, facet, resolved, planned, compiler, profile, directory)?)
+    clang = match compiler.managed:
+        true => compiler.c
+        false => ""
     return Ok(
         CloveUnit(
             name=name,
@@ -208,9 +247,35 @@ pub def clove_unit(
             include=[Path(root).joinpath(item).0 for item in facet.include],
             cplusplus=cplusplus,
             compiler=compiler.identity,
+            platform_identity=compiler.platform_identity,
+            clang=clang,
+            platform_root=compiler.platform_root,
+            target=target_triple(),
             configurations=configurations,
         ),
     )
+
+
+pub def clove_lock(
+    name: str, version: str, root: str, facet: CFacet, installed: CToolchainSelection,
+) -> Result[list[LockClove], str]:
+    """Resolve the same declared inputs the archive uses, without invoking a compile."""
+    compiler = clove_compiler(name, None, Some(installed))?
+    mut entries: list[LockClove] = []
+    for configuration in configuration_names(facet):
+        resolved = resolve_configuration(facet, configuration).map_err((error) => f"Clove `{name}`: {error}")?
+        planned = planned_sources(name, root, facet, resolved)?
+        inputs = declared_identity(name, root, facet, resolved, planned, compiler, "")?
+        entries.append(LockClove(
+            package=name,
+            version=version,
+            target=target_triple(),
+            configuration=configuration,
+            toolchain=compiler.identity,
+            platform_files=compiler.platform_identity,
+            inputs="sha256:" + inputs,
+        ))
+    return Ok(entries)
 
 
 def host_cfg() -> Tuple[list[str], Dict[str, list[str]]]:
@@ -307,11 +372,13 @@ def declared_identity(
     facet: CFacet,
     resolved: ResolvedConfiguration,
     planned: list[PlannedSource],
-    compiler: HostCompiler,
+    compiler: CloveCompiler,
     profile: str,
 ) -> Result[str, str]:
     """Everything a configuration's archive depends on that the manifest and the planned sources name."""
     mut inputs = [str(CLOVE_DOMAIN), name, facet.library, resolved.name, str(OS), str(ARCH), profile, compiler.identity]
+    if compiler.platform_identity != "":
+        inputs.extend(["platform-files", compiler.platform_identity])
     inputs.extend(["definitions"] + definition_texts(resolved.defines))
     inputs.extend(["include"] + facet.include)
     match facet.std:
@@ -328,21 +395,13 @@ def declared_identity(
     return fingerprint(inputs)
 
 
-def recorded_inputs_current(root: str, stamp: Path, identity: str) -> Result[bool, str]:
-    """Whether the last build's stamp names this identity and every file its compiles read is unchanged."""
-    if not stamp.is_file():
+def recorded_inputs_current(root: str, receipt: CloveReceipt, identity: str) -> Result[bool, str]:
+    """Whether the last archive's receipt names this configuration and its actual reads still match."""
+    if receipt.inputs != identity:
         return Ok(false)
-    lines = read(stamp)?.split("\n")
-    if len(lines) == 0 or lines[0] != identity:
-        return Ok(false)
-    for line in lines[1:]:
-        if line == "":
-            continue
-        fields = line.split("\t")
-        if len(fields) != 2:
-            return Ok(false)
-        path = Path(root).joinpath(fields[0])
-        if not path.is_file() or content_digest(path)? != fields[1]:
+    for name, digest in receipt.reads:
+        path = Path(root).joinpath(name)
+        if not path.is_file() or content_digest(path)? != digest:
             return Ok(false)
     return Ok(true)
 
@@ -353,39 +412,48 @@ def configuration_unit(
     facet: CFacet,
     resolved: ResolvedConfiguration,
     planned: list[PlannedSource],
-    compiler: HostCompiler,
+    compiler: CloveCompiler,
     profile: str,
     directory: Path,
 ) -> Result[CloveConfigurationUnit, str]:
-    """Reuse a configuration's archive while its inputs are unchanged; otherwise compile it again."""
+    """Reuse the verified archive receipt, or compile and publish an updated receipt."""
     identity = declared_identity(name, root, facet, resolved, planned, compiler, profile)?
     archive = directory.joinpath(f"lib{facet.library}.a")
-    stamp = directory.joinpath(str(STAMP))
+    stamp = directory.joinpath(CLOVE_RECEIPT)
     label = f"unit {name} clove {resolved.name}"
     mut reason = "no stored build"
     if archive.is_file() and stamp.is_file():
-        if recorded_inputs_current(root, stamp, identity)?:
-            trace(f"{label}: reused")
-            return Ok(configured(resolved, archive)?)
+        local = read_receipt(stamp)?
+        if recorded_inputs_current(root, local, identity)?:
+            actual = "sha256:" + content_digest(archive)?
+            if actual == local.archive:
+                trace(f"{label}: reused")
+                return Ok(configured(archive, local))
         reason = "inputs changed"
     read_files = compiled_archive(name, root, facet, resolved, planned, compiler, profile, directory, archive)?
-    mut lines = [identity]
-    for path in read_files:
-        lines.append(f"{path}\t{content_digest(Path(root).joinpath(path))?}")
-    write(stamp, "\n".join(lines) + "\n")?
+    receipt = CloveReceipt(
+        archive="sha256:" + content_digest(archive)?,
+        configuration=resolved.name,
+        definitions=definition_texts(resolved.defines),
+        inputs=identity,
+        platform_files=compiler.platform_identity,
+        profile=profile,
+        reads=[(name, content_digest(Path(root).joinpath(name))?) for name in read_files],
+        target=target_triple(),
+        toolchain=compiler.identity,
+    )
+    write_receipt(stamp, receipt)?
     trace(f"{label}: compiled ({reason})")
-    return Ok(configured(resolved, archive)?)
+    return Ok(configured(archive, receipt))
 
 
-def configured(resolved: ResolvedConfiguration, archive: Path) -> Result[CloveConfigurationUnit, str]:
-    """The description of a compiled configuration, identified by its archive bytes."""
-    return Ok(
-        CloveConfigurationUnit(
-            name=resolved.name,
-            definitions=definition_texts(resolved.defines),
-            archive=archive.0,
-            identity="sha256:" + content_digest(archive)?,
-        ),
+def configured(archive: Path, receipt: CloveReceipt) -> CloveConfigurationUnit:
+    """The archive path and recorded facts this configuration contributes to its consumer."""
+    return CloveConfigurationUnit(
+        name=receipt.configuration,
+        definitions=receipt.definitions,
+        archive=archive.0,
+        identity=receipt.archive,
     )
 
 
@@ -402,7 +470,7 @@ def compiled_archive(
     facet: CFacet,
     resolved: ResolvedConfiguration,
     planned: list[PlannedSource],
-    compiler: HostCompiler,
+    compiler: CloveCompiler,
     profile: str,
     directory: Path,
     archive: Path,
@@ -425,7 +493,10 @@ def compiled_archive(
         stem = str(10000 + index)[1:] + "-" + Path(source.path).name().replace(".", "_")
         object = objects_directory.joinpath(f"{stem}.o")
         depends = objects_directory.joinpath(f"{stem}.d")
-        mut arguments = compiler.arguments + ["-c", source.path, "-o", object.0, "-MMD", "-MF", depends.0]
+        dependency_mode = match compiler.managed:
+            true => "-MD"
+            false => "-MMD"
+        mut arguments = compiler.arguments + ["-c", source.path, "-o", object.0, dependency_mode, "-MF", depends.0]
         arguments = arguments + [optimization(profile), f"-ffile-prefix-map={canonical_root}=.", "-fno-ident"]
         if source.kind == CSourceKind.C:
             match facet.std:
@@ -438,10 +509,13 @@ def compiled_archive(
         mut program = compiler.c.clone()
         if source.kind == CSourceKind.CPlusPlus:
             program = compiler.cplusplus
-        run(program, arguments, root).map_err((error) => f"Clove `{name}` configuration `{resolved.name}`: {error}")?
+            if compiler.managed:
+                arguments = ["--driver-mode=g++"] + arguments
+        run(program, arguments, root, compiler.managed).map_err((error) => f"Clove `{name}` configuration `{resolved.name}`: {error}")?
         # 2. Every file the compile read must be inside the Loaf or the target's platform files; system headers are
         # not listed by `-MMD`, and the compiler identity already covers the platform files.
-        for path in depended(read(depends)?):
+        dependencies, _ = dependency_inputs(read(depends)?)?
+        for path in dependencies:
             located = Path(root).joinpath(path)
             resolved_path = located.resolve().map_err((error) => f"{located.0}: {error.message()}")?.0
             if within_any(resolved_path, compiler.platform_roots):
@@ -457,23 +531,13 @@ def compiled_archive(
     # 3. Fixed member order, names, owners, modes and timestamps make identical inputs give identical bytes.
     if archive.is_file():
         archive.unlink().map_err((error) => f"{archive.0}: {error.message()}")?
-    if OS == "macos":
+    if compiler.managed and target_triple().endswith("-apple-darwin"):
+        run(compiler.archiver, ["--format=darwin", "rcsD", archive.0] + objects, root, true)?
+    elif not compiler.managed and OS == "macos":
         run(compiler.archiver, ["-static", "-D", "-no_warning_for_no_symbols", "-o", archive.0] + objects, root)?
     else:
-        run(compiler.archiver, ["rcsD", archive.0] + objects, root)?
+        run(compiler.archiver, ["rcsD", archive.0] + objects, root, compiler.managed)?
     return Ok(sorted(read_files))
-
-
-def depended(text: str) -> list[str]:
-    """The prerequisites of a make-style dependency file, without its target."""
-    parts = text.replace("\\\n", " ").replace("\n", " ").replace("\t", " ").split(": ")
-    if len(parts) < 2:
-        return []
-    mut paths: list[str] = []
-    for token in ": ".join(parts[1:]).split(" "):
-        if token != "" and token != "\\":
-            paths.append(token)
-    return paths
 
 
 def within_any(path: str, roots: list[str]) -> bool:

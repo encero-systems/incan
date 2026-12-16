@@ -150,13 +150,41 @@ binding Shim:
         native = "shim_scale"
 ```
 
-Build with the host compiler:
+Build with the installed managed C toolchain.
 
 ```sh
-INCAN_C_COMPILER=host incan run src/main.incn
+incan run src/main.incn
 ```
 
-The build compiles the C into `libshim.a` and links it; an unchanged library is reused. A path dependency that carries a `[c]` table is linked the same way, by its own Loaf name. `INCAN_C_COMPILER=host` is a local development override: the archive depends on the host compiler and is never published. No C toolchain release is installed with the Incan toolchain yet, so the override is currently the only way to compile a Clove.
+The build compiles the C into `libshim.a` and links it; an unchanged library is reused. A path dependency that carries a `[c]` table is linked the same way, by its own Loaf name. `INCAN_C_COMPILER=host` is a local development override: the archive depends on the host compiler and is never published.
+
+## Move a static archive from Incan 0.5
+
+Move the package's C declarations from `[oven.interop]` in `incan.toml` to `[interop.c]` in `loaf.toml`. A target keeps its triple and its `headers`, `artifacts` and `bindings`. Change the table prefixes from `oven.interop.targets` to `interop.c.targets`.
+
+```toml
+[interop.c]
+schema = 1
+
+[[interop.c.targets]]
+target = "aarch64-apple-darwin"
+headers = ["include/bridge.h"]
+
+[[interop.c.targets.artifacts]]
+name = "bridge"
+kind = "static"
+path = "vendor/libbridge.a"
+origin = { source = "https://example.org/bridge", revision = "v1.2.3", license = "MIT" }
+
+[[interop.c.targets.bindings]]
+module = ["main"]
+name = "Bridge"
+artifacts = ["bridge"]
+```
+
+Set `module` and `name` to the binding's source module and declaration name. Keep the header and archive under the package root. If the archive needs another static artifact, declare it in the same target and list its name in `dependencies`. Run `oven lock` to record the archive digest, then run `incan build src/main.incn --locked` to build against that archive.
+
+If the old package compiled its own shim, declare the shim under `[c]` as shown above and link it with `c.loaf_library`.
 
 ## Diagnose a refusal
 

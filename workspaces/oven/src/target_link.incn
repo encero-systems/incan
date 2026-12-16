@@ -11,10 +11,11 @@ libraries and Loaf units still compile.
 from std.fs import Path
 from std.json import JsonValue
 from files import read_json
-from home_paths import toolchain_directory
+from home_paths import release_directory, toolchain_directory
 from toolchain_types import NativeCrate
+from toolchain import load_toolchain_at
 from unit_publication import import_payload
-from target_selection import build_host, cross_target, toolchain_host
+from target_selection import build_host, cross_target, selected_target, toolchain_host
 
 
 pub model TargetPlatform:
@@ -27,29 +28,26 @@ pub model TargetPlatform:
 
 
 pub def target_platform() -> Result[Option[TargetPlatform], str]:
-    """The platform files the selected target's support component names; none for a host build or a bare component."""
-    target = cross_target()
-    if target == "":
+    """Resolve the selected Linux target's platform files from its installed manifest."""
+    target = selected_target()
+    if not target.endswith("-unknown-linux-gnu"):
         return Ok(None)
     directory = toolchain_directory()?
-    document = read_json(directory.joinpath("toolchain.json"))?
-    match document.get("platform_files"):
-        None => return Ok(None)
-        Some(value) =>
-            sysroot = located(directory, required_text(value, "sysroot", target)?)
-            if not sysroot.is_dir():
-                return Err(f"the platform files of {target} are missing from its target support: {sysroot.0}")
-            mut linker = ""
-            if let Some(compiler) = document.get("c_compiler"):
-                text = compiler.expect_str().map_err((error) => f"{target} c_compiler: {error.message()}")?
-                linker = located(directory, text).0
-            return Ok(Some(TargetPlatform(
-                sysroot=sysroot, identity=required_text(value, "identity", target)?, linker=linker,
-            )))
+    selected = load_toolchain_at(directory)?
+    if selected.c_toolchain.sysroot == "":
+        return Ok(None)
+    mut linker = selected.c_compiler.clone()
+    if cross_target() != "":
+        host = load_toolchain_at(release_directory()?)?
+        if host.c_toolchain.release != "":
+            linker = host.c_compiler
+    return Ok(Some(TargetPlatform(
+        sysroot=Path(selected.c_toolchain.sysroot), identity=selected.c_toolchain.platform_files, linker=linker,
+    )))
 
 
 pub def platform_identity() -> Result[str, str]:
-    """The identity of the selected target's platform files, which every final link for it binds; empty for the host."""
+    """The identity of the selected target's platform files, which every final link for it binds."""
     match target_platform()?:
         None => return Ok("")
         Some(platform) => return Ok(platform.identity)
@@ -71,16 +69,19 @@ pub def cross_link() -> Result[Option[CrossLink], str]:
     2. The target's support component must name its sysroot and the managed Clang that links for it here.
     3. That Clang drives the link with its own `ld.lld`; both executables are part of the link's identity.
     """
-    target = cross_target()
-    if target == "":
-        return Ok(None)
+    target = selected_target()
     # 1. Licensed platform files are used where they are licensed and never distributed.
     if not target.endswith("-unknown-linux-gnu"):
+        if cross_target() == "":
+            return Ok(None)
         return Err(refused_link(target, "the SDK and runtime libraries of that platform, which are licensed per host"))
-    # 2. The sysroot and the linker are part of the target's support, never discovered on the host.
+    # 2. A legacy host installation has no platform component. Cross links must always carry one.
     platform = match target_platform()?:
         Some(selected) => selected
-        None => return Err(refused_link(target, f"the {target} sysroot, which its target support does not name"))
+        None =>
+            if cross_target() == "":
+                return Ok(None)
+            return Err(refused_link(target, f"the {target} sysroot, which its target support does not name"))
     if platform.linker == "" or not Path(platform.linker).is_file():
         return Err(refused_link(target, "the managed Clang for this host, which its target support does not hold"))
     # 3. Clang finds the `ld.lld` installed beside it.
@@ -105,13 +106,6 @@ pub def located(directory: Path, text: str) -> Path:
     if text.startswith("/"):
         return Path(text)
     return directory.joinpath(text)
-
-
-def required_text(value: JsonValue, field: str, target: str) -> Result[str, str]:
-    """One required text field of the target's `platform_files`."""
-    return value.require(field).and_then((found) => found.expect_str()).map_err(
-        (error) => f"{target} platform_files.{field}: {error.message()}",
-    )
 
 
 def refused_link(target: str, needs: str) -> str:

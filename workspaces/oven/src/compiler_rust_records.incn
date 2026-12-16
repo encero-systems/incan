@@ -28,6 +28,7 @@ from rust_macro_files import macro_receipt_name
 from rust_macro_inputs import MacroArtifacts, additional_metadata_reads, declared_macro_inputs, macro_artifacts
 from rust_target import decoded
 from target_selection import build_host, cross_target
+from pub::internal_models.unit_document import unit_schema
 from unit import GRAPH_RUST_RECORDS, SEED_GRAPH_RUST_RECORDS, SEED_RUST_WITNESSES, STANDALONE_SCRIPT, UnitDescription
 from unit_compiler_reads import unit_compiler_reads
 from unit_sources import SourceGraph
@@ -45,14 +46,15 @@ pub def supports_rust_records(toolchain: Borrowed[Toolchain]) -> bool:
     """Whether the driver can bind a selected binary extraction to its own activation."""
     schema = toolchain.unit_descriptor_schema
     return (
-        schema == GRAPH_RUST_RECORDS or schema == SEED_RUST_WITNESSES
+        supports_rust_witnesses(toolchain) or schema == SEED_RUST_WITNESSES
         or schema == SEED_GRAPH_RUST_RECORDS or schema == STANDALONE_SCRIPT
     )
 
 
 pub def supports_rust_witnesses(toolchain: Borrowed[Toolchain]) -> bool:
     """Whether the checker supplies exact demand and the extractor can validate previous reads."""
-    return toolchain.unit_descriptor_schema == GRAPH_RUST_RECORDS
+    schema = toolchain.unit_descriptor_schema
+    return schema == GRAPH_RUST_RECORDS or (schema != "" and schema == unit_schema())
 
 
 model SelectedRustRecords:

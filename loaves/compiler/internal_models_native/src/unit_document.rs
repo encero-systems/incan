@@ -231,6 +231,17 @@ const UNIT_CLOVE_FIELDS: &[UnitField] = &[
     f("name", b"f00005", "text", "string", false, "required"),
     f("public_headers", b"f00006", "text", "list<string>", true, "required"),
     f("root", b"f00007", "text", "string", false, "required"),
+    f("clang", b"f00008", "text", "option<string>", false, "omitted"),
+    f("platform_root", b"f00009", "text", "option<string>", false, "omitted"),
+    f(
+        "platform_identity",
+        b"f00010",
+        "text",
+        "option<string>",
+        false,
+        "omitted",
+    ),
+    f("target", b"f00011", "text", "option<string>", false, "omitted"),
 ];
 
 /// The `clove_configuration` record's fields in selector order.
@@ -554,20 +565,20 @@ pub fn decode_unit_document(encoded: &[u8]) -> Result<JsonValue, String> {
     Ok(json_value(read_object("unit_descriptor", &stored)?))
 }
 
-/// The unit schema this crate writes and reads, named by its newest field. A toolchain manifest names the schema its
-/// compiler reads this way, and Oven writes typed descriptions only for a compiler that names its own.
+/// The unit schema this crate writes and reads, named by the path to its newest field. A toolchain manifest names the
+/// schema its compiler reads this way, and Oven writes typed descriptions only for a compiler that names its own.
 pub fn unit_schema() -> String {
-    UNIT_DESCRIPTOR_FIELDS
+    UNIT_CLOVE_FIELDS
         .last()
-        .map_or_else(String::new, |field| field.name.to_owned())
+        .map_or_else(String::new, |field| format!("cloves.{}", field.name))
 }
 
-/// Every field of this unit schema in selector order. Fields are only ever appended, so the newest field of each
-/// earlier schema is one of them, and a name that is none of them belongs to a later schema.
+/// Recognized schema names, with the current schema last. Earlier names identify fields appended to the root record.
 pub fn unit_schema_fields() -> Vec<String> {
     UNIT_DESCRIPTOR_FIELDS
         .iter()
         .map(|field| field.name.to_owned())
+        .chain(std::iter::once(unit_schema()))
         .collect()
 }
 

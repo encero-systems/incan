@@ -122,9 +122,16 @@ pub def test_installation_page_refuses_unbound_driver_capabilities() -> Result[N
     good: Document = Document(path=driver, stamp=observation, value=driver_capability(digest, DRIVER_CAPABILITY_SCHEMA))
     mut initial: Installation = driver_capability_page(driver, digest, observation, [good], FIXTURE_REGISTRY)
     initial.toolchain.editor_document = true
+    initial.toolchain.c_toolchain.release = "sha256:" + fingerprint_page(b"clang release")
+    initial.toolchain.c_toolchain.platform_files = "sha256:" + fingerprint_page(b"platform files")
+    initial.toolchain.c_toolchain.sysroot = "/installed/c/sysroot"
     baseline = encode_installation(initial)?
     confirmed = decode_page_at(wire, baseline)?
     assert encode_installation(confirmed)? == baseline
+    pin = confirmed.toolchain.select().c_toolchain
+    assert pin.release == initial.toolchain.c_toolchain.release
+    assert pin.platform_files == initial.toolchain.c_toolchain.platform_files
+    assert pin.sysroot == "/installed/c/sysroot"
     assert confirmed.toolchain.select().editor_document
     assert confirmed.toolchain.select().supports_plan_module_selection_digest
     assert not confirmed.toolchain.select().supports_provider_body_count

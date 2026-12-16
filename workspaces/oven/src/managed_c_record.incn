@@ -1,0 +1,42 @@
+"""Typed C toolchain authority embedded in the installation page."""
+
+from std.io import _BytesIO
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::incan_platform.error_text import io_result
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
+from page_codec import Reader, put_number
+from toolchain_types import CToolchainPin
+
+const ROW: bytes = b"clang_\x00"
+
+
+def description() -> Description:
+    """The exact C distribution and platform files the admitted installation authorizes."""
+    return model_description(ROW, "incan.installation.c-toolchain/1", [
+        ModelField(identity=b"platfm", name="platform_identity", storage="string"),
+        ModelField(identity=b"releas", name="release_identity", storage="string"),
+        ModelField(identity=b"sysroo", name="sysroot", storage="string"),
+    ])
+
+
+pub def read_c_toolchain(mut reader: Reader) -> Result[CToolchainPin, str]:
+    """Recover the C release and platform authority without rereading the mutable manifest."""
+    content = reader.binary()?
+    fields = decode_graph_row(content, ROW, description(), 3)?
+    return Ok(CToolchainPin(
+        platform_files=text(fields[0].value)?, release=text(fields[1].value)?, sysroot=text(fields[2].value)?,
+    ))
+
+
+pub def write_c_toolchain(buffer: _BytesIO, selected: CToolchainPin) -> Result[None, str]:
+    """Write the independently identified authority fields as one length-delimited Crumb record."""
+    content = encode_graph_row(ROW, description(), [
+        required_value(b"platfm", Value.Text(selected.platform_files)),
+        required_value(b"releas", Value.Text(selected.release)),
+        required_value(b"sysroo", Value.Text(selected.sysroot)),
+    ])?
+    put_number(buffer, len(content))?
+    io_result(buffer.write_bytes(content))?
+    return Ok(None)

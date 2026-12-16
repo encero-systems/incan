@@ -10,6 +10,9 @@ from c_facet import CCompile, CConfiguration, CFacet
 from c_interop import CArtifactKind, CInteropArtifact, CInteropTarget, LinkedArchive, target_triple, linked_archives
 from clove_units import CloveConfigurationUnit, CloveUnit, clove_unit, entry_applies
 from files import read, write
+from clove_receipt import CLOVE_RECEIPT, read_receipt
+from closure_fixture import installed_oven
+from lock_format import published_lock, read_lock
 from scratch import scratch_directory
 from trace_adapter import finish as finish_trace
 from unit import UnitDescription
@@ -168,3 +171,125 @@ def edit_one_configuration(root: str) -> Result[None, str]:
 def occurrences(text: str, needle: str) -> int:
     """How often one exact trace fragment occurs."""
     return len(text.split(needle)) - 1
+
+const TEST_BINDING: str = """
+from std.interop import c
+
+binding Probe:
+    header = "include/probe.h"
+    link = c.loaf_library("probe")
+
+    symbol answer() -> c.i32:
+        native = "clove_answer"
+
+def answer() -> i32:
+    unsafe:
+        return Probe.answer()
+
+def main() -> None:
+    println(answer())
+"""
+
+
+def managed_fixture(root: Path, header: str = "int clove_answer(void);\n") -> Result[None, str]:
+    """A Clove with one source and an Incan binding that calls its public symbol."""
+    for directory in ["src", "include", "csrc"]:
+        io_result(root.joinpath(directory).mkdir(true, true))?
+    write(root.joinpath("src/main.incn"), TEST_BINDING)?
+    write(root.joinpath("include/probe.h"), header)?
+    write(root.joinpath("csrc/probe.c"), """#include "probe.h"
+int clove_answer(void) { return 42; }
+""")?
+    return write(root.joinpath("loaf.toml"), """[project]
+name = "probe"
+version = "1.0.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[c]
+library = "probe"
+public-headers = ["include/probe.h"]
+include = ["include"]
+
+[[c.compile]]
+sources = ["csrc/probe.c"]
+""")
+
+
+def invoke_clove(root: Path, arguments: list[str], host: bool = false, clang: str = "") -> Result[str, str]:
+    """Ask the installed Oven to execute a normal project command with the selected environment."""
+    oven = installed_oven()?
+    mut command = Command.new(oven.0)
+    command.current_dir(root.0).env_remove("INCAN_C_COMPILER").env_remove("INCAN_C_ABI_CLANG")
+    if host:
+        command.env("INCAN_C_COMPILER", "host")
+    if clang != "":
+        command.env("INCAN_C_ABI_CLANG", clang)
+    for argument in arguments:
+        command.arg(argument)
+    output = command.output().map_err((error) => str(error))?
+    if not output.status.success():
+        return Err(RustString.from_utf8_lossy(output.stderr).into_owned())
+    return Ok(RustString.from_utf8_lossy(output.stdout).into_owned().strip())
+
+
+pub def test_clove_builds_with_managed_clang() -> Result[None, str]:
+    """The normal entry point uses the installed managed compiler and records its publishable identity."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    managed_fixture(root)?
+    assert invoke_clove(root, ["run", "src/main.incn"])? == "42"
+    receipt = read_receipt(root.joinpath("target/incan/cloves/probe/default/debug").joinpath(CLOVE_RECEIPT))?
+    assert receipt.toolchain.startswith("sha256:")
+    assert receipt.platform_files.startswith("sha256:")
+    assert receipt.archive.startswith("sha256:")
+    assert "include/probe.h" in [name for name, _ in receipt.reads]
+    return Ok(None)
+
+
+pub def test_clove_host_override_stays_unpublishable() -> Result[None, str]:
+    """The explicit local compiler still works, and its lock cannot produce a published closure."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    managed_fixture(root)?
+    assert invoke_clove(root, ["run", "src/main.incn"], host=true)? == "42"
+    _ = invoke_clove(root, ["lock"], host=true)?
+    lock = read_lock(root.joinpath("oven.lock"))?
+    assert lock.cloves[0].toolchain.startswith("host:")
+    match published_lock(lock, "probe", "1.0.0"):
+        Ok(_) => return Err("published lock accepted a host-compiler Clove")
+        Err(reason) => assert "cannot be published" in reason
+    return Ok(None)
+
+
+pub def test_clove_lock_records_toolchain_and_platform_files() -> Result[None, str]:
+    """The locked C identity and platform files match the successful archive receipt."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    managed_fixture(root)?
+    _ = invoke_clove(root, ["lock"])?
+    first = read_lock(root.joinpath("oven.lock"))?
+    assert len(first.cloves) == 1
+    assert invoke_clove(root, ["run", "src/main.incn", "--locked"])? == "42"
+    receipt = read_receipt(root.joinpath("target/incan/cloves/probe/default/debug").joinpath(CLOVE_RECEIPT))?
+    assert first.cloves[0].toolchain == receipt.toolchain
+    assert first.cloves[0].platform_files == receipt.platform_files
+    write(root.joinpath("include/probe.h"), "/* changed header */\nint clove_answer(void);\n")?
+    match invoke_clove(root, ["run", "src/main.incn", "--locked"]):
+        Ok(_) => return Err("locked Clove accepted a changed public header")
+        Err(reason) => assert "a Clove's configuration, inputs, C toolchain or platform files" in reason
+    return Ok(None)
+
+
+pub def test_c_binding_headers_use_managed_toolchain() -> Result[None, str]:
+    """The Clove binding verifies with its archive's Clang and ignores an unrelated process verifier."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    managed_fixture(root, """#if __clang_major__ != 22
+#error The archive and its binding require LLVM 22
+#endif
+int clove_answer(void);
+""")?
+    assert invoke_clove(root, ["run", "src/main.incn"], clang="/missing/other-clang")? == "42"
+    return Ok(None)
