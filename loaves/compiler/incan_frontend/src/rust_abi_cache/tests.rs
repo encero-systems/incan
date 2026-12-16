@@ -449,6 +449,18 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
         1,
     );
     assert_eq!(native.iter().filter(|row| row.family.as_str() == "alias").count(), 2);
+    let spelling = native
+        .iter()
+        .find(|row| row.name.starts_with("demo::shared_implementation#spelling-2:"))
+        .ok_or("missing versioned implementation spelling")?;
+    let key = LibraryDeclarationKey {
+        kind: LibraryDeclarationKind::Alias,
+        identity: spelling.name.clone(),
+    };
+    let spelling = internal_models_native::library_declaration_rows::decode_library_declaration(&key, &spelling.value)?;
+    let changes = internal_models_native::library_trait_implementation::decode_spellings(&spelling.signature)?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].1, "std::os::fd::AsFd");
     let revision = loaf
         .rust_abi
         .as_ref()
