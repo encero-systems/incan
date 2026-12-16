@@ -4,14 +4,35 @@ interrupted writer) never leaves a half-written file at the destination.
 """
 
 from rust::std::fs import rename
+from rust::std::io import ErrorKind
 from rust::std::process import id
 from std.fs import Path
+from std.tempfile import TemporaryDirectory
 
 
 pub def place(staged: Path, path: Path) -> Result[None, str]:
-    """Move a complete file onto `path` in one step; both must be on the same filesystem."""
-    rename(staged.0, path.0).map_err((error) => str(error))?
-    return Ok(None)
+    """Atomically publish a complete file or directory, copying once into sibling staging across volumes."""
+    match rename(staged.0, path.0):
+        Ok(_) => return Ok(None)
+        Err(error) =>
+            if error.kind() != ErrorKind.CrossesDevices:
+                return Err(f"cannot publish {staged.0} at {path.0}: {error}")
+    return place_across_volumes(staged, path).map_err(
+        (error) => f"cannot publish {staged.0} at {path.0}: {error}",
+    )
+
+
+def place_across_volumes(source: Path, target: Path) -> Result[None, str]:
+    """Keep the original complete object until a sibling copy has reached the destination name."""
+    scratch = TemporaryDirectory.try_new_with(".oven-publish-", "", Some(target.parent())).map_err(
+        (error) => error.message(),
+    )?
+    staged = scratch.path().joinpath(target.name())
+    _ = source.copy(staged, follow_symlinks=false, preserve_metadata=true).map_err((error) => error.message())?
+    rename(staged.0, target.0).map_err((error) => str(error))?
+    if source.is_dir() and not source.is_symlink():
+        return source.remove_tree().map_err((error) => error.message())
+    return source.unlink().map_err((error) => error.message())
 
 
 pub def publish(path: Path, text: str) -> Result[None, str]:

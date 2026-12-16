@@ -535,16 +535,30 @@ impl PrivateOutput {
         }
     }
 
-    /// Move the executable to the requested output, copying it across volumes. When the development link has stored
-    /// every unit object by its content, the objects are removed: each is a hard link to a work product the
-    /// incremental session keeps, which the next build's codegen would otherwise write over in place.
+    /// Atomically publish the executable, staging a copy beside the output when the incremental session is on another
+    /// volume. When the development link has stored every unit object by its content, the objects are removed: each
+    /// is a hard link to a work product the incremental session keeps, which the next build's codegen would
+    /// otherwise write over in place.
     fn publish(&self, output: &Path, objects_stored: bool) -> Result<(), DriverError> {
-        let failed =
-            |error: std::io::Error| DriverError::Invocation(format!("cannot publish private native output: {error}"));
+        let failed = |error: std::io::Error| {
+            DriverError::Invocation(format!(
+                "cannot publish private native output {} at {}: {error}",
+                self.path.display(),
+                output.display()
+            ))
+        };
         match std::fs::rename(&self.path, output) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-                std::fs::copy(&self.path, output).map_err(failed)?;
+                let parent = output.parent().ok_or_else(|| {
+                    failed(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "output has no directory",
+                    ))
+                })?;
+                let staged = tempfile::NamedTempFile::new_in(parent).map_err(failed)?;
+                std::fs::copy(&self.path, staged.path()).map_err(failed)?;
+                staged.persist(output).map_err(|error| failed(error.error))?;
                 std::fs::remove_file(&self.path).map_err(failed)?;
             }
             Err(error) => return Err(failed(error)),
