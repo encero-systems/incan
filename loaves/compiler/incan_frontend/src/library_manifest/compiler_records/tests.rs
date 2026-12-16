@@ -384,6 +384,127 @@ fn check_shared_archive_schema() -> Result<(), Box<dyn std::error::Error>> {
     );
     assert!(error.to_string().contains(&hex::encode(schema)));
     check_shared_surface_archive_schema()?;
+    check_shared_implementation_signatures()?;
+    Ok(())
+}
+
+/// Byte-equal Rust templates keep independently addressable rows and one typed signature in the archive.
+fn check_shared_implementation_signatures() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_lang::interop::metadata::{
+        RustAssociatedTypeBinding, RustImplPredicateEvidence, RustImplTemplate, RustNativePredicate,
+        RustNativePredicateRequirement, RustTraitBound,
+    };
+    use internal_models_native::library_declaration_rows::{
+        LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, encode_library_declaration,
+        library_declaration_hash,
+    };
+    use internal_models_native::library_fact_values::{encode_embedded, project};
+    use internal_models_native::library_trait_implementation;
+
+    let template = RustImplTemplate {
+        definition: None,
+        path: "core::iter::Iterator".into(),
+        mutable_reference: false,
+        self_type: "prices::Drain<'a>".into(),
+        type_params: vec!["T".into()],
+        const_params: vec!["LENGTH".into()],
+        type_arguments: Vec::new(),
+        bounds: vec![RustTraitBound {
+            self_type: "T".into(),
+            path: "core::marker::Copy".into(),
+            type_arguments: Vec::new(),
+            associated_type_bindings: Vec::new(),
+        }],
+        predicate_evidence: Some(RustImplPredicateEvidence {
+            static_types: vec!["T".into()],
+            native_predicates: vec![RustNativePredicate {
+                clause: "'a: 'b".into(),
+                satisfied: None,
+                requirement: Some(RustNativePredicateRequirement::RegionOutlives {
+                    longer: "'a".into(),
+                    shorter: "'b".into(),
+                }),
+            }],
+            native_reference: Some("prices::Drain<'a>".into()),
+            self_regions: Some(vec!["'a".into()]),
+            complete: true,
+        }),
+        associated_type_bindings: vec![RustAssociatedTypeBinding {
+            name: "Item".into(),
+            value_path: "T".into(),
+        }],
+    };
+    let prior = encode_embedded(&project(&template)?)?;
+    let typed = library_trait_implementation::encode(&template)?;
+    assert_eq!(
+        encode_embedded(&library_trait_implementation::read_metadata(typed.clone())?)?,
+        prior,
+    );
+    let row = |index, signature| {
+        let key = LibraryDeclarationKey {
+            kind: LibraryDeclarationKind::TraitImplementation,
+            identity: format!("prices::implementation_{index}"),
+        };
+        let value = encode_library_declaration(
+            &key,
+            LibraryDeclarationRow {
+                language: "rust".into(),
+                library: "prices".into(),
+                exported: false,
+                signature,
+                signature_positions: None,
+                references: Vec::new(),
+                storage: None,
+                body_digest: None,
+            },
+        )?;
+        Ok::<_, String>(super::CompilerRecord {
+            family: RecordFamily::TraitImplementation,
+            index,
+            name: key.identity,
+            value,
+        })
+    };
+    let predecessors = (0..5)
+        .map(|index| row(index, prior.clone()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let current = (0..5)
+        .map(|index| row(index, typed.clone()))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (old, new) in predecessors.iter().zip(&current) {
+        let kind = LibraryDeclarationKind::TraitImplementation;
+        assert_eq!(
+            library_declaration_hash(kind, &old.name, &old.value, true)?,
+            library_declaration_hash(kind, &new.name, &new.value, true)?,
+        );
+    }
+    let (old_archive, _) = crate::library_manifest::fact_set::encode(predecessors)?;
+    let (new_archive, _) = crate::library_manifest::fact_set::encode(current.clone())?;
+    assert_eq!(
+        new_archive
+            .windows(typed.len())
+            .filter(|window| *window == typed)
+            .count(),
+        1
+    );
+    assert!(new_archive.len() < old_archive.len());
+    let temp = tempfile::tempdir()?;
+    let marker = temp.path().join("prices.incnlib");
+    fs::write(marker.with_extension(FACT_SET_EXTENSION), &new_archive)?;
+    let mut published = PublishedFactSet::open(&marker)?;
+    for record in current {
+        assert_eq!(published.read(&record.key())?, Some(record.value));
+    }
+    println!(
+        "Rust implementation signature logical bytes {} -> {}",
+        prior.len(),
+        typed.len()
+    );
+    println!(
+        "five-row implementation archive bytes {} -> {}",
+        old_archive.len(),
+        new_archive.len()
+    );
     Ok(())
 }
 

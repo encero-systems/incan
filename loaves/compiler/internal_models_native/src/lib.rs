@@ -38,6 +38,7 @@ pub mod library_fact_families;
 pub mod library_fact_values;
 pub mod library_metadata;
 pub mod library_name_facts;
+pub mod library_trait_implementation;
 pub use internal_models_bindings::render_compiler_facts;
 pub mod manifest_cache;
 pub mod namespace_headers;
