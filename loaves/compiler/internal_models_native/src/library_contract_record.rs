@@ -11,21 +11,44 @@ use crate::plan_wire_rows::{enum_schema, variant_schema};
 
 static ARCHIVE: LazyLock<Result<TypedArchiveRow, String>> =
     LazyLock::new(|| TypedArchiveRow::prepare(b"libcon\0", b"contra", "compiler.library.contract/1", "contract"));
-static PROJECTION: LazyLock<Result<TypedLibraryProjection, String>> = LazyLock::new(|| {
+static PROJECTED_MODULES: LazyLock<Result<TypedLibraryProjection, String>> =
+    LazyLock::new(|| contract_projection(true));
+static WHOLE_API: LazyLock<Result<TypedLibraryProjection, String>> = LazyLock::new(|| contract_projection(false));
+static API_MODULE: LazyLock<Result<TypedLibraryProjection, String>> = LazyLock::new(|| {
+    let schemas = crate::namespace_schema::namespace_descriptions();
+    TypedLibraryProjection::prepare(API_MODULE_ROOT, &schemas, "Loaf contract API module")
+});
+
+/// Prepare the exact package dictionary for its selected checked-API representation.
+fn contract_projection(projected_modules: bool) -> Result<TypedLibraryProjection, String> {
     let mut schemas = crate::namespace_schema::namespace_descriptions();
     schemas.extend(crate::library_install_record::identity_graph_descriptions());
-    schemas.extend(descriptions());
+    schemas.extend(descriptions(projected_modules));
     TypedLibraryProjection::prepare(ROOT, &schemas, "Loaf contract metadata")
-});
+}
 
 /// The one authored contract model selected by the library directory.
 pub fn schema() -> Result<(&'static [u8], &'static [u8]), String> {
     Ok(ARCHIVE.as_ref().map_err(Clone::clone)?.schema())
 }
 
-/// Write the published contract and package-owned additions as typed fields.
-pub fn encode(value: &NamespaceAtom) -> Result<Vec<u8>, String> {
-    let body = PROJECTION.as_ref().map_err(Clone::clone)?.encode_checked(value)?;
+/// Write the contract once, with each checked API module under its own bounded typed projection.
+pub fn encode(mut value: NamespaceAtom) -> Result<Vec<u8>, String> {
+    for module in api_modules(&mut value)? {
+        let body = API_MODULE
+            .as_ref()
+            .map_err(Clone::clone)?
+            .encode_checked(module)
+            .map_err(|why| format!("Loaf contract API module: {why}"))?;
+        *module = NamespaceAtom::Binary(body);
+    }
+    let fields = PROJECTED_MODULES
+        .as_ref()
+        .map_err(Clone::clone)?
+        .encode_checked(&value)
+        .map_err(|why| format!("Loaf contract fields: {why}"))?;
+    let mut body = MODULE_FRAMES.to_vec();
+    body.extend(fields);
     ARCHIVE.as_ref().map_err(Clone::clone)?.encode(body)
 }
 
@@ -35,7 +58,19 @@ pub fn decode(bytes: &[u8]) -> Result<Option<NamespaceAtom>, String> {
         .as_ref()
         .map_err(Clone::clone)?
         .decode(bytes)?
-        .map(|body| PROJECTION.as_ref().map_err(Clone::clone)?.decode(body))
+        .map(|body| {
+            let (projection, body, projected) = select_projection(&body)?;
+            let mut value = projection.decode(body)?;
+            if projected {
+                for module in api_modules(&mut value)? {
+                    let NamespaceAtom::Binary(body) = std::mem::replace(module, NamespaceAtom::Missing) else {
+                        return Err("Loaf contract API module is not a typed frame".into());
+                    };
+                    *module = API_MODULE.as_ref().map_err(Clone::clone)?.decode(&body)?;
+                }
+            }
+            Ok(value)
+        })
         .transpose()
 }
 
@@ -45,15 +80,58 @@ pub fn registry(bytes: &[u8]) -> Result<Option<NamespaceAtom>, String> {
         .as_ref()
         .map_err(Clone::clone)?
         .decode(bytes)?
-        .map(|body| PROJECTION.as_ref().map_err(Clone::clone)?.select(body, REGISTRY))
+        .map(|body| {
+            let (projection, body, _) = select_projection(&body)?;
+            projection.select(body, REGISTRY)
+        })
         .transpose()
 }
 
 const ROOT: &[u8] = b"\x41\xce\x6e\x8c\x8d\xe6\x00";
 const REGISTRY: &[u8] = b"\x87\x24\x91\xa3\x0d\x60";
+const MODULE_FRAMES: &[u8] = b"LOAFAPI\x02";
+const API_MODULE_ROOT: &[u8] = b"\x3b\xa3\x24\x83\x9c\x88\x00";
+const API: u64 = 0x14c2529eb449;
+const MODULES: u64 = 0xfbc6c1d4c3b6;
+
+/// Fence the whole-API predecessor from the new compact checked module frames without a second file read.
+fn select_projection(body: &[u8]) -> Result<(&'static TypedLibraryProjection, &[u8], bool), String> {
+    if let Some(body) = body.strip_prefix(MODULE_FRAMES) {
+        Ok((PROJECTED_MODULES.as_ref().map_err(Clone::clone)?, body, true))
+    } else {
+        Ok((WHOLE_API.as_ref().map_err(Clone::clone)?, body, false))
+    }
+}
+
+/// Borrow the already selected module inventory without visiting the other contract fields.
+fn api_modules(value: &mut NamespaceAtom) -> Result<&mut [NamespaceAtom], String> {
+    let NamespaceAtom::Fields(fields) = value else {
+        return Err("Loaf contract value is not a record".into());
+    };
+    let api = fields
+        .iter_mut()
+        .find(|field| field.identity == API)
+        .ok_or("Loaf contract has no API field")?;
+    let package = match &mut api.value {
+        NamespaceAtom::Missing => return Ok(&mut []),
+        NamespaceAtom::Present(values) => values.as_mut_slice(),
+        _ => return Err("Loaf contract has an invalid API option".into()),
+    };
+    let [NamespaceAtom::Fields(package)] = package else {
+        return Err("Loaf contract has an invalid checked API package".into());
+    };
+    let modules = package
+        .iter_mut()
+        .find(|field| field.identity == MODULES)
+        .ok_or("checked API package has no modules field")?;
+    match &mut modules.value {
+        NamespaceAtom::Items(items) => Ok(items),
+        _ => Err("checked API package has an invalid module inventory".into()),
+    }
+}
 
 /// Close the published contract model over its checked API, identities, registry, and package-only values.
-fn descriptions() -> Vec<Description> {
+fn descriptions(projected_modules: bool) -> Vec<Description> {
     vec![
         model_description(
             ROOT,
@@ -157,7 +235,15 @@ fn descriptions() -> Vec<Description> {
             &[
                 ModelField::new(b"\x8c\x08\xb3\xc1\xc9\x90", "schema_version", "u32"),
                 ModelField::new(b"\xbc\x4a\x71\x18\x08\x70", "package", "option<record@6de7ead595f4>"),
-                ModelField::new(b"\xfb\xc6\xc1\xd4\xc3\xb6", "modules", "list<record@3ba324839c88>"),
+                ModelField::new(
+                    b"\xfb\xc6\xc1\xd4\xc3\xb6",
+                    "modules",
+                    if projected_modules {
+                        "list<binary>"
+                    } else {
+                        "list<record@3ba324839c88>"
+                    },
+                ),
                 ModelField::new(
                     b"\x75\x0b\xd1\x87\xcc\xa7",
                     "public_namespaces",

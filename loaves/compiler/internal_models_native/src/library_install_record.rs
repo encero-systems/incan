@@ -36,7 +36,7 @@ pub fn decode(bytes: &[u8]) -> Result<Option<NamespaceAtom>, String> {
         .as_ref()
         .map_err(Clone::clone)?
         .decode(bytes)?
-        .map(|body| PROJECTION.as_ref().map_err(Clone::clone)?.decode(body))
+        .map(|body| PROJECTION.as_ref().map_err(Clone::clone)?.decode(&body))
         .transpose()
 }
 

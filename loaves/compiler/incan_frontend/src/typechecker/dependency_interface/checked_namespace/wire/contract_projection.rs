@@ -48,7 +48,7 @@ pub(crate) fn encode(
         native_unions,
         provider,
     } = metadata;
-    library_contract_record::encode(&to_atom(Cell::Record(vec![
+    library_contract_record::encode(to_atom(Cell::Record(vec![
         (0x2bb538a5e985, stored_callable_witnesses.project()),
         (0x3b90579d7bd0, record_package.project()),
         (0x8edcc26c0f6c, models.project()),

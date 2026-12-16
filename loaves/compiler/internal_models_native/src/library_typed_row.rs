@@ -115,12 +115,12 @@ impl TypedLibraryProjection {
     }
 
     /// Reopen the selected fields with the prepared dictionary and no additional file read.
-    pub(crate) fn decode(&self, body: Vec<u8>) -> Result<NamespaceAtom, String> {
+    pub(crate) fn decode(&self, body: &[u8]) -> Result<NamespaceAtom, String> {
         decode_prepared_checked_projection(&self.reader, &self.envelope(body))
     }
 
     /// Decode one root field without materializing its siblings from the selected archive row.
-    pub(crate) fn select(&self, body: Vec<u8>, field: &[u8]) -> Result<NamespaceAtom, String> {
+    pub(crate) fn select(&self, body: &[u8], field: &[u8]) -> Result<NamespaceAtom, String> {
         let mut bytes = self.envelope(body);
         let mapping = take_mapped_bytes(&mut bytes)?;
         let view = complete_view(&mapping).ok_or("missing typed library fact view")?;
@@ -130,11 +130,11 @@ impl TypedLibraryProjection {
     }
 
     /// Supply the admitted reference dictionary for only the selected typed library fact.
-    fn envelope(&self, body: Vec<u8>) -> Vec<u8> {
+    fn envelope(&self, body: &[u8]) -> Vec<u8> {
         let mut envelope = REFERENCE.to_vec();
         write_length(&mut envelope, self.dictionary.len() + body.len());
         envelope.extend_from_slice(&self.dictionary);
-        envelope.extend(body);
+        envelope.extend_from_slice(body);
         envelope
     }
 }

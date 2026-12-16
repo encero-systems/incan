@@ -1145,9 +1145,9 @@ fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Cow<'_, [u8]>, 
     if !changed {
         return Ok(Cow::Borrowed(value));
     }
-    encode_value(&decoded)
-        .map(Cow::Owned)
-        .map_err(LibraryManifestError::Serialize)
+    encode_value(&decoded).map(Cow::Owned).map_err(|error| {
+        LibraryManifestError::Serialize(format!("canonical library {} record: {error}", family.as_str()))
+    })
 }
 
 /// Select a named metadata child without copying its contents.
