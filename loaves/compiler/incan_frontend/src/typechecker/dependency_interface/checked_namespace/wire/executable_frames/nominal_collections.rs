@@ -13,6 +13,9 @@ use internal_models_native::namespace_nominal_records::{
 
 use super::{Cell, Project, native_calls, restore_identity, spread_entries};
 
+#[path = "nominal_generator_operations.rs"]
+mod generator_operations;
+
 /// Encode which independently stored declaration follows in checked evaluation order.
 pub(super) fn project_external_order(order: &ExternalUseOrder) -> Cell {
     let tag = match order {
@@ -112,6 +115,9 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::FrozenSnapshot => 32,
         CollectionCallKind::FrozenGenerator(_) => 68,
         CollectionCallKind::ListGenerator { may_move, .. } => 69 + usize::from(may_move),
+        CollectionCallKind::GeneratorMember(_) => 71,
+        CollectionCallKind::GeneratorExpression(_) => 72,
+        CollectionCallKind::GeneratorZip(_) => 73,
         CollectionCallKind::Read {
             operation: CheckedSequenceRead::BorrowElement { mutable, .. },
             ..
@@ -288,6 +294,9 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             _ => Cell::None,
         });
     }
+    if version.has_generator_operations() {
+        row.push(generator_operations::project(&call.kind, version));
+    }
     Cell::Tuple(row)
 }
 
@@ -343,6 +352,11 @@ pub(super) fn restore_collection_call(
 ) -> Result<CollectionCallFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace list operation".into());
+    };
+    let mut generator = if version.has_generator_operations() {
+        Some(fields.pop().ok_or("missing namespace generator operation field")?)
+    } else {
+        None
     };
     let mut frozen_generator = if version.has_frozen_observations() {
         match fields.pop().ok_or("missing namespace frozen generator source")? {
@@ -790,10 +804,18 @@ pub(super) fn restore_collection_call(
             fields: std::mem::take(&mut selectors),
             may_move: tag == 70,
         },
+        71..=73 if version.has_generator_operations() => generator_operations::restore(
+            tag,
+            generator.take().ok_or("missing checked generator operation")?,
+            version,
+        )?,
         _ => return Err("unknown namespace list operation".into()),
     };
     if frozen_generator.is_some() {
         return Err("unexpected namespace frozen generator source".into());
+    }
+    if generator.is_some_and(|field| !matches!(field, Cell::None)) {
+        return Err("unexpected namespace generator operation".into());
     }
     if comparison_fields.is_some() {
         return Err("unexpected namespace comparison operand projections".into());
@@ -868,6 +890,9 @@ pub(super) fn restore_collection_call(
             | CollectionCallKind::FrozenSnapshot
             | CollectionCallKind::FrozenGenerator(_)
             | CollectionCallKind::ListGenerator { .. }
+            | CollectionCallKind::GeneratorMember(_)
+            | CollectionCallKind::GeneratorExpression(_)
+            | CollectionCallKind::GeneratorZip(_)
     ) && text_literal.is_some()
     {
         return Err("collection operation names a legacy text literal slot".into());

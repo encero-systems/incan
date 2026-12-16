@@ -300,19 +300,39 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
         &mut |statement, site| {
             let start = statement.span.start;
             if let Some(site) = site
-                && let Some(generator) = site.frozen_generator
+                && let Some(generator) = site.generator_expression
             {
+                use crate::frame_generator_expressions::GeneratorFirstSource;
+                use incan_semantics_core::body_ir::OwnershipFact;
+                use internal_models_native::namespace_nominal_records::{
+                    FrozenGeneratorFacts, GeneratorExpressionFacts,
+                };
+
+                let kind = match generator.source {
+                    GeneratorFirstSource::Frozen(source) => CollectionCallKind::FrozenGenerator(FrozenGeneratorFacts {
+                        source: source.clone(),
+                        item: generator.item,
+                        statement: site.position,
+                        branches: site.branches.to_vec(),
+                    }),
+                    GeneratorFirstSource::Local(source) => {
+                        let may_move = matches!(source, Operand::Place(read) if read.fact == OwnershipFact::Move);
+                        let Some(source) = crate::frame_native_operands::checked_operand(0, source) else {
+                            return;
+                        };
+                        CollectionCallKind::GeneratorExpression(GeneratorExpressionFacts {
+                            source,
+                            may_move,
+                            item: generator.item,
+                            statement: site.position,
+                            branches: site.branches.to_vec(),
+                        })
+                    }
+                };
                 visit(
                     DeclaredFrameInput::Collection(CollectionCallFacts {
                         local: generator.result,
-                        kind: CollectionCallKind::FrozenGenerator(
-                            internal_models_native::namespace_nominal_records::FrozenGeneratorFacts {
-                                source: generator.source.clone(),
-                                item: generator.item,
-                                statement: site.position,
-                                branches: site.branches.to_vec(),
-                            },
-                        ),
+                        kind,
                         text_literal: None,
                         start,
                     }),
@@ -414,6 +434,15 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                         },
                     );
                 }
+            }
+            if let Some(site) = site
+                && let Some(member) =
+                    crate::frame_generator_members::checked_member(body, statement, site.position, site.branches)
+            {
+                visit(DeclaredFrameInput::Collection(member), start);
+            }
+            if let Some(zip) = crate::frame_generator_members::checked_zip(body, statement) {
+                visit(DeclaredFrameInput::Collection(zip), start);
             }
             if let Some(method) = crate::frame_collection_methods::checked_collection_method(statement) {
                 visit(DeclaredFrameInput::Collection(method), start);

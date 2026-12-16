@@ -15,7 +15,7 @@ use crate::closures::{local_representation, parameter_representation};
 use crate::generators::generator_shape;
 use crate::lists::list_parameter_type;
 use crate::native_type_identity::ConstructorIndex;
-use crate::pair_generators::pair_generator_type;
+use crate::pair_generators::selected_pair_storage;
 use crate::tuple_iterators::zip_shape;
 
 /// The frame's checked local carriers in slot order, excluding the native generator handle and later temporaries.
@@ -66,9 +66,7 @@ pub(super) fn frame_local_storage<T>(
                 return Err("unsupported Body IR explicit input iteration storage".into());
             }
         }
-        if pairs.contains(&index) {
-            ty = pair_generator_type(ty);
-        }
+        ty = selected_pair_storage(ty, index, pairs);
         if taking.contains(&index) {
             // A checked move preserves an admitted generator or zip carrier's existing ownership. Only an owned list
             // needs the consuming list cursor representation; borrowed or unsupported carriers cannot supply it.

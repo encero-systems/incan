@@ -76,6 +76,34 @@ const TYPED_SEQUENCES: &str = concat!(
     "    assert sorted_values[0] == 0.1\n",
     "    return 0\n",
 );
+const GENERATOR_OPERATIONS: &str = concat!(
+    "def numbers(limit: int) -> Generator[int]:\n    for value in range(limit):\n        yield value\n\n",
+    "def names() -> Generator[str]:\n    yield \"one\"\n    yield \"two\"\n\n",
+    "def selects(name: str) -> bool:\n    return name == \"two\"\n\n",
+    "def members(number: int) -> set[int]:\n    return {number, number + 1}\n\n",
+    "model Item:\n    value: int\n\n",
+    "def items() -> Generator[Item]:\n    yield Item(value=3)\n    yield Item(value=5)\n\n",
+    "def double(item: Item) -> Item:\n    return Item(value=item.value * 2)\n\n",
+    "def typed_count() -> int:\n    return numbers(3).take(2).count()\n\n",
+    "def text_any() -> bool:\n    return names().any(selects)\n\n",
+    "def set_flat_map() -> int:\n    return numbers(3).flat_map(members).count()\n\n",
+    "def map_models() -> int:\n    return items().map(double).count()\n\n",
+    "def gen_zip() -> int:\n    return len(numbers(3).zip(numbers(2)).collect())\n\n",
+    "def list_zip() -> int:\n",
+    "    values = (a + b for a, b in zip([1, 2, 3], [5, 6]))\n",
+    "    mut total = 0\n",
+    "    for value in values:\n",
+    "        total += value\n",
+    "    return total\n\n",
+    "def main() -> int:\n",
+    "    assert typed_count() == 2\n",
+    "    assert text_any()\n",
+    "    assert set_flat_map() == 6\n",
+    "    assert map_models() == 2\n",
+    "    assert gen_zip() == 2\n",
+    "    assert list_zip() == 14\n",
+    "    return 0\n",
+);
 
 /// Find the stable linker beside this fixture's verified driver generation. The test binary itself cannot serve
 /// linker requests, so its native session explicitly selects the installed linker on Darwin.
@@ -217,7 +245,43 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
     }
     verify_checked_program(FROZEN_READS, "frozen-reads")?;
     verify_checked_program(super::role_tests::STATIC_OPERATIONS, "static-operations")?;
-    verify_typed_sequences()
+    verify_typed_sequences()?;
+    verify_generator_operations()
+}
+
+/// Demand checked generator owners and their helper, then execute both sides of their lazy protocol.
+fn verify_generator_operations() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    issue_fixture(directory.path(), GENERATOR_OPERATIONS)?;
+    let (tables, headers, checked) = prepare_frames(directory.path(), "program", &[])?;
+    for (name, operations) in [
+        ("typed_count", &["take_generator", "count_generator"][..]),
+        ("text_any", &["any_text_callable_generator"][..]),
+        ("set_flat_map", &["flat_map_int_set_generator"][..]),
+        ("map_models", &["item_callable_step_generator"][..]),
+        ("__incan_map_step_", &["once_generator"][..]),
+        ("gen_zip", &["zip_generators"][..]),
+        ("list_zip", &["zip_lists_generator"][..]),
+    ] {
+        let position = headers
+            .iter()
+            .position(|header| header.name.ends_with(name) || header.name.starts_with(name))
+            .ok_or_else(|| format!("no checked generator body for {name}"))?;
+        let body = checked.claim_from(position, &tables)?;
+        for operation in operations {
+            let external = format!("incan_native_runtime::{operation}");
+            assert!(
+                body.blocks.iter().any(|block| {
+                    matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
+                    if matches!(&callee.kind, CalleeKind::External(path) | CalleeKind::Instantiated(path, ..)
+                        if path == &external))
+                }),
+                "{name} did not select {external}"
+            );
+            println!("checked-native-body\t{name}\t{external}");
+        }
+    }
+    verify_checked_program(GENERATOR_OPERATIONS, "generator-operations")
 }
 
 /// Demand the computed frozen list initializer and execute the same checked sequence cases.
