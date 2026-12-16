@@ -3,16 +3,22 @@
 from rust::std::mem import drop
 from rust::std::sync import Arc
 from rust::std::fs import rename
+from rust::std::vec import Vec
 from std.fs import Path
+from std.primitives.crumb.budget import Budget
+from std.primitives.crumb.hashes import model_hash
+from std.primitives.crumb.types import ScalarKind, TypeNode
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store import (
     Lookup, Snapshot, begin, begin_request_reads, commit, end_request_reads, finish_frame_reads, get, locate_value, owned,
-    delete, measure_frame_reads, put, read_frame,
+    delete, measure_frame_reads, put, read_frame, stage_put,
 )
+from pub::incan_platform.store.codec import frame_prefix
 from pub::incan_platform.store.files import index_failure
 from pub::incan_platform.store.index import Location, page_file, page_reads
 from pub::incan_platform.store.segment_directory import HEADER_BYTES, read_layout
 from pub::incan_platform.store.value_ranges import stage_value_range
+from error_text import crumb_result
 from scratch import scratch_directory
 from store_path_conversion import collect_layouts, compact, snapshot, store_path
 
@@ -177,6 +183,62 @@ def verify_empty_range_at_next_frame(root: Path) -> Result[None, str]:
     assert after.is_embedded() and after.segment != before.segment
     assert store_result(get(current, "empty"))? == Some(b"")
     return Ok(None)
+
+
+pub def test_identical_values_share_the_first_extent_of_their_publication() -> Result[None, str]:
+    """Keep distinct keyed revisions over one payload, including when collection removes its owning key."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    initial = store_result(snapshot(root))?
+    first = model_payload(ScalarKind.I64)?
+    other = model_payload(ScalarKind.U64)?
+    assert len(first) == len(other) and not first.as_slice().starts_with(other)
+
+    mut writes = begin(initial)
+    stage_put(writes, "first", first, share_in_segment=true)
+    stage_put(writes, "second", first, share_in_segment=true)
+    stage_put(writes, "different-model", other, share_in_segment=true)
+    published = store_result(commit(writes))?
+    a = address(published, "first")?
+    b = address(published, "second")?
+    different = address(published, "different-model")?
+    owner, alias = match a.is_embedded():
+        true => ("second", "first")
+        false => ("first", "second")
+    frame = address(published, owner)?
+    range = address(published, alias)?
+    prefix_size = len(store_result(frame_prefix(owner.encode("utf-8")))?)
+    assert range.is_embedded() and not frame.is_embedded() and not different.is_embedded()
+    assert frame.segment == range.segment and range.segment == different.segment
+    assert range.physical_offset() == frame.offset + prefix_size and range.length == len(first)
+    assert a.digest != b.digest and read_frame(published.root, owner, range).is_err()
+    assert store_result(get(published, owner))? == Some(first)
+    assert store_result(get(published, alias))? == Some(first)
+    assert store_result(get(published, "different-model"))? == Some(other)
+
+    mut later = begin(published)
+    stage_put(later, "later", first, share_in_segment=true)
+    next = store_result(commit(later))?
+    assert address(next, "later")?.segment != frame.segment
+    _ = store_result(commit(delete(delete(begin(next), owner), "different-model")))?
+    drop(next)
+    drop(published)
+    drop(initial)
+    _ = store_result(collect_layouts(root))?
+    current = store_result(snapshot(root))?
+    retained = address(current, alias)?
+    assert retained.is_embedded() and retained.segment != frame.segment and retained.digest == range.digest
+    assert store_result(get(current, alias))? == Some(first)
+    assert store_result(get(current, owner))? is None
+    return Ok(None)
+
+
+def model_payload(kind: ScalarKind) -> Result[bytes, str]:
+    """Keep the same body bytes under either structural model hash."""
+    mut budget = crumb_result(Budget.create(4096, 1024, 16))?
+    mut payload = crumb_result(model_hash(TypeNode.Scalar(kind), budget))?.digest
+    Vec.extend_from_slice(payload, b"same value bytes")
+    return Ok(payload)
 
 
 def read_range_and_container(first: Snapshot, module: Location, scalar: Location) -> Result[None, str]:

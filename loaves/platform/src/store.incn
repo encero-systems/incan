@@ -743,9 +743,13 @@ pub def delete(transaction: Transaction, key: str) -> Transaction:
     stage_delete(next, key)
     return next
 
-pub def stage_put(mut transaction: Transaction, key: str, value: bytes, expect: int = EXPECT_ANY) -> None:
-    """Give the transaction a shared handle to one newly staged value."""
-    Vec.push(transaction.writes, Rc.new(Write(key=key, kind=KIND_VALUE, value=value, expect=expect)))
+pub def stage_put(
+    mut transaction: Transaction, key: str, value: bytes, expect: int = EXPECT_ANY, share_in_segment: bool = false,
+) -> None:
+    """Stage an owned value, optionally allowing equal bytes to use one extent in the same Bakery segment."""
+    Vec.push(transaction.writes, Rc.new(Write(
+        key=key, kind=KIND_VALUE, value=value, expect=expect, share_in_segment=share_in_segment,
+    )))
 
 pub def stage_delete(mut transaction: Transaction, key: str) -> None:
     """Give the transaction a shared handle to one newly staged tombstone."""

@@ -24,6 +24,7 @@ pub model Write:
     pub expect: int
     pub mapped: Option[MappedView] = None
     pub shared: bool = false
+    pub share_in_segment: bool = false
     pub cell_projection: Option[CellLayoutProjection] = None
     pub packed_identity: Option[tuple[bytes, int]] = None
 

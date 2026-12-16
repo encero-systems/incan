@@ -48,6 +48,7 @@ pub model FrameIndex:
     pub digests: list[bytes]
     pub tombstones: list[bool]
     pub packed: list[bool] = []
+    pub embedded: list[bool] = []
 
 
 model SegmentEntry:
@@ -61,14 +62,22 @@ model SegmentEntry:
 
 
 pub def encoded_frames(
-    writes: Borrowed[list[Rc[Write]]], cells: list[MappedView] = [], cell_bytes: int = 0, compact: bool = true,
+    writes: Borrowed[list[Rc[Write]]], cells: list[MappedView] = [], cell_bytes: int = 0,
+    compact: bool = true, share_values: bool = false,
 ) -> Result[tuple[SegmentData, FrameIndex], StoreError]:
-    """Index each distinct frame and keep a handle to its payload for the canonical write."""
+    """
+    1. Order the keyed frames and group opted-in, byte-identical values from this batch.
+    2. Write one directory row per physical frame and index every logical key.
+    """
+    # 1. Compute the existing keyed revision independently of placement.
     mut entries: Dict[str, SegmentEntry] = {}
+    mut has_candidates = false
     for position in range(len(writes)):
         let write: Borrowed[Write] = writes[position].as_ref()
         if write.kind != KIND_VALUE and write.kind != KIND_TOMBSTONE:
             return Err(failure(StoreFailure.Format, write.key, "index removal cannot be encoded as a frame"))
+        if share_values and write.share_in_segment:
+            has_candidates = true
         key = write.key.encode("utf-8")
         prefix = frame_prefix(key)?
         mut length = len(prefix)
@@ -85,21 +94,38 @@ pub def encoded_frames(
         )
 
     ordered = sorted([order for order in entries.keys()])
+    aliases: Dict[int, int] = match has_candidates:
+        true => payload_aliases(writes, entries, ordered)?
+        false => {}
+    rows = len(ordered) - len(aliases)
+
+    # 2. Alias entries keep their keyed revision and address the first frame's payload directly.
     mut buffer: list[u8] = []
     magic, width = match compact:
         true => (compact_magic(cell_bytes > 0), COMPACT_ROW_BYTES)
         false => (legacy_magic(cell_bytes > 0), LEGACY_ROW_BYTES)
     append(buffer, magic)
-    write_u64(buffer, len(ordered))?
-    mut offset = HEADER_BYTES + len(ordered) * width
+    write_u64(buffer, rows)?
+    mut offset = HEADER_BYTES + rows * width
     if cell_bytes > 0:
         offset += CELL_BLOCK_LEN_BYTES + cell_bytes
     mut result = FrameIndex(keys=[], offsets=[], lengths=[], digests=[], tombstones=[])
     mut frames: list[SegmentFrame] = []
-    for order in ordered:
+    for position in range(len(ordered)):
+        order = ordered[position]
         entry = entries[order]
         let write: Borrowed[Write] = writes[entry.position].as_ref()
         kind = write.kind
+        if let Some(owner) = aliases.get(position):
+            payload_offset = result.offsets[owner] + len(entries[ordered[owner]].prefix)
+            result.keys.append(write.key)
+            result.offsets.append(payload_offset)
+            result.lengths.append(write.payload_length())
+            result.digests.append(entry.digest)
+            result.tombstones.append(false)
+            result.packed.append(false)
+            result.embedded.append(true)
+            continue
         if offset >= CELL_VALUE_OFFSET:
             return Err(failure(StoreFailure.Format, write.key, "frame offset exceeds supported file range"))
         if compact:
@@ -119,6 +145,7 @@ pub def encoded_frames(
         result.digests.append(entry.digest)
         result.tombstones.append(kind == KIND_TOMBSTONE)
         result.packed.append(packed)
+        result.embedded.append(false)
         payload = match kind == KIND_VALUE:
             true => Some(writes[entry.position].clone())
             false => None
@@ -127,6 +154,27 @@ pub def encoded_frames(
     if cell_bytes > 0:
         write_u64(buffer, cell_bytes)?
     return Ok((SegmentData(directory=buffer, frames=frames, length=offset, cells=cells), result))
+
+
+def payload_aliases(
+    writes: Borrowed[list[Rc[Write]]], entries: Borrowed[Dict[str, SegmentEntry]], ordered: Borrowed[list[str]],
+) -> Result[Dict[int, int], StoreError]:
+    """Find the first identical payload in canonical frame order, borrowing both values to check equality."""
+    mut first: Dict[str, int] = {}
+    mut aliases: Dict[int, int] = {}
+    for position in range(len(ordered)):
+        let write: Borrowed[Write] = writes[entries[ordered[position]].position].as_ref()
+        if not write.share_in_segment or write.kind != KIND_VALUE or write.mapped is not None:
+            continue
+        digest = hexlify(sha256.digest(write.value))
+        if let Some(owner) = first.get(digest):
+            let original: Borrowed[Write] = writes[entries[ordered[owner]].position].as_ref()
+            if len(write.value) != len(original.value) or not write.value.as_slice().starts_with(original.value):
+                return Err(failure(StoreFailure.Integrity, write.key, "segment payload digest collision"))
+            aliases[position] = owner
+        else:
+            first[digest] = position
+    return Ok(aliases)
 
 
 pub def frame_identity(key: str, digest: bytes, tombstone: bool) -> str:
@@ -209,9 +257,10 @@ pub def leaf_entries(encoded: Borrowed[FrameIndex], segment: str) -> list[Entry]
         offset = encoded.offsets[position]
         length = encoded.lengths[position]
         digest = encoded.digests[position]
-        location = match encoded.packed[position]:
-            true => Location.cell_value(segment, offset, length, digest)
-            false => Location(
+        location = match (encoded.embedded[position], encoded.packed[position]):
+            (true, _) => Location.embedded_value(segment, offset, length, digest)
+            (_, true) => Location.cell_value(segment, offset, length, digest)
+            _ => Location(
                 segment=segment, offset=offset, length=length, digest=digest, tombstone=encoded.tombstones[position],
             )
         result.append(Entry(key=encoded.keys[position], location=Some(location), child=""))

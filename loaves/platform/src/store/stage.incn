@@ -70,8 +70,8 @@ def place_delta(root: Path, staged: Path, frames: Borrowed[list[Rc[Write]]]) -> 
         true => None
         false => pack_cell_writes(frames)?
     data, encoded = match packing:
-        Some(packed) => encoded_frames(packed.writes, packed.cells, packed.length)?
-        None => encoded_frames(frames)?
+        Some(packed) => encoded_frames(packed.writes, packed.cells, packed.length, share_values=true)?
+        None => encoded_frames(frames, share_values=not root.managed_layouts)?
     delta = staged.joinpath("delta.seg")
     segment = install_segment(root, delta, data)?
     record_work(Operation.StoreDeltaStage, delta.value, staging)

@@ -209,7 +209,7 @@ pub def prepare_evaluation(
     slot = record_slot(value_key)?
     for index in range(len(forward)):
         reverse = IncomingEdge(reader=slot, profile=receipt.scope.profile, context=edges[index].request.key.context)
-        stage_put(transaction, incoming[index], encode_incoming(reverse)?)
+        stage_put(transaction, incoming[index], encode_incoming(reverse)?, share_in_segment=true)
     return Ok(
         PreparedEvaluation(
             value_key=value_key,
