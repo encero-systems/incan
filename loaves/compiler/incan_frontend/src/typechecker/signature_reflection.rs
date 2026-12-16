@@ -12,6 +12,8 @@ use crate::resolved_type_subst::map_resolved_type_leaves;
 use crate::symbols::ResolvedType;
 use crate::typechecker::{TypeCheckInfo, TypeChecker};
 
+mod wire;
+
 /// One requested signature projection. The typechecker selects the callable before formatting these fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CheckedSignatureReflection {

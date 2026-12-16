@@ -91,6 +91,13 @@ crate::incan_debug::incan_debug!(PreparedWireReader {
 });
 
 impl PreparedWireReader {
+    /// Encode the registered reference dictionary without a row, for formats that store selected row payloads.
+    pub(crate) fn empty_envelope(&self, budget: &mut Budget) -> Result<Vec<u8>, String> {
+        let registry = empty_registry(budget).map_err(|error| crumb_message(&error))?;
+        write_encoded_rows(&self.dictionary, &Vec::new(), &registry, false, budget)
+            .map_err(|error| crumb_message(&error))
+    }
+
     /// Authenticate complete owned bytes against the compiler's closed reference dictionary. `slots` receives the
     /// supplied-description position of each dictionary entry.
     pub fn admit(&self, encoded: &[u8], budget: &mut Budget, slots: &mut Vec<i64>) -> Result<RowAdmission, String> {
