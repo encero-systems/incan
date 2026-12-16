@@ -1,0 +1,143 @@
+"""Compatibility for Oven's statically linked semantic components and the operations their host can supply."""
+
+pub const HOST_KERNEL_ABI: int = 1
+
+
+pub enum ModuleRole:
+    """The semantic responsibilities that cross the Oven host boundary."""
+
+    ProjectGraph
+    ResolveAndPlan
+    BuildUnits
+    Invalidate
+    TestAndSession
+    Provenance
+    InspectAndReport
+    Diagnostics
+
+
+pub enum HostCapability:
+    """Host operation families. Runtime authority for an operation comes from its checked RFC 104 declaration."""
+
+    PublishFilesystem
+    LockFilesystem
+    SuperviseProcess
+    ProbeToolchain
+    ProbeSdk
+    Transport
+    Verify
+    ReadArtifact
+    ReadStore
+    PublishStore
+    ReportDiagnostic
+
+
+pub model ModuleContract:
+    """The ABI and schema revisions a module was built for, with its compiler and source identities."""
+
+    pub role: ModuleRole
+    pub compiler: str
+    pub source: str
+    pub abi: int
+    pub input_schema: int
+    pub output_schema: int
+
+
+pub model ModuleInput[T]:
+    """A module's typed request and the revisions and identities under which it is interpreted."""
+
+    pub contract: ModuleContract
+    pub request: T
+
+
+pub enum DiagnosticSeverity:
+    """Severity at the structured diagnostic boundary."""
+
+    Note
+    Warning
+    Error
+
+
+pub model HostDiagnostic:
+    """A diagnostic from a module or host operation, with an optional source location in the caller's document."""
+
+    pub severity: DiagnosticSeverity
+    pub message: str
+    pub code: Option[str] = None
+    pub source: Option[str] = None
+    pub line: Option[int] = None
+    pub column: Option[int] = None
+
+
+pub model ModuleOutput[T]:
+    """A module's typed result and its diagnostics, returned under the admitted module contract."""
+
+    pub contract: ModuleContract
+    pub result: Result[T, HostDiagnostic]
+    pub diagnostics: list[HostDiagnostic] = []
+
+
+pub enum CompatibilityRefusal:
+    """The first incompatible fact in module admission. Each mismatch carries expected and supplied values."""
+
+    Module(ModuleRole, ModuleRole)
+    Abi(int, int)
+    Compiler(str, str)
+    Source(str, str)
+    InputSchema(int, int)
+    OutputSchema(int, int)
+    UnavailableCapability(HostCapability)
+
+
+pub model CapabilityRegistry:
+    """The host operation families available to this Oven. Availability grants no invocation authority."""
+
+    pub available: list[HostCapability] = []
+
+    pub def require(self, requested: Borrowed[list[HostCapability]]) -> Result[None, CompatibilityRefusal]:
+        """Refuse the first required operation the selected host cannot supply."""
+        for operation in requested:
+            if operation not in self.available:
+                return Err(CompatibilityRefusal.UnavailableCapability(operation))
+        return Ok(None)
+
+
+pub def admit_module(
+    selected: Borrowed[ModuleContract],
+    supplied: Borrowed[ModuleContract],
+    required: Borrowed[list[HostCapability]],
+    registry: Borrowed[CapabilityRegistry],
+) -> Result[None, CompatibilityRefusal]:
+    """
+    Admit a module against immutable identities already established by its selection.
+
+    1. Check the component, supported ABI, and request and response schemas.
+    2. Require the exact compiler and source used for the selected module.
+    3. Check that the host offers every operation the module requires.
+    """
+    # 1. Both sides must agree on how to interpret the module's inputs and outputs.
+    check_schemas(selected, supplied)?
+    # 2. Selection owns the identities. Admission has no filesystem or compiler queries.
+    if selected.compiler == "" or selected.compiler != supplied.compiler:
+        return Err(CompatibilityRefusal.Compiler(selected.compiler, supplied.compiler))
+    if selected.source == "" or selected.source != supplied.source:
+        return Err(CompatibilityRefusal.Source(selected.source, supplied.source))
+    # 3. The invocation boundary owns the decision and receipt for each actual operation.
+    return registry.require(required)
+
+
+def check_schemas(
+    selected: Borrowed[ModuleContract], supplied: Borrowed[ModuleContract],
+) -> Result[None, CompatibilityRefusal]:
+    """Require the current host ABI and the component's exact input and output schema revisions."""
+    if selected.role != supplied.role:
+        return Err(CompatibilityRefusal.Module(selected.role, supplied.role))
+    if selected.abi != HOST_KERNEL_ABI:
+        return Err(CompatibilityRefusal.Abi(HOST_KERNEL_ABI, selected.abi))
+    if supplied.abi != HOST_KERNEL_ABI:
+        return Err(CompatibilityRefusal.Abi(HOST_KERNEL_ABI, supplied.abi))
+    if selected.input_schema < 1 or selected.input_schema != supplied.input_schema:
+        return Err(CompatibilityRefusal.InputSchema(selected.input_schema, supplied.input_schema))
+    if selected.output_schema < 1 or selected.output_schema != supplied.output_schema:
+        return Err(CompatibilityRefusal.OutputSchema(selected.output_schema, supplied.output_schema))
+    return Ok(None)

@@ -1,0 +1,130 @@
+"""Conformance for module schemas, identity compatibility, and host operation availability."""
+
+from host_kernel import (
+    HOST_KERNEL_ABI,
+    CapabilityRegistry,
+    CompatibilityRefusal,
+    DiagnosticSeverity,
+    HostCapability,
+    HostDiagnostic,
+    ModuleContract,
+    ModuleInput,
+    ModuleOutput,
+    ModuleRole,
+    admit_module,
+)
+
+
+model InspectionRequest:
+    """A bounded query supplied to the conformance module."""
+
+    subject: str
+
+
+model InspectionResult:
+    """The conformance module's response to the query."""
+
+    subject: str
+
+
+pub def test_matching_host_module_contract_admits_typed_input_and_output() -> Result[None, str]:
+    """A matching module can take a typed query and return a typed result and structured diagnostic."""
+    selected = inspection_contract()
+    request: ModuleInput[InspectionRequest] = ModuleInput(
+        contract=inspection_contract(), request=InspectionRequest(subject="library"),
+    )
+    registry = CapabilityRegistry(available=[HostCapability.ReadArtifact, HostCapability.ReportDiagnostic])
+    required = [HostCapability.ReadArtifact]
+    admit_module(selected, request.contract, required, registry).map_err((_) => "the compatible input was refused")?
+
+    output = inspect(request)
+    admit_module(selected, output.contract, required, registry).map_err((_) => "the compatible output was refused")?
+    observed = output.result.map_err((error) => error.message)?
+    assert observed.subject == "library"
+    assert output.diagnostics[0].code == Some("selection")
+    return Ok(None)
+
+
+pub def test_host_module_admission_rejects_another_abi_and_schema_revision() -> Result[None, str]:
+    """Both older and newer ABIs refuse, and the request and response schemas evolve independently."""
+    selected = inspection_contract()
+    registry = CapabilityRegistry()
+    for version in [HOST_KERNEL_ABI - 1, HOST_KERNEL_ABI + 1]:
+        mut supplied = inspection_contract()
+        supplied.abi = version
+        match admit_module(selected, supplied, [], registry):
+            Err(CompatibilityRefusal.Abi(expected, actual)) =>
+                assert expected == HOST_KERNEL_ABI and actual == version
+            _ => return Err("an incompatible ABI did not produce an ABI refusal")
+
+    mut supplied = inspection_contract()
+    supplied.input_schema += 1
+    match admit_module(selected, supplied, [], registry):
+        Err(CompatibilityRefusal.InputSchema(expected, actual)) =>
+            assert expected == selected.input_schema and actual == supplied.input_schema
+        _ => return Err("an incompatible request schema did not produce a schema refusal")
+
+    supplied.input_schema = selected.input_schema
+    supplied.output_schema += 1
+    match admit_module(selected, supplied, [], registry):
+        Err(CompatibilityRefusal.OutputSchema(expected, actual)) =>
+            assert expected == selected.output_schema and actual == supplied.output_schema
+        _ => return Err("an incompatible response schema did not produce a schema refusal")
+    return Ok(None)
+
+
+pub def test_host_module_admission_rejects_a_stale_source_or_compiler() -> Result[None, str]:
+    """The same module and ABI refuse under a stale source selection or another compiler identity."""
+    selected = inspection_contract()
+    mut supplied = inspection_contract()
+    registry = CapabilityRegistry()
+
+    supplied.source = "stale source digest"
+    match admit_module(selected, supplied, [], registry):
+        Err(CompatibilityRefusal.Source(expected, actual)) =>
+            assert expected == selected.source and actual == supplied.source
+        _ => return Err("a stale source did not produce a source refusal")
+
+    supplied.source = selected.source
+    supplied.compiler = "other compiler digest"
+    match admit_module(selected, supplied, [], registry):
+        Err(CompatibilityRefusal.Compiler(expected, actual)) =>
+            assert expected == selected.compiler and actual == supplied.compiler
+        _ => return Err("another compiler did not produce a compiler refusal")
+    return Ok(None)
+
+
+pub def test_host_module_admission_denies_an_unavailable_operation() -> Result[None, str]:
+    """The admission refusal identifies the unavailable operation even when another requirement is present."""
+    selected = inspection_contract()
+    supplied = inspection_contract()
+    registry = CapabilityRegistry(available=[HostCapability.ReadArtifact])
+    required = [HostCapability.ReadArtifact, HostCapability.PublishStore]
+    match admit_module(selected, supplied, required, registry):
+        Err(CompatibilityRefusal.UnavailableCapability(operation)) =>
+            assert operation == HostCapability.PublishStore
+        _ => return Err("the registry did not refuse the missing publication operation")
+    return Ok(None)
+
+
+def inspection_contract() -> ModuleContract:
+    """The independent selections used as the test module's current compiler, source, and schema identities."""
+    return ModuleContract(
+        role=ModuleRole.InspectAndReport,
+        compiler="current compiler digest",
+        source="current source digest",
+        abi=HOST_KERNEL_ABI,
+        input_schema=1,
+        output_schema=1,
+    )
+
+
+def inspect(input: ModuleInput[InspectionRequest]) -> ModuleOutput[InspectionResult]:
+    """Run the conformance module's typed entry point with its admitted request."""
+    return ModuleOutput(
+        contract=input.contract,
+        result=Ok(InspectionResult(subject=input.request.subject)),
+        diagnostics=[
+            HostDiagnostic(severity=DiagnosticSeverity.Note, message="selected library", code=Some("selection")),
+        ],
+    )
