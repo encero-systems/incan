@@ -296,6 +296,9 @@ pub(super) fn type_directed_markdown(group: &super::TypeDirectedCallable) -> Str
     if group.name != group.source_name {
         markdown.push_str(&format!("\n\n`{}` is an alias of `{}`.", group.name, group.source_name));
     }
+    if group.degraded {
+        markdown.push_str("\n\nThe overload list may be incomplete while this document has errors.");
+    }
     markdown
 }
 

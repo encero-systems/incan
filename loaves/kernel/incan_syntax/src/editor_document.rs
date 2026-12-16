@@ -186,6 +186,9 @@ pub struct TypeDirectedCallable {
     pub source_name: String,
     /// Checked overload signatures in declaration order.
     pub signatures: Vec<String>,
+    /// Earlier diagnostics leave the observed candidates without a completeness guarantee.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub degraded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,7 +238,9 @@ impl EditorDocument {
         self.state = DocumentState::Authored;
         self.previews.clear();
         self.callable_surfaces.clear();
-        self.type_directed_callables.clear();
+        for group in &mut self.type_directed_callables {
+            group.degraded = true;
+        }
         self
     }
 }

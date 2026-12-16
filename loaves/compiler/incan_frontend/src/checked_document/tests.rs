@@ -245,3 +245,27 @@ def consume() -> str:
     assert!(group.signatures.iter().all(|signature| signature.starts_with("cast(")));
     Ok(())
 }
+
+/// An earlier source error leaves the observed overload set available and marks its completeness as unknown.
+#[test]
+fn editor_type_directed_overloads_are_marked_after_errors() -> Result<(), String> {
+    let source = r#"def cast(target: Type[int]) -> str:
+    return "integer"
+
+def cast(target: Type[str]) -> str:
+    return "string"
+
+def invalid() -> int:
+    return "wrong"
+"#;
+    let (document, result) = document_of(source)?;
+    assert!(result.is_err());
+    let authored = document.into_authored();
+    let group = authored
+        .type_directed_callables
+        .iter()
+        .find(|group| group.name == "cast")
+        .ok_or("missing partial overload information")?;
+    assert!(group.degraded);
+    Ok(())
+}

@@ -542,7 +542,11 @@ pub(super) fn push_document_completions(
             items.push(CompletionItem {
                 label: group.name.clone(),
                 kind: Some(CompletionItemKind::FUNCTION),
-                detail: Some(format!("{} checked overloads", group.signatures.len())),
+                detail: Some(if group.degraded {
+                    "Overloads may be incomplete".to_owned()
+                } else {
+                    format!("{} checked overloads", group.signatures.len())
+                }),
                 documentation: Some(tower_lsp::lsp_types::Documentation::MarkupContent(
                     tower_lsp::lsp_types::MarkupContent {
                         kind: tower_lsp::lsp_types::MarkupKind::Markdown,

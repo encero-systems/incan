@@ -71,6 +71,7 @@ pub(super) fn type_directed_callables(checker: &TypeChecker) -> Vec<TypeDirected
                 name: symbol.name.clone(),
                 source_name: source_name.to_owned(),
                 signatures,
+                degraded: false,
             })
         })
         .collect::<Vec<_>>();

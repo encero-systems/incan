@@ -155,6 +155,7 @@ fn overload_hover_shows_token_signatures_and_alias() {
     let group = incan_syntax::editor_document::TypeDirectedCallable {
         name: "safe_cast".into(),
         source_name: "cast".into(),
+        degraded: false,
         signatures: vec![
             "cast(target: Type[int]) -> str".into(),
             "cast(target: Type[Positive]) -> Positive".into(),
