@@ -28,6 +28,8 @@ from trace_adapter import flush as flush_observations
 const STARTUP_SECONDS: int = 15
 # A full listen queue sends no notification when the next dial can succeed.
 const DIAL_RETRY_MS: u64 = 25
+# A caller whose engine stream ended waits this long for that engine to release its lifetime lock.
+const ENDING_SECONDS: int = 5
 # The coordinator gives an anonymous incoming connection this long to identify itself with Hello.
 pub const HANDSHAKE_SECONDS: u64 = 5
 # The time an engine may spend settling work it had already started when it accepted Stop.
@@ -434,9 +436,20 @@ pub def transport(detail: str) -> Refusal:
     return Refusal(kind=RefusalKind.Transport, detail=detail)
 
 
-pub def engine_gone(root: Path, identity: Identity) -> Result[bool, Refusal]:
-    """Whether the engine of `root` for `identity` has exited: no process holds its lifetime lock."""
-    return service_available(endpoint(root, identity)?.lock)
+pub def engine_ending(root: Path, identity: Identity) -> Result[bool, Refusal]:
+    """
+    Whether the engine of `root` for `identity` is ending: no process holds its lifetime lock now or within
+    `ENDING_SECONDS`. An ending engine's streams close as its process exits, a moment before the system releases its
+    lock, so a caller that has just read the end of the engine's stream can still find the lock held. An engine that
+    holds the lock past the bound runs on.
+    """
+    lock = endpoint(root, identity)?.lock
+    began = Instant.now()
+    while not service_available(lock)?:
+        if int(began.elapsed().as_secs()) >= ENDING_SECONDS:
+            return Ok(false)
+        sleep(Duration.from_millis(2))
+    return Ok(true)
 
 
 def service_available(path: str) -> Result[bool, Refusal]:
