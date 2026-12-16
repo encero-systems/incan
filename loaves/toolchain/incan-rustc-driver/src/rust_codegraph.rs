@@ -3,7 +3,6 @@
 
 use incan_codegraph::{
     CODEGRAPH_SCHEMA_VERSION, CodegraphHeaderRecord, CodegraphLanguage, CodegraphMode, CodegraphPackage,
-    CodegraphRecord,
 };
 use incan_frontend::rust_abi_cache::encode_native_facts;
 use rustc_interface::interface;
@@ -14,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use crate::rust_graph_records::GraphSignature;
@@ -548,7 +548,7 @@ impl rustc_driver::Callbacks for Observer {
 impl Observer {
     /// Stage the declaration set and checked graph of this exact rustc session before code generation begins.
     fn observe(&self, tcx: TyCtxt<'_>, output: &Path) -> Result<StagedObservation, String> {
-        let mut graph = vec![CodegraphRecord::Header(CodegraphHeaderRecord {
+        let header = CodegraphHeaderRecord {
             schema_version: CODEGRAPH_SCHEMA_VERSION,
             compiler_version: incan_lang::version::INCAN_VERSION.to_owned(),
             mode: CodegraphMode::Strict,
@@ -563,7 +563,7 @@ impl Observer {
             }),
             semantic_contexts: Vec::new(),
             degraded: false,
-        })];
+        };
         let (mut items, bindings) = tracing::trace_span!(
             target: "incan::invocation", "rust_codegraph::checked_declarations",
             krate = %tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE),
@@ -585,14 +585,31 @@ impl Observer {
             target: "incan::invocation", "rust_codegraph::stage_graph",
         )
         .entered();
-        // Identities must print identically in a defining crate and a consumer, regardless of reexports or aliases.
-        with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!({
-            crate::rust_graph_records::declarations(tcx, digests, &mut graph);
-            crate::rust_graph_bodies::references(tcx, &mut graph);
-        })));
         let mut staged = StagedOutput::new(output.to_path_buf())?;
-        incan_codegraph::artifact::write_owned_graph(graph, Path::new(&self.root), staged.file.as_file_mut())
-            .map_err(|error| format!("cannot stage Rust codegraph {}: {error}", output.display()))?;
+        let directory = staged
+            .file
+            .path()
+            .parent()
+            .ok_or("Rust codegraph has no staging directory")?;
+        let mut payload = tempfile::tempfile_in(directory)
+            .map_err(|error| format!("cannot stage Rust codegraph payload {}: {error}", output.display()))?;
+        // The printer settings keep the producer's and the consumer's declaration identities equal.
+        with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!({
+            let mut declarations = Vec::new();
+            crate::rust_graph_records::declarations(tcx, digests, &mut declarations);
+            incan_codegraph::artifact::write_rust_graph(
+                header,
+                declarations,
+                Path::new(&self.root),
+                &mut payload,
+                staged.file.as_file_mut(),
+                |sink| match crate::rust_graph_bodies::references(tcx, sink) {
+                    ControlFlow::Continue(()) => Ok(()),
+                    ControlFlow::Break(error) => Err(error),
+                },
+            )
+        })))
+        .map_err(|error| format!("cannot stage Rust codegraph {}: {error}", output.display()))?;
         Ok(StagedObservation { graph: staged, abi })
     }
 

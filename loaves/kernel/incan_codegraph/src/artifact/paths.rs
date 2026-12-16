@@ -7,7 +7,38 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::GraphArtifactError;
-use crate::CodegraphRecord;
+use crate::{CodegraphHeaderRecord, CodegraphRecord};
+
+/// Scope export-local links to the graph's package and version.
+pub(super) fn identity_scope(header: &CodegraphHeaderRecord) -> String {
+    header
+        .package
+        .as_ref()
+        .map(|package| {
+            format!(
+                "{}@{}",
+                package.name.as_deref().unwrap_or_default(),
+                package.version.as_deref().unwrap_or_default()
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// Replace a physical source root in a Rust occurrence or another export-local ID.
+pub(super) fn physical_identity(id: &str, root: &Path, scope: &str) -> Option<String> {
+    let root = root.is_absolute().then(|| root.to_string_lossy())?;
+    id.contains(root.as_ref())
+        .then(|| scoped_identity(scope, id.replace(root.as_ref(), "@loaf").as_bytes()))
+}
+
+/// Hash one normalized identity using the artifact's established scope separator.
+fn scoped_identity(scope: &str, identity: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(scope.as_bytes());
+    digest.update([0]);
+    digest.update(identity);
+    format!("graph:{:x}", digest.finalize())
+}
 
 /// Map declarations from compiler-proven span-free identities and make every other local linkage opaque. File and
 /// call occurrence IDs remain export-local. An ID containing an absolute producer root is rewritten for portability.
@@ -18,17 +49,19 @@ pub(super) fn identities(
     let scope = records
         .iter()
         .find_map(|record| match record {
-            CodegraphRecord::Header(header) => header.package.as_ref().map(|package| {
-                format!(
-                    "{}@{}",
-                    package.name.as_deref().unwrap_or_default(),
-                    package.version.as_deref().unwrap_or_default()
-                )
-            }),
+            CodegraphRecord::Header(header) if header.package.is_some() => Some(identity_scope(header)),
             _ => None,
         })
         .unwrap_or_default();
-    let physical_root = root.is_absolute().then(|| root.to_string_lossy());
+    identities_in_scope(records, root, &scope)
+}
+
+/// Resolve the rewritten IDs in a set of link targets under an already selected package scope.
+pub(super) fn identities_in_scope(
+    records: &[CodegraphRecord],
+    root: &Path,
+    scope: &str,
+) -> Result<BTreeMap<String, String>, GraphArtifactError> {
     let mut result = BTreeMap::new();
     for record in records {
         let value = serde_json::to_value(record)?;
@@ -39,21 +72,18 @@ pub(super) fn identities(
             CodegraphRecord::Declaration(declaration)
                 if declaration.language == crate::CodegraphLanguage::Incan && declaration.stable_identity.is_some() =>
             {
-                serde_json::to_vec(&declaration.stable_identity)?
+                Some(scoped_identity(
+                    scope,
+                    &serde_json::to_vec(&declaration.stable_identity)?,
+                ))
             }
-            _ => {
-                let Some(root) = physical_root.as_deref().filter(|root| id.contains(*root)) else {
-                    result.insert(id.to_owned(), id.to_owned());
-                    continue;
-                };
-                id.replace(root, "@loaf").into_bytes()
-            }
+            _ => physical_identity(id, root, scope),
         };
-        let mut digest = Sha256::new();
-        digest.update(scope.as_bytes());
-        digest.update([0]);
-        digest.update(identity);
-        result.insert(id.to_owned(), format!("graph:{:x}", digest.finalize()));
+        if let Some(identity) = identity {
+            result.insert(id.to_owned(), identity);
+        } else {
+            result.remove(id);
+        }
     }
     Ok(result)
 }

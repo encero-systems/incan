@@ -1,7 +1,7 @@
 //! Crumb directory rows for the package origins projection and the graph record ranges.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Write};
 
 use super::super::{Entry, GRAPH_ARTIFACT_VERSION, GraphArtifactError, Index, PackageOrigin};
 use super::{Budget, MAX_PAYLOAD_BYTES, Value, columns::Cursor, decode_directory, encode_directory};
@@ -82,7 +82,7 @@ pub(in crate::artifact) fn decode_origins(bytes: &[u8]) -> Result<(Vec<PackageOr
 }
 
 /// Write a shared kind table, then bounded pages of contiguous ranges in payload order.
-pub(in crate::artifact) fn encode_index(index: Index) -> Result<Vec<u8>, GraphArtifactError> {
+pub(in crate::artifact) fn write_index(index: Index, output: &mut impl Write) -> Result<(), GraphArtifactError> {
     let distinct = index
         .entries
         .iter()
@@ -96,8 +96,9 @@ pub(in crate::artifact) fn encode_index(index: Index) -> Result<Vec<u8>, GraphAr
     let count = u64::try_from(index.entries.len()).map_err(|error| invalid(&error.to_string()))?;
     let names = Value::List(index.fields.into_iter().map(Value::Text).collect());
     let kinds = Value::List(distinct.into_iter().map(|kind| Value::Text(kind.to_owned())).collect());
-    let mut bytes = encode_directory(INDEX.0, INDEX.1, INDEX_FIELDS, vec![unsigned(count), names, kinds])
+    let directory = encode_directory(INDEX.0, INDEX.1, INDEX_FIELDS, vec![unsigned(count), names, kinds])
         .ok_or_else(|| invalid("cannot encode graph record directory"))?;
+    output.write_all(&directory)?;
     let mut entries = index.entries.into_iter();
     while let Some(first) = entries.next() {
         let rows = std::iter::once(first)
@@ -116,9 +117,9 @@ pub(in crate::artifact) fn encode_index(index: Index) -> Result<Vec<u8>, GraphAr
             .collect::<Result<Vec<_>, GraphArtifactError>>()?;
         let page = encode_directory(PAGE.0, PAGE.1, PAGE_FIELDS, vec![Value::List(rows)])
             .ok_or_else(|| invalid("cannot encode graph directory page"))?;
-        bytes.extend(page);
+        output.write_all(&page)?;
     }
-    Ok(bytes)
+    Ok(())
 }
 
 /// Read the complete directory and locate the first payload byte without decoding a payload.

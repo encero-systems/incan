@@ -7,15 +7,14 @@ mod store_rows;
 
 pub use store_rows::project_store_rows;
 
-use crate::CodegraphRecord;
+use crate::{CodegraphHeaderRecord, CodegraphRecord};
 use crumb::{
-    PayloadCodec, decode_graph_value, decode_index, decode_origins, encode_graph_value, encode_index, encode_origins,
-    read_first_row,
+    PayloadCodec, decode_graph_value, decode_index, decode_origins, encode_graph_value, encode_origins, read_first_row,
+    write_index,
 };
 use serde_json::Value;
-use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 /// Layout version of `.incngraph`. Independent Crumb origins and a paged range directory precede the record rows.
@@ -63,36 +62,69 @@ pub fn encode_graph(records: &[CodegraphRecord], root: &Path) -> Result<Vec<u8>,
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let ids = paths::identities(records, &root)?;
     let mut output = Vec::new();
-    write_graph_rows(records.iter(), &root, ids, &mut output)?;
+    let records = records.iter().map(|record| portable_record(record, &root, &ids));
+    write_portable_rows(records, &mut output)?;
     Ok(output)
 }
 
-/// Encode owned records into one output stream, releasing each typed record as its serialized row is produced.
-/// The byte layout is identical to `encode_graph`; the caller owns the output's publication boundary.
-pub fn write_owned_graph(
-    records: Vec<CodegraphRecord>,
+/// Stage each Rust occurrence as it is observed. Only files, modules, declarations and imports precede the body
+/// traversal. Their link rewrites are known before the first row, and Rust occurrences can link only to that prefix
+/// or to external declarations. An occurrence's own ID can therefore be normalized and forgotten at emission.
+///
+/// The caller supplies an empty private payload stream and a private destination. The directory must precede the
+/// payload on the wire, so only the completed graph is copied into the destination.
+pub fn write_rust_graph<P: Read + Write + Seek>(
+    header: CodegraphHeaderRecord,
+    declarations: Vec<CodegraphRecord>,
     root: &Path,
+    payload: &mut P,
     output: &mut impl Write,
+    occurrences: impl FnOnce(
+        &mut dyn FnMut(CodegraphRecord) -> Result<(), GraphArtifactError>,
+    ) -> Result<(), GraphArtifactError>,
 ) -> Result<(), GraphArtifactError> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let ids = paths::identities(&records, &root)?;
-    write_graph_rows(records.into_iter(), &root, ids, output)
+    let scope = paths::identity_scope(&header);
+    let ids = paths::identities_in_scope(&declarations, &root, &scope)?;
+    let mut rows = GraphRows::default();
+    {
+        let mut staged = BufWriter::with_capacity(64 * 1024, &mut *payload);
+        for record in std::iter::once(CodegraphRecord::Header(header)).chain(declarations) {
+            let wire = portable_record(&record, &root, &ids)?;
+            drop(record);
+            rows.append(wire, &mut staged)?;
+        }
+        occurrences(&mut |record| {
+            let id = match &record {
+                CodegraphRecord::Reference(reference) => &reference.id,
+                CodegraphRecord::Call(call) => &call.id,
+                _ => return Err(GraphArtifactError::Malformed("expected a Rust occurrence".into())),
+            };
+            let identity = paths::physical_identity(id, &root, &scope);
+            let mut wire = portable_record(&record, &root, &ids)?;
+            drop(record);
+            if let Some(identity) = identity {
+                wire["id"] = Value::String(identity);
+            }
+            rows.append(wire, &mut staged)
+        })?;
+        staged.flush()?;
+    }
+    rows.write_directory(output)?;
+    payload.rewind()?;
+    io::copy(payload, output)?;
+    Ok(())
 }
 
-/// Write the index ahead of its single packed row buffer, using the same codec for borrowed and owned inputs.
-fn write_graph_rows<R: Borrow<CodegraphRecord>>(
-    records: impl ExactSizeIterator<Item = R>,
+/// Normalize one compiler-owned record before it enters the shared artifact codec.
+fn portable_record(
+    record: &CodegraphRecord,
     root: &Path,
-    ids: BTreeMap<String, String>,
-    output: &mut impl Write,
-) -> Result<(), GraphArtifactError> {
-    let records = records.map(|record| {
-        let mut wire = serde_json::to_value(record.borrow())?;
-        drop(record);
-        paths::portable(&mut wire, root, &ids);
-        Ok(wire)
-    });
-    write_portable_rows(records, output)
+    ids: &BTreeMap<String, String>,
+) -> Result<Value, GraphArtifactError> {
+    let mut wire = serde_json::to_value(record)?;
+    paths::portable(&mut wire, root, ids);
+    Ok(wire)
 }
 
 /// Re-encode an authenticated seed reader's complete JSONL export with an empty source root.
@@ -125,13 +157,29 @@ fn write_portable_rows(
     records: impl Iterator<Item = Result<Value, GraphArtifactError>>,
     output: &mut impl Write,
 ) -> Result<(), GraphArtifactError> {
-    let mut fields = BTreeMap::new();
+    let mut rows = GraphRows::default();
     let mut payload = Vec::new();
-    let mut entries = Vec::with_capacity(records.size_hint().0);
-    let mut origins = BTreeSet::new();
-    let mut codecs = BTreeMap::new();
     for record in records {
-        let mut wire = record?;
+        rows.append(record?, &mut payload)?;
+    }
+    rows.write_directory(output)?;
+    output.write_all(&payload)?;
+    Ok(())
+}
+
+/// Keep only the metadata needed to locate and decode previously written rows.
+#[derive(Default)]
+struct GraphRows {
+    fields: BTreeMap<String, u32>,
+    entries: Vec<Entry>,
+    origins: BTreeSet<PackageOrigin>,
+    codecs: BTreeMap<String, PayloadCodec>,
+    offset: u64,
+}
+
+impl GraphRows {
+    /// Encode one portable row and retain its range only after the payload stream accepts the bytes.
+    fn append(&mut self, mut wire: Value, payload: &mut impl Write) -> Result<(), GraphArtifactError> {
         let object = wire
             .as_object_mut()
             .ok_or_else(|| GraphArtifactError::Malformed("expected graph object".into()))?;
@@ -144,30 +192,39 @@ fn write_portable_rows(
             _ => return Err(GraphArtifactError::Malformed("invalid graph record identity".into())),
         };
         if matches!(kind.as_str(), "reference" | "call" | "import") {
-            package_origins(&wire, &mut origins)?;
+            package_origins(&wire, &mut self.origins)?;
         }
-        let document = encode_graph_value(wire, &mut fields)?;
-        let bytes = payload_codec(&mut codecs, &kind)?
+        let document = encode_graph_value(wire, &mut self.fields)?;
+        let bytes = payload_codec(&mut self.codecs, &kind)?
             .write(&id, document)
             .ok_or_else(|| GraphArtifactError::Malformed("cannot encode graph Crumb row".into()))?;
-        entries.push(Entry {
+        let length = u64::try_from(bytes.len()).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?;
+        let end = self
+            .offset
+            .checked_add(length)
+            .ok_or_else(|| GraphArtifactError::Malformed("graph payload range overflow".into()))?;
+        payload.write_all(&bytes)?;
+        self.entries.push(Entry {
             kind,
             id,
-            offset: u64::try_from(payload.len()).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?,
-            length: u64::try_from(bytes.len()).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?,
+            offset: self.offset,
+            length,
         });
-        payload.extend_from_slice(&bytes);
+        self.offset = end;
+        Ok(())
     }
-    let mut names: Vec<_> = fields.into_iter().collect();
-    names.sort_by_key(|(_, index)| *index);
-    let index = Index {
-        fields: names.into_iter().map(|(name, _)| name).collect(),
-        entries,
-    };
-    output.write_all(&encode_origins(origins)?)?;
-    output.write_all(&encode_index(index)?)?;
-    output.write_all(&payload)?;
-    Ok(())
+
+    /// Write the established origins row and directory pages before the caller appends the payload.
+    fn write_directory(self, output: &mut impl Write) -> Result<(), GraphArtifactError> {
+        let mut names: Vec<_> = self.fields.into_iter().collect();
+        names.sort_by_key(|(_, index)| *index);
+        let index = Index {
+            fields: names.into_iter().map(|(name, _)| name).collect(),
+            entries: self.entries,
+        };
+        output.write_all(&encode_origins(self.origins)?)?;
+        write_index(index, output)
+    }
 }
 
 /// Read a graph file's package origins from its first Crumb row, ahead of the record index.
@@ -389,13 +446,14 @@ fn crumb_model(kind: &str) -> Option<(&'static [u8], &'static str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GraphArtifact, GraphArtifactError, crumb_model, encode_graph, reencode_graph, write_owned_graph};
+    use super::{GraphArtifact, GraphArtifactError, crumb_model, encode_graph, reencode_graph, write_rust_graph};
     use crate::{
         CODEGRAPH_SCHEMA_VERSION, CodegraphFileRecord, CodegraphHeaderRecord, CodegraphLanguage, CodegraphMode,
         CodegraphProvenance, CodegraphRecord,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
+    use std::io::Cursor;
     use std::path::Path;
 
     #[test]
@@ -630,14 +688,54 @@ mod tests {
 
     /// The staged Rust producer and the release's graph refresh both use the same portable row and index layout.
     #[test]
-    fn owned_graph_writer_preserves_the_wire_bytes() -> Result<(), GraphArtifactError> {
-        let records = origin_records()?;
-        let root = Path::new(".");
+    fn streaming_graph_writers_preserve_the_wire_bytes() -> Result<(), GraphArtifactError> {
+        let root = Path::new("/graph-streaming-test");
+        let mut records = origin_records()?.into_iter();
+        let Some(CodegraphRecord::Header(mut header)) = records.next() else {
+            return Err(GraphArtifactError::Malformed("test graph has no header".into()));
+        };
+        header.languages = vec![CodegraphLanguage::Rust];
+        let file = CodegraphRecord::File(CodegraphFileRecord {
+            id: "file:/graph-streaming-test/src/lib.rs".into(),
+            language: CodegraphLanguage::Rust,
+            path: "/graph-streaming-test/src/lib.rs".into(),
+            size_bytes: 0,
+            provenance: CodegraphProvenance::Source,
+            degraded: false,
+        });
+        let mut prefix = vec![file];
+        let mut occurrences = Vec::new();
+        for record in records {
+            match record {
+                CodegraphRecord::Reference(mut reference) => {
+                    reference.language = CodegraphLanguage::Rust;
+                    reference.id.push_str(":/graph-streaming-test");
+                    reference.target_id = Some("file:/graph-streaming-test/src/lib.rs".into());
+                    occurrences.push(CodegraphRecord::Reference(reference));
+                }
+                CodegraphRecord::Call(mut call) => {
+                    call.language = CodegraphLanguage::Rust;
+                    occurrences.push(CodegraphRecord::Call(call));
+                }
+                CodegraphRecord::Import(mut import) => {
+                    import.language = CodegraphLanguage::Rust;
+                    prefix.push(CodegraphRecord::Import(import));
+                }
+                _ => {}
+            }
+        }
+        let records = std::iter::once(CodegraphRecord::Header(header.clone()))
+            .chain(prefix.iter().chain(&occurrences).cloned())
+            .collect::<Vec<_>>();
         let expected = encode_graph(&records, root)?;
+        let mut payload = Cursor::new(Vec::new());
         let mut streamed = Vec::new();
-        write_owned_graph(records, root, &mut streamed)?;
+        write_rust_graph(header, prefix, root, &mut payload, &mut streamed, |sink| {
+            occurrences.into_iter().try_for_each(sink)
+        })?;
         assert_eq!(streamed, expected);
 
+        let expected = encode_graph(&origin_records()?, Path::new("."))?;
         let records = GraphArtifact::decode(&expected)?.records(Path::new(""), "")?;
         let mut transport = Vec::new();
         for record in records {
@@ -679,7 +777,8 @@ mod tests {
                 })
                 .collect(),
         };
-        let mut encoded = super::encode_index(index)?;
+        let mut encoded = Vec::new();
+        super::write_index(index, &mut encoded)?;
         let length = encoded.len();
         encoded.extend(b"payload");
         let (index, consumed) = super::decode_index(&encoded)?;
