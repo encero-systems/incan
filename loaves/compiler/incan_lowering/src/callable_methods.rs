@@ -1,7 +1,7 @@
 //! Native callable forwarding selected from complete checked standard adoptions.
 
 use incan_lang::lang::callables;
-use incan_mir_plan_native::{EnumDeclaration, FunctionSlot, ModelDeclaration, PlanType, RvalueKind, StatementKind};
+use incan_mir_plan_native::{EnumDeclaration, ModelDeclaration, PlanType};
 use incan_semantics_core::body_ir::{BodyIrModule, callable_slot_owner};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
@@ -99,45 +99,47 @@ pub fn callable_methods(
     Err("unsupported Body IR unavailable native callable source body".into())
 }
 
-/// Attach the native callable implementation only for a nominal that an emitted view actually erases.
-/// Generic and ordinary calls through the same adopter keep using their direct source methods.
-pub fn retain_stored_adopter_bridges(
-    constructors: &ConstructorIndex,
+/// Retain the checked caller's exact owning view once per concrete nominal.
+pub(crate) fn retain_boxed_adopter(
+    program: &crate::program_context::ProgramContext,
+    owner: i64,
+    signature: &[PlanType],
+) -> Result<(), String> {
+    use std::collections::btree_map::Entry;
+
+    let mut adopters = program.boxed_callable_adopters.lock().map_err(|why| why.to_string())?;
+    match adopters.entry(owner) {
+        Entry::Vacant(slot) => {
+            slot.insert(signature.to_vec());
+        }
+        Entry::Occupied(slot) if slot.get() != signature => {
+            return Err("unsupported native stored adopter with conflicting callable ABIs".into());
+        }
+        Entry::Occupied(_) => {}
+    }
+    Ok(())
+}
+
+/// Publish source ABI bridges only for nominal owners that a checked owning view erases.
+pub(crate) fn declare_boxed_adopter_bridges(
+    program: &crate::program_context::ProgramContext,
     module: &BodyIrModule,
     intrinsics: &[EnumDeclaration],
     unions: &[IncanType],
-    functions: &[FunctionSlot],
     models: &mut [ModelDeclaration],
 ) -> Result<(), String> {
-    for statement in functions
-        .iter()
-        .flat_map(|function| function.blocks.iter())
-        .flat_map(|block| &block.statements)
-    {
-        let StatementKind::Assign(_, value) = &statement.kind else {
-            continue;
-        };
-        let RvalueKind::UnsizeTraitObject(
-            _,
-            PlanType::Boxed(referent),
-            PlanType::Closure(required) | PlanType::ExclusiveClosure(required),
-        ) = &value.kind
-        else {
-            continue;
-        };
-        let [PlanType::Model(owner, _)] = referent.as_slice() else {
-            continue;
-        };
-        let index = table_position(*owner);
+    let selected = std::mem::take(&mut *program.boxed_callable_adopters.lock().map_err(|why| why.to_string())?);
+    for (owner, required) in selected {
+        let index = table_position(owner);
         let model = models
             .get_mut(index)
             .ok_or("invalid native stored callable adopter index")?;
         if model.callable_method.is_empty() {
-            let (method, signature, _) = callable_methods(constructors, module, index, intrinsics, unions)?;
+            let (method, signature, _) = callable_methods(&program.constructors, module, index, intrinsics, unions)?;
             model.callable_method = method;
             model.callable_signature = signature;
         }
-        if model.callable_signature != *required {
+        if model.callable_signature != required {
             return Err("unsupported native stored adopter without its exact callable ABI".into());
         }
     }

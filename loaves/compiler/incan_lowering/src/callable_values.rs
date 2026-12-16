@@ -806,18 +806,10 @@ fn boxed_callable_adopter(
     view: PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let boxed = PlanType::Boxed(vec![carrier.clone()]);
+    let declaration = crate::model_construction::box_value_declaration(carrier, span);
+    let boxed = declaration.return_type.clone();
     let owner = temporary(builder, boxed.clone(), span);
-    crate::calls::instantiated_external_call(
-        builder,
-        "std::boxed::Box::new",
-        vec![carrier.clone()],
-        vec![carrier],
-        boxed.clone(),
-        vec![value],
-        owner.clone(),
-        span,
-    )?;
+    crate::calls::emit_instantiated_external(builder, declaration, vec![value], owner.clone())?;
     unsize_callable(builder, read_place(owner, true, span), boxed, view, span)
 }
 
