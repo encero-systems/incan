@@ -14,7 +14,7 @@ use crate::library_declaration_index::{
     FactRange, decode_fact_ranges, decode_library_signature_cells, decode_library_symbols, encode_fact_ranges,
     encode_library_signature_cells, encode_library_symbols,
 };
-use crate::library_declaration_rows::archive::{ArchivedDeclaration, DeclarationIdentities};
+use crate::library_declaration_rows::archive::{ArchivedDeclaration, DeclarationIdentities, SignatureSelection};
 use crate::library_declaration_rows::{
     LibraryDeclarationKind, emitted_signature_cell, library_declaration_schema_hash,
     library_declaration_schema_selector,
@@ -25,6 +25,7 @@ use crate::library_fact_values::library_fact_value_schema;
 use crate::library_metadata::{library_metadata_schema_hash, library_metadata_schema_selector};
 use crate::library_name_facts;
 use crate::library_runtime_facts;
+use crate::shared_signature_extents::{self, Extent, MappedExtents, SignatureExtentWriter};
 use crate::source_position_records::{runtime_anchors, source_position_schema};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -54,6 +55,7 @@ const VOCABULARY_IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0e";
 const INSTALL_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0f";
 const INSTALL_IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x10";
 const CONTRACT_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x11";
+const SHARED_EXTENTS_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x12";
 const NAMED_RECORDS_DOMAIN: &[u8] = b"incan.library.named-records/2\0";
 const CRUMB_REFERENCE_ROW: &[u8] = b"CRMB\x01\x01\x00";
 const MAX_PREFIX: usize = 96;
@@ -266,22 +268,50 @@ fn hash_named_record(hash: &mut Sha256, key: &str, digest: &[u8; 32]) {
 
 /// Encode the publisher's exact record bytes followed by a keyed Crumb directory and its length.
 pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String> {
+    let records = records
+        .into_iter()
+        .map(|record| (record.key(), record.family, record.value))
+        .collect();
+    encode_transport(records, None)
+}
+
+/// Pack independently authenticated implementation cells beside their owning standard-Loaf archives.
+pub fn encode_shared(
+    records: Vec<(String, RecordFamily, Vec<u8>)>,
+    writer: &mut SignatureExtentWriter,
+) -> Result<(Vec<u8>, String), String> {
+    encode_transport(records, Some(writer))
+}
+
+/// Choose only the physical placement. Logical records and their model and revision checks stay identical.
+fn encode_transport(
+    mut ordered: Vec<(String, RecordFamily, Vec<u8>)>,
+    shared: Option<&mut SignatureExtentWriter>,
+) -> Result<(Vec<u8>, String), String> {
     let mut typed_install = false;
     let mut typed_contract = false;
-    let mut ordered = Vec::with_capacity(records.len());
-    for record in records {
-        if record.family == RecordFamily::InstallRecord {
+    for (key, family, value) in &ordered {
+        if *family == RecordFamily::InstallRecord {
             let (schema, _) = crate::library_install_record::schema()?;
-            typed_install |= record.value.starts_with(schema);
+            typed_install |= value.starts_with(schema);
         }
-        if record.family == RecordFamily::ContractMetadata && record.index == 0 {
+        if *family == RecordFamily::ContractMetadata && split_address(key)?.1 == 0 {
             let (schema, _) = crate::library_contract_record::schema()?;
-            typed_contract |= record.value.starts_with(schema);
+            typed_contract |= value.starts_with(schema);
         }
-        ordered.push((record.key(), record.family, record.value));
     }
     ordered.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    let signatures = shared_signatures(&ordered)?;
+    let use_atlas = typed_contract && shared.is_some();
+    let signatures = shared_signatures(&ordered, use_atlas)?;
+    let extents = if signatures.is_empty() || !use_atlas {
+        Vec::new()
+    } else {
+        let writer = shared.ok_or("missing shared signature writer")?;
+        signatures
+            .keys()
+            .map(|cell| writer.select(cell))
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let profile = match (typed_contract, typed_install, signatures.is_empty()) {
         (true, install, empty) => DirectoryProfile::Contract {
             install,
@@ -315,7 +345,7 @@ pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String>
             .ok_or_else(|| format!("empty or invalid schema for compiler record `{key}`"))?;
         // Keep the logical revision shared with the Bakery. Only the transport uses archive-local identity slots.
         let start = output.len();
-        if schema.shared_implementations {
+        if schema.shared_implementations || (!extents.is_empty() && schema.declaration) {
             let cell = emitted_signature_cell(payload)?;
             let slot = signatures.get(&payload[cell.clone()]).copied();
             identities.write_implementation(payload, cell, slot, &mut output)?;
@@ -333,7 +363,7 @@ pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String>
         ));
         previous = Some(key);
     }
-    let index = encode_directory(kinds, ranges, identities.into_symbols(), signatures, profile)?;
+    let index = encode_directory(kinds, ranges, identities.into_symbols(), signatures, &extents, profile)?;
     let length = wire_length(index.len())?;
     if length > MAX_INDEX_BYTES {
         return Err("library record set index exceeds its byte limit".into());
@@ -344,12 +374,19 @@ pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String>
     Ok((output, directory_digest))
 }
 
-/// Assign one deterministic slot per byte-equal typed Rust implementation cell with multiple readers.
-fn shared_signatures(records: &[(String, RecordFamily, Vec<u8>)]) -> Result<BTreeMap<&[u8], usize>, String> {
-    let schema = shared_schema(RecordFamily::TraitImplementation, DirectoryProfile::TypedSurface)?;
+/// Select local duplicates or typed extents worth sharing across the complete standard publication.
+fn shared_signatures(
+    records: &[(String, RecordFamily, Vec<u8>)],
+    use_atlas: bool,
+) -> Result<BTreeMap<&[u8], usize>, String> {
     let mut duplicates = BTreeMap::new();
     for (key, family, bytes) in records {
-        if *family != RecordFamily::TraitImplementation {
+        if !use_atlas && *family != RecordFamily::TraitImplementation {
+            continue;
+        }
+        let (_, ordinal, _) = split_address(key)?;
+        let schema = shared_schema(*family, DirectoryProfile::TypedSurface)?.at(ordinal)?;
+        if !schema.declaration {
             continue;
         }
         let payload = schema
@@ -358,8 +395,11 @@ fn shared_signatures(records: &[(String, RecordFamily, Vec<u8>)]) -> Result<BTre
         let cell = &payload[emitted_signature_cell(payload)?];
         let mut framed = cell;
         let value = read_frame(&mut framed)?;
-        if framed.is_empty() && value.starts_with(CRUMB_REFERENCE_ROW) {
-            duplicates.entry(cell).and_modify(|seen| *seen = true).or_insert(false);
+        if framed.is_empty() && value.starts_with(CRUMB_REFERENCE_ROW) && (!use_atlas || cell.len() >= 64) {
+            duplicates
+                .entry(cell)
+                .and_modify(|seen| *seen = true)
+                .or_insert(use_atlas);
         }
     }
     Ok(duplicates
@@ -376,9 +416,11 @@ fn encode_directory(
     ranges: Vec<FactRange>,
     identities: Vec<String>,
     signatures: BTreeMap<&[u8], usize>,
+    extents: &[Extent],
     profile: DirectoryProfile,
 ) -> Result<Vec<u8>, String> {
     let mut index = match profile {
+        DirectoryProfile::Contract { .. } if !extents.is_empty() => SHARED_EXTENTS_DIRECTORY_VERSION,
         DirectoryProfile::Contract { .. } => CONTRACT_DIRECTORY_VERSION,
         DirectoryProfile::SharedInstallImplementations => INSTALL_IMPLEMENTATION_DIRECTORY_VERSION,
         DirectoryProfile::TypedInstall => INSTALL_DIRECTORY_VERSION,
@@ -399,8 +441,12 @@ fn encode_directory(
     )?;
     append_symbols(&mut index, identities)?;
     if profile.shared_implementations() {
-        let cells = signatures.into_keys().map(<[u8]>::to_vec).collect();
-        let encoded = encode_library_signature_cells(cells)?;
+        let encoded = if extents.is_empty() {
+            let cells = signatures.into_keys().map(<[u8]>::to_vec).collect();
+            encode_library_signature_cells(cells)?
+        } else {
+            shared_signature_extents::encode(extents)?
+        };
         index.extend_from_slice(&wire_length(encoded.len())?.to_le_bytes());
         index.extend(encoded);
     }
@@ -661,7 +707,7 @@ pub struct PublishedFactSet {
     file: File,
     entries: Vec<PublishedEntry>,
     identities: Vec<String>,
-    signatures: Vec<Vec<u8>>,
+    signatures: SignatureCells,
     directory_digest: String,
     directory_bytes: u64,
 }
@@ -670,7 +716,24 @@ pub struct PublishedFactSet {
 struct Directory {
     entries: Vec<PublishedEntry>,
     identities: Vec<String>,
-    signatures: Vec<Vec<u8>>,
+    signatures: SignatureCells,
+}
+
+/// Offer the same borrowed signature selection for both archive-local and installation-wide extents.
+#[derive(Debug)]
+enum SignatureCells {
+    Inline(Vec<Vec<u8>>),
+    Mapped(MappedExtents),
+}
+
+impl SignatureSelection for SignatureCells {
+    /// Resolve a slot only when a consumer reads its declaration range.
+    fn select(&self, slot: usize) -> Result<&[u8], String> {
+        match self {
+            Self::Inline(cells) => cells.select(slot),
+            Self::Mapped(cells) => cells.select(slot),
+        }
+    }
 }
 
 /// A checked row extent and its independently verifiable byte identity.
@@ -720,7 +783,7 @@ impl PublishedFactSet {
             entries,
             identities,
             signatures,
-        } = decode_directory(&bytes, start).map_err(|error| invalid(&path, &error))?;
+        } = decode_directory(&bytes, start, &path).map_err(|error| invalid(&path, &error))?;
         Ok(Self {
             file,
             entries,
@@ -858,11 +921,11 @@ impl PublishedFactSet {
 
 impl PublishedEntry {
     /// Match the exact fetched bytes against the admitted directory before any reader interprets the value.
-    fn read(&self, file: &mut File, identities: &[String], signatures: &[Vec<u8>]) -> io::Result<Vec<u8>> {
+    fn read(&self, file: &mut File, identities: &[String], signatures: &SignatureCells) -> io::Result<Vec<u8>> {
         let mut header = [0; MAX_PREFIX];
         let bytes = if self.schema.declaration {
             let physical = read_range(file, self.start, self.length, &[])?;
-            let row = if self.schema.shared_implementations {
+            let row = if self.schema.shared_implementations || matches!(signatures, SignatureCells::Mapped(_)) {
                 ArchivedDeclaration::read_implementation(&physical, identities, signatures)
             } else {
                 ArchivedDeclaration::read(&physical, identities)
@@ -895,10 +958,12 @@ impl PublishedEntry {
 }
 
 /// Restore the logical key order and contiguous ranges without touching any record payloads.
-fn decode_directory(bytes: &[u8], end: u64) -> Result<Directory, String> {
-    let (profile, data) = if let Some(data) = bytes.strip_prefix(CONTRACT_DIRECTORY_VERSION) {
+fn decode_directory(bytes: &[u8], end: u64, archive: &Path) -> Result<Directory, String> {
+    let external = bytes.strip_prefix(SHARED_EXTENTS_DIRECTORY_VERSION);
+    let contract = external.or_else(|| bytes.strip_prefix(CONTRACT_DIRECTORY_VERSION));
+    let (profile, data) = if let Some(data) = contract {
         let (&flags, rest) = data.split_first().ok_or("missing contract directory flags")?;
-        if flags > 3 {
+        if flags > 3 || (external.is_some() && flags & 2 == 0) {
             return Err("unsupported contract directory flags".into());
         }
         (
@@ -942,18 +1007,25 @@ fn decode_directory(bytes: &[u8], end: u64) -> Result<Directory, String> {
     let (identities, data) = read_symbols(data)?;
     let (signatures, schemas_and_ranges) = if profile.shared_implementations() {
         let (table, data) = read_directory_table(data)?;
-        let signatures = decode_library_signature_cells(table)?;
-        if signatures.is_empty()
-            || signatures.windows(2).any(|pair| pair[0] >= pair[1])
-            || !kinds
+        if external.is_none()
+            && !kinds
                 .iter()
                 .any(|kind| kind == RecordFamily::TraitImplementation.as_str())
         {
-            return Err("invalid library signature dictionary".into());
+            return Err("invalid library signature directory".into());
         }
+        let signatures = if external.is_some() {
+            SignatureCells::Mapped(MappedExtents::open(archive, table)?)
+        } else {
+            let signatures = decode_library_signature_cells(table)?;
+            if signatures.is_empty() || signatures.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err("invalid library signature dictionary".into());
+            }
+            SignatureCells::Inline(signatures)
+        };
         (signatures, data)
     } else {
-        (Vec::new(), data)
+        (SignatureCells::Inline(Vec::new()), data)
     };
     let mut unique = BTreeSet::new();
     if identities.iter().any(|name| name.is_empty() || !unique.insert(name)) {

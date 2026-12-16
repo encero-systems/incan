@@ -89,6 +89,21 @@ impl DeclarationIdentities {
     }
 }
 
+/// A signature slot authenticates its bytes before use, whether local or in a shared immutable publication.
+pub(crate) trait SignatureSelection {
+    /// Borrow the exact cell selected by the admitted archive directory.
+    fn select(&self, slot: usize) -> Result<&[u8], String>;
+}
+
+impl SignatureSelection for Vec<Vec<u8>> {
+    /// Resolve a checked slot into the archive's original inline signature table.
+    fn select(&self, slot: usize) -> Result<&[u8], String> {
+        self.get(slot)
+            .map(Vec::as_slice)
+            .ok_or("unknown archived signature slot".into())
+    }
+}
+
 /// A checked row replacement plan borrowing the authenticated directory and one physical extent.
 pub struct ArchivedDeclaration<'a> {
     patches: Vec<(usize, &'a str)>,
@@ -107,12 +122,11 @@ impl<'a> ArchivedDeclaration<'a> {
     pub fn read_implementation(
         mut physical: &'a [u8],
         symbols: &'a [String],
-        signatures: &'a [Vec<u8>],
+        signatures: &'a dyn SignatureSelection,
     ) -> Result<Self, String> {
         let slot = read_length(&mut physical)?;
         let signature = if let Some(slot) = slot.checked_sub(1) {
-            let cell = signatures.get(slot).ok_or("unknown archived signature slot")?;
-            Some((read_length(&mut physical)?, cell.as_slice()))
+            Some((read_length(&mut physical)?, signatures.select(slot)?))
         } else {
             None
         };
