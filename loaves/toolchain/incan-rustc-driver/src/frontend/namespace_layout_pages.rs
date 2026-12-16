@@ -7,20 +7,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 use incan_frontend::body_ir::retained_dependency_call_targets;
 use incan_frontend::checker_records::{NamespaceDeclarationUse, NamespacePlanningSource};
 use incan_frontend::typechecker::executable_frames::nominal_planning::{decode_nominal_frames, encode_nominal_frames};
-use incan_frontend::typechecker::executable_frames::{
-    NamespaceDefaultRows, namespace_plan_scope_digests, open_namespace_plan_roster,
-};
+use incan_frontend::typechecker::executable_frames::{NamespaceDefaultRows, NamespacePlanRoster};
 use incan_lowering::{PlanFrameSource, RecordedLayouts, namespace_plan_frames};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
 use incan_semantics_core::semantic_digest::{DigestError, enum_layout_witness, model_layout_witness};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, encode_incan_symbol_identity};
 use internal_models::NamespaceReference;
+use internal_models_native::namespace_layout_output_directory;
 use internal_models_native::namespace_layout_records::{
     LayoutWitness, NamespaceLayoutRecord, NamespacePlanningProjection, NamespacePreparationRecord, PlanFrameWitness,
     encode_namespace_layouts,
 };
 use internal_models_native::namespace_nominal_records::NominalFrameFacts;
-use internal_models_native::{MappedView, namespace_layout_output_directory};
 use sha2::{Digest, Sha256};
 
 use super::graph_scope_access::GraphScopeAccess;
@@ -46,7 +44,8 @@ pub(super) struct SelectedPlanning {
     opened: OnceLock<Result<NamespaceLayoutRecord, String>>,
     layouts: OnceLock<Result<Vec<LayoutWitness>, String>>,
     preparation: OnceLock<Result<NamespacePreparationRecord, String>>,
-    defaults: OnceLock<Result<(MappedView, NamespaceDefaultRows), String>>,
+    roster: OnceLock<Result<NamespacePlanRoster, String>>,
+    defaults: OnceLock<Result<NamespaceDefaultRows, String>>,
 }
 
 impl std::fmt::Debug for SelectedPlanning {
@@ -76,6 +75,7 @@ impl SelectedPlanning {
             opened: OnceLock::new(),
             layouts: OnceLock::new(),
             preparation: OnceLock::new(),
+            roster: OnceLock::new(),
             defaults: OnceLock::new(),
         }
     }
@@ -87,25 +87,32 @@ impl SelectedPlanning {
 
     /// Select only the scope ranges used by the already admitted companion.
     pub(super) fn scope_extents(&self) -> Result<Vec<NamespaceReference>, String> {
-        let declarations = self.read()?.declarations()?;
         let source = &self.reference.key.identity;
-        namespace_plan_scope_digests(declarations.0.as_bytes(), source)?
-            .into_iter()
-            .map(|digest| self.scopes.locate(source, &digest))
+        self.roster()?
+            .scope_digests()?
+            .map(|digest| self.scopes.locate(source, digest))
             .collect()
+    }
+
+    /// Share the admitted roster extent between the declaration, scope and default consumers.
+    fn roster(&self) -> Result<&NamespacePlanRoster, String> {
+        self.roster
+            .get_or_init(|| NamespacePlanRoster::open(self.read()?.declarations()?, &self.reference.key.identity))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     /// Decode the compact roster, with graph binding reads attributed to each exact consumer.
     fn plan_roster(&self, demand: Option<&str>) -> Result<BodyIrModule, String> {
-        let declarations = self.read()?.declarations()?;
+        let roster = self.roster()?;
         let source = &self.reference.key.identity;
         let reason = demand.unwrap_or("native Plan roster");
         let _span = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::decode_namespace_plan_roster",
-            module = source.as_str(), reason, bytes = declarations.0.len(),
+            module = source.as_str(), revision = self.reference.value_digest.as_str(), reason, bytes = roster.bytes().len(),
         )
         .entered();
-        open_namespace_plan_roster(declarations.0.as_bytes(), source, demand, |digest, reason, owner| {
+        roster.declarations(demand, |digest, reason, owner| {
             tracing::trace_span!(
                 target: "incan::invocation", "incan_rustc_driver::demand_declaration_bindings",
                 module = source.as_str(), reason, owner,
@@ -135,22 +142,13 @@ impl SelectedPlanning {
         slot: usize,
         rebindings: &incan_frontend::body_ir::CallRebindings,
     ) -> Result<&DefaultComputation, String> {
-        let (mapped, rows) = self
+        let roster = self.roster()?;
+        let rows = self
             .defaults
-            .get_or_init(|| {
-                let mapped = self.read()?.declarations()?;
-                let rows = NamespaceDefaultRows::open(mapped.0.as_bytes())?;
-                Ok((mapped, rows))
-            })
+            .get_or_init(|| roster.defaults())
             .as_ref()
             .map_err(Clone::clone)?;
-        rows.read(
-            mapped.0.as_bytes(),
-            frame,
-            slot,
-            &self.reference.key.identity,
-            rebindings,
-        )
+        rows.read(roster.bytes(), frame, slot, &self.reference.key.identity, rebindings)
     }
 
     /// Open the exact selected address and validate its binding to the same executable namespace.

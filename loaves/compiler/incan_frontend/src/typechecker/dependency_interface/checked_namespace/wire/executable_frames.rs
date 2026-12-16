@@ -17,7 +17,7 @@ pub mod nominal_planning;
 mod planning_roster;
 
 pub use planning_roster::{
-    NamespaceDefaultRows, encode_namespace_plan_roster, has_deferred_declaration, namespace_plan_scope_digests,
+    NamespaceDefaultRows, NamespacePlanRoster, encode_namespace_plan_roster, has_deferred_declaration,
     open_namespace_plan_roster,
 };
 
@@ -688,6 +688,13 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
         },
     )?;
     let planning = encode_namespace_plan_roster(source, &mut module, &packed, &[])?;
+    assert!(planning.starts_with(b"CRMB"));
+    assert!(
+        open_namespace_plan_roster(&planning, "other.incn", None, |_, _, _| {
+            Err("opened scope for a different source".into())
+        })
+        .is_err()
+    );
     let default_rows = NamespaceDefaultRows::open(&planning)?;
     let native = open_namespace_plan_roster(&planning, source, None, |_, reason, owner| {
         Err(format!(
