@@ -44,6 +44,8 @@ pub mod library_runtime_facts;
 pub mod library_trait_implementation;
 /// Typed storage for independently selected Loaf module type scopes.
 pub mod library_type_scope;
+/// Typed vocabulary registration and provider grammar records.
+pub mod library_vocabulary_facts;
 pub use internal_models_bindings::render_compiler_facts;
 pub mod manifest_cache;
 pub mod namespace_headers;
