@@ -16,6 +16,9 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+mod signature_pack;
+use signature_pack::SignaturePack;
+
 const EXPORT_SCHEMA: &str = "incan.compiler-record-export/2";
 
 /// Return the checked registry projection to the Oven inspection command that selected its library.
@@ -124,6 +127,7 @@ pub(crate) fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
     manifests.sort();
     let mut records = Vec::new();
     let mut catalogs = BTreeMap::<String, CapabilityCatalog>::new();
+    let mut sharing = SignaturePack::select(installed)?;
     for path in manifests {
         let marker = fs::read(&path)?;
         let manifest_digest = format!("{:x}", Sha256::digest(&marker));
@@ -134,11 +138,23 @@ pub(crate) fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
             .and_then(|name| name.to_str())
             .ok_or_else(|| format!("manifest has no UTF-8 profile directory: {}", path.display()))?;
         let catalog = matches!(profile, "debug" | "release").then(|| catalogs.entry(profile.to_owned()).or_default());
-        export_manifest(output, profile, &path, &manifest_digest, &name, &mut records, catalog)?;
+        export_manifest(
+            output,
+            profile,
+            &path,
+            &manifest_digest,
+            &name,
+            &mut records,
+            catalog,
+            sharing.as_mut(),
+        )?;
+    }
+    if let Some(sharing) = sharing {
+        sharing.finish()?;
     }
     for (profile, catalog) in catalogs {
         let (key, value) = catalog.encode(&profile)?;
-        write_object(output, key, value, &mut records)?;
+        write_object(output, key, &value, &mut records)?;
     }
     records.sort_by(|left, right| left.key.cmp(&right.key));
     if typed {
@@ -189,10 +205,23 @@ fn export_manifest(
     name: &str,
     records: &mut Vec<ExportedRecord>,
     mut catalog: Option<&mut CapabilityCatalog>,
+    sharing: Option<&mut SignaturePack>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let prefix = format!("loaf/{profile}/{name}");
     let (baked, receipt) = PublishedFactSet::open_for_admission(path, manifest_digest)?;
     let mut verification = RecordContentVerification::default();
+    let destination = sharing
+        .as_ref()
+        .and_then(|sharing| sharing.destination(path))
+        .filter(|_| {
+            baked.keys().any(|key| {
+                key.split('/')
+                    .next()
+                    .and_then(internal_models_native::library_declaration_rows::LibraryDeclarationKind::from_name)
+                    .is_some()
+            })
+        });
+    let mut packed = Vec::new();
     for pair in baked.into_records() {
         let (key, value) = pair?;
         verification.record(&key, &value)?;
@@ -201,9 +230,20 @@ fn export_manifest(
         {
             catalog.insert(name, &value)?;
         }
-        write_object(output, format!("{prefix}/{key}"), value, records)?;
+        write_object(output, format!("{prefix}/{key}"), &value, records)?;
+        if destination.is_some() {
+            let kind = key.split('/').next().ok_or("missing shared signature record kind")?;
+            let family = RecordFamily::ALL
+                .into_iter()
+                .find(|family| family.as_str() == kind)
+                .ok_or("unregistered packed compiler record kind")?;
+            packed.push((key, family, value));
+        }
     }
     verification.verify(&receipt.record_content)?;
+    if let (Some(sharing), Some(destination)) = (sharing, destination) {
+        sharing.publish(&destination, packed)?;
+    }
     Ok(())
 }
 
@@ -211,10 +251,10 @@ fn export_manifest(
 fn write_object(
     output: &Path,
     key: String,
-    bytes: Vec<u8>,
+    bytes: &[u8],
     records: &mut Vec<ExportedRecord>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let revision = format!("{:x}", Sha256::digest(&bytes));
+    let revision = format!("{:x}", Sha256::digest(bytes));
     let object = format!("objects/{revision}");
     let path = output.join(&object);
     if path.exists() {
@@ -222,7 +262,7 @@ fn write_object(
             return Err(format!("compiler-record object collision at {}", path.display()).into());
         }
     } else {
-        fs::write(&path, &bytes)?;
+        fs::write(&path, bytes)?;
     }
     records.push(ExportedRecord { key, revision, object });
     Ok(())
