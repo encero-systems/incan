@@ -335,6 +335,11 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
                 &["incan_native_runtime::checked_json_result"],
             ),
         ],
+    )?;
+    verify_checked_program("async def main() -> None:\n    print(7)\n", "async-entry-unit")?;
+    verify_checked_program(
+        "async def main() -> Result[None, str]:\n    print(7)\n    return Ok(None)\n",
+        "async-entry-result",
     )
 }
 
