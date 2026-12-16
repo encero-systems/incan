@@ -459,6 +459,7 @@ impl CheckedUnit<'_> {
                     directory: self.captured_sources.clone(),
                     texts: captured_texts,
                     documentation: Arc::clone(&native_documentation),
+                    ..Default::default()
                 },
                 project_root: &self.project_root,
             },

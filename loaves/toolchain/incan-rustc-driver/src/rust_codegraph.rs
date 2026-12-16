@@ -497,8 +497,12 @@ impl rustc_driver::Callbacks for Observer {
         krate: &mut rustc_ast::Crate,
     ) -> rustc_driver::Compilation {
         if let Some(written) = &self.mixed
-            && let Err(error) =
-                crate::declarations::mixed_items(krate, &written.written.plan, &compiler.sess.psess.attr_id_generator)
+            && let Err(error) = crate::declarations::mixed_items(
+                krate,
+                &written.written.plan,
+                &compiler.sess.psess.attr_id_generator,
+                None,
+            )
         {
             compiler.sess.dcx().fatal(error.to_string());
         }
