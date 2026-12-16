@@ -25,7 +25,7 @@ pub use wire::{
     executable_scope_value, restore_executable_body_value, restore_executable_module_value,
     restore_executable_scope_value, to_atom, to_cell,
 };
-pub(crate) use wire::{Project as CheckedCellProjection, callable_fields as callable_projection};
+pub(crate) use wire::{Project as CheckedCellProjection, callable_fields as callable_projection, install_projection};
 
 /// Durable checked surface of one editable source namespace.
 ///

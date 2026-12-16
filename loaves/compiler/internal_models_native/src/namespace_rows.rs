@@ -515,6 +515,21 @@ pub fn encode_prepared_checked_projection(
     reader.write(logical(value)?, &mut graph_read_budget_at_depth(EXECUTABLE_DEPTH)?)
 }
 
+/// Write a Loaf publication whose fixed dictionary includes all checked callable and API method fields.
+pub(crate) fn encode_complete_checked_projection(
+    reader: &PreparedWireReader,
+    value: &NamespaceAtom,
+) -> Result<Vec<u8>, String> {
+    let mut shape = NamespaceShape {
+        method_reads: true,
+        result_dependencies: true,
+        ..NamespaceShape::default()
+    };
+    let mut value = logical_with_shape(value, &mut shape)?;
+    extensions::complete(&mut value, &shape)?;
+    reader.write(value, &mut graph_read_budget_at_depth(EXECUTABLE_DEPTH)?)
+}
+
 /// Admit the exact authored root and reference closure before restoring the compiler's logical cells.
 pub fn decode_checked_projection(
     root: &[u8],
