@@ -63,7 +63,6 @@ from unit_rust import compile_library_unit, prepare_native
 from unit_transport import CompilerSourceCapture
 from callable_products import desugared_by_a_dependency, select_graph_rust_facts
 from compiler_rust_records import bind_program_rust_records, needs_program_rust_records, supports_rust_records
-from home_paths import bakery as selected_bakery
 from unit_freshness import Key, descriptor_digest, fingerprint, unit_key, unit_key_and_reach
 from unit_sources import SourceGraph
 from observation import FileMetadata, SourceReading, file_metadata, trace
@@ -289,7 +288,7 @@ pub def obtain(
     preparation = match prepared:
         Some(found) => found
         None => prepare_program(
-            epoch, request_view, console, selected_home, unit_options, scheduled_origin, source_readings,
+            store, epoch, request_view, console, selected_home, unit_options, scheduled_origin, source_readings,
             count_providers=report_lowering,
         )?
     ready = preparation.unit
@@ -610,10 +609,11 @@ def index_baked_program(
 
 
 pub def prepare_program(
-    epoch: Borrowed[BuildEpoch], view: str, console: str, selected_home: Option[SelectedHome], unit_options: str,
-    scheduled_origin: str, source_readings: Option[Rc[Dict[str, SourceReading]]], count_providers: bool = false,
+    store: Path, epoch: Borrowed[BuildEpoch], view: str, console: str, selected_home: Option[SelectedHome],
+    unit_options: str, scheduled_origin: str, source_readings: Option[Rc[Dict[str, SourceReading]]],
+    count_providers: bool = false,
 ) -> Result[PreparedProgram, str]:
-    """Prepare the unit and collect its graph once under the pinned compiler and private source lease."""
+    """Prepare the unit once against the request store, pinned compiler and private source lease."""
     preparing = begin_work()
     home = program_home(selected_home)?
     mut toolchain = home.toolchain.clone()
@@ -667,7 +667,6 @@ pub def prepare_program(
             let collected: Borrowed[Option[SourceGraph]] = graph
             if let Some(reached) = collected:
                 if needs_program_rust_records(ready, reached)?:
-                    store = selected_bakery()?
                     prior = store_result(snapshot(store, body_graph_view(view, ready)?))?
                     origin = source_origin(ready)
                     rust_graph = Some(prior.clone())
