@@ -12,6 +12,8 @@ those locations in the requesting project's paths.
 """
 
 from native_job_pool import charge_compiler
+from compile_admission import authorize_compile
+from unit_freshness import compile_inputs
 from rust::std::io import Write, stderr, stdout
 from rust::std::process import Stdio, id
 from rust::std::string import String as RustString
@@ -102,9 +104,11 @@ pub def compile_or_replay(
     companion = warning_companion(certificate)
     withdraw(companion)
     arguments = invocation + ["--certify", certificate.0] + options
+    permit = authorize_compile(unit.package, unit.profile, compile_inputs(unit, key)?)?
     compiled = match scoped:
         true => mixed_completion(unit, toolchain, arguments, Path(invocation[1]), output)
         false => completed(toolchain, arguments)
+    permit.finish()?
     if unit.kind in ["program", "test"]:
         show_compiler_warnings(take_sdk_link_diagnostic().encode(), toolchain.console)?
     refusal = compiled?

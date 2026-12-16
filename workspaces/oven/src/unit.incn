@@ -114,6 +114,7 @@ pub model UnitDescription:
     # The shared Rust source selection and reconciled compiler reads stay in Oven's request.
     pub mixed_rust: Option[RustFacet] = None
     pub mixed_rust_digest: str = ""
+    pub mixed_rust_sources: int = 0
     # A relaxed expansion can execute but carries no proof of the complete inputs needed for reuse.
     pub mixed_rust_refusal: str = ""
     # A linked native dependency is local to this request and cannot authorize reusable compiler products.

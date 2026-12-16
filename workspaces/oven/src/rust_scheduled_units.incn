@@ -1,0 +1,261 @@
+"""Run graph-ready unit workers and authorize their compiler requests under the scheduler's budget."""
+
+from rust::std::cell import RefCell
+from rust::std::env import current_exe
+from rust::std::process import Child, Command, Stdio
+from rust::std::rc import Rc
+from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result
+from apple_sdk import defer_sdk_link_diagnostic
+from compile_admission import WorkerCompile, compile_channel, scheduled_compile_channel
+from compiler_worker import collect_console
+from files import json_text, read_json
+from loaf_local_graph import LocalDemand, LocalFacet
+from observation import trace
+from publication import publish
+from request_environment import get_or, rust_environment
+from rust_activation import DependencyDomain
+from rust_build import BuiltUnit, RustBuild, prepared_build, rust_output, selected_toolchain
+from rust_caller_plan import CallerPlan, read_caller_plan
+from rust_manifest import rust_facet
+from rust_registry import selected_registry
+from rust_scheduler import RustUnitSchedule
+from rust_target import target_configuration
+from rust_unit_receipts import receipt_document, receipt_units
+from rust_units import blocking_unit, caller_graph, prepare_unit_library
+from rust_worker_reply import RustWorkerReply, completed_scheduled_unit
+
+
+model RunningUnit:
+    """One active scheduled unit process and its private reply path."""
+
+    child: Rc[RefCell[Child]]
+    result: Path
+    compile: WorkerCompile
+
+
+model ActiveRustUnits:
+    """Keep live workers reachable until the scheduler has reaped them."""
+
+    workers: Dict[int, RunningUnit] = {}
+
+
+pub def schedule_rust_dependencies(
+    facets: list[LocalFacet],
+    request: RustBuild,
+    root: Path,
+    output: Path,
+    callers: CallerPlan,
+) -> Result[Dict[str, bool], str]:
+    """
+    Compile graph-ready dependencies in isolated one-facet workers, then return for serial identity integration.
+
+    1. Exclude the target root, whose library and binaries remain the final serial unit.
+    2. Start ready facets with the completed dependency receipt; admit compilation only on request.
+    3. Consume one terminal reply per process and release the private exchange after the workers have stopped.
+    """
+    dependencies = [facet for facet in facets if not (
+        facet.project == root.0
+        and facet.domain == DependencyDomain.Target
+    )]
+    if len(dependencies) < 2:
+        return Ok({})
+    io_result(output.mkdir(true, true))?
+    exchange = io_result(TemporaryDirectory.try_new_with("oven-rust-units-", "", Some(output)))?
+    mut active = ActiveRustUnits()
+    result = settle_rust_dependencies(dependencies, request, exchange.path(), active, callers)
+    for item in active.workers.values():
+        _ = item.compile.close()
+    for item in active.workers.values():
+        # An operational error can return before the other children are reaped. The exchange still belongs to them.
+        _ = item.child.borrow_mut().wait()
+    return result
+
+
+def settle_rust_dependencies(
+    dependencies: list[LocalFacet],
+    request: RustBuild,
+    directory: Path,
+    mut active: BorrowedMut[ActiveRustUnits],
+    callers: CallerPlan,
+) -> Result[Dict[str, bool], str]:
+    """Settle the admitted graph and return completed units' reuse status in graph order."""
+    mut schedule = RustUnitSchedule.start(dependencies)
+    mut built: Dict[str, BuiltUnit] = {}
+    mut failed: Dict[str, str] = {}
+    mut reasons: Dict[str, str] = {}
+    while not schedule.done():
+        for position in schedule.admit():
+            facet = dependencies[position]
+            trace(f"Rust scheduler dispatched {facet.key()} active={schedule.active_count()}")
+            blocker = blocking_unit(facet, failed)
+            if blocker != "":
+                failed[facet.key()] = blocker
+                reasons[facet.key()] = f"{facet.project}: blocked by {blocker}"
+                schedule.finish(position)?
+                continue
+            active.workers[position] = start_scheduled_unit(position, facet, request, built, directory, callers)?
+        if schedule.done():
+            break
+        if schedule.stalled():
+            return Err("the local Rust units depend on each other in a cycle")
+        mut retained: Dict[int, RunningUnit] = {}
+        mut progressed = false
+        for position in sorted([position for position in active.workers.keys()]):
+            item = active.workers[position].clone()
+            match item.child.borrow_mut().try_wait().map_err((error) => f"cannot wait for Rust unit: {error}")?:
+                None => retained[position] = item
+                Some(status) =>
+                    progressed = true
+                    facet = dependencies[position]
+                    outcome = completed_scheduled_unit(item.result, facet.key(), status)
+                    trace(f"Rust scheduler completed {facet.key()} success={outcome.is_ok()}")
+                    match outcome:
+                        Err(reason) =>
+                            failed[facet.key()] = facet.project
+                            unit = f"{facet.package}@{facet.version} ({facet.domain.value()})"
+                            reasons[facet.key()] = f"{unit}:\n{reason}"
+                        Ok(unit) => built[facet.key()] = unit
+                    schedule.finish(position)?
+        active.workers = retained
+        admit_compiles(schedule, active)?
+        if not progressed and schedule.active_count() > 0:
+            sleep(Duration.from_millis(20))
+    mut reports: list[str] = []
+    for facet in dependencies:
+        if facet.key() in reasons:
+            reports.append(reasons[facet.key()])
+    if len(reports) > 0:
+        body = "\n\n".join(reports)
+        return Err(f"{len(reports)} of {len(dependencies)} scheduled Rust units did not compile:\n\n{body}")
+    return Ok({key: built[key].reused for key in built.keys()})
+
+
+def admit_compiles(
+    mut schedule: BorrowedMut[RustUnitSchedule], mut active: BorrowedMut[ActiveRustUnits],
+) -> Result[None, str]:
+    """Collect requests after freshness, then grant the ready envelopes in unit order."""
+    positions = sorted([position for position in active.workers.keys()])
+    mut held = 0
+    for position in positions:
+        mut request = active.workers[position].clone()
+        request.compile.observe()?
+        held += request.compile.held
+        active.workers[position] = request
+    for position in positions:
+        mut request = active.workers[position].clone()
+        if request.compile.pending > 0 and schedule.authorize(held, request.compile.pending):
+            request.compile.grant()
+            held += request.compile.held
+            active.workers[position] = request
+    return Ok(None)
+
+
+def start_scheduled_unit(
+    position: int,
+    facet: LocalFacet,
+    request: RustBuild,
+    built: Dict[str, BuiltUnit],
+    directory: Path,
+    callers: CallerPlan,
+) -> Result[RunningUnit, str]:
+    """Start one internal worker with an atomic receipt of exactly the dependencies already completed."""
+    inputs = directory.joinpath(f"{position}.inputs.json")
+    result = directory.joinpath(f"{position}.result.json")
+    mut plan: Option[JsonValue] = None
+    if len(callers.providers.keys()) > 0:
+        plan = Some(callers.document())
+    publish(inputs, json_text(receipt_document(built, true, plan))?)?
+    executable = scheduler_executable()?
+
+    mut command = Command.new(executable)
+    command.arg("__rust-unit").arg(facet.key()).arg(inputs.0).arg(result.0).arg(request.project)
+    command.arg("--profile").arg(request.profile)
+    if not request.default_features:
+        command.arg("--no-default-features")
+    if request.all_features:
+        command.arg("--all-features")
+    if len(request.features) > 0:
+        command.arg("--features").arg(",".join(request.features))
+    for name in sorted([name for name in request.substitutes.keys()]):
+        command.arg("--substitute").arg(f"{name}={request.substitutes[name]}")
+    rust_environment(command)
+    channel, input = compile_channel()?
+    command.stdin(input).stdout(Stdio.null()).stderr(Stdio.null())
+    child = command.spawn().map_err((error) => f"cannot start scheduled build for {facet.project}: {error}")?
+    return Ok(RunningUnit(
+        child=Rc.new(RefCell.new(child)), result=result, compile=WorkerCompile.start(channel),
+    ))
+
+
+def scheduler_executable() -> Result[str, str]:
+    """
+    Select an explicit worker or the active executable after the caller authorizes process delegation; a running
+    program that cannot be located is refused with the cause.
+    """
+    configured = get_or("OVEN_ENGINE_BINARY", "")
+    if configured != "":
+        return Ok(configured)
+    found = current_exe().map_err((error) => f"the Rust unit scheduler cannot locate the running Oven: {error}")?
+    return Ok(str(found.to_string_lossy().into_owned()))
+
+
+pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, reply: Path) -> Result[RustWorkerReply, str]:
+    """Compile exactly one parent-admitted facet against its completed dependency receipt."""
+    scheduled_compile_channel()?
+    defer_sdk_link_diagnostic()
+    mut worker_request = prepared_build(request)?
+    root = Path(worker_request.project).resolve().map_err((error) => f"cannot {error.message()}")?
+    demand = LocalDemand(
+        project=root.0,
+        domain=DependencyDomain.Target,
+        features=worker_request.features,
+        defaults=worker_request.default_features,
+        all_features=worker_request.all_features,
+    )
+    facets = caller_graph(demand, target_configuration(worker_request.rustc)?, worker_request)?
+    worker_request.registry = selected_registry(worker_request.registry, facets, worker_request.profile)?
+    mut selected: Option[LocalFacet] = None
+    for facet in facets:
+        if facet.key() == facet_key:
+            selected = Some(facet)
+    pending = match selected:
+        None => return Err(f"scheduled Rust facet is absent: {facet_key}")
+        Some(found) => found
+
+    document = read_json(inputs)?
+    callers = match document.get("caller_plan"):
+        Some(plan) => read_caller_plan(plan)?
+        None => CallerPlan()
+    facet = callers.select(pending)
+    built = receipt_units(document, inputs, true)?
+    search = ordered_search_before(facets, facet_key, built)
+    declared = rust_facet(facet.project, true, worker_request.manifests)?
+    output = rust_output(root, worker_request.profile)
+    if declared.library.endswith(".rs"):
+        return Ok(RustWorkerReply(
+            outcome=prepare_unit_library(facet, declared, output, worker_request, built, search, callers),
+        ))
+    # Incan providers use the compiler's existing console sinks. Their text travels in the same terminal reply.
+    mut toolchain = selected_toolchain(worker_request)?
+    toolchain.console = reply.0
+    worker_request.toolchain = Some(toolchain)
+    outcome = prepare_unit_library(facet, declared, output, worker_request, built, search, callers)
+    streams = collect_console(reply.0)?
+    return Ok(RustWorkerReply(outcome=outcome, output=streams[0], errors=streams[1]))
+
+
+def ordered_search_before(facets: list[LocalFacet], selected: str, built: Dict[str, BuiltUnit]) -> list[str]:
+    """Recreate the serial search order before one selected facet from completed keyed receipts."""
+    mut search: list[str] = []
+    for facet in facets:
+        if facet.key() == selected:
+            break
+        if facet.key() in built:
+            unit = built[facet.key()]
+            search = search + [unit.directory] + unit.search
+    return search

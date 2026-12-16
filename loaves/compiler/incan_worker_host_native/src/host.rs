@@ -658,8 +658,8 @@ fn bind_host(settings: &HostSettings, selection: Option<Selection>, footprint: i
     };
     if let Some(selection) = selection {
         let clock = trace_begin(host.observer.is_some());
-        let admitted = Retention::register(selection, settings.socket.clone()).and_then(|retention| {
-            retention.admit(footprint, &settings.ready)?;
+        let admitted = Retention::register(selection, settings.socket.clone(), footprint).and_then(|retention| {
+            retention.admit(&settings.ready)?;
             Ok(retention)
         });
         if let (Some(emitter), Some(clock)) = (&host.observer, clock) {

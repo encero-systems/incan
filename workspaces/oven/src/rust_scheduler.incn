@@ -1,30 +1,22 @@
-"""Admit ready local Rust units within the host's CPU and declared memory budgets."""
+"""Schedule ready local units and admit compiler requests within the host memory budget."""
 
-from rust::std::process import Command, Stdio
-from rust::std::string import String as RustString
-from rust::std::thread import available_parallelism
-from request_environment import get_or
-from std.fs import Path
+from pub::incan_platform.probes import allowed_cpus
+from engine_resources import BudgetSettings, HostReading, ResourceLimits
 from loaf_local_graph import LocalFacet
+from native_job_pool import selected_compile_jobs
 
 
-# A lowering activation may retain the compiler's largest semantic and native planning state.
-pub const LOWERING_RESERVATION_BYTES: int = 6442450944
-# Other project and standard units retain at most the ordinary compiler-worker footprint.
-pub const UNIT_RESERVATION_BYTES: int = 2147483648
-# Where the label, the value and its unit sit in a `/proc/meminfo` line such as `MemTotal: VALUE kB`.
-const MEMINFO_LABEL_WORD: int = 0
-const MEMINFO_VALUE_WORD: int = 1
-const MEMINFO_UNIT_WORD: int = 2
+# An unreadable budget permits one compiler request at a time.
+const UNAVAILABLE_MEMORY: int = 1
 
 
 pub class RustUnitSchedule:
     """
     Own one dependency scheduler's pending, active and completed partitions.
 
-    A position appears in exactly one partition. Admission moves only ready positions from pending to active and never
-    exceeds either the selected job count or the host-memory budget. Completion moves exactly one active position to
-    the completed key set, which may make its dependents ready immediately.
+    A position appears in exactly one partition. Dispatch moves only ready positions from pending to active and never
+    exceeds the selected job count. The scheduler grants compilation after freshness has been decided. Completion
+    moves one active position to the completed key set, which may make its dependents ready immediately.
     """
 
     facets: list[LocalFacet]
@@ -32,7 +24,7 @@ pub class RustUnitSchedule:
     active: list[int] = []
     completed: set[str] = set()
     jobs: int
-    memory: int
+    pub memory: int
 
     @staticmethod
     pub def start(facets: list[LocalFacet], jobs: int = 0, memory: int = -1) -> RustUnitSchedule:
@@ -40,30 +32,22 @@ pub class RustUnitSchedule:
         mut selected_jobs = jobs.clone()
         if selected_jobs <= 0:
             selected_jobs = scheduler_jobs()
-        mut selected_memory = memory.clone()
-        if selected_memory < 0:
-            selected_memory = scheduler_memory()
         return RustUnitSchedule(
             facets=facets,
             pending=[position for position in range(len(facets))],
             jobs=selected_jobs,
-            memory=selected_memory,
+            memory=memory,
         )
 
     pub def admit(mut self) -> list[int]:
-        """Move every currently ready position that fits beside active reservations into the active partition."""
+        """Start ready workers up to the selected job count, leaving memory uncharged until compiler entry."""
         mut chosen: list[int] = []
-        mut held = self.held_memory()
         mut count = len(self.active)
         for position in self.pending:
             if not self.ready(position) or count >= self.jobs:
                 continue
-            reservation = unit_reservation(self.facets[position])
-            if count > 0 and self.memory > 0 and held + reservation > self.memory:
-                continue
             chosen.append(position)
             count += 1
-            held += reservation
         self.pending = [position for position in self.pending if position not in chosen]
         self.active.extend(chosen)
         return chosen
@@ -93,6 +77,13 @@ pub class RustUnitSchedule:
         """The number of admitted workers whose terminal completion has not been integrated."""
         return len(self.active)
 
+    pub def authorize(mut self, held: int, requested: int) -> bool:
+        """Read the working budget once at the first compile miss, keeping replay independent of the host probes."""
+        if self.memory < 0:
+            self.memory = scheduler_memory()
+        return compile_fits(self.memory, held, requested)
+
+
     def ready(self, position: int) -> bool:
         """Whether every local dependency of one pending facet has reached a terminal completion."""
         for edge in self.facets[position].local:
@@ -100,65 +91,18 @@ pub class RustUnitSchedule:
                 return false
         return true
 
-    def held_memory(self) -> int:
-        """Sum the declared reservations of active facets without observing process RSS as policy."""
-        mut total = 0
-        for position in self.active:
-            total += unit_reservation(self.facets[position])
-        return total
-
-
-pub def unit_reservation(facet: LocalFacet) -> int:
-    """Reserve 6 GiB for lowering and 2 GiB for every other project or standard unit."""
-    if facet.package == "incan_lowering" or facet.project.endswith("/incan_lowering"):
-        return LOWERING_RESERVATION_BYTES
-    return UNIT_RESERVATION_BYTES
+pub def compile_fits(memory: int, held: int, requested: int) -> bool:
+    """Permit one compile alone, and admit additional compiles only within the working budget."""
+    return held == 0 or held + requested <= memory
 
 
 def scheduler_jobs() -> int:
-    """Select `INCAN_JOBS` when valid, otherwise the host's available CPU count, with one as the floor."""
-    configured = get_or("INCAN_JOBS", "")
-    if digits_only(configured) and configured != "":
-        selected = int(configured)
-        if selected > 0:
-            return selected
-    match available_parallelism():
-        Ok(count) => return int(count.get())
-        Err(_) => return 1
+    """Use the same selected share as the native pool, with one worker when the host probe is unavailable."""
+    return selected_compile_jobs(allowed_cpus().unwrap_or(1))
 
 
 def scheduler_memory() -> int:
-    """Read macOS or Linux physical memory; an unavailable probe fails closed to one 2 GiB unit at a time."""
-    match Command.new("/usr/sbin/sysctl").arg("-n").arg("hw.memsize").stderr(Stdio.null()).output():
-        Err(_) => pass
-        Ok(found) =>
-            if found.status.success():
-                match RustString.from_utf8(found.stdout):
-                    Err(_) => pass
-                    Ok(decoded) =>
-                        text = str(decoded).strip()
-                        if digits_only(text):
-                            return int(text)
-    meminfo = Path("/proc/meminfo")
-    if meminfo.is_file():
-        match meminfo.read_text("utf-8", "strict"):
-            Err(_) => pass
-            Ok(contents) =>
-                for line in contents.split("\n"):
-                    fields = [field for field in line.split(" ") if field != ""]
-                    if (
-                        len(fields) == 3 and fields[MEMINFO_LABEL_WORD] == "MemTotal:"
-                        and fields[MEMINFO_UNIT_WORD] == "kB" and digits_only(fields[MEMINFO_VALUE_WORD])
-                    ):
-                        return int(fields[MEMINFO_VALUE_WORD]) * 1024
-    return UNIT_RESERVATION_BYTES
-
-
-def digits_only(value: str) -> bool:
-    """Whether a nonempty string contains only ASCII decimal digits."""
-    if value == "":
-        return false
-    for character in value:
-        if character not in "0123456789":
-            return false
-    return true
+    """Select the coordinator's working budget, including the deployment and operator's bounds."""
+    match BudgetSettings.from_environment().and_then((settings) => ResourceLimits.select(HostReading.observe(), settings)):
+        Ok(limits) => return limits.memory_bytes
+        Err(_) => return UNAVAILABLE_MEMORY
