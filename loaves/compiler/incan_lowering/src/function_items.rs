@@ -475,10 +475,6 @@ fn item_signature(
     span: &SourceSpan,
     selected_name: Option<String>,
 ) -> Result<(String, PlanType), String> {
-    if parameters.len() != body.params.len() {
-        return Err("invalid Body IR function-item parameter count".into());
-    }
-    let mut signature = Vec::with_capacity(parameters.len() + 1);
     let generator = if selected_name.is_some() {
         builder.program.recorded.is_generator_for_role(
             template,
@@ -487,6 +483,37 @@ fn item_signature(
     } else {
         builder.program.recorded.is_generator(template)?
     };
+    let mut signature = checked_item_abi(parameters, body, generator, |ty| item_component(builder, ty))?;
+    let name = selected_name.unwrap_or_else(|| evaluator_name(module, body));
+    if body.is_async {
+        let result = signature.pop().ok_or("checked future item has no result")?;
+        let constructor = format!("{name}__incan_future");
+        let future = boxed_future_constructor(
+            constructor.clone(),
+            CalleeKind::Planned(name),
+            signature.clone(),
+            result.clone(),
+            span.clone(),
+        )?;
+        builder.synthesized.push(future);
+        signature.push(PlanType::Future(vec![result]));
+        return Ok((constructor.clone(), PlanType::FunctionItem(constructor, signature)));
+    }
+    // Generator entrypoints retain their ordinary constructor symbol beside the separately named producer.
+    Ok((name.clone(), PlanType::FunctionItem(name, signature)))
+}
+
+/// Select a named item's actual storage before packaging its environment or constructing its native operand.
+pub(crate) fn checked_item_abi(
+    parameters: &[CallableParam],
+    body: &Body,
+    generator: bool,
+    component: impl Fn(&IncanType) -> Result<PlanType, String>,
+) -> Result<Vec<PlanType>, String> {
+    if parameters.len() != body.params.len() {
+        return Err("invalid Body IR function-item parameter count".into());
+    }
+    let mut signature = Vec::with_capacity(parameters.len() + 1);
     for (index, parameter) in parameters.iter().enumerate() {
         let declared = &body.params[index];
         if parameter.input_access != declared.input_access {
@@ -496,7 +523,7 @@ fn item_signature(
             return Err("unsupported Body IR function-item parameter role".into());
         }
         validate_item_receiver(body, index, parameter)?;
-        let component = item_input(builder, &parameter.ty)?;
+        let component = component(&parameter.ty)?;
         let mut input = packed_input(
             component.clone(),
             parameter.kind,
@@ -516,24 +543,12 @@ fn item_signature(
         }
         signature.push(input);
     }
-    let result = item_result(builder, &body.return_type)?;
-    let name = selected_name.unwrap_or_else(|| evaluator_name(module, body));
-    if body.is_async {
-        let constructor = format!("{name}__incan_future");
-        let future = boxed_future_constructor(
-            constructor.clone(),
-            CalleeKind::Planned(name),
-            signature.clone(),
-            result.clone(),
-            span.clone(),
-        )?;
-        builder.synthesized.push(future);
-        signature.push(PlanType::Future(vec![result]));
-        return Ok((constructor.clone(), PlanType::FunctionItem(constructor, signature)));
-    }
+    let result = match generator_type(&body.return_type) {
+        Some(Ok(result)) if is_generator_type(&result) => result,
+        _ => component(&body.return_type)?,
+    };
     signature.push(result);
-    // Generator entrypoints retain their ordinary constructor symbol beside the separately named producer.
-    Ok((name.clone(), PlanType::FunctionItem(name, signature)))
+    Ok(signature)
 }
 
 /// A receiver parameter keeps its checked passing contract; any other parameter keeps its exact checked type.
@@ -562,6 +577,13 @@ fn validate_item_receiver(body: &Body, index: usize, parameter: &CallableParam) 
     Ok(())
 }
 
+/// Name the original function before a checked initializer can materialize it as a callable.
+pub(crate) fn original_item_name(module: &BodyIrModule, original: &Body) -> String {
+    use crate::decorator_caches::{DecoratorFrame, frame_name};
+
+    frame_name(evaluator_name(module, original), DecoratorFrame::Original)
+}
+
 /// Select the original through its checked initializer policy, never through operand inference.
 fn original_function_item(
     module: &BodyIrModule,
@@ -580,7 +602,7 @@ fn original_function_item(
     if !body.type_parameters.is_empty() {
         return Err("unsupported Body IR module decorator with type parameters".into());
     }
-    let original_name = format!("{}__incan_original", evaluator_name(module, body));
+    let original_name = original_item_name(module, body);
     item_signature(module, builder, parameters, body, body, span, Some(original_name))
 }
 
@@ -601,7 +623,7 @@ fn initialized_original_function_item(
     }
     let arguments = builder.type_arguments.clone();
     let closed = instantiate_declaration(original, &arguments, &[])?;
-    let original_name = format!("{}__incan_original", evaluator_name(module, &closed));
+    let original_name = original_item_name(module, &closed);
     item_signature(
         module,
         builder,

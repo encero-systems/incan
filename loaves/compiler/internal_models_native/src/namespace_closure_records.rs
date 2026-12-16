@@ -10,6 +10,8 @@ use super::{FrameFieldRead, FrameFormatFacts};
 pub struct CallableItemFacts {
     /// Checked declaration selected by the original named read.
     pub target: CanonicalSymbolId,
+    /// The initializer's authenticated reference to the original decorated callable.
+    pub original: bool,
     /// Ordered generic arguments already resolved by the checker.
     pub arguments: Vec<IncanType>,
     /// Checked slot whose contextual callable type selects the forwarder's inputs.

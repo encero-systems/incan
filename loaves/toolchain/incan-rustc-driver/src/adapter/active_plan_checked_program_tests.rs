@@ -190,6 +190,21 @@ const ALLOCATION_OPERATIONS: &str = concat!(
     "    assert callbacks.callback(7) == 12\n",
     "    return 0\n",
 );
+const DECORATOR_OPERATIONS: &str = concat!(
+    "static decorations: int = 0\n\n",
+    "def unchanged(func: Callable[(int) -> int]) -> Callable[(int) -> int]:\n    return func\n\n",
+    "def counted[F](func: F) -> F:\n    decorations += 1\n    return func\n\n",
+    "@unchanged\ndef double(value: int) -> int:\n    return 2 * value\n\n",
+    "@counted\ndef echo[T](value: T) -> T:\n    return value\n\n",
+    "def main() -> int:\n",
+    "    assert double(3) == 6\n",
+    "    assert double(4) == 8\n",
+    "    assert decorations == 0\n",
+    "    assert echo[int](7) == 7\n",
+    "    assert echo[int](8) == 8\n",
+    "    assert decorations == 1\n",
+    "    return 0\n",
+);
 const DECIMAL_OPERATIONS: &str = concat!(
     "def equal_values() -> bool:\n",
     "    a: decimal[4, 2] = 1.50d\n",
@@ -393,6 +408,11 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
         ALLOCATION_OPERATIONS,
         "allocation-operations",
         &[("link", &["std::boxed::Box::new"]), ("hold", &["std::boxed::Box::new"])],
+    )?;
+    verify_declared_calls(
+        DECORATOR_OPERATIONS,
+        "decorator-operations",
+        &[("__incan_binding", &["incan_native_runtime::initialize_binding"])],
     )
 }
 
