@@ -993,6 +993,7 @@ pub def install_driver(
     fields["search_index_crumb"] = JsonValue.bool(true)
     fields["checked_body_counts_crumb"] = JsonValue.bool(true)
     fields["captured_source_inputs"] = JsonValue.bool(true)
+    fields["captured_source_checks"] = JsonValue.bool(true)
     fields["worker_protocol_crumb"] = JsonValue.bool(true)
     fields["unit_descriptor_crumb"] = JsonValue.bool(true)
     fields["graph_executable_crumb"] = JsonValue.bool(true)

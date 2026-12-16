@@ -169,7 +169,8 @@ pub def check_program(
     """
     Describe and check one captured build reach without requesting code generation or a native selection. The check
     restores each unchanged checked body from the request view's records, from pages the view keeps between requests.
-    As a build does, its source ledger and projections use the bytes its capture read instead of reading them again.
+    As a build does, its source ledger, projections and compiler use the bytes its capture read instead of reading them
+    again: the compiler checks them from the directory the capture staged them in.
     """
     epoch = request_epoch(store, revision, captured, "check")?
     if len(epoch.roots) != 1:
@@ -179,6 +180,10 @@ pub def check_program(
     toolchain.console = console
     mut asked = requested_unit(Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard)?
     asked.source_readings = source_readings
+    # The compiler checks the bytes the capture read, staged as a build stages them, never the authored files (#4578).
+    # The staged directory lives until this check returns.
+    staged = CompilerSourceCapture.stage_check(toolchain, source_readings)?
+    toolchain.captured_source_directory = staged.path
     verify_scheduled_origin(asked, scheduled_origin)?
     mut ready = prepared_for(view, asked, toolchain)?
     if ready.trust_stop != "":
