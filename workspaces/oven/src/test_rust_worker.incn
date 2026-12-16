@@ -91,16 +91,34 @@ pub def test_editing_a_scheduled_rust_workers_reported_input_rebuilds_its_unit()
     extra = root.joinpath("first").joinpath("extra")
     make_directory(extra)?
     input = extra.joinpath("reading.txt")
-    write(rust_source(root, "first"), "pub fn value() -> &'static str { include_str!(\"../extra/reading.txt\") }\n")?
+    write(
+        rust_source(root, "first"),
+        f"// {root.name()}\n" + "pub fn value() -> &'static str { include_str!(\"../extra/reading.txt\") }\n",
+    )?
+    write(
+        rust_source(root, "second"),
+        f"// {root.name()}\n" + "pub fn value() -> &'static str { \"stable\" }\n",
+    )?
     for value in ["old", "new"]:
         write(input, value)?
         status, output, errors = build(project, root, value, "scheduled", "same")?
         assert status == 0, errors
         assert program_output(output)? == f"{value} stable\n"
+    status, output, errors = build(project, root, "unchanged", "scheduled", "same")?
+    assert status == 0, errors
+    assert program_output(output)? == "new stable\n"
+    cold = read(root.joinpath("old.trace"))?
+    unchanged = read(root.joinpath("unchanged.trace"))?
+    assert "compile admission unit=scheduled_first profile=debug incan=0 rust=1" in cold, cold
+    assert "compile admission unit=scheduled_second" in cold, cold
+    assert "compile admission unit=scheduled_first" not in unchanged, unchanged
+    assert "compile admission unit=scheduled_second" not in unchanged, unchanged
     edited = read(root.joinpath("new.trace"))?
     assert "unit scheduled_first rust: compiled identity=" in edited, edited
     assert "unit scheduled_second rust: compiled identity=" not in edited, edited
     assert "unit scheduled_second rust: reused identity=" in edited, edited
+    assert "compile admission unit=scheduled_first profile=debug incan=0 rust=1" in edited, edited
+    assert "compile admission unit=scheduled_second" not in edited, edited
     return require_no_exchange(root, project)
 
 

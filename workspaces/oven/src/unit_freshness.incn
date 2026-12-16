@@ -44,6 +44,7 @@ from standard_producers import stale_standard_refusal
 from unit_sources import SourceGraph, recorded_imports, source_graph
 from compiler_facts import admit_fact, fact_identity, rust_fact_identity
 from compiler_observations import CompilerObservations
+from compile_admission import CompileSources
 from rust_library_item_paths import declaration_set, mixed_rust_graph
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
@@ -192,6 +193,8 @@ pub model Key:
     pub source_modules: Option[list[str]] = None
     # In a capture-producing activation, the Rust key can attest the actual inputs used for this result.
     pub compiler_observations: Option[CompilerObservations] = None
+    # Request-only source counts. They affect admission and never affect an identity or its published record.
+    pub compile_inputs: Option[CompileSources] = None
 
     pub def replayed(self) -> str:
         """The identity of an outcome that renders source: the raw identity, or `digest` when they agree."""
@@ -671,7 +674,7 @@ pub def unit_key_with(
     # 1. An edit to any authored file the compilation reads changes the key; an untouched file costs no read.
     # A program or test unit's native code reads only positioned code, so comments that move no code are not its inputs.
     native = unit.kind in ["program", "test"]
-    sources = source_contents(unit, project, graph, native)?
+    sources, count = source_contents(unit, project, graph, native)?
     mut vocabulary: list[str] = []
     if let Some(vocab) = unit.vocab:
         vocabulary = ["vocabulary", vocabulary_facts(Path(vocab))?]
@@ -686,8 +689,9 @@ pub def unit_key_with(
     mut key = assembled(compiler, described, sources, artifacts, content_description, vocabulary)?
     mut replay = ""
     if native:
+        authored, _count = source_contents(unit, project, graph, false)?
         replay = assembled(
-            compiler, described, source_contents(unit, project, graph, false)?,
+            compiler, described, authored,
             artifacts, content_description, vocabulary,
         )?.digest
     mut descriptor = descriptor_digest(unit)?
@@ -707,6 +711,7 @@ pub def unit_key_with(
             descriptor=descriptor,
             compiler=key.compiler,
             replay=replay,
+            compile_inputs=Some(CompileSources(incan_files=count, rust_files=unit.mixed_rust_sources)),
         ),
     )
 
@@ -716,7 +721,7 @@ def source_contents(
     mut project: Ledger,
     graph: Option[SourceGraph],
     code: bool,
-) -> Result[list[str], str]:
+) -> Result[tuple[list[str], int], str]:
     """
     Resolve declared entries from their project and identify their roles without physical source locations.
 
@@ -732,6 +737,7 @@ def source_contents(
     else:
         entry_digest = project.digest(Path(unit.source))?
     mut contents = ["entry", entry_scope(Path(unit.source), root), entry_digest]
+    mut count = 1
     match graph:
         Some(collected) =>
             # The collection's own paths are physical; bind them under the physical root.
@@ -739,11 +745,13 @@ def source_contents(
             physical_project = declared.resolve().unwrap_or(declared)
             entry = Path(unit.source).resolve().unwrap_or(Path(unit.source)).0
             modules = [path for path in collected.read if path != entry and path != unit.source]
+            count += incan_sources(modules)
             contents.extend(source_inputs(modules, physical, project, code, Some(physical_project))?)
             contents.extend(["absent"] + absent_inputs(collected.absent, physical, physical_project))
         None =>
             # A project's shared library reads no test module, so editing a test never rebuilds it.
             modules = [path for path in unit_files(unit, project)? if path != unit.source and path not in unit.excluded_sources]
+            count += incan_sources(modules)
             contents.extend(source_inputs(modules, root, project, code)?)
     for entry in unit.program_entries:
         contents.extend(["program-entry"] + source_inputs([declared.joinpath(entry).0], root, project, project_root=Some(declared))?)
@@ -760,7 +768,25 @@ def source_contents(
     for clove in unit.cloves:
         for header in clove.public_headers:
             contents.extend(["clove-header", project.digest(Path(clove.root).joinpath(header))?])
-    return Ok(contents)
+    return Ok((contents, count))
+
+
+def incan_sources(paths: Borrowed[list[str]]) -> int:
+    """Count the source code files in this unit's selected inventory."""
+    mut count = 0
+    for path in paths:
+        if path.endswith(".incn"):
+            count += 1
+    return count
+
+
+pub def compile_inputs(unit: UnitDescription, key: Key) -> Result[CompileSources, str]:
+    """Use the exact keyed source count, listing authored files only for a unit without that evidence."""
+    if let Some(inventory) = key.compile_inputs:
+        return Ok(inventory)
+    mut project = source_ledger(unit)
+    files = unit_files(unit, project)?
+    return Ok(CompileSources(incan_files=incan_sources(files), rust_files=unit.mixed_rust_sources))
 
 
 pub def vocabulary_facts(path: Path) -> Result[str, str]:

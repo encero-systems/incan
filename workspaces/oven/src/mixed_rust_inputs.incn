@@ -61,6 +61,8 @@ pub def prepare_mixed_rust(unit: UnitDescription, toolchain: Toolchain) -> Resul
         # 3. Nothing in the portable key depends on where Oven stored the observations.
         mut ready = unit.clone()
         ready.mixed_rust_digest = key.digest
+        if let Some(inputs) = key.compile_inputs:
+            ready.mixed_rust_sources = inputs.rust_files
         ready.mixed_rust_refusal = key.refusal
         return Ok(ready)
     return Ok(unit)

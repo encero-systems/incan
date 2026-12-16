@@ -23,7 +23,10 @@ from rust_activation import DependencyDomain
 from rust_units import build_rust
 from rust_build import RustBuild, facet_slot, ordered, rust_output
 from rust_registry import read_registry_units
-from rust_scheduler import LOWERING_RESERVATION_BYTES, UNIT_RESERVATION_BYTES, RustUnitSchedule
+from rust_scheduler import RustUnitSchedule, compile_fits
+from compile_admission import CompileSources
+from native_job_pool import selected_compile_jobs
+from request_environment import EnvironmentEntry, begin_environment, end_environment
 from rust_target import decoded
 from scratch import scratch_directory
 from testing import run_rust_harness, test_sources
@@ -214,15 +217,17 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
 
 
 def verify_scheduler_policy() -> Result[None, str]:
-    """Admit newly ready work immediately and keep lowering within its larger memory reservation."""
+    """Start ready workers before admission, then budget only the requests that need compilation."""
+    for configured, expected in [("", 4), ("0", 4), ("2", 2), ("40", 4)]:
+        begin_environment(Some([EnvironmentEntry(name=b"INCAN_JOBS", value=configured.encode())]))
+        selected = selected_compile_jobs(4)
+        end_environment()
+        assert selected == expected, f"unexpected job share for {configured}"
+
     left = scheduling_facet("left")
     right = scheduling_facet("right")
     dependent = scheduling_facet("dependent", [LocalEdge(alias="left", project="left", domain=DependencyDomain.Target)])
-    mut schedule = RustUnitSchedule.start(
-        [left, right, dependent],
-        jobs=2,
-        memory=2 * UNIT_RESERVATION_BYTES,
-    )
+    mut schedule = RustUnitSchedule.start([left, right, dependent], jobs=2, memory=10)
     assert schedule.admit() == [0, 1]
     schedule.finish(0)?
     assert schedule.admit() == [2], "a newly ready unit waited for an unrelated active unit"
@@ -230,14 +235,15 @@ def verify_scheduler_policy() -> Result[None, str]:
     schedule.finish(1)?
     assert schedule.done()
 
-    lowering = scheduling_facet("incan_lowering")
-    ordinary = scheduling_facet("ordinary")
-    mut bounded = RustUnitSchedule.start([lowering, ordinary], jobs=2, memory=LOWERING_RESERVATION_BYTES)
-    assert bounded.admit() == [0], "lowering shared its six-GiB reservation"
-    bounded.finish(0)?
-    assert bounded.admit() == [1]
-    bounded.finish(1)?
-    assert bounded.done()
+    assert compile_fits(schedule.memory, 0, 9)
+    assert not compile_fits(schedule.memory, 9, 2)
+    assert compile_fits(schedule.memory, 9, 1)
+    assert compile_fits(schedule.memory, 0, 2)
+    large = CompileSources(rust_files=717).reservation("release")
+    small = CompileSources(rust_files=1).reservation("release")
+    assert large > small
+    assert CompileSources(rust_files=1).reservation("debug") >= 420233216
+    assert small >= 504004608
     return Ok(None)
 
 

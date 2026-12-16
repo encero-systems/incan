@@ -1,0 +1,193 @@
+"""Reserve a unit's working memory only when its existing freshness check requires compilation."""
+
+from rust::std::io import stdin
+from rust::std::os::fd import AsFd, OwnedFd
+from rust::std::os::unix::net import UnixStream
+from rust::std::process import Stdio
+from pub::incan_platform.ipc import Connection
+from decimal_text import digits_only
+from observation import trace
+
+
+pub model CompileSources:
+    """The authored source counts already selected for one compiler request."""
+
+    pub incan_files: int = 0
+    pub rust_files: int = 0
+
+    pub def reservation(self, profile: str) -> int:
+        """Reserve the measured request envelope for this source kind, count and profile."""
+        total = self.incan_files + self.rust_files
+        if self.rust_files == 0:
+            return band(total, profile_band(profile, INCAN_DEBUG, INCAN_RELEASE))
+        if self.incan_files == 0:
+            return band(total, profile_band(profile, RUST_DEBUG, RUST_RELEASE))
+        return band(total, profile_band(profile, MIXED_DEBUG, MIXED_RELEASE))
+
+
+pub def rust_sources(paths: Borrowed[list[str]]) -> CompileSources:
+    """Count Rust inputs from the compiler inventory without reading or listing their paths again."""
+    mut count = 0
+    for path in paths:
+        if path.endswith(".rs"):
+            count += 1
+    return CompileSources(rust_files=count)
+
+
+# These are upper envelopes of the observed requests, grouped by source kind and profile. A count between
+# observations uses the next measured size. Beyond the sample, reserve at least the last measured rate.
+const INCAN_DEBUG: FrozenList[tuple[int, int]] = [
+    (1, 641843200), (10, 1541636096), (12, 1633681408), (20, 2039005184),
+    (47, 2214150144), (422, 14695940096),
+]
+const INCAN_RELEASE: FrozenList[tuple[int, int]] = [
+    (1, 778797056), (3, 1282015232), (47, 2336604160), (422, 14759313408),
+]
+const RUST_DEBUG: FrozenList[tuple[int, int]] = [
+    (1, 441073664), (8, 564281344), (27, 590774272), (30, 893075456),
+    (44, 1202618368), (86, 1741766656), (211, 2508652544), (717, 7102382080),
+]
+const RUST_RELEASE: FrozenList[tuple[int, int]] = [
+    (1, 504004608), (8, 588759040), (21, 590168064), (27, 618512384), (30, 985055232),
+    (44, 1615265792), (86, 1851146240), (211, 3337535488), (717, 9434513408),
+]
+const MIXED_DEBUG: FrozenList[tuple[int, int]] = [
+    (3, 338640896), (9, 1426030592), (10, 1426030592), (48, 2457878528),
+    (61, 2748121088), (175, 3030351872),
+]
+const MIXED_RELEASE: FrozenList[tuple[int, int]] = [
+    (3, 336347136), (9, 1208369152), (10, 1211203584), (48, 2215804928),
+    (61, 2564980736), (175, 2991800320),
+]
+
+const GRANTED: str = "compile"
+const RELEASED: str = "released"
+const FINISHED: str = "finished"
+
+
+def profile_band(
+    profile: str, debug: FrozenList[tuple[int, int]], release: FrozenList[tuple[int, int]],
+) -> FrozenList[tuple[int, int]]:
+    """Select the envelopes for the compiler's effective build profile."""
+    if profile == "release":
+        return release
+    return debug
+
+
+def band(count: int, observations: FrozenList[tuple[int, int]]) -> int:
+    """Select the envelope covering this count, extending the last observed rate for larger units."""
+    for through, bytes in observations:
+        if count <= through:
+            return bytes
+    through, bytes = observations[len(observations) - 1]
+    return bytes + (count - through) * ((bytes + through - 1) // through)
+
+
+pub def compile_channel() -> Result[tuple[Connection, Stdio], str]:
+    """Make a private request channel whose other end is inherited by just the scheduled worker."""
+    scheduler, worker = UnixStream.pair().map_err((error) => str(error))?
+    return Ok((Connection.from_stream(scheduler)?, Stdio.from(OwnedFd.from(worker))))
+
+
+model WorkerChannel:
+    """Hold only the current internal worker's scheduler connection."""
+
+    pub connection: Option[Connection] = None
+
+    def attach(mut self, connection: Connection) -> None:
+        """Bind the inherited connection before unit preparation starts."""
+        self.connection = Some(connection)
+
+
+static SCHEDULER: WorkerChannel = WorkerChannel()
+
+
+pub def scheduled_compile_channel() -> Result[None, str]:
+    """Attach the internal worker's inherited scheduler endpoint for the lifetime of that worker."""
+    socket = stdin().as_fd().try_clone_to_owned().map_err((error) => str(error))?
+    mut connection = Connection.from_stream(UnixStream.from(socket))?
+    connection.watch_peer("unit scheduler")?
+    SCHEDULER.attach(connection)
+    return Ok(None)
+
+
+pub model CompilePermit:
+    """An authorization for the request envelope, held until the compiler work returns."""
+
+    pub scheduler: Option[Connection] = None
+
+    pub def finish(self) -> Result[None, str]:
+        """Return the envelope even when the compiler returned a refusal."""
+        if let Some(scheduler) = self.scheduler:
+            scheduler.send(str(FINISHED).encode())?
+            if scheduler.receive()? != str(RELEASED).encode():
+                return Err("unit scheduler did not return the compile reservation")
+        return Ok(None)
+
+
+pub def authorize_compile(unit: str, profile: str, sources: CompileSources) -> Result[CompilePermit, str]:
+    """Ask the scheduler at compiler entry, or record the envelope of a serial compiler request."""
+    bytes = sources.reservation(profile)
+    if let Some(scheduler) = SCHEDULER.connection:
+        scheduler.send(str(bytes).encode())?
+        if scheduler.receive()? != str(GRANTED).encode():
+            return Err("unit scheduler did not authorize compilation")
+    trace(
+        f"compile admission unit={unit} profile={profile} incan={sources.incan_files} rust={sources.rust_files} bytes={bytes}",
+    )
+    return Ok(CompilePermit(scheduler=SCHEDULER.connection))
+
+
+pub class WorkerCompile:
+    """Track one scheduled worker's request and grant, independently of its freshness work."""
+
+    channel: Connection
+    pub pending: int = 0
+    pub held: int = 0
+    disconnected: bool = false
+
+    @staticmethod
+    pub def start(channel: Connection) -> WorkerCompile:
+        """Watch the admission channel without reserving any memory before the worker requests it."""
+        return WorkerCompile(channel=channel)
+
+    pub def observe(mut self) -> Result[None, str]:
+        """Read a requested envelope or return a completed grant."""
+        if self.disconnected or self.pending != 0 or not self.channel.readable()?:
+            return Ok(None)
+        message = match self.channel.receive():
+            Ok(frame) => frame
+            Err(_) =>
+                # Terminal collection reaps the child and releases any outstanding grant.
+                self.disconnected = true
+                return Ok(None)
+        if self.held != 0:
+            if message != str(FINISHED).encode():
+                return Err("scheduled worker sent another compile request while holding a reservation")
+            self.held = 0
+            self.reply(str(RELEASED).encode())
+            return Ok(None)
+        size = message.decode("utf-8", "strict").map_err((_) => "compile reservation is not UTF-8")?
+        if size == "" or len(size) > 18 or not digits_only(size):
+            return Err("scheduled worker requested an invalid compile reservation")
+        requested = int(size)
+        if requested <= 0:
+            return Err("scheduled worker requested an invalid compile reservation")
+        self.pending = requested
+        return Ok(None)
+
+    pub def grant(mut self) -> None:
+        """Transfer this worker's pending request into the active budget before acknowledging it."""
+        self.held = self.pending
+        self.pending = 0
+        self.reply(str(GRANTED).encode())
+
+    def reply(mut self, frame: bytes) -> None:
+        """Leave reaping and outstanding reservations to the scheduler if the worker already closed its socket."""
+        if self.channel.send(frame).is_err():
+            self.disconnected = true
+            _ = self.channel.close()
+
+    pub def close(self) -> Result[None, str]:
+        """Wake a worker waiting for admission when the scheduler stops."""
+        return self.channel.close()

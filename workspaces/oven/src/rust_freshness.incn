@@ -1,5 +1,6 @@
 """Validate Rust library reuse against rustc's recorded file and environment dependencies."""
 
+from compile_admission import rust_sources
 from rust::std::mem import take
 from rust_macro_inputs import macro_artifacts, macro_source_reach
 pub from rust_macro_inputs import extern_paths
@@ -226,7 +227,8 @@ pub def reconciled_rust_key(
         Err(reason) =>
             if "unit identity refused:" in reason:
                 return Ok(Key(
-                    digest="", parts=[], provenance=[project.0], refusal=reason, compiler_observations=observed,
+                    digest="", parts=[], provenance=[project.0], refusal=reason,
+                    compiler_observations=observed, compile_inputs=Some(rust_sources(paths)),
                 ))
             return Err(reason)
     mut codegen = ""
@@ -253,6 +255,7 @@ pub def reconciled_rust_key(
             ],
             provenance=[project.0],
             compiler_observations=observed,
+            compile_inputs=Some(rust_sources(paths)),
         ),
     )
 
@@ -392,6 +395,7 @@ pub def compilation_observations(
     linked: list[str],
     toolchain: Toolchain,
     scanned_sources: Option[list[str]] = None,
+    authored: Option[list[str]] = None,
 ) -> Result[Dict[str, str], str]:
     """
     Capture inputs before compiling so later file changes cannot be vouched for by a completed build.
@@ -400,7 +404,9 @@ pub def compilation_observations(
     2. Retain their metadata before the compiler can read them.
     """
     # 1. Collect authored files, known external dependencies and installed native inputs.
-    mut paths = authored_files(project, set())?
+    mut paths = match authored:
+        Some(known) => known
+        None => authored_compiler_inputs(project)?
     paths.extend([toolchain.driver] + rust_fact_files(toolchain.rust_abi) + [native.path for native in toolchain.externs])
     paths.extend(linked + extern_paths(arguments))
     # A caller that just scanned already has the source list. A retained scan may be absent, unreadable, or stale.
@@ -460,6 +466,11 @@ pub def inputs_unchanged(
         if observe(Path(path))?.stamp != observations[path]:
             return Ok(false)
     return Ok(true)
+
+
+pub def authored_compiler_inputs(project: Path) -> Result[list[str], str]:
+    """List the authored project files once for admission and freshness validation."""
+    return authored_files(project, set())
 
 
 def authored_files(root: Path, mut visited: set[str]) -> Result[list[str], str]:

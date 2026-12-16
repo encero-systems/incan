@@ -6,6 +6,7 @@ from std.tempfile import TemporaryDirectory
 from pub::incan_platform.error_text import io_result
 from bakery import forget_view
 from codegen import rust_incremental_arguments
+from compile_admission import CompilePermit, CompileSources, authorize_compile, rust_sources
 from files import read
 from loaf_local_graph import LocalFacet
 from observation import trace
@@ -16,6 +17,7 @@ from rust_build import (
     materialized_arguments, source_scope_arguments,
 )
 from rust_freshness import (
+    authored_compiler_inputs,
     compilation_observations,
     dependency_arguments,
     dependency_inputs,
@@ -39,6 +41,7 @@ pub def compile_rust_producer(
     environment: Dict[str, str],
     request: RustBuild,
     toolchain: Toolchain,
+    known_sources: Option[CompileSources] = None,
 ) -> Result[Path, str]:
     """
     Compile a Rust library and its graph, confining a macro host's writes to its producer-owned scratch.
@@ -59,13 +62,20 @@ pub def compile_rust_producer(
         scratch = Some(stage)
     dependencies = output.joinpath("library.d")
     discovered = dependency_arguments(invocation, dependencies) + ["--sysroot", toolchain.sysroot]
+    mut authored: Option[list[str]] = None
+    mut inventory = known_sources.unwrap_or(CompileSources())
+    if known_sources is None:
+        listed = authored_compiler_inputs(Path(facet.project))?
+        inventory = rust_sources(listed)
+        authored = Some(listed)
+    permit: CompilePermit = authorize_compile(declared.crate_name, request.profile, inventory)?
     invoke_rust_source(
         facet.project, declared.source_root, request.rustc, discovered, environment, declared.library_unstable(),
         declared.crate_name, toolchain,
     )?
     sources, variables = dependency_inputs(read(dependencies)?)?
     observations = compilation_observations(
-        Path(facet.project), dependencies, arguments, linked, toolchain, Some(sources),
+        Path(facet.project), dependencies, arguments, linked, toolchain, Some(sources), authored,
     )?
     identified = rust_library_producer_key(
         facet, directory, arguments, environment, request, toolchain, source_root=declared.source_root,
@@ -85,10 +95,12 @@ pub def compile_rust_producer(
         "--sysroot", toolchain.sysroot,
     ] + incremental + materialized_arguments(invocation, identified)
     receipt = output.joinpath(macro_receipt_name())
-    invoke_rustc(
+    compiled = invoke_rustc(
         toolchain.driver, graph_arguments, environment, declared.library_unstable(),
         declared.crate_name, Some(toolchain), Some(receipt),
-    )?
+    )
+    permit.finish()?
+    compiled?
     current = rust_library_producer_key(
         facet, directory, arguments, environment, request, toolchain, source_root=declared.source_root,
         dep_info=Some(dependencies),
