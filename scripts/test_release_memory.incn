@@ -3,7 +3,7 @@
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_support import io_result, make_directory, write
-from pub::incan_platform.probes import CgroupMemoryLimit, find_cgroup_memory_limit
+from release_deployment_memory import CgroupMemoryLimit, find_cgroup_memory_limit
 
 
 def test_unified_headroom_uses_the_ancestor_that_limits_the_group() -> Result[None, str]:

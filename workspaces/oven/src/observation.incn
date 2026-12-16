@@ -28,6 +28,7 @@ from rust::std::thread import sleep
 from rust::std::time import Duration, Instant, SystemTime, UNIX_EPOCH
 from std.encoding.hex import hexlify, unhexlify
 from std.environ import get_optional, get_or
+from rust::std::str import from_utf8 as borrowed_text
 from std.fs import Path
 from std.hash import sha256
 from std.tempfile import NamedTemporaryFile
@@ -891,8 +892,8 @@ def hash_file_bytes(path: Path, content: Borrowed[bytes]) -> str:
 
 def positioned_digest(raw: Borrowed[bytes], content: str) -> str:
     """Project positioned source from the read, using the raw digest for bytes that are not UTF-8."""
-    match raw.decode("utf-8", "strict"):
-        Ok(text) => return source_reading(text, content).positioned_digest
+    match borrowed_text(raw):
+        Ok(text) => return source_reading(str(text), content).positioned_digest
         Err(_) => return content
 
 
