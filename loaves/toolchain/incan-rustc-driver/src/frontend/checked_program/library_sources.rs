@@ -34,3 +34,49 @@ pub(super) fn collect_attempt(
     }
     Ok((modules, Some(publication)))
 }
+
+/// Bind the authored ledger's digest to each checked module's actual source before publication owns the records.
+pub(super) fn authored_declaration_sources(
+    unit: &super::UnitDescription,
+    modules: &[ParsedModule],
+) -> Result<incan_frontend::library_manifest::compiler_records::AuthoredDeclarationSources, String> {
+    use incan_frontend::library_manifest::compiler_records::{AuthoredDeclarationSources, AuthoredSource};
+    use incan_frontend::module::{canonicalize_library_declaration_module_path, canonicalize_source_module_segments};
+    use sha2::{Digest, Sha256};
+
+    let Some(inputs) = &unit.authored_source_inputs else {
+        return Ok(AuthoredDeclarationSources::new());
+    };
+    let mut admitted = AuthoredDeclarationSources::new();
+    for module in modules {
+        let path = module
+            .file_path
+            .strip_prefix(&unit.project_root)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or_else(|| {
+                format!(
+                    "checked source is outside the declaring Loaf: {}",
+                    module.file_path.display()
+                )
+            })?;
+        let expected = inputs
+            .get(path)
+            .ok_or_else(|| format!("checked source has no authored input receipt: {path}"))?;
+        if Sha256::digest(module.source.as_bytes()).as_slice() != expected {
+            return Err(format!(
+                "checked source differs from the selected authored input: {path}"
+            ));
+        }
+        let name =
+            canonicalize_library_declaration_module_path(&canonicalize_source_module_segments(&module.path_segments));
+        let source = AuthoredSource {
+            path: path.to_owned(),
+            digest: *expected,
+        };
+        if admitted.insert(name, source).is_some() {
+            return Err(format!("checked authored module is supplied more than once: {path}"));
+        }
+    }
+    Ok(admitted)
+}

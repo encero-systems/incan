@@ -7,6 +7,7 @@ use incan_semantics_core::stable_identity::{DeclarationSignature, StableDeclarat
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolOrigin};
 use internal_models_native::library_declaration_rows::{LibraryDeclarationKey, LibraryDeclarationKind};
 
+use super::compiler_records::{AuthoredDeclarationSources, AuthoredSource};
 use super::declaration_records::{DeclarationSource, qualified_name};
 use super::{ExportIdentityKind, LibraryManifest};
 use crate::api_metadata::{ApiDeclaration, CheckedApiMetadataPackage};
@@ -21,6 +22,7 @@ pub(super) struct DeclarationFacts<'a> {
     rust_aliases: BTreeMap<&'a str, &'a LibraryDeclarationKey>,
     api: BTreeMap<ApiSource<'a>, &'a ApiDeclaration>,
     executable: Option<&'a BTreeMap<CanonicalSymbolId, ExecutableDeclarationFacts>>,
+    authored: Option<&'a AuthoredDeclarationSources>,
 }
 
 impl<'a> DeclarationFacts<'a> {
@@ -29,6 +31,7 @@ impl<'a> DeclarationFacts<'a> {
         manifest: &'a LibraryManifest,
         api: Option<&'a CheckedApiMetadataPackage>,
         executable: Option<&'a BTreeMap<CanonicalSymbolId, ExecutableDeclarationFacts>>,
+        authored: Option<&'a AuthoredDeclarationSources>,
     ) -> Self {
         let mut keys = BTreeMap::new();
         let mut roots = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
@@ -55,6 +58,7 @@ impl<'a> DeclarationFacts<'a> {
             rust_aliases: rust_alias_targets(manifest),
             api: api_source_index(api),
             executable,
+            authored,
         }
     }
 
@@ -64,6 +68,35 @@ impl<'a> DeclarationFacts<'a> {
             return None;
         };
         Some(identity)
+    }
+
+    /// Locate the selected checked source module, using the same stable root spelling as its API declarations.
+    pub(super) fn authored_source(&self, module: &[String]) -> Option<&AuthoredSource> {
+        let sources = self.authored?;
+        sources.get(module).or_else(|| {
+            let path = crate::module::canonicalize_library_declaration_module_path(module);
+            sources.get(&path)
+        })
+    }
+
+    /// Require every captured API declaration to have one admitted authored file.
+    pub(super) fn api_source(&self, module: &[String]) -> Result<Option<&AuthoredSource>, super::LibraryManifestError> {
+        let source = self.authored_source(module);
+        if self.authored.is_some() && source.is_none() {
+            return Err(super::LibraryManifestError::Invalid(format!(
+                "checked declaration module {} has no authored source receipt",
+                module.join("::")
+            )));
+        }
+        Ok(source)
+    }
+
+    /// The authored input of the defining file, independent of the declaration's exported spelling.
+    pub(super) fn identity_source(&self, identity: &CanonicalSymbolId) -> Option<&AuthoredSource> {
+        let SymbolOrigin::Package { module_path, .. } = &identity.origin else {
+            return None;
+        };
+        self.authored_source(module_path)
     }
 
     /// Resolve a checked Incan re-export to the exact Rust definition that won its original lookup.
@@ -146,7 +179,7 @@ impl<'a> DeclarationFacts<'a> {
         &self,
     ) -> (
         BTreeMap<String, Vec<DeclarationSource>>,
-        Vec<(LibraryDeclarationKey, &'a ApiDeclaration)>,
+        Vec<(LibraryDeclarationKey, &'a [String], &'a ApiDeclaration)>,
     ) {
         let authored = self
             .keys
@@ -197,7 +230,7 @@ impl<'a> DeclarationFacts<'a> {
                     kind,
                     identity: format!("{}::{qualified}|source:{}", self.library, ordinal.len()),
                 };
-                additional.push((key.clone(), declaration));
+                additional.push((key.clone(), module, declaration));
                 DeclarationSource::Scoped(key)
             };
             ordinal.push(source);

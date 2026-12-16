@@ -20,6 +20,9 @@ pub(crate) const RECEIPT: &str = ".native-library-inputs";
 pub(crate) struct Request {
     scope: String,
     receipt: Option<Candidate>,
+    authored: Option<AuthoredInputs>,
+    #[serde(default)]
+    authored_only: bool,
     #[serde(skip)]
     projected_sources: Option<[u8; 32]>,
 }
@@ -32,7 +35,34 @@ struct Candidate {
     archive_digest: String,
 }
 
+/// Exact private source receipt admitted with the compiler request.
+#[derive(Deserialize)]
+struct AuthoredInputs {
+    path: PathBuf,
+    digest: String,
+}
+
 impl Request {
+    /// Prepared standard units use the same authored source intake independently of archive reuse.
+    pub(crate) fn authored_only(&self) -> bool {
+        self.authored_only
+    }
+
+    /// Authenticate Oven's path and digest selection before checked module capture can associate declarations.
+    pub(crate) fn authored_inputs(&self) -> Result<Option<BTreeMap<String, [u8; 32]>>, String> {
+        if self.authored_only && (self.authored.is_none() || self.receipt.is_some()) {
+            return Err("authored-only Loaf input requires an authored source receipt by itself".into());
+        }
+        let Some(authored) = &self.authored else {
+            return Ok(None);
+        };
+        let bytes = std::fs::read(&authored.path).map_err(|error| error.to_string())?;
+        if hex::encode(Sha256::digest(&bytes)) != authored.digest {
+            return Err("authored Loaf source inputs differ from the selected Oven receipt".into());
+        }
+        internal_models_native::library_authored_inputs::decode(&bytes).map(Some)
+    }
+
     /// Set the crate metadata before the mixed compiler resolves Rust declarations. Retain the checked source
     /// digest for the later archive receipt, where the fully resolved Plan also participates.
     pub(crate) fn mixed_disambiguator(

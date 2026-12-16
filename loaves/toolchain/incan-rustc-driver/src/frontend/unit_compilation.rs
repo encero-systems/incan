@@ -131,7 +131,13 @@ impl<'a> UnitIntake<'a> {
         let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;
         unit.captured_sources = captured_sources.map(Path::to_path_buf);
         let receipt = RefusalReceipt(certificate.map(Path::to_path_buf));
-        let dependencies = parse_dependencies(&unit, options, false, true)?;
+        let mut dependencies = parse_dependencies(&unit, options, false, true)?;
+        if let Some(reuse) = &dependencies.native_library_reuse {
+            unit.authored_source_inputs = reuse.authored_inputs()?.map(Arc::new);
+            if reuse.authored_only() {
+                dependencies.native_library_reuse = None;
+            }
+        }
         let selection = match &dependencies.plan_record_products {
             Some(products) => products.read_selection()?,
             None => None,
@@ -768,6 +774,10 @@ fn library_publication(
     let closure = closure(&manifest);
     let loaves = std::mem::take(&mut program.dependencies.loaves);
     let graph = program.graph.take();
+    let authored_sources = std::mem::take(&mut program.authored_declaration_sources);
+    if authored_sources.is_empty() && !native_documentation.is_empty() {
+        return Err("compiled Loaf declaration positions require Oven's authored source inputs".into());
+    }
     drop(program);
     let mut checker = incan_frontend::typechecker::TypeChecker::new();
     checker.set_loaves(Arc::clone(&loaves));
@@ -797,6 +807,7 @@ fn library_publication(
         graph,
         Some(&install),
         position_records,
+        Some(&authored_sources),
     )
     .map_err(|error| error.to_string())?;
     Ok(Some((stage, prepared)))

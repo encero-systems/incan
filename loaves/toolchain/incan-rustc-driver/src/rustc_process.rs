@@ -1034,6 +1034,7 @@ mod tests {
             None,
             None,
             Vec::new(),
+            None,
         )
         .and_then(|publication| publication.stage(directory))
         .map_err(|error| error.message)

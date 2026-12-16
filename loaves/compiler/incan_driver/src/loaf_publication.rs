@@ -727,6 +727,7 @@ pub fn prepare_loaf_publication(
     graph: Option<Vec<u8>>,
     install: Option<&LoafInstallRecord>,
     mut position_records: Vec<incan_frontend::library_manifest::compiler_records::CompilerRecord>,
+    authored_sources: Option<&incan_frontend::library_manifest::compiler_records::AuthoredDeclarationSources>,
 ) -> CliResult<PreparedLoafPublication> {
     let name = manifest.name.clone();
     let PreparedSurface {
@@ -770,19 +771,22 @@ pub fn prepare_loaf_publication(
     let closure = serde_json::to_vec_pretty(&published)
         .map_err(|error| CliError::failure(format!("cannot encode the native closure of {name}: {error}")))?;
     let install = install
-        .map(|install| manifest.prepare_install_record(install, index_reexports && has_rust))
+        .map(|install| {
+            manifest.prepare_install_record_with_sources(install, index_reexports && has_rust, authored_sources)
+        })
         .transpose()
         .map_err(|error| CliError::failure(format!("cannot encode the install record of {name}: {error}")))?;
     let encoded = manifest
         .publication_header()
         .map_err(|error| CliError::failure(format!("invalid library publication for {name}: {error}")))?;
     let facts = manifest
-        .prepare_loaf_publication_facts(
+        .prepare_loaf_publication_facts_with_sources(
             &encoded,
             install,
             Some(&surface),
             Some(&declaration_facts),
             position_records,
+            authored_sources,
         )
         .map_err(|error| CliError::failure(format!("cannot encode the facts of {name}: {error}")))?;
     let host_catalog = (manifest.name == incan_lang::lang::stdlib::HOST_AUTHORITY_PACKAGE)
@@ -821,6 +825,7 @@ pub fn write_loaf(
         graph.map(<[u8]>::to_vec),
         None,
         Vec::new(),
+        None,
     )?
     .write(dir)
 }
