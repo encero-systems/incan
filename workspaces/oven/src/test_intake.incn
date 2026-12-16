@@ -7,7 +7,7 @@ from manifest_errors import IntakeError, IntakeErrorKind
 from loaf_identity import LOAVES_PUB_REGISTRY_ID, STANDARD_SCOPE
 from manifest_tolerance import tolerated_warnings
 from std.fs import Path
-from std.testing import fail
+from std.testing import fail, feature, skipif
 from scratch import scratch_directory
 from toml_fields import read_manifest
 from files import make_directory, read, write
@@ -351,6 +351,7 @@ pub def test_an_environment_document_names_an_invalid_requirement() -> Result[No
     return Ok(None)
 
 
+@skipif(feature("running-as-root"), "root can list the project directory despite its mode")
 pub def test_an_unlistable_project_directory_is_refused_with_its_cause() -> Result[None, str]:
     """`oven new` refuses a directory it cannot list with the listing failure, not as a directory that holds files."""
     scratch = scratch_directory()?

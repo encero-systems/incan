@@ -3,8 +3,6 @@ A file the store names that is there but cannot be read is an I/O failure, which
 are; one that is gone is damage. A store descriptor whose bytes are not text is a format failure.
 """
 
-from rust::std::fs import Permissions, set_permissions
-from rust::std::os::unix::fs import PermissionsExt
 from scratch import scratch_directory
 from segment_store_fixtures import text, write_one
 from store_path_conversion import collect_layouts, snapshot
@@ -17,13 +15,6 @@ from pub::incan_platform.store.index import page_file
 from pub::incan_platform.store.path import StorePath
 from pub::incan_platform.error_text import io_result, store_io_result, store_result
 
-# The mode of a file nobody may read, `0o000`.
-const UNREADABLE_MODE: u32 = 0
-# The mode of a directory nobody may add a name to, `0o555`, and the mode the store gives its directories, `0o755`.
-const READ_ONLY_DIRECTORY_MODE: u32 = 365
-const DIRECTORY_MODE: u32 = 493
-
-
 pub def test_an_index_page_that_cannot_be_mapped_is_an_io_failure_and_a_gone_one_is_damage() -> Result[None, str]:
     """
     A lookup whose index page lies in a pack that is there but cannot be mapped is an I/O failure, and a writer that
@@ -34,8 +25,7 @@ pub def test_an_index_page_that_cannot_be_mapped_is_an_io_failure_and_a_gone_one
     key = "a record whose index page cannot be mapped"
     view = store_result(write_one(root, key, "value"))?
     pack = index_pack(view)?
-    store_io_result(pack.store_unlink())?
-    store_io_result(pack.store_mkdir(false, false))?
+    replace_file_with_directory(pack)?
     assert text(lookup(view, key)) == "<io>"
     assert error_kind(write_one(root, key, "replaced", EXPECT_ABSENT_OR_DAMAGED)) == Some(StoreFailure.Io)
     store_io_result(pack.store_remove_tree())?
@@ -49,9 +39,9 @@ pub def test_a_manifest_that_cannot_be_read_is_an_io_failure_and_a_gone_one_is_d
     root = scratch.path().joinpath("store")
     view = store_result(write_one(root, "a", "one"))?
     manifest = manifest_path(view.root, view.generation, view.digest)
-    permit(manifest.value, UNREADABLE_MODE)?
+    replace_file_with_directory(manifest)?
     assert error_kind(snapshot(root)) == Some(StoreFailure.Io)
-    store_io_result(manifest.store_unlink())?
+    store_io_result(manifest.store_remove_tree())?
     assert error_kind(snapshot(root)) == Some(StoreFailure.Integrity)
     return Ok(None)
 
@@ -66,10 +56,10 @@ pub def test_a_segment_that_cannot_be_read_is_an_io_failure_to_verification_and_
     first = store_result(write_one(root, "a", "one"))?
     _ = store_result(write_one(root, "a", "two"))?
     segment = only_segment(first)?
-    permit(segment.value, UNREADABLE_MODE)?
+    replace_file_with_directory(segment)?
     assert kinds(verify_segments(first)) == [StoreFailure.Io]
     assert error_kind(write_one(root, "a", "one")) == Some(StoreFailure.Io)
-    store_io_result(segment.store_unlink())?
+    store_io_result(segment.store_remove_tree())?
     assert kinds(verify_segments(first)) == [StoreFailure.Integrity]
     return Ok(None)
 
@@ -102,7 +92,8 @@ pub def test_a_pointer_whose_bytes_are_not_text_is_a_format_failure() -> Result[
     pointer = root.joinpath("CURRENT")
     io_result(pointer.write_bytes(b"\xff\xfe"))?
     assert error_kind(snapshot(root)) == Some(StoreFailure.Format)
-    permit(pointer.0, UNREADABLE_MODE)?
+    io_result(pointer.unlink())?
+    io_result(pointer.mkdir(false, false))?
     assert error_kind(snapshot(root)) == Some(StoreFailure.Io)
     return Ok(None)
 
@@ -111,12 +102,17 @@ pub def test_a_pack_that_cannot_be_installed_is_an_io_failure() -> Result[None, 
     """A commit whose index pack cannot be renamed into place refuses with an I/O failure, not damage."""
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
-    _ = store_result(write_one(root, "a", "one"))?
-    indexes = root.joinpath("indexes")
-    permit(indexes.0, READ_ONLY_DIRECTORY_MODE)?
-    kind = error_kind(write_one(root, "b", "two"))
-    permit(indexes.0, DIRECTORY_MODE)?
-    assert kind == Some(StoreFailure.Io)
+    before = store_result(write_one(root, "a", "one"))?
+    # Find the new pack's content name in a separate store so the old pack stays readable during the failing commit.
+    reference = scratch.path().joinpath("reference")
+    _ = store_result(write_one(reference, "a", "one"))?
+    reference_pack = index_pack(store_result(write_one(reference, "b", "two"))?)?
+    pack = index_pack(before)?.parent().joinpath(reference_pack.name())
+    store_io_result(pack.store_mkdir(false, false))?
+    match write_one(root, "b", "two"):
+        Ok(_) => return Err("a pack was installed over a directory")
+        Err(error) => assert error.kind == StoreFailure.Io and error.object == pack.value, error.message()
+    assert store_result(snapshot(root))?.digest == before.digest
     return Ok(None)
 
 
@@ -145,7 +141,7 @@ def only_segment(view: Snapshot) -> Result[StorePath, str]:
     return Ok(view.root.joinpath("segments").joinpath(f"{names[0]}.seg"))
 
 
-def permit(path: str, mode: u32) -> Result[None, str]:
-    """Set the permission bits of `path`, as a stray tool or a host's policy would."""
-    set_permissions(path, Permissions.from_mode(mode)).map_err((error) => str(error))?
-    return Ok(None)
+def replace_file_with_directory(path: StorePath) -> Result[None, str]:
+    """Keep the store name present but make opening it as a file fail for every user."""
+    store_io_result(path.store_unlink())?
+    return store_io_result(path.store_mkdir(false, false))
