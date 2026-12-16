@@ -8,6 +8,9 @@ use super::{
 };
 use incan_semantics_core::SymbolOrigin;
 use incan_semantics_core::authority::CapabilityGrantDeclaration;
+pub use internal_models_native::library_executable_facts::{
+    ClassReceiverSectionExport, ExecutableRepresentationExport,
+};
 
 /// RFC 048 metadata persisted into `.incnlib`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -61,46 +64,6 @@ pub struct StoredCallableWitnessExport {
     pub caller: super::CanonicalIdentityExport,
     /// The exact location of the witness within the caller's source module.
     pub span: super::HirSourceSpan,
-}
-
-/// Immutable binary executable sidecar published before the manifest that selects it.
-///
-/// The manifest selects immutable semantic content from its checked build, so stale files cannot be selected by a
-/// rebuilt manifest. The surrounding library publication restores ordinary failures; it does not promise atomic
-/// availability to concurrent readers or across a process crash.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExecutableRepresentationExport {
-    /// Encoding version, separate from the manifest and package versions.
-    pub representation_version: u32,
-    /// SHA-256 content identity, encoded as lowercase hexadecimal and used as the semantic sidecar filename.
-    pub content_digest: String,
-    /// Bounds and independent authentication of the ordinary and inherited-receiver sections, when both exist.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receiver_section: Option<ClassReceiverSectionExport>,
-}
-
-/// A checked body artifact can authenticate ordinary declarations without reading any inherited receiver body.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClassReceiverSectionExport {
-    /// Byte offset of the receiver section, after the complete ordinary section.
-    pub offset: u64,
-    /// SHA-256 digest of the ordinary section.
-    pub declaration_digest: String,
-    /// SHA-256 digest of the receiver section.
-    pub receiver_digest: String,
-}
-
-impl ExecutableRepresentationExport {
-    /// Identify the ordinary section's authenticated extent, including when a legacy file has only that section.
-    pub fn declarations(&self, file_bytes: u64) -> Result<(u64, &str), &'static str> {
-        match &self.receiver_section {
-            None => Ok((file_bytes, &self.content_digest)),
-            Some(section) if section.offset > 0 && section.offset < file_bytes => {
-                Ok((section.offset, &section.declaration_digest))
-            }
-            Some(_) => Err("invalid inherited receiver section extent"),
-        }
-    }
 }
 
 /// Generic backend-neutral provider facts embedded in one checked library artifact.
