@@ -3,6 +3,7 @@
 from rust::std::collections import HashMap, HashSet
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
+from std.primitives.views import MappedView
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import (
     StoreError, ensure_directory, failure, file_digest, index_failure, io_failure, natural, place_segment,
@@ -10,7 +11,7 @@ from loaf.store.files import (
 )
 from loaf.store.index import (
     Page, encode_page, encode_page_file, installed_reference, pack_path, packed_page, page_digest, page_file, page_path,
-    page_working_bytes, read_transient_page,
+    page_working_bytes, read_transient_page_with_bytes,
 )
 from loaf.store.path import StoreIoError, StorePath as Path
 from loaf.store.range_relocation import FrameRelocation
@@ -73,7 +74,7 @@ pub class Repacking:
         """Release one page's decode after retaining only its pending child addresses."""
         if let Some(level) = self.levels.get(reference):
             return require_level(reference, level, parent_level)
-        charge, page = self.open_page(reference)?
+        charge, page, _source = self.open_page(reference)?
         require_level(reference, page.level, parent_level)?
         self.work.reserve(inventory_bytes(reference), "selected page")?
         self.levels[reference] = page.level
@@ -214,7 +215,7 @@ pub class Repacking:
         for source in pages:
             if self.levels[source.1] > 0:
                 continue
-            charge, page = self.open_page(source.1)?
+            charge, page, _source = self.open_page(source.1)?
             changed = self.moved_frames(page)
             self.work.release(charge)?
             if changed:
@@ -231,7 +232,30 @@ pub class Repacking:
 
     def stage_page(mut self, group: str, reference: str, path: Path, offset: int) -> Result[int, StoreError]:
         """Stage a replacement whose encoded page is no larger than the original."""
-        charge, page = self.open_page(reference)?
+        charge, page, source = self.open_page(reference)?
+        old_digest = page_digest(reference)
+        mut digest = old_digest.clone()
+        mut data = b""
+        # Moving an unchanged leaf out of a mixed pack keeps its original bytes and checked-page identity.
+        if page.level == 0 and not self.moved_frames(page):
+            data = source.to_bytes()
+        else:
+            data = self.rewrite_page(group, reference, page)?
+            if len(data) > source.len():
+                return Err(failure(StoreFailure.Busy, reference, "packing would increase the encoded page length"))
+            digest = hexlify(sha256.digest(data))
+        self.keep_decode(old_digest, digest)?
+        relative = match group.startswith("f"):
+            true => digest
+            false => f":{offset}:{len(data)}:{digest}"
+        path.store_write_bytes(data).map_err((error) => io_failure(path, error))?
+        memo = self.memo(reference)
+        memo.store_write_bytes(relative.encode("utf-8")).map_err((error) => io_failure(memo, error))?
+        self.work.release(charge)?
+        return Ok(len(data))
+
+    def rewrite_page(self, group: str, reference: str, page: Borrowed[Page]) -> Result[bytes, StoreError]:
+        """Encode a page whose own frame or child locators can change during relocation."""
         mut updated = Page(level=page.level, entries=[])
         for index in range(len(page.entries)):
             mut entry = page.entries[index].clone()
@@ -243,20 +267,7 @@ pub class Repacking:
         raw = match group.startswith("f"):
             true => encode_page_file(updated)
             false => encode_page(updated)
-        data = raw.map_err((detail) => failure(StoreFailure.Format, reference, detail))?
-        _pack, old_size = packed_page(self.root, reference).map_err(index_failure)?
-        if old_size >= 0 and len(data) > old_size:
-            return Err(failure(StoreFailure.Busy, reference, "packing would increase the encoded page length"))
-        digest = hexlify(sha256.digest(data))
-        self.keep_decode(page_digest(reference), digest)?
-        relative = match group.startswith("f"):
-            true => digest
-            false => f":{offset}:{len(data)}:{digest}"
-        path.store_write_bytes(data).map_err((error) => io_failure(path, error))?
-        memo = self.memo(reference)
-        memo.store_write_bytes(relative.encode("utf-8")).map_err((error) => io_failure(memo, error))?
-        self.work.release(charge)?
-        return Ok(len(data))
+        return raw.map_err((detail) => failure(StoreFailure.Format, reference, detail))
 
     def keep_decode(mut self, old: str, replacement: str) -> Result[None, StoreError]:
         """Preserve digest sharing so a request never needs an additional checked page mapping."""
@@ -281,11 +292,12 @@ pub class Repacking:
         """Key private staging by the original physical page address."""
         return self.scratch.joinpath("moved").joinpath(hexlify(sha256.digest(reference.encode("utf-8"))))
 
-    def open_page(self, reference: str) -> Result[tuple[int, Page], StoreError]:
+    def open_page(self, reference: str) -> Result[tuple[int, Page, MappedView], StoreError]:
         """Authenticate one source page and account for decode scratch until the caller finishes."""
         charge = page_working_bytes(self.root, reference).map_err(index_failure)?
         self.work.reserve(charge, reference)?
-        return Ok((charge, read_transient_page(self.root, reference).map_err(index_failure)?))
+        page, source = read_transient_page_with_bytes(self.root, reference).map_err(index_failure)?
+        return Ok((charge, page, source))
 
 
 def pack_stat_failure(path: Path, error: StoreIoError) -> StoreError:

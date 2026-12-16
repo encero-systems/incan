@@ -6,11 +6,16 @@ from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.store import (
-    HOME_VIEW, Lookup, admit_manifest, begin, commit, delete, get, lease_token, locate_value, lookup, put,
+    HOME_VIEW, Lookup, ViewRoot, admit_manifest, begin, commit, delete, get, lease_token, locate_value, lookup, put,
+    read_manifest, store_format, switch,
 )
 from pub::incan_platform.store import snapshot as platform_snapshot
 from pub::incan_platform.store.collection import collect_layouts as platform_collect_layouts, registered_readers
-from pub::incan_platform.store.index import Location, REFERENCE_LENGTH_PART, REFERENCE_PACK_PART, read_page
+from pub::incan_platform.store.files import index_failure
+from pub::incan_platform.store.index import (
+    Location, PageWriter, REFERENCE_LENGTH_PART, REFERENCE_PACK_PART, install_pack, installed_reference, page_digest,
+    page_file, read_page,
+)
 from pub::incan_platform.store.manifest import manifest_path
 from pub::incan_platform.store.memory import root as memory_root
 from pub::incan_platform.store.path import StorePath
@@ -68,6 +73,7 @@ pub def test_collection_keeps_no_mostly_dead_index_pack() -> Result[None, str]:
     verify_contents(root, expected)?
     verify_retained_selection(scratch.path().joinpath("retained-store"))?
     verify_base_store(scratch.path().joinpath("base-store"))?
+    verify_legacy_leaf_sharing(scratch.path().joinpath("legacy-leaf-store"))?
     verify_dense_segment_selection(scratch.path().joinpath("dense-segment-store"))?
     println(
         f"pack compaction: {before.packs} packs, {before.size} bytes, {before.live} live; kept {after.packs} packs, {after.size} bytes, {after.live} live",
@@ -92,6 +98,10 @@ def verify_base_store(root: Path) -> Result[None, str]:
     _ = io_result(fixture.copy(root, true, false))?
     expected = {"asset": "after", "stable": "unchanged"}
     verify_contents(root, expected)?
+    marker = root.joinpath("FORMAT")
+    legacy = io_result(marker.read_text("utf-8", "strict"))?
+    assert legacy == io_result(fixture.joinpath("FORMAT").read_text("utf-8", "strict"))?
+    assert legacy != f"{store_format(store_path(root))}\n"
     before = frame_locations(root, expected)?
     original = "5e0842710e3b576ab9d613361a941727611e4429cc47dd01ce7345e6ae500e3e"
     assert before["stable"].segment == original
@@ -102,7 +112,38 @@ def verify_base_store(root: Path) -> Result[None, str]:
     assert after["stable"].segment != original
     assert after["asset"].segment == before["asset"].segment
     assert not root.joinpath("segments").joinpath(f"{original}.seg").exists()
-    assert io_result(root.joinpath("FORMAT").read_text("utf-8", "strict"))? == "incan.segment-store/4\n"
+    assert io_result(marker.read_text("utf-8", "strict"))? == f"{store_format(store_path(root))}\n"
+    return Ok(None)
+
+
+def verify_legacy_leaf_sharing(root: Path) -> Result[None, str]:
+    """Repack a live legacy leaf with no frame changes and keep its original authenticated page digest."""
+    fixture = Path("tests/fixtures/range-collection")
+    _ = io_result(fixture.copy(root, true, false))?
+    store = store_path(root)
+    latest = store_result(platform_snapshot(store))?
+    first_digest = "2d0eebe4de0b5ede5945154dacc8fd5dcd7f998fef9d44909382e5a863418eac"
+    original = store_result(read_manifest(store, 1, first_digest, HOME_VIEW))?
+    live = store_result(page_file(store, original.index).map_err(index_failure))?
+    unused = store_result(page_file(store, latest.index).map_err(index_failure))?
+    writer = PageWriter()
+    _ = store_result(writer.place(store_io_result(unused.store_read_bytes())?).map_err(index_failure))?
+    leaf = store_result(writer.place(store_io_result(live.store_read_bytes())?).map_err(index_failure))?
+    pack = store_result(install_pack(store, writer, store.joinpath("staging/test-pages")).map_err(index_failure))?
+    mixed = installed_reference(leaf, pack)
+    wanted = page_digest(original.index)
+
+    selected = store_result(switch(store, latest, [ViewRoot(view=HOME_VIEW, root=mixed)], "legacy-leaf"))?
+    assert selected.index == mixed
+    drop(selected)
+    drop(latest)
+    drop(original)
+    _ = store_result(collect_layouts(root))?
+    current = store_result(platform_snapshot(store))?
+    assert current.index != mixed
+    assert page_digest(current.index) == wanted
+    assert store_result(get(current, "asset"))? == Some(b"before")
+    assert store_result(get(current, "stable"))? == Some(b"unchanged")
     return Ok(None)
 
 

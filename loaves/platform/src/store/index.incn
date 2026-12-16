@@ -1,7 +1,7 @@
 """
 The store's copy-on-write B+tree directory: immutable, content-checked index pages from full keys to frame locations.
 
-Part of the storage substrate with `crate.store`; it names no Oven type. A view's index is one root page. A lookup
+Part of the storage substrate with `loaf.store`; it names no Oven type. A view's index is one root page. A lookup
 reads only the pages on its path from that root to one leaf, and each page is checked against its content digest.
 Pages are mapped and read in place. A lookup compares borrowed keys and copies only the selected references and
 frame location. A write copies the pages on its changed paths and shares the other pages with older views.
@@ -12,7 +12,7 @@ inside the pack being written it is `:offset:length:digest`, the pack it lies in
 its pages by their digest alone, one `indexes/<digest>.page` file each; those references stay readable.
 
 Page layout (little-endian): magic, level (0 for a leaf), entry count, then per entry the full key's length and bytes,
-then for a leaf the frame's segment name, offset, length, SHA-256 and kind byte, or for an inner page the child's
+then for a leaf the frame's segment digest, offset, length, SHA-256 and kind byte, or for an inner page the child's
 reference: its length and bytes (a page file's page: the child's 64-character name). Entries are sorted by key, and
 an inner entry's key is the smallest key below its child.
 
@@ -33,7 +33,7 @@ from rust::std::string import String as RustString
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedFile, MappedView
-from loaf.store.bytes import append_bytes, append_u64
+from loaf.store.bytes import append_bytes, append_digest, append_u64
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.path import StoreIoError, StorePath as Path
 from loaf.store.segment_reads import open_segment
@@ -57,6 +57,7 @@ pub const REFERENCE_DIGEST_PART: int = 3
 const WHOLE_VALUE_OFFSET: int = -1
 pub const CELL_VALUE_OFFSET: int = 4611686018427387904
 const PAGE_VERSION_BYTE: int = 7
+const BINARY_LEAF_VERSION: u8 = 6
 
 
 pub model Location:
@@ -694,7 +695,7 @@ def selected_leaf_entries(page: Borrowed[Layout], keys: list[str]) -> Result[lis
             wanted += 1
         if wanted < len(keys) and text == keys[wanted]:
             result.append(entry_at(page, span)?)
-        else:
+        elif page.view.read_u8(PAGE_VERSION_BYTE) != Some(BINARY_LEAF_VERSION):
             # Layout already checked the extent of the numeric fields, digest and kind byte.
             segment = field_view(page.view, span.field, NAME_BYTES)?
             _ = from_utf8(segment.0.as_bytes()).map_err((_) => "not text")?
@@ -719,7 +720,13 @@ pub def page_working_bytes(root: Path, reference: str) -> Result[int, IndexError
 
 pub def read_transient_page(root: Path, reference: str) -> Result[Page, IndexError]:
     """Decode a collection page without adding it to the process's persistent page cache."""
-    return decoded_page(mapped_page(root, reference, keep=false)?, reference)
+    return read_transient_page_with_bytes(root, reference).map((selected) => selected.0)
+
+
+pub def read_transient_page_with_bytes(root: Path, reference: str) -> Result[tuple[Page, MappedView], IndexError]:
+    """Keep the original authenticated bytes with the decoded collection page so a move can reuse its digest."""
+    layout = mapped_page(root, reference, keep=false)?
+    return Ok((decoded_page(layout, reference)?, layout.view))
 
 
 def decoded_page(page: Layout, reference: str) -> Result[Page, IndexError]:
@@ -794,6 +801,7 @@ def layout(view: MappedView, pack: str) -> Result[Layout, str]:
         or magic == u64_at(shared_page_magic(), 0)?
         or magic == u64_at(range_page_magic(), 0)?
         or magic == u64_at(packed_page_magic(), 0)?
+        or magic == u64_at(binary_leaf_magic(), 0)?
     ):
         version = 2
     elif magic == u64_at(page_file_magic(), 0)?:
@@ -801,6 +809,9 @@ def layout(view: MappedView, pack: str) -> Result[Layout, str]:
     else:
         return Err("not an index page")
     level = scalar(view, 8)?
+    segment_width = leaf_segment_width(view)
+    if level != 0 and segment_width == DIGEST_BYTES:
+        return Err("binary segment digests require a leaf page")
     count = scalar(view, 16)?
     mut offset = 24
     mut spans: list[Span] = []
@@ -812,7 +823,7 @@ def layout(view: MappedView, pack: str) -> Result[Layout, str]:
             return Err("key runs past the page")
         mut width = NAME_BYTES
         if level == 0:
-            width = NAME_BYTES + 17 + DIGEST_BYTES
+            width = segment_width + 17 + DIGEST_BYTES
         elif version == 2:
             if field + 8 > view.len():
                 return Err("entry runs past the page")
@@ -870,11 +881,16 @@ def child_at(page: Layout, span: Span) -> Result[str, str]:
 
 def location_at(view: MappedView, span: Span) -> Result[Location, str]:
     """A leaf entry's frame location, copied out: segment, offset, length, digest and kind."""
-    segment = text_of(copied(view, span.field, NAME_BYTES)?)?
-    start = scalar(view, span.field + NAME_BYTES)?
-    length = scalar(view, span.field + NAME_BYTES + 8)?
-    digest = copied(view, span.field + NAME_BYTES + 16, DIGEST_BYTES)?
-    match view.read_u8(span.field + NAME_BYTES + 16 + DIGEST_BYTES):
+    width = leaf_segment_width(view)
+    name = copied(view, span.field, width)?
+    segment = match width == DIGEST_BYTES:
+        true => hexlify(name)
+        false => text_of(name)?
+    start = scalar(view, span.field + width)?
+    length = scalar(view, span.field + width + 8)?
+    digest = copied(view, span.field + width + 16, DIGEST_BYTES)?
+    version = view.read_u8(PAGE_VERSION_BYTE)
+    match view.read_u8(span.field + width + 16 + DIGEST_BYTES):
         None => return Err("location runs past the page")
         Some(kind) =>
             if kind > 4u8:
@@ -884,16 +900,23 @@ def location_at(view: MappedView, span: Span) -> Result[Location, str]:
                     return Err("shared values must start at the beginning of their file")
                 return Ok(Location.shared_value(segment, length, digest))
             if kind == 3u8:
-                if start == 0 or view.read_u8(PAGE_VERSION_BYTE) not in [Some(4u8), Some(5u8)]:
+                if start == 0 or version not in [Some(4u8), Some(5u8), Some(BINARY_LEAF_VERSION)]:
                     return Err("embedded value has no range page or physical offset")
                 return Ok(Location.embedded_value(segment, start, length, digest))
             if start >= CELL_VALUE_OFFSET:
                 return Err("framed value offset exceeds supported file range")
             if kind == 4u8:
-                if start == 0 or length == 0 or view.read_u8(PAGE_VERSION_BYTE) != Some(5u8):
+                if start == 0 or length == 0 or version not in [Some(5u8), Some(BINARY_LEAF_VERSION)]:
                     return Err("packed value has no cell-backed page or physical extent")
                 return Ok(Location.cell_value(segment, start, length, digest))
             return Ok(Location(segment=segment, offset=start, length=length, digest=digest, tombstone=kind == 1u8))
+
+
+def leaf_segment_width(view: MappedView) -> int:
+    """Return the segment field width for this page's authenticated wire version."""
+    if view.read_u8(PAGE_VERSION_BYTE) == Some(BINARY_LEAF_VERSION):
+        return DIGEST_BYTES
+    return NAME_BYTES
 
 
 def copied(view: MappedView, offset: int, size: int) -> Result[bytes, str]:
@@ -1166,9 +1189,12 @@ pub def encode_page_file(page: Page) -> Result[bytes, str]:
 def encode_index_page(page: Page, standalone: bool) -> Result[bytes, str]:
     """Encode the existing standalone or packed representation for the selected backing."""
     mut buffer: list[u8] = []
-    magic = match standalone:
-        true => page_file_magic()
-        false => page_magic()
+    binary = page.level == 0
+    mut magic = page_magic()
+    if binary:
+        magic = binary_leaf_magic()
+    elif standalone:
+        magic = page_file_magic()
     append_bytes(buffer, magic)
     append_u64(buffer, page.level, "index")?
     append_u64(buffer, len(page.entries), "index")?
@@ -1178,12 +1204,16 @@ def encode_index_page(page: Page, standalone: bool) -> Result[bytes, str]:
         append_bytes(buffer, key)
         match entry.location:
             Some(location) =>
-                append_bytes(buffer, location.segment.encode("utf-8"))
+                if binary:
+                    append_digest(buffer, location.segment)?
+                else:
+                    append_bytes(buffer, location.segment.encode("utf-8"))
                 append_u64(buffer, location.physical_offset(), "index")?
                 append_u64(buffer, location.length, "index")?
                 append_bytes(buffer, location.digest)
                 if location.is_cell_value():
-                    buffer[PAGE_VERSION_BYTE] = packed_page_magic()[PAGE_VERSION_BYTE]
+                    if not binary:
+                        buffer[PAGE_VERSION_BYTE] = packed_page_magic()[PAGE_VERSION_BYTE]
                     append_bytes(buffer, b"\x04")
                 elif location.is_embedded():
                     if buffer[PAGE_VERSION_BYTE] < range_page_magic()[PAGE_VERSION_BYTE]:
@@ -1226,6 +1256,11 @@ def range_page_magic() -> bytes:
 def packed_page_magic() -> bytes:
     """Fence cell-backed locations from readers that require one contiguous logical value."""
     return b"INCIDX\x00\x05"
+
+
+def binary_leaf_magic() -> bytes:
+    """Identify a leaf with binary segment digests and all existing location kinds."""
+    return b"INCIDX\x00\x06"
 
 
 def page_file_magic() -> bytes:

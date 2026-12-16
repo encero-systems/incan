@@ -9,6 +9,27 @@ pub def append_bytes(mut output: list[u8], data: bytes) -> None:
     Vec.extend_from_slice(output, data.as_slice())
 
 
+pub def append_digest(mut output: list[u8], name: str) -> Result[None, str]:
+    """Append the binary SHA-256 digest named by exactly 64 lowercase hexadecimal digits."""
+    digits = name.encode("utf-8")
+    if len(digits) != 64:
+        return Err("segment name is not a SHA-256 digest")
+    for offset in range(0, 64, 2):
+        high = hex_digit(digits[offset])?
+        low = hex_digit(digits[offset + 1])?
+        output.append((high * 16 + low).wrapping_resize[u8]())
+    return Ok(None)
+
+
+def hex_digit(digit: u8) -> Result[int, str]:
+    """Decode a digit in the store's canonical lowercase hexadecimal spelling."""
+    if digit >= 48u8 and digit <= 57u8:
+        return Ok(int(digit) - 48)
+    if digit >= 97u8 and digit <= 102u8:
+        return Ok(int(digit) - 87)
+    return Err("segment name is not lowercase hexadecimal")
+
+
 pub def append_u64(mut output: list[u8], value: int, object: str) -> Result[None, str]:
     """Append one nonnegative integer as a little-endian `u64`, naming an overflow's object."""
     maybe: Option[u64] = value.try_resize()

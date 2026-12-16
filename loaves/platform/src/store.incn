@@ -102,8 +102,10 @@ pub from loaf.store.reader_leases import ReaderLease
 from loaf.store.reader_leases import acquire_reader
 from loaf.store.releases import prepare_publication, recover_releases
 
-const FORMAT: str = "incan.segment-store/4"
-const MANAGED_FORMAT: str = "incan.segment-store/5"
+const FORMAT: str = "incan.segment-store/6"
+const MANAGED_FORMAT: str = "incan.segment-store/7"
+const LEGACY_FORMAT: str = "incan.segment-store/4"
+const LEGACY_MANAGED_FORMAT: str = "incan.segment-store/5"
 # A store written before index packs; this version reads its page files, and its first commit marks it with `FORMAT`.
 const PAGE_FILE_FORMAT: str = "incan.segment-store/3"
 const STORE_ID_LENGTH: int = 32
@@ -410,11 +412,11 @@ pub def check_format(root: Path) -> Result[None, StoreError]:
             return Err(failure(StoreFailure.Format, marker.value, "a committed store has no format descriptor"))
         return Ok(None)
     text = read_text(marker)?
-    if text.strip() == MANAGED_FORMAT and root.managed_layouts:
+    version = text.strip()
+    if root.managed_layouts and (version == MANAGED_FORMAT or version == LEGACY_MANAGED_FORMAT):
         return Ok(None)
-    if text.strip() != FORMAT and text.strip() != PAGE_FILE_FORMAT:
-        detail = f"unsupported store format {text.strip()}; this version reads {FORMAT} and {PAGE_FILE_FORMAT}"
-        return Err(failure(StoreFailure.Format, marker.value, f"{detail}: remove the store to have it rebuilt"))
+    if version != FORMAT and version != LEGACY_FORMAT and version != PAGE_FILE_FORMAT:
+        return Err(failure(StoreFailure.Format, marker.value, f"unsupported store format {version}"))
     return Ok(None)
 
 
