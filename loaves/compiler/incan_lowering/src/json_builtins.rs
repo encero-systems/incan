@@ -139,21 +139,36 @@ fn serialize_model_call(
     result: Place,
     span: &SourceSpan,
 ) {
-    let path = "incan_native_runtime::serialize_model";
-    builder.externals.push(ExternalFunction {
-        path: path.into(),
-        type_arguments: vec![owned.clone()],
+    let declaration = serialize_borrowed_declaration(owned, reference, span);
+    emit_serialize_borrowed(builder, declaration, argument, result, span);
+}
+
+/// Close the same Serialize instantiation and borrowed signature used when rustc requests the body.
+pub(crate) fn serialize_borrowed_declaration(
+    owned: PlanType,
+    reference: PlanType,
+    span: &SourceSpan,
+) -> ExternalFunction {
+    ExternalFunction {
+        path: "incan_native_runtime::serialize_model".into(),
+        type_arguments: vec![owned],
         parameters: vec![reference],
         return_type: PlanType::String,
         span: span.clone(),
-    });
+    }
+}
+
+/// Transfer the resulting owned JSON text from the checked Serialize boundary.
+pub(crate) fn emit_serialize_borrowed(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    argument: incan_mir_plan_native::Operand,
+    result: Place,
+    span: &SourceSpan,
+) {
     let local = result.local;
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path.into(), vec![owned]),
-        vec![argument],
-        result,
-        span,
-    );
+    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
+    builder.externals.push(declaration);
+    terminate_call(builder, callee, vec![argument], result, span);
     builder.owned.push(local);
 }

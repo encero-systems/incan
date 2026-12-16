@@ -93,7 +93,8 @@ impl FrameSelection<'_> {
         if let FrameMemberReceiver::Token(receiver) = &member.receiver {
             return self.declare_stored_shape(&member.target, receiver, intrinsics, span, dependencies);
         }
-        if member.target.declaration_name != "message" {
+        let serialize = crate::model_values::is_json_serialize_identity(&member.target);
+        if !serialize && !matches!(member.target.declaration_name.as_str(), "message" | "__field_value__") {
             return Ok(false);
         }
         let (slot, fields) = match &member.receiver {
@@ -111,6 +112,25 @@ impl FrameSelection<'_> {
             FrameMemberReceiver::Token(_) => return Ok(false),
         };
         let ty = crate::frame_collection_uses::selected_field_type(self, slot, &fields, intrinsics)?;
+        if let PlanType::Model(index, name) | PlanType::ModelRef(index, name) | PlanType::ModelMutRef(index, name) = &ty
+        {
+            let Some(declaration) = self.program.nominals.get(crate::plan_indices::table_position(*index)) else {
+                return Ok(false);
+            };
+            let external = if serialize && declaration.derives.iter().any(|derive| derive == "serde::Serialize") {
+                crate::json_builtins::serialize_borrowed_declaration(
+                    PlanType::Model(*index, name.clone()),
+                    PlanType::ModelRef(*index, name.clone()),
+                    &span,
+                )
+            } else if crate::reflection::has_reflected_lookup(&member.target, declaration) {
+                crate::frame_runtime::FrameRuntimeCall::EqualText.declare(&span)
+            } else {
+                return Ok(false);
+            };
+            dependencies.externals.push(external);
+            return Ok(true);
+        }
         let (PlanType::Enum(index, _) | PlanType::EnumRef(index, _) | PlanType::EnumMutRef(index, _)) = ty else {
             return Ok(false);
         };

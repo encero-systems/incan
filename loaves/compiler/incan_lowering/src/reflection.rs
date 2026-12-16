@@ -4,10 +4,10 @@ use incan_mir_plan_native::{
     CalleeKind, Carrier, FieldProjection, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind,
     assign as plan_assign, tuple_element_type,
 };
-use incan_semantics_core::SemanticSourceTargetKind;
 use incan_semantics_core::body_ir::{
     ArgumentElement, MethodTarget, NamedCallableTarget, NominalDeclaration, Place as SourcePlace, ReflectionOperation,
 };
+use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
 use crate::builtins::list_call;
 use crate::checked_values::scalar_place;
@@ -263,6 +263,20 @@ fn scalar_reflection_type(ty: &PlanType) -> bool {
     matches!(ty, PlanType::String | PlanType::Int | PlanType::Float | PlanType::Bool)
 }
 
+/// Identify a generated field lookup capable of visiting an actual field on this concrete receiver.
+pub(crate) fn has_reflected_lookup(target: &CanonicalSymbolId, declaration: &NominalDeclaration) -> bool {
+    target.declaration_name == "__field_value__"
+        && declaration.type_parameters.is_empty()
+        && declaration
+            .reflection_fields
+            .as_ref()
+            .is_some_and(|fields| !fields.is_empty())
+        && target
+            == &declaration
+                .canonical
+                .generated_member("__field_value__", SemanticSourceTargetKind::Method)
+}
+
 /// Prove generated ownership and the whole generic capability before lowering a single lookup.
 fn validate_reflection_fields(
     builder: &Builder,
@@ -453,11 +467,8 @@ fn reflect_value(
             let text = owned_literal(builder, &name, span);
             let reference = temporary(builder, PlanType::StringRef, span);
             builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(text.clone()), span));
-            external_call(
+            crate::frame_runtime::FrameRuntimeCall::EqualText.emit(
                 builder,
-                "incan_native_runtime::equal_text",
-                vec![PlanType::StringRef, PlanType::StringRef],
-                PlanType::Bool,
                 vec![key.clone(), read_place(reference, false, span)],
                 condition.clone(),
                 span,

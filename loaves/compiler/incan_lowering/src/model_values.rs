@@ -59,44 +59,6 @@ fn borrow_model(builder: &mut Builder, value: Place, ty: &PlanType, span: &Sourc
     Ok(read_place(reference, false, span))
 }
 
-/// Retain the exact nominal instantiation and shared-reference signature for metadata validation.
-fn model_call(
-    builder: &mut Builder,
-    name: &str,
-    ty: &PlanType,
-    result: PlanType,
-    arguments: Vec<Operand>,
-    destination: Place,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let PlanType::Model(owner, model_name) = ty else {
-        return Err("unsupported Body IR model trait instantiation".into());
-    };
-    let reference = PlanType::ModelRef(*owner, model_name.clone());
-    let parameters = vec![reference; arguments.len()];
-    let path = format!("incan_native_runtime::{name}");
-    let owned = result == PlanType::String;
-    let local = destination.local;
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: vec![ty.clone()],
-        parameters,
-        return_type: result,
-        span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path, vec![ty.clone()]),
-        arguments,
-        destination,
-        span,
-    );
-    if owned {
-        builder.owned.push(local);
-    }
-    Ok(())
-}
-
 /// Render with the nominal's derived Debug implementation rather than reconstructing field text.
 pub fn debug_model(builder: &mut Builder, value: Place, span: &SourceSpan) -> Result<Place, String> {
     let ty = place_type(&builder.locals, &value);
@@ -277,7 +239,7 @@ pub fn serialize_model_operand(
         return Ok(false);
     };
     let ty = place_type(&builder.locals, &place);
-    let PlanType::Model(owner, _) = &ty else {
+    let PlanType::Model(owner, name) = &ty else {
         return Err("unsupported Body IR model JSON carrier".into());
     };
     if !builder.nominals()[table_position(*owner)]
@@ -288,15 +250,9 @@ pub fn serialize_model_operand(
         return Err("unsupported Body IR model JSON serialization without serde::Serialize".into());
     }
     let argument = borrow_model(builder, place, &ty, span)?;
-    model_call(
-        builder,
-        "serialize_model",
-        &ty,
-        PlanType::String,
-        vec![argument],
-        destination,
-        span,
-    )?;
+    let reference = PlanType::ModelRef(*owner, name.clone());
+    let declaration = crate::json_builtins::serialize_borrowed_declaration(ty, reference, span);
+    crate::json_builtins::emit_serialize_borrowed(builder, declaration, argument, destination, span);
     Ok(true)
 }
 
@@ -322,7 +278,12 @@ fn is_json_protocol_member(identity: Option<&CanonicalSymbolId>, name: &str) -> 
 
 /// Recognize the JSON protocol default in source and compiled SDK identities, never a same-name override.
 pub fn is_json_serialize_method(target: &MethodTarget) -> bool {
-    is_json_protocol_member(target.canonical.as_ref(), "to_json")
+    target.canonical.as_ref().is_some_and(is_json_serialize_identity)
+}
+
+/// The exact JSON protocol default shared by member preparation and emission.
+pub(crate) fn is_json_serialize_identity(identity: &CanonicalSymbolId) -> bool {
+    is_json_protocol_member(Some(identity), "to_json")
 }
 
 /// Refuse the serde protocol default named `method` for a model receiver that declares its own `method` body.
