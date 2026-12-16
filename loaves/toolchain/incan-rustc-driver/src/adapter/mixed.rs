@@ -48,6 +48,8 @@ pub(crate) struct MixedInputs<'a> {
 pub(crate) struct MixedDeclarations {
     pub(crate) written: crate::rust_imports::MixedWrittenDeclarations,
     pub(crate) requests: BTreeSet<String>,
+    /// The checked files that own the written declarations in a debug Loaf.
+    pub(crate) debug_sources: Option<crate::spans::MixedDebugSources>,
 }
 
 /// A checked body plan and the same authenticated plan inputs used by the standalone adapter.
@@ -167,6 +169,7 @@ impl MixedCompiler {
             },
             capture: None,
             staging: None,
+            debug_sources: Default::default(),
             archive_reused: false,
             archive_receipt: None,
             project: self.project,
@@ -209,6 +212,7 @@ struct Mixed<F> {
     native: Callbacks,
     capture: Option<crate::spans::CapturedSourceScope>,
     staging: Option<tempfile::TempDir>,
+    debug_sources: std::collections::BTreeMap<String, rustc_span::StableSourceFileId>,
     archive_reused: bool,
     archive_receipt: Option<crate::library_native_reuse::Prepared>,
     project: PathBuf,
@@ -250,12 +254,23 @@ where
 
     /// Insert the written declarations into the Rust crate before expansion and resolution run.
     fn after_crate_root_parsing(&mut self, compiler: &Compiler, krate: &mut ast::Crate) -> rustc_driver::Compilation {
+        let debug = self
+            .declarations
+            .debug_sources
+            .take()
+            .map(|sources| sources.register(compiler.sess.source_map()))
+            .transpose()
+            .unwrap_or_else(|error| compiler.sess.dcx().fatal(error.to_string()));
         if let Err(error) = crate::declarations::mixed_items(
             krate,
             &self.declarations.written.plan,
             &compiler.sess.psess.attr_id_generator,
+            debug.as_ref().map(|sources| &sources.declarations),
         ) {
             compiler.sess.dcx().fatal(error.to_string());
+        }
+        if let Some(debug) = debug {
+            self.debug_sources = debug.files;
         }
         let roots = self
             .declarations
@@ -354,15 +369,17 @@ where
         }
         self.native.requirements = requirements;
         self.staging = bodies.staging;
+        let debug = !self.debug_sources.is_empty();
         self.capture = Some(crate::spans::captured_source_scope(
             crate::spans::CapturedSourceInput {
                 texts: bodies.source_texts,
                 documentation: bodies.native_documentation,
+                registered: std::mem::take(&mut self.debug_sources),
                 ..Default::default()
             },
             crate::spans::CapturedSourceNames::Diagnostics,
         )?);
-        bindings.complete(tcx, &plan)?;
+        bindings.complete(tcx, &plan, debug)?;
         rustc_queries::install_active_plan(Arc::new(plan)).map_err(|error| error.to_string())
     }
 }

@@ -278,7 +278,10 @@ def prepare_position_fixture(root: Path, joined: bool) -> Result[tuple[Path, Pat
         project += "[incan.source]\nroot = 'src'\n[rust]\nname = 'doc_provider_native'\ntype = 'lib'\n"
         project += "build-script = false\n[rust.source]\nroot = 'rust'\n"
         make_directory(provider.joinpath("rust/src"))?
-        write(provider.joinpath("rust/src/lib.rs"), native("0"))?
+        inlined = native("std::hint::black_box(0)").replace(
+            "pub fn native_value", "#[inline(always)]\npub fn native_value",
+        )
+        write(provider.joinpath("rust/src/lib.rs"), inlined)?
     write(provider.joinpath("loaf.toml"), project)?
     manifest = "[project]\nname = \"ordinary\"\nversion = \"0.1.0\"\n[project.scripts]\nmain = \"src/main.incn\"\n"
     write(app.joinpath("loaf.toml"), manifest + "[dependencies]\ndoc_provider = { path = \"../doc_provider\" }\n")?
@@ -328,12 +331,14 @@ def check_position_edits(app: Path, library: Path, store: Path, profile: str, jo
         check_docstring_failure(app, store, profile, trace, expected)?
         if OS == "macos" and profile == "debug":
             check_debug_line(app, expected)?
-            if not joined:
-                declaration = len(edited.split("pub def second")[0].split("\n"))
-                bundle = app.joinpath("target/incan/debug/bin/ordinary.dSYM")
-                archive = app.joinpath("target/incan/loaves/doc_provider/debug/libdoc_provider.rlib")
-                check_debug_declaration(bundle, declaration)?
-                check_debug_declaration(archive, declaration)?
+            declaration = len(edited.split("pub def second")[0].split("\n"))
+            bundle = app.joinpath("target/incan/debug/bin/ordinary.dSYM")
+            archive = app.joinpath("target/incan/loaves/doc_provider/debug/libdoc_provider.rlib")
+            call = match joined:
+                true => Some(len(edited.split("native_value()")[0].split("\n")))
+                false => None
+            check_debug_attributes(bundle, declaration, call)?
+            check_debug_attributes(archive, declaration, call)?
         operations = native_library_work(trace)?
         assert len(operations) == 0, f"{profile} {label}: {operations}"
     write(library, native_documentation_provider(multiline, joined, signature_edit=true))?
@@ -421,8 +426,8 @@ def check_debug_line(app: Path, expected: int) -> Result[None, str]:
     return Err(f"debug rows did not include authored src/lib.incn:{expected}:9")
 
 
-def check_debug_declaration(debug_artifact: Path, expected: int) -> Result[None, str]:
-    """Resolve the debugger's declaration DIE after a coordinate grows beyond one byte."""
+def check_debug_attributes(debug_artifact: Path, declaration: int, call: Option[int]) -> Result[None, str]:
+    """Resolve declaration and call coordinates after their original fields may have grown."""
     output = Command.new("/usr/bin/xcrun").args(["dwarfdump", "--debug-info", debug_artifact.0]).output().map_err(
         (error) => str(error),
     )?
@@ -431,9 +436,21 @@ def check_debug_declaration(debug_artifact: Path, expected: int) -> Result[None,
     for subprogram in text.split("DW_TAG_subprogram")[1:]:
         fields = subprogram.split("\n0x")[0]
         if 'DW_AT_name\t("second")' in fields and 'src/lib.incn")' in fields:
-            assert f"DW_AT_decl_line\t({expected})" in fields, fields
+            assert f"DW_AT_decl_line\t({declaration})" in fields, fields
+            if let Some(line) = call:
+                check_debug_call(text, line)?
             return Ok(None)
     return Err("debug information did not contain the second declaration")
+
+
+def check_debug_call(text: str, expected: int) -> Result[None, str]:
+    """Find the forced inline call in the joined object's authored debug scope."""
+    for subprogram in text.split("DW_TAG_inlined_subroutine")[1:]:
+        fields = subprogram.split("\n0x")[0]
+        if "native_value" in fields and 'src/lib.incn")' in fields:
+            assert f"DW_AT_call_line\t({expected})" in fields, fields
+            return Ok(None)
+    return Err("debug information did not contain the joined call site")
 
 
 def provider_line_tables(text: str) -> set[str]:

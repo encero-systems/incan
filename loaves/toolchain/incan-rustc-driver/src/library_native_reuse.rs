@@ -40,12 +40,13 @@ impl Request {
         root: &Path,
         modules: &[incan_frontend::ParsedModule],
         positions: &NativeDocumentation,
+        debug_sources: Option<&mut BTreeMap<String, String>>,
     ) -> Result<String, String> {
         let sources: BTreeMap<_, _> = modules
             .iter()
             .map(|module| (module.file_path.to_string_lossy(), module.source.as_str()))
             .collect();
-        let geometry = projected_sources(root, positions, |file| sources.get(file).copied())?;
+        let geometry = projected_sources(root, positions, |file| sources.get(file).copied(), debug_sources)?;
         let mut digest = Sha256::new();
         add(&mut digest, b"incan.mixed-library-metadata/1");
         add(&mut digest, self.scope.as_bytes());
@@ -95,7 +96,7 @@ impl Request {
         );
         let geometry = match self.projected_sources {
             Some(geometry) => geometry,
-            None => projected_sources(root, positions, |file| sources.get(file).map(String::as_str))?,
+            None => projected_sources(root, positions, |file| sources.get(file).map(String::as_str), None)?,
         };
         add(&mut digest, &geometry);
         Ok(hex::encode(digest.finalize()))
@@ -107,6 +108,7 @@ fn projected_sources<'a>(
     root: &Path,
     positions: &NativeDocumentation,
     mut text: impl FnMut(&str) -> Option<&'a str>,
+    mut debug_sources: Option<&mut BTreeMap<String, String>>,
 ) -> Result<[u8; 32], String> {
     let mut digest = Sha256::new();
     for (file, position_map) in positions {
@@ -116,7 +118,16 @@ fn projected_sources<'a>(
         let source = text(file).ok_or_else(|| format!("native library source capture is absent: {file}"))?;
         add(&mut digest, path.as_os_str().as_encoded_bytes());
         let mut projected = Sha256::new();
-        position_map.write_projected(source, |fragment| projected.update(fragment.as_bytes()))?;
+        if let Some(debug_sources) = debug_sources.as_deref_mut() {
+            let mut debug_source = String::new();
+            position_map.write_projected(source, |fragment| {
+                projected.update(fragment.as_bytes());
+                debug_source.push_str(fragment);
+            })?;
+            debug_sources.insert(file.clone(), debug_source);
+        } else {
+            position_map.write_projected(source, |fragment| projected.update(fragment.as_bytes()))?;
+        }
         add(&mut digest, &projected.finalize());
     }
     Ok(digest.finalize().into())

@@ -30,6 +30,98 @@ pub(crate) enum CapturedSourceNames {
 /// Checked position maps for each authored source file in a native library.
 pub(crate) type NativeDocumentation = BTreeMap<String, NativePositionMap>;
 
+/// Projected debug sources selected from the written Incan definitions before a mixed Rust root expands.
+pub(crate) struct MixedDebugSources {
+    texts: BTreeMap<String, String>,
+    declarations: BTreeMap<String, SourceSpan>,
+}
+
+/// Source files and declaration spans issued by the mixed rustc session's source map.
+pub(crate) struct RegisteredMixedDebugSources {
+    pub(crate) files: BTreeMap<String, StableSourceFileId>,
+    pub(crate) declarations: BTreeMap<String, Span>,
+}
+
+impl MixedDebugSources {
+    /// Take the texts projected while keying native reuse, or project the already checked texts for a cold request.
+    pub(crate) fn new(
+        mut texts: BTreeMap<String, String>,
+        modules: &[incan_frontend::ParsedModule],
+        positions: &NativeDocumentation,
+        plan: &crate::plan::Plan,
+    ) -> Result<Self, String> {
+        if texts.is_empty() {
+            for module in modules {
+                let file = module.file_path.to_string_lossy();
+                let Some(position) = positions.get(file.as_ref()) else {
+                    continue;
+                };
+                let mut projected = String::new();
+                position.write_projected(&module.source, |fragment| projected.push_str(fragment))?;
+                texts.insert(file.into_owned(), projected);
+            }
+        }
+        let declarations = plan
+            .functions
+            .iter()
+            .map(|function| {
+                let mut span = function.span.clone();
+                let file = span.file.as_str();
+                let positions = positions
+                    .get(file)
+                    .ok_or_else(|| format!("mixed debug declaration has no source projection: {file}"))?;
+                let point = positions.native(SourceCoordinate {
+                    line: span.line,
+                    column: span.column,
+                });
+                span.line = point.line;
+                span.column = point.column;
+                Ok((function.name.clone(), span))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Self { texts, declarations })
+    }
+
+    /// Register compiler-owned definitions in their projected Incan file. Custom names keep them out of Rust dep-info.
+    pub(crate) fn register(self, map: &SourceMap) -> Result<RegisteredMixedDebugSources, PlanError> {
+        let files = self
+            .texts
+            .into_iter()
+            .map(|(file, text)| {
+                let real = FileName::Real(map.path_mapping().to_real_filename(map.working_dir(), Path::new(&file)));
+                let name = FileName::Custom(real.prefer_remapped_unconditionally().to_string());
+                (file, map.new_source_file(name, text))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let registered = files
+            .iter()
+            .map(|(file, source)| (file.clone(), source.stable_id))
+            .collect();
+        let sources = Sources {
+            map,
+            documentation: None,
+            files: RefCell::new(files),
+        };
+        let declarations = self
+            .declarations
+            .into_iter()
+            .map(|(name, position)| {
+                if !sources.files.borrow().contains_key(position.file.as_str()) {
+                    return Err(PlanError::Invalid {
+                        function: name,
+                        reason: "mixed debug declaration has no registered source".into(),
+                    });
+                }
+                Ok((name, sources.span(&position)?))
+            })
+            .collect::<Result<_, PlanError>>()?;
+        Ok(RegisteredMixedDebugSources {
+            files: registered,
+            declarations,
+        })
+    }
+}
+
 /// Authored texts and their checked native projection, selected once for each rustc session.
 #[derive(Default)]
 pub(crate) struct CapturedSourceInput {
@@ -39,6 +131,8 @@ pub(crate) struct CapturedSourceInput {
     pub(crate) texts: BTreeMap<String, String>,
     /// Shared ranges that also travel through the worker's authenticated handoff.
     pub(crate) documentation: Arc<NativeDocumentation>,
+    /// Projected source files already registered for the mixed crate's written declarations.
+    pub(crate) registered: BTreeMap<String, StableSourceFileId>,
 }
 
 /// Captured inputs and their registrations in the invocation's single rustc source map.
@@ -54,6 +148,23 @@ impl CapturedSources {
     /// Separate span translators share the registration, including rustc's byte positions and line table.
     fn load(&mut self, map: &SourceMap, logical: &str, path: &Path) -> Result<Option<Arc<SourceFile>>, String> {
         if let Some(&registration) = self.registered.get(logical) {
+            if self
+                .input
+                .documentation
+                .get(logical)
+                .is_some_and(|positions| !positions.is_identity())
+                && let Some(text) = self.input.texts.remove(logical)
+            {
+                let name = FileName::Real(map.path_mapping().to_real_filename(map.working_dir(), path));
+                self.authored.insert(
+                    registration,
+                    AuthoredCapture {
+                        logical: logical.to_owned(),
+                        source: Some((name, text)),
+                        registered: None,
+                    },
+                );
+            }
             return map
                 .source_file_by_stable_id(registration)
                 .map(Some)
@@ -188,7 +299,7 @@ impl Drop for CapturedSourceScope {
 
 /// Select the request's captured texts and leased directory for a single native compilation.
 pub(crate) fn captured_source_scope(
-    input: CapturedSourceInput,
+    mut input: CapturedSourceInput,
     names: CapturedSourceNames,
 ) -> Result<CapturedSourceScope, String> {
     let mut active = CAPTURED_SOURCES
@@ -196,8 +307,8 @@ pub(crate) fn captured_source_scope(
         .map_err(|_| "captured source registry is poisoned")?;
     let capture = (input.directory.is_some() || !input.texts.is_empty() || !input.documentation.is_empty()).then_some(
         CapturedSources {
+            registered: std::mem::take(&mut input.registered),
             input,
-            registered: BTreeMap::new(),
             authored: HashMap::new(),
             names,
         },
