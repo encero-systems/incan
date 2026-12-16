@@ -148,6 +148,29 @@ const DIRECT_OPERATIONS: &str = concat!(
     "    assert bad_input()\n",
     "    return 0\n",
 );
+const METADATA_OPERATIONS: &str = concat!(
+    "from std.serde import json\n\n",
+    "@derive(Clone, json)\ntype ShortId = newtype str:\n",
+    "    def from_underlying(value: str) -> Result[Self, ValidationError]:\n",
+    "        if len(value) > 8:\n",
+    "            return Err(ValidationError(\"identifier too long\"))\n",
+    "        return Ok(ShortId(value))\n\n",
+    "@derive(json)\nmodel Document:\n    id: ShortId\n\n",
+    "model ReflectedCount:\n    count: int\n\n",
+    "def serialize(value: Document) -> str:\n    return value.to_json()\n\n",
+    "def lookup(value: ReflectedCount, key: str) -> Option[int]:\n    return value.__field_value__(key)\n\n",
+    "def accepted(text: str) -> bool:\n",
+    "    match Document.from_json(text):\n",
+    "        Ok(value) => return value.id.0 == \"valid\"\n",
+    "        Err(_) => return false\n\n",
+    "def main() -> int:\n",
+    "    assert serialize(Document(id=ShortId(\"valid\"))) == '{\"id\":\"valid\"}'\n",
+    "    assert accepted('{\"id\":\"valid\"}')\n",
+    "    assert not accepted('{\"id\":\"far-too-long\"}')\n",
+    "    assert lookup(ReflectedCount(count=7), \"count\").is_some()\n",
+    "    assert lookup(ReflectedCount(count=7), \"missing\").is_none()\n",
+    "    return 0\n",
+);
 
 /// Find the stable linker beside this fixture's verified driver generation. The test binary itself cannot serve
 /// linker requests, so its native session explicitly selects the installed linker on Darwin.
@@ -299,6 +322,18 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
             ("snapshot", &["core::clone::Clone::clone"]),
             ("__incan_string_try_from_", &["incan_native_runtime::parse_newtype_int"]),
             ("bad_input", &["incan_native_runtime::invalid_utf8_error"]),
+        ],
+    )?;
+    verify_declared_calls(
+        METADATA_OPERATIONS,
+        "metadata-operations",
+        &[
+            ("serialize", &["incan_native_runtime::serialize_model"]),
+            ("lookup", &["incan_native_runtime::equal_text"]),
+            (
+                "__incan_checked_deserialize",
+                &["incan_native_runtime::checked_json_result"],
+            ),
         ],
     )
 }

@@ -100,6 +100,8 @@ pub(crate) enum FrameRuntimeCall {
     ValidateFloat,
     /// Materialize an owned string from two static string slices.
     ConcatText,
+    /// Compare the owned-string borrows prepared for a generated field lookup.
+    EqualText,
     /// Create owned text from one already retained shared text value.
     CloneText,
     /// Resolve a checked callable address relative to its registration module.
@@ -142,6 +144,11 @@ impl FrameRuntimeCall {
             Self::InitializePanicHook => ("incan_native_runtime::initialize_panic_hook", &[], PlanType::Unit),
             Self::ValidateFloat => (REQUIRE_FINITE_F32, &[PlanType::F32], PlanType::F32),
             Self::ConcatText => (CONCAT_TEXT, &[PlanType::StrRef, PlanType::StrRef], PlanType::String),
+            Self::EqualText => (
+                "incan_native_runtime::equal_text",
+                &[PlanType::StringRef, PlanType::StringRef],
+                PlanType::Bool,
+            ),
             Self::CloneText => (CLONE_TEXT, &[PlanType::StringRef], PlanType::String),
             Self::CallableName => (CALLABLE_NAME, &[PlanType::String, PlanType::USize], PlanType::String),
             Self::TextItems => (

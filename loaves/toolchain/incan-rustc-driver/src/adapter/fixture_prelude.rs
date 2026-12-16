@@ -1,11 +1,11 @@
-//! Select the installed Callable prelude for native Rust fixtures.
+//! Select the installed standard providers for native Rust fixtures.
 
 use std::sync::{Arc, OnceLock};
 
 use incan_driver::unit::UnitDescription;
 use incan_frontend::loaf_index::LoafIndex;
 
-/// Bind the same compiled prelude owner that Oven selects for an ordinary source unit.
+/// Bind Oven's standard provider closure so checked fixtures can use its compiled public types.
 pub(super) fn selected() -> Result<Arc<LoafIndex>, String> {
     static PRELUDE: OnceLock<Result<Arc<LoafIndex>, String>> = OnceLock::new();
     PRELUDE
@@ -19,13 +19,16 @@ pub(super) fn selected() -> Result<Arc<LoafIndex>, String> {
             let descriptor =
                 super::tests::describe_native_fixture(&source, "release").map_err(|why| why.to_string())?;
             let unit = UnitDescription::parse(&descriptor, &source).map_err(|why| why.message)?;
-            let selected = unit
+            if !unit.loaves.iter().any(|loaf| loaf.standard && loaf.name == prelude) {
+                return Err("Oven's unit descriptor has no standard prelude".into());
+            }
+            let entries = unit
                 .loaves
                 .iter()
-                .find(|loaf| loaf.standard && loaf.name == prelude)
-                .ok_or("Oven's unit descriptor has no standard prelude")?;
-            let entry = LoafIndex::standard(prelude, &selected.dir).map_err(|why| why.to_string())?;
-            LoafIndex::new([entry]).map(Arc::new).map_err(|why| why.to_string())
+                .filter(|loaf| loaf.standard)
+                .map(|loaf| LoafIndex::standard(&loaf.name, &loaf.dir).map_err(|why| why.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            LoafIndex::new(entries).map(Arc::new).map_err(|why| why.to_string())
         })
         .clone()
 }
