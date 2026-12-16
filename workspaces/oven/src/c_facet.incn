@@ -10,7 +10,7 @@ from cfg_predicate import identifier, parse_selector
 # The keys of `[c]`, `[[c.compile]]` and `[c.configurations.<name>]`.
 const FACET_KEYS: FrozenList[str] = ["library", "public-headers", "include", "std", "compile", "configurations"]
 const COMPILE_KEYS: FrozenList[str] = ["sources", "target", "include", "defines"]
-const CONFIGURATION_KEYS: FrozenList[str] = ["extends", "sources", "defines"]
+const CONFIGURATION_KEYS: FrozenList[str] = ["extends", "sources", "include", "defines"]
 # Keys an author might reach for to pass compiler flags; each is refused with the facet's flag rule.
 const FLAG_KEYS: FrozenList[str] = ["flags", "cflags", "cxxflags", "arguments", "args", "options", "opt-level"]
 # The language standards a facet may select for its C sources.
@@ -54,11 +54,11 @@ pub model CCompile:
 
 @derive(Eq)
 pub model CConfiguration:
-    """One `[c.configurations.<name>]`: definitions and additional sources, optionally extending one other."""
+    """Definitions, sources and include roots added by one named configuration."""
 
-    # The configuration this one extends (`extends`).
     pub base: Option[str] = None
     pub sources: list[str] = []
+    pub include: list[str] = []
     pub defines: Dict[str, str] = {}
 
 
@@ -77,11 +77,12 @@ pub model CFacet:
 
 @derive(Eq)
 pub model ResolvedConfiguration:
-    """A configuration with its `extends` chain applied: every definition and every additional source."""
+    """A configuration with its inherited definitions, additional sources and additional include roots."""
 
     pub name: str
     pub defines: Dict[str, str] = {}
     pub sources: list[str] = []
+    pub include: list[str] = []
 
 
 pub def source_kind(path: str) -> Option[CSourceKind]:
@@ -115,12 +116,14 @@ pub def resolve_configuration(facet: CFacet, name: str) -> Result[ResolvedConfig
             None => break
     mut defines: Dict[str, str] = {}
     mut sources: list[str] = []
+    mut include: list[str] = []
     for member in chain:
         configuration = facet.configurations[member]
         for key in configuration.defines.keys():
             defines[key] = configuration.defines[key]
         sources = sources + configuration.sources
-    return Ok(ResolvedConfiguration(name=name, defines=defines, sources=sources))
+        include.extend(configuration.include)
+    return Ok(ResolvedConfiguration(name=name, defines=defines, sources=sources, include=include))
 
 
 pub def refused(manifest: str, field: list[str], kind: IntakeErrorKind, detail: str) -> IntakeError:
@@ -260,6 +263,8 @@ def configuration_entry(value: TomlValue, manifest: str, field: list[str]) -> Re
         configuration.base = Some(as_text(entry["extends"], manifest, field + ["extends"])?)
     if "sources" in entry:
         configuration.sources = source_paths(entry["sources"], manifest, field + ["sources"])?
+    if "include" in entry:
+        configuration.include = loaf_paths(entry["include"], manifest, field + ["include"])?
     if "defines" in entry:
         configuration.defines = definitions(entry["defines"], manifest, field + ["defines"])?
     return Ok(configuration)

@@ -1,0 +1,56 @@
+"""Clove recipe matching compares the target's sources and ordered include roots per object."""
+
+from std.fs import Path
+from c_facet import CCompile, CConfiguration, CFacet
+from clove_recipe import verify_clove_recipe
+from files import write
+from observation import file_digest
+from rust_fact_out import publisher_tree_digest
+from rust_link_records import LinkArgument, LinkExecutable, LinkInput, LinkObject, LinkRecord
+from scratch import scratch_directory
+
+
+pub def test_clove_recipe_requires_inherited_include_order() -> Result[None, str]:
+    """Admit an exact recipe and report the first difference for an otherwise identical selection."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    write(root.joinpath("source.c"), "int value(void) { return 42; }\n")?
+    facet = CFacet(
+        library="library",
+        public_headers=[],
+        include=["facet"],
+        compiles=[CCompile(sources=["source.c"], include=["entry"])],
+        configurations={
+            "default": CConfiguration(include=["base"]),
+            "selected": CConfiguration(base=Some("default"), include=["child"]),
+            "reversed": CConfiguration(include=["child", "base"]),
+        },
+    )
+    link = harvested(root)?
+    _ = verify_clove_recipe("library", root, facet, "selected", root, link, link.target)?
+    match verify_clove_recipe("library", root, facet, "reversed", root, link, link.target):
+        Ok(_) => return Err("accepted a different include search order")
+        Err(reason) => assert reason == "source.o: ordered include roots differ", reason
+    return Ok(None)
+
+
+def harvested(root: Path) -> Result[LinkRecord, str]:
+    """Record the source bytes and ordered facet, ancestor, child, and entry search roots."""
+    tree = publisher_tree_digest([])?
+    mut arguments = [LinkArgument.Literal("-c"), LinkArgument.Input("source")]
+    mut sources = [
+        LinkInput(
+            name="source", kind="file", path="source.c", members=[],
+            digest="sha256:" + file_digest(root.joinpath("source.c"))?,
+        ),
+    ]
+    for path in ["facet", "base", "child", "entry"]:
+        arguments.extend([LinkArgument.Literal("-I"), LinkArgument.Input(path)])
+        sources.append(LinkInput(name=path, kind="tree", path=path, digest=tree, members=[]))
+    return Ok(LinkRecord(
+        name="library", target="x86_64-unknown-linux-gnu",
+        executable=LinkExecutable(name="clang", owner="", path="clang", digest=""),
+        library="library", library_kind="static", sources=sources,
+        objects=[LinkObject(name="source.o", language="c", arguments=arguments, reads=[])],
+        environment=[],
+    ))

@@ -630,6 +630,7 @@ def clove_facts(unit: UnitDescription, producers: bool) -> list[str]:
         for configuration in clove.configurations:
             definitions = ",".join(configuration.definitions)
             facts.append(f"clove-configuration={clove.name}:{configuration.name}:{definitions}:{configuration.identity}")
+            facts.extend([f"clove-include={clove.name}:{configuration.name}:{root}" for root in configuration.include])
     # Declared static archives link in order, so their order is identity too.
     for archive in unit.c_archives:
         facts.append(f"static-archive={archive.name}:{archive.link_name}:{archive.identity}")

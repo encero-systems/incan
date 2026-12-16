@@ -129,7 +129,8 @@ def checked_plan(
     if selected.activation.binding.target != target:
         return Err(f"{binding.loaf}: the selected C toolchain does not compile for the wrapper's domain")
     recipe = verify_clove_recipe(
-        binding.loaf, selected.activation.source_root, facet, binding.configuration, wrapper.activation.source_root, link,
+        binding.loaf, selected.activation.source_root, facet, binding.configuration,
+        wrapper.activation.source_root, link, target,
     ).map_err((error) => f"{manifest}: Clove recipe mismatch for {binding.loaf}: {error}")?
     return Ok(ClovePlan(unit=selected, facet=facet, recipe=recipe, selection=binding))
 

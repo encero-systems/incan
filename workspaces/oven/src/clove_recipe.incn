@@ -26,13 +26,14 @@ model ObjectRecipe:
 
 
 pub def verify_clove_recipe(
-    name: str, root: Path, facet: CFacet, configuration: str, wrapper: Path, link: LinkRecord,
+    name: str, root: Path, facet: CFacet, configuration: str, wrapper: Path, link: LinkRecord, target: str,
 ) -> Result[CheckedCloveRecipe, str]:
     """Require a bijection of sources and identical ordered include roots and effective definitions."""
     if facet.library != link.library or len(link.environment) != 0:
         return Err("archive name or compiler environment differs")
     selected = resolve_configuration(facet, configuration)?
-    plan = planned_sources(name, root.0, facet, selected)?
+    plan = planned_sources(name, root.0, facet, selected, target)?
+    include = facet.include + selected.include
     inputs = {source.name: source for source in link.sources}
     digests = checked_source_bytes(wrapper, link.sources)?
     expected = {source.path: source for source in plan}
@@ -55,7 +56,7 @@ pub def verify_clove_recipe(
             _ => None
         if recipe.standard != standard:
             return Err(f"{object.name}: language standard differs")
-        if recipe.include != facet.include + source.include:
+        if recipe.include != include + source.include:
             return Err(f"{object.name}: ordered include roots differ")
         mut definitions = selected.defines.clone()
         for key in source.defines.keys():
@@ -164,11 +165,12 @@ def select_definition(mut recipe: ObjectRecipe, value: str, object: str) -> Resu
 
 
 def recorded_platform_or_codegen(flag: str) -> bool:
-    """Accept the harvested macOS compiler's platform and code-generation options as provenance."""
+    """Accept the recorded platform and code-generation options as provenance."""
     return (
         flag in ["-O0", "-O1", "-O2", "-O3", "-g", "-gdwarf-2", "-gdwarf-4", "-fdebug-prefix-map=.=.",
                  "-ffunction-sections", "-fdata-sections", "-fPIC", "-w", "-fvisibility=hidden",
-                 "-fmerge-all-constants", "-nostdinc", "-fno-omit-frame-pointer"]
+                 "-fmerge-all-constants", "-nostdinc", "-fno-omit-frame-pointer",
+                 "-mno-omit-leaf-frame-pointer", "-m64"]
         or flag.startswith("--target=")
         or flag.startswith("-mmacosx-version-min=")
     )

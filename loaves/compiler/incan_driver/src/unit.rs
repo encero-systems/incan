@@ -275,6 +275,9 @@ pub struct UnitCloveConfiguration {
     pub name: String,
     /// Its resolved preprocessor definitions, `NAME=VALUE`.
     pub definitions: Vec<String>,
+    /// Ordered include roots added by this configuration and its ancestors, relative to the Clove root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<PathBuf>,
     /// The static archive Oven compiled for it.
     pub archive: PathBuf,
     /// The archive's content identity.

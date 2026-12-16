@@ -250,6 +250,7 @@ const CLOVE_CONFIGURATION_FIELDS: &[UnitField] = &[
     f("definitions", b"f00001", "text", "list<string>", true, "required"),
     f("identity", b"f00002", "text", "string", false, "required"),
     f("name", b"f00003", "text", "string", false, "required"),
+    f("include", b"f00004", "text", "option<list<string>>", true, "omitted"),
 ];
 
 /// The `unit_target` record's fields in selector order.
@@ -568,16 +569,17 @@ pub fn decode_unit_document(encoded: &[u8]) -> Result<JsonValue, String> {
 /// The unit schema this crate writes and reads, named by the path to its newest field. A toolchain manifest names the
 /// schema its compiler reads this way, and Oven writes typed descriptions only for a compiler that names its own.
 pub fn unit_schema() -> String {
-    UNIT_CLOVE_FIELDS
+    CLOVE_CONFIGURATION_FIELDS
         .last()
-        .map_or_else(String::new, |field| format!("cloves.{}", field.name))
+        .map_or_else(String::new, |field| format!("cloves.configurations.{}", field.name))
 }
 
-/// Recognized schema names, with the current schema last. Earlier names identify fields appended to the root record.
+/// Recognized schema names, with the current schema last. A dotted name identifies a field of a nested record.
 pub fn unit_schema_fields() -> Vec<String> {
     UNIT_DESCRIPTOR_FIELDS
         .iter()
         .map(|field| field.name.to_owned())
+        .chain(UNIT_CLOVE_FIELDS.last().map(|field| format!("cloves.{}", field.name)))
         .chain(std::iter::once(unit_schema()))
         .collect()
 }

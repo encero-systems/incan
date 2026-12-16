@@ -23,6 +23,10 @@ def test_only_a_compiler_of_this_ovens_unit_schema_reads_crumb() -> Result[None,
     assert supports_rust_records(fixture(true, own))
     assert supports_rust_witnesses(fixture(true, own))
     assert supports_rust_witnesses(fixture(true, GRAPH_RUST_RECORDS))
+    for previous in [schema for schema in fields if schema.startswith("cloves.") and schema != own]:
+        require_known_unit_schema(Path("/toolchains/seed"), previous)?
+        assert not fixture(true, previous).typed_unit_descriptions(), previous
+        assert supports_rust_witnesses(fixture(true, previous)), previous
     seed = SEED_GRAPH_RUST_RECORDS
     for older in ["", seed, SEED_RUST_WITNESSES, STANDALONE_SCRIPT]:
         assert not fixture(true, older).typed_unit_descriptions(), older

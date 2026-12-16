@@ -1,0 +1,51 @@
+"""C facet intake applies the same path rules at each include scope."""
+
+from std.toml import parse
+from c_facet import parse_c_facet, resolve_configuration
+from error_text import toml_result
+
+
+const FACET: str = """
+[c]
+library = "library"
+public-headers = ["public/api.h"]
+include = ["public"]
+
+[[c.compile]]
+sources = ["source.c"]
+"""
+
+const CONFIGURATIONS: str = """
+[c.configurations.default]
+
+[c.configurations.parent]
+include = ["parent"]
+
+[c.configurations.child]
+extends = "parent"
+"""
+
+
+pub def test_configuration_include_roots_are_ordered_and_relative() -> Result[None, str]:
+    """Resolve legacy and inherited roots, and refuse invalid configuration paths during intake."""
+    cases: list[Tuple[str, str, list[str]]] = [
+        (str(FACET), "default", []),
+        (str(FACET) + CONFIGURATIONS + 'include = ["child"]\n', "child", ["parent", "child"]),
+    ]
+    for manifest, name, expected in cases:
+        table = toml_result(toml_result(parse(manifest))?.as_table())?
+        facet = match parse_c_facet(table, "loaf.toml").map_err((error) => error.message())?:
+            Some(found) => found
+            None => return Err("C facet missing")
+        configuration = resolve_configuration(facet, name)?
+        assert configuration.include == expected
+
+    for path, reason in [("/absolute", "absolute path"), ("../outside", "leaves the Loaf root")]:
+        manifest = str(FACET) + CONFIGURATIONS + f'include = ["{path}"]\n'
+        table = toml_result(toml_result(parse(manifest))?.as_table())?
+        match parse_c_facet(table, "loaf.toml"):
+            Ok(_) => return Err(f"configuration include accepted {path}")
+            Err(error) =>
+                assert error.field == ["c", "configurations", "child", "include", "0"]
+                assert reason in error.message(), error.message()
+    return Ok(None)

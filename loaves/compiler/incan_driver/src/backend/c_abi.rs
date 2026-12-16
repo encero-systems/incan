@@ -168,12 +168,12 @@ impl CAbiVerificationPlan {
         })
     }
 
-    /// The same target verified with one Clove configuration's definitions and the Clove's include roots, as the
+    /// The same target verified with one Clove configuration's definitions and ordered include roots, as the
     /// archive the binding links was compiled (RFC 159).
-    pub fn with_clove(&self, definitions: &[String], include: &[PathBuf]) -> Self {
+    pub fn with_clove(&self, definitions: &[String], include: impl Iterator<Item = PathBuf>) -> Self {
         let mut plan = self.clone();
         plan.definitions.extend(definitions.iter().cloned());
-        plan.include.extend(include.iter().cloned());
+        plan.include.extend(include);
         plan
     }
 

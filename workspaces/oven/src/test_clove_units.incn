@@ -20,7 +20,7 @@ from unit_freshness import description_digest
 from pub::incan_platform.error_text import io_result
 
 
-def clove(root: str, identity: str, definitions: list[str]) -> CloveUnit:
+def clove(root: str, identity: str, definitions: list[str], include: list[str] = []) -> CloveUnit:
     """One Clove with one compiled configuration under `root`."""
     return CloveUnit(
         name="shim",
@@ -36,6 +36,7 @@ def clove(root: str, identity: str, definitions: list[str]) -> CloveUnit:
                 definitions=definitions,
                 archive=f"{root}/target/incan/cloves/shim/default/debug/libshim.a",
                 identity=identity,
+                include=include,
             ),
         ],
     )
@@ -66,16 +67,21 @@ pub def test_a_rebuilt_clove_or_static_archive_rekeys_the_units_that_reach_it() 
     A unit is compiled again when a Clove it reaches or a package-owned static archive has different bytes.
 
     1. Reaching a Clove changes the description digest.
-    2. A rebuilt archive with different bytes, or different definitions, changes it again.
+    2. A change to archive bytes, definitions, or configuration include roots changes it again.
     3. The same archive at another location keeps it.
     4. Editing a declared static archive changes its consumer's description digest.
     """
     # 1. The Clove is an input of the unit.
     first = description_digest(linking([clove("/checkout/project", "sha256:aa", ["SHIM_OFFSET=2"])]))?
     assert first != description_digest(linking([]))?
-    # 2. Different archive bytes or definitions are a different input.
+    # 2. Archive bytes and preprocessing inputs each contribute to the identity.
     assert description_digest(linking([clove("/checkout/project", "sha256:bb", ["SHIM_OFFSET=2"])]))? != first
     assert description_digest(linking([clove("/checkout/project", "sha256:aa", ["SHIM_OFFSET=3"])]))? != first
+    ordered = clove("/checkout/project", "sha256:aa", ["SHIM_OFFSET=2"], ["a", "b"])
+    with_include = description_digest(linking([ordered]))?
+    reversed = description_digest(linking([clove("/checkout/project", "sha256:aa", ["SHIM_OFFSET=2"], ["b", "a"])]))?
+    assert with_include != first
+    assert with_include != reversed
     # 3. Locations are provenance, not identity.
     assert description_digest(linking([clove("/elsewhere/project", "sha256:aa", ["SHIM_OFFSET=2"])]))? == first
     # 4. A package-owned archive's bytes are an input of every unit that links it.
@@ -99,12 +105,16 @@ pub def test_a_compile_entry_selects_the_host_by_exact_triple_or_cfg() -> Result
     3. A cfg predicate is evaluated against the host's architecture.
     """
     # 1. An entry without a target compiles everywhere.
-    assert entry_applies(CCompile(sources=["a.c"]))?
+    host = target_triple()
+    assert entry_applies(CCompile(sources=["a.c"]), host)?
     # 2. Exact triples compare whole, so `aarch64-apple-darwin` selects a macOS arm64 host.
-    assert entry_applies(CCompile(sources=["a.c"], target=Some(target_triple())))?
-    assert not entry_applies(CCompile(sources=["a.c"], target=Some("riscv64gc-unknown-none-elf")))?
+    assert entry_applies(CCompile(sources=["a.c"], target=Some(host)), host)?
+    linux = "x86_64-unknown-linux-gnu"
+    linux_entry = CCompile(sources=["a.S"], target=Some(linux))
+    assert entry_applies(linux_entry, linux)?
+    assert not entry_applies(linux_entry, "aarch64-apple-darwin")?
     # 3. The cfg form reads the host's facts.
-    assert entry_applies(CCompile(sources=["a.c"], target=Some(f"cfg(target_arch = \"{ARCH}\")")))?
+    assert entry_applies(CCompile(sources=["a.c"], target=Some(f"cfg(target_arch = \"{ARCH}\")")), host)?
     return Ok(None)
 
 
@@ -283,13 +293,57 @@ pub def test_clove_lock_records_toolchain_and_platform_files() -> Result[None, s
 
 
 pub def test_c_binding_headers_use_managed_toolchain() -> Result[None, str]:
-    """The Clove binding verifies with its archive's Clang and ignores an unrelated process verifier."""
+    """A checked binding and its archive use the managed compiler and the selected inherited include roots."""
     scratch = scratch_directory()?
     root = scratch.path()
     managed_fixture(root, """#if __clang_major__ != 22
 #error The archive and its binding require LLVM 22
 #endif
+#ifdef CHECKED
+#include <selected.h>
+#if SELECTED != 42
+#error The inherited include root must precede the child root
+#endif
+#endif
 int clove_answer(void);
 """)?
+    for directory, value in [("inherited", 42), ("child", 0), ("relocated", 42)]:
+        io_result(root.joinpath(directory).mkdir(true, true))?
+        write(root.joinpath(directory).joinpath("selected.h"), f"#define SELECTED {value}\n")?
+    manifest = root.joinpath("loaf.toml")
+    declared = read(manifest)? + """
+[c.configurations.default]
+
+[c.configurations.parent]
+include = ["inherited"]
+
+[c.configurations.checked]
+extends = "parent"
+include = ["child"]
+defines = { CHECKED = "1" }
+"""
+    write(manifest, declared)?
+    write(root.joinpath("src/main.incn"), TEST_BINDING.replace('"probe")', '"probe", configuration="checked")'))?
+    _ = invoke_clove(root, ["lock"])?
+    first = read_lock(root.joinpath("oven.lock"))?
     assert invoke_clove(root, ["run", "src/main.incn"], clang="/missing/other-clang")? == "42"
+    receipt_path = root.joinpath("target/incan/cloves/probe/checked/debug").joinpath(CLOVE_RECEIPT)
+    receipt = read_receipt(receipt_path)?
+    assert "inherited/selected.h" in [name for name, _ in receipt.reads]
+
+    # Moving the search root changes the selected unit even when the header has identical bytes.
+    write(manifest, declared.replace('["inherited"]', '["relocated"]'))?
+    match invoke_clove(root, ["run", "src/main.incn", "--locked"]):
+        Ok(_) => return Err("locked Clove accepted a changed configuration include root")
+        Err(reason) => assert "a Clove's configuration, inputs, C toolchain or platform files" in reason
+    _ = invoke_clove(root, ["lock"])?
+    second = read_lock(root.joinpath("oven.lock"))?
+    before = {entry.configuration: entry.inputs for entry in first.cloves}
+    after = {entry.configuration: entry.inputs for entry in second.cloves}
+    assert before["default"] == after["default"]
+    assert before["checked"] != after["checked"]
+    assert invoke_clove(root, ["run", "src/main.incn", "--locked"])? == "42"
+    rebuilt = read_receipt(receipt_path)?
+    assert receipt.inputs != rebuilt.inputs
+    assert "relocated/selected.h" in [name for name, _ in rebuilt.reads]
     return Ok(None)

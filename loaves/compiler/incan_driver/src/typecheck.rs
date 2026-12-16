@@ -830,7 +830,7 @@ fn binding_refusal(module: &ParsedModule, span: incan_frontend::ast::Span, messa
 /// Resolve a `c.loaf_library` binding against the Clove the unit describes (RFC 159).
 ///
 /// The binding's header must be one of the Clove's public headers, verification uses the named configuration's
-/// definitions and the Clove's include roots (as the archive was compiled), and one unit links one configuration of
+/// definitions and include search order used by the archive, and one unit links one configuration of
 /// each Clove, because two configurations of one library define the same symbols.
 fn resolve_clove_binding(
     unit: &UnitDescription,
@@ -911,9 +911,14 @@ fn resolve_clove_binding(
     };
     let mut resolved = binding.clone();
     resolved.header = clove.root.join(&binding.header).to_string_lossy().into_owned();
+    let include = clove
+        .include
+        .iter()
+        .cloned()
+        .chain(configuration.include.iter().map(|root| clove.root.join(root)));
     Ok((
         resolved,
-        plan.with_clove(&configuration.definitions, &clove.include),
+        plan.with_clove(&configuration.definitions, include),
         clove.library.clone(),
         toolchain,
     ))

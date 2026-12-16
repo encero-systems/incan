@@ -79,20 +79,25 @@ pub model CloveCompiler:
 
 
 pub model CloveConfigurationUnit:
-    """One compiled configuration: its resolved definitions and the archive it produced."""
+    """One compiled configuration, with its preprocessing inputs and archive."""
 
     pub name: str
     pub definitions: list[str]
     pub archive: str
     pub identity: str
+    pub include: list[str] = []
 
     pub def to_json(self) -> JsonValue:
         """The configuration as the unit description spells it."""
-        return JsonValue.object(
-            {"name": JsonValue.string(self.name), "definitions": JsonValue.array(
-                [JsonValue.string(item) for item in self.definitions],
-            ), "archive": JsonValue.string(self.archive), "identity": JsonValue.string(self.identity)},
-        )
+        mut fields = {
+            "name": JsonValue.string(self.name),
+            "definitions": JsonValue.array([JsonValue.string(item) for item in self.definitions]),
+            "archive": JsonValue.string(self.archive),
+            "identity": JsonValue.string(self.identity),
+        }
+        if len(self.include) > 0:
+            fields["include"] = JsonValue.array([JsonValue.string(item) for item in self.include])
+        return JsonValue.object(fields)
 
 
 pub model CloveUnit:
@@ -243,7 +248,7 @@ pub def clove_unit(
     mut cplusplus = false
     for configuration in configuration_names(facet):
         resolved = resolve_configuration(facet, configuration).map_err((error) => f"Clove `{name}`: {error}")?
-        planned = planned_sources(name, root, facet, resolved)?
+        planned = planned_sources(name, root, facet, resolved, target_triple())?
         for source in planned:
             if source.kind == CSourceKind.CPlusPlus:
                 cplusplus = true
@@ -285,7 +290,7 @@ pub def clove_lock(
     mut entries: list[LockClove] = []
     for configuration in configuration_names(facet):
         resolved = resolve_configuration(facet, configuration).map_err((error) => f"Clove `{name}`: {error}")?
-        planned = planned_sources(name, root, facet, resolved)?
+        planned = planned_sources(name, root, facet, resolved, target_triple())?
         inputs = declared_identity(name, root, facet, resolved, planned, compiler, "")?
         entries.append(LockClove(
             package=name,
@@ -314,13 +319,13 @@ def host_cfg() -> Tuple[list[str], Dict[str, list[str]]]:
     return (flags, values)
 
 
-pub def entry_applies(entry: CCompile) -> Result[bool, str]:
-    """Whether a compile entry's target predicate holds for the host target."""
+pub def entry_applies(entry: CCompile, target: str) -> Result[bool, str]:
+    """Select exact triples for the requested target and evaluate cfg predicates with the host facts."""
     match entry.target:
         None => return Ok(true)
         Some(predicate) =>
             match parse_selector(predicate)?:
-                Selector.Triple(triple) => return Ok(triple == target_triple())
+                Selector.Triple(triple) => return Ok(triple == target)
                 Selector.Cfg(tokens) =>
                     flags, values = host_cfg()
                     return evaluate_cfg(tokens, flags, values)
@@ -352,12 +357,13 @@ pub def planned_sources(
     root: str,
     facet: CFacet,
     resolved: ResolvedConfiguration,
+    target: str,
 ) -> Result[list[PlannedSource], str]:
     """Every source one configuration compiles, in a stable order, each once."""
     mut planned: list[PlannedSource] = []
     mut seen: list[str] = []
     for entry in facet.compiles:
-        if not entry_applies(entry)?:
+        if not entry_applies(entry, target)?:
             continue
         for pattern in entry.sources:
             for path in expanded(name, root, pattern)?:
@@ -401,7 +407,7 @@ def declared_identity(
     if compiler.platform_identity != "":
         inputs.extend(["platform-files", compiler.platform_identity])
     inputs.extend(["definitions"] + definition_texts(resolved.defines))
-    inputs.extend(["include"] + facet.include)
+    inputs.extend(["include"] + facet.include + resolved.include)
     match facet.std:
         Some(standard) => inputs.extend(["std", standard])
         None => pass
@@ -449,7 +455,7 @@ def configuration_unit(
             actual = "sha256:" + content_digest(archive)?
             if actual == local.archive:
                 trace(f"{label}: reused")
-                return Ok(configured(archive, local))
+                return Ok(configured(archive, local, resolved.include))
         reason = "inputs changed"
     read_files = compiled_archive(name, root, facet, resolved, planned, compiler, profile, directory, archive)?
     receipt = CloveReceipt(
@@ -465,16 +471,17 @@ def configuration_unit(
     )
     write_receipt(stamp, receipt)?
     trace(f"{label}: compiled ({reason})")
-    return Ok(configured(archive, receipt))
+    return Ok(configured(archive, receipt, resolved.include))
 
 
-def configured(archive: Path, receipt: CloveReceipt) -> CloveConfigurationUnit:
+def configured(archive: Path, receipt: CloveReceipt, include: list[str]) -> CloveConfigurationUnit:
     """The archive path and recorded facts this configuration contributes to its consumer."""
     return CloveConfigurationUnit(
         name=receipt.configuration,
         definitions=receipt.definitions,
         archive=archive.0,
         identity=receipt.archive,
+        include=include,
     )
 
 
@@ -508,6 +515,7 @@ def compiled_archive(
     mut objects: list[str] = []
     mut read_files: list[str] = []
     canonical_root = Path(root).resolve().map_err((error) => f"{root}: {error.message()}")?.0
+    include = facet.include + resolved.include
     for index in range(len(planned)):
         source = planned[index]
         # 1. Objects are named by position, so member names never collide and never carry a host path.
@@ -523,8 +531,8 @@ def compiled_archive(
             match facet.std:
                 Some(standard) => arguments.append(f"-std={standard}")
                 None => pass
-        for include in facet.include + source.include:
-            arguments.append(f"-I{include}")
+        for directory in include + source.include:
+            arguments.append(f"-I{directory}")
         for definition in definition_texts(resolved.defines) + definition_texts(source.defines):
             arguments.append(f"-D{definition}")
         mut program = compiler.c.clone()
